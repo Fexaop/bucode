@@ -431,6 +431,98 @@ impl TextDocument {
         self.slice(Position::default(), pos)
     }
 
+    /// Matching bracket pair around the cursor. Considers the character at
+    /// the cursor first, then the one just before it. Returns
+    /// `(open_position, close_position)`. Scans at most `BRACKET_SCAN_LIMIT`
+    /// characters so a huge unbalanced file cannot stall input.
+    pub fn matching_bracket(&self) -> Option<(Position, Position)> {
+        const BRACKET_SCAN_LIMIT: usize = 300_000;
+        fn pair(ch: char) -> Option<(char, char, bool)> {
+            match ch {
+                '(' => Some(('(', ')', true)),
+                ')' => Some(('(', ')', false)),
+                '[' => Some(('[', ']', true)),
+                ']' => Some(('[', ']', false)),
+                '{' => Some(('{', '}', true)),
+                '}' => Some(('{', '}', false)),
+                _ => None,
+            }
+        }
+        let cursor = self.cursor();
+        let line_count = self.rope.line_count();
+        let at = |p: Position| -> Option<char> {
+            if p.line >= line_count {
+                return None;
+            }
+            self.line(p.line).chars().nth(p.col)
+        };
+        let (start_pos, ch) = match at(cursor) {
+            Some(ch) if pair(ch).is_some() => (cursor, ch),
+            _ => {
+                if cursor.col == 0 {
+                    return None;
+                }
+                let p = Position::new(cursor.line, cursor.col - 1);
+                (p, at(p)?)
+            }
+        };
+        let (open_ch, close_ch, forward) = pair(ch)?;
+        let mut scanned = 0usize;
+        if forward {
+            let mut depth = 1i32;
+            for li in start_pos.line..line_count {
+                let line = self.line(li);
+                let start_col = if li == start_pos.line {
+                    start_pos.col + 1
+                } else {
+                    0
+                };
+                for (col, c) in line.chars().enumerate().skip(start_col) {
+                    scanned += 1;
+                    if scanned > BRACKET_SCAN_LIMIT {
+                        return None;
+                    }
+                    if c == open_ch {
+                        depth += 1;
+                    } else if c == close_ch {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some((start_pos, Position::new(li, col)));
+                        }
+                    }
+                }
+            }
+            None
+        } else {
+            let mut depth = 1i32;
+            for li in (0..=start_pos.line).rev() {
+                let line = self.line(li);
+                let end_col = if li == start_pos.line {
+                    start_pos.col
+                } else {
+                    line.chars().count()
+                };
+                let chars: Vec<char> = line.chars().take(end_col).collect();
+                for col in (0..chars.len()).rev() {
+                    let c = chars[col];
+                    scanned += 1;
+                    if scanned > BRACKET_SCAN_LIMIT {
+                        return None;
+                    }
+                    if c == close_ch {
+                        depth += 1;
+                    } else if c == open_ch {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some((Position::new(li, col), start_pos));
+                        }
+                    }
+                }
+            }
+            None
+        }
+    }
+
     pub fn find_all(&self, query: &str, case_sensitive: bool, limit: usize) -> Vec<FindMatch> {
         let mut out = Vec::new();
         if query.is_empty() || limit == 0 {
@@ -1813,6 +1905,48 @@ mod tests {
         assert_eq!(ch[0].start_utf16, 3);
         assert_eq!(ch[0].end_utf16, 3);
         assert!(d.text() == "a😀Xb");
+    }
+
+    #[test]
+    fn matching_bracket_finds_pairs_across_lines_and_skips_mismatches() {
+        let mut d = doc("fn main() {\n    let x = (1 + (2 * 3));\n    [a, b]\n}");
+        d.set_cursor(Position::new(0, 10), false); // on '{'
+        assert_eq!(
+            d.matching_bracket(),
+            Some((Position::new(0, 10), Position::new(3, 0)))
+        );
+        // On the closing brace at the end (after it).
+        d.set_cursor(Position::new(3, 1), false);
+        assert_eq!(
+            d.matching_bracket(),
+            Some((Position::new(0, 10), Position::new(3, 0)))
+        );
+        // Nested parentheses on line 1.
+        d.set_cursor(Position::new(1, 12), false); // first '('
+        assert_eq!(
+            d.matching_bracket(),
+            Some((Position::new(1, 12), Position::new(1, 24)))
+        );
+        let line = d.line_owned(1);
+        let inner = line.find("(2").unwrap();
+        d.set_cursor(Position::new(1, inner), false);
+        assert_eq!(
+            d.matching_bracket(),
+            Some((Position::new(1, inner), Position::new(1, inner + 6)))
+        );
+        // Square brackets on line 2.
+        d.set_cursor(Position::new(2, 4), false);
+        assert_eq!(
+            d.matching_bracket(),
+            Some((Position::new(2, 4), Position::new(2, 9)))
+        );
+        // Not on a bracket.
+        d.set_cursor(Position::new(0, 0), false);
+        assert_eq!(d.matching_bracket(), None);
+        // Unbalanced.
+        let mut u = doc("(abc");
+        u.set_cursor(Position::new(0, 0), false);
+        assert_eq!(u.matching_bracket(), None);
     }
 
     #[test]

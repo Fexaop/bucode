@@ -217,6 +217,9 @@ pub struct FindState {
     pub query: String,
     pub case_sensitive: bool,
     pub index: usize,
+    pub replace_open: bool,
+    pub replace: String,
+    pub focus_replace: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -680,6 +683,7 @@ impl Workbench {
                 }
             }
             "edit.find" => self.open_find(),
+            "edit.replace" => self.open_find_replace(),
             "edit.toggle_comment" => {
                 if let Some(open) = self.active_doc_mut() {
                     open.doc.toggle_line_comment();

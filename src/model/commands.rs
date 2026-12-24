@@ -130,6 +130,12 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Shift+Alt+F"),
     },
     Command {
+        id: "edit.replace",
+        title: "Replace",
+        group: CommandGroup::Edit,
+        keybinding: Some("Ctrl+H"),
+    },
+    Command {
         id: "edit.toggle_comment",
         title: "Toggle Line Comment",
         group: CommandGroup::Edit,

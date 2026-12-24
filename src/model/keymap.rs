@@ -225,7 +225,7 @@ fn default_bindings() -> Vec<Keybinding> {
             || cmd.id == "go.definition"
         {
             Some("editorTextFocus".to_string())
-        } else if cmd.id == "edit.find" || cmd.id == "edit.replace" {
+        } else if cmd.id == "edit.find" {
             Some("!findInputFocus".to_string())
         } else {
             None

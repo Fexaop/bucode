@@ -1200,3 +1200,95 @@ exports.deactivate = function () {};
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+#[test]
+fn replace_in_find_bracket_match_and_minimap() {
+    let dir = temp_dir("editor-depth");
+    let file = dir.join("sample.txt");
+    std::fs::write(&file, "alpha beta\nbeta gamma\nbeta beta\n").unwrap();
+    let brackets = dir.join("braces.rs");
+    std::fs::write(&brackets, "fn main() {\n    let x = (1 + 2);\n}\n").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+        // Minimap is on by default.
+        assert!(cx.element_bounds(w, "minimap").is_some());
+
+        // Ctrl+H opens find with the replace row and focuses the find input.
+        cx.simulate_key_with(w, "", "h", true, false);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.find.open && wb.find.replace_open);
+            assert_eq!(wb.focus, bucode::workbench::FocusArea::Find);
+            assert!(!wb.find.focus_replace);
+        }
+        assert!(cx.element_bounds(w, "find-replace-input").is_some());
+        type_str(cx, w, "beta");
+        cx.draw(w);
+        // Tab switches to the replace input.
+        cx.simulate_key(w, "", "Tab");
+        cx.draw(w);
+        assert!(wb(&h, cx).find.focus_replace);
+        type_str(cx, w, "B");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).find.replace, "B");
+        // Enter replaces the first match and advances to the next one.
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.text(), "alpha B\nbeta gamma\nbeta beta\n");
+        assert!(
+            wb(&h, cx)
+                .status_message
+                .as_deref()
+                .unwrap_or("")
+                .contains("Replaced 1")
+        );
+        // Replace All via the button replaces the remaining three.
+        let b = cx.element_bounds(w, "find-replace-all").expect("replace all button");
+        cx.simulate_click(w, b.origin.x + 8.0, b.origin.y + 8.0);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.text(), "alpha B\nB gamma\nB B\n");
+        assert!(
+            wb(&h, cx)
+                .status_message
+                .as_deref()
+                .unwrap_or("")
+                .contains("Replaced 3")
+        );
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        assert!(!wb(&h, cx).find.open);
+        assert_eq!(wb(&h, cx).focus, bucode::workbench::FocusArea::Editor);
+
+        // Bracket matching highlights the pair around the cursor.
+        h.update(cx, |wb, _, cx| {
+            wb.load_file(&brackets);
+            let idx = wb.active.unwrap();
+            wb.docs[idx].doc.set_cursor(Position::new(0, 10), false);
+            cx.notify();
+        })
+        .unwrap();
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "bracket-match-0").is_some());
+        assert!(cx.element_bounds(w, "bracket-match-1").is_some());
+        h.update(cx, |wb, _, cx| {
+            let idx = wb.active.unwrap();
+            wb.docs[idx].doc.set_cursor(Position::new(1, 0), false);
+            cx.notify();
+        })
+        .unwrap();
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "bracket-match-0").is_none());
+
+        // Minimap can be turned off through settings.
+        h.update(cx, |wb, _, cx| {
+            wb.settings.minimap = false;
+            cx.notify();
+        })
+        .unwrap();
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "minimap").is_none());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}

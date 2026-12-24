@@ -39,6 +39,7 @@ html, body {
   --find-match: rgba(234, 92, 0, 0.33);
   --find-current: rgba(81, 92, 106, 0.85);
   --find-current-border: #c8c8c8;
+  --bracket-match: #888888;
   --scrollbar: rgba(121, 121, 121, 0.4);
   --scrollbar-hover: rgba(160, 160, 160, 0.6);
   --shadow: rgba(0, 0, 0, 0.5);
@@ -1255,6 +1256,7 @@ html, body {
   --find-match: rgba(234, 92, 0, 0.25);
   --find-current: rgba(255, 150, 50, 0.5);
   --find-current-border: #f38518;
+  --bracket-match: #8a8a8a;
   --scrollbar: rgba(100, 100, 100, 0.4);
   --scrollbar-hover: rgba(100, 100, 100, 0.7);
   --shadow: rgba(0, 0, 0, 0.2);
@@ -1308,6 +1310,7 @@ html, body {
   --match: #9cdcfe;
   --match-active: #ffffff;
   --find-current-border: #f38518;
+  --bracket-match: #ffffff;
   --error: #f48771;
   --warning: #cca700;
   --info: #3794ff;
@@ -1913,4 +1916,59 @@ html, body {
   font-size: 11px;
   color: var(--fg-dim);
   word-break: break-word;
+}
+
+
+/* ---- find/replace, bracket match, minimap ------------------------------ */
+
+.find-toggle.text-toggle {
+  width: auto;
+  padding: 0 6px;
+  font-weight: 400;
+  font-size: 11px;
+}
+
+.find-btn.wide {
+  width: auto;
+  padding: 0 7px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.bracket-match {
+  position: absolute;
+  border: 1px solid var(--bracket-match);
+  border-radius: 2px;
+  box-sizing: border-box;
+  pointer-events: none;
+}
+
+.minimap {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  right: 14px;
+  width: 70px;
+  background: var(--bg);
+  overflow: hidden;
+  z-index: 8;
+  cursor: pointer;
+}
+
+.minimap-line {
+  position: absolute;
+  left: 4px;
+  height: 2px;
+  background: var(--fg-dim);
+  opacity: 0.35;
+}
+
+.minimap-line.comment {
+  background: var(--tk-comment);
+  opacity: 0.55;
+}
+
+.minimap-line.keyword {
+  background: var(--tk-keyword);
+  opacity: 0.55;
 }

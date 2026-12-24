@@ -405,7 +405,19 @@ impl Workbench {
     // ---- find -------------------------------------------------------------
 
     pub(crate) fn open_find(&mut self) {
+        self.open_find_with(false);
+    }
+
+    pub(crate) fn open_find_replace(&mut self) {
+        self.open_find_with(true);
+    }
+
+    fn open_find_with(&mut self, replace: bool) {
         self.find.open = true;
+        self.find.focus_replace = false;
+        if replace {
+            self.find.replace_open = true;
+        }
         self.focus = FocusArea::Find;
         if let Some(open) = self.active_doc() {
             if let Some((a, b)) = open.doc.selected_range() {
@@ -458,28 +470,96 @@ impl Workbench {
         self.jump_to_find(next);
     }
 
+    /// Replace the current match with the replacement text and advance.
+    pub(crate) fn replace_current(&mut self) {
+        let matches = self.find_matches();
+        if matches.is_empty() {
+            self.find.index = 0;
+            return;
+        }
+        let idx = self.find.index.min(matches.len() - 1);
+        let m = matches[idx].clone();
+        let replacement = self.find.replace.clone();
+        if let Some(open) = self.active_doc_mut() {
+            open.doc.apply_edit(m.start, m.end, &replacement);
+        }
+        let after = self.find_matches();
+        if after.is_empty() {
+            self.find.index = 0;
+            if let Some(open) = self.active_doc_mut() {
+                open.doc.set_cursor(m.start, false);
+            }
+        } else {
+            let next = idx.min(after.len() - 1);
+            self.jump_to_find(next);
+        }
+        self.status_message = Some("Replaced 1 occurrence".to_string());
+        self.ensure_cursor_visible();
+    }
+
+    /// Replace every match (each replacement is an undoable edit).
+    pub(crate) fn replace_all(&mut self) {
+        let matches = self.find_matches();
+        if matches.is_empty() {
+            self.status_message = Some("No results to replace".to_string());
+            return;
+        }
+        let replacement = self.find.replace.clone();
+        let count = matches.len();
+        if let Some(open) = self.active_doc_mut() {
+            for m in matches.iter().rev() {
+                open.doc.apply_edit(m.start, m.end, &replacement);
+            }
+        }
+        let after = self.find_matches();
+        if after.is_empty() {
+            self.find.index = 0;
+        } else {
+            self.jump_to_find(0);
+        }
+        self.status_message = Some(format!(
+            "Replaced {count} occurrence{}",
+            if count == 1 { "" } else { "s" }
+        ));
+        self.ensure_cursor_visible();
+    }
+
     fn find_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = e.keystroke.key.as_str();
         let mods = &e.keystroke.modifiers;
         match key {
             "Escape" => {
                 self.find.open = false;
+                self.find.focus_replace = false;
                 self.focus = FocusArea::Editor;
             }
+            "Tab" | "ISO_Left_Tab" | "BackTab" => {
+                if self.find.replace_open {
+                    self.find.focus_replace = !self.find.focus_replace;
+                }
+            }
             "Return" | "KP_Enter" => {
-                if mods.shift {
+                if self.find.focus_replace {
+                    self.replace_current();
+                } else if mods.shift {
                     self.find_step(-1);
                 } else {
                     self.find_step(1);
                 }
             }
             "BackSpace" => {
-                self.find.query.pop();
-                self.find.index = 0;
-                self.jump_to_find(0);
+                if self.find.focus_replace {
+                    self.find.replace.pop();
+                } else {
+                    self.find.query.pop();
+                    self.find.index = 0;
+                    self.jump_to_find(0);
+                }
             }
-            "space" => {
-                if !mods.control && !mods.alt {
+            "space" if !mods.control && !mods.alt => {
+                if self.find.focus_replace {
+                    self.find.replace.push(' ');
+                } else {
                     self.find.query.push(' ');
                     self.find.index = 0;
                     self.jump_to_find(0);
@@ -489,9 +569,13 @@ impl Workbench {
                 if !mods.control && !mods.alt {
                     if let Some(ch) = e.keystroke.key_char.as_deref() {
                         if !ch.is_empty() && ch.chars().all(|c| !c.is_control()) {
-                            self.find.query.push_str(ch);
-                            self.find.index = 0;
-                            self.jump_to_find(0);
+                            if self.find.focus_replace {
+                                self.find.replace.push_str(ch);
+                            } else {
+                                self.find.query.push_str(ch);
+                                self.find.index = 0;
+                                self.jump_to_find(0);
+                            }
                         }
                     }
                 }
@@ -664,6 +748,9 @@ impl Workbench {
         let find_query = self.find.query.clone();
         let find_case = self.find.case_sensitive;
         let find_index = self.find.index;
+        let find_replace_open = self.find.replace_open;
+        let find_replace = self.find.replace.clone();
+        let find_replace_focus = self.find.focus_replace && find_focus;
 
         // Snapshot what the layout needs, then compute tokens/find hits.
         let (line_count, scroll_x, scroll_y, cursor, selection) = {
@@ -810,6 +897,25 @@ impl Workbench {
                         .css("top", format!("{}px", y + LINE_H - 3.0))
                         .css("width", format!("{w}px")),
                 );
+            }
+        }
+        if let Some((open_pos, close_pos)) = self.docs[idx].doc.matching_bracket() {
+            for (bi, pos) in [open_pos, close_pos].iter().enumerate() {
+                if pos.line >= first && pos.line <= last {
+                    let line_str = self.docs[idx].doc.line(pos.line).into_owned();
+                    let dcol = display_col(&line_str, pos.col);
+                    let x = gutter_w + TEXT_PAD + dcol as f32 * char_w - scroll_x;
+                    let y = pos.line as f32 * LINE_H - scroll_y;
+                    rects.push(
+                        div()
+                            .id(format!("bracket-match-{bi}"))
+                            .class("bracket-match")
+                            .css("left", format!("{x}px"))
+                            .css("top", format!("{y}px"))
+                            .css("width", format!("{char_w}px"))
+                            .css("height", format!("{}px", LINE_H - 2.0)),
+                    );
+                }
             }
         }
         layers.extend(rects);
@@ -1027,10 +1133,15 @@ impl Workbench {
         for layer in layers {
             viewport = viewport.child(layer);
         }
+        if self.settings.minimap {
+            let minimap = self.render_minimap(idx, cx);
+            viewport = viewport.child(minimap);
+        }
 
         if find_open {
             let mut input = div()
-                .class(if find_focus {
+                .id("find-input")
+                .class(if find_focus && !find_replace_focus {
                     "find-input focus"
                 } else {
                     "find-input"
@@ -1039,6 +1150,7 @@ impl Workbench {
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
                         this.focus = FocusArea::Find;
+                        this.find.focus_replace = false;
                         cx.stop_propagation();
                         cx.notify();
                     }),
@@ -1060,7 +1172,12 @@ impl Workbench {
             } else {
                 "find-toggle"
             };
-            let widget = div()
+            let replace_toggle_class = if find_replace_open {
+                "find-toggle text-toggle on"
+            } else {
+                "find-toggle text-toggle"
+            };
+            let mut widget = div()
                 .class("find-widget")
                 .on_mouse_down(
                     MouseButton::Left,
@@ -1075,6 +1192,25 @@ impl Workbench {
                         .class("find-row")
                         .child(input)
                         .child(span().class("find-count").child(count_text))
+                        .child(
+                            div()
+                                .id("find-toggle-replace")
+                                .class(replace_toggle_class)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.find.replace_open = !this.find.replace_open;
+                                        if !this.find.replace_open {
+                                            this.find.focus_replace = false;
+                                        } else {
+                                            this.find.focus_replace = true;
+                                        }
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("Replace"),
+                        )
                         .child(
                             div()
                                 .class(case_class)
@@ -1136,6 +1272,7 @@ impl Workbench {
                                     cx.listener(|this, _, _, cx| {
                                         cx.stop_propagation();
                                         this.find.open = false;
+                                        this.find.focus_replace = false;
                                         this.focus = FocusArea::Editor;
                                         cx.notify();
                                     }),
@@ -1148,6 +1285,63 @@ impl Workbench {
                                 ),
                         ),
                 );
+            if find_replace_open {
+                let mut replace_input = div()
+                    .id("find-replace-input")
+                    .class(if find_replace_focus {
+                        "find-input focus"
+                    } else {
+                        "find-input"
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.focus = FocusArea::Find;
+                            this.find.focus_replace = true;
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    );
+                if find_replace.is_empty() {
+                    replace_input =
+                        replace_input.child(span().class("placeholder").child("Replace"));
+                } else {
+                    replace_input = replace_input.child(find_replace.clone());
+                }
+                widget = widget.child(
+                    div()
+                        .class("find-row")
+                        .child(replace_input)
+                        .child(
+                            div()
+                                .id("find-replace")
+                                .class("find-btn wide")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.replace_current();
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("Replace"),
+                        )
+                        .child(
+                            div()
+                                .id("find-replace-all")
+                                .class("find-btn wide")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.replace_all();
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("All"),
+                        ),
+                );
+            }
             viewport = viewport.child(widget);
         }
         if let Some(popup) = self.render_completion_popup(cx) {
@@ -1158,5 +1352,67 @@ impl Workbench {
         }
 
         viewport
+    }
+
+    fn render_minimap(&mut self, idx: usize, cx: &mut Context<Self>) -> Div {
+        let rows = ((self.geom.vp_h / 3.0).floor() as usize).max(1);
+        let line_count = self.docs[idx].doc.line_count();
+        let mut lines: Vec<(usize, f32, bool, bool)> = Vec::new();
+        if line_count > 0 {
+            for r in 0..rows {
+                let li = r * line_count / rows;
+                if li >= line_count {
+                    continue;
+                }
+                let text = self.docs[idx].doc.line(li).into_owned();
+                let trimmed = text.trim_start();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let width = ((text.chars().count().min(90) as f32) * 0.72).clamp(2.0, 60.0);
+                let is_comment = trimmed.starts_with("//") || trimmed.starts_with('#');
+                let is_keyword = !is_comment
+                    && ["fn ", "pub ", "let ", "const ", "struct ", "enum ", "impl ", "use ", "return ", "if ", "class ", "def "]
+                        .iter()
+                        .any(|kw| trimmed.starts_with(kw));
+                lines.push((r, width, is_comment, is_keyword));
+            }
+        }
+        let mut minimap = div()
+            .id("minimap")
+            .class("minimap")
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                    let rel_y = (e.position.y.0 - this.geom.vp_y).clamp(0.0, this.geom.vp_h.max(1.0));
+                    let frac = rel_y / this.geom.vp_h.max(1.0);
+                    if let Some(open) = this.active_doc_mut() {
+                        let line_count = open.doc.line_count();
+                        let line = ((frac * line_count as f32).floor() as usize)
+                            .min(line_count.saturating_sub(1));
+                        open.scroll_y = line as f32 * LINE_H;
+                    }
+                    this.clamp_scroll();
+                    this.focus = FocusArea::Editor;
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            );
+        for (r, width, is_comment, is_keyword) in lines {
+            let class = if is_comment {
+                "minimap-line comment"
+            } else if is_keyword {
+                "minimap-line keyword"
+            } else {
+                "minimap-line"
+            };
+            minimap = minimap.child(
+                div()
+                    .class(class)
+                    .css("top", format!("{}px", r as f32 * 3.0))
+                    .css("width", format!("{width:.1}px")),
+            );
+        }
+        minimap
     }
 }
