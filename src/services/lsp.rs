@@ -380,6 +380,108 @@ pub fn parse_locations(result: &Value) -> Vec<LspLocation> {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SymbolItem {
+    pub name: String,
+    pub detail: String,
+    pub kind: u32,
+    pub path: PathBuf,
+    pub range: LspRange,
+    /// Range to jump to / highlight (usually the identifier).
+    pub selection: LspRange,
+}
+
+pub fn symbol_kind_label(kind: u32) -> &'static str {
+    match kind {
+        1 => "file",
+        2 => "module",
+        3 => "namespace",
+        4 => "package",
+        5 => "class",
+        6 => "method",
+        7 => "property",
+        8 => "field",
+        9 => "constructor",
+        10 => "enum",
+        11 => "interface",
+        12 => "function",
+        13 => "variable",
+        14 => "constant",
+        15 => "string",
+        16 => "number",
+        17 => "boolean",
+        18 => "array",
+        19 => "object",
+        20 => "key",
+        21 => "null",
+        22 => "enum member",
+        23 => "struct",
+        24 => "event",
+        25 => "operator",
+        26 => "type parameter",
+        _ => "symbol",
+    }
+}
+
+/// Parse `textDocument/documentSymbol` results: hierarchical `DocumentSymbol[]`
+/// (which use `default_uri` for the file) or flat `SymbolInformation[]`.
+pub fn parse_symbols(result: &Value, default_uri: Option<&str>) -> Vec<SymbolItem> {
+    let mut out: Vec<SymbolItem> = Vec::new();
+    let Some(items) = result.as_array() else {
+        return out;
+    };
+    fn flatten(
+        value: &Value,
+        uri_hint: Option<&str>,
+        container: Option<&str>,
+        out: &mut Vec<SymbolItem>,
+    ) {
+        let Some(name) = value.get("name").and_then(|v| v.as_str()) else {
+            return;
+        };
+        let kind = value.get("kind").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        let location = value.get("location");
+        let uri = location
+            .and_then(|l| l.get("uri"))
+            .and_then(|u| u.as_str())
+            .or(uri_hint);
+        let range_val = value.get("range").or_else(|| location.and_then(|l| l.get("range")));
+        let selection_val = value.get("selectionRange").or(range_val.clone());
+        if let (Some(uri), Some(range_val)) = (uri, range_val) {
+            if let Some(path) = path_from_uri(uri) {
+                if let Ok(range) = serde_json::from_value::<LspRange>(range_val.clone()) {
+                    let selection = selection_val
+                        .and_then(|v| serde_json::from_value::<LspRange>(v.clone()).ok())
+                        .unwrap_or(range);
+                    let detail = value
+                        .get("containerName")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                        .or_else(|| container.map(|c| c.to_string()))
+                        .unwrap_or_else(|| symbol_kind_label(kind).to_string());
+                    out.push(SymbolItem {
+                        name: name.to_string(),
+                        detail,
+                        kind,
+                        path,
+                        range,
+                        selection,
+                    });
+                }
+            }
+        }
+        if let Some(children) = value.get("children").and_then(|c| c.as_array()) {
+            for child in children {
+                flatten(child, uri, Some(name), out);
+            }
+        }
+    }
+    for item in items {
+        flatten(item, default_uri, None, &mut out);
+    }
+    out
+}
+
 pub fn parse_text_edits(result: &Value) -> Vec<TextEdit> {
     let Some(items) = result.as_array() else {
         return Vec::new();
@@ -956,6 +1058,32 @@ mod tests {
         }
         assert!(hovered, "no hover response");
         client.shutdown();
+    }
+
+    #[test]
+    fn parses_hierarchical_and_flat_document_symbols() {
+        let result = json!([
+            {"name": "main", "kind": 12, "range": {"start": {"line": 0, "character": 0}, "end": {"line": 5, "character": 1}},
+             "selectionRange": {"start": {"line": 0, "character": 3}, "end": {"line": 0, "character": 7}},
+             "children": [
+                 {"name": "x", "kind": 13, "range": {"start": {"line": 1, "character": 4}, "end": {"line": 1, "character": 9}},
+                  "selectionRange": {"start": {"line": 1, "character": 4}, "end": {"line": 1, "character": 5}}}
+             ]},
+            {"name": "Foo", "kind": 23, "location": {"uri": "file:///tmp/other.rs",
+              "range": {"start": {"line": 10, "character": 0}, "end": {"line": 12, "character": 0}}}}
+        ]);
+        let syms = parse_symbols(&result, Some("file:///tmp/main.rs"));
+        assert_eq!(syms.len(), 3);
+        assert_eq!(syms[0].name, "main");
+        assert_eq!(syms[0].path, PathBuf::from("/tmp/main.rs"));
+        assert_eq!(syms[0].selection.start, LspPosition { line: 0, character: 3 });
+        assert_eq!(syms[0].detail, "function");
+        assert_eq!(syms[1].name, "x");
+        assert_eq!(syms[1].detail, "main");
+        assert_eq!(syms[1].kind, 13);
+        assert_eq!(syms[2].name, "Foo");
+        assert_eq!(syms[2].path, PathBuf::from("/tmp/other.rs"));
+        assert_eq!(syms[2].detail, "struct");
     }
 
     #[test]

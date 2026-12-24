@@ -829,6 +829,27 @@ fn lsp_diagnostics_completion_hover_definition_and_formatting() {
         });
         assert!(formatted, "format did not apply; status: {:?}", wb(&h, cx).status_message);
         assert!(!wb(&h, cx).docs[0].doc.text().contains("fmt_me"));
+
+        // Go to Symbol (Ctrl+Shift+O): palette lists LSP document symbols.
+        cx.simulate_key_with(w, "", "o", true, true);
+        cx.draw(w);
+        let got_symbols = pump_until(cx, w, &h, timeout, |wb| {
+            matches!(&wb.overlay, Overlay::Palette(s) if s.mode == PaletteMode::Symbols && !s.items.is_empty())
+        });
+        assert!(
+            got_symbols,
+            "symbol palette did not open; status: {:?}",
+            wb(&h, cx).status_message
+        );
+        type_str(cx, w, "x");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(matches!(wb.overlay, Overlay::None));
+            assert_eq!(wb.docs[0].doc.cursor(), Position::new(0, 0));
+        }
     });
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
@@ -1291,4 +1312,62 @@ fn replace_in_find_bracket_match_and_minimap() {
         assert!(cx.element_bounds(w, "minimap").is_none());
     });
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn autosave_after_delay_and_on_focus_change() {
+    // afterDelay: idle typing triggers a background save.
+    let dir = temp_dir("autosave-delay");
+    let file = dir.join("note.txt");
+    std::fs::write(&file, "base").unwrap();
+    let cfg = temp_config("autosave-delay");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        r#"{ "files.autoSave": "afterDelay", "files.autoSaveDelay": 120 }"#,
+    )
+    .unwrap();
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.simulate_key_with(w, "", "End", true, false);
+        cx.draw(w);
+        type_str(cx, w, "X");
+        cx.draw(w);
+        let saved = pump_until(cx, w, &h, std::time::Duration::from_secs(5), |wb| {
+            !wb.docs[0].doc.dirty
+                && std::fs::read_to_string(&file).ok().as_deref() == Some("baseX")
+        });
+        assert!(saved, "afterDelay autosave did not write; status: {:?}", wb(&h, cx).status_message);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+
+    // onFocusChange: typing then leaving the editor saves.
+    let dir = temp_dir("autosave-focus");
+    let file = dir.join("note.txt");
+    std::fs::write(&file, "base").unwrap();
+    let cfg = temp_config("autosave-focus");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        r#"{ "files.autoSave": "onFocusChange" }"#,
+    )
+    .unwrap();
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.simulate_key_with(w, "", "End", true, false);
+        cx.draw(w);
+        type_str(cx, w, "Y");
+        cx.draw(w);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "base");
+        // Ctrl+Shift+F moves focus to the Search input.
+        cx.simulate_key_with(w, "", "f", true, true);
+        cx.draw(w);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "baseY");
+        assert!(!wb(&h, cx).docs[0].doc.dirty);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
 }

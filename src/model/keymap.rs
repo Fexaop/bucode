@@ -223,6 +223,7 @@ fn default_bindings() -> Vec<Keybinding> {
             || cmd.id == "go.line_start"
             || cmd.id == "go.line_end"
             || cmd.id == "go.definition"
+            || cmd.id == "go.symbol"
         {
             Some("editorTextFocus".to_string())
         } else if cmd.id == "edit.find" {

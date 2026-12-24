@@ -58,7 +58,7 @@ USAGE:
     bucode [PATH]                 open a file or folder (default: current folder)
     bucode --screenshot FILE [--state STATE] [PATH]
                                   render headlessly to a PNG
-                                  states: editor, palette, quickopen, find, select, search, welcome
+                                  states: editor, palette, quickopen, find, select, search, light, welcome
     bucode --version
     bucode --help
 
@@ -163,9 +163,18 @@ fn write_png(
 fn screenshot_mode(cli: &Cli, out: &std::path::Path) {
     let initial = initial_path(cli);
     let state = cli.state.clone();
+    let config = std::env::temp_dir().join(format!("bucode-screenshot-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&config);
+    if state == "light" {
+        let user = config.join("User");
+        let _ = std::fs::create_dir_all(&user);
+        let _ = std::fs::write(
+            user.join("settings.json"),
+            "{\n    \"workbench.colorTheme\": \"Light Modern\"\n}\n",
+        );
+    }
     Application::headless().run(move |cx| {
         let opts = window_options(1440.0, 900.0);
-        let config = std::env::temp_dir().join(format!("bucode-screenshot-{}", std::process::id()));
         let handle = cx
             .open_window(opts, |_, cx| {
                 cx.new(|_| Workbench::new_with_config(initial.as_deref(), Some(config)))

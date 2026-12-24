@@ -213,6 +213,33 @@ def handle(msg):
         send({"jsonrpc": "2.0", "id": mid, "result": {"contents": {"kind": "markdown", "value": value}}})
         return
 
+    if method == "textDocument/documentSymbol":
+        uri = params["textDocument"]["uri"]
+        doc = DOCS.get(uri, {"text": ""})
+        lines = doc["text"].split("\n")
+        symbols = []
+        for li, line in enumerate(lines):
+            stripped = line.lstrip()
+            if stripped.startswith("def ") or stripped.startswith("fn "):
+                name = stripped.split()[1].split("(")[0].rstrip(":") if len(stripped.split()) > 1 else "symbol"
+                col = col_utf16(line, line.find(name))
+                symbols.append({
+                    "name": name,
+                    "kind": 12,
+                    "range": {"start": {"line": li, "character": 0}, "end": {"line": li, "character": col_utf16(line, len(line))}},
+                    "selectionRange": {"start": {"line": li, "character": col}, "end": {"line": li, "character": col_utf16(line, line.find(name) + len(name))}},
+                    "children": [],
+                })
+        if not symbols:
+            symbols.append({
+                "name": "x",
+                "kind": 13,
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
+                "selectionRange": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
+            })
+        send({"jsonrpc": "2.0", "id": mid, "result": symbols})
+        return
+
     if method == "textDocument/definition":
         uri = params["textDocument"]["uri"]
         send(

@@ -86,6 +86,39 @@ impl Workbench {
                     }
                 }
             }
+            PaletteMode::Symbols => {
+                for sym in &self.symbols {
+                    let label = format!("{} {}", sym.name, sym.detail);
+                    let label = label.trim().to_string();
+                    let detail = crate::services::lsp::symbol_kind_label(sym.kind).to_string();
+                    let payload = PalettePayload::Location {
+                        path: sym.path.clone(),
+                        line: sym.selection.start.line as usize,
+                        utf16_col: sym.selection.start.character,
+                    };
+                    if query.is_empty() {
+                        scored.push((
+                            0,
+                            PaletteItem {
+                                label,
+                                detail,
+                                positions: Vec::new(),
+                                payload,
+                            },
+                        ));
+                    } else if let Some(m) = fuzzy_match(query, &label) {
+                        scored.push((
+                            m.score,
+                            PaletteItem {
+                                label,
+                                detail,
+                                positions: m.positions,
+                                payload,
+                            },
+                        ));
+                    }
+                }
+            }
             PaletteMode::ColorTheme => {
                 for theme in Theme::ALL {
                     let label = theme.name().to_string();
@@ -200,6 +233,27 @@ impl Workbench {
                 PalettePayload::ExtensionCommand(command) => {
                     self.run_extension_command(&command, cx);
                     return;
+                }
+                PalettePayload::Location {
+                    path,
+                    line,
+                    utf16_col,
+                } => {
+                    self.load_file(&path);
+                    if let Some(idx) = self.active {
+                        let line_count = self.docs[idx].doc.line_count();
+                        let line = line.min(line_count.saturating_sub(1));
+                        let line_text = self.docs[idx].doc.line(line).into_owned();
+                        let col = crate::model::document::char_col_from_utf16(&line_text, utf16_col);
+                        self.docs[idx]
+                            .doc
+                            .set_cursor(crate::model::document::Position::new(line, col), false);
+                        self.docs[idx].scroll_y =
+                            (line as f32 * super::LINE_H - 80.0).max(0.0);
+                        self.clamp_scroll();
+                        self.ensure_cursor_visible();
+                        self.focus = FocusArea::Editor;
+                    }
                 }
             }
         }
@@ -426,6 +480,7 @@ impl Workbench {
             PaletteMode::Command => "Type the name of a command to run.",
             PaletteMode::QuickOpen => "Search files by name",
             PaletteMode::ColorTheme => "Select color theme",
+            PaletteMode::Symbols => "Go to symbol in editor",
         };
         let input = if state.query.is_empty() {
             span().class("palette-input placeholder").child(placeholder)

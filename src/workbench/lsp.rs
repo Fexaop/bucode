@@ -17,8 +17,8 @@ use crate::model::document::{Position, char_col_from_utf16, display_col, utf16_c
 use crate::model::syntax::Language;
 use crate::services::lsp::{
     CompletionItem, Diagnostic, LspCallback, LspClient, LspEvent, LspRequestTag, ServerSpec,
-    command_available, parse_completion, parse_hover, parse_locations, parse_text_edits,
-    uri_from_path,
+    command_available, parse_completion, parse_hover, parse_locations, parse_symbols,
+    parse_text_edits, uri_from_path,
 };
 
 use super::{CompletionState, HoverState, LINE_H, TEXT_PAD, Workbench};
@@ -409,6 +409,22 @@ impl Workbench {
         );
     }
 
+    pub(super) fn lsp_request_symbols(&mut self, cx: &mut Context<Self>) {
+        self.ensure_lsp_services(cx);
+        let Some((_, path, lang, _)) = self.active_doc_lsp_target() else {
+            return;
+        };
+        let Some(client) = self.lsp_clients.get(&lang).cloned() else {
+            self.status_message = Some(format!("No language server for {}", lang.name()));
+            return;
+        };
+        client.request(
+            "textDocument/documentSymbol",
+            json!({ "textDocument": { "uri": uri_from_path(&path) } }),
+            LspRequestTag::DocumentSymbol { path },
+        );
+    }
+
     pub(super) fn lsp_format_document(&mut self, cx: &mut Context<Self>) {
         self.ensure_lsp_services(cx);
         let Some((idx, path, lang, _)) = self.active_doc_lsp_target() else {
@@ -537,7 +553,20 @@ impl Workbench {
                     }
                 }
             }
-            LspRequestTag::DocumentSymbol { .. } => {}
+            LspRequestTag::DocumentSymbol { path } => {
+                let Ok(value) = result else {
+                    self.status_message = Some("Document symbols request failed".into());
+                    return;
+                };
+                let uri = uri_from_path(&path);
+                let syms = parse_symbols(&value, Some(&uri));
+                if syms.is_empty() {
+                    self.status_message = Some("No symbols found".into());
+                    return;
+                }
+                self.symbols = syms;
+                self.open_palette(super::PaletteMode::Symbols);
+            }
         }
     }
 

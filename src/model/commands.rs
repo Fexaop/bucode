@@ -190,6 +190,12 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("F12"),
     },
     Command {
+        id: "go.symbol",
+        title: "Go to Symbol in Editor...",
+        group: CommandGroup::Go,
+        keybinding: Some("Ctrl+Shift+O"),
+    },
+    Command {
         id: "go.to_line",
         title: "Go to Line/Column...",
         group: CommandGroup::Go,

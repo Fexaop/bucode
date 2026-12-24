@@ -122,6 +122,7 @@ pub enum PaletteMode {
     Command,
     QuickOpen,
     ColorTheme,
+    Symbols,
 }
 
 #[derive(Clone, Debug)]
@@ -130,6 +131,11 @@ pub enum PalettePayload {
     File(PathBuf),
     Theme(Theme),
     ExtensionCommand(String),
+    Location {
+        path: PathBuf,
+        line: usize,
+        utf16_col: u32,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -316,6 +322,9 @@ pub struct Workbench {
     pub hover: Option<HoverState>,
     pub lsp_output: Vec<String>,
     formatting_before_save: bool,
+    pub symbols: Vec<crate::services::lsp::SymbolItem>,
+    autosave_seen: HashMap<PathBuf, u64>,
+    focus_was_editor: bool,
 
     pub panel_visible: bool,
     pub panel_tab: PanelTab,
@@ -392,6 +401,9 @@ impl Workbench {
             hover: None,
             lsp_output: Vec::new(),
             formatting_before_save: false,
+            symbols: Vec::new(),
+            autosave_seen: HashMap::new(),
+            focus_was_editor: true,
             panel_visible: false,
             panel_tab: PanelTab::Output,
             terminal: None,
@@ -798,6 +810,7 @@ impl Workbench {
                 self.focus = FocusArea::Search;
             }
             "go.definition" => self.lsp_goto_definition(cx),
+            "go.symbol" => self.lsp_request_symbols(cx),
             "editor.completion" => self.lsp_trigger_completion(cx),
             "editor.hover" => self.lsp_request_hover(cx),
             "editor.format" => self.lsp_format_document(cx),
@@ -1247,6 +1260,87 @@ impl Workbench {
         }
     }
 
+    /// Auto-save support: `files.autoSave: afterDelay` schedules a timer per
+    /// dirty buffer when its version changes; `onFocusChange` saves dirty
+    /// buffers when focus leaves the editor.
+    fn autosave_after_render(&mut self, cx: &mut Context<Self>) {
+        match self.settings.auto_save.as_str() {
+            "afterDelay" => {
+                let delay_ms = self.settings.auto_save_delay_ms.max(100);
+                let mut to_schedule: Vec<(PathBuf, u64)> = Vec::new();
+                for open in &self.docs {
+                    let Some(path) = open.doc.path.clone() else {
+                        continue;
+                    };
+                    if !open.doc.dirty {
+                        self.autosave_seen.remove(&path);
+                        continue;
+                    }
+                    let version = open.doc.version;
+                    if self.autosave_seen.get(&path) == Some(&version) {
+                        continue;
+                    }
+                    self.autosave_seen.insert(path.clone(), version);
+                    to_schedule.push((path, version));
+                }
+                for (path, version) in to_schedule {
+                    let sender = cx.ui_sender();
+                    let weak = cx.weak_entity();
+                    let target = path.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("bucode-autosave".into())
+                        .spawn(move || {
+                            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                            sender.send(move |app| {
+                                weak.update(app, |wb, cx| {
+                                    if wb.settings.auto_save != "afterDelay" {
+                                        return;
+                                    }
+                                    if wb.autosave_seen.get(&target) != Some(&version) {
+                                        // A newer edit scheduled its own timer.
+                                        return;
+                                    }
+                                    if let Some(idx) = wb
+                                        .docs
+                                        .iter()
+                                        .position(|o| o.doc.path.as_ref() == Some(&target))
+                                    {
+                                        if wb.docs[idx].doc.dirty
+                                            && wb.docs[idx].doc.version == version
+                                        {
+                                            wb.autosave_seen.remove(&target);
+                                            wb.save_doc(idx);
+                                            cx.notify();
+                                        }
+                                    }
+                                });
+                            });
+                        });
+                }
+                self.focus_was_editor = self.focus == FocusArea::Editor;
+            }
+            "onFocusChange" => {
+                let focus_is_editor = self.focus == FocusArea::Editor;
+                if self.focus_was_editor && !focus_is_editor {
+                    let indices: Vec<usize> = self
+                        .docs
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, o)| o.doc.dirty && o.doc.path.is_some())
+                        .map(|(i, _)| i)
+                        .collect();
+                    for idx in indices {
+                        self.save_doc(idx);
+                    }
+                }
+                self.focus_was_editor = focus_is_editor;
+            }
+            _ => {
+                self.focus_was_editor = self.focus == FocusArea::Editor;
+            }
+        }
+    }
+
     pub(super) fn ensure_watcher(&mut self, cx: &mut Context<Self>) {
         let Some(root) = self.workspace.root.clone() else {
             self.watcher = None;
@@ -1396,6 +1490,7 @@ impl Render for Workbench {
         self.ensure_git_status(cx);
         self.ensure_exthost(cx);
         self.sync_exthost_documents();
+        self.autosave_after_render(cx);
         let sidebar_w = if self.sidebar_visible { SIDEBAR_W } else { 0.0 };
         let vp_x = ACTIVITY_W + sidebar_w;
         let breadcrumb_h = if self.settings.breadcrumbs {
