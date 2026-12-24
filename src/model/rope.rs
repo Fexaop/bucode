@@ -503,44 +503,36 @@ impl Rope {
 
 /// Split text into pieces of at most `CHUNK_TARGET` chars, preferring to cut
 /// after a newline in the second half of a piece so lines often stay whole.
+/// Linear in the text length: each pass scans at most `CHUNK_TARGET` chars.
 fn split_chunks(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = text;
-    while rest.chars().count() > CHUNK_TARGET {
-        // Find the byte/char boundary at CHUNK_TARGET chars.
-        let mut cut_chars = CHUNK_TARGET;
-        let mut last_nl: Option<(usize, usize)> = None; // (char index after newline, byte)
-        let mut chars_seen = 0usize;
+    while !rest.is_empty() {
+        let mut count = 0usize;
+        let mut last_nl: Option<(usize, usize)> = None; // (chars after nl, byte after nl)
+        let mut cut_at_target: Option<usize> = None; // byte offset after CHUNK_TARGET chars
         for (b, ch) in rest.char_indices() {
-            chars_seen += 1;
-            if ch == '\n' {
-                let next_char = chars_seen;
-                if next_char * 2 >= CHUNK_TARGET && next_char <= CHUNK_TARGET {
-                    last_nl = Some((next_char, b + 1));
-                }
+            count += 1;
+            if ch == '\n' && count * 2 >= CHUNK_TARGET && count <= CHUNK_TARGET {
+                last_nl = Some((count, b + 1));
             }
-            if chars_seen == CHUNK_TARGET {
+            if count == CHUNK_TARGET {
+                cut_at_target = Some(b + ch.len_utf8());
                 break;
             }
         }
+        let Some(target_byte) = cut_at_target else {
+            // The remainder fits in one chunk.
+            out.push(rest.to_string());
+            break;
+        };
         let cut_byte = match last_nl {
-            Some((_, b)) => {
-                cut_chars = last_nl.unwrap().0;
-                b
-            }
-            None => rest
-                .char_indices()
-                .nth(CHUNK_TARGET)
-                .map(|(b, _)| b)
-                .unwrap_or(rest.len()),
+            Some((_, b)) => b,
+            None => target_byte,
         };
         let (head, tail) = rest.split_at(cut_byte);
         out.push(head.to_string());
         rest = tail;
-        let _ = cut_chars;
-    }
-    if !rest.is_empty() {
-        out.push(rest.to_string());
     }
     if out.is_empty() {
         out.push(String::new());

@@ -25,6 +25,14 @@ use super::rope::Rope;
 pub const MAX_SYNTAX_LINES: usize = 150_000;
 pub const MAX_SYNTAX_CHARS: usize = 8_000_000;
 
+/// When tokenizing jumps far ahead of the cached states (Ctrl+G to the middle
+/// of a huge file), restart the grammar state at most this many lines before
+/// the target instead of parsing everything from line 0 on the UI thread. A
+/// multi-line construct crossing the resync point may be colored as if it
+/// started fresh until the next state boundary.
+const RESYNC_WINDOW: usize = 128;
+const RESYNC_LINES: usize = 48;
+
 static SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(two_face::syntax::extra_newlines);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -372,7 +380,24 @@ impl SyntaxHighlighter {
         if self.states.len() < line_count + 1 {
             self.states.resize_with(line_count + 1, || None);
         }
-        if self.states.is_empty() || self.states[0].is_none() {
+        if idx > self.valid_states.saturating_add(RESYNC_WINDOW) {
+            let start = idx.saturating_sub(RESYNC_LINES).min(line_count - 1);
+            let fresh = self.syntax.map(|syntax| LineState {
+                parse: ParseState::new(syntax),
+                scopes: ScopeStack::new(),
+            });
+            for slot in self.states.iter_mut() {
+                *slot = None;
+            }
+            if let Some(fresh) = fresh {
+                if start < self.states.len() {
+                    self.states[start] = Some(fresh);
+                }
+            }
+            self.valid_states = start;
+            self.last_idx = usize::MAX;
+        }
+        if self.states.is_empty() || (self.valid_states == 0 && self.states[0].is_none()) {
             if let Some(syntax) = self.syntax {
                 self.states.resize_with(line_count + 1, || None);
                 self.states[0] = Some(LineState {
@@ -740,6 +765,29 @@ mod tests {
         assert!(h.valid_states >= 399);
         let toks = h.tokens_for(&rope, 399).to_vec();
         assert!(toks.iter().any(|t| t.kind == TokenKind::Keyword));
+    }
+
+
+    #[test]
+    fn far_jump_resyncs_within_bounded_work() {
+        let mut text = String::new();
+        for i in 0..3000 {
+            text.push_str(&format!("fn f{i}() {{ let x = {i}; }}\n"));
+        }
+        let rope = Rope::from_str(&text);
+        let mut h = SyntaxHighlighter::new(Language::Rust);
+        h.set_language(Language::Rust, rope.line_count());
+        let start = std::time::Instant::now();
+        let toks = h.tokens_for(&rope, 2900).to_vec();
+        let elapsed = start.elapsed();
+        assert!(toks.iter().any(|t| t.kind == TokenKind::Keyword));
+        // Without resync this parses 2900 lines of TextMate regexes; with the
+        // bounded window it parses at most RESYNC_LINES+1.
+        assert!(h.valid_states <= 2901);
+        assert!(elapsed.as_millis() < 800, "resync took {elapsed:?}");
+        // Earlier lines still tokenize when requested later.
+        let early = h.tokens_for(&rope, 3).to_vec();
+        assert!(early.iter().any(|t| t.kind == TokenKind::Keyword));
     }
 
     #[test]
