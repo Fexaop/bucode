@@ -42,6 +42,10 @@ pub struct SessionState {
     pub sidebar: Option<String>,
     #[serde(default = "default_true")]
     pub sidebar_visible: bool,
+    #[serde(default)]
+    pub panel: Option<String>,
+    #[serde(default)]
+    pub panel_visible: bool,
 }
 
 fn default_version() -> u32 {
@@ -60,6 +64,8 @@ impl Default for SessionState {
             active: None,
             sidebar: None,
             sidebar_visible: true,
+            panel: None,
+            panel_visible: false,
         }
     }
 }
@@ -121,6 +127,8 @@ mod tests {
             active: Some(0),
             sidebar: Some("Explorer".into()),
             sidebar_visible: false,
+            panel: Some("Terminal".into()),
+            panel_visible: true,
         };
         let path = session_path(&dir, Some(&root));
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();

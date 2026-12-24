@@ -8,6 +8,7 @@
 mod editor;
 mod lsp;
 mod overlay;
+mod panel;
 mod sidebar;
 mod statusbar;
 mod titlebar;
@@ -28,6 +29,8 @@ use crate::model::syntax::Language;
 use crate::model::workspace::{SearchHit, Workspace};
 use crate::services::DebouncedWriter;
 use crate::services::lsp::{CompletionItem, Diagnostic, LspClient};
+use crate::services::pty::TerminalSession;
+use crate::model::terminal::TerminalModel;
 
 const CSS: &str = include_str!("theme.css");
 
@@ -41,6 +44,9 @@ pub const LINE_H: f32 = 19.0;
 pub const FONT_SIZE: f32 = 13.0;
 pub const TEXT_PAD: f32 = 12.0;
 pub const DEFAULT_CHAR_W: f32 = 7.8;
+pub const PANEL_H: f32 = 230.0;
+pub const TERM_FONT: f32 = 12.0;
+pub const TERM_LINE_H: f32 = 16.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SidebarView {
@@ -59,6 +65,7 @@ pub enum FocusArea {
     Palette,
     Input,
     Title,
+    Terminal,
 }
 
 pub struct OpenDoc {
@@ -130,6 +137,41 @@ pub enum Overlay {
     Palette(PaletteState),
     Input(InputState),
     Confirm(ConfirmState),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanelTab {
+    Problems,
+    Output,
+    Terminal,
+}
+
+impl PanelTab {
+    pub fn name(self) -> &'static str {
+        match self {
+            PanelTab::Problems => "Problems",
+            PanelTab::Output => "Output",
+            PanelTab::Terminal => "Terminal",
+        }
+    }
+
+    pub fn from_name(name: &str) -> PanelTab {
+        match name {
+            "Problems" => PanelTab::Problems,
+            "Terminal" => PanelTab::Terminal,
+            _ => PanelTab::Output,
+        }
+    }
+}
+
+pub struct TerminalView {
+    pub model: TerminalModel,
+    pub session: Option<TerminalSession>,
+    pub rows: usize,
+    pub cols: usize,
+    pub generation: u64,
+    pub exited: Option<i32>,
+    pub scroll_back: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -219,6 +261,11 @@ pub struct Workbench {
     pub lsp_output: Vec<String>,
     formatting_before_save: bool,
 
+    pub panel_visible: bool,
+    pub panel_tab: PanelTab,
+    pub terminal: Option<TerminalView>,
+    terminal_generation: u64,
+
     pub geom: Geom,
     pub char_w: f32,
     pub char_measured: bool,
@@ -268,6 +315,10 @@ impl Workbench {
             hover: None,
             lsp_output: Vec::new(),
             formatting_before_save: false,
+            panel_visible: false,
+            panel_tab: PanelTab::Output,
+            terminal: None,
+            terminal_generation: 0,
             geom: Geom::default(),
             char_w: DEFAULT_CHAR_W,
             char_measured: false,
@@ -585,6 +636,49 @@ impl Workbench {
             "view.toggle_sidebar" => {
                 self.sidebar_visible = !self.sidebar_visible;
             }
+            "view.toggle_panel" => {
+                if self.panel_visible {
+                    self.panel_visible = false;
+                    if self.focus == FocusArea::Terminal {
+                        self.focus = FocusArea::Editor;
+                    }
+                } else {
+                    self.panel_visible = true;
+                }
+            }
+            "view.problems" => {
+                self.panel_visible = true;
+                self.panel_tab = PanelTab::Problems;
+                if self.focus == FocusArea::Terminal {
+                    self.focus = FocusArea::Editor;
+                }
+            }
+            "view.output" => {
+                self.panel_visible = true;
+                self.panel_tab = PanelTab::Output;
+                if self.focus == FocusArea::Terminal {
+                    self.focus = FocusArea::Editor;
+                }
+            }
+            "terminal.toggle" => {
+                if self.panel_visible && self.panel_tab == PanelTab::Terminal {
+                    self.panel_visible = false;
+                    if self.focus == FocusArea::Terminal {
+                        self.focus = FocusArea::Editor;
+                    }
+                } else {
+                    self.panel_visible = true;
+                    self.panel_tab = PanelTab::Terminal;
+                    self.ensure_terminal(cx);
+                    self.focus = FocusArea::Terminal;
+                }
+            }
+            "terminal.new" => {
+                self.panel_visible = true;
+                self.panel_tab = PanelTab::Terminal;
+                self.restart_terminal(cx);
+                self.focus = FocusArea::Terminal;
+            }
             "view.explorer" => {
                 self.sidebar = SidebarView::Explorer;
                 self.sidebar_visible = true;
@@ -852,6 +946,7 @@ impl Workbench {
             search_focus: self.focus == FocusArea::Search,
             explorer_focus: self.focus == FocusArea::Explorer,
             palette_focus: self.focus == FocusArea::Palette,
+            terminal_focus: self.focus == FocusArea::Terminal,
             ..Default::default()
         }
     }
@@ -941,6 +1036,8 @@ impl Workbench {
             active: self.active,
             sidebar: Some(Self::sidebar_name(self.sidebar).to_string()),
             sidebar_visible: self.sidebar_visible,
+            panel: Some(self.panel_tab.name().to_string()),
+            panel_visible: self.panel_visible,
         }
     }
 
@@ -1007,6 +1104,10 @@ impl Workbench {
             self.sidebar = Self::sidebar_from_name(&sb);
         }
         self.sidebar_visible = state.sidebar_visible;
+        if let Some(panel) = state.panel {
+            self.panel_tab = PanelTab::from_name(&panel);
+        }
+        self.panel_visible = state.panel_visible;
         self.focus = FocusArea::Editor;
     }
 
@@ -1071,11 +1172,12 @@ impl Render for Workbench {
             0.0
         };
         let vp_y = TITLE_H + TAB_H + breadcrumb_h;
+        let panel_h = if self.panel_visible { PANEL_H } else { 0.0 };
         self.geom = Geom {
             vp_x,
             vp_y,
             vp_w: (win_w - vp_x).max(100.0),
-            vp_h: (win_h - vp_y - STATUS_H).max(80.0),
+            vp_h: (win_h - vp_y - STATUS_H - panel_h).max(80.0),
             win_w,
             win_h,
         };
@@ -1149,5 +1251,10 @@ impl Render for Workbench {
 impl Drop for Workbench {
     fn drop(&mut self) {
         self.lsp_shutdown_all();
+        if let Some(view) = &self.terminal {
+            if let Some(session) = &view.session {
+                session.kill();
+            }
+        }
     }
 }

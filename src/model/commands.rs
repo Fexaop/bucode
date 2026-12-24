@@ -214,6 +214,36 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Ctrl+K Ctrl+T"),
     },
     Command {
+        id: "view.toggle_panel",
+        title: "Toggle Panel",
+        group: CommandGroup::View,
+        keybinding: Some("Ctrl+J"),
+    },
+    Command {
+        id: "view.problems",
+        title: "Problems",
+        group: CommandGroup::View,
+        keybinding: Some("Ctrl+Shift+M"),
+    },
+    Command {
+        id: "view.output",
+        title: "Show Output",
+        group: CommandGroup::View,
+        keybinding: None,
+    },
+    Command {
+        id: "terminal.toggle",
+        title: "Toggle Terminal",
+        group: CommandGroup::Terminal,
+        keybinding: Some("Ctrl+`"),
+    },
+    Command {
+        id: "terminal.new",
+        title: "Create New Terminal",
+        group: CommandGroup::Terminal,
+        keybinding: None,
+    },
+    Command {
         id: "help.about",
         title: "About bucode",
         group: CommandGroup::Help,

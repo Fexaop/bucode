@@ -88,6 +88,7 @@ impl Workbench {
             FocusArea::Find => self.find_key(e, window, cx),
             FocusArea::Search => self.search_key(e, window, cx),
             FocusArea::Explorer => self.explorer_key(e, window, cx),
+            FocusArea::Terminal => self.terminal_key(e, window, cx),
             FocusArea::Editor => self.editor_key(e, window, cx),
             _ => {}
         }
@@ -506,7 +507,7 @@ impl Workbench {
 
     pub(crate) fn render_editor_col(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let mut col = div().class("editor-col");
@@ -518,6 +519,9 @@ impl Workbench {
             col = col.child(self.render_viewport(cx));
         } else {
             col = col.child(self.render_welcome(cx));
+        }
+        if self.panel_visible {
+            col = col.child(self.render_panel(window, cx));
         }
         col
     }

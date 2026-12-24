@@ -5,5 +5,6 @@
 
 pub mod lsp;
 pub mod persist;
+pub mod pty;
 
 pub use persist::DebouncedWriter;

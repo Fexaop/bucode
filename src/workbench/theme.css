@@ -1456,3 +1456,223 @@ html, body {
 .sev-2 { background: var(--warning); }
 .sev-3 { background: var(--info); }
 .sev-4 { background: var(--fg-dim); }
+
+
+/* ---- bottom panel ------------------------------------------------------ */
+
+.panel {
+  height: 230px;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  border-top: 1px solid var(--border);
+  min-height: 0;
+}
+
+.panel-header {
+  height: 30px;
+  flex: none;
+  display: flex;
+  flex-direction: row;
+  align-items: stretch;
+  background: var(--bg-alt);
+  border-bottom: 1px solid var(--border);
+  padding: 0 6px;
+}
+
+.panel-tab {
+  height: 30px;
+  display: flex;
+  align-items: center;
+  padding: 0 10px;
+  font-size: 11px;
+  letter-spacing: 0.3px;
+  color: var(--fg-dim);
+  cursor: pointer;
+  border-bottom: 1px solid transparent;
+  white-space: nowrap;
+}
+
+.panel-tab:hover {
+  color: var(--fg);
+}
+
+.panel-tab.active {
+  color: var(--fg-title);
+  border-bottom: 1px solid var(--accent);
+}
+
+.panel-spacer {
+  flex: 1;
+}
+
+.panel-action {
+  height: 30px;
+  padding: 0 8px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  color: var(--fg-dim);
+  cursor: pointer;
+  border-radius: 3px;
+}
+
+.panel-action:hover {
+  background: var(--hover);
+  color: var(--fg);
+}
+
+.panel-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.panel-empty {
+  padding: 14px 18px;
+  font-size: 12px;
+  color: var(--fg-dim);
+}
+
+.problem-row {
+  min-height: 22px;
+  flex: none;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  padding: 0 12px 0 14px;
+  font-size: 12px;
+  color: var(--fg);
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.problem-row:hover {
+  background: var(--hover);
+}
+
+.problem-icon {
+  width: 18px;
+  flex: none;
+  font-size: 12px;
+}
+
+.problem-message {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex: none;
+  max-width: 70%;
+}
+
+.problem-location {
+  margin-left: auto;
+  padding-left: 16px;
+  color: var(--fg-dim);
+  font-size: 11px;
+  flex: none;
+}
+
+.panel-output {
+  padding: 4px 0;
+}
+
+.output-line {
+  flex: none;
+  padding: 0 12px;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 12px;
+  line-height: 17px;
+  color: var(--fg);
+  white-space: pre;
+  overflow: hidden;
+}
+
+.panel-terminal {
+  background: var(--bg);
+  padding: 4px 8px;
+}
+
+.terminal {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  cursor: text;
+}
+
+.term-row {
+  height: 16px;
+  flex: none;
+  white-space: pre;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--fg);
+}
+
+.term-row span {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.term-bold { font-weight: 700; }
+.term-italic { font-style: italic; }
+.term-underline { text-decoration: underline; }
+
+.term-cursor {
+  background: var(--fg);
+  color: var(--bg);
+}
+
+.term-exited {
+  flex: none;
+  padding: 2px 0;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 11px;
+  color: var(--fg-dim);
+}
+
+.term-fg-0 { color: #1f1f1f; }
+.term-fg-1 { color: #cd3131; }
+.term-fg-2 { color: #0dbc79; }
+.term-fg-3 { color: #b8b800; }
+.term-fg-4 { color: #2472c8; }
+.term-fg-5 { color: #bc3fbc; }
+.term-fg-6 { color: #11a8cd; }
+.term-fg-7 { color: #cccccc; }
+.term-fg-8 { color: #767676; }
+.term-fg-9 { color: #f14c4c; }
+.term-fg-10 { color: #23d18b; }
+.term-fg-11 { color: #e5e510; }
+.term-fg-12 { color: #3b8eea; }
+.term-fg-13 { color: #d670d6; }
+.term-fg-14 { color: #29b8db; }
+.term-fg-15 { color: #ffffff; }
+
+.term-bg-0 { background: #1f1f1f; }
+.term-bg-1 { background: #cd3131; }
+.term-bg-2 { background: #0dbc79; }
+.term-bg-3 { background: #b8b800; }
+.term-bg-4 { background: #2472c8; }
+.term-bg-5 { background: #bc3fbc; }
+.term-bg-6 { background: #11a8cd; }
+.term-bg-7 { background: #cccccc; }
+.term-bg-8 { background: #767676; }
+.term-bg-9 { background: #f14c4c; }
+.term-bg-10 { background: #23d18b; }
+.term-bg-11 { background: #e5e510; }
+.term-bg-12 { background: #3b8eea; }
+.term-bg-13 { background: #d670d6; }
+.term-bg-14 { background: #29b8db; }
+.term-bg-15 { background: #ffffff; }
+
+.app.theme-light .term-fg-0 { color: #000000; }
+.app.theme-light .term-fg-7 { color: #3b3b3b; }
+.app.theme-light .term-fg-15 { color: #000000; }
+.app.theme-light .term-fg-8 { color: #6e6e6e; }

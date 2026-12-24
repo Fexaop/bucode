@@ -8,4 +8,5 @@ pub mod rope;
 pub mod session;
 pub mod settings;
 pub mod syntax;
+pub mod terminal;
 pub mod workspace;

@@ -222,7 +222,7 @@ fn quick_open_command_palette_and_sidebar() {
             &wb(&h, cx).overlay,
             Overlay::Palette(s) if s.mode == PaletteMode::Command
         ));
-        type_str(cx, w, "toggle");
+        type_str(cx, w, "toggle side");
         cx.draw(w);
         cx.simulate_key(w, "", "Return");
         cx.draw(w);
@@ -829,6 +829,128 @@ fn lsp_diagnostics_completion_hover_definition_and_formatting() {
         });
         assert!(formatted, "format did not apply; status: {:?}", wb(&h, cx).status_message);
         assert!(!wb(&h, cx).docs[0].doc.text().contains("fmt_me"));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn panel_problems_output_and_terminal_end_to_end() {
+    let dir = temp_dir("panel");
+    let file = dir.join("sample.py");
+    std::fs::write(&file, "x = 1\nthis is ERROR here\nwarnme\n").unwrap();
+    let cfg = temp_config("panel");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_lsp.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.lspServers": {{ "python": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        assert!(pump_until(cx, w, &h, timeout, |wb| {
+            wb.diagnostics_for(&file).len() == 2
+        }));
+        let vp_h_without_panel = wb(&h, cx).geom.vp_h;
+
+        // Ctrl+Shift+M opens the Problems tab.
+        cx.simulate_key_with(w, "", "m", true, true);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.panel_visible);
+            assert_eq!(wb.panel_tab, bucode::workbench::PanelTab::Problems);
+        }
+        assert!(wb(&h, cx).geom.vp_h < vp_h_without_panel);
+        assert!(cx.element_bounds(w, "problem-row-0").is_some());
+        let b = cx.element_bounds(w, "problem-row-0").unwrap();
+        cx.simulate_click(w, b.origin.x + 80.0, b.origin.y + 8.0);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.focus, bucode::workbench::FocusArea::Editor);
+            assert_eq!(wb.docs[0].doc.cursor(), Position::new(1, 8));
+        }
+
+        // Output tab lists the language server log.
+        let b = cx.element_bounds(w, "panel-tab-output").unwrap();
+        cx.simulate_click(w, b.origin.x + 15.0, b.origin.y + 12.0);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.panel_tab, bucode::workbench::PanelTab::Output);
+            assert!(wb.lsp_output.iter().any(|l| l.contains("initialized")));
+        }
+
+        // Ctrl+J closes the panel; viewport gets its height back.
+        cx.simulate_key_with(w, "", "j", true, false);
+        cx.draw(w);
+        assert!(!wb(&h, cx).panel_visible);
+        assert_eq!(wb(&h, cx).geom.vp_h, vp_h_without_panel);
+
+        // Terminal: run an interactive shell command, read its output, type input.
+        h.update(cx, |wb, _, cx| {
+            wb.start_terminal_command(
+                vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "echo READY; IFS= read -r line; echo GOT:$line".into(),
+                ],
+                Some(dir.clone()),
+                cx,
+            );
+        })
+        .unwrap();
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.panel_visible);
+            assert_eq!(wb.panel_tab, bucode::workbench::PanelTab::Terminal);
+            assert_eq!(wb.focus, bucode::workbench::FocusArea::Terminal);
+        }
+        let ready = pump_until(cx, w, &h, timeout, |wb| {
+            wb.terminal
+                .as_ref()
+                .is_some_and(|t| t.model.screen_text().contains("READY"))
+        });
+        assert!(ready, "terminal did not print READY");
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "terminal").is_some());
+        // Type into the terminal (focus is Terminal; plain keys are raw input).
+        type_str(cx, w, "hi there");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let got = pump_until(cx, w, &h, timeout, |wb| {
+            wb.terminal
+                .as_ref()
+                .is_some_and(|t| t.model.screen_text().contains("GOT:hi there"))
+        });
+        assert!(
+            got,
+            "terminal did not echo GOT; screen: {:?}",
+            wb(&h, cx).terminal.as_ref().map(|t| t.model.all_text())
+        );
+        let exited = pump_until(cx, w, &h, timeout, |wb| {
+            wb.terminal.as_ref().is_some_and(|t| t.exited == Some(0))
+        });
+        assert!(exited, "terminal process did not exit");
+
+        // Ctrl+` toggles the panel; a second press brings it back.
+        cx.simulate_key_with(w, "", "`", true, false);
+        cx.draw(w);
+        assert!(!wb(&h, cx).panel_visible);
+        assert_eq!(wb(&h, cx).focus, bucode::workbench::FocusArea::Editor);
+        cx.simulate_key_with(w, "", "`", true, false);
+        cx.draw(w);
+        assert!(wb(&h, cx).panel_visible);
+        assert_eq!(wb(&h, cx).panel_tab, bucode::workbench::PanelTab::Terminal);
     });
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
