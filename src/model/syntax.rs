@@ -33,6 +33,10 @@ pub const MAX_SYNTAX_CHARS: usize = 8_000_000;
 const RESYNC_WINDOW: usize = 128;
 const RESYNC_LINES: usize = 48;
 
+/// Number of recent lines whose token vectors are kept. Scrolling and redraws
+/// reuse them instead of re-running the grammar on every visible line.
+const TOKEN_CACHE_LINES: usize = 512;
+
 static SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(two_face::syntax::extra_newlines);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -282,6 +286,7 @@ pub struct SyntaxHighlighter {
     valid_states: usize,
     last_idx: usize,
     last_tokens: Vec<Token>,
+    token_cache: HashMap<usize, Vec<Token>>,
     kind_cache: HashMap<Scope, Option<TokenKind>>,
     meta_cache: HashMap<Scope, bool>,
 }
@@ -295,6 +300,7 @@ impl SyntaxHighlighter {
             valid_states: 0,
             last_idx: usize::MAX,
             last_tokens: Vec::new(),
+            token_cache: HashMap::new(),
             kind_cache: HashMap::new(),
             meta_cache: HashMap::new(),
         }
@@ -310,6 +316,7 @@ impl SyntaxHighlighter {
         self.valid_states = 0;
         self.last_idx = usize::MAX;
         self.last_tokens.clear();
+        self.token_cache.clear();
         if self.syntax.is_none() || line_count > MAX_SYNTAX_LINES {
             self.states.clear();
             return;
@@ -340,6 +347,7 @@ impl SyntaxHighlighter {
             }
         }
         self.last_idx = usize::MAX;
+        self.token_cache.clear();
     }
 
     /// The line count changed (newlines inserted or removed).
@@ -377,6 +385,24 @@ impl SyntaxHighlighter {
             self.last_idx = usize::MAX;
             return &self.last_tokens;
         }
+        // Reuse a cached token vector when scrolling/redrawing.
+        if let Some(tokens) = self.token_cache.remove(&idx) {
+            if self.last_idx != usize::MAX && !self.last_tokens.is_empty() {
+                self.token_cache.insert(self.last_idx, std::mem::take(&mut self.last_tokens));
+            }
+            self.last_tokens = tokens;
+            self.last_idx = idx;
+            return &self.last_tokens;
+        }
+        if self.last_idx != usize::MAX && !self.last_tokens.is_empty() {
+            let prev = std::mem::take(&mut self.last_tokens);
+            if self.token_cache.len() >= TOKEN_CACHE_LINES {
+                if let Some(key) = self.token_cache.keys().next().copied() {
+                    self.token_cache.remove(&key);
+                }
+            }
+            self.token_cache.insert(self.last_idx, prev);
+        }
         if self.states.len() < line_count + 1 {
             self.states.resize_with(line_count + 1, || None);
         }
@@ -389,6 +415,7 @@ impl SyntaxHighlighter {
             for slot in self.states.iter_mut() {
                 *slot = None;
             }
+            self.token_cache.clear();
             if let Some(fresh) = fresh {
                 if start < self.states.len() {
                     self.states[start] = Some(fresh);

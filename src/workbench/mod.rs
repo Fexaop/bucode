@@ -75,12 +75,46 @@ pub enum FocusArea {
     ScmInput,
 }
 
+#[derive(Clone, Debug)]
+pub struct MinimapBar {
+    pub row: usize,
+    pub width: f32,
+    /// 0 = text, 1 = comment, 2 = keyword.
+    pub kind: u8,
+}
+
+#[derive(Clone, Debug)]
+pub struct MinimapCache {
+    pub version: u64,
+    pub rows: usize,
+    pub bars: Vec<MinimapBar>,
+}
+
 pub struct OpenDoc {
     pub doc: TextDocument,
     pub scroll_x: f32,
     pub scroll_y: f32,
     /// Display name for buffers that have never been saved.
     pub untitled: Option<String>,
+    /// Cached maximum display width over the first 5,000 lines; clamp_scroll
+    /// uses it so each wheel event does O(1) work instead of rescanning lines.
+    pub max_line_cols: usize,
+    /// Cached minimap bars keyed by document version and row count.
+    pub minimap: Option<MinimapCache>,
+}
+
+/// Longest display width among the first 5,000 lines (used for horizontal
+/// scroll clamping without rescanning the document on every scroll event).
+pub fn compute_max_line_cols(doc: &TextDocument) -> usize {
+    let mut max_disp = 0usize;
+    for i in 0..doc.line_count().min(5000) {
+        let line = doc.line(i);
+        let d = display_col(&line, doc.line_len(i));
+        if d > max_disp {
+            max_disp = d;
+        }
+    }
+    max_disp
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -437,11 +471,14 @@ impl Workbench {
         match TextDocument::open(&path) {
             Ok(doc) => {
                 let idx = self.docs.len();
+                let max_line_cols = compute_max_line_cols(&doc);
                 self.docs.push(OpenDoc {
                     doc,
                     scroll_x: 0.0,
                     scroll_y: 0.0,
                     untitled: None,
+                    max_line_cols,
+                    minimap: None,
                 });
                 self.active = Some(idx);
                 self.focus = FocusArea::Editor;
@@ -468,6 +505,8 @@ impl Workbench {
             scroll_x: 0.0,
             scroll_y: 0.0,
             untitled,
+            max_line_cols: 0,
+            minimap: None,
         });
         self.active = Some(self.docs.len() - 1);
         self.focus = FocusArea::Editor;
@@ -939,8 +978,12 @@ impl Workbench {
             }
             open.scroll_y = open.scroll_y.max(0.0);
             let text_w = (vp_w - gutter - TEXT_PAD - 14.0).max(40.0);
-            let disp = display_col(&open.doc.line(cursor.line), cursor.col) as f32;
-            let x = disp * char_w;
+            let disp = display_col(&open.doc.line(cursor.line), cursor.col);
+            let disp_f = disp as f32;
+            if disp > open.max_line_cols {
+                open.max_line_cols = disp;
+            }
+            let x = disp_f * char_w;
             if x < open.scroll_x + 4.0 {
                 open.scroll_x = (x - 24.0).max(0.0);
             } else if x + char_w * 1.5 > open.scroll_x + text_w {
@@ -960,16 +1003,7 @@ impl Workbench {
             let content_h = open.doc.line_count() as f32 * LINE_H + 8.0;
             let max_y = (content_h - vp_h).max(0.0);
             open.scroll_y = open.scroll_y.clamp(0.0, max_y);
-            let mut max_disp = 0usize;
-            // cheap enough for the visible lines; horizontal scroll rarely matters
-            for i in 0..open.doc.line_count().min(5000) {
-                let line = open.doc.line(i);
-                let d = display_col(&line, open.doc.line_len(i));
-                if d > max_disp {
-                    max_disp = d;
-                }
-            }
-            let content_w = max_disp as f32 * char_w + TEXT_PAD * 2.0 + 40.0;
+            let content_w = open.max_line_cols as f32 * char_w + TEXT_PAD * 2.0 + 40.0;
             let visible_w = (vp_w - gutter - 14.0).max(40.0);
             let max_x = (content_w - visible_w).max(0.0);
             open.scroll_x = open.scroll_x.clamp(0.0, max_x);
@@ -1139,12 +1173,17 @@ impl Workbench {
                     root_dir.join(p)
                 };
                 match TextDocument::open(&path) {
-                    Ok(doc) => Some(OpenDoc {
-                        doc,
-                        scroll_x: file.scroll_x,
-                        scroll_y: file.scroll_y,
-                        untitled: None,
-                    }),
+                    Ok(doc) => {
+                        let max_line_cols = compute_max_line_cols(&doc);
+                        Some(OpenDoc {
+                            doc,
+                            scroll_x: file.scroll_x,
+                            scroll_y: file.scroll_y,
+                            untitled: None,
+                            max_line_cols,
+                            minimap: None,
+                        })
+                    }
                     Err(_) => None,
                 }
             } else if let Some(name) = file.untitled {
@@ -1159,11 +1198,14 @@ impl Workbench {
                 {
                     self.untitled_counter = self.untitled_counter.max(num);
                 }
+                let max_line_cols = compute_max_line_cols(&doc);
                 Some(OpenDoc {
                     doc,
                     scroll_x: file.scroll_x,
                     scroll_y: file.scroll_y,
                     untitled: Some(name),
+                    max_line_cols,
+                    minimap: None,
                 })
             } else {
                 None

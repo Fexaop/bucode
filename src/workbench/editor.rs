@@ -767,6 +767,11 @@ impl Workbench {
             ((scroll_y / LINE_H).floor().max(0.0) as usize).min(line_count.saturating_sub(1));
         let visible_rows = (vp_h / LINE_H).ceil() as usize + 2;
         let last = (first + visible_rows).min(line_count.saturating_sub(1));
+        // Fetch each visible line once; selection, diagnostics, highlights and
+        // token rendering all reuse these copies.
+        let visible_text: Vec<String> = (first..=last)
+            .map(|i| self.docs[idx].doc.line(i).into_owned())
+            .collect();
 
         // Find matches for the visible lines and the widget's counter.
         let mut find_by_line: HashMap<usize, Vec<(usize, usize, bool)>> = HashMap::new();
@@ -791,7 +796,11 @@ impl Workbench {
 
         let sel_range = selection.range();
         let text_left = gutter_w + TEXT_PAD - scroll_x;
-        let current_disp = display_col(&self.docs[idx].doc.line(cursor.line), cursor.col);
+        let current_disp = if cursor.line >= first && cursor.line <= last {
+            display_col(&visible_text[cursor.line - first], cursor.col)
+        } else {
+            display_col(&self.docs[idx].doc.line(cursor.line), cursor.col)
+        };
 
         let mut layers: Vec<Div> = Vec::new();
 
@@ -812,7 +821,7 @@ impl Workbench {
         let mut rects: Vec<Div> = Vec::new();
         for i in first..=last {
             let y = i as f32 * LINE_H - scroll_y;
-            let line_str = self.docs[idx].doc.line(i).to_string();
+            let line_str = visible_text[i - first].clone();
             let line_len = line_str.chars().count();
             if let Some((s, e)) = sel_range {
                 if i >= s.line && i <= e.line {
@@ -871,7 +880,7 @@ impl Workbench {
                 continue;
             }
             for li in sl.max(first)..=el.min(last) {
-                let line_str = self.docs[idx].doc.line(li).into_owned();
+                let line_str = visible_text[li - first].clone();
                 let line_len = line_str.chars().count();
                 let sc = if li == sl {
                     char_col_from_utf16(&line_str, diag.range.start.character)
@@ -925,7 +934,7 @@ impl Workbench {
         let mut numbers: Vec<Div> = Vec::new();
         for i in first..=last {
             let y = i as f32 * LINE_H - scroll_y;
-            let line_str = self.docs[idx].doc.line(i).to_string();
+            let line_str = visible_text[i - first].clone();
             let tokens = self.docs[idx].doc.highlight_line(i);
 
             let mut spans: Vec<Div> = Vec::new();
@@ -1356,28 +1365,50 @@ impl Workbench {
 
     fn render_minimap(&mut self, idx: usize, cx: &mut Context<Self>) -> Div {
         let rows = ((self.geom.vp_h / 3.0).floor() as usize).max(1);
-        let line_count = self.docs[idx].doc.line_count();
-        let mut lines: Vec<(usize, f32, bool, bool)> = Vec::new();
-        if line_count > 0 {
-            for r in 0..rows {
-                let li = r * line_count / rows;
-                if li >= line_count {
-                    continue;
+        let version = self.docs[idx].doc.version;
+        let cached = self.docs[idx]
+            .minimap
+            .as_ref()
+            .is_some_and(|c| c.version == version && c.rows == rows);
+        let bars: Vec<super::MinimapBar> = if cached {
+            self.docs[idx].minimap.as_ref().unwrap().bars.clone()
+        } else {
+            let line_count = self.docs[idx].doc.line_count();
+            let mut bars: Vec<super::MinimapBar> = Vec::new();
+            if line_count > 0 {
+                for r in 0..rows {
+                    let li = r * line_count / rows;
+                    if li >= line_count {
+                        continue;
+                    }
+                    let text = self.docs[idx].doc.line(li).into_owned();
+                    let trimmed = text.trim_start();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let width = ((text.chars().count().min(90) as f32) * 0.72).clamp(2.0, 60.0);
+                    let is_comment = trimmed.starts_with("//") || trimmed.starts_with('#');
+                    let is_keyword = !is_comment
+                        && ["fn ", "pub ", "let ", "const ", "struct ", "enum ", "impl ", "use ", "return ", "if ", "class ", "def "]
+                            .iter()
+                            .any(|kw| trimmed.starts_with(kw));
+                    let kind = if is_comment {
+                        1
+                    } else if is_keyword {
+                        2
+                    } else {
+                        0
+                    };
+                    bars.push(super::MinimapBar { row: r, width, kind });
                 }
-                let text = self.docs[idx].doc.line(li).into_owned();
-                let trimmed = text.trim_start();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let width = ((text.chars().count().min(90) as f32) * 0.72).clamp(2.0, 60.0);
-                let is_comment = trimmed.starts_with("//") || trimmed.starts_with('#');
-                let is_keyword = !is_comment
-                    && ["fn ", "pub ", "let ", "const ", "struct ", "enum ", "impl ", "use ", "return ", "if ", "class ", "def "]
-                        .iter()
-                        .any(|kw| trimmed.starts_with(kw));
-                lines.push((r, width, is_comment, is_keyword));
             }
-        }
+            self.docs[idx].minimap = Some(super::MinimapCache {
+                version,
+                rows,
+                bars: bars.clone(),
+            });
+            bars
+        };
         let mut minimap = div()
             .id("minimap")
             .class("minimap")
@@ -1398,19 +1429,17 @@ impl Workbench {
                     cx.notify();
                 }),
             );
-        for (r, width, is_comment, is_keyword) in lines {
-            let class = if is_comment {
-                "minimap-line comment"
-            } else if is_keyword {
-                "minimap-line keyword"
-            } else {
-                "minimap-line"
+        for bar in bars {
+            let class = match bar.kind {
+                1 => "minimap-line comment",
+                2 => "minimap-line keyword",
+                _ => "minimap-line",
             };
             minimap = minimap.child(
                 div()
                     .class(class)
-                    .css("top", format!("{}px", r as f32 * 3.0))
-                    .css("width", format!("{width:.1}px")),
+                    .css("top", format!("{}px", bar.row as f32 * 3.0))
+                    .css("width", format!("{:.1}px", bar.width)),
             );
         }
         minimap
