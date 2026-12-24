@@ -148,6 +148,18 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Ctrl+K Ctrl+J"),
     },
     Command {
+        id: "editor.add_cursor_above",
+        title: "Add Cursor Above",
+        group: CommandGroup::Selection,
+        keybinding: Some("Ctrl+Alt+Up"),
+    },
+    Command {
+        id: "editor.add_cursor_below",
+        title: "Add Cursor Below",
+        group: CommandGroup::Selection,
+        keybinding: Some("Ctrl+Alt+Down"),
+    },
+    Command {
         id: "edit.replace",
         title: "Replace",
         group: CommandGroup::Edit,

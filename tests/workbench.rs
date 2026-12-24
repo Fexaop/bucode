@@ -1552,3 +1552,87 @@ fn folding_hides_ranges_toggles_from_gutter_and_unfolds_on_navigation() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+#[test]
+fn multi_cursor_add_edit_backspace_return_and_escape() {
+    let dir = temp_dir("multicursor");
+    let file = dir.join("m.txt");
+    std::fs::write(&file, "foo\nbar\nbaz\n").unwrap();
+    let cfg = temp_config("multicursor");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.cursor(), Position::new(0, 0));
+        // Add cursors on lines 1 and 2 via the command palette.
+        for _ in 0..2 {
+            cx.simulate_key_with(w, "", "p", true, true);
+            cx.draw(w);
+            type_str(cx, w, "Add Cursor Below");
+            cx.draw(w);
+            cx.simulate_key(w, "", "Return");
+            cx.draw(w);
+        }
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].extra_cursors.len(), 2, "two extra cursors");
+            assert_eq!(wb.docs[0].extra_cursors[0], Position::new(1, 0));
+            assert_eq!(wb.docs[0].extra_cursors[1], Position::new(2, 0));
+        }
+        type_str(cx, w, "XY");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.line(0), "XYfoo");
+            assert_eq!(wb.docs[0].doc.line(1), "XYbar");
+            assert_eq!(wb.docs[0].doc.line(2), "XYbaz");
+            assert_eq!(wb.docs[0].doc.cursor(), Position::new(0, 2));
+            let extras = &wb.docs[0].extra_cursors;
+            assert_eq!(extras.len(), 2);
+            assert!(extras.contains(&Position::new(1, 2)));
+            assert!(extras.contains(&Position::new(2, 2)));
+        }
+        for _ in 0..2 {
+            cx.simulate_key(w, "", "BackSpace");
+            cx.draw(w);
+        }
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.line(0), "foo");
+            assert_eq!(wb.docs[0].doc.line(1), "bar");
+            assert_eq!(wb.docs[0].doc.line(2), "baz");
+            assert_eq!(wb.docs[0].doc.cursor(), Position::new(0, 0));
+        }
+        // Return inserts a newline at every cursor, shifting later results.
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.text(), "\nfoo\n\nbar\n\nbaz\n");
+            assert_eq!(wb.docs[0].doc.cursor(), Position::new(1, 0));
+            let mut extras = wb.docs[0].extra_cursors.clone();
+            extras.sort_by_key(|p| (p.line, p.col));
+            assert_eq!(extras, vec![Position::new(3, 0), Position::new(5, 0)]);
+        }
+        // Arrow movement moves all cursors together one line down.
+        cx.simulate_key(w, "", "Down");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.cursor(), Position::new(2, 0));
+            let mut extras = wb.docs[0].extra_cursors.clone();
+            extras.sort_by_key(|p| (p.line, p.col));
+            assert_eq!(extras, vec![Position::new(4, 0), Position::new(6, 0)]);
+        }
+        // Escape collapses back to the primary cursor.
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        assert!(wb(&h, cx).docs[0].extra_cursors.is_empty());
+        // Alt+Click path (add_extra_cursor_at) adds a point cursor.
+        h.update(cx, |wb, _, _| wb.add_extra_cursor_at(Position::new(0, 0)));
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].extra_cursors, vec![Position::new(0, 0)]);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}

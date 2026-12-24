@@ -714,6 +714,10 @@ html, body {
   background: var(--cursor);
 }
 
+.cursor-extra {
+  opacity: 0.85;
+}
+
 .gutter {
   position: absolute;
   top: 0;

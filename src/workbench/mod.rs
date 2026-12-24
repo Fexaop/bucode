@@ -111,6 +111,9 @@ pub struct OpenDoc {
     fold_ranges_version: Option<u64>,
     /// Starts of range-folded logical lines.
     pub folds: HashSet<usize>,
+    /// Additional cursor positions for multi-cursor editing (the document's
+    /// own cursor/selection is the primary cursor).
+    pub extra_cursors: Vec<Position>,
 }
 
 /// Longest display width among the first 5,000 lines (used for horizontal
@@ -506,6 +509,7 @@ impl Workbench {
                     fold_ranges: Vec::new(),
                     fold_ranges_version: None,
                     folds: HashSet::new(),
+                    extra_cursors: Vec::new(),
                 });
                 self.active = Some(idx);
                 self.focus = FocusArea::Editor;
@@ -539,6 +543,7 @@ impl Workbench {
             fold_ranges: Vec::new(),
             fold_ranges_version: None,
             folds: HashSet::new(),
+            extra_cursors: Vec::new(),
         });
         self.active = Some(self.docs.len() - 1);
         self.focus = FocusArea::Editor;
@@ -837,6 +842,8 @@ impl Workbench {
             "editor.toggle_fold" => self.toggle_fold_at_cursor(),
             "editor.fold_all" => self.fold_all(),
             "editor.unfold_all" => self.unfold_all(),
+            "editor.add_cursor_above" => self.add_cursor_vertical(-1),
+            "editor.add_cursor_below" => self.add_cursor_vertical(1),
             "go.to_line" => self.open_input(InputPurpose::GoToLine, "Go to Line/Column", ""),
             "go.line_start" => self.editor_motion(crate::model::document::Motion::Home, false),
             "go.line_end" => self.editor_motion(crate::model::document::Motion::End, false),
@@ -1134,6 +1141,54 @@ impl Workbench {
         self.refresh_active_wrap();
         self.clamp_scroll();
         self.status_message = Some(format!("Unfolded {removed} region(s)"));
+    }
+
+    /// Add an extra cursor at `pos` (Alt+Click). The primary cursor stays put;
+    /// any primary selection is collapsed so all cursors are insertion points.
+    pub fn add_extra_cursor_at(&mut self, pos: Position) {
+        let Some(open) = self.active_doc_mut() else { return };
+        let primary = open.doc.cursor();
+        open.doc.set_cursor(primary, false);
+        if pos != primary && !open.extra_cursors.contains(&pos) {
+            open.extra_cursors.push(pos);
+        }
+        self.ensure_cursor_visible();
+    }
+
+    /// Add a cursor one line above (`delta < 0`) or below (`delta > 0`) the
+    /// outermost existing cursor, matching its column where possible.
+    pub fn add_cursor_vertical(&mut self, delta: isize) {
+        let Some(open) = self.active_doc_mut() else { return };
+        let primary = open.doc.cursor();
+        open.doc.set_cursor(primary, false);
+        let line_count = open.doc.line_count();
+        let mut cursors: Vec<Position> = vec![primary];
+        for &p in &open.extra_cursors {
+            if p != primary && !cursors.contains(&p) {
+                cursors.push(p);
+            }
+        }
+        let (from_line, new_line) = if delta > 0 {
+            let low = cursors.iter().map(|p| p.line).max().unwrap_or(0);
+            (low, low + 1)
+        } else {
+            let high = cursors.iter().map(|p| p.line).min().unwrap_or(0);
+            (high, high.saturating_sub(1))
+        };
+        if new_line == from_line || new_line >= line_count {
+            return;
+        }
+        let from_pos = cursors
+            .iter()
+            .find(|p| p.line == from_line)
+            .copied()
+            .unwrap_or(primary);
+        let new_line_len = open.doc.line_len(new_line);
+        let pos = Position::new(new_line, from_pos.col.min(new_line_len));
+        if pos != primary && !open.extra_cursors.contains(&pos) {
+            open.extra_cursors.push(pos);
+        }
+        self.ensure_cursor_visible();
     }
 
     /// Number of visible display rows in the active document (wrapped rows
@@ -1450,6 +1505,7 @@ impl Workbench {
                             fold_ranges: Vec::new(),
                             fold_ranges_version: None,
                             folds: HashSet::new(),
+                            extra_cursors: Vec::new(),
                         })
                     }
                     Err(_) => None,
@@ -1479,6 +1535,7 @@ impl Workbench {
                     fold_ranges: Vec::new(),
                     fold_ranges_version: None,
                     folds: HashSet::new(),
+                    extra_cursors: Vec::new(),
                 })
             } else {
                 None

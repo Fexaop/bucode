@@ -8,13 +8,13 @@ use blenderui::prelude::*;
 use std::rc::Rc;
 
 use crate::model::document::{
-    Motion, TAB_WIDTH, byte_of_col, char_col_from_utf16, display_col, expand_tabs,
+    Motion, Position, TAB_WIDTH, byte_of_col, char_col_from_utf16, display_col, expand_tabs,
 };
 use crate::model::keymap::{Chord, Lookup, normalize_key};
 use crate::model::syntax::TokenKind;
 
 use super::sidebar::file_icon;
-use super::{FocusArea, LINE_H, Overlay, SidebarView, TEXT_PAD, Workbench};
+use super::{FocusArea, LINE_H, OpenDoc, Overlay, SidebarView, TEXT_PAD, Workbench};
 
 /// One visible display row (a logical line, or a wrapped segment of it).
 struct RowView {
@@ -49,6 +49,64 @@ fn segment_disp(rv: &RowView, col: usize) -> usize {
         idx += 1;
     }
     disp
+}
+
+/// Shift a recorded cursor position after inserting `text` at `at` (used to
+/// keep multi-cursor results correct while edits are applied bottom-up).
+fn shift_position_insert(pos: &mut Position, at: Position, text: &str) {
+    let nl_count = text.chars().filter(|c| *c == '\n').count();
+    if nl_count == 0 {
+        let len = text.chars().count();
+        if pos.line == at.line && pos.col >= at.col {
+            pos.col += len;
+        }
+    } else if pos.line == at.line && pos.col > at.col {
+        let last_len = text.chars().rev().take_while(|c| *c != '\n').count();
+        let delta = pos.col - at.col;
+        pos.line = at.line + nl_count;
+        pos.col = last_len + delta;
+    } else if pos.line > at.line {
+        pos.line += nl_count;
+    }
+}
+
+/// Shift a recorded cursor position after deleting `[start, end)`.
+fn shift_position_delete(pos: &mut Position, start: Position, end: Position) {
+    if (pos.line, pos.col) < (end.line, end.col) {
+        return;
+    }
+    if pos.line == end.line {
+        pos.line = start.line;
+        pos.col = start.col + (pos.col - end.col);
+    } else if pos.line > end.line {
+        pos.line -= end.line - start.line;
+    }
+}
+
+/// Deduplicate multi-cursor results, restore the primary cursor, and store
+/// the remaining positions as extra cursors.
+fn finish_multi_cursors(
+    open: &mut OpenDoc,
+    mut results: Vec<(Position, bool)>,
+    fallback_primary: Position,
+) {
+    results.sort_by_key(|(p, _)| (p.line, p.col));
+    let mut primary_final = results
+        .iter()
+        .find(|(_, is_primary)| *is_primary)
+        .map(|(p, _)| *p)
+        .unwrap_or(fallback_primary);
+    let mut extras: Vec<Position> = Vec::new();
+    for (p, is_primary) in results {
+        if is_primary {
+            primary_final = p;
+        } else if p != primary_final && !extras.contains(&p) {
+            extras.push(p);
+        }
+    }
+    extras.retain(|p| *p != primary_final);
+    open.doc.set_cursor(primary_final, false);
+    open.extra_cursors = extras;
 }
 
 fn token_class(kind: TokenKind) -> &'static str {
@@ -213,6 +271,166 @@ impl Workbench {
         self.ensure_cursor_visible();
     }
 
+    fn multi_insert_text(&mut self, text: &str) {
+        let Some(open) = self.active_doc_mut() else { return };
+        if open.extra_cursors.is_empty() {
+            if text.chars().count() == 1 {
+                open.doc.type_char(text.chars().next().unwrap());
+            } else {
+                open.doc.insert_text(text);
+            }
+            return;
+        }
+        let primary = open.doc.cursor();
+        open.doc.set_cursor(primary, false);
+        let mut all = vec![primary];
+        for &p in &open.extra_cursors {
+            if p != primary && !all.contains(&p) {
+                all.push(p);
+            }
+        }
+        all.sort_by_key(|p| (p.line, p.col));
+        let mut results: Vec<(Position, bool)> = Vec::with_capacity(all.len());
+        for &pos in all.iter().rev() {
+            open.doc.set_cursor(pos, false);
+            open.doc.insert_text(text);
+            let after = open.doc.cursor();
+            for (r, _) in results.iter_mut() {
+                shift_position_insert(r, pos, text);
+            }
+            results.push((after, pos == primary));
+        }
+        finish_multi_cursors(open, results, primary);
+    }
+
+    fn multi_delete_backward(&mut self) {
+        let Some(open) = self.active_doc_mut() else { return };
+        if open.extra_cursors.is_empty() {
+            open.doc.delete_backward();
+            return;
+        }
+        let primary = open.doc.cursor();
+        open.doc.set_cursor(primary, false);
+        let mut all = vec![primary];
+        for &p in &open.extra_cursors {
+            if p != primary && !all.contains(&p) {
+                all.push(p);
+            }
+        }
+        all.sort_by_key(|p| (p.line, p.col));
+        let mut results: Vec<(Position, bool)> = Vec::with_capacity(all.len());
+        for &pos in all.iter().rev() {
+            open.doc.set_cursor(pos, false);
+            open.doc.delete_backward();
+            let after = open.doc.cursor();
+            if after != pos {
+                for (r, _) in results.iter_mut() {
+                    shift_position_delete(r, after, pos);
+                }
+            }
+            results.push((after, pos == primary));
+        }
+        finish_multi_cursors(open, results, primary);
+    }
+
+    fn multi_delete_forward(&mut self) {
+        let Some(open) = self.active_doc_mut() else { return };
+        if open.extra_cursors.is_empty() {
+            open.doc.delete_forward();
+            return;
+        }
+        let primary = open.doc.cursor();
+        open.doc.set_cursor(primary, false);
+        let mut all = vec![primary];
+        for &p in &open.extra_cursors {
+            if p != primary && !all.contains(&p) {
+                all.push(p);
+            }
+        }
+        all.sort_by_key(|p| (p.line, p.col));
+        let mut results: Vec<(Position, bool)> = Vec::with_capacity(all.len());
+        for &pos in all.iter().rev() {
+            let line_len = open.doc.line_len(pos.line);
+            let line_count = open.doc.line_count();
+            let end = if pos.col < line_len {
+                Position::new(pos.line, pos.col + 1)
+            } else if pos.line + 1 < line_count {
+                Position::new(pos.line + 1, 0)
+            } else {
+                pos
+            };
+            open.doc.set_cursor(pos, false);
+            open.doc.delete_forward();
+            let after = open.doc.cursor();
+            if end != pos {
+                for (r, _) in results.iter_mut() {
+                    shift_position_delete(r, pos, end);
+                }
+            }
+            results.push((after, pos == primary));
+        }
+        finish_multi_cursors(open, results, primary);
+    }
+
+    /// Move all cursors for plain arrow/Home/End keys when extra cursors exist.
+    /// Returns false when there are no extra cursors or the key is not handled.
+    fn multi_move_key(&mut self, key: &str) -> bool {
+        let Some(open) = self.active_doc_mut() else { return false };
+        if open.extra_cursors.is_empty() {
+            return false;
+        }
+        let primary = open.doc.cursor();
+        open.doc.set_cursor(primary, false);
+        let mut all = vec![primary];
+        for &p in &open.extra_cursors {
+            if p != primary && !all.contains(&p) {
+                all.push(p);
+            }
+        }
+        let line_count = open.doc.line_count();
+        let mut results: Vec<(Position, bool)> = Vec::with_capacity(all.len());
+        for pos in all {
+            let mut p = pos;
+            match key {
+                "Left" => {
+                    if p.col > 0 {
+                        p.col -= 1;
+                    } else if p.line > 0 {
+                        p.line -= 1;
+                        p.col = open.doc.line_len(p.line);
+                    }
+                }
+                "Right" => {
+                    let len = open.doc.line_len(p.line);
+                    if p.col < len {
+                        p.col += 1;
+                    } else if p.line + 1 < line_count {
+                        p.line += 1;
+                        p.col = 0;
+                    }
+                }
+                "Up" => {
+                    if p.line > 0 {
+                        p.line -= 1;
+                        p.col = p.col.min(open.doc.line_len(p.line));
+                    }
+                }
+                "Down" => {
+                    if p.line + 1 < line_count {
+                        p.line += 1;
+                        p.col = p.col.min(open.doc.line_len(p.line));
+                    }
+                }
+                "Home" => p.col = 0,
+                "End" => p.col = open.doc.line_len(p.line),
+                _ => return false,
+            }
+            results.push((p, pos == primary));
+        }
+        finish_multi_cursors(open, results, primary);
+        true
+    }
+
     fn editor_key(&mut self, e: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         if self.active.is_none() {
             return;
@@ -222,6 +440,12 @@ impl Workbench {
         let ctrl = mods.control;
         let shift = mods.shift;
         let alt = mods.alt;
+
+        if !ctrl && !alt && !shift && self.multi_move_key(key) {
+            self.ensure_cursor_visible();
+            cx.notify();
+            return;
+        }
 
         if ctrl {
             let lower = key.to_ascii_lowercase();
@@ -281,21 +505,23 @@ impl Workbench {
                 self.editor_motion(Motion::PageDown(n), shift);
             }
             "Return" | "KP_Enter" => {
-                if let Some(open) = self.active_doc_mut() {
+                if self
+                    .active_doc()
+                    .map(|o| !o.extra_cursors.is_empty())
+                    .unwrap_or(false)
+                {
+                    self.multi_insert_text("\n");
+                } else if let Some(open) = self.active_doc_mut() {
                     open.doc.insert_newline();
                 }
                 self.ensure_cursor_visible();
             }
             "BackSpace" => {
-                if let Some(open) = self.active_doc_mut() {
-                    open.doc.delete_backward();
-                }
+                self.multi_delete_backward();
                 self.ensure_cursor_visible();
             }
             "Delete" => {
-                if let Some(open) = self.active_doc_mut() {
-                    open.doc.delete_forward();
-                }
+                self.multi_delete_forward();
                 self.ensure_cursor_visible();
             }
             "Tab" => {
@@ -318,24 +544,17 @@ impl Workbench {
                 if let Some(open) = self.active_doc_mut() {
                     let cursor = open.doc.cursor();
                     open.doc.set_cursor(cursor, false);
+                    open.extra_cursors.clear();
                 }
             }
             "space" => {
-                if let Some(open) = self.active_doc_mut() {
-                    open.doc.insert_text(" ");
-                }
+                self.multi_insert_text(" ");
                 self.ensure_cursor_visible();
             }
             _ => {
                 if let Some(ch) = e.keystroke.key_char.as_deref() {
                     if !ch.is_empty() && ch.chars().all(|c| !c.is_control()) {
-                        if let Some(open) = self.active_doc_mut() {
-                            if ch.chars().count() == 1 {
-                                open.doc.type_char(ch.chars().next().unwrap());
-                            } else {
-                                open.doc.insert_text(ch);
-                            }
-                        }
+                        self.multi_insert_text(ch);
                         self.ensure_cursor_visible();
                     }
                 }
@@ -1163,6 +1382,38 @@ impl Workbench {
             );
         }
 
+        // extra cursors (multi-cursor)
+        for pos in self.docs[idx].extra_cursors.clone() {
+            let row_idx = if let Some(w) = &wrap {
+                match w.row_of_position(pos.line, pos.col) {
+                    Some((r, _)) => r,
+                    None => continue,
+                }
+            } else {
+                pos.line
+            };
+            if row_idx < first_row || row_idx > last_row {
+                continue;
+            }
+            let Some(rv) = rows.get(row_idx - first_row) else {
+                continue;
+            };
+            if rv.row != row_idx {
+                continue;
+            }
+            let dcol = segment_disp(rv, pos.col);
+            let x = gutter_w + TEXT_PAD + dcol as f32 * char_w - scroll_x;
+            let y = row_idx as f32 * LINE_H - scroll_y;
+            layers.push(
+                div()
+                    .class("cursor cursor-extra")
+                    .css("left", format!("{x}px"))
+                    .css("top", format!("{y}px"))
+                    .css("height", format!("{}px", LINE_H - 2.0))
+                    .css("width", "2px"),
+            );
+        }
+
         // gutter (fixed horizontally, scrolls vertically with the text)
         let mut gutter = div()
             .class("gutter")
@@ -1242,7 +1493,14 @@ impl Workbench {
                     this.completion = None;
                     this.hover = None;
                     if let Some(pos) = this.position_from_point(e.position.x.0, e.position.y.0) {
+                        if e.modifiers.alt {
+                            this.add_extra_cursor_at(pos);
+                            this.dragging = false;
+                            cx.notify();
+                            return;
+                        }
                         if let Some(open) = this.active_doc_mut() {
+                            open.extra_cursors.clear();
                             if e.click_count >= 2 {
                                 open.doc.select_word_at(pos);
                             } else if e.modifiers.shift {
