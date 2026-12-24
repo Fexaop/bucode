@@ -101,6 +101,10 @@ pub struct OpenDoc {
     pub max_line_cols: usize,
     /// Cached minimap bars keyed by document version and row count.
     pub minimap: Option<MinimapCache>,
+    /// Cached word-wrap layout (None when wrapping is off or disabled for a
+    /// large file).
+    pub wrap: Option<crate::model::viewmap::WrapLayout>,
+    wrap_key: Option<(u64, usize)>,
 }
 
 /// Longest display width among the first 5,000 lines (used for horizontal
@@ -491,6 +495,8 @@ impl Workbench {
                     untitled: None,
                     max_line_cols,
                     minimap: None,
+                    wrap: None,
+                    wrap_key: None,
                 });
                 self.active = Some(idx);
                 self.focus = FocusArea::Editor;
@@ -519,6 +525,8 @@ impl Workbench {
             untitled,
             max_line_cols: 0,
             minimap: None,
+            wrap: None,
+            wrap_key: None,
         });
         self.active = Some(self.docs.len() - 1);
         self.focus = FocusArea::Editor;
@@ -955,6 +963,66 @@ impl Workbench {
         )
     }
 
+    fn wrap_cols_for_viewport(&self) -> usize {
+        let minimap_w = if self.settings.minimap { 70.0 } else { 0.0 };
+        let available = (self.geom.vp_w - self.gutter_w - TEXT_PAD - 14.0 - minimap_w).max(40.0);
+        ((available / self.char_w).floor() as usize).max(8)
+    }
+
+    /// Rebuild the active document's wrap layout when the document version,
+    /// viewport width, wrap setting, or line count changed.
+    pub fn refresh_active_wrap(&mut self) {
+        let Some(idx) = self.active else { return };
+        let enabled = self.settings.word_wrap
+            && self.docs[idx].doc.line_count() <= crate::model::viewmap::MAX_WRAP_LINES;
+        if !enabled {
+            if self.docs[idx].wrap.is_some() {
+                self.docs[idx].wrap = None;
+                self.docs[idx].wrap_key = None;
+            }
+            return;
+        }
+        let cols = self.wrap_cols_for_viewport();
+        let version = self.docs[idx].doc.version;
+        if self.docs[idx].wrap_key == Some((version, cols)) && self.docs[idx].wrap.is_some() {
+            return;
+        }
+        let layout = crate::model::viewmap::WrapLayout::build(&self.docs[idx].doc, cols);
+        self.docs[idx].wrap = Some(layout);
+        self.docs[idx].wrap_key = Some((version, cols));
+    }
+
+    /// Number of visible display rows in the active document (wrapped rows
+    /// when word wrap is active, otherwise logical lines).
+    pub fn active_row_count(&self) -> usize {
+        let Some(open) = self.active_doc() else {
+            return 0;
+        };
+        if open.wrap_key.is_some() {
+            open.wrap
+                .as_ref()
+                .map(|w| w.row_count())
+                .unwrap_or(open.doc.line_count())
+        } else {
+            open.doc.line_count()
+        }
+    }
+
+    /// Logical line displayed at display row `row`.
+    pub fn line_for_row(&self, row: usize) -> usize {
+        let Some(open) = self.active_doc() else {
+            return 0;
+        };
+        if open.wrap_key.is_some() {
+            if let Some(w) = &open.wrap {
+                if let Some(info) = w.row(row) {
+                    return info.line;
+                }
+            }
+        }
+        row.min(open.doc.line_count().saturating_sub(1))
+    }
+
     /// Pixel position in the active document from window coordinates.
     pub fn position_from_point(
         &self,
@@ -966,23 +1034,39 @@ impl Workbench {
         let open = self.docs.get(idx)?;
         let rel_x = wx - self.geom.vp_x;
         let rel_y = wy - self.geom.vp_y;
-        let raw_line = ((rel_y + open.scroll_y) / LINE_H).floor();
-        let line_count = open.doc.line_count();
-        let line = raw_line.clamp(0.0, (line_count.saturating_sub(1)) as f32) as usize;
+        let raw_row = ((rel_y + open.scroll_y) / LINE_H).floor();
         let text_x = rel_x - (self.gutter_w + TEXT_PAD) + open.scroll_x;
         let target_disp = (text_x / self.char_w).floor().max(0.0) as usize;
+        if let Some(wrap) = &open.wrap {
+            if open.wrap_key.as_ref().map(|k| k.0) == Some(open.doc.version) && wrap.row_count() > 0 {
+                let row = raw_row.clamp(0.0, (wrap.row_count() - 1) as f32) as usize;
+                if let Some(pos) = wrap.position_at(&open.doc, row, target_disp) {
+                    return Some(pos);
+                }
+            }
+        }
+        let line_count = open.doc.line_count();
+        let line = raw_row.clamp(0.0, (line_count.saturating_sub(1)) as f32) as usize;
         let line_str = open.doc.line(line);
         let col = raw_col_for_display(&line_str, target_disp);
         Some(Position::new(line, col))
     }
 
     pub fn ensure_cursor_visible(&mut self) {
+        self.refresh_active_wrap();
         let char_w = self.char_w;
         let gutter = self.gutter_w;
         let (_, _, vp_w, vp_h) = self.editor_viewport();
         if let Some(open) = self.active_doc_mut() {
             let cursor = open.doc.cursor();
-            let y = cursor.line as f32 * LINE_H;
+            let row_idx = open
+                .wrap
+                .as_ref()
+                .and_then(|w| w.row_of_position(cursor.line, cursor.col))
+                .map(|(r, _)| r)
+                .unwrap_or(cursor.line);
+            let wrapped = open.wrap.is_some();
+            let y = row_idx as f32 * LINE_H;
             let vh = vp_h.max(LINE_H);
             if y < open.scroll_y {
                 open.scroll_y = y;
@@ -992,34 +1076,48 @@ impl Workbench {
             open.scroll_y = open.scroll_y.max(0.0);
             let text_w = (vp_w - gutter - TEXT_PAD - 14.0).max(40.0);
             let disp = display_col(&open.doc.line(cursor.line), cursor.col);
-            let disp_f = disp as f32;
             if disp > open.max_line_cols {
                 open.max_line_cols = disp;
             }
-            let x = disp_f * char_w;
-            if x < open.scroll_x + 4.0 {
-                open.scroll_x = (x - 24.0).max(0.0);
-            } else if x + char_w * 1.5 > open.scroll_x + text_w {
-                open.scroll_x = x + char_w * 1.5 - text_w;
+            if wrapped {
+                open.scroll_x = 0.0;
+            } else {
+                let x = disp as f32 * char_w;
+                if x < open.scroll_x + 4.0 {
+                    open.scroll_x = (x - 24.0).max(0.0);
+                } else if x + char_w * 1.5 > open.scroll_x + text_w {
+                    open.scroll_x = x + char_w * 1.5 - text_w;
+                }
+                open.scroll_x = open.scroll_x.max(0.0);
             }
-            open.scroll_x = open.scroll_x.max(0.0);
         }
         self.schedule_session_save();
     }
 
     /// Clamp scroll offsets to the document dimensions.
     pub fn clamp_scroll(&mut self) {
+        self.refresh_active_wrap();
         let (_, _, vp_w, vp_h) = self.editor_viewport();
         let char_w = self.char_w;
         let gutter = self.gutter_w;
         if let Some(open) = self.active_doc_mut() {
-            let content_h = open.doc.line_count() as f32 * LINE_H + 8.0;
+            let row_count = open
+                .wrap
+                .as_ref()
+                .map(|w| w.row_count())
+                .unwrap_or_else(|| open.doc.line_count());
+            let wrapped = open.wrap.is_some();
+            let content_h = row_count as f32 * LINE_H + 8.0;
             let max_y = (content_h - vp_h).max(0.0);
             open.scroll_y = open.scroll_y.clamp(0.0, max_y);
-            let content_w = open.max_line_cols as f32 * char_w + TEXT_PAD * 2.0 + 40.0;
-            let visible_w = (vp_w - gutter - 14.0).max(40.0);
-            let max_x = (content_w - visible_w).max(0.0);
-            open.scroll_x = open.scroll_x.clamp(0.0, max_x);
+            if wrapped {
+                open.scroll_x = 0.0;
+            } else {
+                let content_w = open.max_line_cols as f32 * char_w + TEXT_PAD * 2.0 + 40.0;
+                let visible_w = (vp_w - gutter - 14.0).max(40.0);
+                let max_x = (content_w - visible_w).max(0.0);
+                open.scroll_x = open.scroll_x.clamp(0.0, max_x);
+            }
         }
     }
 
@@ -1195,6 +1293,8 @@ impl Workbench {
                             untitled: None,
                             max_line_cols,
                             minimap: None,
+                            wrap: None,
+                            wrap_key: None,
                         })
                     }
                     Err(_) => None,
@@ -1219,6 +1319,8 @@ impl Workbench {
                     untitled: Some(name),
                     max_line_cols,
                     minimap: None,
+                    wrap: None,
+                    wrap_key: None,
                 })
             } else {
                 None
@@ -1545,7 +1647,12 @@ impl Render for Workbench {
             .map(|i| self.docs[i].doc.line_count().to_string().len())
             .unwrap_or(2)
             .max(2);
-        self.gutter_w = (digits as f32 * self.char_w + 26.0).max(52.0);
+        self.gutter_w = if self.settings.line_numbers {
+            (digits as f32 * self.char_w + 26.0).max(52.0)
+        } else {
+            12.0
+        };
+        self.refresh_active_wrap();
 
         let mut main = div().class("main").child(self.render_activity(cx));
         if self.sidebar_visible {

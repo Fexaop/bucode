@@ -5,12 +5,49 @@ use std::collections::HashMap;
 
 use blenderui::prelude::*;
 
-use crate::model::document::{Motion, char_col_from_utf16, display_col, expand_tabs};
+use std::rc::Rc;
+
+use crate::model::document::{
+    Motion, TAB_WIDTH, byte_of_col, char_col_from_utf16, display_col, expand_tabs,
+};
 use crate::model::keymap::{Chord, Lookup, normalize_key};
 use crate::model::syntax::TokenKind;
 
 use super::sidebar::file_icon;
 use super::{FocusArea, LINE_H, Overlay, SidebarView, TEXT_PAD, Workbench};
+
+/// One visible display row (a logical line, or a wrapped segment of it).
+struct RowView {
+    row: usize,
+    line: usize,
+    start_col: usize,
+    end_col: usize,
+    first_seg: bool,
+    line_len: usize,
+    text: Rc<String>,
+}
+
+/// Display column of raw column `col` measured from the start of the row
+/// segment (tabs expand from the segment start, matching wrap layout).
+fn segment_disp(rv: &RowView, col: usize) -> usize {
+    let target = col.clamp(rv.start_col, rv.end_col);
+    let mut disp = 0usize;
+    let mut idx = 0usize;
+    for ch in rv.text.chars() {
+        if idx >= target {
+            break;
+        }
+        if idx >= rv.start_col {
+            if ch == '\t' {
+                disp += TAB_WIDTH - (disp % TAB_WIDTH);
+            } else {
+                disp += 1;
+            }
+        }
+        idx += 1;
+    }
+    disp
+}
 
 fn token_class(kind: TokenKind) -> &'static str {
     match kind {
@@ -736,12 +773,14 @@ impl Workbench {
     // ---- viewport ---------------------------------------------------------
 
     pub(crate) fn render_viewport(&mut self, cx: &mut Context<Self>) -> Div {
+        self.refresh_active_wrap();
         let idx = self.active.unwrap();
         let char_w = self.char_w;
         let gutter_w = self.gutter_w;
         let vp_w = self.geom.vp_w;
         let vp_h = self.geom.vp_h;
         let show_cursor = matches!(self.focus, FocusArea::Editor | FocusArea::Find);
+        let line_numbers = self.settings.line_numbers;
 
         let find_open = self.find.open;
         let find_focus = self.focus == FocusArea::Find;
@@ -752,7 +791,7 @@ impl Workbench {
         let find_replace = self.find.replace.clone();
         let find_replace_focus = self.find.focus_replace && find_focus;
 
-        // Snapshot what the layout needs, then compute tokens/find hits.
+        // Snapshot what the layout needs, then compute rows/tokens/find hits.
         let (line_count, scroll_x, scroll_y, cursor, selection) = {
             let open = &self.docs[idx];
             (
@@ -763,15 +802,46 @@ impl Workbench {
                 open.doc.selection,
             )
         };
-        let first =
-            ((scroll_y / LINE_H).floor().max(0.0) as usize).min(line_count.saturating_sub(1));
+        // The wrap layout is moved out for the frame so the document can be
+        // borrowed mutably for syntax highlighting while row data is read.
+        let wrap = self.docs[idx].wrap.take();
+        let row_count = wrap.as_ref().map(|w| w.row_count()).unwrap_or(line_count);
+        let first_row =
+            ((scroll_y / LINE_H).floor().max(0.0) as usize).min(row_count.saturating_sub(1));
         let visible_rows = (vp_h / LINE_H).ceil() as usize + 2;
-        let last = (first + visible_rows).min(line_count.saturating_sub(1));
-        // Fetch each visible line once; selection, diagnostics, highlights and
-        // token rendering all reuse these copies.
-        let visible_text: Vec<String> = (first..=last)
-            .map(|i| self.docs[idx].doc.line(i).into_owned())
-            .collect();
+        let last_row = (first_row + visible_rows).min(row_count.saturating_sub(1));
+
+        let mut rows: Vec<RowView> = Vec::with_capacity(last_row - first_row + 1);
+        let mut line_cache: HashMap<usize, Rc<String>> = HashMap::new();
+        let mut len_cache: HashMap<usize, usize> = HashMap::new();
+        for r in first_row..=last_row {
+            let (line, start_col, end_col, first_seg) = if let Some(w) = &wrap {
+                match w.row(r) {
+                    Some(info) => (info.line, info.start_col, info.end_col, info.first),
+                    None => continue,
+                }
+            } else {
+                (r, 0, self.docs[idx].doc.line_len(r), true)
+            };
+            let text = line_cache
+                .entry(line)
+                .or_insert_with(|| Rc::new(self.docs[idx].doc.line(line).into_owned()))
+                .clone();
+            let line_len = *len_cache
+                .entry(line)
+                .or_insert_with(|| text.chars().count());
+            rows.push(RowView {
+                row: r,
+                line,
+                start_col,
+                end_col,
+                first_seg,
+                line_len,
+                text,
+            });
+        }
+        let first_line = rows.first().map(|r| r.line).unwrap_or(0);
+        let last_line = rows.last().map(|r| r.line).unwrap_or(0);
 
         // Find matches for the visible lines and the widget's counter.
         let mut find_by_line: HashMap<usize, Vec<(usize, usize, bool)>> = HashMap::new();
@@ -783,7 +853,7 @@ impl Workbench {
             if find_count > 0 {
                 find_current = find_index.min(find_count - 1);
                 for (mi, m) in matches.iter().enumerate() {
-                    if m.start.line >= first && m.start.line <= last {
+                    if m.start.line >= first_line && m.start.line <= last_line {
                         find_by_line.entry(m.start.line).or_default().push((
                             m.start.col,
                             m.end.col,
@@ -796,41 +866,56 @@ impl Workbench {
 
         let sel_range = selection.range();
         let text_left = gutter_w + TEXT_PAD - scroll_x;
-        let current_disp = if cursor.line >= first && cursor.line <= last {
-            display_col(&visible_text[cursor.line - first], cursor.col)
+        let current_row = if let Some(w) = &wrap {
+            w.row_of_position(cursor.line, cursor.col)
+                .map(|(r, _)| r)
+                .unwrap_or(cursor.line)
         } else {
-            display_col(&self.docs[idx].doc.line(cursor.line), cursor.col)
+            cursor.line
         };
+        let cursor_disp = rows
+            .get(current_row.saturating_sub(first_row))
+            .filter(|rv| rv.row == current_row)
+            .map(|rv| segment_disp(rv, cursor.col))
+            .unwrap_or_else(|| display_col(&self.docs[idx].doc.line(cursor.line), cursor.col));
 
         let mut layers: Vec<Div> = Vec::new();
 
-        // current line highlight
-        if show_cursor && cursor.line >= first && cursor.line <= last {
-            let y = cursor.line as f32 * LINE_H - scroll_y;
-            layers.push(
-                div()
-                    .class("current-line")
-                    .css("left", format!("{}px", gutter_w))
-                    .css("top", format!("{y}px"))
-                    .css("width", format!("{}px", (vp_w - gutter_w - 14.0).max(10.0)))
-                    .css("height", format!("{LINE_H}px")),
-            );
+        // current line highlight (all visible rows of the cursor's logical line)
+        if show_cursor {
+            for rv in &rows {
+                if rv.line == cursor.line {
+                    let y = rv.row as f32 * LINE_H - scroll_y;
+                    layers.push(
+                        div()
+                            .class("current-line")
+                            .css("left", format!("{}px", gutter_w))
+                            .css("top", format!("{y}px"))
+                            .css("width", format!("{}px", (vp_w - gutter_w - 14.0).max(10.0)))
+                            .css("height", format!("{LINE_H}px")),
+                    );
+                }
+            }
         }
 
         // selection and find highlight rectangles (under the text)
         let mut rects: Vec<Div> = Vec::new();
-        for i in first..=last {
-            let y = i as f32 * LINE_H - scroll_y;
-            let line_str = visible_text[i - first].clone();
-            let line_len = line_str.chars().count();
+        for rv in &rows {
+            let y = rv.row as f32 * LINE_H - scroll_y;
             if let Some((s, e)) = sel_range {
-                if i >= s.line && i <= e.line {
-                    let sc = if i == s.line { s.col } else { 0 };
-                    let ec = if i == e.line { e.col } else { line_len };
-                    let empty_full = line_len == 0 && i < e.line;
+                if rv.line >= s.line && rv.line <= e.line {
+                    let sc_raw = if rv.line == s.line { s.col } else { 0 };
+                    let ec_raw = if rv.line == e.line {
+                        e.col
+                    } else {
+                        rv.line_len
+                    };
+                    let sc = sc_raw.max(rv.start_col);
+                    let ec = ec_raw.min(rv.end_col);
+                    let empty_full = rv.line_len == 0 && rv.line < e.line;
                     if ec > sc || empty_full {
-                        let d0 = display_col(&line_str, sc);
-                        let d1 = display_col(&line_str, ec);
+                        let d0 = segment_disp(rv, sc);
+                        let d1 = segment_disp(rv, ec);
                         let x = gutter_w + TEXT_PAD + d0 as f32 * char_w - scroll_x;
                         let w = ((d1.saturating_sub(d0)) as f32 * char_w).max(4.0);
                         rects.push(
@@ -844,10 +929,15 @@ impl Workbench {
                     }
                 }
             }
-            if let Some(hits) = find_by_line.get(&i) {
-                for (sc, ec, is_current) in hits {
-                    let d0 = display_col(&line_str, *sc);
-                    let d1 = display_col(&line_str, *ec).max(d0 + 1);
+            if let Some(hits) = find_by_line.get(&rv.line) {
+                for (sc0, ec0, is_current) in hits {
+                    if *ec0 <= rv.start_col || *sc0 >= rv.end_col {
+                        continue;
+                    }
+                    let sc = (*sc0).max(rv.start_col);
+                    let ec = (*ec0).min(rv.end_col);
+                    let d0 = segment_disp(rv, sc);
+                    let d1 = segment_disp(rv, ec).max(d0 + 1);
                     let x = gutter_w + TEXT_PAD + d0 as f32 * char_w - scroll_x;
                     let w = (d1 - d0) as f32 * char_w;
                     let class = if *is_current {
@@ -876,29 +966,46 @@ impl Workbench {
         for diag in &diag_list {
             let sl = diag.range.start.line as usize;
             let el = diag.range.end.line as usize;
-            if el < first || sl > last {
+            if el < first_line || sl > last_line {
                 continue;
             }
-            for li in sl.max(first)..=el.min(last) {
-                let line_str = visible_text[li - first].clone();
-                let line_len = line_str.chars().count();
-                let sc = if li == sl {
-                    char_col_from_utf16(&line_str, diag.range.start.character)
+            for rv in &rows {
+                if rv.line < sl || rv.line > el {
+                    continue;
+                }
+                let sc_raw = if rv.line == sl {
+                    char_col_from_utf16(&rv.text, diag.range.start.character)
                 } else {
                     0
                 };
-                let ec = if li == el {
-                    char_col_from_utf16(&line_str, diag.range.end.character)
+                let ec_raw = if rv.line == el {
+                    char_col_from_utf16(&rv.text, diag.range.end.character)
                 } else {
-                    line_len
+                    rv.line_len
                 };
-                let sc = sc.min(line_len);
-                let ec = ec.max(sc + 1).min(line_len.max(sc + 1));
-                let d0 = display_col(&line_str, sc);
-                let d1 = display_col(&line_str, ec).max(d0 + 1);
+                let is_point = ec_raw <= sc_raw;
+                if is_point {
+                    if sc_raw < rv.start_col || sc_raw > rv.end_col {
+                        continue;
+                    }
+                } else if ec_raw <= rv.start_col || sc_raw >= rv.end_col {
+                    continue;
+                }
+                let sc = sc_raw.max(rv.start_col);
+                let ec = if is_point {
+                    sc
+                } else {
+                    ec_raw.min(rv.end_col)
+                };
+                let d0 = segment_disp(rv, sc);
+                let d1 = if is_point {
+                    d0 + 1
+                } else {
+                    segment_disp(rv, ec).max(d0 + 1)
+                };
                 let x = gutter_w + TEXT_PAD + d0 as f32 * char_w - scroll_x;
                 let w = (d1 - d0) as f32 * char_w;
-                let y = li as f32 * LINE_H - scroll_y;
+                let y = rv.row as f32 * LINE_H - scroll_y;
                 rects.push(
                     div()
                         .class(format!("squiggle sev-{}", diag.severity_code()))
@@ -910,35 +1017,51 @@ impl Workbench {
         }
         if let Some((open_pos, close_pos)) = self.docs[idx].doc.matching_bracket() {
             for (bi, pos) in [open_pos, close_pos].iter().enumerate() {
-                if pos.line >= first && pos.line <= last {
-                    let line_str = self.docs[idx].doc.line(pos.line).into_owned();
-                    let dcol = display_col(&line_str, pos.col);
-                    let x = gutter_w + TEXT_PAD + dcol as f32 * char_w - scroll_x;
-                    let y = pos.line as f32 * LINE_H - scroll_y;
-                    rects.push(
-                        div()
-                            .id(format!("bracket-match-{bi}"))
-                            .class("bracket-match")
-                            .css("left", format!("{x}px"))
-                            .css("top", format!("{y}px"))
-                            .css("width", format!("{char_w}px"))
-                            .css("height", format!("{}px", LINE_H - 2.0)),
-                    );
+                let mapped = if let Some(w) = &wrap {
+                    w.row_of_position(pos.line, pos.col)
+                        .map(|(r, _)| (r, pos.col))
+                } else {
+                    Some((pos.line, pos.col))
+                };
+                let Some((row_idx, col)) = mapped else {
+                    continue;
+                };
+                if row_idx < first_row || row_idx > last_row {
+                    continue;
                 }
+                let Some(rv) = rows.get(row_idx - first_row) else {
+                    continue;
+                };
+                if rv.row != row_idx {
+                    continue;
+                }
+                let dcol = segment_disp(rv, col);
+                let x = gutter_w + TEXT_PAD + dcol as f32 * char_w - scroll_x;
+                let y = row_idx as f32 * LINE_H - scroll_y;
+                rects.push(
+                    div()
+                        .id(format!("bracket-match-{bi}"))
+                        .class("bracket-match")
+                        .css("left", format!("{x}px"))
+                        .css("top", format!("{y}px"))
+                        .css("width", format!("{char_w}px"))
+                        .css("height", format!("{}px", LINE_H - 2.0)),
+                );
             }
         }
         layers.extend(rects);
 
-        // visible lines: tokens become colored spans
+        // visible rows: tokens become colored spans
         let mut line_els: Vec<Div> = Vec::new();
         let mut numbers: Vec<Div> = Vec::new();
-        for i in first..=last {
-            let y = i as f32 * LINE_H - scroll_y;
-            let line_str = visible_text[i - first].clone();
-            let tokens = self.docs[idx].doc.highlight_line(i);
+        for rv in &rows {
+            let y = rv.row as f32 * LINE_H - scroll_y;
+            let tokens = self.docs[idx].doc.highlight_line(rv.line);
+            let start_byte = byte_of_col(&rv.text, rv.start_col);
+            let end_byte = byte_of_col(&rv.text, rv.end_col);
 
             let mut spans: Vec<Div> = Vec::new();
-            let mut pos = 0usize;
+            let mut pos = start_byte;
             let mut disp = 0usize;
             let emit =
                 |text: &str, kind: Option<TokenKind>, spans: &mut Vec<Div>, disp: &mut usize| {
@@ -954,21 +1077,26 @@ impl Workbench {
                     });
                 };
             for tok in &tokens {
-                if tok.start > pos && tok.start <= line_str.len() {
-                    emit(&line_str[pos..tok.start], None, &mut spans, &mut disp);
+                let ts = tok.start.max(start_byte).min(end_byte);
+                let te = tok.end.min(end_byte).max(ts);
+                if te <= ts {
+                    continue;
                 }
-                let s = tok.start.max(pos).min(line_str.len());
-                let e = tok.end.min(line_str.len());
-                if e > s {
-                    emit(&line_str[s..e], Some(tok.kind), &mut spans, &mut disp);
-                    pos = e;
+                if ts > pos {
+                    emit(&rv.text[pos..ts], None, &mut spans, &mut disp);
+                    pos = ts;
+                }
+                if te > pos {
+                    emit(&rv.text[pos..te], Some(tok.kind), &mut spans, &mut disp);
+                    pos = te;
                 }
             }
-            if pos < line_str.len() {
-                emit(&line_str[pos..], None, &mut spans, &mut disp);
+            if pos < end_byte {
+                emit(&rv.text[pos..end_byte], None, &mut spans, &mut disp);
             }
 
             let mut line_el = div()
+                .id(format!("code-row-{}", rv.row))
                 .class("code-line code")
                 .css("top", format!("{y}px"))
                 .css("left", format!("{text_left}px"));
@@ -977,25 +1105,27 @@ impl Workbench {
             }
             line_els.push(line_el);
 
-            let num_class = if i == cursor.line && show_cursor {
-                "line-number current"
-            } else {
-                "line-number"
-            };
-            numbers.push(
-                div()
-                    .class(num_class)
-                    .css("top", format!("{y}px"))
-                    .css("width", format!("{gutter_w}px"))
-                    .child(format!("{}", i + 1)),
-            );
+            if line_numbers && rv.first_seg {
+                let num_class = if rv.line == cursor.line && show_cursor {
+                    "line-number current"
+                } else {
+                    "line-number"
+                };
+                numbers.push(
+                    div()
+                        .class(num_class)
+                        .css("top", format!("{y}px"))
+                        .css("width", format!("{gutter_w}px"))
+                        .child(format!("{}", rv.line + 1)),
+                );
+            }
         }
         layers.extend(line_els);
 
         // cursor
-        if show_cursor && cursor.line >= first && cursor.line <= last {
-            let y = cursor.line as f32 * LINE_H - scroll_y;
-            let x = gutter_w + TEXT_PAD + current_disp as f32 * char_w - scroll_x;
+        if show_cursor && current_row >= first_row && current_row <= last_row {
+            let y = current_row as f32 * LINE_H - scroll_y;
+            let x = gutter_w + TEXT_PAD + cursor_disp as f32 * char_w - scroll_x;
             layers.push(
                 div()
                     .class("cursor")
@@ -1013,10 +1143,14 @@ impl Workbench {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                    this.refresh_active_wrap();
                     let rel_y = e.position.y.0 - this.geom.vp_y;
+                    let scroll_y = this.active_doc().map(|o| o.scroll_y).unwrap_or(0.0);
+                    let row_count = this.active_row_count().max(1);
+                    let row = ((rel_y + scroll_y) / LINE_H).floor().max(0.0) as usize;
+                    let row = row.min(row_count.saturating_sub(1));
+                    let line = this.line_for_row(row);
                     if let Some(open) = this.active_doc_mut() {
-                        let line = ((rel_y + open.scroll_y) / LINE_H).floor().max(0.0) as usize;
-                        let line = line.min(open.doc.line_count().saturating_sub(1));
                         open.doc.select_line_at(line);
                     }
                     this.focus = FocusArea::Editor;
@@ -1029,20 +1163,18 @@ impl Workbench {
         }
 
         // vertical scrollbar
-        let content_h = line_count as f32 * LINE_H + 8.0;
+        let content_h = row_count as f32 * LINE_H + 8.0;
         let mut scrollbar = div().class("scrollbar-track").on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                this.refresh_active_wrap();
                 let rel_y = (e.position.y.0 - this.geom.vp_y).clamp(0.0, this.geom.vp_h);
                 let frac = if this.geom.vp_h > 1.0 {
                     rel_y / this.geom.vp_h
                 } else {
                     0.0
                 };
-                let content_h = this
-                    .active_doc()
-                    .map(|o| o.doc.line_count() as f32 * LINE_H + 8.0)
-                    .unwrap_or(0.0);
+                let content_h = this.active_row_count() as f32 * LINE_H + 8.0;
                 let max_y = (content_h - this.geom.vp_h).max(0.0);
                 if let Some(open) = this.active_doc_mut() {
                     open.scroll_y = frac * max_y;
@@ -1142,6 +1274,8 @@ impl Workbench {
         for layer in layers {
             viewport = viewport.child(layer);
         }
+        // Put the wrap layout back after the frame's layer building.
+        self.docs[idx].wrap = wrap;
         if self.settings.minimap {
             let minimap = self.render_minimap(idx, cx);
             viewport = viewport.child(minimap);
@@ -1417,11 +1551,16 @@ impl Workbench {
                 cx.listener(|this, e: &MouseDownEvent, _, cx| {
                     let rel_y = (e.position.y.0 - this.geom.vp_y).clamp(0.0, this.geom.vp_h.max(1.0));
                     let frac = rel_y / this.geom.vp_h.max(1.0);
+                    this.refresh_active_wrap();
+                    let line_count = this.active_doc().map(|o| o.doc.line_count()).unwrap_or(0);
+                    let line = ((frac * line_count as f32).floor() as usize)
+                        .min(line_count.saturating_sub(1));
+                    let row = this
+                        .active_doc()
+                        .and_then(|o| o.wrap.as_ref().map(|w| w.row_for_line_start(line)))
+                        .unwrap_or(line);
                     if let Some(open) = this.active_doc_mut() {
-                        let line_count = open.doc.line_count();
-                        let line = ((frac * line_count as f32).floor() as usize)
-                            .min(line_count.saturating_sub(1));
-                        open.scroll_y = line as f32 * LINE_H;
+                        open.scroll_y = row as f32 * LINE_H;
                     }
                     this.clamp_scroll();
                     this.focus = FocusArea::Editor;

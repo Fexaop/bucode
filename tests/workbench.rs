@@ -1371,3 +1371,94 @@ fn autosave_after_delay_and_on_focus_change() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+#[test]
+fn word_wrap_renders_segments_and_maps_clicks() {
+    let dir = temp_dir("wrap");
+    let long: String = (0..220).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
+    let file = dir.join("wrap.txt");
+    std::fs::write(&file, format!("{long}\nsecond\n")).unwrap();
+    let cfg = temp_config("wrap");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        r#"{ "editor.wordWrap": "on" }"#,
+    )
+    .unwrap();
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.settings.word_wrap);
+            let wrap = wb.docs[0].wrap.as_ref().expect("wrap layout built");
+            let rows0 = wrap.rows_for_line(0);
+            assert!(rows0.len() >= 2, "long line should wrap: rows {:?}", rows0);
+            assert_eq!(wrap.rows_for_line(1).len(), 1);
+            assert_eq!(wb.docs[0].doc.line_count(), 3);
+        }
+        cx.draw(w);
+        let rows0 = wb(&h, cx).docs[0]
+            .wrap
+            .as_ref()
+            .unwrap()
+            .rows_for_line(0)
+            .len();
+        let b0 = cx.element_bounds(w, "code-row-0").expect("first wrapped row");
+        let b1 = cx.element_bounds(w, "code-row-1").expect("second wrapped row");
+        assert!(b1.origin.y > b0.origin.y, "second segment is below the first");
+        let b_line1 = cx
+            .element_bounds(w, &format!("code-row-{rows0}"))
+            .expect("logical line 1 row");
+        assert!(
+            b_line1.origin.y >= b1.origin.y + LINE_H * 0.5,
+            "logical line 1 is pushed down by wrapped rows"
+        );
+        // Click near the left of the second wrapped segment.
+        let second_start_col = wb(&h, cx).docs[0]
+            .wrap
+            .as_ref()
+            .unwrap()
+            .row(1)
+            .unwrap()
+            .start_col;
+        cx.simulate_click(w, b1.origin.x + 2.0, b1.origin.y + 8.0);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let cur = wb.docs[0].doc.cursor();
+            assert_eq!(cur.line, 0, "click on wrapped row stays on logical line 0");
+            assert!(
+                cur.col >= second_start_col && cur.col < second_start_col + 6,
+                "col {} near segment start {}",
+                cur.col,
+                second_start_col
+            );
+        }
+        // Click on the first segment's start → column near 0.
+        cx.simulate_click(w, b0.origin.x + 2.0, b0.origin.y + 8.0);
+        cx.draw(w);
+        {
+            let cur = wb(&h, cx).docs[0].doc.cursor();
+            assert_eq!(cur.line, 0);
+            assert!(cur.col <= 2, "col {}", cur.col);
+        }
+        // Clicking the pushed-down logical line 1 maps to line 1.
+        cx.simulate_click(w, b_line1.origin.x + 2.0, b_line1.origin.y + 8.0);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.cursor().line, 1);
+        // Typing on a wrapped row edits the logical line, not a new line.
+        cx.simulate_click(w, b1.origin.x + 2.0, b1.origin.y + 8.0);
+        cx.draw(w);
+        type_str(cx, w, "Z");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.line_count(), 3);
+            assert_eq!(wb.docs[0].doc.line_len(0), 221);
+            assert_eq!(wb.docs[0].doc.line(1), "second");
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
