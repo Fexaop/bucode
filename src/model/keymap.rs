@@ -214,6 +214,7 @@ fn default_bindings() -> Vec<Keybinding> {
         // view commands are global.
         let when = if cmd.id.starts_with("edit.undo")
             || cmd.id.starts_with("edit.redo")
+            || cmd.id.starts_with("editor.")
             || cmd.id == "edit.cut"
             || cmd.id == "edit.copy"
             || cmd.id == "edit.paste"
@@ -221,6 +222,7 @@ fn default_bindings() -> Vec<Keybinding> {
             || cmd.id == "selection.select_all"
             || cmd.id == "go.line_start"
             || cmd.id == "go.line_end"
+            || cmd.id == "go.definition"
         {
             Some("editorTextFocus".to_string())
         } else if cmd.id == "edit.find" || cmd.id == "edit.replace" {

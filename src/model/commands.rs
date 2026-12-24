@@ -112,6 +112,24 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Ctrl+F"),
     },
     Command {
+        id: "editor.completion",
+        title: "Trigger Suggest",
+        group: CommandGroup::Edit,
+        keybinding: Some("Ctrl+Space"),
+    },
+    Command {
+        id: "editor.hover",
+        title: "Show Hover",
+        group: CommandGroup::Edit,
+        keybinding: Some("Ctrl+K Ctrl+I"),
+    },
+    Command {
+        id: "editor.format",
+        title: "Format Document",
+        group: CommandGroup::Edit,
+        keybinding: Some("Shift+Alt+F"),
+    },
+    Command {
         id: "edit.toggle_comment",
         title: "Toggle Line Comment",
         group: CommandGroup::Edit,
@@ -152,6 +170,12 @@ pub const COMMANDS: &[Command] = &[
         title: "Show Search",
         group: CommandGroup::View,
         keybinding: Some("Ctrl+Shift+F"),
+    },
+    Command {
+        id: "go.definition",
+        title: "Go to Definition",
+        group: CommandGroup::Go,
+        keybinding: Some("F12"),
     },
     Command {
         id: "go.to_line",

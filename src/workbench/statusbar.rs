@@ -33,6 +33,15 @@ impl Workbench {
         }
 
         let mut right = div().class("status-right");
+        let (errors, warnings) = self.workspace_diagnostic_counts();
+        if errors > 0 || warnings > 0 {
+            right = right.child(
+                div()
+                    .id("status-diagnostics")
+                    .class("status-item")
+                    .child(format!("⊗ {errors}  ⚠ {warnings}")),
+            );
+        }
         if let Some(open) = self.active_doc() {
             let cursor = open.doc.cursor();
             right = right.child(

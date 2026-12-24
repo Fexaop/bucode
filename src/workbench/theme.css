@@ -42,6 +42,9 @@ html, body {
   --scrollbar: rgba(121, 121, 121, 0.4);
   --scrollbar-hover: rgba(160, 160, 160, 0.6);
   --shadow: rgba(0, 0, 0, 0.5);
+  --error: #f14c4c;
+  --warning: #cca700;
+  --info: #3794ff;
   --badge-fg: #1f1f1f;
   --tk-comment: #6a9955;
   --tk-keyword: #569cd6;
@@ -1255,6 +1258,9 @@ html, body {
   --scrollbar: rgba(100, 100, 100, 0.4);
   --scrollbar-hover: rgba(100, 100, 100, 0.7);
   --shadow: rgba(0, 0, 0, 0.2);
+  --error: #e51400;
+  --warning: #bf8803;
+  --info: #1a85ff;
   --tk-comment: #008000;
   --tk-keyword: #0000ff;
   --tk-control: #af00db;
@@ -1302,6 +1308,9 @@ html, body {
   --match: #9cdcfe;
   --match-active: #ffffff;
   --find-current-border: #f38518;
+  --error: #f48771;
+  --warning: #cca700;
+  --info: #3794ff;
   --tk-comment: #7ca668;
   --tk-keyword: #569cd6;
   --tk-control: #d670d6;
@@ -1322,3 +1331,128 @@ html, body {
   --tk-emphasis: #ffffff;
   --tk-plain: #ffffff;
 }
+
+
+/* ---- LSP UI: completion, hover, diagnostics ---------------------------- */
+
+.completion-popup {
+  position: absolute;
+  width: 360px;
+  background: var(--popup-bg);
+  border: 1px solid var(--popup-border);
+  border-radius: 4px;
+  box-shadow: 0 2px 8px var(--shadow);
+  padding: 4px 0;
+  display: flex;
+  flex-direction: column;
+  z-index: 30;
+}
+
+.completion-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.completion-row {
+  height: 22px;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  padding: 0 10px;
+  font-size: 13px;
+  color: var(--fg);
+  white-space: nowrap;
+  overflow: hidden;
+  cursor: pointer;
+}
+
+.completion-row.active {
+  background: var(--active-bg);
+  color: var(--active-fg);
+}
+
+.completion-kind {
+  width: 68px;
+  flex: none;
+  font-size: 11px;
+  color: var(--fg-dim);
+  overflow: hidden;
+}
+
+.completion-row.active .completion-kind {
+  color: var(--active-fg);
+}
+
+.completion-label {
+  flex: none;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 12px;
+}
+
+.completion-detail {
+  margin-left: auto;
+  padding-left: 12px;
+  font-size: 11px;
+  color: var(--fg-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.completion-row.active .completion-detail {
+  color: var(--active-fg);
+}
+
+.completion-empty {
+  padding: 6px 10px;
+  font-size: 12px;
+  color: var(--fg-dim);
+}
+
+.completion-doc {
+  border-top: 1px solid var(--border);
+  padding: 5px 10px;
+  font-size: 11px;
+  color: var(--fg-dim);
+  max-height: 52px;
+  overflow: hidden;
+}
+
+.hover-popup {
+  position: absolute;
+  width: 440px;
+  background: var(--popup-bg);
+  border: 1px solid var(--popup-border);
+  border-radius: 4px;
+  box-shadow: 0 2px 8px var(--shadow);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  z-index: 30;
+}
+
+.hover-text {
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--fg);
+  white-space: pre-wrap;
+}
+
+.hover-code {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--tk-plain);
+  background: rgba(127, 127, 127, 0.12);
+  white-space: pre-wrap;
+  padding: 0 3px;
+}
+
+.squiggle {
+  position: absolute;
+  height: 2px;
+}
+
+.sev-1 { background: var(--error); }
+.sev-2 { background: var(--warning); }
+.sev-3 { background: var(--info); }
+.sev-4 { background: var(--fg-dim); }

@@ -3,6 +3,7 @@
 //! extension host. Everything here is UI-free and communicates back through
 //! callbacks or `blenderui`'s `UiSender`.
 
+pub mod lsp;
 pub mod persist;
 
 pub use persist::DebouncedWriter;

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use blenderui::prelude::*;
 
-use crate::model::document::{Motion, display_col, expand_tabs};
+use crate::model::document::{Motion, char_col_from_utf16, display_col, expand_tabs};
 use crate::model::keymap::{Chord, Lookup, normalize_key};
 use crate::model::syntax::TokenKind;
 
@@ -69,6 +69,17 @@ impl Workbench {
             self.menu = None;
         }
 
+        if self.hover.is_some() {
+            if e.keystroke.key == "Escape" {
+                self.hover = None;
+                cx.notify();
+                return;
+            }
+            self.hover = None;
+        }
+        if self.completion.is_some() && self.completion_key(e, cx) {
+            return;
+        }
         if self.try_keymap(e, window, cx) {
             return;
         }
@@ -757,6 +768,48 @@ impl Workbench {
                 }
             }
         }
+        let diag_list = self
+            .docs[idx]
+            .doc
+            .path
+            .clone()
+            .map(|p| self.diagnostics_for(&p))
+            .unwrap_or_default();
+        for diag in &diag_list {
+            let sl = diag.range.start.line as usize;
+            let el = diag.range.end.line as usize;
+            if el < first || sl > last {
+                continue;
+            }
+            for li in sl.max(first)..=el.min(last) {
+                let line_str = self.docs[idx].doc.line(li).into_owned();
+                let line_len = line_str.chars().count();
+                let sc = if li == sl {
+                    char_col_from_utf16(&line_str, diag.range.start.character)
+                } else {
+                    0
+                };
+                let ec = if li == el {
+                    char_col_from_utf16(&line_str, diag.range.end.character)
+                } else {
+                    line_len
+                };
+                let sc = sc.min(line_len);
+                let ec = ec.max(sc + 1).min(line_len.max(sc + 1));
+                let d0 = display_col(&line_str, sc);
+                let d1 = display_col(&line_str, ec).max(d0 + 1);
+                let x = gutter_w + TEXT_PAD + d0 as f32 * char_w - scroll_x;
+                let w = (d1 - d0) as f32 * char_w;
+                let y = li as f32 * LINE_H - scroll_y;
+                rects.push(
+                    div()
+                        .class(format!("squiggle sev-{}", diag.severity_code()))
+                        .css("left", format!("{x}px"))
+                        .css("top", format!("{}px", y + LINE_H - 3.0))
+                        .css("width", format!("{w}px")),
+                );
+            }
+        }
         layers.extend(rects);
 
         // visible lines: tokens become colored spans
@@ -903,6 +956,8 @@ impl Workbench {
                 MouseButton::Left,
                 cx.listener(|this, e: &MouseDownEvent, _, cx| {
                     this.focus = FocusArea::Editor;
+                    this.completion = None;
+                    this.hover = None;
                     if let Some(pos) = this.position_from_point(e.position.x.0, e.position.y.0) {
                         if let Some(open) = this.active_doc_mut() {
                             if e.click_count >= 2 {
@@ -1092,6 +1147,12 @@ impl Workbench {
                         ),
                 );
             viewport = viewport.child(widget);
+        }
+        if let Some(popup) = self.render_completion_popup(cx) {
+            viewport = viewport.child(popup);
+        }
+        if let Some(popup) = self.render_hover_popup(cx) {
+            viewport = viewport.child(popup);
         }
 
         viewport

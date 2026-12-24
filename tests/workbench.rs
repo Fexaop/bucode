@@ -672,3 +672,164 @@ fn session_restores_tabs_untitled_cursor_and_sidebar() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+fn pump_until(
+    cx: &mut App,
+    w: WindowId,
+    h: &WindowHandle<Workbench>,
+    timeout: std::time::Duration,
+    cond: impl Fn(&Workbench) -> bool,
+) -> bool {
+    let start = std::time::Instant::now();
+    loop {
+        cx.run_pending();
+        cx.draw(w);
+        if cond(wb(h, cx)) {
+            return true;
+        }
+        if start.elapsed() > timeout {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+}
+
+#[test]
+fn lsp_diagnostics_completion_hover_definition_and_formatting() {
+    let dir = temp_dir("lsp");
+    let file = dir.join("sample.py");
+    std::fs::write(&file, "x = 1\nthis is ERROR here\nwarnme\n").unwrap();
+    let cfg = temp_config("lsp");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_lsp.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.lspServers": {{ "python": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        assert_eq!(wb(&h, cx).docs[0].doc.language, bucode::model::syntax::Language::Python);
+
+        // Server starts on first render, opens the doc, publishes diagnostics.
+        let got_diags = pump_until(cx, w, &h, timeout, |wb| {
+            wb.diagnostics_for(&file).len() == 2
+        });
+        assert!(got_diags, "diagnostics did not arrive; status: {:?}", wb(&h, cx).status_message);
+        {
+            let wb = wb(&h, cx);
+            let diags = wb.diagnostics_for(&file);
+            assert!(diags[0].is_error());
+            assert!(diags[1].is_warning());
+            assert_eq!(wb.workspace_diagnostic_counts(), (1, 1));
+            assert!(wb.lsp_clients.keys().any(|l| *l == bucode::model::syntax::Language::Python));
+        }
+        cx.draw(w);
+        // Status bar exposes the counts.
+        assert!(cx.element_bounds(w, "status-diagnostics").is_some());
+
+        // Incremental didChange reaches the mock server: edit line 0, hover it.
+        type_str(cx, w, "TOP ");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.line(0), "TOP x = 1");
+        // Give didChange a beat to be processed, then request hover.
+        cx.run_pending();
+        cx.draw(w);
+        cx.simulate_key_with(w, "", "k", true, false);
+        cx.draw(w);
+        cx.simulate_key_with(w, "", "i", true, false);
+        cx.draw(w);
+        let got_hover = pump_until(cx, w, &h, timeout, |wb| wb.hover.is_some());
+        assert!(got_hover, "hover did not arrive; status: {:?}", wb(&h, cx).status_message);
+        {
+            let wb = wb(&h, cx);
+            let hover = wb.hover.as_ref().unwrap();
+            assert!(hover.text.contains("TOP x = 1"), "hover: {}", hover.text);
+        }
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "hover-popup").is_some());
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        assert!(wb(&h, cx).hover.is_none());
+
+        // Completion: move to end of line 0, trigger, type a filter, pick second item.
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 9), false);
+        })
+        .unwrap();
+        cx.draw(w);
+        cx.simulate_key_with(w, " ", "space", true, false);
+        cx.draw(w);
+        let got_completion = pump_until(cx, w, &h, timeout, |wb| wb.completion.is_some());
+        assert!(got_completion, "completion did not arrive; status: {:?}", wb(&h, cx).status_message);
+        {
+            let wb = wb(&h, cx);
+            let c = wb.completion.as_ref().unwrap();
+            assert!(c.items.len() >= 3);
+            assert_eq!(c.filtered.len(), c.items.len());
+        }
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "completion-popup").is_some());
+        type_str(cx, w, "alpha");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let c = wb.completion.as_ref().unwrap();
+            assert_eq!(c.filtered.len(), 2, "filtered: {:?}", c.filtered);
+            assert_eq!(c.selected, 0);
+        }
+        cx.simulate_key(w, "", "Down");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).completion.as_ref().unwrap().selected, 1);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        assert!(wb(&h, cx).completion.is_none());
+        // "1" at the end of line 0 was the word being replaced.
+        assert_eq!(wb(&h, cx).docs[0].doc.line(0), "TOP x = alpha_var");
+
+        // Definition: F12 on line 1 jumps to line 0 col 0.
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(1, 0), false);
+            wb.ensure_cursor_visible();
+        })
+        .unwrap();
+        cx.draw(w);
+        cx.simulate_key(w, "", "F12");
+        cx.draw(w);
+        let jumped = pump_until(cx, w, &h, timeout, |wb| {
+            wb.docs[0].doc.cursor() == Position::new(0, 0)
+        });
+        assert!(jumped, "definition did not jump; status: {:?}", wb(&h, cx).status_message);
+
+        // Formatting through the command palette replaces fmt_me with FORMATTED.
+        h.update(cx, |wb, _, _| {
+            let doc = &mut wb.docs[0].doc;
+            let end = doc.cursor();
+            doc.set_cursor(Position::new(doc.line_count() - 1, doc.line_len(doc.line_count() - 1)), false);
+            doc.insert_text("\nfmt_me");
+            doc.set_cursor(end, false);
+        })
+        .unwrap();
+        cx.draw(w);
+        cx.simulate_key_with(w, "", "p", true, true);
+        cx.draw(w);
+        type_str(cx, w, "format document");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let formatted = pump_until(cx, w, &h, timeout, |wb| {
+            wb.docs[0].doc.text().contains("FORMATTED")
+        });
+        assert!(formatted, "format did not apply; status: {:?}", wb(&h, cx).status_message);
+        assert!(!wb(&h, cx).docs[0].doc.text().contains("fmt_me"));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}

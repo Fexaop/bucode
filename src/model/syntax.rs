@@ -27,7 +27,7 @@ pub const MAX_SYNTAX_CHARS: usize = 8_000_000;
 
 static SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(two_face::syntax::extra_newlines);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Language {
     Rust,
     Python,
@@ -152,6 +152,35 @@ impl Language {
             Language::Swift => "SW",
             Language::Xml => "XML",
             Language::Plain => "",
+        }
+    }
+
+    /// LSP language identifier (what `textDocument/didOpen` sends).
+    pub fn lsp_id(self) -> Option<&'static str> {
+        match self {
+            Language::Rust => Some("rust"),
+            Language::Python => Some("python"),
+            Language::JavaScript => Some("javascript"),
+            Language::TypeScript => Some("typescript"),
+            Language::Json => Some("json"),
+            Language::Toml => Some("toml"),
+            Language::Yaml => Some("yaml"),
+            Language::Markdown => Some("markdown"),
+            Language::C => Some("c"),
+            Language::Cpp => Some("cpp"),
+            Language::Go => Some("go"),
+            Language::Java => Some("java"),
+            Language::Html => Some("html"),
+            Language::Css => Some("css"),
+            Language::Shell => Some("shellscript"),
+            Language::Ruby => Some("ruby"),
+            Language::Php => Some("php"),
+            Language::Sql => Some("sql"),
+            Language::Lua => Some("lua"),
+            Language::CSharp => Some("csharp"),
+            Language::Swift => Some("swift"),
+            Language::Xml => Some("xml"),
+            Language::Plain => None,
         }
     }
 

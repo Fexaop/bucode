@@ -6,11 +6,13 @@
 //! UI-free under `crate::model`.
 
 mod editor;
+mod lsp;
 mod overlay;
 mod sidebar;
 mod statusbar;
 mod titlebar;
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use blenderui::prelude::*;
@@ -25,6 +27,7 @@ use crate::model::settings::{
 use crate::model::syntax::Language;
 use crate::model::workspace::{SearchHit, Workspace};
 use crate::services::DebouncedWriter;
+use crate::services::lsp::{CompletionItem, Diagnostic, LspClient};
 
 const CSS: &str = include_str!("theme.css");
 
@@ -129,6 +132,26 @@ pub enum Overlay {
     Confirm(ConfirmState),
 }
 
+#[derive(Clone, Debug)]
+pub struct CompletionState {
+    pub items: Vec<CompletionItem>,
+    /// Indices into `items` that match `query`, in server order.
+    pub filtered: Vec<usize>,
+    pub selected: usize,
+    pub query: String,
+    /// Start of the identifier being completed (replaced on accept).
+    pub prefix_start: Position,
+    pub pos: Position,
+    pub path: PathBuf,
+}
+
+#[derive(Clone, Debug)]
+pub struct HoverState {
+    pub text: String,
+    pub pos: Position,
+    pub path: PathBuf,
+}
+
 #[derive(Debug, Default)]
 pub struct FindState {
     pub open: bool,
@@ -187,6 +210,15 @@ pub struct Workbench {
     session_dirty: bool,
     session_saver: DebouncedWriter,
 
+    pub lsp_clients: HashMap<Language, LspClient>,
+    lsp_spawning: HashSet<Language>,
+    lsp_failed: HashSet<Language>,
+    pub diagnostics: HashMap<PathBuf, Vec<Diagnostic>>,
+    pub completion: Option<CompletionState>,
+    pub hover: Option<HoverState>,
+    pub lsp_output: Vec<String>,
+    formatting_before_save: bool,
+
     pub geom: Geom,
     pub char_w: f32,
     pub char_measured: bool,
@@ -228,6 +260,14 @@ impl Workbench {
             pending_chords: Vec::new(),
             session_dirty: false,
             session_saver: DebouncedWriter::new(),
+            lsp_clients: HashMap::new(),
+            lsp_spawning: HashSet::new(),
+            lsp_failed: HashSet::new(),
+            diagnostics: HashMap::new(),
+            completion: None,
+            hover: None,
+            lsp_output: Vec::new(),
+            formatting_before_save: false,
             geom: Geom::default(),
             char_w: DEFAULT_CHAR_W,
             char_measured: false,
@@ -345,6 +385,12 @@ impl Workbench {
         if idx >= self.docs.len() {
             return;
         }
+        if let Some(open) = self.docs.get(idx) {
+            if let Some(path) = open.doc.path.clone() {
+                let lang = open.doc.language;
+                self.lsp_did_close(&path, lang);
+            }
+        }
         self.docs.remove(idx);
         self.active = match self.active {
             None => None,
@@ -385,7 +431,7 @@ impl Workbench {
 
     fn save_active(&mut self) {
         let Some(idx) = self.active else { return };
-        let Some(path) = self.docs[idx].doc.path.clone() else {
+        if self.docs[idx].doc.path.is_none() {
             let suggested = self
                 .workspace
                 .root
@@ -394,13 +440,32 @@ impl Workbench {
                 .unwrap_or_else(|| "untitled.txt".to_string());
             self.open_input(InputPurpose::SaveAs, "Save As", &suggested);
             return;
+        }
+        self.save_doc(idx);
+    }
+
+    fn save_doc(&mut self, idx: usize) {
+        let Some(path) = self.docs.get(idx).and_then(|o| o.doc.path.clone()) else {
+            return;
         };
-        let _ = path;
+        if self.settings.format_on_save && !self.formatting_before_save {
+            let lang = self.docs[idx].doc.language;
+            if self
+                .lsp_clients
+                .get(&lang)
+                .is_some_and(|c| c.is_initialized())
+            {
+                self.formatting_before_save = true;
+                self.lsp_request_formatting_for(idx, path, true);
+                return;
+            }
+        }
         match self.docs[idx].doc.save() {
             Ok(()) => {
                 self.status_message = Some(format!("Saved {}", self.docs[idx].doc.name()));
                 if let Some(saved) = self.docs[idx].doc.path.clone() {
                     self.on_saved_path(&saved);
+                    self.lsp_did_save(&saved);
                 }
                 self.schedule_session_save();
             }
@@ -452,8 +517,19 @@ impl Workbench {
                 }
             }
             "file.close_all" => {
+                let open_docs: Vec<(PathBuf, Language)> = self
+                    .docs
+                    .iter()
+                    .filter_map(|o| o.doc.path.clone().map(|p| (p, o.doc.language)))
+                    .collect();
+                for (path, lang) in open_docs {
+                    self.lsp_did_close(&path, lang);
+                }
                 self.docs.clear();
                 self.active = None;
+                self.completion = None;
+                self.hover = None;
+                self.schedule_session_save();
             }
             "edit.undo" => {
                 if let Some(open) = self.active_doc_mut() {
@@ -518,6 +594,10 @@ impl Workbench {
                 self.sidebar_visible = true;
                 self.focus = FocusArea::Search;
             }
+            "go.definition" => self.lsp_goto_definition(cx),
+            "editor.completion" => self.lsp_trigger_completion(cx),
+            "editor.hover" => self.lsp_request_hover(cx),
+            "editor.format" => self.lsp_format_document(cx),
             "go.to_line" => self.open_input(InputPurpose::GoToLine, "Go to Line/Column", ""),
             "go.line_start" => self.editor_motion(crate::model::document::Motion::Home, false),
             "go.line_end" => self.editor_motion(crate::model::document::Motion::End, false),
@@ -580,6 +660,7 @@ impl Workbench {
                     return;
                 }
                 let path = expand_home(&value);
+                self.lsp_shutdown_all();
                 match self.workspace.open(path.clone()) {
                     Ok(()) => {
                         self.sidebar = SidebarView::Explorer;
@@ -777,6 +858,7 @@ impl Workbench {
 
     /// Reload settings and keybindings from disk.
     pub fn reload_config(&mut self) {
+        self.lsp_shutdown_all();
         let (settings, mut warnings) =
             Settings::load(&self.config_dir, self.workspace.root.as_deref());
         let mut keymap = Keymap::with_defaults();
@@ -979,6 +1061,8 @@ impl Render for Workbench {
         let win_w = vs.width.0.max(320.0);
         let win_h = vs.height.0.max(240.0);
         self.flush_session_if_dirty();
+        self.lsp_sync_changes();
+        self.ensure_lsp_services(cx);
         let sidebar_w = if self.sidebar_visible { SIDEBAR_W } else { 0.0 };
         let vp_x = ACTIVITY_W + sidebar_w;
         let breadcrumb_h = if self.settings.breadcrumbs {
@@ -1059,5 +1143,11 @@ impl Render for Workbench {
             root = root.child(layer);
         }
         root
+    }
+}
+
+impl Drop for Workbench {
+    fn drop(&mut self) {
+        self.lsp_shutdown_all();
     }
 }

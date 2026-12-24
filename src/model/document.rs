@@ -74,6 +74,11 @@ impl Selection {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DocumentChange {
     pub start: Position,
+    /// End of the replaced range in the document before this change.
+    pub end: Position,
+    /// UTF-16 columns (what LSP positions count) of start and end before the change.
+    pub start_utf16: u32,
+    pub end_utf16: u32,
     pub removed: String,
     pub inserted: String,
 }
@@ -159,6 +164,25 @@ pub fn byte_of_col(line: &str, col: usize) -> usize {
 pub fn col_of_byte(line: &str, byte: usize) -> usize {
     let byte = byte.min(line.len());
     line[..byte].chars().count()
+}
+
+/// UTF-16 code units before character column `col` (LSP column units).
+pub fn utf16_col(line: &str, col: usize) -> u32 {
+    line.chars().take(col).map(|c| c.len_utf16() as u32).sum()
+}
+
+/// Character column for a UTF-16 column (LSP -> editor columns).
+pub fn char_col_from_utf16(line: &str, utf16: u32) -> usize {
+    let mut units = 0u32;
+    let mut chars = 0usize;
+    for ch in line.chars() {
+        if units >= utf16 {
+            break;
+        }
+        units += ch.len_utf16() as u32;
+        chars += 1;
+    }
+    chars
 }
 
 /// Display column of a character column, expanding tabs to the next tab stop.
@@ -737,12 +761,23 @@ impl TextDocument {
         let end_col = end.col.min(self.line_len(el));
         let s_off = self.rope.line_start(sl) + start_col;
         let e_off = self.rope.line_start(el) + end_col;
+        let start_utf16 = {
+            let line = self.rope.line(sl);
+            utf16_col(&line, start_col)
+        };
+        let end_utf16 = {
+            let line = self.rope.line(el);
+            utf16_col(&line, end_col)
+        };
         let old_text = self.rope.slice(s_off, e_off);
         self.rope.replace(s_off, e_off, text);
         self.version = self.version.wrapping_add(1);
         self.syntax.on_lines_changed(self.rope.line_count(), sl);
         self.changes.push(DocumentChange {
             start: Position::new(sl, start_col),
+            end: Position::new(el, end_col),
+            start_utf16,
+            end_utf16,
             removed: old_text.clone(),
             inserted: text.to_string(),
         });
@@ -1709,6 +1744,9 @@ mod tests {
         let changes = d.take_changes();
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].start, Position::new(0, 6));
+        assert_eq!(changes[0].end, Position::new(0, 11));
+        assert_eq!(changes[0].start_utf16, 6);
+        assert_eq!(changes[0].end_utf16, 11);
         assert_eq!(changes[0].removed, "world");
         assert_eq!(changes[0].inserted, "there");
         assert!(d.take_changes().is_empty());
@@ -1754,6 +1792,27 @@ mod tests {
         let big = "a\n".repeat(160_000);
         let d = TextDocument::from_text(Some(PathBuf::from("big.rs")), &big);
         assert!(!d.syntax_enabled());
+    }
+
+    #[test]
+    fn utf16_conversions_handle_astral_characters() {
+        // "a😀b": char cols 0..4, UTF-16 units 0,1,3,4.
+        let line = "a😀b";
+        assert_eq!(utf16_col(line, 0), 0);
+        assert_eq!(utf16_col(line, 1), 1);
+        assert_eq!(utf16_col(line, 2), 3);
+        assert_eq!(utf16_col(line, 3), 4);
+        assert_eq!(char_col_from_utf16(line, 0), 0);
+        assert_eq!(char_col_from_utf16(line, 1), 1);
+        assert_eq!(char_col_from_utf16(line, 3), 2);
+        assert_eq!(char_col_from_utf16(line, 4), 3);
+        let mut d = doc("a😀b");
+        d.set_cursor(Position::new(0, 2), false);
+        d.insert_text("X");
+        let ch = d.take_changes();
+        assert_eq!(ch[0].start_utf16, 3);
+        assert_eq!(ch[0].end_utf16, 3);
+        assert!(d.text() == "a😀Xb");
     }
 
     #[test]
