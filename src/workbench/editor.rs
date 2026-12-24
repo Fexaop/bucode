@@ -994,7 +994,6 @@ impl Workbench {
     // ---- viewport ---------------------------------------------------------
 
     pub(crate) fn render_viewport(&mut self, cx: &mut Context<Self>) -> Div {
-        self.refresh_active_wrap();
         let idx = self.active.unwrap();
         let char_w = self.char_w;
         let gutter_w = self.gutter_w;
@@ -1049,7 +1048,9 @@ impl Workbench {
                     None => continue,
                 }
             } else {
-                (r, 0, self.docs[idx].doc.line_len(r), true, false, false)
+                // Unwrapped fast path: the line end column is the char count
+                // of the fetched line; avoid a separate rope line_len scan.
+                (r, 0, usize::MAX, true, false, false)
             };
             let text = line_cache
                 .entry(line)
@@ -1058,6 +1059,7 @@ impl Workbench {
             let line_len = *len_cache
                 .entry(line)
                 .or_insert_with(|| text.chars().count());
+            let end_col = if end_col == usize::MAX { line_len } else { end_col };
             rows.push(RowView {
                 row: r,
                 line,
@@ -1287,8 +1289,16 @@ impl Workbench {
         for rv in &rows {
             let y = rv.row as f32 * LINE_H - scroll_y;
             let tokens = self.docs[idx].doc.highlight_line(rv.line);
-            let start_byte = byte_of_col(&rv.text, rv.start_col);
-            let end_byte = byte_of_col(&rv.text, rv.end_col);
+            let start_byte = if rv.start_col == 0 {
+                0
+            } else {
+                byte_of_col(&rv.text, rv.start_col)
+            };
+            let end_byte = if rv.end_col == rv.line_len {
+                rv.text.len()
+            } else {
+                byte_of_col(&rv.text, rv.end_col)
+            };
 
             let mut spans: Vec<Div> = Vec::new();
             let mut pos = start_byte;
@@ -1325,11 +1335,21 @@ impl Workbench {
                 emit(&rv.text[pos..end_byte], None, &mut spans, &mut disp);
             }
 
-            let mut line_el = div()
-                .id(format!("code-row-{}", rv.row))
-                .class("code-line code")
-                .css("top", format!("{y}px"))
-                .css("left", format!("{text_left}px"));
+            // Row ids are only needed for wrap/fold tests and debugging;
+            // skipping them on the unwrapped fast path keeps per-frame BUI
+            // element bookkeeping minimal for large files.
+            let mut line_el = if wrap.is_some() {
+                div()
+                    .id(format!("code-row-{}", rv.row))
+                    .class("code-line code")
+                    .css("top", format!("{y}px"))
+                    .css("left", format!("{text_left}px"))
+            } else {
+                div()
+                    .class("code-line code")
+                    .css("top", format!("{y}px"))
+                    .css("left", format!("{text_left}px"))
+            };
             for s in spans {
                 line_el = line_el.child(s);
             }

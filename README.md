@@ -12,55 +12,126 @@ one native process, real widgets, no webview.
 
 ## Status
 
-This is the first milestone: a working native workbench and code editor.
-It is **not** yet a 1:1 VS Code port — there is no extension host, terminal,
-debugger or language server yet. See [Roadmap](#roadmap-toward-rscode).
+**bucode 0.2.0** is a heavy native workbench: rope-backed documents with
+TextMate highlighting, an LSP client, a PTY terminal, git source control, a
+file watcher, async workspace search, a bottom panel, and a Bun extension host
+that runs folders of VS Code-style extensions.
 
-### What works
+It is still not a 1:1 VS Code port — there is no debugger/DAP, the extension
+host implements a focused subset of the `vscode` API, and there is no
+marketplace. See [Roadmap and gaps](#roadmap-and-gaps).
+
+## What works
+
+### Workbench
 
 - **Native window** with a client-side title bar: app icon, working menus
-  (File, Edit, Selection, View, Go, Help), command-centre title and
-  minimize / maximize / close buttons (`WindowDecorations::Client`).
-- **Explorer**: lazily loaded folder tree (directories first, ignored folders
-  such as `.git`, `node_modules`, `target`), file-type badges, expand/collapse,
-  click to open, reveal-on-open.
-- **Search panel** (`Ctrl+Shift+F`): workspace text search with grouped results;
-  click a hit to open the file at that line.
-- **Editor area**
-  - Tabs with active indicator, dirty dot, close button, close confirmation
-    (Save / Don't Save / Cancel).
-  - Breadcrumbs, line numbers, current-line highlight, solid cursor, selection
-    highlight, find-match highlights.
-  - **Syntax highlighting** for Rust, Python, JavaScript, TypeScript, JSON,
-    TOML, YAML, Markdown, C, C++, Go, Java, HTML, CSS and Shell, with a
-    stateful line lexer (block comments, Python triple strings, JS template
-    literals and Markdown fences carry across lines).
-  - **Editing**: typing and paste with newline normalisation, auto-closing
-    brackets and quotes (with overtype and pair backspace), auto-indent
-    (including "type Enter between `{}`"), line comment toggle (`Ctrl+/`),
-    Tab / Shift+Tab line indentation, Backspace/Delete, word/line/file motion
-    (`Ctrl+←/→`, `Home`/`End`, `Ctrl+Home`/`Ctrl+End`, `PageUp`/`PageDown`),
-    mouse click, drag selection, double-click word selection, Shift-selection,
-    select all.
-  - **Undo/redo** with coalesced typing runs (`Ctrl+Z`, `Ctrl+Y`,
-    `Ctrl+Shift+Z`), copy/cut/paste (`Ctrl+C/X/V`), save (`Ctrl+S`) and
-    save-as (`Ctrl+Shift+S`, prompts for a path for untitled files).
-  - **Find widget** (`Ctrl+F`): incremental query, case-sensitivity toggle
-    (`Aa`), match counter, next/previous (`Enter` / `Shift+Enter`), Escape to
-    return to the editor, prefill from a single-line selection.
-  - **Go to Line/Column** (`Ctrl+G`).
-  - Mouse wheel / Shift+wheel scrolling with clamping, scrollbar track paging,
-    cursor kept in view.
-- **Command palette** (`Ctrl+Shift+P`): fuzzy search over the command registry with
-  keybinding hints.
-- **Quick Open** (`Ctrl+P`): fuzzy search over the workspace file index.
-- **Side bar** toggle (`Ctrl+B`), Explorer (`Ctrl+Shift+E`), Search
-  (`Ctrl+Shift+F`); Source Control and Extensions show placeholders.
-- **Status bar**: git branch (read from `.git/HEAD`), status messages, cursor
-  position, indentation, encoding, EOL and language.
+  (File, Edit, Selection, View, Go, Help), command-centre title and window
+  buttons (`WindowDecorations::Client`).
+- **Activity bar / sidebar**: Explorer (lazy folder tree, conflicts-ignored
+  names such as `.git`, `node_modules`, `target`, reveal-on-open), Search
+  (async workspace search, grouped results, click-through), Source Control
+  (branch, changed files, stage/unstage, commit message, discard with
+  confirmation, refresh), and Extensions.
+- **Themes**: Dark Modern, Light Modern and High Contrast via CSS variables
+  (`workbench.colorTheme`), switchable from the palette (`Color Theme`,
+  `Ctrl+K Ctrl+T`) or the CLI screenshot `--state light`.
+- **Settings and keybindings**: JSONC user settings at
+  `<config>/User/settings.json` (merged with `<workspace>/.vscode/settings.json`),
+  user keybindings at `<config>/User/keybindings.json` (chords, `when`
+  contexts); both reload when saved. `Ctrl+,` opens settings.
+- **Session restore**: open tabs, active tab, cursor and scroll positions are
+  saved per workspace root and restored on the next launch.
+- **Bottom panel** (`Ctrl+J`): Problems (diagnostics from every open document),
+  Output (LSP/extension log), and Terminal.
+- **Command palette** (`Ctrl+Shift+P`), **Quick Open** (`Ctrl+P`), **Go to
+  Line/Column** (`Ctrl+G`), **Go to Symbol in Editor** (`Ctrl+Shift+O`), input
+  prompts and confirmation dialogs.
+- **Status bar**: git branch, status messages, cursor line/column, indentation,
+  encoding, EOL, language, and extension-contributed items.
 - **Welcome page** when nothing is open.
-- **Headless screenshots** and **end-to-end tests** that drive the real window,
-  layout, keys and mouse events.
+
+### Editor
+
+- **Rope-backed text storage** (`model/rope.rs`): chunked rope
+  (8 KiB target / 16 KiB max chunks) with lazy char/newline tables. Opening a
+  25 MiB file takes ~100 ms; mid-file edits are tens to hundreds of
+  microseconds; saves run at ~1 GB/s ([large-file results](bench/RESULTS_LARGE_FILES.md)).
+- **TextMate syntax highlighting** via syntect + two-face (`extra_newlines`),
+  with per-line parse-state caching, a bounded token cache and resync on far
+  jumps. Covers Rust, Python, JavaScript, TypeScript, JSON, TOML, YAML,
+  Markdown, C, C++, Go, Java, HTML, CSS, Shell, Ruby, PHP, SQL, Lua, C#,
+  Swift and XML. Syntax is disabled above 150,000 lines / 8 MB to keep huge
+  files responsive.
+- **Editing**: selection, typing, paste, auto-closing brackets/quotes and pair
+  backspace, auto-indent (including Enter between `{}`), line comment toggle
+  (`Ctrl+/`), Tab/Shift+Tab indentation, word/line/document motion, mouse
+  drag selection, double-click word selection, undo/redo with typing
+  coalescing, copy/cut/paste, save/save-as.
+- **Word wrap** (`editor.wordWrap`): display-column wrapping with tab stops;
+  clicks, selections, find highlights, diagnostics, brackets and the cursor
+  map through wrapped rows; disabled above 50,000 lines.
+- **Code folding**: brace-based folds for C-like languages, indentation for
+  Python/YAML; gutter chevrons, `Toggle Fold` (`Ctrl+K Ctrl+L`), `Fold All`
+  (`Ctrl+K Ctrl+0`), `Unfold All` (`Ctrl+K Ctrl+J`); navigating into a folded
+  region unfolds it.
+- **Multi-cursor**: Alt+Click, `Add Cursor Above` (`Ctrl+Alt+Up`), `Add Cursor
+  Below` (`Ctrl+Alt+Down`); typing, Return, Backspace and Delete apply at
+  every cursor; arrows/Home/End move all cursors; Escape collapses them.
+- **Brackets**: matching bracket highlight boxes (string/comment aware enough
+  for common code); bracket auto-closing and pair backspace.
+- **Minimap** (`editor.minimap.enabled`): cached per document version and
+  scroll, click to jump.
+- **Find and replace** (`Ctrl+F`, `Ctrl+H`): incremental query, case toggle,
+  match counter, next/previous, replace current and replace all.
+- **Diagnostics**: LSP squiggles in the editor and entries in the Problems
+  panel.
+- **LSP integration**: completion popup (`Ctrl+Space`), hover popup (`Ctrl+K
+  Ctrl+I`), Go to Definition (`F12`), document symbols (`Ctrl+Shift+O`),
+  Format Document (`Shift+Alt+F`) and format-on-save.
+- **Auto-save** (`files.autoSave`): `afterDelay` version-guarded background
+  timers or `onFocusChange`; skipped for untitled buffers.
+- Tabs with active indicator, dirty dot, close button and close confirmation
+  (Save / Don't Save / Cancel), breadcrumbs, line numbers, current-line
+  highlight, solid cursor, scrollbar and keyboard/wheel scrolling with
+  cursor-into-view.
+
+### Services
+
+- **LSP client** (`services/lsp.rs`, `workbench/lsp.rs`): stdio JSON-RPC with
+  Content-Length framing, initialize handshake, incremental document sync
+  using UTF-16 offsets, diagnostics, completion, hover, definition, document
+  symbols and formatting. Servers are auto-detected on `PATH` for Rust
+  (`rust-analyzer`), C/C++ (`clangd`), Go (`gopls`) and TypeScript/JavaScript
+  (`typescript-language-server --stdio`), or configured per language with
+  `bucode.lspServers`. Servers are shut down when files/folders close.
+- **Integrated terminal** (`services/pty.rs`, `model/terminal.rs`):
+  portable-pty shell session, VT100 screen/cursor/colour model, keyboard
+  input, resize handling, scrollback, bottom-panel Terminal tab (``Ctrl+` ``).
+- **Git SCM** (`model/git.rs`, `workbench/git.rs`): branch and status from the
+  `git` CLI, staged/unstaged groups, stage/unstage/commit/discard, refreshed
+  on file-watcher events.
+- **File watcher** (`services/watcher.rs`): recursive `notify` watcher on the
+  workspace; refreshes the tree, reloads clean open buffers changed on disk,
+  keeps dirty buffers with a status warning, and reloads workspace settings
+  when `.vscode/settings.json` changes.
+- **Async search**: workspace search runs on worker threads with exclude
+  globs (`bucode.searchExclude` / `search.exclude`), generation counters drop
+  stale results.
+- **Bun extension host** (`services/exthost.rs`, `services/exthost/host.js`,
+  `services/exthost/vscode-shim.js`): spawns `bun` running an embedded host
+  and `vscode` shim, communicating over newline-delimited JSON. Extensions
+  are folders with `package.json` (`name`, `version`, `main`,
+  `activationEvents`, `contributes.commands`) and a JS entry that
+  `require('vscode')`; they load from `<config>/extensions/` and
+  `<workspace>/.bucode/extensions/`. Contributed commands run from the
+  palette; `*` and `onStartupFinished` extensions activate lazily, others on
+  command (`onCommand:<id>`). The shim exposes `commands`, `window`
+  (active editor, edits, messages, status bar items), `workspace`
+  (configuration, text documents), `languages`, `extensions`, `env`, and
+  common value types (`Uri`, `Position`, `Range`, `Selection`, `TextEdit`,
+  `WorkspaceEdit`, `EventEmitter`, `Disposable`, diagnostics types). Edits
+  flow back to open buffers and are acknowledged.
 
 ## Install and run
 
@@ -69,6 +140,7 @@ Requirements:
 - Rust 1.88+ (edition 2024)
 - CMake and a C compiler (BUI builds its C kit on first compile)
 - Linux: X11 headers (`libx11-dev` / `libX11-devel`); macOS: Xcode tools
+- Optional: `git`, language servers on `PATH`, and `bun` for extensions
 
 ```sh
 cargo run --release            # opens the current folder
@@ -76,7 +148,6 @@ cargo run --release -- .       # or a specific folder / file
 ```
 
 The first build compiles BUI's C engine; later builds are incremental.
-A release binary is about 9 MB.
 
 ### CLI
 
@@ -85,7 +156,7 @@ bucode [PATH]                 open a file or folder (default: current folder)
 bucode --screenshot FILE [--state STATE] [PATH]
                               render headlessly to a PNG
                               states: editor, palette, quickopen, find, select,
-                                      search, welcome
+                                      search, welcome, light
 bucode --version
 bucode --help
 ```
@@ -99,64 +170,102 @@ bucode --help
 | `Ctrl+B` | Toggle Side Bar |
 | `Ctrl+Shift+E` | Show Explorer |
 | `Ctrl+Shift+F` | Show Search |
+| `Ctrl+Shift+G` | Show Source Control |
+| `Ctrl+J` | Toggle Panel |
+| `Ctrl+Shift+M` | Problems |
+| ``Ctrl+` `` | Toggle Terminal |
+| `Ctrl+,` | Open Settings (JSON) |
+| `Ctrl+K Ctrl+T` | Color Theme |
 | `Ctrl+S` / `Ctrl+Shift+S` | Save / Save As |
 | `Ctrl+N` | New Text File |
 | `Ctrl+W` | Close Editor |
-| `Ctrl+F` | Find (`Enter` next, `Shift+Enter` previous, `Esc` close) |
+| `Ctrl+F` / `Ctrl+H` | Find / Replace (`Enter` next, `Shift+Enter` previous, `Esc` close) |
 | `Ctrl+G` | Go to Line/Column (`line` or `line:column`) |
+| `Ctrl+Shift+O` | Go to Symbol in Editor |
+| `F12` | Go to Definition |
+| `Ctrl+Space` | Trigger Suggest (completion) |
+| `Ctrl+K Ctrl+I` | Show Hover |
+| `Shift+Alt+F` | Format Document |
 | `Ctrl+Z` / `Ctrl+Y` / `Ctrl+Shift+Z` | Undo / Redo |
 | `Ctrl+A`, `Ctrl+C`, `Ctrl+X`, `Ctrl+V` | Select All, Copy, Cut, Paste |
 | `Ctrl+/` | Toggle Line Comment |
 | `Ctrl+←/→`, `Ctrl+Home/End` | Word / document motion |
 | `Tab` / `Shift+Tab` | Indent / outdent lines |
+| `Alt+Click` | Add cursor |
+| `Ctrl+Alt+Up` / `Ctrl+Alt+Down` | Add cursor above / below |
+| `Esc` | Collapse multi-cursor / close overlay or find |
+| `Ctrl+K Ctrl+L` | Toggle Fold |
+| `Ctrl+K Ctrl+0` / `Ctrl+K Ctrl+J` | Fold All / Unfold All |
 
-## More screenshots
+User shortcuts go in `<config>/User/keybindings.json`:
 
-<details>
-<summary>Command palette, find, search, selection, welcome</summary>
+```json
+[
+  { "key": "ctrl+alt+p", "command": "view.command_palette" },
+  { "key": "ctrl+k ctrl+l", "command": "editor.toggle_fold", "when": "editorTextFocus" }
+]
+```
 
-| | |
-|---|---|
-| ![Command palette](docs/screenshots/palette.png) | ![Find widget](docs/screenshots/find.png) |
-| ![Search panel](docs/screenshots/search.png) | ![Select all](docs/screenshots/select.png) |
-| ![Welcome](docs/screenshots/welcome.png) | |
+`key` accepts chords separated by spaces; `when` supports `editorTextFocus`
+and `findInputFocus` (negate with `!`). Command ids are the ones in
+`src/model/commands.rs` and the palette.
 
-</details>
+### Settings
+
+`<config>/User/settings.json` is JSONC (comments allowed) and is merged over
+`<workspace>/.vscode/settings.json`. `<config>` is `$BUCODE_CONFIG_DIR`, else
+`$XDG_CONFIG_HOME/bucode`, else `~/.config/bucode`.
+
+| Setting | Default | Notes |
+|---|---|---|
+| `workbench.colorTheme` | `"Dark Modern"` | `"Dark Modern"`, `"Light Modern"`, `"High Contrast"` (aliases: `light`, `hc`) |
+| `editor.wordWrap` | `false` | `true`/`false` or `"on"`/`"off"`; off above 50,000 lines |
+| `editor.minimap.enabled` | `true` | Minimap column |
+| `editor.lineNumbers` | `true` | `true`/`false` (or `"on"`/`"off"`) |
+| `breadcrumbs.enabled` | `true` | Breadcrumb row above the editor |
+| `files.autoSave` | `"off"` | `"off"`, `"afterDelay"`, `"onFocusChange"` |
+| `files.autoSaveDelay` | `1000` | Milliseconds before an `afterDelay` save |
+| `editor.formatOnSave` | `false` | Format through LSP before writing when a server is ready |
+| `bucode.filesExclude` / `files.exclude` | `[]` / `{}` | Extra names/dirs ignored by the tree and search |
+| `bucode.searchExclude` / `search.exclude` | `[]` / `{}` | Extra names ignored by workspace search |
+| `bucode.terminalShell` / `terminal.integrated.shell` | `$SHELL` | Shell for the integrated terminal |
+| `bucode.lspServers` | `{}` | Map language id → argv array, e.g. `{"python": ["python3", "-m", "pyright"]}`; empty = auto-detect |
+
+### Extensions
+
+Place an extension folder under `<config>/extensions/<id>/` or
+`<workspace>/.bucode/extensions/<id>/`:
+
+```text
+my-ext/
+  package.json    { name, version, main, activationEvents: ["onCommand:my.hello"],
+                    contributes: { commands: [{ command: "my.hello", title: "Hello" }] } }
+  extension.js    const vscode = require('vscode');
+                  exports.activate = (ctx) => {
+                    ctx.subscriptions.push(vscode.commands.registerCommand('my.hello',
+                      () => vscode.window.showInformationMessage('hello from bucode')));
+                  };
+```
+
+Requires `bun` on `PATH`. The host is started lazily when an extensions
+directory containing a subfolder exists, or when settings/workspace changes
+require it; no npm install or network access is used. The Extensions sidebar
+lists loaded extensions, and contributed commands appear in the palette.
 
 ## Benchmarks
 
-Against the official **rscode 1.151.0.5** release and **VS Code 1.150.0** on
-Linux (private Xvfb, warm cache, 6 startup rounds + 3 long 60–90 s idle
-rounds). All three opened the same folder — rscode's repository checkout —
-using rscode's own definitions for first window, ready, CPU, memory and quit:
+Full medians, spread across rounds, package sizes, caveats and the
+large-file micro-benchmarks: [bench/RESULTS.md](bench/RESULTS.md),
+[bench/RESULTS_LARGE_FILES.md](bench/RESULTS_LARGE_FILES.md). Method and
+reproduction: [bench/README.md](bench/README.md).
 
-| Metric | bucode 0.1.0 | rscode 1.151.0.5 | VS Code 1.150.0 |
-|---|---:|---:|---:|
-| First window (s) | 0.02 | 0.75 | 0.38 |
-| Ready (s) | 0.05 | 2.08 | 4.40 |
-| CPU until ready (s) | 0.03 | 2.46 | 10.45 |
-| Quit (s) | 0.06 | 0.19 | 1.16 |
-| Idle CPU (% of a core) | 0.0 | 0.47 | 0.17 |
-| Peak RSS (MiB) | 27 | 381 | 1,975 |
-| PSS at idle (MiB) | 23 | 315 | 722 |
-| Processes at idle | 1 | 2 | 12 |
-| Extension host PSS (MiB) | — | 89 | 81 |
-
-bucode is one process with no extension host, file watcher or language
-services yet: those numbers show the floor of the BUI stack, not parity at
-equal work. rscode is ahead of VS Code here on ready time (2.1×), CPU to ready
-(4.3×), peak RSS (5.2×) and quit (6.2×); VS Code maps its first window sooner
-and idles slightly lower on this machine.
-
-Full tables, spread across rounds, package sizes, a cross-check against
-rscode's published macOS numbers and caveats: [bench/RESULTS.md](bench/RESULTS.md).
-Method, definitions and reproduction: [bench/README.md](bench/README.md);
-run it with `bench/run.sh`.
+<!--BENCHMARK-->
 
 ## Architecture
 
 The repository follows rscode's split between **models** (plain data, no UI)
-and the **workbench** (one view per window that owns everything and draws it):
+and the **workbench** (one view per window that owns everything and draws it),
+with background **services** reached through BUI's `ui_sender` channel:
 
 ```text
 src/
@@ -164,92 +273,91 @@ src/
   lib.rs                  crate root
   app.rs                  CLI, fonts, native window, headless screenshots
   model/                  plain data, no bucode UI dependency
-    document.rs           text buffer, cursor, selection, edits, undo/redo, find
-    syntax.rs             language detection and stateful line lexer
-    workspace.rs          folder tree, file index, git branch, text search
-    fuzzy.rs              fuzzy matching and ranking for palette / quick open
+    rope.rs               chunked rope (8 KiB target, 16 KiB max chunks)
+    document.rs           rope-backed text, cursor, selection, edits, undo, find
+    syntax.rs             syntect/two-face TextMate highlighter + caches
+    viewmap.rs            word-wrap/folding row layout + fold detection
+    workspace.rs          folder tree, file index, git branch, search
+    settings.rs           JSONC settings, themes, config dirs
+    keymap.rs             chords, when contexts, user keybindings
+    session.rs            per-workspace session save/restore
+    git.rs                git status parsing
+    terminal.rs           VT100 terminal model
+    fuzzy.rs              fuzzy matching and ranking
     commands.rs           command registry
+  services/               background workers and integrations
+    lsp.rs                stdio JSON-RPC LSP client
+    pty.rs                portable-pty terminal sessions
+    watcher.rs            recursive notify file watcher
+    persist.rs            debounced file writer
+    exthost.rs            Bun extension host supervisor
+    exthost/host.js       embedded extension host
+    exthost/vscode-shim.js embedded `vscode` API subset
   workbench/              BUI views (impl Workbench blocks)
-    mod.rs                Workbench state, commands, geometry, root render
+    mod.rs                state, commands, geometry, autosave, threads/glue
     titlebar.rs           title bar and dropdown menus
-    sidebar.rs            activity bar, explorer, search panel, placeholders
-    editor.rs             tabs, breadcrumbs, virtualized editor, find, keys/mouse
-    overlay.rs            command palette, quick open, input prompts, confirm
+    sidebar.rs            activity bar, explorer, search, extensions
+    git.rs                Source Control panel
+    editor.rs             tabs, breadcrumbs, row-based viewport, keys/mouse
+    lsp.rs                diagnostics, completion, hover, symbols, formatting
+    panel.rs              Problems / Output / Terminal panel
+    extensions.rs         extension host bridge
+    overlay.rs            command palette, quick open, input, confirm
     statusbar.rs          status bar
-    theme.css             Dark Modern-inspired stylesheet
+    theme.css             Dark Modern / Light / High Contrast CSS variables
 ```
 
-The benchmark harness lives in `bench/` and the headless tests in
-`tests/workbench.rs`.
-
-Key points:
-
-- **Model/view boundary**: `model/*` never imports `blenderui` and has no
-  window state; all model unit tests run in milliseconds.
-- **Single owner**: `Workbench` owns the workspace, documents, focus, overlays
-  and geometry. Views are `impl Workbench` blocks split one file per part.
-- **Commands**: menus, the palette and keybindings all execute
-  `Workbench::execute_command`.
-- **Editor rendering**: only visible lines are built, as HTML elements styled
-  by the bundled JetBrains Mono font and syntax token classes; cursor,
-  selection, find highlights, gutter and scrollbar are absolutely positioned
-  layers. The monospace advance is measured at startup with a hidden probe so
-  click-to-cursor and highlight rectangles stay aligned with the text.
-- **Text positions** are character columns (not bytes) with tabs expanded to
-  4-column stops for display; byte offsets exist only inside the lexer and
-  file I/O.
-- **Events**: one root `on_key_down` dispatches by focus area (editor, find,
-  search, explorer, palette, input, confirm); mouse handlers convert window
-  coordinates through the geometry stored during the last render.
-- **Headless tests**: `Application::headless()` opens the real window, runs the
-  real layout and renderer, and lets tests send keys, clicks, drags and wheel
-  events and assert on the model (`tests/workbench.rs`).
-
-More detail, invariants and known trade-offs are in
-[ARCHITECTURE.md](ARCHITECTURE.md).
+More detail, invariants and trade-offs: [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Tests
 
 ```sh
-cargo test          # 34 model unit tests + 6 headless end-to-end tests
+cargo test
 ```
 
-The headless tests cover: opening a file, click-to-cursor, typing, undo/redo
-coalescing, auto-closing pairs and pair backspace, toggle line comment, saving,
-explorer clicks, tabs, dirty-close confirmation (cancel and save), quick open,
-command palette, sidebar toggle, find widget navigation, go to line, search
-panel results and click-through, mouse drag selection, multi-line selection,
-wheel scrolling, cursor-into-view after `Ctrl+End`, menus, new untitled file +
-save-as.
+Covers 103 model/service unit tests, 7 extension-host integration tests
+(`tests/exthost.rs`, real Bun host + shim) and 19 headless end-to-end tests
+(`tests/workbench.rs`) that drive the real window, layout, keys and mouse
+events: editing, undo/redo, save, tabs and confirmation, explorer, search,
+palette, quick open, find/replace, go to line, diagnostics/completion/hover/
+definition/format/go-to-symbol through the mock LSP server, terminal, git,
+settings reload, session restore, word wrap, folding, multi-cursor, auto-save,
+and extension host commands.
 
 Visual checks can be regenerated with:
 
 ```sh
-cargo run -- --screenshot docs/screenshots/editor.png src/model/document.rs
-cargo run -- --screenshot docs/screenshots/palette.png --state palette src/model/document.rs
+cargo run --release -- --screenshot docs/screenshots/editor.png src/model/document.rs
+cargo run --release -- --screenshot docs/screenshots/palette.png --state palette src/model/document.rs
+cargo run --release -- --screenshot docs/screenshots/light.png --state light src/model/document.rs
 ```
 
-## Roadmap toward rscode
+## Roadmap and gaps
 
-rscode is a 1:1 port of VS Code 1.151 with VS Code's own extension host
-running on Bun, a compatibility ledger, pixel checks and packages for three
-platforms. bucode today is the editor core, not that port. Natural next steps,
-roughly in dependency order:
+Implemented since 0.1: rope storage, TextMate highlighting, settings/
+keybindings/themes/session, LSP, PTY terminal, git SCM, file watcher, async
+search, bottom panel, Bun extension host, replace, brackets, minimap,
+auto-save, go-to-symbol, word wrap, folding, multi-cursor.
 
-1. **Async I/O and file watching**: read/save/search off the UI thread (BUI's
-   `App::send` / `ui_sender` channel) and refresh the tree on external changes.
-2. **Editor depth**: multi-cursor, code folding, word wrap, bracket matching,
-   comment toggle, auto-closing pairs, replace-in-find, minimap, tab overflow,
-   drag-and-drop tabs, split editor groups.
-3. **Grammars**: TextMate grammars and tree-sitter for VS Code-grade
-   highlighting (the current lexer is hand-written per language).
-4. **Workbench services**: settings and keybinding JSON with layers, session
-   restore, recent workspaces, theme selection, problems/output/terminal
-   panels (pty), SCM integration, debugger, LSP client.
-5. **Extensions**: a Bun/Node extension host speaking VS Code's RPC protocol,
-   so unmodified VS Code extensions can run — the piece that makes rscode
-   "VS Code" rather than a lookalike.
-6. **Packaging**: installers and release archives for Linux, macOS and Windows.
+Still missing or approximate:
+
+- **Debugger / DAP**: not implemented.
+- **Extensions**: no marketplace/installer; the `vscode` shim covers a focused
+  subset (no debug API, no full event set, no webviews, no language feature
+  providers, no task/terminal API); extension activation latency is not tuned.
+- **Editor**: no split editor groups, tab reordering or overflow scrolling, no
+  code actions/rename/references, no snippet engine, no IME in custom prompt
+  fields; find is single-line and capped at 2,000 matches; folds are heuristic
+  (brace/indent) and wrap/fold are disabled above 50,000 lines; syntax
+  resync across far jumps may mis-colour multi-line constructs.
+- **Services**: git is CLI-based (stage/unstage/commit/discard only, no
+  history/branch UI); workspace search caps results and skips files over
+  512 KiB and >20,000 files; LSP auto-detect covers five servers; terminal is
+  a focused VT100 subset; no remote/SSH development.
+- **Platform**: developed and tested on Linux/X11 (and headless Xvfb); macOS
+  is experimental, Windows unverified; packaging/installers not built.
+- **Native close** closes the window without prompting for dirty buffers;
+  only closing tabs prompts.
 
 ## License
 
