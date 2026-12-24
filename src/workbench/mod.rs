@@ -6,6 +6,7 @@
 //! UI-free under `crate::model`.
 
 mod editor;
+mod git;
 mod lsp;
 mod overlay;
 mod panel;
@@ -20,6 +21,7 @@ use blenderui::prelude::*;
 
 use crate::model::commands::CommandGroup;
 use crate::model::document::{Position, TextDocument, display_col, raw_col_for_display};
+use crate::model::git::GitStatus;
 use crate::model::keymap::{Chord, KeyContext, Keymap};
 use crate::model::session::{SessionFile, SessionState, encode_session, load_session, session_path};
 use crate::model::settings::{
@@ -30,6 +32,8 @@ use crate::model::workspace::{SearchHit, Workspace};
 use crate::services::DebouncedWriter;
 use crate::services::lsp::{CompletionItem, Diagnostic, LspClient};
 use crate::services::pty::TerminalSession;
+use crate::services::watcher::{FileWatcher, WatchCallback};
+use std::sync::Arc;
 use crate::model::terminal::TerminalModel;
 
 const CSS: &str = include_str!("theme.css");
@@ -66,6 +70,7 @@ pub enum FocusArea {
     Input,
     Title,
     Terminal,
+    ScmInput,
 }
 
 pub struct OpenDoc {
@@ -123,6 +128,7 @@ pub struct InputState {
 #[derive(Clone, Debug)]
 pub enum ConfirmAction {
     CloseTab(usize),
+    DiscardFile { rel_path: String, untracked: bool },
 }
 
 #[derive(Debug)]
@@ -242,6 +248,8 @@ pub struct Workbench {
     pub search_query: String,
     pub search_results: Vec<SearchHit>,
     pub search_searched: bool,
+    pub search_running: bool,
+    search_generation: u64,
 
     pub status_message: Option<String>,
 
@@ -265,6 +273,15 @@ pub struct Workbench {
     pub panel_tab: PanelTab,
     pub terminal: Option<TerminalView>,
     terminal_generation: u64,
+
+    watcher: Option<FileWatcher>,
+    watcher_root: Option<PathBuf>,
+    watcher_generation: u64,
+
+    pub git_status: GitStatus,
+    pub scm_message: String,
+    git_root: Option<PathBuf>,
+    git_generation: u64,
 
     pub geom: Geom,
     pub char_w: f32,
@@ -300,6 +317,8 @@ impl Workbench {
             search_query: String::new(),
             search_results: Vec::new(),
             search_searched: false,
+            search_running: false,
+            search_generation: 0,
             status_message: None,
             settings: Settings::default(),
             config_dir: config_dir.clone(),
@@ -319,6 +338,13 @@ impl Workbench {
             panel_tab: PanelTab::Output,
             terminal: None,
             terminal_generation: 0,
+            watcher: None,
+            watcher_root: None,
+            watcher_generation: 0,
+            git_status: GitStatus::default(),
+            scm_message: String::new(),
+            git_root: None,
+            git_generation: 0,
             geom: Geom::default(),
             char_w: DEFAULT_CHAR_W,
             char_measured: false,
@@ -340,6 +366,9 @@ impl Workbench {
         let (settings, ws_warnings) = Settings::load(&config_dir, wb.workspace.root.as_deref());
         warnings.extend(ws_warnings);
         wb.settings = settings;
+        if wb.workspace.set_excludes(&wb.settings.files_exclude) {
+            wb.workspace.reload();
+        }
         if !explicit_file && wb.workspace.root.is_some() {
             wb.restore_session();
         }
@@ -683,6 +712,12 @@ impl Workbench {
                 self.sidebar = SidebarView::Explorer;
                 self.sidebar_visible = true;
             }
+            "view.source_control" => {
+                self.sidebar = SidebarView::SourceControl;
+                self.sidebar_visible = true;
+                self.focus = FocusArea::Explorer;
+                self.refresh_git(cx);
+            }
             "view.search" => {
                 self.sidebar = SidebarView::Search;
                 self.sidebar_visible = true;
@@ -762,6 +797,9 @@ impl Workbench {
                         self.status_message =
                             Some(format!("Opened folder {}", self.workspace.root_name));
                         self.find = FindState::default();
+                        self.git_root = None;
+                        self.git_status = GitStatus::default();
+                        self.scm_message.clear();
                         self.reload_config();
                         self.schedule_session_save();
                     }
@@ -961,6 +999,9 @@ impl Workbench {
         warnings.extend(keymap.load_user(&user_keys));
         self.settings = settings;
         self.keymap = keymap;
+        if self.workspace.set_excludes(&self.settings.files_exclude) {
+            self.workspace.reload();
+        }
         if !warnings.is_empty() {
             self.status_message = Some(format!("Config: {}", warnings.join("; ")));
         }
@@ -1122,6 +1163,109 @@ impl Workbench {
         }
     }
 
+    pub(super) fn ensure_watcher(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.workspace.root.clone() else {
+            self.watcher = None;
+            self.watcher_root = None;
+            return;
+        };
+        if self.watcher_root.as_deref() == Some(root.as_path()) {
+            return;
+        }
+        self.watcher = None;
+        self.watcher_generation += 1;
+        let generation = self.watcher_generation;
+        let sender = cx.ui_sender();
+        let weak = cx.weak_entity();
+        let callback: WatchCallback = Arc::new(move |paths| {
+            let sender = sender.clone();
+            sender.send(move |app| {
+                weak.update(app, |wb, cx| {
+                    wb.on_watch_event(generation, paths, cx);
+                    cx.notify();
+                });
+            });
+        });
+        self.watcher_root = Some(root.clone());
+        match FileWatcher::start(&root, callback) {
+            Ok(watcher) => self.watcher = Some(watcher),
+            Err(e) => {
+                self.watcher = None;
+                self.push_output(format!("File watcher failed for {}: {e}", root.display()));
+            }
+        }
+    }
+
+    fn on_watch_event(&mut self, generation: u64, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if generation != self.watcher_generation {
+            return;
+        }
+        let Some(root) = self.workspace.root.clone() else {
+            return;
+        };
+        let mut touched_tree = false;
+        let mut settings_touched = false;
+        for path in &paths {
+            let rel = path.strip_prefix(&root).ok();
+            let inside_git = rel
+                .map(|r| r.components().any(|c| c.as_os_str() == ".git"))
+                .unwrap_or(false);
+            if !inside_git {
+                touched_tree = true;
+            }
+            if let Some(rel) = rel {
+                if rel == Path::new(".vscode/settings.json") {
+                    settings_touched = true;
+                }
+            }
+        }
+        if touched_tree {
+            self.workspace.reload();
+        }
+        if settings_touched {
+            let (fresh, _) = Settings::load(&self.config_dir, Some(&root));
+            if fresh != self.settings {
+                self.reload_config();
+            }
+        }
+        // Open documents changed on disk: reload clean ones, warn on dirty ones.
+        for idx in 0..self.docs.len() {
+            let Some(path) = self.docs[idx].doc.path.clone() else {
+                continue;
+            };
+            let key = Self::diag_key(&path);
+            let changed = paths
+                .iter()
+                .any(|p| p == &path || Self::diag_key(p) == key);
+            if !changed {
+                continue;
+            }
+            if self.docs[idx].doc.dirty {
+                self.status_message = Some(format!(
+                    "{} changed on disk; keeping unsaved buffer",
+                    self.docs[idx].doc.name()
+                ));
+                continue;
+            }
+            match self.docs[idx].doc.reload_from_disk() {
+                Ok(true) => {
+                    let lang = self.docs[idx].doc.language;
+                    self.lsp_did_close(&path, lang);
+                    self.lsp_did_open(idx);
+                    self.find.index = 0;
+                    self.status_message =
+                        Some(format!("Reloaded {} from disk", self.docs[idx].doc.name()));
+                    self.ensure_cursor_visible();
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    self.status_message = Some(format!("Reload failed: {e}"));
+                }
+            }
+        }
+        self.refresh_git(cx);
+    }
+
     fn flush_session_if_dirty(&mut self) {
         if !self.session_dirty {
             return;
@@ -1164,6 +1308,8 @@ impl Render for Workbench {
         self.flush_session_if_dirty();
         self.lsp_sync_changes();
         self.ensure_lsp_services(cx);
+        self.ensure_watcher(cx);
+        self.ensure_git_status(cx);
         let sidebar_w = if self.sidebar_visible { SIDEBAR_W } else { 0.0 };
         let vp_x = ACTIVITY_W + sidebar_w;
         let breadcrumb_h = if self.settings.breadcrumbs {

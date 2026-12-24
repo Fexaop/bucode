@@ -322,11 +322,11 @@ fn find_goto_line_and_search_panel() {
         cx.draw(w);
         cx.simulate_key(w, "", "Return");
         cx.draw(w);
-        {
-            let wb = wb(&h, cx);
-            assert!(wb.search_searched);
-            assert_eq!(wb.search_results.len(), 3);
-        }
+        let got_results = pump_until(cx, w, &h, std::time::Duration::from_secs(5), |wb| {
+            wb.search_searched && !wb.search_running && wb.search_results.len() == 3
+        });
+        assert!(got_results, "search results did not arrive");
+        cx.draw(w);
         // Click the first hit: opens the file at that line.
         let b = cx
             .element_bounds(w, "search-hit-0")
@@ -951,6 +951,141 @@ fn panel_problems_output_and_terminal_end_to_end() {
         cx.draw(w);
         assert!(wb(&h, cx).panel_visible);
         assert_eq!(wb(&h, cx).panel_tab, bucode::workbench::PanelTab::Terminal);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn watcher_reloads_tree_and_external_file() {
+    let dir = temp_dir("watch");
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "one\n").unwrap();
+    let cfg = temp_config("watch");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        assert_eq!(wb(&h, cx).docs[0].doc.text(), "one\n");
+        // Create a new file on disk: the tree/index refresh via the watcher.
+        let extra = dir.join("b.txt");
+        std::fs::write(&extra, "new\n").unwrap();
+        cx.draw(w);
+        let saw_new = pump_until(cx, w, &h, std::time::Duration::from_secs(5), |wb| {
+            wb.workspace.file_index.iter().any(|p| p.ends_with("b.txt"))
+        });
+        assert!(saw_new, "watcher did not refresh the workspace tree");
+        // Modify the open file on disk: the clean buffer reloads.
+        std::fs::write(&file, "two\n").unwrap();
+        cx.draw(w);
+        let reloaded = pump_until(cx, w, &h, std::time::Duration::from_secs(5), |wb| {
+            wb.docs[0].doc.text() == "two\n"
+        });
+        assert!(reloaded, "watcher did not reload the open document");
+        // A dirty buffer is kept when the file changes on disk.
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 0), false);
+            wb.docs[0].doc.insert_text("X");
+        })
+        .unwrap();
+        std::fs::write(&file, "three\n").unwrap();
+        cx.draw(w);
+        pump_until(cx, w, &h, std::time::Duration::from_secs(2), |wb| {
+            wb.status_message.as_deref().unwrap_or("").contains("unsaved")
+        });
+        assert_eq!(wb(&h, cx).docs[0].doc.text(), "Xtwo\n");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn git_panel_stage_commit_and_discard() {
+    if std::process::Command::new("git")
+        .arg("--version")
+        .output()
+        .map(|o| !o.status.success())
+        .unwrap_or(true)
+    {
+        return;
+    }
+    let dir = temp_dir("git");
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    run(&["init", "-q"]);
+    run(&["config", "user.email", "test@example.com"]);
+    run(&["config", "user.name", "Test"]);
+    std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+    run(&["add", "a.txt"]);
+    run(&["commit", "-q", "-m", "initial"]);
+    std::fs::write(dir.join("a.txt"), "two\n").unwrap();
+    std::fs::write(dir.join("new.txt"), "x\n").unwrap();
+    let cfg = temp_config("git");
+    let timeout = std::time::Duration::from_secs(10);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&dir), &cfg);
+        let w = h.id;
+        let loaded = pump_until(cx, w, &h, timeout, |wb| {
+            wb.git_status.is_repo && wb.git_status.change_count() == 2
+        });
+        assert!(loaded, "git status did not load; {:?}", wb(&h, cx).git_status);
+
+        // Ctrl+Shift+G opens Source Control with the commit box and rows.
+        cx.simulate_key_with(w, "", "g", true, true);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.sidebar, SidebarView::SourceControl);
+            assert!(wb.sidebar_visible);
+        }
+        assert!(cx.element_bounds(w, "scm-input-box").is_some());
+        assert!(cx.element_bounds(w, "status-git").is_some());
+        // Changes sorted: a.txt (0, modified), new.txt (1, untracked).
+        let b = cx.element_bounds(w, "scm-stage-1").expect("stage button for new.txt");
+        cx.simulate_click(w, b.origin.x + 8.0, b.origin.y + 8.0);
+        cx.draw(w);
+        let staged = pump_until(cx, w, &h, timeout, |wb| {
+            wb.git_status.staged.len() == 1 && wb.git_status.unstaged.len() == 1
+        });
+        assert!(staged, "new.txt was not staged: {:?}", wb(&h, cx).git_status);
+
+        // Discard a.txt through the confirmation dialog.
+        let b = cx.element_bounds(w, "scm-discard-0").expect("discard button for a.txt");
+        cx.simulate_click(w, b.origin.x + 8.0, b.origin.y + 8.0);
+        cx.draw(w);
+        assert!(matches!(wb(&h, cx).overlay, Overlay::Confirm(_)));
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "two\n");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let discarded = pump_until(cx, w, &h, timeout, |wb| {
+            wb.git_status.unstaged.is_empty()
+                && std::fs::read_to_string(dir.join("a.txt")).ok().as_deref() == Some("one\n")
+        });
+        assert!(discarded, "discard did not revert a.txt");
+
+        // Type a commit message and press Enter to commit.
+        let b = cx.element_bounds(w, "scm-input-box").unwrap();
+        cx.simulate_click(w, b.origin.x + 40.0, b.origin.y + 12.0);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).focus, bucode::workbench::FocusArea::ScmInput);
+        type_str(cx, w, "add new file");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).scm_message, "add new file");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let committed = pump_until(cx, w, &h, timeout, |wb| {
+            wb.git_status.change_count() == 0 && wb.git_status.staged.is_empty()
+        });
+        assert!(committed, "commit did not complete; status: {:?}", wb(&h, cx).status_message);
+        assert!(wb(&h, cx).scm_message.is_empty());
+        let log = run(&["log", "--format=%s", "-1"]);
+        assert_eq!(log.trim(), "add new file");
     });
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);

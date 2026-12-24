@@ -191,7 +191,7 @@ impl Workbench {
         }
     }
 
-    fn lsp_did_open(&self, idx: usize) {
+    pub(super) fn lsp_did_open(&self, idx: usize) {
         let Some(open) = self.docs.get(idx) else {
             return;
         };

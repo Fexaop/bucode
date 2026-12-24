@@ -313,28 +313,46 @@ impl Workbench {
         let Overlay::Confirm(state) = std::mem::replace(&mut self.overlay, Overlay::None) else {
             return;
         };
-        let ConfirmAction::CloseTab(idx) = state.action;
-        if save {
-            let has_path = self.docs.get(idx).is_some_and(|o| o.doc.path.is_some());
-            if has_path {
-                if let Some(open) = self.docs.get_mut(idx) {
-                    match open.doc.save() {
-                        Ok(()) => {
-                            self.status_message = Some(format!("Saved {}", open.doc.name()));
+        match state.action {
+            ConfirmAction::CloseTab(idx) => {
+                if save {
+                    let has_path = self.docs.get(idx).is_some_and(|o| o.doc.path.is_some());
+                    if has_path {
+                        if let Some(open) = self.docs.get_mut(idx) {
+                            match open.doc.save() {
+                                Ok(()) => {
+                                    self.status_message =
+                                        Some(format!("Saved {}", open.doc.name()));
+                                }
+                                Err(e) => {
+                                    self.status_message = Some(format!("Save failed: {e}"));
+                                }
+                            }
                         }
-                        Err(e) => {
-                            self.status_message = Some(format!("Save failed: {e}"));
-                        }
+                        self.close_tab_now(idx);
+                    } else {
+                        // Untitled buffer: make it active and ask for a path.
+                        self.active = Some(idx);
+                        self.save_as_prompt();
                     }
+                } else {
+                    self.close_tab_now(idx);
                 }
-                self.close_tab_now(idx);
-            } else {
-                // Untitled buffer: make it active and ask for a path.
-                self.active = Some(idx);
-                self.save_as_prompt();
             }
-        } else {
-            self.close_tab_now(idx);
+            ConfirmAction::DiscardFile {
+                rel_path,
+                untracked,
+            } => {
+                if save {
+                    self.run_git_action(
+                        super::git::GitAction::Discard {
+                            rel_path,
+                            untracked,
+                        },
+                        cx,
+                    );
+                }
+            }
         }
         cx.notify();
     }
@@ -449,19 +467,15 @@ impl Workbench {
     }
 
     fn render_confirm(&self, state: &ConfirmState, cx: &mut Context<Self>) -> Div {
-        div()
-            .class("confirm-box")
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(div().class("confirm-message").child(state.message.clone()))
-            .child(
-                div()
-                    .class("confirm-actions")
-                    .child(
-                        div()
-                            .class("btn secondary")
-                            .on_click(cx.listener(|this, _, _, cx| this.cancel_confirm(cx)))
-                            .child("Cancel"),
-                    )
+        let mut buttons = div().class("confirm-actions").child(
+            div()
+                .class("btn secondary")
+                .on_click(cx.listener(|this, _, _, cx| this.cancel_confirm(cx)))
+                .child("Cancel"),
+        );
+        match state.action {
+            ConfirmAction::CloseTab(_) => {
+                buttons = buttons
                     .child(
                         div()
                             .class("btn secondary")
@@ -477,7 +491,23 @@ impl Workbench {
                                 this.confirm_choice(true, window, cx)
                             }))
                             .child("Save"),
-                    ),
-            )
+                    );
+            }
+            ConfirmAction::DiscardFile { .. } => {
+                buttons = buttons.child(
+                    div()
+                        .class("btn danger")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.confirm_choice(true, window, cx)
+                        }))
+                        .child("Discard"),
+                );
+            }
+        }
+        div()
+            .class("confirm-box")
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(div().class("confirm-message").child(state.message.clone()))
+            .child(buttons)
     }
 }

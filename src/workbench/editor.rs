@@ -89,6 +89,7 @@ impl Workbench {
             FocusArea::Search => self.search_key(e, window, cx),
             FocusArea::Explorer => self.explorer_key(e, window, cx),
             FocusArea::Terminal => self.terminal_key(e, window, cx),
+            FocusArea::ScmInput => self.scm_key(e, window, cx),
             FocusArea::Editor => self.editor_key(e, window, cx),
             _ => {}
         }
@@ -374,19 +375,17 @@ impl Workbench {
                 }
             }
             "Return" | "KP_Enter" => {
-                self.run_search();
+                self.run_search(cx);
                 let _ = window;
             }
             "BackSpace" => {
                 self.search_query.pop();
-                self.search_searched = false;
-                self.search_results.clear();
+                self.invalidate_search();
             }
             "space" => {
                 if !mods.control && !mods.alt {
                     self.search_query.push(' ');
-                    self.search_searched = false;
-                    self.search_results.clear();
+                    self.invalidate_search();
                 }
             }
             _ => {
@@ -394,8 +393,7 @@ impl Workbench {
                     if let Some(ch) = e.keystroke.key_char.as_deref() {
                         if !ch.is_empty() && ch.chars().all(|c| !c.is_control()) {
                             self.search_query.push_str(ch);
-                            self.search_searched = false;
-                            self.search_results.clear();
+                            self.invalidate_search();
                         }
                     }
                 }

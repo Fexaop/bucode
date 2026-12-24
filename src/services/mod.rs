@@ -8,3 +8,5 @@ pub mod persist;
 pub mod pty;
 
 pub use persist::DebouncedWriter;
+pub mod watcher;
+pub use watcher::{FileWatcher, WatchCallback};

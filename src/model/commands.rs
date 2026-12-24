@@ -172,6 +172,12 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Ctrl+Shift+F"),
     },
     Command {
+        id: "view.source_control",
+        title: "Show Source Control",
+        group: CommandGroup::View,
+        keybinding: Some("Ctrl+Shift+G"),
+    },
+    Command {
         id: "go.definition",
         title: "Go to Definition",
         group: CommandGroup::Go,

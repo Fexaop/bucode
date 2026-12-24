@@ -3,26 +3,40 @@
 
 use blenderui::prelude::*;
 
-use super::{FocusArea, SidebarView, Workbench};
+use super::{FocusArea, Workbench};
 
 impl Workbench {
     pub(crate) fn render_statusbar(&mut self, cx: &mut Context<Self>) -> Div {
         let mut left = div().class("status-left");
-        if let Some(branch) = self.workspace.git_branch.clone() {
+        let branch = self
+            .git_status
+            .branch
+            .clone()
+            .or_else(|| self.workspace.git_branch.clone());
+        if let Some(branch) = branch {
+            let count = self.git_status.change_count();
+            let label = if count > 0 {
+                format!("{branch} {count}")
+            } else {
+                branch
+            };
             left = left.child(
                 div()
+                    .id("status-git")
                     .class("status-item")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_scm_panel(cx);
+                    }))
                     .child(img().src("assets/icons/git.svg"))
-                    .child(branch),
+                    .child(label),
             );
         } else {
             left = left.child(
                 div()
+                    .id("status-git")
                     .class("status-item")
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.sidebar = SidebarView::SourceControl;
-                        this.sidebar_visible = true;
-                        cx.notify();
+                        this.open_scm_panel(cx);
                     }))
                     .child(img().src("assets/icons/git.svg"))
                     .child("0"),

@@ -1,8 +1,11 @@
-//! Activity bar and side bar: Explorer tree, Search results, placeholders.
+//! Activity bar and side bar: Explorer tree, Search results, Source Control.
+
+use std::thread;
 
 use blenderui::prelude::*;
 
 use crate::model::syntax::Language;
+use crate::model::workspace::search_text_ex;
 
 use super::{FocusArea, SidebarView, Workbench};
 
@@ -77,26 +80,34 @@ impl Workbench {
             } else {
                 "activity-item"
             };
-            bar = bar.child(
-                div()
-                    .id(format!("activity-{title}"))
-                    .class(class)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.sidebar == view && this.sidebar_visible {
-                            this.sidebar_visible = false;
-                        } else {
-                            this.sidebar = view;
-                            this.sidebar_visible = true;
-                            this.focus = match view {
-                                SidebarView::Search => FocusArea::Search,
-                                _ => FocusArea::Explorer,
-                            };
+            let mut item = div()
+                .id(format!("activity-{title}"))
+                .class(class)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.sidebar == view && this.sidebar_visible {
+                        this.sidebar_visible = false;
+                    } else {
+                        this.sidebar = view;
+                        this.sidebar_visible = true;
+                        this.focus = match view {
+                            SidebarView::Search => FocusArea::Search,
+                            _ => FocusArea::Explorer,
+                        };
+                        if view == SidebarView::SourceControl {
+                            this.refresh_git(cx);
                         }
-                        cx.notify();
-                    }))
-                    .child(div().class("activity-indicator"))
-                    .child(img().src(icon)),
-            );
+                    }
+                    cx.notify();
+                }))
+                .child(div().class("activity-indicator"))
+                .child(img().src(icon));
+            if view == SidebarView::SourceControl {
+                let count = self.git_status.change_count();
+                if count > 0 {
+                    item = item.child(div().class("activity-badge").child(count.to_string()));
+                }
+            }
+            bar = bar.child(item);
         }
         bar
     }
@@ -111,11 +122,7 @@ impl Workbench {
         let body = match self.sidebar {
             SidebarView::Explorer => self.render_explorer_body(cx),
             SidebarView::Search => self.render_search_body(cx),
-            SidebarView::SourceControl => div().class("sidebar-body").child(
-                div()
-                    .class("placeholder-panel")
-                    .child("No source control providers registered."),
-            ),
+            SidebarView::SourceControl => self.render_scm_body(cx),
             SidebarView::Extensions => div().class("sidebar-body").child(
                 div()
                     .class("placeholder-panel")
@@ -261,6 +268,10 @@ impl Workbench {
             .id("search-scroll")
             .child(box_el);
 
+        if self.search_running {
+            body = body.child(div().class("sidebar-empty").child("Searching..."));
+            return body;
+        }
         if !self.search_searched {
             body = body.child(
                 div()
@@ -326,14 +337,53 @@ impl Workbench {
         body
     }
 
-    pub(crate) fn run_search(&mut self) {
+    /// Cancel any in-flight search and clear its results.
+    pub(crate) fn invalidate_search(&mut self) {
+        self.search_generation = self.search_generation.wrapping_add(1);
+        self.search_searched = false;
+        self.search_running = false;
+        self.search_results.clear();
+    }
+
+    /// Run the workspace search on a worker thread; results arrive through
+    /// the UI channel and are applied only if they match the latest query.
+    pub(crate) fn run_search(&mut self, cx: &mut Context<Self>) {
+        self.search_generation = self.search_generation.wrapping_add(1);
+        let generation = self.search_generation;
+        let query = self.search_query.clone();
         self.search_searched = true;
         self.search_results.clear();
-        if let Some(root) = self.workspace.root.clone() {
-            if !self.search_query.trim().is_empty() {
-                self.search_results =
-                    crate::model::workspace::search_text(&root, &self.search_query, 300);
-            }
+        let Some(root) = self.workspace.root.clone() else {
+            self.search_running = false;
+            return;
+        };
+        if query.trim().is_empty() {
+            self.search_running = false;
+            return;
         }
+        self.search_running = true;
+        let excludes = self.settings.search_exclude.clone();
+        let sender = cx.ui_sender();
+        let weak = cx.weak_entity();
+        let _ = thread::Builder::new()
+            .name("bucode-search".into())
+            .spawn(move || {
+                let hits = search_text_ex(&root, &query, 300, &excludes);
+                let count = hits.len();
+                sender.send(move |app| {
+                    weak.update(app, |wb, cx| {
+                        if generation == wb.search_generation {
+                            wb.search_results = hits;
+                            wb.search_running = false;
+                            wb.search_searched = true;
+                            wb.status_message = Some(format!(
+                                "Search: {count} result{}",
+                                if count == 1 { "" } else { "s" }
+                            ));
+                        }
+                        cx.notify();
+                    });
+                });
+            });
     }
 }

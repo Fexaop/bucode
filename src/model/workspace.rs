@@ -47,6 +47,8 @@ pub struct Workspace {
     pub selected: Option<PathBuf>,
     pub file_index: Vec<PathBuf>,
     pub git_branch: Option<String>,
+    /// Extra exclude globs (`files.exclude` settings).
+    pub excludes: Vec<String>,
 }
 
 impl Workspace {
@@ -70,16 +72,25 @@ impl Workspace {
         self.expanded.clear();
         self.expanded.insert(root.clone());
         self.selected = None;
-        let children = list_dir(&root);
+        let children = list_dir_ex(&root, &self.excludes);
         self.tree = Some(TreeNode {
             name: self.root_name.clone(),
             path: root.clone(),
             is_dir: true,
             children: Some(children),
         });
-        self.file_index = collect_files(&root, 50_000);
+        self.file_index = collect_files_ex(&root, 50_000, &self.excludes);
         self.git_branch = read_git_branch(&root);
         Ok(())
+    }
+
+    /// Replace the exclude globs; returns true when they changed.
+    pub fn set_excludes(&mut self, patterns: &[String]) -> bool {
+        if self.excludes == patterns {
+            return false;
+        }
+        self.excludes = patterns.to_vec();
+        true
     }
 
     /// Expand or collapse a directory row, loading its children on demand.
@@ -106,7 +117,7 @@ impl Workspace {
     fn ensure_children(&mut self, path: &Path) {
         if let Some(node) = find_node_mut(self.tree.as_mut(), path) {
             if node.children.is_none() {
-                node.children = Some(list_dir(path));
+                node.children = Some(list_dir_ex(path, &self.excludes));
             }
         } else if let Some(root) = &self.root {
             // Path outside the loaded tree (e.g. revealed from search)
@@ -123,7 +134,7 @@ impl Workspace {
                 for dir in chain {
                     if let Some(node) = find_node_mut(self.tree.as_mut(), &dir) {
                         if node.children.is_none() {
-                            node.children = Some(list_dir(&dir));
+                            node.children = Some(list_dir_ex(&dir, &self.excludes));
                         }
                     }
                     self.expanded.insert(dir);
@@ -203,7 +214,60 @@ pub fn is_ignored_name(name: &str) -> bool {
     IGNORED_DIRS.contains(&name) || (name.starts_with('.') && name != ".env.example")
 }
 
+/// Simple glob matcher supporting `*` (any run) and `?` (one char).
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star, mut mark) = (usize::MAX, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = pi;
+            mark = ti;
+            pi += 1;
+        } else if star != usize::MAX {
+            pi = star + 1;
+            mark += 1;
+            ti = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Does an exclude glob match this entry? Patterns without `/` match the file
+/// name; patterns with `/` (or a `**/` prefix) match the relative path.
+pub fn is_excluded(name: &str, rel: &str, excludes: &[String]) -> bool {
+    for raw in excludes {
+        let pat = raw.trim();
+        if pat.is_empty() {
+            continue;
+        }
+        let pat = pat.strip_prefix("**/").unwrap_or(pat);
+        let matched = if pat.contains('/') {
+            glob_match(pat, rel) || glob_match(pat.trim_end_matches("/**"), rel)
+        } else {
+            glob_match(pat, name)
+        };
+        if matched {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn list_dir(dir: &Path) -> Vec<TreeNode> {
+    list_dir_ex(dir, &[])
+}
+
+pub fn list_dir_ex(dir: &Path, excludes: &[String]) -> Vec<TreeNode> {
     let mut dirs: Vec<TreeNode> = Vec::new();
     let mut files: Vec<TreeNode> = Vec::new();
     let Ok(rd) = std::fs::read_dir(dir) else {
@@ -211,7 +275,7 @@ pub fn list_dir(dir: &Path) -> Vec<TreeNode> {
     };
     for entry in rd.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if is_ignored_name(&name) {
+        if is_ignored_name(&name) || is_excluded(&name, &name, excludes) {
             continue;
         }
         let path = entry.path();
@@ -245,6 +309,10 @@ pub fn list_dir(dir: &Path) -> Vec<TreeNode> {
 }
 
 pub fn collect_files(root: &Path, limit: usize) -> Vec<PathBuf> {
+    collect_files_ex(root, limit, &[])
+}
+
+pub fn collect_files_ex(root: &Path, limit: usize, excludes: &[String]) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -260,6 +328,13 @@ pub fn collect_files(root: &Path, limit: usize) -> Vec<PathBuf> {
                 continue;
             }
             let path = entry.path();
+            let rel = path
+                .strip_prefix(root)
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| name.clone());
+            if is_excluded(&name, &rel, excludes) {
+                continue;
+            }
             let Ok(ft) = entry.file_type() else { continue };
             if ft.is_dir() {
                 stack.push(path);
@@ -298,13 +373,22 @@ pub struct SearchHit {
 }
 
 pub fn search_text(root: &Path, query: &str, limit: usize) -> Vec<SearchHit> {
+    search_text_ex(root, query, limit, &[])
+}
+
+pub fn search_text_ex(
+    root: &Path,
+    query: &str,
+    limit: usize,
+    excludes: &[String],
+) -> Vec<SearchHit> {
     let query = query.trim();
     if query.is_empty() {
         return Vec::new();
     }
     let needle = query.to_lowercase();
     let mut hits = Vec::new();
-    let files = collect_files(root, 20_000);
+    let files = collect_files_ex(root, 20_000, excludes);
     for path in files {
         if hits.len() >= limit {
             break;
@@ -324,8 +408,9 @@ pub fn search_text(root: &Path, query: &str, limit: usize) -> Vec<SearchHit> {
         }
         let text = String::from_utf8_lossy(&bytes);
         for (li, line) in text.lines().enumerate() {
-            if let Some(byte) = line.to_lowercase().find(&needle) {
-                let col = line.to_lowercase()[..byte].chars().count();
+            let lower = line.to_lowercase();
+            if let Some(byte) = lower.find(&needle) {
+                let col = lower[..byte].chars().count();
                 let preview = line.trim().chars().take(200).collect();
                 hits.push(SearchHit {
                     path: path.clone(),
@@ -411,6 +496,28 @@ mod tests {
                 .iter()
                 .any(|h| h.path.to_string_lossy().contains("node_modules"))
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn excludes_filter_tree_index_and_search() {
+        let dir = temp_workspace("excludes");
+        std::fs::write(dir.join("debug.log"), "needle\n").unwrap();
+        std::fs::write(dir.join("src/extra.log"), "needle\n").unwrap();
+        let excludes = vec!["*.log".to_string()];
+        let mut ws = Workspace::new();
+        ws.set_excludes(&excludes);
+        ws.open(dir.clone()).unwrap();
+        let rows = ws.rows();
+        assert!(!rows.iter().any(|r| r.name == "debug.log"));
+        assert!(ws.file_index.iter().any(|p| p.ends_with("main.rs")));
+        assert!(!ws.file_index.iter().any(|p| p.ends_with(".log")));
+        let hits = search_text_ex(&dir, "needle", 100, &excludes);
+        assert!(hits.iter().any(|h| h.path.ends_with("main.rs")));
+        assert!(!hits.iter().any(|h| h.path.ends_with(".log")));
+        assert!(glob_match("**/*.log", "a/b/c.log"));
+        assert!(glob_match("target/**", "target/debug/x"));
+        assert!(!glob_match("*.rs", "main.py"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
