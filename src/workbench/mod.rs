@@ -1,0 +1,785 @@
+//! The workbench: one view per window that owns every model and draws the
+//! VS Code-like shell: title bar, activity bar, side bar, editor area, status
+//! bar and the command palette overlay.
+//!
+//! Views live in submodules as `impl Workbench` blocks. The data models stay
+//! UI-free under `crate::model`.
+
+mod editor;
+mod overlay;
+mod sidebar;
+mod statusbar;
+mod titlebar;
+
+use std::path::{Path, PathBuf};
+
+use blenderui::prelude::*;
+
+use crate::model::commands::CommandGroup;
+use crate::model::document::{TextDocument, display_col, raw_col_for_display};
+use crate::model::syntax::Language;
+use crate::model::workspace::{SearchHit, Workspace};
+
+const CSS: &str = include_str!("theme.css");
+
+pub const TITLE_H: f32 = 35.0;
+pub const TAB_H: f32 = 35.0;
+pub const BREADCRUMB_H: f32 = 22.0;
+pub const STATUS_H: f32 = 22.0;
+pub const ACTIVITY_W: f32 = 48.0;
+pub const SIDEBAR_W: f32 = 280.0;
+pub const LINE_H: f32 = 19.0;
+pub const FONT_SIZE: f32 = 13.0;
+pub const TEXT_PAD: f32 = 12.0;
+pub const DEFAULT_CHAR_W: f32 = 7.8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SidebarView {
+    Explorer,
+    Search,
+    SourceControl,
+    Extensions,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FocusArea {
+    Editor,
+    Explorer,
+    Search,
+    Find,
+    Palette,
+    Input,
+    Title,
+}
+
+pub struct OpenDoc {
+    pub doc: TextDocument,
+    pub scroll_x: f32,
+    pub scroll_y: f32,
+    /// Display name for buffers that have never been saved.
+    pub untitled: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaletteMode {
+    Command,
+    QuickOpen,
+}
+
+#[derive(Clone, Debug)]
+pub enum PalettePayload {
+    Command(&'static str),
+    File(PathBuf),
+}
+
+#[derive(Clone, Debug)]
+pub struct PaletteItem {
+    pub label: String,
+    pub detail: String,
+    pub positions: Vec<usize>,
+    pub payload: PalettePayload,
+}
+
+#[derive(Debug)]
+pub struct PaletteState {
+    pub mode: PaletteMode,
+    pub query: String,
+    pub selected: usize,
+    pub items: Vec<PaletteItem>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputPurpose {
+    OpenFolder,
+    SaveAs,
+    GoToLine,
+}
+
+#[derive(Debug)]
+pub struct InputState {
+    pub title: String,
+    pub value: String,
+    pub purpose: InputPurpose,
+}
+
+#[derive(Clone, Debug)]
+pub enum ConfirmAction {
+    CloseTab(usize),
+}
+
+#[derive(Debug)]
+pub struct ConfirmState {
+    pub message: String,
+    pub action: ConfirmAction,
+}
+
+#[derive(Debug)]
+pub enum Overlay {
+    None,
+    Palette(PaletteState),
+    Input(InputState),
+    Confirm(ConfirmState),
+}
+
+#[derive(Debug, Default)]
+pub struct FindState {
+    pub open: bool,
+    pub query: String,
+    pub case_sensitive: bool,
+    pub index: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Geom {
+    pub vp_x: f32,
+    pub vp_y: f32,
+    pub vp_w: f32,
+    pub vp_h: f32,
+    pub win_w: f32,
+    pub win_h: f32,
+}
+
+impl Default for Geom {
+    fn default() -> Self {
+        Geom {
+            vp_x: ACTIVITY_W + SIDEBAR_W,
+            vp_y: TITLE_H + TAB_H + BREADCRUMB_H,
+            vp_w: 800.0,
+            vp_h: 500.0,
+            win_w: 1280.0,
+            win_h: 800.0,
+        }
+    }
+}
+
+pub struct Workbench {
+    pub workspace: Workspace,
+    pub docs: Vec<OpenDoc>,
+    pub active: Option<usize>,
+    pub untitled_counter: usize,
+
+    pub sidebar: SidebarView,
+    pub sidebar_visible: bool,
+    pub focus: FocusArea,
+    pub overlay: Overlay,
+    pub menu: Option<CommandGroup>,
+    pub find: FindState,
+    pub dragging: bool,
+
+    pub search_query: String,
+    pub search_results: Vec<SearchHit>,
+    pub search_searched: bool,
+
+    pub status_message: Option<String>,
+
+    pub geom: Geom,
+    pub char_w: f32,
+    pub char_measured: bool,
+    probe_attempts: u8,
+    pub gutter_w: f32,
+}
+
+impl Workbench {
+    pub fn new(initial: Option<&Path>) -> Self {
+        let mut wb = Workbench {
+            workspace: Workspace::new(),
+            docs: Vec::new(),
+            active: None,
+            untitled_counter: 0,
+            sidebar: SidebarView::Explorer,
+            sidebar_visible: true,
+            focus: FocusArea::Editor,
+            overlay: Overlay::None,
+            menu: None,
+            find: FindState::default(),
+            dragging: false,
+            search_query: String::new(),
+            search_results: Vec::new(),
+            search_searched: false,
+            status_message: None,
+            geom: Geom::default(),
+            char_w: DEFAULT_CHAR_W,
+            char_measured: false,
+            probe_attempts: 0,
+            gutter_w: 52.0,
+        };
+        if let Some(path) = initial {
+            if path.is_dir() {
+                let _ = wb.workspace.open(path.to_path_buf());
+            } else if path.is_file() {
+                if let Some(parent) = path.parent() {
+                    let _ = wb.workspace.open(parent.to_path_buf());
+                }
+                wb.load_file(path);
+            }
+        }
+        wb
+    }
+
+    pub fn active_doc(&self) -> Option<&OpenDoc> {
+        self.active.and_then(|i| self.docs.get(i))
+    }
+
+    pub fn active_doc_mut(&mut self) -> Option<&mut OpenDoc> {
+        let i = self.active?;
+        self.docs.get_mut(i)
+    }
+
+    // ---- documents --------------------------------------------------------
+
+    /// Loads a file into a tab (or activates its existing tab).
+    pub fn load_file(&mut self, path: &Path) {
+        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        if let Some(i) = self
+            .docs
+            .iter()
+            .position(|o| o.doc.path.as_deref() == Some(path.as_path()))
+        {
+            self.active = Some(i);
+            self.focus = FocusArea::Editor;
+            return;
+        }
+        match TextDocument::open(&path) {
+            Ok(doc) => {
+                let idx = self.docs.len();
+                self.docs.push(OpenDoc {
+                    doc,
+                    scroll_x: 0.0,
+                    scroll_y: 0.0,
+                    untitled: None,
+                });
+                self.active = Some(idx);
+                self.focus = FocusArea::Editor;
+                self.find.index = 0;
+                self.workspace.reveal(&path);
+                self.status_message = None;
+                if !self.char_measured {
+                    self.probe_attempts = 0;
+                }
+            }
+            Err(e) => {
+                self.status_message = Some(format!("Cannot open {}: {}", path.display(), e));
+            }
+        }
+    }
+
+    pub fn new_untitled(&mut self) {
+        self.untitled_counter += 1;
+        let doc = TextDocument::empty();
+        let untitled = Some(format!("Untitled-{}", self.untitled_counter));
+        self.docs.push(OpenDoc {
+            doc,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+            untitled,
+        });
+        self.active = Some(self.docs.len() - 1);
+        self.focus = FocusArea::Editor;
+    }
+
+    pub fn doc_display_name(&self, idx: usize) -> String {
+        match self.docs.get(idx) {
+            Some(open) => open
+                .untitled
+                .clone()
+                .filter(|_| open.doc.path.is_none())
+                .unwrap_or_else(|| open.doc.name()),
+            None => String::new(),
+        }
+    }
+
+    pub fn activate_doc(&mut self, idx: usize) {
+        if idx < self.docs.len() {
+            self.active = Some(idx);
+            self.focus = FocusArea::Editor;
+            self.find.index = 0;
+        }
+    }
+
+    fn close_tab_now(&mut self, idx: usize) {
+        if idx >= self.docs.len() {
+            return;
+        }
+        self.docs.remove(idx);
+        self.active = match self.active {
+            None => None,
+            Some(_) if self.docs.is_empty() => None,
+            Some(a) => {
+                if a > idx {
+                    Some(a - 1)
+                } else if a == idx {
+                    Some(idx.min(self.docs.len() - 1))
+                } else {
+                    Some(a)
+                }
+            }
+        };
+        self.find.index = 0;
+        if self.docs.is_empty() {
+            self.find.open = false;
+        }
+    }
+
+    fn request_close_tab(&mut self, idx: usize) {
+        let Some(open) = self.docs.get(idx) else {
+            return;
+        };
+        if open.doc.dirty {
+            self.overlay = Overlay::Confirm(ConfirmState {
+                message: format!(
+                    "Do you want to save the changes you made to {}?",
+                    self.doc_display_name(idx)
+                ),
+                action: ConfirmAction::CloseTab(idx),
+            });
+        } else {
+            self.close_tab_now(idx);
+        }
+    }
+
+    fn save_active(&mut self) {
+        let Some(idx) = self.active else { return };
+        let Some(path) = self.docs[idx].doc.path.clone() else {
+            let suggested = self
+                .workspace
+                .root
+                .as_ref()
+                .map(|r| r.join("untitled.txt").display().to_string())
+                .unwrap_or_else(|| "untitled.txt".to_string());
+            self.open_input(InputPurpose::SaveAs, "Save As", &suggested);
+            return;
+        };
+        let _ = path;
+        match self.docs[idx].doc.save() {
+            Ok(()) => {
+                self.status_message = Some(format!("Saved {}", self.docs[idx].doc.name()));
+            }
+            Err(e) => {
+                self.status_message = Some(format!("Save failed: {e}"));
+            }
+        }
+    }
+
+    fn save_as_prompt(&mut self) {
+        let Some(idx) = self.active else { return };
+        let suggested = match &self.docs[idx].doc.path {
+            Some(p) => p.display().to_string(),
+            None => self
+                .workspace
+                .root
+                .as_ref()
+                .map(|r| {
+                    r.join(format!("untitled-{}.txt", self.untitled_counter.max(1)))
+                        .display()
+                        .to_string()
+                })
+                .unwrap_or_else(|| "untitled.txt".to_string()),
+        };
+        self.open_input(InputPurpose::SaveAs, "Save As", &suggested);
+    }
+
+    // ---- commands ---------------------------------------------------------
+
+    pub fn execute_command(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        match id {
+            "file.new" => self.new_untitled(),
+            "file.open_folder" => {
+                let value = self
+                    .workspace
+                    .root
+                    .as_ref()
+                    .map(|r| r.display().to_string())
+                    .or_else(|| std::env::var("HOME").ok())
+                    .unwrap_or_default();
+                self.open_input(InputPurpose::OpenFolder, "Open Folder", &value);
+            }
+            "file.save" => self.save_active(),
+            "file.save_as" => self.save_as_prompt(),
+            "file.close_editor" => {
+                if let Some(idx) = self.active {
+                    self.request_close_tab(idx);
+                }
+            }
+            "file.close_all" => {
+                self.docs.clear();
+                self.active = None;
+            }
+            "edit.undo" => {
+                if let Some(open) = self.active_doc_mut() {
+                    open.doc.undo();
+                }
+                self.ensure_cursor_visible();
+            }
+            "edit.redo" => {
+                if let Some(open) = self.active_doc_mut() {
+                    open.doc.redo();
+                }
+                self.ensure_cursor_visible();
+            }
+            "edit.cut" => {
+                if let Some(open) = self.active_doc_mut() {
+                    let text = open.doc.delete_selection();
+                    if !text.is_empty() {
+                        window.write_clipboard(&text);
+                    }
+                }
+                self.ensure_cursor_visible();
+            }
+            "edit.copy" => {
+                if let Some(open) = self.active_doc() {
+                    let text = open.doc.selected_text();
+                    if !text.is_empty() {
+                        window.write_clipboard(&text);
+                    }
+                }
+            }
+            "edit.paste" => {
+                if let Some(text) = window.read_clipboard() {
+                    if let Some(open) = self.active_doc_mut() {
+                        open.doc.insert_text(&text);
+                    }
+                    self.ensure_cursor_visible();
+                }
+            }
+            "edit.find" => self.open_find(),
+            "edit.toggle_comment" => {
+                if let Some(open) = self.active_doc_mut() {
+                    open.doc.toggle_line_comment();
+                }
+                self.ensure_cursor_visible();
+            }
+            "selection.select_all" => {
+                if let Some(open) = self.active_doc_mut() {
+                    open.doc.select_all();
+                }
+            }
+            "view.command_palette" => self.open_palette(PaletteMode::Command),
+            "view.quick_open" => self.open_palette(PaletteMode::QuickOpen),
+            "view.toggle_sidebar" => {
+                self.sidebar_visible = !self.sidebar_visible;
+            }
+            "view.explorer" => {
+                self.sidebar = SidebarView::Explorer;
+                self.sidebar_visible = true;
+            }
+            "view.search" => {
+                self.sidebar = SidebarView::Search;
+                self.sidebar_visible = true;
+                self.focus = FocusArea::Search;
+            }
+            "go.to_line" => self.open_input(InputPurpose::GoToLine, "Go to Line/Column", ""),
+            "go.line_start" => self.editor_motion(crate::model::document::Motion::Home, false),
+            "go.line_end" => self.editor_motion(crate::model::document::Motion::End, false),
+            "help.about" => {
+                self.status_message = Some(format!(
+                    "bucode {} — native code editor built on BUI (Rust)",
+                    env!("CARGO_PKG_VERSION")
+                ));
+            }
+            _ => {
+                self.status_message = Some(format!("Unknown command: {id}"));
+            }
+        }
+        cx.notify();
+    }
+
+    // ---- input prompts ----------------------------------------------------
+
+    fn open_input(&mut self, purpose: InputPurpose, title: &str, value: &str) {
+        self.overlay = Overlay::Input(InputState {
+            title: title.to_string(),
+            value: value.to_string(),
+            purpose,
+        });
+        self.focus = FocusArea::Input;
+    }
+
+    fn submit_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Overlay::Input(state) = std::mem::replace(&mut self.overlay, Overlay::None) else {
+            return;
+        };
+        let value = state.value.trim().to_string();
+        self.focus = FocusArea::Editor;
+        match state.purpose {
+            InputPurpose::OpenFolder => {
+                if value.is_empty() {
+                    return;
+                }
+                let path = expand_home(&value);
+                match self.workspace.open(path.clone()) {
+                    Ok(()) => {
+                        self.sidebar = SidebarView::Explorer;
+                        self.sidebar_visible = true;
+                        self.status_message =
+                            Some(format!("Opened folder {}", self.workspace.root_name));
+                        self.find = FindState::default();
+                    }
+                    Err(e) => {
+                        self.status_message = Some(format!("Cannot open folder: {e}"));
+                    }
+                }
+            }
+            InputPurpose::SaveAs => {
+                if value.is_empty() {
+                    return;
+                }
+                let path = expand_home(&value);
+                let was_new = self
+                    .active
+                    .and_then(|i| self.docs.get(i))
+                    .is_some_and(|o| o.doc.path.is_none());
+                if let Some(open) = self.active_doc_mut() {
+                    match open.doc.save_as(path.clone()) {
+                        Ok(()) => {
+                            open.untitled = None;
+                            self.status_message = Some(format!("Saved {}", open.doc.name()));
+                            if was_new {
+                                self.workspace.reload();
+                                self.workspace.reveal(&path);
+                            }
+                        }
+                        Err(e) => {
+                            self.status_message = Some(format!("Save failed: {e}"));
+                        }
+                    }
+                }
+            }
+            InputPurpose::GoToLine => {
+                let mut parts = value.split([':', ',']);
+                let line: usize = parts.next().unwrap_or("").trim().parse().unwrap_or(1);
+                let col: usize = parts
+                    .next()
+                    .and_then(|p| p.trim().parse().ok())
+                    .unwrap_or(1);
+                if let Some(open) = self.active_doc_mut() {
+                    let line = line
+                        .saturating_sub(1)
+                        .min(open.doc.line_count().saturating_sub(1));
+                    let pos = crate::model::document::Position::new(line, col.saturating_sub(1));
+                    open.doc.set_cursor(pos, false);
+                }
+                self.ensure_cursor_visible();
+            }
+        }
+        let _ = window;
+        cx.notify();
+    }
+
+    // ---- geometry / scrolling ---------------------------------------------
+
+    pub fn editor_viewport(&self) -> (f32, f32, f32, f32) {
+        (
+            self.geom.vp_x,
+            self.geom.vp_y,
+            self.geom.vp_w,
+            self.geom.vp_h,
+        )
+    }
+
+    /// Pixel position in the active document from window coordinates.
+    pub fn position_from_point(
+        &self,
+        wx: f32,
+        wy: f32,
+    ) -> Option<crate::model::document::Position> {
+        use crate::model::document::Position;
+        let idx = self.active?;
+        let open = self.docs.get(idx)?;
+        let rel_x = wx - self.geom.vp_x;
+        let rel_y = wy - self.geom.vp_y;
+        let raw_line = ((rel_y + open.scroll_y) / LINE_H).floor();
+        let line_count = open.doc.line_count();
+        let line = raw_line.clamp(0.0, (line_count.saturating_sub(1)) as f32) as usize;
+        let text_x = rel_x - (self.gutter_w + TEXT_PAD) + open.scroll_x;
+        let target_disp = (text_x / self.char_w).floor().max(0.0) as usize;
+        let line_str = open.doc.line(line);
+        let col = raw_col_for_display(line_str, target_disp);
+        Some(Position::new(line, col))
+    }
+
+    pub fn ensure_cursor_visible(&mut self) {
+        let char_w = self.char_w;
+        let gutter = self.gutter_w;
+        let (_, _, vp_w, vp_h) = self.editor_viewport();
+        if let Some(open) = self.active_doc_mut() {
+            let cursor = open.doc.cursor();
+            let y = cursor.line as f32 * LINE_H;
+            let vh = vp_h.max(LINE_H);
+            if y < open.scroll_y {
+                open.scroll_y = y;
+            } else if y + LINE_H > open.scroll_y + vh - 2.0 {
+                open.scroll_y = y + LINE_H - vh + 2.0;
+            }
+            open.scroll_y = open.scroll_y.max(0.0);
+            let text_w = (vp_w - gutter - TEXT_PAD - 14.0).max(40.0);
+            let disp = display_col(open.doc.line(cursor.line), cursor.col) as f32;
+            let x = disp * char_w;
+            if x < open.scroll_x + 4.0 {
+                open.scroll_x = (x - 24.0).max(0.0);
+            } else if x + char_w * 1.5 > open.scroll_x + text_w {
+                open.scroll_x = x + char_w * 1.5 - text_w;
+            }
+            open.scroll_x = open.scroll_x.max(0.0);
+        }
+    }
+
+    /// Clamp scroll offsets to the document dimensions.
+    pub fn clamp_scroll(&mut self) {
+        let (_, _, vp_w, vp_h) = self.editor_viewport();
+        let char_w = self.char_w;
+        let gutter = self.gutter_w;
+        if let Some(open) = self.active_doc_mut() {
+            let content_h = open.doc.line_count() as f32 * LINE_H + 8.0;
+            let max_y = (content_h - vp_h).max(0.0);
+            open.scroll_y = open.scroll_y.clamp(0.0, max_y);
+            let mut max_disp = 0usize;
+            // cheap enough for the visible lines; horizontal scroll rarely matters
+            for i in 0..open.doc.line_count().min(5000) {
+                let d = display_col(open.doc.line(i), open.doc.line_len(i));
+                if d > max_disp {
+                    max_disp = d;
+                }
+            }
+            let content_w = max_disp as f32 * char_w + TEXT_PAD * 2.0 + 40.0;
+            let visible_w = (vp_w - gutter - 14.0).max(40.0);
+            let max_x = (content_w - visible_w).max(0.0);
+            open.scroll_x = open.scroll_x.clamp(0.0, max_x);
+        }
+    }
+
+    fn scroll_editor(&mut self, delta_lines: f32, delta_cols: f32) {
+        let char_w = self.char_w;
+        if let Some(open) = self.active_doc_mut() {
+            open.scroll_y -= delta_lines * LINE_H * 3.0;
+            open.scroll_x -= delta_cols * char_w * 3.0;
+        }
+        self.clamp_scroll();
+    }
+
+    // ---- view helpers -----------------------------------------------------
+
+    pub fn rel_path(&self, path: &Path) -> String {
+        path.strip_prefix(self.workspace.root.as_deref().unwrap_or(Path::new("/")))
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| path.display().to_string())
+    }
+
+    pub fn language_of(&self, path: &Path) -> Language {
+        Language::from_path(path)
+    }
+
+    pub fn title_text(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(idx) = self.active {
+            let name = self.doc_display_name(idx);
+            let dirty = if self.docs[idx].doc.dirty { "● " } else { "" };
+            parts.push(format!("{dirty}{name}"));
+        }
+        if self.workspace.root.is_some() {
+            parts.push(self.workspace.root_name.clone());
+        }
+        parts.push("bucode".to_string());
+        parts.join(" — ")
+    }
+}
+
+fn expand_home(value: &str) -> PathBuf {
+    let v = value.trim();
+    if v == "~" {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home);
+        }
+    }
+    if let Some(rest) = v.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(v)
+}
+
+// ==========================================================================
+// Render
+
+impl Render for Workbench {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let vs = window.viewport_size();
+        let win_w = vs.width.0.max(320.0);
+        let win_h = vs.height.0.max(240.0);
+        let sidebar_w = if self.sidebar_visible { SIDEBAR_W } else { 0.0 };
+        let vp_x = ACTIVITY_W + sidebar_w;
+        let vp_y = TITLE_H + TAB_H + BREADCRUMB_H;
+        self.geom = Geom {
+            vp_x,
+            vp_y,
+            vp_w: (win_w - vp_x).max(100.0),
+            vp_h: (win_h - vp_y - STATUS_H).max(80.0),
+            win_w,
+            win_h,
+        };
+
+        // Measure the monospace advance with a hidden probe. The first layout
+        // has no bounds yet, so ask for one more frame until it settles.
+        let mut remeasure = false;
+        let has_probe = self.active.is_some();
+        if has_probe {
+            if let Some(b) = window.bounds_of("charprobe") {
+                let cw = b.size.width / 10.0;
+                if cw > 1.0 {
+                    if !self.char_measured || (cw - self.char_w).abs() > 0.005 {
+                        self.char_w = cw;
+                        remeasure = true;
+                    }
+                    self.char_measured = true;
+                }
+            } else if self.probe_attempts < 6 {
+                self.probe_attempts += 1;
+                window.refresh();
+            }
+        }
+        if remeasure && self.probe_attempts < 6 {
+            self.probe_attempts += 1;
+            window.refresh();
+        }
+
+        let need_focus = window.focused_id().is_none();
+        if need_focus {
+            window.focus_id("app");
+        }
+        let title = self.title_text();
+        window.set_window_title(&title);
+
+        let digits = self
+            .active
+            .map(|i| self.docs[i].doc.line_count().to_string().len())
+            .unwrap_or(2)
+            .max(2);
+        self.gutter_w = (digits as f32 * self.char_w + 26.0).max(52.0);
+
+        let mut main = div().class("main").child(self.render_activity(cx));
+        if self.sidebar_visible {
+            main = main.child(self.render_sidebar(cx));
+        }
+        main = main.child(self.render_editor_col(window, cx));
+
+        let mut root = body()
+            .id("app")
+            .class("app")
+            .child(style().child(CSS))
+            .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                this.handle_key(e, window, cx);
+            }))
+            .child(self.render_titlebar(cx))
+            .child(main)
+            .child(self.render_statusbar(cx));
+
+        if let Some(layer) = self.render_menu_layer(cx) {
+            root = root.child(layer);
+        }
+        if let Some(layer) = self.render_overlay(cx) {
+            root = root.child(layer);
+        }
+        root
+    }
+}

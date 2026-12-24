@@ -1,0 +1,1148 @@
+//! The editor area: tabs, breadcrumbs, the virtualized text view, cursor,
+//! selection, find widget, and keyboard/mouse handling for editing.
+
+use std::collections::HashMap;
+
+use blenderui::prelude::*;
+
+use crate::model::document::{Motion, display_col, expand_tabs};
+use crate::model::syntax::TokenKind;
+
+use super::sidebar::file_icon;
+use super::{
+    FocusArea, InputPurpose, LINE_H, Overlay, PaletteMode, SidebarView, TEXT_PAD, Workbench,
+};
+
+fn token_class(kind: TokenKind) -> &'static str {
+    match kind {
+        TokenKind::Plain => "tk-plain",
+        TokenKind::Comment => "tk-comment",
+        TokenKind::Keyword => "tk-keyword",
+        TokenKind::Control => "tk-control",
+        TokenKind::Type => "tk-type",
+        TokenKind::Function => "tk-function",
+        TokenKind::Macro => "tk-macro",
+        TokenKind::String => "tk-string",
+        TokenKind::Number => "tk-number",
+        TokenKind::Operator => "tk-operator",
+        TokenKind::Punctuation => "tk-punctuation",
+        TokenKind::Property => "tk-property",
+        TokenKind::Tag => "tk-tag",
+        TokenKind::Attribute => "tk-attribute",
+        TokenKind::Constant => "tk-constant",
+        TokenKind::Variable => "tk-variable",
+        TokenKind::Heading => "tk-heading",
+        TokenKind::Link => "tk-link",
+        TokenKind::Emphasis => "tk-emphasis",
+    }
+}
+
+impl Workbench {
+    // ---- key dispatch -----------------------------------------------------
+
+    pub(crate) fn handle_key(
+        &mut self,
+        e: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match &self.overlay {
+            Overlay::Palette(_) => {
+                self.palette_key(e, window, cx);
+                return;
+            }
+            Overlay::Input(_) => {
+                self.input_key(e, window, cx);
+                return;
+            }
+            Overlay::Confirm(_) => {
+                self.confirm_key(e, window, cx);
+                return;
+            }
+            Overlay::None => {}
+        }
+        if self.menu.is_some() {
+            if e.keystroke.key == "Escape" {
+                self.menu = None;
+                cx.notify();
+                return;
+            }
+            self.menu = None;
+        }
+
+        let key = e.keystroke.key.as_str();
+        let ctrl = e.keystroke.modifiers.control;
+        let shift = e.keystroke.modifiers.shift;
+        let lower = key.to_ascii_lowercase();
+
+        if ctrl {
+            match (lower.as_str(), shift) {
+                ("p", true) => {
+                    self.open_palette(PaletteMode::Command);
+                    cx.notify();
+                    return;
+                }
+                ("p", false) => {
+                    self.open_palette(PaletteMode::QuickOpen);
+                    cx.notify();
+                    return;
+                }
+                ("s", true) => {
+                    self.save_as_prompt();
+                    cx.notify();
+                    return;
+                }
+                ("s", false) => {
+                    self.save_active();
+                    cx.notify();
+                    return;
+                }
+                ("b", _) => {
+                    self.sidebar_visible = !self.sidebar_visible;
+                    cx.notify();
+                    return;
+                }
+                ("e", true) => {
+                    self.sidebar = SidebarView::Explorer;
+                    self.sidebar_visible = true;
+                    self.focus = FocusArea::Explorer;
+                    cx.notify();
+                    return;
+                }
+                ("f", true) => {
+                    self.sidebar = SidebarView::Search;
+                    self.sidebar_visible = true;
+                    self.focus = FocusArea::Search;
+                    cx.notify();
+                    return;
+                }
+                ("w", _) => {
+                    if let Some(i) = self.active {
+                        self.request_close_tab(i);
+                    }
+                    cx.notify();
+                    return;
+                }
+                ("n", _) => {
+                    self.new_untitled();
+                    cx.notify();
+                    return;
+                }
+                ("g", _) => {
+                    self.open_input(InputPurpose::GoToLine, "Go to Line/Column", "");
+                    cx.notify();
+                    return;
+                }
+                ("f", false) if self.focus != FocusArea::Find => {
+                    self.open_find();
+                    cx.notify();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        match self.focus {
+            FocusArea::Find => self.find_key(e, window, cx),
+            FocusArea::Search => self.search_key(e, window, cx),
+            FocusArea::Explorer => self.explorer_key(e, window, cx),
+            FocusArea::Editor => self.editor_key(e, window, cx),
+            _ => {}
+        }
+    }
+
+    fn page_lines(&self) -> usize {
+        ((self.geom.vp_h / LINE_H).floor() as usize)
+            .saturating_sub(1)
+            .max(1)
+    }
+
+    pub(crate) fn editor_motion(&mut self, motion: Motion, extend: bool) {
+        if let Some(open) = self.active_doc_mut() {
+            open.doc.move_cursor(motion, extend);
+        }
+        self.ensure_cursor_visible();
+    }
+
+    fn editor_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active.is_none() {
+            return;
+        }
+        let key = e.keystroke.key.as_str();
+        let mods = e.keystroke.modifiers.clone();
+        let ctrl = mods.control;
+        let shift = mods.shift;
+        let alt = mods.alt;
+
+        if ctrl {
+            let lower = key.to_ascii_lowercase();
+            match lower.as_str() {
+                "z" => {
+                    if let Some(open) = self.active_doc_mut() {
+                        if shift {
+                            open.doc.redo();
+                        } else {
+                            open.doc.undo();
+                        }
+                    }
+                }
+                "y" => {
+                    if let Some(open) = self.active_doc_mut() {
+                        open.doc.redo();
+                    }
+                }
+                "a" => {
+                    if let Some(open) = self.active_doc_mut() {
+                        open.doc.select_all();
+                    }
+                }
+                "c" => {
+                    if let Some(open) = self.active_doc() {
+                        let text = open.doc.selected_text();
+                        if !text.is_empty() {
+                            window.write_clipboard(&text);
+                        }
+                    }
+                }
+                "x" => {
+                    if let Some(open) = self.active_doc_mut() {
+                        let text = open.doc.delete_selection();
+                        if !text.is_empty() {
+                            window.write_clipboard(&text);
+                        }
+                    }
+                    self.ensure_cursor_visible();
+                }
+                "v" => {
+                    if let Some(text) = window.read_clipboard() {
+                        if let Some(open) = self.active_doc_mut() {
+                            open.doc.insert_text(&text);
+                        }
+                        self.ensure_cursor_visible();
+                    }
+                }
+                "left" => self.editor_motion(Motion::WordLeft, shift),
+                "right" => self.editor_motion(Motion::WordRight, shift),
+                "home" => self.editor_motion(Motion::DocStart, shift),
+                "end" => self.editor_motion(Motion::DocEnd, shift),
+                "backspace" | "h" => {
+                    if let Some(open) = self.active_doc_mut() {
+                        open.doc.delete_word_backward();
+                    }
+                    self.ensure_cursor_visible();
+                }
+                "delete" => {
+                    if let Some(open) = self.active_doc_mut() {
+                        open.doc.delete_forward();
+                    }
+                    self.ensure_cursor_visible();
+                }
+                "/" | "slash" => {
+                    if let Some(open) = self.active_doc_mut() {
+                        open.doc.toggle_line_comment();
+                    }
+                    self.ensure_cursor_visible();
+                }
+                _ => return,
+            }
+            cx.notify();
+            return;
+        }
+        if alt {
+            match key {
+                "Up" => {
+                    // Alt+Up/Down: scroll without moving the cursor
+                    self.scroll_editor(1.0, 0.0);
+                    cx.notify();
+                }
+                "Down" => {
+                    self.scroll_editor(-1.0, 0.0);
+                    cx.notify();
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        match key {
+            "Left" => self.editor_motion(Motion::Left, shift),
+            "Right" => self.editor_motion(Motion::Right, shift),
+            "Up" => self.editor_motion(Motion::Up, shift),
+            "Down" => self.editor_motion(Motion::Down, shift),
+            "Home" => self.editor_motion(Motion::Home, shift),
+            "End" => self.editor_motion(Motion::End, shift),
+            "Prior" | "Page_Up" => {
+                let n = self.page_lines();
+                self.editor_motion(Motion::PageUp(n), shift);
+            }
+            "Next" | "Page_Down" => {
+                let n = self.page_lines();
+                self.editor_motion(Motion::PageDown(n), shift);
+            }
+            "Return" | "KP_Enter" => {
+                if let Some(open) = self.active_doc_mut() {
+                    open.doc.insert_newline();
+                }
+                self.ensure_cursor_visible();
+            }
+            "BackSpace" => {
+                if let Some(open) = self.active_doc_mut() {
+                    open.doc.delete_backward();
+                }
+                self.ensure_cursor_visible();
+            }
+            "Delete" => {
+                if let Some(open) = self.active_doc_mut() {
+                    open.doc.delete_forward();
+                }
+                self.ensure_cursor_visible();
+            }
+            "Tab" => {
+                if let Some(open) = self.active_doc_mut() {
+                    if shift {
+                        open.doc.outdent();
+                    } else {
+                        open.doc.indent();
+                    }
+                }
+                self.ensure_cursor_visible();
+            }
+            "ISO_Left_Tab" | "BackTab" => {
+                if let Some(open) = self.active_doc_mut() {
+                    open.doc.outdent();
+                }
+                self.ensure_cursor_visible();
+            }
+            "Escape" => {
+                if let Some(open) = self.active_doc_mut() {
+                    let cursor = open.doc.cursor();
+                    open.doc.set_cursor(cursor, false);
+                }
+            }
+            "space" => {
+                if let Some(open) = self.active_doc_mut() {
+                    open.doc.insert_text(" ");
+                }
+                self.ensure_cursor_visible();
+            }
+            _ => {
+                if let Some(ch) = e.keystroke.key_char.as_deref() {
+                    if !ch.is_empty() && ch.chars().all(|c| !c.is_control()) {
+                        if let Some(open) = self.active_doc_mut() {
+                            if ch.chars().count() == 1 {
+                                open.doc.type_char(ch.chars().next().unwrap());
+                            } else {
+                                open.doc.insert_text(ch);
+                            }
+                        }
+                        self.ensure_cursor_visible();
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn explorer_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = e.keystroke.key.as_str();
+        let rows = self.workspace.rows();
+        if rows.is_empty() {
+            return;
+        }
+        let cur = self
+            .workspace
+            .selected
+            .as_ref()
+            .and_then(|p| rows.iter().position(|r| &r.path == p));
+        match key {
+            "Up" => {
+                let idx = match cur {
+                    Some(i) => i.saturating_sub(1),
+                    None => 0,
+                };
+                self.workspace.selected = Some(rows[idx].path.clone());
+            }
+            "Down" => {
+                let idx = match cur {
+                    Some(i) => (i + 1).min(rows.len() - 1),
+                    None => 0,
+                };
+                self.workspace.selected = Some(rows[idx].path.clone());
+            }
+            "Right" => {
+                if let Some(i) = cur {
+                    if rows[i].is_dir && !rows[i].expanded {
+                        let p = rows[i].path.clone();
+                        self.workspace.toggle_dir(&p);
+                    }
+                }
+            }
+            "Left" => {
+                if let Some(i) = cur {
+                    if rows[i].is_dir && rows[i].expanded {
+                        let p = rows[i].path.clone();
+                        self.workspace.toggle_dir(&p);
+                    } else if let Some(parent) = rows[i].path.parent() {
+                        self.workspace.selected = Some(parent.to_path_buf());
+                    }
+                }
+            }
+            "Return" | "KP_Enter" => {
+                if let Some(i) = cur {
+                    let row = rows[i].clone();
+                    if row.is_dir {
+                        self.workspace.toggle_dir(&row.path);
+                    } else {
+                        self.load_file(&row.path);
+                        let _ = window;
+                    }
+                }
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    fn search_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = e.keystroke.key.as_str();
+        let mods = &e.keystroke.modifiers;
+        match key {
+            "Escape" => {
+                if self.sidebar == SidebarView::Search {
+                    self.focus = FocusArea::Editor;
+                }
+            }
+            "Return" | "KP_Enter" => {
+                self.run_search();
+                let _ = window;
+            }
+            "BackSpace" => {
+                self.search_query.pop();
+                self.search_searched = false;
+                self.search_results.clear();
+            }
+            "space" => {
+                if !mods.control && !mods.alt {
+                    self.search_query.push(' ');
+                    self.search_searched = false;
+                    self.search_results.clear();
+                }
+            }
+            _ => {
+                if !mods.control && !mods.alt {
+                    if let Some(ch) = e.keystroke.key_char.as_deref() {
+                        if !ch.is_empty() && ch.chars().all(|c| !c.is_control()) {
+                            self.search_query.push_str(ch);
+                            self.search_searched = false;
+                            self.search_results.clear();
+                        }
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    // ---- find -------------------------------------------------------------
+
+    pub(crate) fn open_find(&mut self) {
+        self.find.open = true;
+        self.focus = FocusArea::Find;
+        if let Some(open) = self.active_doc() {
+            if let Some((a, b)) = open.doc.selected_range() {
+                if a.line == b.line {
+                    let text = open.doc.slice(a, b);
+                    if !text.is_empty() && !text.contains('\n') {
+                        self.find.query = text;
+                        self.find.index = 0;
+                    }
+                }
+            }
+        }
+        self.jump_to_find(0);
+    }
+
+    fn find_matches(&self) -> Vec<crate::model::document::FindMatch> {
+        let Some(open) = self.active_doc() else {
+            return Vec::new();
+        };
+        if self.find.query.is_empty() {
+            return Vec::new();
+        }
+        open.doc
+            .find_all(&self.find.query, self.find.case_sensitive, 2000)
+    }
+
+    fn jump_to_find(&mut self, index: usize) {
+        let matches = self.find_matches();
+        if matches.is_empty() {
+            self.find.index = 0;
+            return;
+        }
+        let idx = index % matches.len();
+        self.find.index = idx;
+        let m = matches[idx].clone();
+        if let Some(open) = self.active_doc_mut() {
+            open.doc.set_selection(m.start, m.end);
+        }
+        self.ensure_cursor_visible();
+    }
+
+    fn find_step(&mut self, delta: isize) {
+        let matches = self.find_matches();
+        if matches.is_empty() {
+            self.find.index = 0;
+            return;
+        }
+        let cur = self.find.index.min(matches.len() - 1) as isize;
+        let next = (cur + delta).rem_euclid(matches.len() as isize) as usize;
+        self.jump_to_find(next);
+    }
+
+    fn find_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = e.keystroke.key.as_str();
+        let mods = &e.keystroke.modifiers;
+        match key {
+            "Escape" => {
+                self.find.open = false;
+                self.focus = FocusArea::Editor;
+            }
+            "Return" | "KP_Enter" => {
+                if mods.shift {
+                    self.find_step(-1);
+                } else {
+                    self.find_step(1);
+                }
+            }
+            "BackSpace" => {
+                self.find.query.pop();
+                self.find.index = 0;
+                self.jump_to_find(0);
+            }
+            "space" => {
+                if !mods.control && !mods.alt {
+                    self.find.query.push(' ');
+                    self.find.index = 0;
+                    self.jump_to_find(0);
+                }
+            }
+            _ => {
+                if !mods.control && !mods.alt {
+                    if let Some(ch) = e.keystroke.key_char.as_deref() {
+                        if !ch.is_empty() && ch.chars().all(|c| !c.is_control()) {
+                            self.find.query.push_str(ch);
+                            self.find.index = 0;
+                            self.jump_to_find(0);
+                        }
+                    }
+                }
+            }
+        }
+        let _ = window;
+        cx.notify();
+    }
+
+    // ---- tabs / breadcrumbs -----------------------------------------------
+
+    pub(crate) fn render_editor_col(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut col = div().class("editor-col");
+        col = col.child(self.render_tabs(cx));
+        col = col.child(self.render_breadcrumbs(cx));
+        if self.active.is_some() {
+            col = col.child(self.render_viewport(cx));
+        } else {
+            col = col.child(self.render_welcome(cx));
+        }
+        col
+    }
+
+    fn render_tabs(&mut self, cx: &mut Context<Self>) -> Div {
+        let mut bar = div().class("tabs-bar");
+        for i in 0..self.docs.len() {
+            let active = self.active == Some(i);
+            let name = self.doc_display_name(i);
+            let dirty = self.docs[i].doc.dirty;
+            let lang = self.docs[i].doc.language;
+            let class = if active { "tab active" } else { "tab" };
+            let mut tab = div()
+                .id(format!("tab-{i}"))
+                .class(class)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.activate_doc(i);
+                        cx.notify();
+                    }),
+                )
+                .child(div().class("tab-top"))
+                .child(file_icon(lang))
+                .child(span().class("tab-name").child(name));
+            if dirty {
+                tab = tab.child(div().class("tab-dirty").child(div().class("tab-dirty-dot")));
+            }
+            tab = tab.child(
+                div()
+                    .id(format!("tab-close-{i}"))
+                    .class("tab-close")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.request_close_tab(i);
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        img()
+                            .src("assets/icons/close.svg")
+                            .css("width", "11px")
+                            .css("height", "11px"),
+                    ),
+            );
+            bar = bar.child(tab);
+        }
+        bar.child(div().class("tabs-spacer"))
+    }
+
+    fn render_breadcrumbs(&mut self, _cx: &mut Context<Self>) -> Div {
+        let mut crumbs = div().class("breadcrumbs");
+        let Some(open) = self.active_doc() else {
+            return crumbs;
+        };
+        let path = open.doc.path.clone();
+        let segments: Vec<String> = match path.as_deref() {
+            Some(p) => {
+                let rel = self.rel_path(p);
+                rel.split('/').map(str::to_string).collect()
+            }
+            None => vec![self.doc_display_name(self.active.unwrap())],
+        };
+        for (i, seg) in segments.iter().enumerate() {
+            if i > 0 {
+                crumbs = crumbs.child(span().class("crumb-sep").child("›"));
+            }
+            crumbs = crumbs.child(span().child(seg.clone()));
+        }
+        crumbs
+    }
+
+    fn welcome_action(id: &'static str, label: &str, key: &str, cx: &mut Context<Self>) -> Div {
+        div()
+            .id(id)
+            .class("welcome-action")
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.execute_command(id, window, cx);
+            }))
+            .child(span().child(label.to_string()))
+            .child(span().class("wkey").child(key.to_string()))
+    }
+
+    fn render_welcome(&mut self, cx: &mut Context<Self>) -> Div {
+        let mut actions = div().class("welcome-actions");
+        actions = actions
+            .child(Self::welcome_action(
+                "file.open_folder",
+                "Open Folder...",
+                "",
+                cx,
+            ))
+            .child(Self::welcome_action(
+                "file.new",
+                "New Text File",
+                "Ctrl+N",
+                cx,
+            ))
+            .child(Self::welcome_action(
+                "view.quick_open",
+                "Go to File...",
+                "Ctrl+P",
+                cx,
+            ))
+            .child(Self::welcome_action(
+                "view.command_palette",
+                "Show All Commands",
+                "Ctrl+Shift+P",
+                cx,
+            ))
+            .child(Self::welcome_action(
+                "view.search",
+                "Search",
+                "Ctrl+Shift+F",
+                cx,
+            ));
+        div()
+            .class("welcome")
+            .child(div().class("welcome-title").child("bucode"))
+            .child(
+                div()
+                    .class("welcome-sub")
+                    .child("A native code editor built on BUI"),
+            )
+            .child(actions)
+    }
+
+    // ---- viewport ---------------------------------------------------------
+
+    pub(crate) fn render_viewport(&mut self, cx: &mut Context<Self>) -> Div {
+        let idx = self.active.unwrap();
+        let char_w = self.char_w;
+        let gutter_w = self.gutter_w;
+        let vp_w = self.geom.vp_w;
+        let vp_h = self.geom.vp_h;
+        let show_cursor = matches!(self.focus, FocusArea::Editor | FocusArea::Find);
+
+        let find_open = self.find.open;
+        let find_focus = self.focus == FocusArea::Find;
+        let find_query = self.find.query.clone();
+        let find_case = self.find.case_sensitive;
+        let find_index = self.find.index;
+
+        // Snapshot what the layout needs, then compute tokens/find hits.
+        let (line_count, scroll_x, scroll_y, cursor, selection) = {
+            let open = &self.docs[idx];
+            (
+                open.doc.line_count(),
+                open.scroll_x,
+                open.scroll_y,
+                open.doc.cursor(),
+                open.doc.selection,
+            )
+        };
+        let first =
+            ((scroll_y / LINE_H).floor().max(0.0) as usize).min(line_count.saturating_sub(1));
+        let visible_rows = (vp_h / LINE_H).ceil() as usize + 2;
+        let last = (first + visible_rows).min(line_count.saturating_sub(1));
+
+        // Find matches for the visible lines and the widget's counter.
+        let mut find_by_line: HashMap<usize, Vec<(usize, usize, bool)>> = HashMap::new();
+        let mut find_count = 0usize;
+        let mut find_current = 0usize;
+        if find_open && !find_query.is_empty() {
+            let matches = self.docs[idx].doc.find_all(&find_query, find_case, 2000);
+            find_count = matches.len();
+            if find_count > 0 {
+                find_current = find_index.min(find_count - 1);
+                for (mi, m) in matches.iter().enumerate() {
+                    if m.start.line >= first && m.start.line <= last {
+                        find_by_line.entry(m.start.line).or_default().push((
+                            m.start.col,
+                            m.end.col,
+                            mi == find_current,
+                        ));
+                    }
+                }
+            }
+        }
+
+        let sel_range = selection.range();
+        let text_left = gutter_w + TEXT_PAD - scroll_x;
+        let current_disp = display_col(self.docs[idx].doc.line(cursor.line), cursor.col);
+
+        let mut layers: Vec<Div> = Vec::new();
+
+        // current line highlight
+        if show_cursor && cursor.line >= first && cursor.line <= last {
+            let y = cursor.line as f32 * LINE_H - scroll_y;
+            layers.push(
+                div()
+                    .class("current-line")
+                    .css("left", format!("{}px", gutter_w))
+                    .css("top", format!("{y}px"))
+                    .css("width", format!("{}px", (vp_w - gutter_w - 14.0).max(10.0)))
+                    .css("height", format!("{LINE_H}px")),
+            );
+        }
+
+        // selection and find highlight rectangles (under the text)
+        let mut rects: Vec<Div> = Vec::new();
+        for i in first..=last {
+            let y = i as f32 * LINE_H - scroll_y;
+            let line_str = self.docs[idx].doc.line(i).to_string();
+            let line_len = line_str.chars().count();
+            if let Some((s, e)) = sel_range {
+                if i >= s.line && i <= e.line {
+                    let sc = if i == s.line { s.col } else { 0 };
+                    let ec = if i == e.line { e.col } else { line_len };
+                    let empty_full = line_len == 0 && i < e.line;
+                    if ec > sc || empty_full {
+                        let d0 = display_col(&line_str, sc);
+                        let d1 = display_col(&line_str, ec);
+                        let x = gutter_w + TEXT_PAD + d0 as f32 * char_w - scroll_x;
+                        let w = ((d1.saturating_sub(d0)) as f32 * char_w).max(4.0);
+                        rects.push(
+                            div()
+                                .class("sel")
+                                .css("left", format!("{x}px"))
+                                .css("top", format!("{y}px"))
+                                .css("width", format!("{w}px"))
+                                .css("height", format!("{LINE_H}px")),
+                        );
+                    }
+                }
+            }
+            if let Some(hits) = find_by_line.get(&i) {
+                for (sc, ec, is_current) in hits {
+                    let d0 = display_col(&line_str, *sc);
+                    let d1 = display_col(&line_str, *ec).max(d0 + 1);
+                    let x = gutter_w + TEXT_PAD + d0 as f32 * char_w - scroll_x;
+                    let w = (d1 - d0) as f32 * char_w;
+                    let class = if *is_current {
+                        "find-current"
+                    } else {
+                        "find-match"
+                    };
+                    rects.push(
+                        div()
+                            .class(class)
+                            .css("left", format!("{x}px"))
+                            .css("top", format!("{y}px"))
+                            .css("width", format!("{w}px"))
+                            .css("height", format!("{LINE_H}px")),
+                    );
+                }
+            }
+        }
+        layers.extend(rects);
+
+        // visible lines: tokens become colored spans
+        let mut line_els: Vec<Div> = Vec::new();
+        let mut numbers: Vec<Div> = Vec::new();
+        for i in first..=last {
+            let y = i as f32 * LINE_H - scroll_y;
+            let line_str = self.docs[idx].doc.line(i).to_string();
+            let tokens = self.docs[idx].doc.highlight_line(i);
+
+            let mut spans: Vec<Div> = Vec::new();
+            let mut pos = 0usize;
+            let mut disp = 0usize;
+            let emit =
+                |text: &str, kind: Option<TokenKind>, spans: &mut Vec<Div>, disp: &mut usize| {
+                    if text.is_empty() {
+                        return;
+                    }
+                    let expanded = expand_tabs(text, *disp);
+                    *disp += expanded.chars().count();
+                    let el = span().child(expanded);
+                    spans.push(match kind {
+                        Some(k) => el.class(token_class(k)),
+                        None => el,
+                    });
+                };
+            for tok in &tokens {
+                if tok.start > pos && tok.start <= line_str.len() {
+                    emit(&line_str[pos..tok.start], None, &mut spans, &mut disp);
+                }
+                let s = tok.start.max(pos).min(line_str.len());
+                let e = tok.end.min(line_str.len());
+                if e > s {
+                    emit(&line_str[s..e], Some(tok.kind), &mut spans, &mut disp);
+                    pos = e;
+                }
+            }
+            if pos < line_str.len() {
+                emit(&line_str[pos..], None, &mut spans, &mut disp);
+            }
+
+            let mut line_el = div()
+                .class("code-line code")
+                .css("top", format!("{y}px"))
+                .css("left", format!("{text_left}px"));
+            for s in spans {
+                line_el = line_el.child(s);
+            }
+            line_els.push(line_el);
+
+            let num_class = if i == cursor.line && show_cursor {
+                "line-number current"
+            } else {
+                "line-number"
+            };
+            numbers.push(
+                div()
+                    .class(num_class)
+                    .css("top", format!("{y}px"))
+                    .css("width", format!("{gutter_w}px"))
+                    .child(format!("{}", i + 1)),
+            );
+        }
+        layers.extend(line_els);
+
+        // cursor
+        if show_cursor && cursor.line >= first && cursor.line <= last {
+            let y = cursor.line as f32 * LINE_H - scroll_y;
+            let x = gutter_w + TEXT_PAD + current_disp as f32 * char_w - scroll_x;
+            layers.push(
+                div()
+                    .class("cursor")
+                    .css("left", format!("{x}px"))
+                    .css("top", format!("{y}px"))
+                    .css("height", format!("{}px", LINE_H - 2.0))
+                    .css("width", "2px"),
+            );
+        }
+
+        // gutter (fixed horizontally, scrolls vertically with the text)
+        let mut gutter = div()
+            .class("gutter")
+            .css("width", format!("{gutter_w}px"))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                    let rel_y = e.position.y.0 - this.geom.vp_y;
+                    if let Some(open) = this.active_doc_mut() {
+                        let line = ((rel_y + open.scroll_y) / LINE_H).floor().max(0.0) as usize;
+                        let line = line.min(open.doc.line_count().saturating_sub(1));
+                        open.doc.select_line_at(line);
+                    }
+                    this.focus = FocusArea::Editor;
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            );
+        for n in numbers {
+            gutter = gutter.child(n);
+        }
+
+        // vertical scrollbar
+        let content_h = line_count as f32 * LINE_H + 8.0;
+        let mut scrollbar = div().class("scrollbar-track").on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                let rel_y = (e.position.y.0 - this.geom.vp_y).clamp(0.0, this.geom.vp_h);
+                let frac = if this.geom.vp_h > 1.0 {
+                    rel_y / this.geom.vp_h
+                } else {
+                    0.0
+                };
+                let content_h = this
+                    .active_doc()
+                    .map(|o| o.doc.line_count() as f32 * LINE_H + 8.0)
+                    .unwrap_or(0.0);
+                let max_y = (content_h - this.geom.vp_h).max(0.0);
+                if let Some(open) = this.active_doc_mut() {
+                    open.scroll_y = frac * max_y;
+                }
+                this.focus = FocusArea::Editor;
+                cx.stop_propagation();
+                cx.notify();
+            }),
+        );
+        if content_h > vp_h {
+            let thumb_h = (vp_h * vp_h / content_h).max(24.0);
+            let travel = (vp_h - thumb_h).max(0.0);
+            let max_y = (content_h - vp_h).max(1.0);
+            let frac = (scroll_y / max_y).clamp(0.0, 1.0);
+            let thumb_top = frac * travel;
+            scrollbar = scrollbar.child(
+                div()
+                    .class("scrollbar-thumb")
+                    .css("top", format!("{thumb_top}px"))
+                    .css("height", format!("{thumb_h}px")),
+            );
+        }
+
+        let mut viewport = div()
+            .id("editor-viewport")
+            .class("editor-viewport")
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                    this.focus = FocusArea::Editor;
+                    if let Some(pos) = this.position_from_point(e.position.x.0, e.position.y.0) {
+                        if let Some(open) = this.active_doc_mut() {
+                            if e.click_count >= 2 {
+                                open.doc.select_word_at(pos);
+                            } else if e.modifiers.shift {
+                                open.doc.set_cursor(pos, true);
+                            } else {
+                                open.doc.set_cursor(pos, false);
+                            }
+                        }
+                        this.dragging = true;
+                    }
+                    this.ensure_cursor_visible();
+                    cx.notify();
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
+                if e.pressed_button != Some(MouseButton::Left) {
+                    if this.dragging {
+                        this.dragging = false;
+                        cx.notify();
+                    }
+                    return;
+                }
+                if !this.dragging {
+                    return;
+                }
+                if let Some(pos) = this.position_from_point(e.position.x.0, e.position.y.0) {
+                    if let Some(open) = this.active_doc_mut() {
+                        let anchor = open.doc.selection.anchor;
+                        open.doc.set_selection(anchor, pos);
+                    }
+                    this.ensure_cursor_visible();
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.dragging {
+                        this.dragging = false;
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_scroll_wheel(cx.listener(|this, e: &ScrollWheelEvent, _, cx| {
+                if e.modifiers.shift {
+                    this.scroll_editor(0.0, e.delta);
+                } else {
+                    this.scroll_editor(e.delta, 0.0);
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }));
+
+        viewport = viewport
+            .child(
+                span()
+                    .id("charprobe")
+                    .class("code probe")
+                    .child("0000000000"),
+            )
+            .child(gutter)
+            .child(scrollbar);
+        for layer in layers {
+            viewport = viewport.child(layer);
+        }
+
+        if find_open {
+            let mut input = div()
+                .class(if find_focus {
+                    "find-input focus"
+                } else {
+                    "find-input"
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.focus = FocusArea::Find;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                );
+            if find_query.is_empty() {
+                input = input.child(span().class("placeholder").child("Find"));
+            } else {
+                input = input.child(find_query.clone());
+            }
+            let count_text = if find_query.is_empty() {
+                String::new()
+            } else if find_count == 0 {
+                "No results".to_string()
+            } else {
+                format!("{} of {}", find_current + 1, find_count)
+            };
+            let case_class = if find_case {
+                "find-toggle on"
+            } else {
+                "find-toggle"
+            };
+            let widget = div()
+                .class("find-widget")
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.focus = FocusArea::Find;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .class("find-row")
+                        .child(input)
+                        .child(span().class("find-count").child(count_text))
+                        .child(
+                            div()
+                                .class(case_class)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.find.case_sensitive = !this.find.case_sensitive;
+                                        this.find.index = 0;
+                                        this.jump_to_find(0);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("Aa"),
+                        )
+                        .child(
+                            div()
+                                .class("find-btn")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.find_step(-1);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    img()
+                                        .src("assets/icons/chevron-right.svg")
+                                        .css("width", "12px")
+                                        .css("height", "12px")
+                                        .css("transform", "rotate(-90deg)"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .class("find-btn")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.find_step(1);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    img()
+                                        .src("assets/icons/chevron-right.svg")
+                                        .css("width", "12px")
+                                        .css("height", "12px")
+                                        .css("transform", "rotate(90deg)"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .class("find-btn")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.find.open = false;
+                                        this.focus = FocusArea::Editor;
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    img()
+                                        .src("assets/icons/close.svg")
+                                        .css("width", "12px")
+                                        .css("height", "12px"),
+                                ),
+                        ),
+                );
+            viewport = viewport.child(widget);
+        }
+
+        viewport
+    }
+}

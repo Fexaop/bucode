@@ -1,0 +1,200 @@
+//! Command registry. Every user-visible action goes through a command id so
+//! keybindings, menus and the command palette execute the same code.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandGroup {
+    File,
+    Edit,
+    Selection,
+    View,
+    Go,
+    Help,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Command {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub group: CommandGroup,
+    pub keybinding: Option<&'static str>,
+}
+
+/// Display label like VS Code's "File: Save".
+impl Command {
+    pub fn palette_label(&self) -> String {
+        let cat = match self.group {
+            CommandGroup::File => "File",
+            CommandGroup::Edit => "Edit",
+            CommandGroup::Selection => "Selection",
+            CommandGroup::View => "View",
+            CommandGroup::Go => "Go",
+            CommandGroup::Help => "Help",
+        };
+        format!("{cat}: {}", self.title)
+    }
+}
+
+pub const COMMANDS: &[Command] = &[
+    Command {
+        id: "file.new",
+        title: "New Text File",
+        group: CommandGroup::File,
+        keybinding: Some("Ctrl+N"),
+    },
+    Command {
+        id: "file.open_folder",
+        title: "Open Folder...",
+        group: CommandGroup::File,
+        keybinding: None,
+    },
+    Command {
+        id: "file.save",
+        title: "Save",
+        group: CommandGroup::File,
+        keybinding: Some("Ctrl+S"),
+    },
+    Command {
+        id: "file.save_as",
+        title: "Save As...",
+        group: CommandGroup::File,
+        keybinding: Some("Ctrl+Shift+S"),
+    },
+    Command {
+        id: "file.close_editor",
+        title: "Close Editor",
+        group: CommandGroup::File,
+        keybinding: Some("Ctrl+W"),
+    },
+    Command {
+        id: "file.close_all",
+        title: "Close All Editors",
+        group: CommandGroup::File,
+        keybinding: None,
+    },
+    Command {
+        id: "edit.undo",
+        title: "Undo",
+        group: CommandGroup::Edit,
+        keybinding: Some("Ctrl+Z"),
+    },
+    Command {
+        id: "edit.redo",
+        title: "Redo",
+        group: CommandGroup::Edit,
+        keybinding: Some("Ctrl+Y"),
+    },
+    Command {
+        id: "edit.cut",
+        title: "Cut",
+        group: CommandGroup::Edit,
+        keybinding: Some("Ctrl+X"),
+    },
+    Command {
+        id: "edit.copy",
+        title: "Copy",
+        group: CommandGroup::Edit,
+        keybinding: Some("Ctrl+C"),
+    },
+    Command {
+        id: "edit.paste",
+        title: "Paste",
+        group: CommandGroup::Edit,
+        keybinding: Some("Ctrl+V"),
+    },
+    Command {
+        id: "edit.find",
+        title: "Find",
+        group: CommandGroup::Edit,
+        keybinding: Some("Ctrl+F"),
+    },
+    Command {
+        id: "edit.toggle_comment",
+        title: "Toggle Line Comment",
+        group: CommandGroup::Edit,
+        keybinding: Some("Ctrl+/"),
+    },
+    Command {
+        id: "selection.select_all",
+        title: "Select All",
+        group: CommandGroup::Selection,
+        keybinding: Some("Ctrl+A"),
+    },
+    Command {
+        id: "view.command_palette",
+        title: "Show All Commands",
+        group: CommandGroup::View,
+        keybinding: Some("Ctrl+Shift+P"),
+    },
+    Command {
+        id: "view.quick_open",
+        title: "Go to File...",
+        group: CommandGroup::View,
+        keybinding: Some("Ctrl+P"),
+    },
+    Command {
+        id: "view.toggle_sidebar",
+        title: "Toggle Side Bar",
+        group: CommandGroup::View,
+        keybinding: Some("Ctrl+B"),
+    },
+    Command {
+        id: "view.explorer",
+        title: "Show Explorer",
+        group: CommandGroup::View,
+        keybinding: Some("Ctrl+Shift+E"),
+    },
+    Command {
+        id: "view.search",
+        title: "Show Search",
+        group: CommandGroup::View,
+        keybinding: Some("Ctrl+Shift+F"),
+    },
+    Command {
+        id: "go.to_line",
+        title: "Go to Line/Column...",
+        group: CommandGroup::Go,
+        keybinding: Some("Ctrl+G"),
+    },
+    Command {
+        id: "go.line_start",
+        title: "Go to Beginning of Line",
+        group: CommandGroup::Go,
+        keybinding: Some("Home"),
+    },
+    Command {
+        id: "go.line_end",
+        title: "Go to End of Line",
+        group: CommandGroup::Go,
+        keybinding: Some("End"),
+    },
+    Command {
+        id: "help.about",
+        title: "About bucode",
+        group: CommandGroup::Help,
+        keybinding: None,
+    },
+];
+
+pub fn find(id: &str) -> Option<&'static Command> {
+    COMMANDS.iter().find(|c| c.id == id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_ids_are_unique() {
+        let mut ids: Vec<&str> = COMMANDS.iter().map(|c| c.id).collect();
+        ids.sort();
+        let n = ids.len();
+        ids.dedup();
+        assert_eq!(ids.len(), n);
+    }
+
+    #[test]
+    fn palette_label_has_category() {
+        let c = find("file.save").unwrap();
+        assert_eq!(c.palette_label(), "File: Save");
+    }
+}

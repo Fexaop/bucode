@@ -1,0 +1,585 @@
+#!/usr/bin/env python3
+"""Benchmark bucode against rscode and VS Code on Linux, using rscode's definitions.
+
+Metrics (rscode docs/performance.md, "Whole app, measured from outside"):
+  window_s   launch -> first on-screen window wider than 400 px
+  ready_s    launch -> start of the first 2 s after the window with the process tree
+             using under 10% of a core in each 0.5 s
+  cpu_s      CPU time of the process tree at ready (including exited children)
+  idle_pct   CPU of the tree from IDLE_FROM s after launch over IDLE_SECONDS
+  quit_s     WM_DELETE_WINDOW to the window -> every process of the tree is gone
+  memory     peak anonymous/RSS of the tree, sum of per-process peaks, and PSS,
+             anonymous and RSS of the tree at the end of the idle window (MiB)
+  processes  processes in the tree at the end of the idle window
+  exthost    PSS of extension-host processes at the end of the idle window (MiB)
+
+All three editors open the same folder, each with its own user-data and empty
+extensions dir, warm file cache, one warm-up run not counted, randomised order
+per round. Windows open on a private Xvfb display, never on the live desktop.
+
+    python3 bench/bench.py --folder <dir> --runs 6 --long-runs 3
+
+Environment: BUCODE, RSCODE, VSCODE override the editor binaries.
+"""
+import argparse
+import json
+import os
+import platform
+import random
+import re
+import shutil
+import signal
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import sampler  # noqa: E402
+import window as xwin  # noqa: E402
+
+SETTINGS = {"chat.disableAIFeatures": True}
+REPO = os.path.dirname(HERE)
+DEFAULT_BUCODE = os.path.join(REPO, 'target', 'release', 'bucode')
+DEFAULT_RSCODE = '/tmp/rscode-release/RSCode-linux-x64/rscode'
+DEFAULT_VSCODE = '/usr/share/code/code'
+
+
+def log(msg):
+    print(msg, file=sys.stderr, flush=True)
+
+
+def read_text(path):
+    try:
+        with open(path) as file:
+            return file.read()
+    except OSError:
+        return ''
+
+
+def proc_stat_state(pid):
+    text = read_text(f'/proc/{pid}/stat')
+    if not text:
+        return None
+    try:
+        return text[text.rindex(')') + 2:].split()[0]
+    except (ValueError, IndexError):
+        return None
+
+
+def alive(pid):
+    state = proc_stat_state(pid)
+    return state is not None and state != 'Z'
+
+
+def load1():
+    try:
+        with open('/proc/loadavg') as file:
+            return float(file.read().split()[0])
+    except OSError:
+        return 0.0
+
+
+def wait_for_quiet(max_load, max_wait):
+    waited = 0
+    while True:
+        load = load1()
+        if load < max_load or waited >= max_wait:
+            if load >= max_load:
+                log(f'bench: load is {load:.2f} after waiting {max_wait}s; measuring anyway')
+            return load
+        time.sleep(5)
+        waited += 5
+
+
+def cpu_samples(cpu_log):
+    lines = read_text(cpu_log).split('\n')[:-1]
+    out = []
+    for line in lines:
+        parts = line.split()
+        if len(parts) == 2:
+            try:
+                out.append((float(parts[0]), float(parts[1])))
+            except ValueError:
+                pass
+    return out
+
+
+def latest_cpu(cpu_log):
+    samples = cpu_samples(cpu_log)
+    return samples[-1] if samples else None
+
+
+def wait_ready(cpu_log, shown, start, timeout):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        quiet = sampler.ready(cpu_samples(cpu_log), shown)
+        if quiet is not None:
+            return quiet
+        time.sleep(0.2)
+    raise TimeoutError(f'cpu did not settle within {timeout}s')
+
+
+def parse_sampler_output(text):
+    lines = [line for line in text.splitlines() if line.strip()]
+    if not lines:
+        return None
+    head = lines[0].split()
+    if len(head) != 13:
+        return None
+    keys = ['peak_anonymous_mib', 'peak_rss_mib', 'process_peaks_rss_mib', 'pss_mib', 'anonymous_mib',
+            'rss_mib', 'swap_mib', 'watches', 'max_user_watches', 'max_load', 'processes',
+            'exthost_pss_mib', 'exthost_processes']
+    info = {key: (float(v) if key == 'max_load' else int(v)) for key, v in zip(keys, head)}
+    procs = []
+    for line in lines[1:]:
+        parts = line.split(' ', 2)
+        if len(parts) >= 2:
+            try:
+                procs.append((int(parts[0]), int(parts[1]), parts[2] if len(parts) > 2 else ''))
+            except ValueError:
+                pass
+    info['_processes_detail'] = procs
+    return info
+
+
+def kill_group(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+def quit_app(win_id, root_pid, pids, timeout=30.0):
+    """Send WM_DELETE_WINDOW and wait until every tracked process is gone."""
+    tracked = set(pids) | {root_pid}
+    started = time.time()
+    xwin.send_quit(win_id)
+    deadline = started + timeout
+    while time.time() < deadline:
+        if not any(alive(pid) for pid in tracked):
+            return time.time() - started
+        # catch children spawned after the snapshot
+        listed = sampler.list_processes()
+        members = sampler.grow({key for key in listed if key[0] == root_pid}, listed)
+        tracked |= {pid for pid, _ in members}
+        time.sleep(0.05)
+    return None
+
+
+class App:
+    def __init__(self, name, binary, version, flags):
+        self.name = name
+        self.binary = binary
+        self.version = version
+        self.flags = flags
+
+    def command(self, data_dir, folder):
+        if self.name == 'bucode':
+            return [self.binary, folder]
+        return [self.binary, *self.flags, '--disable-workspace-trust', '--user-data-dir', f'{data_dir}/user-data',
+                '--extensions-dir', f'{data_dir}/extensions', folder]
+
+
+def detect_version(binary):
+    # VS Code's Electron binary does not answer --version; its product.json does.
+    # (rscode ships a product.json too, but keeps a longer version in --version.)
+    product = os.path.join(os.path.dirname(binary), 'resources', 'app', 'product.json')
+    if os.path.basename(binary) in ('code', 'code-insiders') and os.path.isfile(product):
+        try:
+            with open(product) as file:
+                return json.load(file).get('version', 'unknown')
+        except (OSError, ValueError):
+            pass
+    try:
+        out = subprocess.run([binary, '--version'], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return 'unknown'
+    lines = [line.strip() for line in out.splitlines() if line.strip()]
+    return lines[0] if lines else 'unknown'
+
+
+def make_apps(selected):
+    env = os.environ
+    specs = {
+        'bucode': (env.get('BUCODE', DEFAULT_BUCODE), []),
+        'rscode': (env.get('RSCODE', DEFAULT_RSCODE), []),
+        'vscode': (env.get('VSCODE', DEFAULT_VSCODE), [
+            '--no-sandbox', '--disable-dev-shm-usage',
+            '--disable-extension', 'GitHub.copilot-chat',
+        ]),
+    }
+    apps = []
+    for name in selected:
+        binary, flags = specs[name]
+        if not os.path.isfile(binary) or not os.access(binary, os.X_OK):
+            sys.exit(f'bench: missing executable for {name}: {binary} (set {name.upper()})')
+        apps.append(App(name, binary, detect_version(binary), flags))
+    return apps
+
+
+class Xvfb:
+    def __init__(self):
+        self.proc = None
+        self.display = None
+
+    def start(self):
+        number = None
+        for n in range(90, 130):
+            if not os.path.exists(f'/tmp/.X11-unix/X{n}') and not os.path.exists(f'/tmp/.X{n}-lock'):
+                number = n
+                break
+        if number is None:
+            sys.exit('bench: no free X display number between :90 and :129')
+        self.proc = subprocess.Popen(
+            ['Xvfb', f':{number}', '-screen', '0', '1600x1000x24', '-nolisten', 'tcp'],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            if self.proc.poll() is not None:
+                sys.exit('bench: Xvfb exited during startup')
+            if os.path.exists(f'/tmp/.X11-unix/X{number}'):
+                self.display = f':{number}'
+                return self.display
+            time.sleep(0.05)
+        sys.exit('bench: Xvfb did not create its socket in 5 s')
+
+    def stop(self):
+        if self.proc is not None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+
+
+def run_once(app, data_dir, folder, env, long_run, args, scratch, round_index):
+    cpu_log = os.path.join(data_dir, f'cpu-{round_index}.log')
+    app_log_path = os.path.join(scratch, 'logs', f'{app.name}-{round_index}.log')
+    os.makedirs(os.path.dirname(app_log_path), exist_ok=True)
+    for path in (cpu_log,):
+        if os.path.exists(path):
+            os.remove(path)
+
+    wait_for_quiet(args.max_load, args.load_wait)
+    before = [w for w, _, _ in xwin.wide_windows()]
+    cmd = app.command(data_dir, folder)
+    app_env = dict(env)
+    app_env['BENCH_DATA'] = data_dir
+    app_env['FOLDER'] = folder
+    start = time.time()
+    log_file = open(app_log_path, 'ab')
+    proc = subprocess.Popen(cmd, env=app_env, stdin=subprocess.DEVNULL, stdout=log_file,
+                            stderr=subprocess.STDOUT, start_new_session=True)
+    sampler_proc = subprocess.Popen(
+        [sys.executable, os.path.join(HERE, 'sampler.py'), 'watch', str(proc.pid), cpu_log],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    metrics = {'app': app.name, 'round': round_index, 'long': int(long_run)}
+    win_id = None
+    try:
+        found = xwin.wait_new(before, 60.0)
+        if found is None:
+            raise TimeoutError('no window in 60 s')
+        shown, win_id = found
+        ready_at, cpu_at_ready = wait_ready(cpu_log, shown, start, 180.0)
+        metrics['window_s'] = round(shown - start, 3)
+        metrics['ready_s'] = round(ready_at - start, 3)
+        metrics['cpu_s'] = round(cpu_at_ready, 3)
+        if long_run:
+            target = start + args.idle_from
+            while time.time() < target:
+                time.sleep(min(0.25, max(0.0, target - time.time())))
+            s0 = latest_cpu(cpu_log)
+            time.sleep(args.idle_seconds)
+            s1 = latest_cpu(cpu_log)
+            if s0 is None or s1 is None or s1[0] <= s0[0]:
+                raise RuntimeError('no CPU samples around the idle window')
+            metrics['idle_pct'] = round((s1[1] - s0[1]) / (s1[0] - s0[0]) * 100.0, 2)
+
+        sampler_proc.send_signal(signal.SIGTERM)
+        out, err = sampler_proc.communicate(timeout=20)
+        sampler_proc = None
+        if err.strip():
+            log(f'  sampler stderr ({app.name} r{round_index}): {err.strip()[:200]}')
+        info = parse_sampler_output(out)
+        if info is None:
+            raise RuntimeError(f'bad sampler output: {out[:200]!r}')
+        pids = [pid for pid, _, _ in info['_processes_detail']]
+        if long_run:
+            for key in ('peak_anonymous_mib', 'peak_rss_mib', 'process_peaks_rss_mib', 'pss_mib',
+                        'anonymous_mib', 'rss_mib', 'swap_mib', 'watches', 'max_load', 'processes',
+                        'exthost_pss_mib', 'exthost_processes'):
+                metrics[key] = info[key]
+            with open(os.path.join(scratch, 'logs', f'{app.name}-{round_index}.procs'), 'w') as file:
+                for pid, pss, cmdline in sorted(info['_processes_detail'], key=lambda v: -v[1]):
+                    file.write(f'{pid}\t{pss}\t{cmdline}\n')
+        else:
+            metrics['max_load'] = info['max_load']
+
+        quit_s = quit_app(win_id, proc.pid, pids, timeout=30.0)
+        if quit_s is None:
+            kill_group(proc)
+            raise TimeoutError('did not quit in 30 s after WM_DELETE_WINDOW')
+        metrics['quit_s'] = round(quit_s, 3)
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+        if long_run and app.name == 'vscode':
+            # VS Code overwrites its process argv on Linux, so its extension host
+            # can miss the command-line match. Its main log names the pid on exit.
+            found_pids = re.findall(r'Extension host with pid (\d+)', read_text(app_log_path))
+            if found_pids:
+                target = int(found_pids[-1])
+                for pid, pss, _ in info['_processes_detail']:
+                    if pid == target:
+                        metrics['exthost_pss_mib'] = pss
+                        metrics['exthost_processes'] = 1
+                        break
+        return metrics
+    except Exception as exc:  # noqa: BLE001 - benchmark harness reports the failure
+        metrics['error'] = f'{type(exc).__name__}: {exc}'
+        log(f'  FAILED {app.name} round {round_index}: {metrics["error"]}')
+        kill_group(proc)
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+        return metrics
+    finally:
+        if sampler_proc is not None and sampler_proc.poll() is None:
+            sampler_proc.kill()
+            try:
+                sampler_proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+        log_file.close()
+        if win_id is not None and alive(proc.pid):
+            kill_group(proc)
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+
+
+COLUMNS = ['app', 'round', 'long', 'window_s', 'ready_s', 'cpu_s', 'idle_pct', 'quit_s',
+           'peak_anonymous_mib', 'peak_rss_mib', 'process_peaks_rss_mib', 'pss_mib', 'anonymous_mib',
+           'rss_mib', 'exthost_pss_mib', 'exthost_processes', 'processes', 'watches', 'max_load',
+           'swap_mib', 'error']
+
+MEDIAN_COLUMNS_ALL = ['window_s', 'ready_s', 'cpu_s', 'quit_s']
+MEDIAN_COLUMNS_LONG = ['idle_pct', 'peak_anonymous_mib', 'peak_rss_mib', 'process_peaks_rss_mib',
+                       'pss_mib', 'anonymous_mib', 'rss_mib', 'exthost_pss_mib', 'exthost_processes',
+                       'processes', 'watches', 'swap_mib', 'max_load']
+
+
+def median(values):
+    values = [v for v in values if isinstance(v, (int, float))]
+    if not values:
+        return None
+    return statistics.median(values)
+
+
+def summarize(rows, apps):
+    summary = {}
+    for app in apps:
+        mine = [r for r in rows if r['app'] == app.name and 'error' not in r]
+        longs = [r for r in mine if r.get('long')]
+        entry = {'runs': len(mine), 'long_runs': len(longs)}
+        for key in MEDIAN_COLUMNS_ALL:
+            entry[key] = median([r.get(key) for r in mine])
+        for key in MEDIAN_COLUMNS_LONG:
+            entry[key] = median([r.get(key) for r in longs])
+        summary[app.name] = entry
+    return summary
+
+
+def fmt(value, digits=2):
+    if value is None:
+        return '—'
+    if isinstance(value, float):
+        return f'{value:.{digits}f}'
+    return str(value)
+
+
+def print_report(summary, apps, meta):
+    log('')
+    log(f"Benchmark: {meta['date']} · {meta['cpu_model']} · {meta['cores']} cores · "
+        f"{meta['mem_gib']:.1f} GiB · kernel {meta['kernel']} · load {meta['load_before_run']:.2f}")
+    for app in apps:
+        log(f'  {app.name}: {app.version} ({app.binary})')
+    log('')
+    rows = [
+        ('window_s', 'First window (s)', 2),
+        ('ready_s', 'Ready (s)', 2),
+        ('cpu_s', 'CPU until ready (s)', 2),
+        ('quit_s', 'Quit (s)', 2),
+        ('idle_pct', 'Idle CPU (% of a core)', 1),
+        ('peak_anonymous_mib', 'Peak anonymous memory (MiB)', 0),
+        ('peak_rss_mib', 'Peak RSS (MiB)', 0),
+        ('process_peaks_rss_mib', "Sum of processes' peak RSS (MiB)", 0),
+        ('pss_mib', 'PSS at idle (MiB)', 0),
+        ('anonymous_mib', 'Anonymous at idle (MiB)', 0),
+        ('rss_mib', 'RSS at idle (MiB)', 0),
+        ('exthost_pss_mib', 'Extension host PSS (MiB)', 0),
+        ('processes', 'Processes at idle', 0),
+    ]
+    header = '| Metric | ' + ' | '.join(app.name for app in apps) + ' |'
+    sep = '|---|' + '|'.join('---:' for _ in apps) + '|'
+    log(header)
+    log(sep)
+    for key, label, digits in rows:
+        values = []
+        for app in apps:
+            entry = summary[app.name]
+            v = entry.get(key)
+            if key == 'processes':
+                values.append('—' if v is None else str(int(v)))
+            else:
+                values.append(fmt(v, digits))
+        log(f'| {label} | ' + ' | '.join(values) + ' |')
+    log('')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--folder', default='/tmp/rscode-probe')
+    parser.add_argument('--runs', type=int, default=6, help='measured rounds (default 6)')
+    parser.add_argument('--long-runs', type=int, default=3, help='rounds with idle + memory (default 3)')
+    parser.add_argument('--warmup', type=int, default=1)
+    parser.add_argument('--idle-from', type=float, default=60.0)
+    parser.add_argument('--idle-seconds', type=float, default=30.0)
+    parser.add_argument('--max-load', type=float, default=10.0)
+    parser.add_argument('--load-wait', type=float, default=120.0)
+    parser.add_argument('--seed', type=int, default=20261224)
+    parser.add_argument('--apps', default='bucode,rscode,vscode')
+    parser.add_argument('--out', default=os.path.join(HERE, 'results', 'latest.tsv'))
+    parser.add_argument('--no-xvfb', action='store_true', help='use the existing $DISPLAY instead of a private Xvfb')
+    parser.add_argument('--keep', action='store_true', help='keep the scratch dir and app logs')
+    args = parser.parse_args()
+
+    if not os.path.isdir(args.folder):
+        sys.exit(f'bench: folder does not exist: {args.folder}')
+    folder = os.path.abspath(args.folder)
+    apps = make_apps([name.strip() for name in args.apps.split(',') if name.strip()])
+
+    xvfb = None
+    if not args.no_xvfb:
+        xvfb = Xvfb()
+        display = xvfb.start()
+    else:
+        display = os.environ.get('DISPLAY')
+        if not display:
+            sys.exit('bench: --no-xvfb needs DISPLAY')
+
+    env = dict(os.environ)
+    env['DISPLAY'] = display
+    env['WAYLAND_DISPLAY'] = ''
+    env['XDG_SESSION_TYPE'] = 'x11'
+    os.environ['DISPLAY'] = display
+    os.environ['WAYLAND_DISPLAY'] = ''
+    os.environ['XDG_SESSION_TYPE'] = 'x11'
+
+    scratch = tempfile.mkdtemp(prefix='bucode-bench-')
+    os.makedirs(os.path.join(scratch, 'logs'), exist_ok=True)
+    rows = []
+    try:
+        data_dirs = {}
+        for app in apps:
+            data = os.path.join(scratch, app.name)
+            os.makedirs(os.path.join(data, 'user-data', 'User'), exist_ok=True)
+            os.makedirs(os.path.join(data, 'extensions'), exist_ok=True)
+            with open(os.path.join(data, 'user-data', 'User', 'settings.json'), 'w') as file:
+                json.dump(SETTINGS, file)
+            data_dirs[app.name] = data
+
+        rng = random.Random(args.seed)
+        total = args.warmup + args.runs
+        for index in range(total):
+            warmup = index < args.warmup
+            round_index = index - args.warmup + 1
+            order = list(apps)
+            rng.shuffle(order)
+            for app in order:
+                tag = 'warm-up' if warmup else f'round {round_index}/{args.runs}'
+                long_run = (not warmup) and round_index <= args.long_runs
+                log(f'{tag} · {app.name}{" · long" if long_run else ""}')
+                row = run_once(app, data_dirs[app.name], folder, env, long_run, args,
+                               scratch, 0 if warmup else round_index)
+                if 'error' in row:
+                    log(f'  -> {row["error"]}')
+                else:
+                    log('  -> window {window_s:.2f}s ready {ready_s:.2f}s cpu {cpu_s:.2f}s quit {quit_s:.2f}s'
+                        .format(**row))
+                if not warmup:
+                    rows.append(row)
+
+        summary = summarize(rows, apps)
+        meta = {
+            'date': time.strftime('%Y-%m-%d %H:%M:%S %Z'),
+            'folder': folder,
+            'folder_files': sum(len(files) for _, _, files in os.walk(folder)),
+            'folder_dirs': sum(len(dirs) for _, dirs, _ in os.walk(folder)),
+            'display': f'Xvfb {display} 1600x1000x24' if xvfb else f'existing {display}',
+            'cpu_model': '',
+            'cores': os.cpu_count(),
+            'mem_gib': 0.0,
+            'kernel': platform.release(),
+            'load_before_run': load1(),
+            'runs': args.runs,
+            'long_runs': args.long_runs,
+            'idle_from': args.idle_from,
+            'idle_seconds': args.idle_seconds,
+            'settings': SETTINGS,
+            'apps': {app.name: {'version': app.version, 'binary': app.binary} for app in apps},
+            'python': platform.python_version(),
+        }
+        cpuinfo = read_text('/proc/cpuinfo')
+        for line in cpuinfo.splitlines():
+            if line.startswith('model name'):
+                meta['cpu_model'] = line.split(':', 1)[1].strip()
+                break
+        for line in read_text('/proc/meminfo').splitlines():
+            if line.startswith('MemTotal'):
+                meta['mem_gib'] = round(int(line.split()[1]) / 1024 / 1024, 1)
+                break
+
+        os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+        tmp = args.out + '.tmp'
+        with open(tmp, 'w') as file:
+            file.write('\t'.join(COLUMNS) + '\n')
+            for row in rows:
+                file.write('\t'.join(str(row.get(col, '')) for col in COLUMNS) + '\n')
+            file.write('\n')
+            file.write('# medians (long-run metrics from long runs)\n')
+            file.write('app\tmetric\tmedian\truns\n')
+            for app in apps:
+                entry = summary[app.name]
+                for key in MEDIAN_COLUMNS_ALL + MEDIAN_COLUMNS_LONG:
+                    if entry.get(key) is None:
+                        continue
+                    n = entry['long_runs'] if key in MEDIAN_COLUMNS_LONG else entry['runs']
+                    file.write(f"{app.name}\t{key}\t{entry[key]}\t{n}\n")
+        os.replace(tmp, args.out)
+        with open(args.out.replace('.tsv', '.meta.json'), 'w') as file:
+            json.dump(meta, file, indent=2)
+        print_report(summary, apps, meta)
+        log(f'wrote {args.out}')
+    finally:
+        if xvfb is not None:
+            xvfb.stop()
+        if args.keep:
+            log(f'kept scratch dir {scratch}')
+        else:
+            shutil.rmtree(scratch, ignore_errors=True)
+
+
+if __name__ == '__main__':
+    main()

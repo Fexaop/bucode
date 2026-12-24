@@ -1,0 +1,69 @@
+//! Status bar: git branch on the left; cursor, indentation, encoding,
+//! language on the right.
+
+use blenderui::prelude::*;
+
+use super::{FocusArea, SidebarView, Workbench};
+
+impl Workbench {
+    pub(crate) fn render_statusbar(&mut self, cx: &mut Context<Self>) -> Div {
+        let mut left = div().class("status-left");
+        if let Some(branch) = self.workspace.git_branch.clone() {
+            left = left.child(
+                div()
+                    .class("status-item")
+                    .child(img().src("assets/icons/git.svg"))
+                    .child(branch),
+            );
+        } else {
+            left = left.child(
+                div()
+                    .class("status-item")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.sidebar = SidebarView::SourceControl;
+                        this.sidebar_visible = true;
+                        cx.notify();
+                    }))
+                    .child(img().src("assets/icons/git.svg"))
+                    .child("0"),
+            );
+        }
+        if let Some(msg) = self.status_message.clone() {
+            left = left.child(div().class("status-item").child(msg));
+        }
+
+        let mut right = div().class("status-right");
+        if let Some(open) = self.active_doc() {
+            let cursor = open.doc.cursor();
+            right = right.child(
+                div()
+                    .id("status-cursor")
+                    .class("status-item")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.focus = FocusArea::Editor;
+                        cx.notify();
+                    }))
+                    .child(format!("Ln {}, Col {}", cursor.line + 1, cursor.col + 1)),
+            );
+            right = right.child(div().class("status-item").child("Spaces: 4"));
+            right = right.child(div().class("status-item").child("UTF-8"));
+            right = right.child(div().class("status-item").child("LF"));
+            right = right.child(
+                div()
+                    .id("status-language")
+                    .class("status-item")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_palette(super::PaletteMode::Command);
+                        cx.notify();
+                    }))
+                    .child(open.doc.language.name()),
+            );
+        } else if self.workspace.root.is_some() {
+            right = right.child(div().class("status-item").child("Spaces: 4"));
+            right = right.child(div().class("status-item").child("UTF-8"));
+            right = right.child(div().class("status-item").child("LF"));
+        }
+
+        div().class("statusbar").child(left).child(right)
+    }
+}

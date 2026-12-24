@@ -1,0 +1,441 @@
+//! Command palette, quick open, input prompts and confirmation dialogs.
+
+use blenderui::prelude::*;
+
+use crate::model::commands::COMMANDS;
+use crate::model::fuzzy::{fuzzy_match, highlight_runs};
+
+use super::{
+    ConfirmAction, ConfirmState, FocusArea, InputState, Overlay, PaletteItem, PaletteMode,
+    PalettePayload, PaletteState, Workbench,
+};
+
+const PALETTE_ROWS: usize = 12;
+const MAX_FILE_ITEMS: usize = 200;
+
+impl Workbench {
+    pub(crate) fn open_palette(&mut self, mode: PaletteMode) {
+        let items = self.build_palette_items(mode, "");
+        self.overlay = Overlay::Palette(PaletteState {
+            mode,
+            query: String::new(),
+            selected: 0,
+            items,
+        });
+        self.focus = FocusArea::Palette;
+    }
+
+    fn build_palette_items(&self, mode: PaletteMode, query: &str) -> Vec<PaletteItem> {
+        let mut scored: Vec<(i64, PaletteItem)> = Vec::new();
+        match mode {
+            PaletteMode::Command => {
+                for cmd in COMMANDS {
+                    let label = cmd.palette_label();
+                    if query.is_empty() {
+                        scored.push((
+                            0,
+                            PaletteItem {
+                                label,
+                                detail: cmd.keybinding.unwrap_or("").to_string(),
+                                positions: Vec::new(),
+                                payload: PalettePayload::Command(cmd.id),
+                            },
+                        ));
+                    } else if let Some(m) = fuzzy_match(query, &label) {
+                        scored.push((
+                            m.score,
+                            PaletteItem {
+                                label,
+                                detail: cmd.keybinding.unwrap_or("").to_string(),
+                                positions: m.positions,
+                                payload: PalettePayload::Command(cmd.id),
+                            },
+                        ));
+                    }
+                }
+            }
+            PaletteMode::QuickOpen => {
+                let root = self.workspace.root.clone();
+                for path in &self.workspace.file_index {
+                    let rel = match &root {
+                        Some(r) => path
+                            .strip_prefix(r)
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|_| path.display().to_string()),
+                        None => path.display().to_string(),
+                    };
+                    if query.is_empty() {
+                        scored.push((
+                            0,
+                            PaletteItem {
+                                label: rel,
+                                detail: String::new(),
+                                positions: Vec::new(),
+                                payload: PalettePayload::File(path.clone()),
+                            },
+                        ));
+                    } else if let Some(m) = fuzzy_match(query, &rel) {
+                        scored.push((
+                            m.score,
+                            PaletteItem {
+                                label: rel,
+                                detail: String::new(),
+                                positions: m.positions,
+                                payload: PalettePayload::File(path.clone()),
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+        if !query.is_empty() {
+            scored.sort_by(|a, b| b.0.cmp(&a.0));
+        }
+        scored
+            .into_iter()
+            .take(MAX_FILE_ITEMS)
+            .map(|(_, item)| item)
+            .collect()
+    }
+
+    fn rebuild_palette(&mut self, query: &str) {
+        let Overlay::Palette(state) = &mut self.overlay else {
+            return;
+        };
+        state.query = query.to_string();
+        state.selected = 0;
+        let mode = state.mode;
+        let items = self.build_palette_items(mode, query);
+        if let Overlay::Palette(state) = &mut self.overlay {
+            state.items = items;
+        }
+    }
+
+    fn accept_palette_item(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Overlay::Palette(state) = std::mem::replace(&mut self.overlay, Overlay::None) else {
+            return;
+        };
+        self.focus = FocusArea::Editor;
+        if let Some(item) = state.items.get(idx) {
+            match item.payload.clone() {
+                PalettePayload::Command(id) => {
+                    self.execute_command(id, window, cx);
+                    return;
+                }
+                PalettePayload::File(path) => {
+                    self.load_file(&path);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn palette_key(
+        &mut self,
+        e: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = e.keystroke.key.as_str();
+        let mods = &e.keystroke.modifiers;
+        match key {
+            "Escape" => {
+                self.overlay = Overlay::None;
+                self.focus = FocusArea::Editor;
+            }
+            "Up" | "Prior" | "Page_Up" => {
+                if let Overlay::Palette(state) = &mut self.overlay {
+                    if !state.items.is_empty() {
+                        state.selected = if state.selected == 0 {
+                            state.items.len() - 1
+                        } else {
+                            state.selected - 1
+                        };
+                    }
+                }
+            }
+            "Down" | "Next" | "Page_Down" => {
+                if let Overlay::Palette(state) = &mut self.overlay {
+                    if !state.items.is_empty() {
+                        state.selected = (state.selected + 1) % state.items.len();
+                    }
+                }
+            }
+            "Return" | "KP_Enter" => {
+                let selected = match &self.overlay {
+                    Overlay::Palette(s) => s.selected,
+                    _ => 0,
+                };
+                self.accept_palette_item(selected, window, cx);
+                return;
+            }
+            "BackSpace" => {
+                let mut q = match &self.overlay {
+                    Overlay::Palette(s) => s.query.clone(),
+                    _ => String::new(),
+                };
+                q.pop();
+                self.rebuild_palette(&q);
+            }
+            "space" => {
+                if !mods.control && !mods.alt {
+                    let q = match &self.overlay {
+                        Overlay::Palette(s) => s.query.clone(),
+                        _ => String::new(),
+                    };
+                    self.rebuild_palette(&format!("{q} "));
+                }
+            }
+            _ => {
+                if !mods.control && !mods.alt {
+                    if let Some(ch) = e.keystroke.key_char.as_deref() {
+                        if !ch.is_empty() && ch.chars().all(|c| !c.is_control()) {
+                            let q = match &self.overlay {
+                                Overlay::Palette(s) => s.query.clone(),
+                                _ => String::new(),
+                            };
+                            self.rebuild_palette(&format!("{q}{ch}"));
+                        }
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn input_key(
+        &mut self,
+        e: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = e.keystroke.key.as_str();
+        let mods = &e.keystroke.modifiers;
+        match key {
+            "Escape" => {
+                self.overlay = Overlay::None;
+                self.focus = FocusArea::Editor;
+            }
+            "Return" | "KP_Enter" => {
+                self.submit_input(window, cx);
+                return;
+            }
+            "BackSpace" => {
+                if let Overlay::Input(state) = &mut self.overlay {
+                    state.value.pop();
+                }
+            }
+            "space" => {
+                if let Overlay::Input(state) = &mut self.overlay {
+                    state.value.push(' ');
+                }
+            }
+            _ => {
+                if !mods.control && !mods.alt {
+                    if let Some(ch) = e.keystroke.key_char.as_deref() {
+                        if !ch.is_empty() && ch.chars().all(|c| !c.is_control()) {
+                            if let Overlay::Input(state) = &mut self.overlay {
+                                state.value.push_str(ch);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn confirm_key(
+        &mut self,
+        e: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match e.keystroke.key.as_str() {
+            "Escape" => {
+                self.overlay = Overlay::None;
+                cx.notify();
+            }
+            "Return" | "KP_Enter" => {
+                self.confirm_choice(true, window, cx);
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn confirm_choice(
+        &mut self,
+        save: bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Overlay::Confirm(state) = std::mem::replace(&mut self.overlay, Overlay::None) else {
+            return;
+        };
+        let ConfirmAction::CloseTab(idx) = state.action;
+        if save {
+            let has_path = self.docs.get(idx).is_some_and(|o| o.doc.path.is_some());
+            if has_path {
+                if let Some(open) = self.docs.get_mut(idx) {
+                    match open.doc.save() {
+                        Ok(()) => {
+                            self.status_message = Some(format!("Saved {}", open.doc.name()));
+                        }
+                        Err(e) => {
+                            self.status_message = Some(format!("Save failed: {e}"));
+                        }
+                    }
+                }
+                self.close_tab_now(idx);
+            } else {
+                // Untitled buffer: make it active and ask for a path.
+                self.active = Some(idx);
+                self.save_as_prompt();
+            }
+        } else {
+            self.close_tab_now(idx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_confirm(&mut self, cx: &mut Context<Self>) {
+        self.overlay = Overlay::None;
+        cx.notify();
+    }
+
+    // ---- render -----------------------------------------------------------
+
+    pub(crate) fn render_overlay(&mut self, cx: &mut Context<Self>) -> Option<Div> {
+        let layer = match &self.overlay {
+            Overlay::None => return None,
+            Overlay::Palette(state) => self.render_palette(state, cx),
+            Overlay::Input(state) => self.render_input_prompt(state, cx),
+            Overlay::Confirm(state) => self.render_confirm(state, cx),
+        };
+        Some(
+            div()
+                .class("overlay")
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.overlay = Overlay::None;
+                        this.focus = FocusArea::Editor;
+                        cx.notify();
+                    }),
+                )
+                .child(layer),
+        )
+    }
+
+    fn render_palette(&self, state: &PaletteState, cx: &mut Context<Self>) -> Div {
+        let placeholder = match state.mode {
+            PaletteMode::Command => "Type the name of a command to run.",
+            PaletteMode::QuickOpen => "Search files by name",
+        };
+        let input = if state.query.is_empty() {
+            span().class("palette-input placeholder").child(placeholder)
+        } else {
+            span().class("palette-input").child(state.query.clone())
+        };
+
+        let mut list = div().class("palette-list");
+        if state.items.is_empty() {
+            list = list.child(div().class("palette-empty").child("No matching results"));
+        } else {
+            let selected = state.selected.min(state.items.len() - 1);
+            let start = selected
+                .saturating_sub(PALETTE_ROWS / 2)
+                .min(state.items.len().saturating_sub(PALETTE_ROWS));
+            let end = (start + PALETTE_ROWS).min(state.items.len());
+            for i in start..end {
+                let item = &state.items[i];
+                let active = i == selected;
+                let class = if active {
+                    "palette-row active"
+                } else {
+                    "palette-row"
+                };
+                let mut label = span().class("plabel");
+                for (text, matched) in highlight_runs(&item.label, &item.positions) {
+                    if matched {
+                        label = label.child(span().class("match").child(text));
+                    } else {
+                        label = label.child(text);
+                    }
+                }
+                let mut row = div()
+                    .id(format!("palette-item-{i}"))
+                    .class(class)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.accept_palette_item(i, window, cx);
+                        }),
+                    )
+                    .child(label);
+                if !item.detail.is_empty() {
+                    row = row.child(span().class("pdetail").child(item.detail.clone()));
+                }
+                list = list.child(row);
+            }
+        }
+
+        div()
+            .class("palette")
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(div().class("palette-input-row").child(input))
+            .child(list)
+    }
+
+    fn render_input_prompt(&self, state: &InputState, _cx: &mut Context<Self>) -> Div {
+        let mut input = span().class(if state.value.is_empty() {
+            "palette-input placeholder"
+        } else {
+            "palette-input"
+        });
+        if state.value.is_empty() {
+            input = input.child("Type a value and press Enter");
+        } else {
+            input = input.child(state.value.clone());
+        }
+        div()
+            .class("palette-box")
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(div().class("palette-title").child(state.title.clone()))
+            .child(div().class("palette-input-row").child(input))
+    }
+
+    fn render_confirm(&self, state: &ConfirmState, cx: &mut Context<Self>) -> Div {
+        div()
+            .class("confirm-box")
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(div().class("confirm-message").child(state.message.clone()))
+            .child(
+                div()
+                    .class("confirm-actions")
+                    .child(
+                        div()
+                            .class("btn secondary")
+                            .on_click(cx.listener(|this, _, _, cx| this.cancel_confirm(cx)))
+                            .child("Cancel"),
+                    )
+                    .child(
+                        div()
+                            .class("btn secondary")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.confirm_choice(false, window, cx)
+                            }))
+                            .child("Don't Save"),
+                    )
+                    .child(
+                        div()
+                            .class("btn")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.confirm_choice(true, window, cx)
+                            }))
+                            .child("Save"),
+                    ),
+            )
+    }
+}

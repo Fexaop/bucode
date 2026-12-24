@@ -1,0 +1,34 @@
+{
+  "date": "2026-12-24 15:36:23 IST",
+  "folder": "/tmp/rscode-probe",
+  "folder_files": 2778,
+  "folder_dirs": 719,
+  "display": "Xvfb :90 1600x1000x24",
+  "cpu_model": "AMD Ryzen 7 5800HS with Radeon Graphics",
+  "cores": 16,
+  "mem_gib": 15.0,
+  "kernel": "7.3.8-zen1-1-zen",
+  "load_before_run": 2.96,
+  "runs": 6,
+  "long_runs": 3,
+  "idle_from": 60.0,
+  "idle_seconds": 30.0,
+  "settings": {
+    "chat.disableAIFeatures": true
+  },
+  "apps": {
+    "bucode": {
+      "version": "bucode 0.1.0",
+      "binary": "/home/gunit/Documents/bucode/target/release/bucode"
+    },
+    "rscode": {
+      "version": "1.151.0.5",
+      "binary": "/tmp/rscode-release/RSCode-linux-x64/rscode"
+    },
+    "vscode": {
+      "version": "1.150.0",
+      "binary": "/usr/share/code/code"
+    }
+  },
+  "python": "3.14.10"
+}

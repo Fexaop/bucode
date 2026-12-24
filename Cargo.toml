@@ -1,0 +1,24 @@
+[package]
+name = "bucode"
+version = "0.1.0"
+edition = "2024"
+description = "A native code editor built on BUI (Blender UI), in the spirit of rscode"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+blenderui = "0.6"
+png = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+syntect = { version = "5", default-features = false, features = ["default-fancy"] }
+
+[profile.dev]
+opt-level = 0
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
