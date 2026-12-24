@@ -15,6 +15,8 @@ Results for this machine and versions: [RESULTS.md](RESULTS.md).
 | `sampler.py` | Process-tree sampler: CPU log every 50 ms, peak anonymous/RSS, per-process peaks, settled PSS/anonymous/RSS, inotify watches, extension-host PSS. Adapted from rscode's `port/tools/perf/bench-memory.py` (Apache-2.0). |
 | `window.py` | X11 probe: lists wide mapped top-level windows, waits for a new one, sends `WM_DELETE_WINDOW`. Uses a before/after diff, because BUI's X11 host does not set `_NET_WM_PID` (rscode's probe matches on that property). |
 | `run.sh` | One-shot full run (builds release bucode, calls `bench.py`). |
+| `large_file.py` | Large-file benchmark orchestrator: builds/runs `src/bin/largefile-bench.rs` per size and writes `RESULTS_LARGE_FILES.md`. |
+| `largefile-bench.rs` | (in `src/bin/`) Rope-backed `TextDocument` benchmark: open, edits, undo/redo, find, save, line access, peak RSS. |
 | `results/` | Raw TSV (`<date>.tsv`), metadata (`<date>.meta.json`) and docs. |
 
 Python 3 standard library only; no packages to install.
@@ -104,3 +106,21 @@ frame times / input latency, opening a large file, or a cold file cache.
 - The workspace is rscode's repository checkout (2,778 files including
   `.git`), not the 21,627-file VS Code checkout rscode's release notes use, so absolute times
   are lower for every editor and not directly comparable to their macOS table.
+
+
+## Large-file benchmark
+
+`bench/large_file.py` measures `bucode`'s rope-backed `TextDocument` (no UI) on
+synthetic Rust-like files from 1 MiB to 25 MiB (or `--sizes 1,5,25,100`), with
+fresh processes for peak RSS attribution:
+
+```sh
+python3 bench/large_file.py            # full matrix -> bench/RESULTS_LARGE_FILES.md
+python3 bench/large_file.py --quick    # 1 MiB smoke run -> temp report
+```
+
+Current results and findings are in [RESULTS_LARGE_FILES.md](RESULTS_LARGE_FILES.md):
+25 MiB (539,901 lines) opens in ~0.1 s at ~250 MB/s with ~81 MiB peak RSS; a
+mid-file single-char edit costs ~0.25 ms; search, save and undo scale linearly.
+It also documents the memory cost of the TextMate state cache just under the
+syntax limits and the bounded syntax resync on far jumps.

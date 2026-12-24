@@ -8,6 +8,13 @@ the following components:
 | [BUI](https://github.com/ppmpreetham/BUI) (`blenderui` 0.6 crate, `blenderui-sys` C kit, Blender UI code) | Native UI engine, window host, renderer, HTML/CSS engine, widgets | GPL-3.0-or-later. BUI itself contains code ported from Blender (GPL-3.0-or-later) and additional third-party components listed in BUI's `THIRD_PARTY_NOTICES.md`. |
 | [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono) Regular and Bold | Bundled editor font (`assets/fonts/JetBrainsMono-*.ttf`) | SIL Open Font License 1.1 — see `assets/fonts/OFL.txt` |
 | `png` crate 0.18 | PNG encoding for `--screenshot` | MIT OR Apache-2.0 |
+| `serde` / `serde_json` | JSON/JSONC settings, sessions, LSP protocol and extension-host messages | MIT OR Apache-2.0 |
+| `syntect` 5 | TextMate grammar parsing for syntax highlighting | MIT |
+| `two-face` 0.5 | Extra TextMate grammars and themes (TypeScript, TOML, Dockerfile, ...) | MIT OR Apache-2.0 |
+| `fancy-regex` 0.16 | Pure-Rust regex engine used by syntect | MIT |
+| `portable-pty` 0.9 | Pseudo-terminal sessions for the integrated terminal | MIT |
+| `notify` 8 | Recursive filesystem watcher (inotify/FSEvents/ReadDirectoryChangesW) | CC0-1.0 OR MIT |
+| [Bun](https://bun.sh) | Runtime for the extension host (optional; not bundled — required only when running extensions) | MIT |
 | [rscode](https://github.com/rokartur/rscode) | Design inspiration for layering, command model and architecture; `bench/sampler.py` and the metric definitions in `bench/` are adapted from rscode's `port/tools/perf/bench` and `bench-memory.py` | Apache-2.0 |
 
 Blender's UI engine and BUI are distributed under the GNU GPL; consequently
