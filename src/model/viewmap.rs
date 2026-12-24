@@ -8,7 +8,10 @@
 //! Files larger than `MAX_WRAP_LINES` are not wrapped by the workbench (fast
 //! path: one row per line) to keep large-file scrolling cheap.
 
+use std::collections::{HashMap, HashSet};
+
 use crate::model::document::{Position, TAB_WIDTH, TextDocument, display_col, raw_col_for_display};
+use crate::model::syntax::Language;
 
 pub const MAX_WRAP_LINES: usize = 50_000;
 
@@ -20,6 +23,10 @@ pub struct WrapRow {
     pub end_col: usize,
     /// True for the first row of its logical line.
     pub first: bool,
+    /// This line can be folded (has a fold range starting on it).
+    pub foldable: bool,
+    /// This line is currently folded (its hidden lines follow it).
+    pub folded: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -31,13 +38,54 @@ pub struct WrapLayout {
 }
 
 impl WrapLayout {
-    pub fn build(doc: &TextDocument, wrap_cols: usize) -> WrapLayout {
+    /// Build a layout. `wrap_cols` of `usize::MAX` (or similar) disables
+    /// wrapping. Lines covered by a folded range (`folded` contains the range
+    /// start) are omitted from `rows`.
+    pub fn build(
+        doc: &TextDocument,
+        wrap_cols: usize,
+        fold_ranges: &[(usize, usize)],
+        folded: &HashSet<usize>,
+    ) -> WrapLayout {
         let wrap_cols = wrap_cols.max(1);
         let line_count = doc.line_count();
+        let mut fold_ends: HashMap<usize, usize> = HashMap::new();
+        for &(start, end) in fold_ranges {
+            if end > start {
+                fold_ends
+                    .entry(start)
+                    .and_modify(|e| *e = (*e).max(end))
+                    .or_insert(end);
+            }
+        }
         let mut rows: Vec<WrapRow> = Vec::with_capacity(line_count);
         let mut line_first_row: Vec<usize> = Vec::with_capacity(line_count + 1);
+        let mut hidden_until = 0usize;
         for i in 0..line_count {
             line_first_row.push(rows.len());
+            if i < hidden_until {
+                continue;
+            }
+            let foldable = fold_ends.contains_key(&i);
+            let is_folded = foldable && folded.contains(&i);
+            if wrap_cols == usize::MAX {
+                // Fold-only layout: one row per visible line, no char scan.
+                let len = doc.line_len(i);
+                rows.push(WrapRow {
+                    line: i,
+                    start_col: 0,
+                    end_col: len,
+                    first: true,
+                    foldable,
+                    folded: is_folded,
+                });
+                if is_folded {
+                    if let Some(end) = fold_ends.get(&i) {
+                        hidden_until = hidden_until.max(*end + 1);
+                    }
+                }
+                continue;
+            }
             let line = doc.line(i);
             let chars: Vec<char> = line.chars().collect();
             if chars.is_empty() {
@@ -46,41 +94,52 @@ impl WrapLayout {
                     start_col: 0,
                     end_col: 0,
                     first: true,
+                    foldable,
+                    folded: is_folded,
                 });
-                continue;
-            }
-            let mut start = 0usize;
-            let mut disp = 0usize;
-            let mut first = true;
-            for (idx, &ch) in chars.iter().enumerate() {
-                let w = if ch == '\t' {
-                    TAB_WIDTH - (disp % TAB_WIDTH)
-                } else {
-                    1
-                };
-                if disp > 0 && disp + w > wrap_cols && idx > start {
+            } else {
+                let mut start = 0usize;
+                let mut disp = 0usize;
+                let mut first = true;
+                for (idx, &ch) in chars.iter().enumerate() {
+                    let w = if ch == '\t' {
+                        TAB_WIDTH - (disp % TAB_WIDTH)
+                    } else {
+                        1
+                    };
+                    if disp > 0 && disp + w > wrap_cols && idx > start {
+                        rows.push(WrapRow {
+                            line: i,
+                            start_col: start,
+                            end_col: idx,
+                            first,
+                            foldable,
+                            folded: is_folded,
+                        });
+                        first = false;
+                        start = idx;
+                        disp = 0;
+                        let w2 = if ch == '\t' { TAB_WIDTH } else { 1 };
+                        disp += w2;
+                    } else {
+                        disp += w;
+                    }
+                }
+                if start < chars.len() || rows.len() == line_first_row[i] {
                     rows.push(WrapRow {
                         line: i,
                         start_col: start,
-                        end_col: idx,
+                        end_col: chars.len(),
                         first,
+                        foldable,
+                        folded: is_folded,
                     });
-                    first = false;
-                    start = idx;
-                    disp = 0;
-                    let w2 = if ch == '\t' { TAB_WIDTH } else { 1 };
-                    disp += w2;
-                } else {
-                    disp += w;
                 }
             }
-            if start < chars.len() || rows.len() == line_first_row[i] {
-                rows.push(WrapRow {
-                    line: i,
-                    start_col: start,
-                    end_col: chars.len(),
-                    first,
-                });
+            if is_folded {
+                if let Some(end) = fold_ends.get(&i) {
+                    hidden_until = hidden_until.max(*end + 1);
+                }
             }
         }
         line_first_row.push(rows.len());
@@ -173,6 +232,138 @@ impl WrapLayout {
     }
 }
 
+/// Heuristic fold ranges `(start_line, end_line)` (lines `start+1..=end` are
+/// hidden when folded). Braces for C-like languages, indentation for
+/// Python/YAML. Empty for files above `MAX_WRAP_LINES`.
+pub fn detect_folds(doc: &TextDocument) -> Vec<(usize, usize)> {
+    let line_count = doc.line_count();
+    if line_count > MAX_WRAP_LINES {
+        return Vec::new();
+    }
+    let lang = doc.language;
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    match lang {
+        Language::Python | Language::Yaml => {
+            let mut indents: Vec<Option<usize>> = Vec::with_capacity(line_count);
+            for i in 0..line_count {
+                let line = doc.line(i);
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    indents.push(None);
+                } else {
+                    let mut indent = 0usize;
+                    for ch in line.chars() {
+                        match ch {
+                            ' ' => indent += 1,
+                            '\t' => indent += TAB_WIDTH,
+                            _ => break,
+                        }
+                    }
+                    indents.push(Some(indent));
+                }
+            }
+            for i in 0..line_count {
+                let Some(base) = indents[i] else { continue };
+                let mut last_deeper: Option<usize> = None;
+                for j in i + 1..line_count {
+                    match indents[j] {
+                        None => continue,
+                        Some(ind) if ind > base => last_deeper = Some(j),
+                        Some(_) => break,
+                    }
+                }
+                if let Some(end) = last_deeper {
+                    if end > i {
+                        ranges.push((i, end));
+                    }
+                }
+            }
+        }
+        Language::Rust
+        | Language::C
+        | Language::Cpp
+        | Language::JavaScript
+        | Language::TypeScript
+        | Language::Go
+        | Language::Java
+        | Language::Json
+        | Language::Html
+        | Language::Css
+        | Language::Php
+        | Language::CSharp
+        | Language::Swift => {
+            let mut stack: Vec<usize> = Vec::new();
+            let mut in_block_comment = false;
+            for i in 0..line_count {
+                let line = doc.line(i);
+                let chars: Vec<char> = line.chars().collect();
+                let mut k = 0usize;
+                let mut in_string: Option<char> = None;
+                while k < chars.len() {
+                    let ch = chars[k];
+                    if in_block_comment {
+                        if ch == '*' && chars.get(k + 1) == Some(&'/') {
+                            in_block_comment = false;
+                            k += 2;
+                            continue;
+                        }
+                        k += 1;
+                        continue;
+                    }
+                    if let Some(q) = in_string {
+                        if ch == '\\' {
+                            k += 2;
+                            continue;
+                        }
+                        if ch == q {
+                            in_string = None;
+                        }
+                        k += 1;
+                        continue;
+                    }
+                    if ch == '/' && chars.get(k + 1) == Some(&'/') {
+                        break;
+                    }
+                    if ch == '/' && chars.get(k + 1) == Some(&'*') {
+                        in_block_comment = true;
+                        k += 2;
+                        continue;
+                    }
+                    if ch == '"' || ch == '\'' || ch == '`' {
+                        in_string = Some(ch);
+                        k += 1;
+                        continue;
+                    }
+                    if ch == '{' {
+                        stack.push(i);
+                    } else if ch == '}' {
+                        if let Some(start) = stack.pop() {
+                            if i > start {
+                                ranges.push((start, i));
+                            }
+                        }
+                    }
+                    k += 1;
+                }
+            }
+        }
+        _ => {}
+    }
+    // Sort by start ascending, keep the longest range per start.
+    ranges.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in ranges {
+        if let Some(last) = out.last_mut() {
+            if last.0 == start {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        out.push((start, end));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -184,16 +375,16 @@ mod tests {
     #[test]
     fn wraps_long_lines_and_keeps_short_lines_single_row() {
         let d = doc("abcdefghij\n\nshort\n");
-        let w = WrapLayout::build(&d, 4);
+        let w = WrapLayout::build(&d, 4, &[], &HashSet::new());
         // line 0: "abcd" "efgh" "ij"; line 1: ""; line 2: "shor" "t"; line 3: ""
         assert_eq!(w.row_count(), 3 + 1 + 2 + 1);
         let rows: Vec<_> = w.rows().to_vec();
-        assert_eq!(rows[0], WrapRow { line: 0, start_col: 0, end_col: 4, first: true });
-        assert_eq!(rows[1], WrapRow { line: 0, start_col: 4, end_col: 8, first: false });
-        assert_eq!(rows[2], WrapRow { line: 0, start_col: 8, end_col: 10, first: false });
-        assert_eq!(rows[3], WrapRow { line: 1, start_col: 0, end_col: 0, first: true });
-        assert_eq!(rows[4], WrapRow { line: 2, start_col: 0, end_col: 4, first: true });
-        assert_eq!(rows[5], WrapRow { line: 2, start_col: 4, end_col: 5, first: false });
+        assert_eq!(rows[0], WrapRow { line: 0, start_col: 0, end_col: 4, first: true, foldable: false, folded: false });
+        assert_eq!(rows[1], WrapRow { line: 0, start_col: 4, end_col: 8, first: false, foldable: false, folded: false });
+        assert_eq!(rows[2], WrapRow { line: 0, start_col: 8, end_col: 10, first: false, foldable: false, folded: false });
+        assert_eq!(rows[3], WrapRow { line: 1, start_col: 0, end_col: 0, first: true, foldable: false, folded: false });
+        assert_eq!(rows[4], WrapRow { line: 2, start_col: 0, end_col: 4, first: true, foldable: false, folded: false });
+        assert_eq!(rows[5], WrapRow { line: 2, start_col: 4, end_col: 5, first: false, foldable: false, folded: false });
         assert_eq!(rows[6].line, 3);
         assert_eq!(w.rows_for_line(2), 4..6);
         assert_eq!(w.row_for_line_start(3), 6);
@@ -203,19 +394,19 @@ mod tests {
     fn tabs_and_unicode_wrap_by_display_columns() {
         // Tab at col 0 is 4 columns wide; wrap_cols=4 puts it alone on row 0.
         let d = doc("\tX\néééééé");
-        let w = WrapLayout::build(&d, 4);
+        let w = WrapLayout::build(&d, 4, &[], &HashSet::new());
         let rows: Vec<_> = w.rows().to_vec();
-        assert_eq!(rows[0], WrapRow { line: 0, start_col: 0, end_col: 1, first: true });
-        assert_eq!(rows[1], WrapRow { line: 0, start_col: 1, end_col: 2, first: false });
+        assert_eq!(rows[0], WrapRow { line: 0, start_col: 0, end_col: 1, first: true, foldable: false, folded: false });
+        assert_eq!(rows[1], WrapRow { line: 0, start_col: 1, end_col: 2, first: false, foldable: false, folded: false });
         // 6 unicode chars -> 4 + 2.
-        assert_eq!(rows[2], WrapRow { line: 1, start_col: 0, end_col: 4, first: true });
-        assert_eq!(rows[3], WrapRow { line: 1, start_col: 4, end_col: 6, first: false });
+        assert_eq!(rows[2], WrapRow { line: 1, start_col: 0, end_col: 4, first: true, foldable: false, folded: false });
+        assert_eq!(rows[3], WrapRow { line: 1, start_col: 4, end_col: 6, first: false, foldable: false, folded: false });
     }
 
     #[test]
     fn position_row_round_trips_and_boundaries() {
         let d = doc("abcdefghij");
-        let w = WrapLayout::build(&d, 4);
+        let w = WrapLayout::build(&d, 4, &[], &HashSet::new());
         // (line, col) -> row: boundary col 4 belongs to row 0 (its end).
         assert_eq!(w.row_of_position(0, 0), Some((0, 0)));
         assert_eq!(w.row_of_position(0, 4), Some((0, 4)));
@@ -232,7 +423,7 @@ mod tests {
     #[test]
     fn clicks_past_end_clamp_to_line_end() {
         let d = doc("abc");
-        let w = WrapLayout::build(&d, 10);
+        let w = WrapLayout::build(&d, 10, &[], &HashSet::new());
         assert_eq!(w.position_at(&d, 0, 400), Some(Position::new(0, 3)));
         assert_eq!(w.row_of_position(0, 99), Some((0, 99)));
         assert!(w.row(5).is_none());
@@ -243,14 +434,57 @@ mod tests {
     fn tab_continuation_display_offsets() {
         let d = doc("a\tbcdef");
         // widths: 'a'=1, tab to 4, then bcdef. wrap_cols 5 -> row0: a+tab+b (a=1,tab=3->4,b=5);
-        let w = WrapLayout::build(&d, 5);
+        let w = WrapLayout::build(&d, 5, &[], &HashSet::new());
         let rows: Vec<_> = w.rows().to_vec();
-        assert_eq!(rows[0], WrapRow { line: 0, start_col: 0, end_col: 3, first: true });
-        assert_eq!(rows[1], WrapRow { line: 0, start_col: 3, end_col: 7, first: false });
+        assert_eq!(rows[0], WrapRow { line: 0, start_col: 0, end_col: 3, first: true, foldable: false, folded: false });
+        assert_eq!(rows[1], WrapRow { line: 0, start_col: 3, end_col: 7, first: false, foldable: false, folded: false });
         // Cursor at col 1 (the tab) is display col 1 in row 0; col 2 (b) = 4.
         assert_eq!(w.line_display_col(&d, 0, 1), 1);
         assert_eq!(w.line_display_col(&d, 0, 2), 4);
         // Row 1 local offsets are relative to col 3.
         assert_eq!(w.line_display_col(&d, 1, 5), 2);
+    }
+
+    #[test]
+    fn folds_hide_lines_and_mark_rows() {
+        let d = TextDocument::from_text(
+            Some(std::path::PathBuf::from("a.rs")),
+            "fn a() {\n    x |\n    y |\n}\nfn b() {}\n",
+        );
+        let ranges = detect_folds(&d);
+        assert!(ranges.contains(&(0, 3)), "{ranges:?}");
+        let mut folded = HashSet::new();
+        folded.insert(0usize);
+        let w = WrapLayout::build(&d, usize::MAX, &ranges, &folded);
+        // Visible lines: 0, 4, 5. Hidden 1..=3 have no rows.
+        assert_eq!(w.row_count(), 3);
+        assert_eq!(w.row(0).unwrap().line, 0);
+        assert_eq!(w.row(1).unwrap().line, 4);
+        assert_eq!(w.row(2).unwrap().line, 5);
+        assert!(w.row(0).unwrap().foldable && w.row(0).unwrap().folded);
+        assert!(w.rows_for_line(2).is_empty());
+        assert_eq!(w.row_of_position(2, 0), None);
+        assert_eq!(w.row_of_position(4, 0).map(|(r, _)| r), Some(1));
+    }
+
+    #[test]
+    fn detects_brace_and_indentation_folds() {
+        let rs = TextDocument::from_text(
+            Some(std::path::PathBuf::from("a.rs")),
+            "fn a() {\n    if x {\n        y();\n    }\n}\nfn b() {}\n",
+        );
+        let ranges = detect_folds(&rs);
+        assert!(ranges.contains(&(0, 4)), "{ranges:?}");
+        assert!(ranges.contains(&(1, 3)), "{ranges:?}");
+        // Single-line braces do not produce a fold range.
+        assert!(!ranges.iter().any(|(s, e)| s == e));
+
+        let py = TextDocument::from_text(
+            Some(std::path::PathBuf::from("a.py")),
+            "def f():\n    a = 1\n    b = 2\n\nc = 3\n",
+        );
+        let ranges = detect_folds(&py);
+        assert!(ranges.contains(&(0, 2)), "{ranges:?}");
+        assert!(!ranges.iter().any(|(s, _)| *s == 4));
     }
 }

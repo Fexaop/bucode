@@ -130,6 +130,24 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Shift+Alt+F"),
     },
     Command {
+        id: "editor.toggle_fold",
+        title: "Toggle Fold",
+        group: CommandGroup::View,
+        keybinding: Some("Ctrl+K Ctrl+L"),
+    },
+    Command {
+        id: "editor.fold_all",
+        title: "Fold All",
+        group: CommandGroup::View,
+        keybinding: Some("Ctrl+K Ctrl+0"),
+    },
+    Command {
+        id: "editor.unfold_all",
+        title: "Unfold All",
+        group: CommandGroup::View,
+        keybinding: Some("Ctrl+K Ctrl+J"),
+    },
+    Command {
         id: "edit.replace",
         title: "Replace",
         group: CommandGroup::Edit,

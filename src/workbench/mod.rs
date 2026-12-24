@@ -101,10 +101,16 @@ pub struct OpenDoc {
     pub max_line_cols: usize,
     /// Cached minimap bars keyed by document version and row count.
     pub minimap: Option<MinimapCache>,
-    /// Cached word-wrap layout (None when wrapping is off or disabled for a
-    /// large file).
+    /// Cached word-wrap/fold layout (None when wrapping is off, no folds are
+    /// active, or the file is above the wrap line limit).
     pub wrap: Option<crate::model::viewmap::WrapLayout>,
-    wrap_key: Option<(u64, usize)>,
+    /// (document version, wrap columns, hash of folded starts)
+    wrap_key: Option<(u64, usize, u64)>,
+    /// Fold ranges `(start, end)` (inclusive hidden end) detected for this doc.
+    pub fold_ranges: Vec<(usize, usize)>,
+    fold_ranges_version: Option<u64>,
+    /// Starts of range-folded logical lines.
+    pub folds: HashSet<usize>,
 }
 
 /// Longest display width among the first 5,000 lines (used for horizontal
@@ -497,6 +503,9 @@ impl Workbench {
                     minimap: None,
                     wrap: None,
                     wrap_key: None,
+                    fold_ranges: Vec::new(),
+                    fold_ranges_version: None,
+                    folds: HashSet::new(),
                 });
                 self.active = Some(idx);
                 self.focus = FocusArea::Editor;
@@ -527,6 +536,9 @@ impl Workbench {
             minimap: None,
             wrap: None,
             wrap_key: None,
+            fold_ranges: Vec::new(),
+            fold_ranges_version: None,
+            folds: HashSet::new(),
         });
         self.active = Some(self.docs.len() - 1);
         self.focus = FocusArea::Editor;
@@ -822,6 +834,9 @@ impl Workbench {
             "editor.completion" => self.lsp_trigger_completion(cx),
             "editor.hover" => self.lsp_request_hover(cx),
             "editor.format" => self.lsp_format_document(cx),
+            "editor.toggle_fold" => self.toggle_fold_at_cursor(),
+            "editor.fold_all" => self.fold_all(),
+            "editor.unfold_all" => self.unfold_all(),
             "go.to_line" => self.open_input(InputPurpose::GoToLine, "Go to Line/Column", ""),
             "go.line_start" => self.editor_motion(crate::model::document::Motion::Home, false),
             "go.line_end" => self.editor_motion(crate::model::document::Motion::End, false),
@@ -969,12 +984,53 @@ impl Workbench {
         ((available / self.char_w).floor() as usize).max(8)
     }
 
-    /// Rebuild the active document's wrap layout when the document version,
-    /// viewport width, wrap setting, or line count changed.
+    /// Rebuild the active document's wrap/fold layout when the document
+    /// version, viewport width, wrap setting, folds, or fold ranges changed.
+    /// Also refreshes fold ranges and auto-unfolds any range hiding the cursor.
     pub fn refresh_active_wrap(&mut self) {
         let Some(idx) = self.active else { return };
-        let enabled = self.settings.word_wrap
-            && self.docs[idx].doc.line_count() <= crate::model::viewmap::MAX_WRAP_LINES;
+        let line_count = self.docs[idx].doc.line_count();
+        let version = self.docs[idx].doc.version;
+        let too_large = line_count > crate::model::viewmap::MAX_WRAP_LINES;
+        if self.docs[idx].fold_ranges_version != Some(version) {
+            let ranges = if too_large {
+                Vec::new()
+            } else {
+                crate::model::viewmap::detect_folds(&self.docs[idx].doc)
+            };
+            self.docs[idx].fold_ranges = ranges;
+            self.docs[idx].fold_ranges_version = Some(version);
+            let ranges_snapshot = self.docs[idx].fold_ranges.clone();
+            self.docs[idx]
+                .folds
+                .retain(|s| ranges_snapshot.iter().any(|(rs, re)| rs == s && re > rs));
+        }
+        if too_large && !self.docs[idx].folds.is_empty() {
+            self.docs[idx].folds.clear();
+        }
+        // Auto-unfold any range that hides the cursor line so navigation into
+        // a folded region reveals it.
+        let cursor_line = self.docs[idx].doc.cursor().line;
+        let open = &mut self.docs[idx];
+        if !open.folds.is_empty() {
+            let hidden: Vec<usize> = open
+                .folds
+                .iter()
+                .copied()
+                .filter(|s| {
+                    open.fold_ranges
+                        .iter()
+                        .any(|(rs, re)| rs == s && *rs < cursor_line && cursor_line <= *re)
+                })
+                .collect();
+            for s in hidden {
+                open.folds.remove(&s);
+            }
+        }
+        let enabled = !too_large
+            && (self.settings.word_wrap
+                || !self.docs[idx].folds.is_empty()
+                || !self.docs[idx].fold_ranges.is_empty());
         if !enabled {
             if self.docs[idx].wrap.is_some() {
                 self.docs[idx].wrap = None;
@@ -982,14 +1038,102 @@ impl Workbench {
             }
             return;
         }
-        let cols = self.wrap_cols_for_viewport();
-        let version = self.docs[idx].doc.version;
-        if self.docs[idx].wrap_key == Some((version, cols)) && self.docs[idx].wrap.is_some() {
+        let cols = if self.settings.word_wrap {
+            self.wrap_cols_for_viewport()
+        } else {
+            usize::MAX
+        };
+        let folds_hash = {
+            let mut keys: Vec<usize> = self.docs[idx].folds.iter().copied().collect();
+            keys.sort_unstable();
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for k in keys {
+                h ^= k as u64;
+                h = h.wrapping_mul(0x100_0000_01b3);
+            }
+            h
+        };
+        let key = (version, cols, folds_hash);
+        if self.docs[idx].wrap_key == Some(key) && self.docs[idx].wrap.is_some() {
             return;
         }
-        let layout = crate::model::viewmap::WrapLayout::build(&self.docs[idx].doc, cols);
+        let layout = crate::model::viewmap::WrapLayout::build(
+            &self.docs[idx].doc,
+            cols,
+            &self.docs[idx].fold_ranges,
+            &self.docs[idx].folds,
+        );
         self.docs[idx].wrap = Some(layout);
-        self.docs[idx].wrap_key = Some((version, cols));
+        self.docs[idx].wrap_key = Some(key);
+    }
+
+    /// Whether a foldable range starts on logical line `line`.
+    pub fn foldable_at_line(&self, line: usize) -> bool {
+        self.active_doc()
+            .map(|o| o.fold_ranges.iter().any(|(s, e)| *s == line && e > s))
+            .unwrap_or(false)
+    }
+
+    /// Fold or unfold the range starting on `line` (if any).
+    pub fn toggle_fold_at(&mut self, line: usize) {
+        self.refresh_active_wrap();
+        let Some(idx) = self.active else { return };
+        let has_range = self.docs[idx]
+            .fold_ranges
+            .iter()
+            .any(|(s, e)| *s == line && e > s);
+        if !has_range {
+            self.status_message = Some("No foldable range on this line".into());
+            return;
+        }
+        if !self.docs[idx].folds.remove(&line) {
+            self.docs[idx].folds.insert(line);
+        }
+        self.docs[idx].wrap_key = None;
+        self.refresh_active_wrap();
+        self.ensure_cursor_visible();
+        self.clamp_scroll();
+    }
+
+    pub fn toggle_fold_at_cursor(&mut self) {
+        let line = self
+            .active_doc()
+            .map(|o| o.doc.cursor().line)
+            .unwrap_or(0);
+        self.toggle_fold_at(line);
+    }
+
+    pub fn fold_all(&mut self) {
+        self.refresh_active_wrap();
+        let Some(idx) = self.active else { return };
+        if self.docs[idx].doc.line_count() > crate::model::viewmap::MAX_WRAP_LINES {
+            self.status_message = Some("Folding is disabled for files over 50k lines".into());
+            return;
+        }
+        let ranges = self.docs[idx].fold_ranges.clone();
+        let before = self.docs[idx].folds.len();
+        for (s, e) in ranges {
+            if e > s {
+                self.docs[idx].folds.insert(s);
+            }
+        }
+        let added = self.docs[idx].folds.len().saturating_sub(before);
+        self.docs[idx].wrap_key = None;
+        self.refresh_active_wrap();
+        self.ensure_cursor_visible();
+        self.clamp_scroll();
+        self.status_message = Some(format!("Folded {added} region(s)"));
+    }
+
+    pub fn unfold_all(&mut self) {
+        self.refresh_active_wrap();
+        let Some(idx) = self.active else { return };
+        let removed = self.docs[idx].folds.len();
+        self.docs[idx].folds.clear();
+        self.docs[idx].wrap_key = None;
+        self.refresh_active_wrap();
+        self.clamp_scroll();
+        self.status_message = Some(format!("Unfolded {removed} region(s)"));
     }
 
     /// Number of visible display rows in the active document (wrapped rows
@@ -1065,7 +1209,11 @@ impl Workbench {
                 .and_then(|w| w.row_of_position(cursor.line, cursor.col))
                 .map(|(r, _)| r)
                 .unwrap_or(cursor.line);
-            let wrapped = open.wrap.is_some();
+            let wrapped = open
+                .wrap
+                .as_ref()
+                .map(|w| w.wrap_cols != usize::MAX)
+                .unwrap_or(false);
             let y = row_idx as f32 * LINE_H;
             let vh = vp_h.max(LINE_H);
             if y < open.scroll_y {
@@ -1106,7 +1254,11 @@ impl Workbench {
                 .as_ref()
                 .map(|w| w.row_count())
                 .unwrap_or_else(|| open.doc.line_count());
-            let wrapped = open.wrap.is_some();
+            let wrapped = open
+                .wrap
+                .as_ref()
+                .map(|w| w.wrap_cols != usize::MAX)
+                .unwrap_or(false);
             let content_h = row_count as f32 * LINE_H + 8.0;
             let max_y = (content_h - vp_h).max(0.0);
             open.scroll_y = open.scroll_y.clamp(0.0, max_y);
@@ -1295,6 +1447,9 @@ impl Workbench {
                             minimap: None,
                             wrap: None,
                             wrap_key: None,
+                            fold_ranges: Vec::new(),
+                            fold_ranges_version: None,
+                            folds: HashSet::new(),
                         })
                     }
                     Err(_) => None,
@@ -1321,6 +1476,9 @@ impl Workbench {
                     minimap: None,
                     wrap: None,
                     wrap_key: None,
+                    fold_ranges: Vec::new(),
+                    fold_ranges_version: None,
+                    folds: HashSet::new(),
                 })
             } else {
                 None

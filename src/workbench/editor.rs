@@ -23,6 +23,8 @@ struct RowView {
     start_col: usize,
     end_col: usize,
     first_seg: bool,
+    foldable: bool,
+    folded: bool,
     line_len: usize,
     text: Rc<String>,
 }
@@ -815,13 +817,20 @@ impl Workbench {
         let mut line_cache: HashMap<usize, Rc<String>> = HashMap::new();
         let mut len_cache: HashMap<usize, usize> = HashMap::new();
         for r in first_row..=last_row {
-            let (line, start_col, end_col, first_seg) = if let Some(w) = &wrap {
+            let (line, start_col, end_col, first_seg, foldable, folded) = if let Some(w) = &wrap {
                 match w.row(r) {
-                    Some(info) => (info.line, info.start_col, info.end_col, info.first),
+                    Some(info) => (
+                        info.line,
+                        info.start_col,
+                        info.end_col,
+                        info.first,
+                        info.foldable,
+                        info.folded,
+                    ),
                     None => continue,
                 }
             } else {
-                (r, 0, self.docs[idx].doc.line_len(r), true)
+                (r, 0, self.docs[idx].doc.line_len(r), true, false, false)
             };
             let text = line_cache
                 .entry(line)
@@ -836,6 +845,8 @@ impl Workbench {
                 start_col,
                 end_col,
                 first_seg,
+                foldable,
+                folded,
                 line_len,
                 text,
             });
@@ -1103,7 +1114,23 @@ impl Workbench {
             for s in spans {
                 line_el = line_el.child(s);
             }
+            if rv.folded {
+                line_el = line_el.child(span().class("fold-ellipsis").child("…"));
+            }
             line_els.push(line_el);
+
+            if rv.first_seg && rv.foldable {
+                numbers.push(
+                    div()
+                        .id(format!("fold-toggle-{}", rv.line))
+                        .class(format!(
+                            "fold-chevron{}",
+                            if rv.folded { " collapsed" } else { "" }
+                        ))
+                        .css("top", format!("{y}px"))
+                        .child(if rv.folded { "▸" } else { "▾" }),
+                );
+            }
 
             if line_numbers && rv.first_seg {
                 let num_class = if rv.line == cursor.line && show_cursor {
@@ -1150,6 +1177,13 @@ impl Workbench {
                     let row = ((rel_y + scroll_y) / LINE_H).floor().max(0.0) as usize;
                     let row = row.min(row_count.saturating_sub(1));
                     let line = this.line_for_row(row);
+                    let rel_x = e.position.x.0 - this.geom.vp_x;
+                    if rel_x < 18.0 && this.foldable_at_line(line) {
+                        this.toggle_fold_at(line);
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
                     if let Some(open) = this.active_doc_mut() {
                         open.doc.select_line_at(line);
                     }

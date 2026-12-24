@@ -1462,3 +1462,93 @@ fn word_wrap_renders_segments_and_maps_clicks() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+#[test]
+fn folding_hides_ranges_toggles_from_gutter_and_unfolds_on_navigation() {
+    let dir = temp_dir("fold");
+    let file = dir.join("main.rs");
+    std::fs::write(
+        &file,
+        "fn a() {\n    let x = 1;\n    let y = 2;\n}\nfn b() {}\n",
+    )
+    .unwrap();
+    let cfg = temp_config("fold");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.draw(w);
+        let chevron = cx.element_bounds(w, "fold-toggle-0").expect("fold chevron on fn a");
+        assert!(wb(&h, cx).foldable_at_line(0));
+        assert_eq!(wb(&h, cx).active_row_count(), 6);
+        // Click the chevron (left gutter of row 0) to fold lines 1..=3.
+        cx.simulate_click(w, chevron.origin.x + chevron.size.width * 0.5, chevron.origin.y + 8.0);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.docs[0].folds.contains(&0), "fold toggled on");
+            assert_eq!(wb.active_row_count(), 3, "hidden lines removed from rows");
+            let wrap = wb.docs[0].wrap.as_ref().unwrap();
+            assert_eq!(wrap.row(0).unwrap().line, 0);
+            assert_eq!(wrap.row(1).unwrap().line, 4);
+            assert_eq!(wrap.row(2).unwrap().line, 5);
+            assert!(wrap.row(0).unwrap().folded);
+        }
+        // Second visible row is now logical line 4; click maps there.
+        let row1 = cx.element_bounds(w, "code-row-1").expect("row 1");
+        cx.simulate_click(w, row1.origin.x + 20.0, row1.origin.y + 8.0);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.cursor().line, 4);
+        // Unfold by clicking the chevron again.
+        let chevron = cx.element_bounds(w, "fold-toggle-0").expect("fold chevron");
+        cx.simulate_click(w, chevron.origin.x + chevron.size.width * 0.5, chevron.origin.y + 8.0);
+        cx.draw(w);
+        assert!(!wb(&h, cx).docs[0].folds.contains(&0));
+        assert_eq!(wb(&h, cx).active_row_count(), 6);
+        // Move cursor to line 0 via Ctrl+Home.
+        cx.simulate_key_with(w, "", "Home", true, false);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.cursor().line, 0);
+        // Use palette: Fold All folds fn a; Unfold All restores.
+        cx.simulate_key_with(w, "", "p", true, true);
+        cx.draw(w);
+        type_str(cx, w, "Fold All");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        assert!(wb(&h, cx).docs[0].folds.contains(&0), "Fold All via palette");
+        assert_eq!(wb(&h, cx).active_row_count(), 3);
+        cx.simulate_key_with(w, "", "p", true, true);
+        cx.draw(w);
+        type_str(cx, w, "Unfold All");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        assert!(wb(&h, cx).docs[0].folds.is_empty(), "Unfold All via palette");
+        assert_eq!(wb(&h, cx).active_row_count(), 6);
+        // Fold line 0 with cursor on line 0 via palette, then jump into hidden
+        // line 2 with Go to Line (Ctrl+G "3").
+        cx.simulate_key_with(w, "", "Home", true, false);
+        cx.draw(w);
+        cx.simulate_key_with(w, "", "p", true, true);
+        cx.draw(w);
+        type_str(cx, w, "Toggle Fold");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        assert!(wb(&h, cx).docs[0].folds.contains(&0), "Toggle Fold via palette");
+        cx.simulate_key_with(w, "", "g", true, false);
+        cx.draw(w);
+        type_str(cx, w, "3");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.cursor().line, 2);
+            assert!(wb.docs[0].folds.is_empty(), "navigating into a fold unfolds it");
+            assert_eq!(wb.active_row_count(), 6);
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
