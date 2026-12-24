@@ -8,4 +8,5 @@
 
 pub mod app;
 pub mod model;
+pub mod services;
 pub mod workbench;

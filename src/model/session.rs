@@ -1,0 +1,135 @@
+//! Session restore: open tabs, untitled buffer contents, cursors, selections
+//! and scroll offsets, stored per workspace under `<config>/User/sessions/`.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct SessionFile {
+    /// Workspace-relative or absolute path of a saved file.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Name for an untitled buffer (`Untitled-1`).
+    #[serde(default)]
+    pub untitled: Option<String>,
+    /// Text of an untitled buffer, so unsaved work survives a restart.
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub cursor_line: usize,
+    #[serde(default)]
+    pub cursor_col: usize,
+    #[serde(default)]
+    pub anchor_line: usize,
+    #[serde(default)]
+    pub anchor_col: usize,
+    #[serde(default)]
+    pub scroll_x: f32,
+    #[serde(default)]
+    pub scroll_y: f32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct SessionState {
+    #[serde(default = "default_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub files: Vec<SessionFile>,
+    #[serde(default)]
+    pub active: Option<usize>,
+    #[serde(default)]
+    pub sidebar: Option<String>,
+    #[serde(default = "default_true")]
+    pub sidebar_visible: bool,
+}
+
+fn default_version() -> u32 {
+    1
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for SessionState {
+    fn default() -> Self {
+        SessionState {
+            version: 1,
+            files: Vec::new(),
+            active: None,
+            sidebar: None,
+            sidebar_visible: true,
+        }
+    }
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in bytes {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Session file for a workspace root (or `no-workspace` when there is none).
+pub fn session_path(config: &Path, root: Option<&Path>) -> PathBuf {
+    let key = match root {
+        Some(root) => format!("{:016x}", fnv1a(root.to_string_lossy().as_bytes())),
+        None => "no-workspace".to_string(),
+    };
+    config
+        .join("User")
+        .join("sessions")
+        .join(format!("{key}.json"))
+}
+
+pub fn load_session(config: &Path, root: Option<&Path>) -> Option<SessionState> {
+    let path = session_path(config, root);
+    let text = std::fs::read_to_string(&path).ok()?;
+    serde_json::from_str::<SessionState>(&text).ok()
+}
+
+pub fn encode_session(state: &SessionState) -> Option<String> {
+    serde_json::to_string(state).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_round_trip_and_paths() {
+        let dir = std::env::temp_dir().join(format!("bucode-session-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("ws");
+        std::fs::create_dir_all(&root).unwrap();
+        let state = SessionState {
+            version: 1,
+            files: vec![SessionFile {
+                path: Some("src/main.rs".into()),
+                untitled: None,
+                text: None,
+                cursor_line: 3,
+                cursor_col: 7,
+                anchor_line: 1,
+                anchor_col: 0,
+                scroll_x: 0.0,
+                scroll_y: 57.0,
+            }],
+            active: Some(0),
+            sidebar: Some("Explorer".into()),
+            sidebar_visible: false,
+        };
+        let path = session_path(&dir, Some(&root));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, encode_session(&state).unwrap()).unwrap();
+        let loaded = load_session(&dir, Some(&root)).unwrap();
+        assert_eq!(loaded, state);
+        // Different roots get different files.
+        assert_ne!(session_path(&dir, Some(&root)), session_path(&dir, Some(&dir)));
+        assert_ne!(session_path(&dir, None), session_path(&dir, Some(&root)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

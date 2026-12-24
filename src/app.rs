@@ -165,8 +165,11 @@ fn screenshot_mode(cli: &Cli, out: &std::path::Path) {
     let state = cli.state.clone();
     Application::headless().run(move |cx| {
         let opts = window_options(1440.0, 900.0);
+        let config = std::env::temp_dir().join(format!("bucode-screenshot-{}", std::process::id()));
         let handle = cx
-            .open_window(opts, |_, cx| cx.new(|_| Workbench::new(initial.as_deref())))
+            .open_window(opts, |_, cx| {
+                cx.new(|_| Workbench::new_with_config(initial.as_deref(), Some(config)))
+            })
             .unwrap();
         let w = handle.id;
         // A few frames let the hidden text probe settle the measured advance.

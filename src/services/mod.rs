@@ -1,0 +1,8 @@
+//! Background services used by the workbench: debounced disk writes (session,
+//! settings), file watching, language servers, terminal PTYs and the
+//! extension host. Everything here is UI-free and communicates back through
+//! callbacks or `blenderui`'s `UiSender`.
+
+pub mod persist;
+
+pub use persist::DebouncedWriter;

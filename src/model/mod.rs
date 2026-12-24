@@ -3,6 +3,9 @@
 pub mod commands;
 pub mod document;
 pub mod fuzzy;
+pub mod keymap;
 pub mod rope;
+pub mod session;
+pub mod settings;
 pub mod syntax;
 pub mod workspace;

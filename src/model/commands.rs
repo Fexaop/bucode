@@ -8,6 +8,8 @@ pub enum CommandGroup {
     Selection,
     View,
     Go,
+    Terminal,
+    Preferences,
     Help,
 }
 
@@ -28,6 +30,8 @@ impl Command {
             CommandGroup::Selection => "Selection",
             CommandGroup::View => "View",
             CommandGroup::Go => "Go",
+            CommandGroup::Terminal => "Terminal",
+            CommandGroup::Preferences => "Preferences",
             CommandGroup::Help => "Help",
         };
         format!("{cat}: {}", self.title)
@@ -166,6 +170,24 @@ pub const COMMANDS: &[Command] = &[
         title: "Go to End of Line",
         group: CommandGroup::Go,
         keybinding: Some("End"),
+    },
+    Command {
+        id: "preferences.open_settings",
+        title: "Open Settings (JSON)",
+        group: CommandGroup::Preferences,
+        keybinding: Some("Ctrl+,"),
+    },
+    Command {
+        id: "preferences.open_keybindings",
+        title: "Open Keyboard Shortcuts (JSON)",
+        group: CommandGroup::Preferences,
+        keybinding: None,
+    },
+    Command {
+        id: "preferences.color_theme",
+        title: "Color Theme",
+        group: CommandGroup::Preferences,
+        keybinding: Some("Ctrl+K Ctrl+T"),
     },
     Command {
         id: "help.about",

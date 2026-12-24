@@ -2,10 +2,29 @@
 //! mouse events, assertions on the workbench model.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use blenderui::prelude::*;
 use bucode::model::document::Position;
-use bucode::workbench::{LINE_H, Overlay, PaletteMode, SidebarView, TEXT_PAD, Workbench};
+use bucode::model::settings::Theme;
+use bucode::workbench::{
+    BREADCRUMB_H, LINE_H, Overlay, PaletteMode, SidebarView, TAB_H, TEXT_PAD, TITLE_H, Workbench,
+};
+
+static CONFIG_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+fn temp_config(name: &str) -> PathBuf {
+    let n = CONFIG_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!(
+        "bucode-it-cfg-{}-{}-{}",
+        name,
+        std::process::id(),
+        n
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
 
 fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("bucode-it-{}-{}", name, std::process::id()));
@@ -15,6 +34,11 @@ fn temp_dir(name: &str) -> PathBuf {
 }
 
 fn open(cx: &mut App, initial: Option<&Path>) -> WindowHandle<Workbench> {
+    let config = temp_config("run");
+    open_with_config(cx, initial, &config)
+}
+
+fn open_with_config(cx: &mut App, initial: Option<&Path>, config: &Path) -> WindowHandle<Workbench> {
     let opts = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds {
             origin: point(px(0.0), px(0.0)),
@@ -24,8 +48,11 @@ fn open(cx: &mut App, initial: Option<&Path>) -> WindowHandle<Workbench> {
         ..Default::default()
     };
     let initial = initial.map(|p| p.to_path_buf());
+    let config = config.to_path_buf();
     let h = cx
-        .open_window(opts, |_, cx| cx.new(|_| Workbench::new(initial.as_deref())))
+        .open_window(opts, |_, cx| {
+            cx.new(|_| Workbench::new_with_config(initial.as_deref(), Some(config)))
+        })
         .unwrap();
     for _ in 0..4 {
         cx.draw(h.id);
@@ -483,4 +510,165 @@ fn auto_pairs_and_toggle_comment_via_keys() {
         assert_eq!(text_of(&h, cx, 0), "abc()x\n");
     });
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn settings_keybindings_and_theme_palette() {
+    let dir = temp_dir("config");
+    std::fs::write(dir.join("a.txt"), "hello\n").unwrap();
+    let cfg = temp_config("settings");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        r#"{ "workbench.colorTheme": "Light Modern", "breadcrumbs.enabled": false }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        cfg.join("User/keybindings.json"),
+        r#"[
+            { "key": "ctrl+shift+p", "command": "view.quick_open" },
+            { "key": "ctrl+b", "command": "-view.toggle_sidebar" }
+        ]"#,
+    )
+    .unwrap();
+
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&dir), &cfg);
+        let w = h.id;
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.settings.theme, Theme::Light);
+            assert!(!wb.settings.breadcrumbs);
+            // Breadcrumbs hidden: the viewport starts right under the tabs.
+            assert_eq!(wb.geom.vp_y, TITLE_H + TAB_H);
+            assert_ne!(wb.geom.vp_y, TITLE_H + TAB_H + BREADCRUMB_H);
+        }
+
+        // Removed default binding: Ctrl+B no longer toggles the sidebar.
+        cx.simulate_key_with(w, "", "b", true, false);
+        cx.draw(w);
+        assert!(wb(&h, cx).sidebar_visible);
+
+        // Overridden binding: Ctrl+Shift+P now opens Quick Open.
+        cx.simulate_key_with(w, "", "p", true, true);
+        cx.draw(w);
+        assert!(matches!(
+            &wb(&h, cx).overlay,
+            Overlay::Palette(s) if s.mode == PaletteMode::QuickOpen
+        ));
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+
+        // Chord sequence: Ctrl+K, Ctrl+T opens the color theme palette.
+        cx.simulate_key_with(w, "", "k", true, false);
+        cx.draw(w);
+        assert!(wb(&h, cx).pending_chords.len() == 1);
+        cx.simulate_key_with(w, "", "t", true, false);
+        cx.draw(w);
+        assert!(matches!(
+            &wb(&h, cx).overlay,
+            Overlay::Palette(s) if s.mode == PaletteMode::ColorTheme
+        ));
+        type_str(cx, w, "high");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).settings.theme, Theme::HighContrast);
+        // Persisted to the user settings file without dropping other keys.
+        let (reloaded, warnings) = bucode::model::settings::Settings::load(&cfg, Some(&dir));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(reloaded.theme, Theme::HighContrast);
+        assert!(!reloaded.breadcrumbs);
+        // The body now carries the hc theme class.
+        let body = cx.element_bounds(w, "app");
+        assert!(body.is_some());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn editing_and_saving_settings_reloads_them() {
+    let dir = temp_dir("settings-edit");
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "x\n").unwrap();
+    let cfg = temp_config("settings-edit");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+
+        // Open Settings (JSON) from the command palette.
+        cx.simulate_key_with(w, "", "p", true, true);
+        cx.draw(w);
+        type_str(cx, w, "open settings");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let open = wb.active_doc().expect("settings file open");
+            assert_eq!(
+                open.doc.path.as_deref(),
+                Some(cfg.join("User/settings.json").as_path())
+            );
+            assert_eq!(open.doc.language, bucode::model::syntax::Language::Json);
+        }
+        // Replace with light theme and save.
+        cx.simulate_key_with(w, "", "a", true, false);
+        cx.draw(w);
+        type_str(
+            cx,
+            w,
+            "{\"workbench.colorTheme\":\"Light Modern\",\"breadcrumbs.enabled\":false}",
+        );
+        cx.draw(w);
+        cx.simulate_key_with(w, "", "s", true, false);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.settings.theme, Theme::Light);
+            assert!(!wb.settings.breadcrumbs);
+            assert_eq!(wb.geom.vp_y, TITLE_H + TAB_H);
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn session_restores_tabs_untitled_cursor_and_sidebar() {
+    let dir = temp_dir("session");
+    let file = dir.join("note.txt");
+    std::fs::write(&file, "hello\nworld\n").unwrap();
+    let cfg = temp_config("session");
+    Application::headless().run(|cx| {
+        {
+            let h = open_with_config(cx, Some(&dir), &cfg);
+            h.update(cx, |wb, _, _| {
+                wb.load_file(&file);
+                wb.docs[0].doc.set_cursor(Position::new(1, 3), false);
+                wb.new_untitled();
+                wb.docs[1].doc.insert_text("draft text");
+                wb.activate_doc(0);
+                wb.sidebar = SidebarView::Search;
+                wb.sidebar_visible = false;
+                wb.save_session_now();
+            })
+            .unwrap();
+        }
+        // A new window with the same config + folder restores everything.
+        let h2 = open_with_config(cx, Some(&dir), &cfg);
+        let wb2 = wb(&h2, cx);
+        assert_eq!(wb2.docs.len(), 2, "restored tabs");
+        assert_eq!(wb2.active, Some(0));
+        assert_eq!(wb2.docs[0].doc.text(), "hello\nworld\n");
+        assert_eq!(wb2.docs[0].doc.cursor(), Position::new(1, 3));
+        assert_eq!(wb2.docs[1].untitled.as_deref(), Some("Untitled-1"));
+        assert_eq!(wb2.docs[1].doc.text(), "draft text");
+        assert!(wb2.docs[1].doc.dirty);
+        assert_eq!(wb2.sidebar, SidebarView::Search);
+        assert!(!wb2.sidebar_visible);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
 }

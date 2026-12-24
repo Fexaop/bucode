@@ -16,9 +16,15 @@ use std::path::{Path, PathBuf};
 use blenderui::prelude::*;
 
 use crate::model::commands::CommandGroup;
-use crate::model::document::{TextDocument, display_col, raw_col_for_display};
+use crate::model::document::{Position, TextDocument, display_col, raw_col_for_display};
+use crate::model::keymap::{Chord, KeyContext, Keymap};
+use crate::model::session::{SessionFile, SessionState, encode_session, load_session, session_path};
+use crate::model::settings::{
+    Settings, Theme, config_dir, user_keybindings_path, user_settings_path,
+};
 use crate::model::syntax::Language;
 use crate::model::workspace::{SearchHit, Workspace};
+use crate::services::DebouncedWriter;
 
 const CSS: &str = include_str!("theme.css");
 
@@ -64,12 +70,14 @@ pub struct OpenDoc {
 pub enum PaletteMode {
     Command,
     QuickOpen,
+    ColorTheme,
 }
 
 #[derive(Clone, Debug)]
 pub enum PalettePayload {
     Command(&'static str),
     File(PathBuf),
+    Theme(Theme),
 }
 
 #[derive(Clone, Debug)]
@@ -172,6 +180,13 @@ pub struct Workbench {
 
     pub status_message: Option<String>,
 
+    pub settings: Settings,
+    pub config_dir: PathBuf,
+    pub keymap: Keymap,
+    pub pending_chords: Vec<Chord>,
+    session_dirty: bool,
+    session_saver: DebouncedWriter,
+
     pub geom: Geom,
     pub char_w: f32,
     pub char_measured: bool,
@@ -181,6 +196,16 @@ pub struct Workbench {
 
 impl Workbench {
     pub fn new(initial: Option<&Path>) -> Self {
+        Self::new_with_config(initial, None)
+    }
+
+    /// Create a workbench with an explicit config dir (settings, keybindings,
+    /// sessions). `None` uses the user's config dir. Tests pass a temp dir.
+    pub fn new_with_config(initial: Option<&Path>, config: Option<PathBuf>) -> Self {
+        let config_dir = config.unwrap_or_else(config_dir);
+        let (_, mut warnings) = Settings::load(&config_dir, None);
+        let mut keymap = Keymap::with_defaults();
+        warnings.extend(keymap.load_user(&user_keybindings_path(&config_dir)));
         let mut wb = Workbench {
             workspace: Workspace::new(),
             docs: Vec::new(),
@@ -197,12 +222,19 @@ impl Workbench {
             search_results: Vec::new(),
             search_searched: false,
             status_message: None,
+            settings: Settings::default(),
+            config_dir: config_dir.clone(),
+            keymap,
+            pending_chords: Vec::new(),
+            session_dirty: false,
+            session_saver: DebouncedWriter::new(),
             geom: Geom::default(),
             char_w: DEFAULT_CHAR_W,
             char_measured: false,
             probe_attempts: 0,
             gutter_w: 52.0,
         };
+        let explicit_file = initial.is_some_and(|p| p.is_file());
         if let Some(path) = initial {
             if path.is_dir() {
                 let _ = wb.workspace.open(path.to_path_buf());
@@ -212,6 +244,16 @@ impl Workbench {
                 }
                 wb.load_file(path);
             }
+        }
+        // Workspace settings override the user layer.
+        let (settings, ws_warnings) = Settings::load(&config_dir, wb.workspace.root.as_deref());
+        warnings.extend(ws_warnings);
+        wb.settings = settings;
+        if !explicit_file && wb.workspace.root.is_some() {
+            wb.restore_session();
+        }
+        if !warnings.is_empty() {
+            wb.status_message = Some(format!("Config: {}", warnings.join("; ")));
         }
         wb
     }
@@ -256,6 +298,7 @@ impl Workbench {
                 if !self.char_measured {
                     self.probe_attempts = 0;
                 }
+                self.schedule_session_save();
             }
             Err(e) => {
                 self.status_message = Some(format!("Cannot open {}: {}", path.display(), e));
@@ -275,6 +318,7 @@ impl Workbench {
         });
         self.active = Some(self.docs.len() - 1);
         self.focus = FocusArea::Editor;
+        self.schedule_session_save();
     }
 
     pub fn doc_display_name(&self, idx: usize) -> String {
@@ -293,6 +337,7 @@ impl Workbench {
             self.active = Some(idx);
             self.focus = FocusArea::Editor;
             self.find.index = 0;
+            self.schedule_session_save();
         }
     }
 
@@ -318,6 +363,7 @@ impl Workbench {
         if self.docs.is_empty() {
             self.find.open = false;
         }
+        self.schedule_session_save();
     }
 
     fn request_close_tab(&mut self, idx: usize) {
@@ -353,6 +399,10 @@ impl Workbench {
         match self.docs[idx].doc.save() {
             Ok(()) => {
                 self.status_message = Some(format!("Saved {}", self.docs[idx].doc.name()));
+                if let Some(saved) = self.docs[idx].doc.path.clone() {
+                    self.on_saved_path(&saved);
+                }
+                self.schedule_session_save();
             }
             Err(e) => {
                 self.status_message = Some(format!("Save failed: {e}"));
@@ -471,6 +521,29 @@ impl Workbench {
             "go.to_line" => self.open_input(InputPurpose::GoToLine, "Go to Line/Column", ""),
             "go.line_start" => self.editor_motion(crate::model::document::Motion::Home, false),
             "go.line_end" => self.editor_motion(crate::model::document::Motion::End, false),
+            "preferences.open_settings" => {
+                let path = user_settings_path(&self.config_dir);
+                if !path.exists() {
+                    if let Some(parent) = path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let _ = std::fs::write(&path, "{\n    \"workbench.colorTheme\": \"Dark Modern\"\n}\n");
+                }
+                self.load_file(&path);
+            }
+            "preferences.open_keybindings" => {
+                let path = user_keybindings_path(&self.config_dir);
+                if !path.exists() {
+                    if let Some(parent) = path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let _ = std::fs::write(&path, "[\n]\n");
+                }
+                self.load_file(&path);
+            }
+            "preferences.color_theme" => {
+                self.open_palette(PaletteMode::ColorTheme);
+            }
             "help.about" => {
                 self.status_message = Some(format!(
                     "bucode {} — native code editor built on BUI (Rust)",
@@ -514,6 +587,8 @@ impl Workbench {
                         self.status_message =
                             Some(format!("Opened folder {}", self.workspace.root_name));
                         self.find = FindState::default();
+                        self.reload_config();
+                        self.schedule_session_save();
                     }
                     Err(e) => {
                         self.status_message = Some(format!("Cannot open folder: {e}"));
@@ -538,6 +613,8 @@ impl Workbench {
                                 self.workspace.reload();
                                 self.workspace.reveal(&path);
                             }
+                            self.on_saved_path(&path);
+                            self.schedule_session_save();
                         }
                         Err(e) => {
                             self.status_message = Some(format!("Save failed: {e}"));
@@ -622,6 +699,7 @@ impl Workbench {
             }
             open.scroll_x = open.scroll_x.max(0.0);
         }
+        self.schedule_session_save();
     }
 
     /// Clamp scroll offsets to the document dimensions.
@@ -683,6 +761,198 @@ impl Workbench {
         parts.push("bucode".to_string());
         parts.join(" — ")
     }
+
+    // ---- settings / keymap -------------------------------------------------
+
+    pub fn key_context(&self) -> KeyContext {
+        KeyContext {
+            editor_text_focus: self.focus == FocusArea::Editor,
+            find_input_focus: self.focus == FocusArea::Find,
+            search_focus: self.focus == FocusArea::Search,
+            explorer_focus: self.focus == FocusArea::Explorer,
+            palette_focus: self.focus == FocusArea::Palette,
+            ..Default::default()
+        }
+    }
+
+    /// Reload settings and keybindings from disk.
+    pub fn reload_config(&mut self) {
+        let (settings, mut warnings) =
+            Settings::load(&self.config_dir, self.workspace.root.as_deref());
+        let mut keymap = Keymap::with_defaults();
+        let user_keys = user_keybindings_path(&self.config_dir);
+        warnings.extend(keymap.load_user(&user_keys));
+        self.settings = settings;
+        self.keymap = keymap;
+        if !warnings.is_empty() {
+            self.status_message = Some(format!("Config: {}", warnings.join("; ")));
+        }
+    }
+
+    /// Called after a buffer was saved to `path`; config files reload.
+    pub fn on_saved_path(&mut self, path: &Path) {
+        let user_settings = user_settings_path(&self.config_dir);
+        let user_keys = user_keybindings_path(&self.config_dir);
+        let ws_settings = self
+            .workspace
+            .root
+            .as_ref()
+            .map(|r| r.join(".vscode").join("settings.json"));
+        if path == user_settings || path == user_keys || Some(path.to_path_buf()) == ws_settings {
+            self.reload_config();
+        }
+    }
+
+    // ---- session -----------------------------------------------------------
+
+    pub fn sidebar_name(view: SidebarView) -> &'static str {
+        match view {
+            SidebarView::Explorer => "Explorer",
+            SidebarView::Search => "Search",
+            SidebarView::SourceControl => "SourceControl",
+            SidebarView::Extensions => "Extensions",
+        }
+    }
+
+    fn sidebar_from_name(name: &str) -> SidebarView {
+        match name {
+            "Search" => SidebarView::Search,
+            "SourceControl" => SidebarView::SourceControl,
+            "Extensions" => SidebarView::Extensions,
+            _ => SidebarView::Explorer,
+        }
+    }
+
+    pub fn schedule_session_save(&mut self) {
+        self.session_dirty = true;
+    }
+
+    fn build_session_state(&self, root: Option<&Path>) -> SessionState {
+        let mut files = Vec::with_capacity(self.docs.len());
+        for open in &self.docs {
+            let cursor = open.doc.selection.cursor;
+            let anchor = open.doc.selection.anchor;
+            let path = open.doc.path.as_ref().map(|p| {
+                let rel = root.and_then(|r| p.strip_prefix(r).ok());
+                rel.unwrap_or(p).to_string_lossy().into_owned()
+            });
+            let text = if open.doc.path.is_none() {
+                Some(open.doc.text())
+            } else {
+                None
+            };
+            files.push(SessionFile {
+                path,
+                untitled: open.untitled.clone(),
+                text,
+                cursor_line: cursor.line,
+                cursor_col: cursor.col,
+                anchor_line: anchor.line,
+                anchor_col: anchor.col,
+                scroll_x: open.scroll_x,
+                scroll_y: open.scroll_y,
+            });
+        }
+        SessionState {
+            version: 1,
+            files,
+            active: self.active,
+            sidebar: Some(Self::sidebar_name(self.sidebar).to_string()),
+            sidebar_visible: self.sidebar_visible,
+        }
+    }
+
+    fn restore_session(&mut self) {
+        let root = self.workspace.root.clone();
+        let Some(state) = load_session(&self.config_dir, root.as_deref()) else {
+            return;
+        };
+        let root_dir = root.clone().unwrap_or_default();
+        let mut docs: Vec<OpenDoc> = Vec::new();
+        for file in state.files {
+            let mut open = if let Some(p) = &file.path {
+                let path = if Path::new(p).is_absolute() {
+                    PathBuf::from(p)
+                } else {
+                    root_dir.join(p)
+                };
+                match TextDocument::open(&path) {
+                    Ok(doc) => Some(OpenDoc {
+                        doc,
+                        scroll_x: file.scroll_x,
+                        scroll_y: file.scroll_y,
+                        untitled: None,
+                    }),
+                    Err(_) => None,
+                }
+            } else if let Some(name) = file.untitled {
+                let text = file.text.unwrap_or_default();
+                let mut doc = TextDocument::from_text(None, &text);
+                if !text.is_empty() {
+                    doc.dirty = true;
+                }
+                if let Some(num) = name
+                    .strip_prefix("Untitled-")
+                    .and_then(|n| n.parse::<usize>().ok())
+                {
+                    self.untitled_counter = self.untitled_counter.max(num);
+                }
+                Some(OpenDoc {
+                    doc,
+                    scroll_x: file.scroll_x,
+                    scroll_y: file.scroll_y,
+                    untitled: Some(name),
+                })
+            } else {
+                None
+            };
+            if let Some(open) = open.as_mut() {
+                open.doc.set_selection(
+                    Position::new(file.anchor_line, file.anchor_col),
+                    Position::new(file.cursor_line, file.cursor_col),
+                );
+            }
+            if let Some(open) = open {
+                docs.push(open);
+            }
+        }
+        if !docs.is_empty() {
+            let active = state.active.unwrap_or(0).min(docs.len() - 1);
+            self.docs = docs;
+            self.active = Some(active);
+        }
+        if let Some(sb) = state.sidebar {
+            self.sidebar = Self::sidebar_from_name(&sb);
+        }
+        self.sidebar_visible = state.sidebar_visible;
+        self.focus = FocusArea::Editor;
+    }
+
+    /// Flush the session synchronously (tests, shutdown).
+    pub fn save_session_now(&mut self) {
+        self.session_dirty = false;
+        let root = self.workspace.root.clone();
+        let state = self.build_session_state(root.as_deref());
+        if let Some(json) = encode_session(&state) {
+            let path = session_path(&self.config_dir, root.as_deref());
+            let _ = self.session_saver.flush(&path, &json);
+        }
+    }
+
+    fn flush_session_if_dirty(&mut self) {
+        if !self.session_dirty {
+            return;
+        }
+        self.session_dirty = false;
+        let Some(root) = self.workspace.root.clone() else {
+            return;
+        };
+        let state = self.build_session_state(Some(&root));
+        if let Some(json) = encode_session(&state) {
+            self.session_saver
+                .schedule(session_path(&self.config_dir, Some(&root)), json);
+        }
+    }
 }
 
 fn expand_home(value: &str) -> PathBuf {
@@ -708,9 +978,15 @@ impl Render for Workbench {
         let vs = window.viewport_size();
         let win_w = vs.width.0.max(320.0);
         let win_h = vs.height.0.max(240.0);
+        self.flush_session_if_dirty();
         let sidebar_w = if self.sidebar_visible { SIDEBAR_W } else { 0.0 };
         let vp_x = ACTIVITY_W + sidebar_w;
-        let vp_y = TITLE_H + TAB_H + BREADCRUMB_H;
+        let breadcrumb_h = if self.settings.breadcrumbs {
+            BREADCRUMB_H
+        } else {
+            0.0
+        };
+        let vp_y = TITLE_H + TAB_H + breadcrumb_h;
         self.geom = Geom {
             vp_x,
             vp_y,
@@ -764,9 +1040,10 @@ impl Render for Workbench {
         }
         main = main.child(self.render_editor_col(window, cx));
 
+        let app_class = format!("app theme-{}", self.settings.theme.css_class());
         let mut root = body()
             .id("app")
-            .class("app")
+            .class(app_class)
             .child(style().child(CSS))
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
                 this.handle_key(e, window, cx);

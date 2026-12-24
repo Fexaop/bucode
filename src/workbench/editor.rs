@@ -6,12 +6,11 @@ use std::collections::HashMap;
 use blenderui::prelude::*;
 
 use crate::model::document::{Motion, display_col, expand_tabs};
+use crate::model::keymap::{Chord, Lookup, normalize_key};
 use crate::model::syntax::TokenKind;
 
 use super::sidebar::file_icon;
-use super::{
-    FocusArea, InputPurpose, LINE_H, Overlay, PaletteMode, SidebarView, TEXT_PAD, Workbench,
-};
+use super::{FocusArea, LINE_H, Overlay, SidebarView, TEXT_PAD, Workbench};
 
 fn token_class(kind: TokenKind) -> &'static str {
     match kind {
@@ -70,76 +69,8 @@ impl Workbench {
             self.menu = None;
         }
 
-        let key = e.keystroke.key.as_str();
-        let ctrl = e.keystroke.modifiers.control;
-        let shift = e.keystroke.modifiers.shift;
-        let lower = key.to_ascii_lowercase();
-
-        if ctrl {
-            match (lower.as_str(), shift) {
-                ("p", true) => {
-                    self.open_palette(PaletteMode::Command);
-                    cx.notify();
-                    return;
-                }
-                ("p", false) => {
-                    self.open_palette(PaletteMode::QuickOpen);
-                    cx.notify();
-                    return;
-                }
-                ("s", true) => {
-                    self.save_as_prompt();
-                    cx.notify();
-                    return;
-                }
-                ("s", false) => {
-                    self.save_active();
-                    cx.notify();
-                    return;
-                }
-                ("b", _) => {
-                    self.sidebar_visible = !self.sidebar_visible;
-                    cx.notify();
-                    return;
-                }
-                ("e", true) => {
-                    self.sidebar = SidebarView::Explorer;
-                    self.sidebar_visible = true;
-                    self.focus = FocusArea::Explorer;
-                    cx.notify();
-                    return;
-                }
-                ("f", true) => {
-                    self.sidebar = SidebarView::Search;
-                    self.sidebar_visible = true;
-                    self.focus = FocusArea::Search;
-                    cx.notify();
-                    return;
-                }
-                ("w", _) => {
-                    if let Some(i) = self.active {
-                        self.request_close_tab(i);
-                    }
-                    cx.notify();
-                    return;
-                }
-                ("n", _) => {
-                    self.new_untitled();
-                    cx.notify();
-                    return;
-                }
-                ("g", _) => {
-                    self.open_input(InputPurpose::GoToLine, "Go to Line/Column", "");
-                    cx.notify();
-                    return;
-                }
-                ("f", false) if self.focus != FocusArea::Find => {
-                    self.open_find();
-                    cx.notify();
-                    return;
-                }
-                _ => {}
-            }
+        if self.try_keymap(e, window, cx) {
+            return;
         }
 
         match self.focus {
@@ -148,6 +79,72 @@ impl Workbench {
             FocusArea::Explorer => self.explorer_key(e, window, cx),
             FocusArea::Editor => self.editor_key(e, window, cx),
             _ => {}
+        }
+    }
+
+    /// Resolve the key against the keymap (defaults + user keybindings,
+    /// including chord sequences and `when` contexts). Returns true when the
+    /// key was consumed.
+    fn try_keymap(
+        &mut self,
+        e: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mods = &e.keystroke.modifiers;
+        let chord = Chord {
+            key: normalize_key(&e.keystroke.key),
+            ctrl: mods.control,
+            shift: mods.shift,
+            alt: mods.alt,
+        };
+        let is_fn_key = chord.key.len() >= 2
+            && chord.key.len() <= 3
+            && chord.key.starts_with('f')
+            && chord.key[1..].chars().all(|c| c.is_ascii_digit());
+        let modified = chord.ctrl || chord.alt || is_fn_key;
+        if self.pending_chords.is_empty() && !modified && self.focus != FocusArea::Editor {
+            return false;
+        }
+        let mut seq = std::mem::take(&mut self.pending_chords);
+        seq.push(chord);
+        let ctx = self.key_context();
+        match self.keymap.lookup(&seq, &ctx) {
+            Lookup::Exact(cmd) => {
+                self.pending_chords.clear();
+                self.execute_command(&cmd, window, cx);
+                true
+            }
+            Lookup::Prefix => {
+                self.pending_chords = seq;
+                self.status_message = Some("Waiting for second key chord...".into());
+                cx.notify();
+                true
+            }
+            Lookup::None => {
+                if seq.len() > 1 {
+                    // The pending prefix did not lead to a binding; try the
+                    // current key on its own and let the focused area handle
+                    // it if it is not bound.
+                    self.pending_chords.clear();
+                    let single = vec![seq[1].clone()];
+                    match self.keymap.lookup(&single, &ctx) {
+                        Lookup::Exact(cmd) => {
+                            self.execute_command(&cmd, window, cx);
+                            return true;
+                        }
+                        Lookup::Prefix => {
+                            self.pending_chords = single;
+                            self.status_message =
+                                Some("Waiting for second key chord...".into());
+                            cx.notify();
+                            return true;
+                        }
+                        Lookup::None => {}
+                    }
+                }
+                false
+            }
         }
     }
 
@@ -164,7 +161,7 @@ impl Workbench {
         self.ensure_cursor_visible();
     }
 
-    fn editor_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn editor_key(&mut self, e: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         if self.active.is_none() {
             return;
         }
@@ -177,55 +174,13 @@ impl Workbench {
         if ctrl {
             let lower = key.to_ascii_lowercase();
             match lower.as_str() {
-                "z" => {
-                    if let Some(open) = self.active_doc_mut() {
-                        if shift {
-                            open.doc.redo();
-                        } else {
-                            open.doc.undo();
-                        }
-                    }
-                }
-                "y" => {
-                    if let Some(open) = self.active_doc_mut() {
-                        open.doc.redo();
-                    }
-                }
-                "a" => {
-                    if let Some(open) = self.active_doc_mut() {
-                        open.doc.select_all();
-                    }
-                }
-                "c" => {
-                    if let Some(open) = self.active_doc() {
-                        let text = open.doc.selected_text();
-                        if !text.is_empty() {
-                            window.write_clipboard(&text);
-                        }
-                    }
-                }
-                "x" => {
-                    if let Some(open) = self.active_doc_mut() {
-                        let text = open.doc.delete_selection();
-                        if !text.is_empty() {
-                            window.write_clipboard(&text);
-                        }
-                    }
-                    self.ensure_cursor_visible();
-                }
-                "v" => {
-                    if let Some(text) = window.read_clipboard() {
-                        if let Some(open) = self.active_doc_mut() {
-                            open.doc.insert_text(&text);
-                        }
-                        self.ensure_cursor_visible();
-                    }
-                }
+                // Modifier-bound commands (undo, copy, find, ...) go through
+                // the keymap; these are motions that take selection extension.
                 "left" => self.editor_motion(Motion::WordLeft, shift),
                 "right" => self.editor_motion(Motion::WordRight, shift),
                 "home" => self.editor_motion(Motion::DocStart, shift),
                 "end" => self.editor_motion(Motion::DocEnd, shift),
-                "backspace" | "h" => {
+                "backspace" => {
                     if let Some(open) = self.active_doc_mut() {
                         open.doc.delete_word_backward();
                     }
@@ -234,12 +189,6 @@ impl Workbench {
                 "delete" => {
                     if let Some(open) = self.active_doc_mut() {
                         open.doc.delete_forward();
-                    }
-                    self.ensure_cursor_visible();
-                }
-                "/" | "slash" => {
-                    if let Some(open) = self.active_doc_mut() {
-                        open.doc.toggle_line_comment();
                     }
                     self.ensure_cursor_visible();
                 }
@@ -551,7 +500,9 @@ impl Workbench {
     ) -> Div {
         let mut col = div().class("editor-col");
         col = col.child(self.render_tabs(cx));
-        col = col.child(self.render_breadcrumbs(cx));
+        if self.settings.breadcrumbs {
+            col = col.child(self.render_breadcrumbs(cx));
+        }
         if self.active.is_some() {
             col = col.child(self.render_viewport(cx));
         } else {

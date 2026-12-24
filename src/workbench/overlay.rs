@@ -4,6 +4,7 @@ use blenderui::prelude::*;
 
 use crate::model::commands::COMMANDS;
 use crate::model::fuzzy::{fuzzy_match, highlight_runs};
+use crate::model::settings::{Theme, write_user_setting};
 
 use super::{
     ConfirmAction, ConfirmState, FocusArea, InputState, Overlay, PaletteItem, PaletteMode,
@@ -49,6 +50,37 @@ impl Workbench {
                                 detail: cmd.keybinding.unwrap_or("").to_string(),
                                 positions: m.positions,
                                 payload: PalettePayload::Command(cmd.id),
+                            },
+                        ));
+                    }
+                }
+            }
+            PaletteMode::ColorTheme => {
+                for theme in Theme::ALL {
+                    let label = theme.name().to_string();
+                    let detail = if theme == self.settings.theme {
+                        "Active".to_string()
+                    } else {
+                        String::new()
+                    };
+                    if query.is_empty() {
+                        scored.push((
+                            0,
+                            PaletteItem {
+                                label,
+                                detail,
+                                positions: Vec::new(),
+                                payload: PalettePayload::Theme(theme),
+                            },
+                        ));
+                    } else if let Some(m) = fuzzy_match(query, &label) {
+                        scored.push((
+                            m.score,
+                            PaletteItem {
+                                label,
+                                detail,
+                                positions: m.positions,
+                                payload: PalettePayload::Theme(theme),
                             },
                         ));
                     }
@@ -124,6 +156,15 @@ impl Workbench {
                 }
                 PalettePayload::File(path) => {
                     self.load_file(&path);
+                }
+                PalettePayload::Theme(theme) => {
+                    self.settings.theme = theme;
+                    let _ = write_user_setting(
+                        &self.config_dir,
+                        "workbench.colorTheme",
+                        serde_json::Value::String(theme.name().to_string()),
+                    );
+                    self.status_message = Some(format!("Color theme: {}", theme.name()));
                 }
             }
         }
@@ -331,6 +372,7 @@ impl Workbench {
         let placeholder = match state.mode {
             PaletteMode::Command => "Type the name of a command to run.",
             PaletteMode::QuickOpen => "Search files by name",
+            PaletteMode::ColorTheme => "Select color theme",
         };
         let input = if state.query.is_empty() {
             span().class("palette-input placeholder").child(placeholder)
