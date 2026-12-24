@@ -594,7 +594,7 @@ impl Workbench {
         let text_x = rel_x - (self.gutter_w + TEXT_PAD) + open.scroll_x;
         let target_disp = (text_x / self.char_w).floor().max(0.0) as usize;
         let line_str = open.doc.line(line);
-        let col = raw_col_for_display(line_str, target_disp);
+        let col = raw_col_for_display(&line_str, target_disp);
         Some(Position::new(line, col))
     }
 
@@ -613,7 +613,7 @@ impl Workbench {
             }
             open.scroll_y = open.scroll_y.max(0.0);
             let text_w = (vp_w - gutter - TEXT_PAD - 14.0).max(40.0);
-            let disp = display_col(open.doc.line(cursor.line), cursor.col) as f32;
+            let disp = display_col(&open.doc.line(cursor.line), cursor.col) as f32;
             let x = disp * char_w;
             if x < open.scroll_x + 4.0 {
                 open.scroll_x = (x - 24.0).max(0.0);
@@ -636,7 +636,8 @@ impl Workbench {
             let mut max_disp = 0usize;
             // cheap enough for the visible lines; horizontal scroll rarely matters
             for i in 0..open.doc.line_count().min(5000) {
-                let d = display_col(open.doc.line(i), open.doc.line_len(i));
+                let line = open.doc.line(i);
+                let d = display_col(&line, open.doc.line_len(i));
                 if d > max_disp {
                     max_disp = d;
                 }

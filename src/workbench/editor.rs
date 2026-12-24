@@ -740,7 +740,7 @@ impl Workbench {
 
         let sel_range = selection.range();
         let text_left = gutter_w + TEXT_PAD - scroll_x;
-        let current_disp = display_col(self.docs[idx].doc.line(cursor.line), cursor.col);
+        let current_disp = display_col(&self.docs[idx].doc.line(cursor.line), cursor.col);
 
         let mut layers: Vec<Div> = Vec::new();
 

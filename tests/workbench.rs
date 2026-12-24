@@ -45,7 +45,7 @@ fn text_of(h: &WindowHandle<Workbench>, cx: &App, idx: usize) -> String {
 fn point_for(h: &WindowHandle<Workbench>, cx: &App, line: usize, col: usize) -> (f32, f32) {
     let w = wb(h, cx);
     let open = w.active_doc().unwrap();
-    let disp = bucode::model::document::display_col(open.doc.line(line), col) as f32;
+    let disp = bucode::model::document::display_col(&open.doc.line(line), col) as f32;
     let x = w.geom.vp_x + w.gutter_w + TEXT_PAD + disp * w.char_w + 1.0;
     let y = w.geom.vp_y + line as f32 * LINE_H - open.scroll_y + LINE_H / 2.0;
     (x, y)

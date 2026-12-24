@@ -327,6 +327,13 @@ html, body {
 .fi-html { background: #e34c26; color: #ffffff; }
 .fi-css { background: #563d7c; color: #ffffff; }
 .fi-shell { background: #4d5a5e; color: #ffffff; }
+.fi-ruby { background: #cc342d; color: #ffffff; }
+.fi-php { background: #777bb4; color: #ffffff; }
+.fi-sql { background: #e38c00; color: #ffffff; }
+.fi-lua { background: #000080; color: #ffffff; }
+.fi-csharp { background: #68217a; color: #ffffff; }
+.fi-swift { background: #f05138; color: #ffffff; }
+.fi-xml { background: #8a918c; color: #ffffff; }
 .fi-plain { background: #6f6f6f; color: #ffffff; }
 
 .sidebar-empty {

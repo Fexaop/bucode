@@ -23,6 +23,13 @@ pub(super) fn lang_class(lang: Language) -> &'static str {
         Language::Html => "fi-html",
         Language::Css => "fi-css",
         Language::Shell => "fi-shell",
+        Language::Ruby => "fi-ruby",
+        Language::Php => "fi-php",
+        Language::Sql => "fi-sql",
+        Language::Lua => "fi-lua",
+        Language::CSharp => "fi-csharp",
+        Language::Swift => "fi-swift",
+        Language::Xml => "fi-xml",
         Language::Plain => "fi-plain",
     }
 }

@@ -1,12 +1,21 @@
-//! The text document: lines, selections, cursors, edits, undo/redo, find.
+//! The text document: a rope-backed buffer, cursors, selections, edits,
+//! undo/redo, find.
 //!
 //! Plain data with no UI dependency, so its tests run in milliseconds.
-//! Columns are character indices within a line; byte offsets exist only at the
-//! file boundary. Lines are split on `\n`; joining them with `\n` restores the
-//! exact text.
+//! Columns are character indices within a line; byte offsets exist only inside
+//! the rope, syntax tokens and file I/O. Lines are split on `\n`; joining them
+//! with `\n` restores the exact text.
+//!
+//! Storage is a [`Rope`] (bounded chunks + prefix tables), so opening and
+//! editing large files does not allocate one `String` per line, and undo/redo,
+//! dirty tracking and saving avoid hashing or copying the whole buffer.
 
+use std::borrow::Cow;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
+use super::rope::Rope;
 use super::syntax::{Language, SyntaxHighlighter, Token};
 
 pub const TAB_WIDTH: usize = 4;
@@ -60,6 +69,15 @@ impl Selection {
     }
 }
 
+/// A single buffer mutation, in order, for incremental consumers (LSP
+/// `didChange`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DocumentChange {
+    pub start: Position,
+    pub removed: String,
+    pub inserted: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Coalesce {
     None,
@@ -76,6 +94,8 @@ struct UndoEntry {
     before: Selection,
     after: Selection,
     coalesce: Coalesce,
+    before_rev: u64,
+    after_rev: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -108,23 +128,17 @@ pub struct TextDocument {
     pub selection: Selection,
     pub dirty: bool,
     pub version: u64,
-    lines: Vec<String>,
+    pub disk_mtime: Option<SystemTime>,
+    rope: Rope,
     undo: Vec<UndoEntry>,
     redo: Vec<UndoEntry>,
     syntax: SyntaxHighlighter,
     goal_col: Option<usize>,
-    saved_hash: u64,
-}
-
-fn hash_text(text: &str) -> u64 {
-    // FNV-1a: cheap and deterministic; only used to know whether the buffer
-    // matches the last saved text.
-    let mut h: u64 = 0xcbf29ce484222325;
-    for b in text.as_bytes() {
-        h ^= *b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h
+    /// Current buffer state id; undo entries restore earlier ids.
+    revision: u64,
+    saved_revision: u64,
+    next_revision: u64,
+    changes: Vec<DocumentChange>,
 }
 
 pub fn normalize_newlines(text: &str) -> String {
@@ -218,33 +232,78 @@ impl TextDocument {
 
     pub fn from_text(path: Option<PathBuf>, text: &str) -> Self {
         let text = normalize_newlines(text);
-        let lines: Vec<String> = text.split('\n').map(str::to_string).collect();
+        let rope = Rope::from_str(&text);
+        let line_count = rope.line_count();
         let language = path
             .as_deref()
             .map(Language::from_path)
             .unwrap_or(Language::Plain);
         let mut syntax = SyntaxHighlighter::new(language);
-        syntax.reset(lines.len());
-        let saved_hash = hash_text(&text);
+        syntax.set_language(language, line_count);
         TextDocument {
             path,
             language,
             selection: Selection::new(Position::default()),
             dirty: false,
             version: 0,
-            lines,
+            disk_mtime: None,
+            rope,
             undo: Vec::new(),
             redo: Vec::new(),
             syntax,
             goal_col: None,
-            saved_hash,
+            revision: 0,
+            saved_revision: 0,
+            next_revision: 1,
+            changes: Vec::new(),
         }
     }
 
     pub fn open(path: &Path) -> std::io::Result<Self> {
         let bytes = std::fs::read(path)?;
-        let text = String::from_utf8_lossy(&bytes).into_owned();
-        Ok(Self::from_text(Some(path.to_path_buf()), &text))
+        let text = match String::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+        };
+        let mut doc = Self::from_text(Some(path.to_path_buf()), &text);
+        doc.disk_mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
+        Ok(doc)
+    }
+
+    /// Replace the buffer with fresh disk contents, clearing undo history and
+    /// keeping the selection clamped. Used by the file watcher when a file
+    /// changed on disk and the buffer has no unsaved edits.
+    pub fn reload_from_disk(&mut self) -> std::io::Result<bool> {
+        let Some(path) = self.path.clone() else {
+            return Ok(false);
+        };
+        let mtime = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok());
+        if mtime.is_some() && mtime == self.disk_mtime {
+            return Ok(false);
+        }
+        let bytes = std::fs::read(&path)?;
+        let text = match String::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+        };
+        let text = normalize_newlines(&text);
+        self.rope = Rope::from_str(&text);
+        self.undo.clear();
+        self.redo.clear();
+        self.changes.clear();
+        self.version = self.version.wrapping_add(1);
+        self.syntax
+            .set_language(self.language, self.rope.line_count());
+        self.selection = Selection::between(
+            self.clamp_pos(self.selection.anchor),
+            self.clamp_pos(self.selection.cursor),
+        );
+        self.revision = 0;
+        self.saved_revision = 0;
+        self.next_revision = 1;
+        self.dirty = false;
+        self.disk_mtime = mtime;
+        Ok(true)
     }
 
     pub fn name(&self) -> String {
@@ -258,19 +317,33 @@ impl TextDocument {
     // ---- reading ----------------------------------------------------------
 
     pub fn line_count(&self) -> usize {
-        self.lines.len()
+        self.rope.line_count()
     }
 
-    pub fn line(&self, i: usize) -> &str {
-        self.lines.get(i).map(String::as_str).unwrap_or("")
+    /// The text of line `i` without its newline. Borrowed when it fits in one
+    /// rope chunk.
+    pub fn line(&self, i: usize) -> Cow<'_, str> {
+        self.rope.line(i)
+    }
+
+    pub fn line_owned(&self, i: usize) -> String {
+        self.rope.line(i).into_owned()
     }
 
     pub fn line_len(&self, i: usize) -> usize {
-        self.line(i).chars().count()
+        self.rope.line_len(i)
     }
 
     pub fn text(&self) -> String {
-        self.lines.join("\n")
+        self.rope.text()
+    }
+
+    pub fn char_len(&self) -> usize {
+        self.rope.char_len()
+    }
+
+    pub fn chunk_count(&self) -> usize {
+        self.rope.chunk_count()
     }
 
     pub fn cursor(&self) -> Position {
@@ -281,31 +354,46 @@ impl TextDocument {
         self.selection.range()
     }
 
+    /// Clamp a position into the document.
+    pub fn clamp_pos(&self, pos: Position) -> Position {
+        let line = pos.line.min(self.line_count().saturating_sub(1));
+        let col = pos.col.min(self.line_len(line));
+        Position::new(line, col)
+    }
+
+    /// Global character offset of a position (clamped).
+    pub fn offset_of(&self, pos: Position) -> usize {
+        let pos = self.clamp_pos(pos);
+        self.rope.line_start(pos.line) + pos.col
+    }
+
+    /// Position for a global character offset (clamped).
+    pub fn position_of_offset(&self, offset: usize) -> Position {
+        let offset = offset.min(self.rope.char_len());
+        let mut lo = 0usize;
+        let mut hi = self.rope.line_count();
+        while lo + 1 < hi {
+            let mid = (lo + hi) / 2;
+            if self.rope.line_start(mid) <= offset {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let line = lo;
+        let start = self.rope.line_start(line);
+        Position::new(line, offset.saturating_sub(start))
+    }
+
     pub fn slice(&self, start: Position, end: Position) -> String {
         let (start, end) = if start <= end {
             (start, end)
         } else {
             (end, start)
         };
-        let sl = start.line.min(self.lines.len().saturating_sub(1));
-        let el = end.line.min(self.lines.len().saturating_sub(1));
-        if sl == el {
-            let chars: Vec<char> = self.lines[sl].chars().collect();
-            let s = start.col.min(chars.len());
-            let e = end.col.clamp(s, chars.len());
-            return chars[s..e].iter().collect();
-        }
-        let mut out = String::new();
-        let first: String = self.lines[sl].chars().skip(start.col).collect();
-        out.push_str(&first);
-        for i in sl + 1..el {
-            out.push('\n');
-            out.push_str(&self.lines[i]);
-        }
-        out.push('\n');
-        let last: String = self.lines[el].chars().take(end.col).collect();
-        out.push_str(&last);
-        out
+        let s = self.offset_of(start);
+        let e = self.offset_of(end);
+        self.rope.slice(s, e)
     }
 
     pub fn selected_text(&self) -> String {
@@ -321,7 +409,7 @@ impl TextDocument {
 
     pub fn find_all(&self, query: &str, case_sensitive: bool, limit: usize) -> Vec<FindMatch> {
         let mut out = Vec::new();
-        if query.is_empty() {
+        if query.is_empty() || limit == 0 {
             return out;
         }
         let needle = if case_sensitive {
@@ -329,11 +417,11 @@ impl TextDocument {
         } else {
             query.to_lowercase()
         };
-        for (li, line) in self.lines.iter().enumerate() {
+        self.rope.for_each_line_while(|li, line| {
             let hay = if case_sensitive {
-                line.clone()
+                Cow::Borrowed(line)
             } else {
-                line.to_lowercase()
+                Cow::Owned(line.to_lowercase())
             };
             let mut from = 0;
             while from <= hay.len() {
@@ -349,23 +437,39 @@ impl TextDocument {
                     end: Position::new(li, end_col),
                 });
                 if out.len() >= limit {
-                    return out;
+                    return false;
                 }
                 from = bend.max(bstart + 1);
             }
-        }
+            true
+        });
         out
+    }
+
+    // ---- change log for incremental sync ----------------------------------
+
+    /// Drain the edits since the last call.
+    pub fn take_changes(&mut self) -> Vec<DocumentChange> {
+        std::mem::take(&mut self.changes)
+    }
+
+    pub fn has_changes(&self) -> bool {
+        !self.changes.is_empty()
     }
 
     // ---- syntax -----------------------------------------------------------
 
     pub fn highlight_line(&mut self, idx: usize) -> Vec<Token> {
-        self.syntax.tokens_for(&self.lines, idx).to_vec()
+        self.syntax.tokens_for(&self.rope, idx).to_vec()
+    }
+
+    pub fn syntax_enabled(&self) -> bool {
+        self.syntax.is_enabled_for(&self.rope)
     }
 
     pub fn set_language(&mut self, lang: Language) {
         self.language = lang;
-        self.syntax.set_language(lang, self.lines.len());
+        self.syntax.set_language(lang, self.rope.line_count());
     }
 
     // ---- cursor movement --------------------------------------------------
@@ -374,12 +478,6 @@ impl TextDocument {
         if let Some(last) = self.undo.last_mut() {
             last.coalesce = Coalesce::None;
         }
-    }
-
-    fn clamp_pos(&self, pos: Position) -> Position {
-        let line = pos.line.min(self.lines.len().saturating_sub(1));
-        let col = pos.col.min(self.line_len(line));
-        Position::new(line, col)
     }
 
     pub fn set_cursor(&mut self, pos: Position, extend: bool) {
@@ -408,6 +506,7 @@ impl TextDocument {
     pub fn move_cursor(&mut self, motion: Motion, extend: bool) {
         self.break_coalesce();
         let old = self.selection.cursor;
+        let line_count = self.rope.line_count();
         let mut goal: Option<usize> = None;
         let new = match motion {
             Motion::Left => {
@@ -422,7 +521,7 @@ impl TextDocument {
             Motion::Right => {
                 if old.col < self.line_len(old.line) {
                     Position::new(old.line, old.col + 1)
-                } else if old.line + 1 < self.lines.len() {
+                } else if old.line + 1 < line_count {
                     Position::new(old.line + 1, 0)
                 } else {
                     old
@@ -440,7 +539,7 @@ impl TextDocument {
             Motion::Down => {
                 let g = self.goal_col.unwrap_or(old.col);
                 goal = Some(g);
-                if old.line + 1 < self.lines.len() {
+                if old.line + 1 < line_count {
                     Position::new(old.line + 1, g.min(self.line_len(old.line + 1)))
                 } else {
                     Position::new(old.line, g.min(self.line_len(old.line)))
@@ -460,7 +559,7 @@ impl TextDocument {
             Motion::End => Position::new(old.line, self.line_len(old.line)),
             Motion::DocStart => Position::new(0, 0),
             Motion::DocEnd => {
-                let last = self.lines.len() - 1;
+                let last = line_count - 1;
                 Position::new(last, self.line_len(last))
             }
             Motion::PageUp(n) => {
@@ -468,7 +567,7 @@ impl TextDocument {
                 Position::new(target, old.col.min(self.line_len(target)))
             }
             Motion::PageDown(n) => {
-                let target = (old.line + n.max(1)).min(self.lines.len() - 1);
+                let target = (old.line + n.max(1)).min(line_count - 1);
                 Position::new(target, old.col.min(self.line_len(target)))
             }
         };
@@ -498,7 +597,7 @@ impl TextDocument {
                 pos = Position::new(pos.line - 1, self.line_len(pos.line - 1));
                 continue;
             }
-            let chars: Vec<char> = self.lines[pos.line].chars().collect();
+            let chars: Vec<char> = self.line(pos.line).chars().collect();
             let mut i = pos.col;
             while i > 0 && !is_word_char(chars[i - 1]) {
                 i -= 1;
@@ -521,13 +620,13 @@ impl TextDocument {
                 return pos;
             }
             if pos.col >= self.line_len(pos.line) {
-                if pos.line + 1 >= self.lines.len() {
+                if pos.line + 1 >= self.rope.line_count() {
                     return pos;
                 }
                 pos = Position::new(pos.line + 1, 0);
                 continue;
             }
-            let chars: Vec<char> = self.lines[pos.line].chars().collect();
+            let chars: Vec<char> = self.line(pos.line).chars().collect();
             let mut i = pos.col;
             let len = chars.len();
             // skip punctuation/whitespace, then move to the end of the next word
@@ -545,7 +644,7 @@ impl TextDocument {
     }
 
     pub fn select_all(&mut self) {
-        let last = self.lines.len() - 1;
+        let last = self.rope.line_count() - 1;
         self.selection = Selection::between(
             Position::new(0, 0),
             Position::new(last, self.line_len(last)),
@@ -556,7 +655,7 @@ impl TextDocument {
 
     pub fn select_word_at(&mut self, pos: Position) {
         let pos = self.clamp_pos(pos);
-        let chars: Vec<char> = self.lines[pos.line].chars().collect();
+        let chars: Vec<char> = self.line(pos.line).chars().collect();
         let len = chars.len();
         if len == 0 {
             self.set_cursor(pos, false);
@@ -598,9 +697,10 @@ impl TextDocument {
     }
 
     pub fn select_line_at(&mut self, line: usize) {
-        let line = line.min(self.lines.len().saturating_sub(1));
+        let count = self.rope.line_count();
+        let line = line.min(count.saturating_sub(1));
         let anchor = Position::new(line, 0);
-        let cursor = if line + 1 < self.lines.len() {
+        let cursor = if line + 1 < count {
             Position::new(line + 1, 0)
         } else {
             Position::new(line, self.line_len(line))
@@ -623,37 +723,38 @@ impl TextDocument {
     }
 
     /// Low-level replace of `[start, end)` with `text`: no undo, no selection.
-    fn replace_span(&mut self, start: Position, end: Position, text: &str) {
+    /// Returns the removed text and records a `DocumentChange`.
+    fn replace_span(&mut self, start: Position, end: Position, text: &str) -> String {
         let (start, end) = if start <= end {
             (start, end)
         } else {
             (end, start)
         };
-        let sl = start.line.min(self.lines.len().saturating_sub(1));
-        let el = end.line.min(self.lines.len().saturating_sub(1));
-        let before: String = self.lines[sl].chars().take(start.col).collect();
-        let after: String = self.lines[el].chars().skip(end.col).collect();
-        let parts: Vec<&str> = text.split('\n').collect();
-        let mut replacement: Vec<String> = Vec::with_capacity(parts.len());
-        if parts.len() == 1 {
-            replacement.push(format!("{before}{}{after}", parts[0]));
-        } else {
-            replacement.push(format!("{before}{}", parts[0]));
-            for p in &parts[1..parts.len() - 1] {
-                replacement.push((*p).to_string());
-            }
-            replacement.push(format!("{}{after}", parts[parts.len() - 1]));
-        }
-        self.lines.splice(sl..=el, replacement);
-        if self.lines.is_empty() {
-            self.lines.push(String::new());
-        }
+        let line_count = self.rope.line_count();
+        let sl = start.line.min(line_count.saturating_sub(1));
+        let el = end.line.min(line_count.saturating_sub(1));
+        let start_col = start.col.min(self.line_len(sl));
+        let end_col = end.col.min(self.line_len(el));
+        let s_off = self.rope.line_start(sl) + start_col;
+        let e_off = self.rope.line_start(el) + end_col;
+        let old_text = self.rope.slice(s_off, e_off);
+        self.rope.replace(s_off, e_off, text);
         self.version = self.version.wrapping_add(1);
-        self.syntax.on_lines_changed(self.lines.len(), sl);
+        self.syntax.on_lines_changed(self.rope.line_count(), sl);
+        self.changes.push(DocumentChange {
+            start: Position::new(sl, start_col),
+            removed: old_text.clone(),
+            inserted: text.to_string(),
+        });
+        if self.changes.len() > 4096 {
+            let drop = self.changes.len() / 2;
+            self.changes.drain(..drop);
+        }
+        old_text
     }
 
-    fn update_dirty(&mut self) {
-        self.dirty = hash_text(&self.text()) != self.saved_hash;
+    fn refresh_dirty(&mut self) {
+        self.dirty = self.revision != self.saved_revision;
     }
 
     fn commit(
@@ -669,16 +770,24 @@ impl TextDocument {
         } else {
             (end, start)
         };
-        let start = Position::new(
-            start.line.min(self.lines.len() - 1),
-            start.col.min(self.line_len(start.line)),
-        );
-        let end = Position::new(
-            end.line.min(self.lines.len() - 1),
-            end.col.min(self.line_len(end.line)),
-        );
-        let old_text = self.slice(start, end);
+        let line_count = self.rope.line_count();
+        let design = {
+            let sl = start.line.min(line_count - 1);
+            let el = end.line.min(line_count - 1);
+            (
+                Position::new(sl, start.col.min(self.line_len(sl))),
+                Position::new(el, end.col.min(self.line_len(el))),
+            )
+        };
+        let (start, end) = design;
+        let before = self.selection;
+        let old_text = self.replace_span(start, end, text);
+        let before_rev = self.revision;
+        let after_rev = self.next_revision;
+        self.next_revision = self.next_revision.wrapping_add(1);
+        self.revision = after_rev;
         self.redo.clear();
+        let mut old_text = old_text;
         let mut merged = false;
         if let Some(last) = self.undo.last_mut() {
             match coalesce {
@@ -688,6 +797,7 @@ impl TextDocument {
                     if Self::end_of_text(last.start, &last.new_text) == start && start == end {
                         last.new_text.push_str(text);
                         last.after = selection_after;
+                        last.after_rev = after_rev;
                         merged = true;
                     }
                 }
@@ -698,6 +808,8 @@ impl TextDocument {
                         last.old_text = format!("{old_text}{}", last.old_text);
                         last.start = start;
                         last.after = selection_after;
+                        last.after_rev = after_rev;
+                        old_text = String::new();
                         merged = true;
                     }
                 }
@@ -707,6 +819,8 @@ impl TextDocument {
                     if last.start == start {
                         last.old_text.push_str(&old_text);
                         last.after = selection_after;
+                        last.after_rev = after_rev;
+                        old_text = String::new();
                         merged = true;
                     }
                 }
@@ -718,16 +832,17 @@ impl TextDocument {
                 start,
                 old_text,
                 new_text: text.to_string(),
-                before: self.selection,
+                before,
                 after: selection_after,
-                coalesce: if text.is_empty() { coalesce } else { coalesce },
+                coalesce,
+                before_rev,
+                after_rev,
             });
             if self.undo.len() > 2000 {
                 self.undo.remove(0);
             }
         }
-        self.replace_span(start, end, text);
-        self.dirty = true;
+        self.refresh_dirty();
         self.selection = Selection::between(
             self.clamp_pos(selection_after.anchor),
             self.clamp_pos(selection_after.cursor),
@@ -762,6 +877,20 @@ impl TextDocument {
         self.insert_text(c.encode_utf8(&mut buf));
     }
 
+    /// Replace `[start, end)` with `text` as one undoable edit, leaving the
+    /// cursor after the inserted text.
+    pub fn apply_edit(&mut self, start: Position, end: Position, text: &str) {
+        let text = normalize_newlines(text);
+        let (start, end) = if start <= end {
+            (start, end)
+        } else {
+            (end, start)
+        };
+        let start = self.clamp_pos(start);
+        let after = Self::end_of_text(start, &text);
+        self.commit(start, end, &text, Selection::new(after), Coalesce::None);
+    }
+
     fn matching_close(ch: char) -> Option<char> {
         match ch {
             '(' => Some(')'),
@@ -788,9 +917,13 @@ impl TextDocument {
             return;
         }
         let c = self.cursor();
-        let chars: Vec<char> = self.line(c.line).chars().collect();
-        let next = chars.get(c.col).copied();
-        let prev = c.col.checked_sub(1).and_then(|i| chars.get(i).copied());
+        let (next, prev) = {
+            let line = self.line(c.line);
+            let mut chars = line.chars();
+            let next = chars.nth(c.col);
+            let prev = c.col.checked_sub(1).and_then(|i| line.chars().nth(i));
+            (next, prev)
+        };
 
         if Self::is_closing(ch) && next == Some(ch) {
             self.set_cursor(Position::new(c.line, c.col + 1), false);
@@ -828,8 +961,17 @@ impl TextDocument {
             | Language::Java
             | Language::JavaScript
             | Language::TypeScript
-            | Language::Json => "// ",
-            Language::Python | Language::Shell | Language::Toml | Language::Yaml => "# ",
+            | Language::Json
+            | Language::CSharp
+            | Language::Swift => "// ",
+            Language::Python
+            | Language::Shell
+            | Language::Toml
+            | Language::Yaml
+            | Language::Ruby
+            | Language::Php
+            | Language::Sql
+            | Language::Lua => "# ",
             _ => return false,
         };
         let prefix_core = prefix.trim_end();
@@ -843,21 +985,24 @@ impl TextDocument {
             }
             None => (self.cursor().line, self.cursor().line),
         };
-        let line_count = last - first + 1;
-        let non_empty: Vec<usize> = (first..=last)
-            .filter(|&i| !self.lines[i].trim().is_empty())
+        let start = Position::new(first, 0);
+        let end = Position::new(last, self.line_len(last));
+        let old = self.slice(start, end);
+        let old_lines: Vec<&str> = old.split('\n').collect();
+        let non_empty: Vec<usize> = old_lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| !line.trim().is_empty())
+            .map(|(i, _)| i)
             .collect();
         let all_commented = !non_empty.is_empty()
             && non_empty
                 .iter()
-                .all(|&i| self.lines[i].trim_start().starts_with(prefix_core));
+                .all(|&i| old_lines[i].trim_start().starts_with(prefix_core));
 
-        let start = Position::new(first, 0);
-        let end = Position::new(last, self.line_len(last));
-        let old = self.slice(start, end);
-        let mut removed = vec![0usize; line_count];
-        let new_lines: Vec<String> = old
-            .split('\n')
+        let mut removed = vec![0usize; old_lines.len()];
+        let new_lines: Vec<String> = old_lines
+            .iter()
             .enumerate()
             .map(|(k, line)| {
                 if all_commented {
@@ -869,7 +1014,7 @@ impl TextDocument {
                         removed[k] = cut;
                         format!("{}{}", &line[..pos], &line[cut..])
                     } else {
-                        line.to_string()
+                        (*line).to_string()
                     }
                 } else {
                     format!("{prefix}{line}")
@@ -881,7 +1026,7 @@ impl TextDocument {
             if p.line < first || p.line > last {
                 return p;
             }
-            let k = p.line - first;
+            let k = (p.line - first).min(removed.len().saturating_sub(1));
             if all_commented {
                 Position::new(p.line, p.col.saturating_sub(removed[k]))
             } else {
@@ -908,26 +1053,30 @@ impl TextDocument {
                 (c, c)
             }
         };
-        let line = &self.lines[s.line];
-        let leading: String = line
-            .chars()
-            .take_while(|c| *c == ' ' || *c == '\t')
-            .collect();
-        let before_cursor: String = line.chars().take(s.col).collect();
-        let trimmed = before_cursor.trim_end();
-        let opens = trimmed.ends_with('{')
-            || trimmed.ends_with('(')
-            || trimmed.ends_with('[')
-            || (self.language == Language::Python && trimmed.ends_with(':'));
-        let extra = if opens { INDENT } else { "" };
-        let next_char = line.chars().nth(s.col);
-        let closes = matches!(next_char, Some('}' | ')' | ']'));
-        let indent_cols = leading.chars().count() + extra.chars().count();
+        let (leading, opens, closes, indent_cols) = {
+            let line = self.line(s.line);
+            let leading: String = line
+                .chars()
+                .take_while(|c| *c == ' ' || *c == '\t')
+                .collect();
+            let before_cursor: String = line.chars().take(s.col).collect();
+            let trimmed = before_cursor.trim_end();
+            let opens = trimmed.ends_with('{')
+                || trimmed.ends_with('(')
+                || trimmed.ends_with('[')
+                || (self.language == Language::Python && trimmed.ends_with(':'));
+            let extra = if opens { INDENT } else { "" };
+            let next_char = line.chars().nth(s.col);
+            let closes = matches!(next_char, Some('}' | ')' | ']'));
+            let indent_cols = leading.chars().count() + extra.chars().count();
+            (leading, opens, closes, indent_cols)
+        };
         if opens && closes {
-            let text = format!("\n{leading}{extra}\n{leading}");
+            let text = format!("\n{leading}{INDENT}\n{leading}");
             let cursor = Position::new(s.line + 1, indent_cols);
             self.commit(s, e, &text, Selection::new(cursor), Coalesce::None);
         } else {
+            let extra = if opens { INDENT } else { "" };
             let text = format!("\n{leading}{extra}");
             let cursor = Position::new(s.line + 1, indent_cols);
             self.commit(s, e, &text, Selection::new(cursor), Coalesce::None);
@@ -943,18 +1092,21 @@ impl TextDocument {
         if c.col > 0 {
             let start = Position::new(c.line, c.col - 1);
             // Backspace between an empty pair deletes both characters.
-            let chars: Vec<char> = self.lines[c.line].chars().collect();
-            let prev = chars.get(c.col - 1).copied();
-            let next = chars.get(c.col).copied();
-            let is_pair = matches!(
-                (prev, next),
-                (Some('('), Some(')'))
-                    | (Some('['), Some(']'))
-                    | (Some('{'), Some('}'))
-                    | (Some('"'), Some('"'))
-                    | (Some('\''), Some('\''))
-                    | (Some('`'), Some('`'))
-            );
+            let is_pair = {
+                let line = self.line(c.line);
+                let chars: Vec<char> = line.chars().collect();
+                let prev = chars.get(c.col - 1).copied();
+                let next = chars.get(c.col).copied();
+                matches!(
+                    (prev, next),
+                    (Some('('), Some(')'))
+                        | (Some('['), Some(']'))
+                        | (Some('{'), Some('}'))
+                        | (Some('"'), Some('"'))
+                        | (Some('\''), Some('\''))
+                        | (Some('`'), Some('`'))
+                )
+            };
             if is_pair {
                 let end = Position::new(c.line, c.col + 1);
                 self.commit(start, end, "", Selection::new(start), Coalesce::None);
@@ -977,7 +1129,7 @@ impl TextDocument {
         if c.col < self.line_len(c.line) {
             let end = Position::new(c.line, c.col + 1);
             self.commit(c, end, "", Selection::new(c), Coalesce::Delete);
-        } else if c.line + 1 < self.lines.len() {
+        } else if c.line + 1 < self.rope.line_count() {
             let end = Position::new(c.line + 1, 0);
             self.commit(c, end, "", Selection::new(c), Coalesce::None);
         }
@@ -997,8 +1149,8 @@ impl TextDocument {
             }
             return;
         }
-        let chars: Vec<char> = self.lines[c.line].chars().collect();
-        let mut i = c.col;
+        let chars: Vec<char> = self.line(c.line).chars().collect();
+        let mut i = c.col.min(chars.len());
         while i > 0 && !is_word_char(chars[i - 1]) {
             i -= 1;
         }
@@ -1056,8 +1208,6 @@ impl TextDocument {
                 let shift = |p: Position| -> Position {
                     if p.line >= first && p.line <= last {
                         Position::new(p.line, p.col + INDENT.len())
-                    } else if p.line > last {
-                        Position::new(p.line, p.col)
                     } else {
                         p
                     }
@@ -1158,12 +1308,14 @@ impl TextDocument {
             self.clamp_pos(entry.before.anchor),
             self.clamp_pos(entry.before.cursor),
         );
+        let before_rev = entry.before_rev;
         self.redo.push(UndoEntry {
             coalesce: Coalesce::None,
             ..entry
         });
+        self.revision = before_rev;
         self.goal_col = None;
-        self.update_dirty();
+        self.refresh_dirty();
         true
     }
 
@@ -1177,12 +1329,14 @@ impl TextDocument {
             self.clamp_pos(entry.after.anchor),
             self.clamp_pos(entry.after.cursor),
         );
+        let after_rev = entry.after_rev;
         self.undo.push(UndoEntry {
             coalesce: Coalesce::None,
             ..entry
         });
+        self.revision = after_rev;
         self.goal_col = None;
-        self.update_dirty();
+        self.refresh_dirty();
         true
     }
 
@@ -1196,6 +1350,40 @@ impl TextDocument {
 
     // ---- saving -----------------------------------------------------------
 
+    fn write_atomic(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "bucode".to_string());
+        let tmp = path.with_file_name(format!(
+            ".{name}.bucode-tmp-{}-{}",
+            std::process::id(),
+            self.version
+        ));
+        let result = (|| -> std::io::Result<()> {
+            let file = std::fs::File::create(&tmp)?;
+            let mut writer = std::io::BufWriter::new(file);
+            self.rope.write_to(&mut writer)?;
+            writer.flush()?;
+            let handle = writer.into_inner().map_err(|e| e.into_error())?;
+            handle.sync_all().ok();
+            drop(handle);
+            if let Ok(meta) = std::fs::metadata(path) {
+                let _ = std::fs::set_permissions(&tmp, meta.permissions());
+            }
+            std::fs::rename(&tmp, path)
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result
+    }
+
     pub fn save(&mut self) -> std::io::Result<()> {
         let Some(path) = self.path.clone() else {
             return Err(std::io::Error::new(
@@ -1203,23 +1391,36 @@ impl TextDocument {
                 "no path",
             ));
         };
-        let text = self.text();
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
-        std::fs::write(&path, text.as_bytes())?;
-        self.saved_hash = hash_text(&text);
+        self.write_atomic(&path)?;
+        self.disk_mtime = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok());
+        self.saved_revision = self.revision;
         self.dirty = false;
+        // Saving must end the current typing run so an undo after saving
+        // returns to the saved state instead of skipping past it.
+        self.break_coalesce();
         Ok(())
     }
 
     pub fn save_as(&mut self, path: PathBuf) -> std::io::Result<()> {
+        let old_path = self.path.clone();
+        let old_lang = self.language;
         self.path = Some(path.clone());
         self.language = Language::from_path(&path);
-        self.syntax.set_language(self.language, self.lines.len());
-        self.save()
+        match self.write_atomic(&path) {
+            Ok(()) => {
+                self.syntax.set_language(self.language, self.rope.line_count());
+                self.disk_mtime = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok());
+                self.saved_revision = self.revision;
+                self.dirty = false;
+                self.break_coalesce();
+                Ok(())
+            }
+            Err(e) => {
+                self.path = old_path;
+                self.language = old_lang;
+                Err(e)
+            }
+        }
     }
 }
 
@@ -1446,12 +1647,13 @@ mod tests {
     #[test]
     fn saving_clears_dirty_and_undo_restores_dirty() {
         let dir = std::env::temp_dir().join(format!("bucode-doc-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("a.txt");
         std::fs::write(&path, "one").unwrap();
         let mut d = TextDocument::open(&path).unwrap();
         assert!(!d.dirty);
-        let end = crate::model::document::Position::new(0, d.line_len(0));
+        let end = Position::new(0, d.line_len(0));
         d.set_cursor(end, false);
         d.insert_text("!");
         assert!(d.dirty);
@@ -1461,6 +1663,127 @@ mod tests {
         d.undo();
         assert_eq!(d.text(), "one");
         assert!(d.dirty);
+        // Undo back onto the saved revision after a save clears dirty; redo
+        // makes it dirty again.
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dirty_tracks_save_point_across_undo_and_redo() {
+        let mut d = doc("abc");
+        d.set_cursor(Position::new(0, 3), false);
+        d.insert_text("d");
+        d.save_as(std::env::temp_dir().join(format!(
+            "bucode-dirty-{}.txt",
+            std::process::id()
+        )))
+        .unwrap();
+        assert!(!d.dirty);
+        d.type_char('e');
+        assert!(d.dirty);
+        d.undo();
+        assert!(!d.dirty, "undo back to the saved state clears dirty");
+        d.redo();
+        assert!(d.dirty, "redo away from the saved state is dirty");
+        let _ = std::fs::remove_file(d.path.clone().unwrap());
+    }
+
+    #[test]
+    fn position_offset_round_trip() {
+        let d = doc("abc\ndéf\n\nxyz");
+        for line in 0..d.line_count() {
+            for col in 0..=d.line_len(line) {
+                let pos = Position::new(line, col);
+                let off = d.offset_of(pos);
+                assert_eq!(d.position_of_offset(off), pos, "{pos:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn edits_record_document_changes() {
+        let mut d = doc("hello world");
+        let _ = d.take_changes();
+        d.set_selection(Position::new(0, 6), Position::new(0, 11));
+        d.insert_text("there");
+        let changes = d.take_changes();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].start, Position::new(0, 6));
+        assert_eq!(changes[0].removed, "world");
+        assert_eq!(changes[0].inserted, "there");
+        assert!(d.take_changes().is_empty());
+        d.undo();
+        let undo_changes = d.take_changes();
+        assert_eq!(undo_changes.len(), 1);
+        assert_eq!(undo_changes[0].removed, "there");
+        assert_eq!(undo_changes[0].inserted, "world");
+    }
+
+    #[test]
+    fn large_file_edits_are_rope_based() {
+        // ~2.2 MB, 50k lines.
+        let mut text = String::with_capacity(2_400_000);
+        for i in 0..50_000 {
+            text.push_str(&format!("fn line_{i:05}() -> u32 {{ {i} }}\n"));
+        }
+        let mut d = TextDocument::from_text(Some(PathBuf::from("big.rs")), &text);
+        assert_eq!(d.line_count(), 50_001);
+        assert!(d.chunk_count() < 500, "chunks: {}", d.chunk_count());
+        // Editing the middle touches the rope without rewriting the text.
+        let mid = 25_000;
+        let line = d.line_owned(mid);
+        let col = line.len();
+        d.set_cursor(Position::new(mid, col), false);
+        d.insert_text(" // edited");
+        assert_eq!(d.line_len(mid), col + 10);
+        assert_eq!(d.text().lines().nth(mid).unwrap().len(), col + 10);
+        assert_eq!(d.line_count(), 50_001);
+        // Find scans through the rope and honours the limit.
+        let hits = d.find_all("line_49999", true, 10);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].start.line, 49_999);
+        // Undo/redo remain O(edit).
+        assert!(d.undo());
+        assert_eq!(d.line_len(mid), col);
+        assert!(d.redo());
+        assert_eq!(d.line_len(mid), col + 10);
+    }
+
+    #[test]
+    fn syntax_is_skipped_for_huge_documents() {
+        let big = "a\n".repeat(160_000);
+        let d = TextDocument::from_text(Some(PathBuf::from("big.rs")), &big);
+        assert!(!d.syntax_enabled());
+    }
+
+    #[test]
+    fn apply_edit_is_undoable_and_moves_cursor() {
+        let mut d = doc("let x = 1;");
+        d.apply_edit(Position::new(0, 8), Position::new(0, 9), "42");
+        assert_eq!(d.text(), "let x = 42;");
+        assert_eq!(d.cursor(), Position::new(0, 10));
+        d.undo();
+        assert_eq!(d.text(), "let x = 1;");
+    }
+
+    #[test]
+    fn save_writes_atomically_and_leaves_no_temp_files() {
+        let dir = std::env::temp_dir().join(format!("bucode-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("file.rs");
+        std::fs::write(&path, "old").unwrap();
+        let mut d = TextDocument::open(&path).unwrap();
+        d.select_all();
+        d.insert_text("new contents");
+        d.save().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new contents");
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["file.rs".to_string()]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
