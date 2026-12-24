@@ -1865,3 +1865,52 @@ html, body {
 .btn.danger:hover {
   background: #a92525;
 }
+
+
+/* ---- extensions view --------------------------------------------------- */
+
+.ext-row {
+  min-height: 46px;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 10px 4px 12px;
+}
+
+.ext-row .file-badge {
+  width: 28px;
+  height: 28px;
+  font-size: 8px;
+  border-radius: 5px;
+  flex: none;
+}
+
+.ext-info {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.ext-name {
+  font-size: 13px;
+  color: var(--fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ext-meta {
+  font-size: 11px;
+  color: var(--fg-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ext-path-hint {
+  margin-top: 8px;
+  font-size: 11px;
+  color: var(--fg-dim);
+  word-break: break-word;
+}

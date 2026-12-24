@@ -123,11 +123,7 @@ impl Workbench {
             SidebarView::Explorer => self.render_explorer_body(cx),
             SidebarView::Search => self.render_search_body(cx),
             SidebarView::SourceControl => self.render_scm_body(cx),
-            SidebarView::Extensions => div().class("sidebar-body").child(
-                div()
-                    .class("placeholder-panel")
-                    .child("Extensions are not available in this build yet."),
-            ),
+            SidebarView::Extensions => self.render_extensions_body(cx),
         };
         div()
             .class("sidebar")

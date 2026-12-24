@@ -1,0 +1,1046 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) bucode contributors
+//
+//! Minimal VS Code-compatible extension host backed by a Bun subprocess.
+//!
+//! `ExtensionHost::start` extracts the embedded host (`host.js`) and
+//! `vscode` shim (`vscode-shim.js` plus a tiny `node_modules/vscode` package)
+//! into a content-addressed cache directory, spawns `bun <host.js>` and speaks
+//! newline-delimited JSON over its stdin/stdout:
+//!
+//! * parent -> host: [`ExtHostMessage`] (init handshake, command execution,
+//!   document lifecycle, active editor snapshot, settings snapshot, edit acks,
+//!   shutdown).
+//! * host -> parent: [`ExtHostEvent`] values delivered to the callback from
+//!   reader/stderr threads.
+//!
+//! Extensions are plain folders under an extensions directory, each with a
+//! `package.json` (`name`, `version`, `main`, `activationEvents`,
+//! `contributes.commands`) and JS entry point. They `require('vscode')`; the
+//! shim is resolved through `NODE_PATH` set on the child process, so no npm
+//! install or network access is needed. The supported `vscode` API subset is
+//! implemented in `exthost/vscode-shim.js`.
+//!
+//! Activation is lazy: extensions with `activationEvents` containing `*` or
+//! `onStartupFinished` activate right after the `ready` event; others activate
+//! when a contributed command (or an `onCommand:<id>` activation event) is
+//! executed by the parent, and activation failures are reported as
+//! [`ExtHostEvent::Log`] without taking the host down.
+//!
+//! Edits requested through `window.activeTextEditor.edit(...)` are emitted as
+//! [`ExtHostEvent::ApplyEdits`] with 0-based line/character positions. The
+//! extension-side promise resolves to `true` when the parent calls
+//! [`ExtensionHost::ack_edit`] with `ok = true` (or after a short fallback
+//! timeout if the parent never acknowledges), and to `false` when acknowledged
+//! with `ok = false`.
+
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+const HOST_JS: &str = include_str!("exthost/host.js");
+const SHIM_JS: &str = include_str!("exthost/vscode-shim.js");
+const SHIM_PACKAGE_JSON: &str =
+    "{\n  \"name\": \"vscode\",\n  \"version\": \"0.0.0\",\n  \"main\": \"index.js\"\n}\n";
+const SHIM_INDEX_JS: &str = "module.exports = require('../../vscode-shim.js');\n";
+
+/// Callback receiving events from the extension host.
+pub type ExtHostEventCallback = Arc<dyn Fn(ExtHostEvent) + Send + Sync>;
+
+/// Options for spawning an extension host.
+#[derive(Clone, Debug)]
+pub struct ExtensionHostOptions {
+    /// Explicit extensions directory. When `None`, the host scans
+    /// [`ExtensionHost::default_extensions_dirs`] for the workspace root.
+    pub extensions_dir: Option<PathBuf>,
+    /// Workspace root exposed to extensions (`workspace.rootPath`,
+    /// `workspace.workspaceFolders`) and used as the host's working directory.
+    pub workspace_root: Option<PathBuf>,
+    /// Initial settings snapshot served by `workspace.getConfiguration`.
+    pub settings: Value,
+    /// Bun executable (default `bun`). Missing executables fail `start` with a
+    /// clear error instead of panicking.
+    pub bun: Option<String>,
+    /// Override the directory where the embedded scripts are extracted.
+    pub cache_dir: Option<PathBuf>,
+}
+
+impl Default for ExtensionHostOptions {
+    fn default() -> Self {
+        Self {
+            extensions_dir: None,
+            workspace_root: None,
+            settings: Value::Object(serde_json::Map::new()),
+            bun: None,
+            cache_dir: None,
+        }
+    }
+}
+
+impl ExtensionHostOptions {
+    pub fn with_extensions_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.extensions_dir = Some(dir.into());
+        self
+    }
+
+    pub fn with_workspace_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.workspace_root = Some(root.into());
+        self
+    }
+
+    pub fn with_settings(mut self, settings: Value) -> Self {
+        self.settings = settings;
+        self
+    }
+
+    pub fn with_bun(mut self, bun: impl Into<String>) -> Self {
+        self.bun = Some(bun.into());
+        self
+    }
+}
+
+/// One discovered extension manifest.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionInfo {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub path: PathBuf,
+    #[serde(default)]
+    pub main: String,
+}
+
+/// One command declared in an extension's `contributes.commands`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandContribution {
+    #[serde(default)]
+    pub command: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub extension: Option<String>,
+}
+
+/// Snapshot of the active editor sent to the extension host. `text` is the
+/// full document text; positions are 0-based line/character.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveEditorSnapshot {
+    pub path: PathBuf,
+    #[serde(default = "plaintext")]
+    pub language_id: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default = "initial_version")]
+    pub version: i64,
+}
+
+fn plaintext() -> String {
+    "plaintext".to_string()
+}
+
+fn initial_version() -> i64 {
+    1
+}
+
+impl ActiveEditorSnapshot {
+    pub fn new(
+        path: impl Into<PathBuf>,
+        language_id: impl Into<String>,
+        text: impl Into<String>,
+    ) -> Self {
+        Self {
+            path: path.into(),
+            language_id: language_id.into(),
+            text: text.into(),
+            version: 1,
+        }
+    }
+
+    pub fn with_version(mut self, version: i64) -> Self {
+        self.version = version;
+        self
+    }
+}
+
+/// 0-based line/character position used by [`ExtEdit`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtPosition {
+    pub line: u32,
+    pub character: u32,
+}
+
+impl ExtPosition {
+    pub fn new(line: u32, character: u32) -> Self {
+        Self { line, character }
+    }
+}
+
+/// One edit operation produced by `TextEditorEdit` (`insert`, `replace` or
+/// `delete`). `insert` is represented as an empty range.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtEdit {
+    pub start: ExtPosition,
+    pub end: ExtPosition,
+    pub text: String,
+}
+
+/// Messages sent from Rust to the Bun extension host.
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "type")]
+pub enum ExtHostMessage {
+    #[serde(rename = "executeCommand")]
+    ExecuteCommand {
+        id: i64,
+        command: String,
+        #[serde(default)]
+        args: Vec<Value>,
+    },
+    #[serde(rename = "didOpen")]
+    DidOpen {
+        path: PathBuf,
+        #[serde(rename = "languageId")]
+        language_id: String,
+        text: String,
+        version: i64,
+    },
+    #[serde(rename = "didChange")]
+    DidChange {
+        path: PathBuf,
+        text: String,
+        version: i64,
+    },
+    #[serde(rename = "didSave")]
+    DidSave { path: PathBuf },
+    #[serde(rename = "setActiveEditor")]
+    SetActiveEditor {
+        editor: Option<ActiveEditorSnapshot>,
+    },
+    #[serde(rename = "updateSettings")]
+    UpdateSettings { settings: Value },
+    #[serde(rename = "ackEdit")]
+    AckEdit { id: i64, ok: bool },
+    #[serde(rename = "shutdown")]
+    Shutdown,
+}
+
+/// Events emitted by the Bun extension host (plus `Exited`, generated when
+/// the subprocess is reaped).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ExtHostEvent {
+    /// Manifest discovery finished. `Ready` is always emitted once, before
+    /// eager (`*` / `onStartupFinished`) activation runs.
+    Ready {
+        extensions: Vec<ExtensionInfo>,
+        commands: Vec<CommandContribution>,
+    },
+    /// Host logs and extension stderr output.
+    Log { message: String },
+    /// `window.showInformationMessage` / warning / error.
+    Message { level: String, text: String },
+    /// Status bar item creation/update (`visible == false` when hidden or
+    /// disposed).
+    StatusBar {
+        id: String,
+        text: String,
+        tooltip: Option<String>,
+        command: Option<String>,
+        visible: bool,
+    },
+    /// Edits requested by `activeTextEditor.edit(...)`. Positions are 0-based
+    /// line/character; `insert` has `start == end`.
+    ApplyEdits {
+        request_id: i64,
+        path: PathBuf,
+        edits: Vec<ExtEdit>,
+    },
+    /// Result of `executeCommand` (including handler failures).
+    CommandResult {
+        request_id: i64,
+        ok: bool,
+        error: Option<String>,
+    },
+    /// Output channel text (also used for extension `console.*` output).
+    Output { channel: String, text: String },
+    /// The Bun process exited (stdout closed and the child was reaped).
+    Exited { code: Option<i32> },
+}
+
+/// Cloneable handle to a running extension host. All clones share one Bun
+/// process; dropping the last clone kills and reaps it.
+#[derive(Clone)]
+pub struct ExtensionHost {
+    inner: Arc<HostInner>,
+}
+
+struct HostInner {
+    tx: Mutex<Option<Sender<String>>>,
+    proc: Arc<ProcessState>,
+    closed: AtomicBool,
+    pid: Option<u32>,
+}
+
+impl std::fmt::Debug for ExtensionHost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExtensionHost")
+            .field("pid", &self.inner.pid)
+            .field("closed", &self.inner.closed.load(Ordering::SeqCst))
+            .finish()
+    }
+}
+
+impl Drop for HostInner {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::SeqCst);
+        if let Ok(mut tx) = self.tx.lock() {
+            tx.take();
+        }
+        self.proc.kill();
+        let _ = self.proc.reap();
+    }
+}
+
+impl ExtensionHost {
+    /// Default extensions directories scanned when
+    /// [`ExtensionHostOptions::extensions_dir`] is `None`: the per-user
+    /// `<config>/extensions` directory followed by
+    /// `<workspace>/.bucode/extensions` (when a workspace root is given).
+    pub fn default_extensions_dirs(workspace_root: Option<&Path>) -> Vec<PathBuf> {
+        let mut dirs = vec![crate::model::settings::config_dir().join("extensions")];
+        if let Some(root) = workspace_root {
+            dirs.push(root.join(".bucode").join("extensions"));
+        }
+        dirs
+    }
+
+    /// Spawn the Bun extension host and send the `init` handshake. Events are
+    /// delivered on background threads through `on_event`.
+    pub fn start(
+        options: ExtensionHostOptions,
+        on_event: Arc<dyn Fn(ExtHostEvent) + Send + Sync>,
+    ) -> Result<ExtensionHost, String> {
+        let scripts = extract_scripts(options.cache_dir.as_deref())?;
+
+        let workspace_root = options
+            .workspace_root
+            .as_deref()
+            .map(|root| absolutize(root, None));
+        let extensions_dirs: Vec<PathBuf> = match &options.extensions_dir {
+            Some(dir) => vec![absolutize(dir, workspace_root.as_deref())],
+            None => Self::default_extensions_dirs(workspace_root.as_deref())
+                .into_iter()
+                .map(|dir| absolutize(&dir, workspace_root.as_deref()))
+                .collect(),
+        };
+
+        let bun = options
+            .bun
+            .clone()
+            .filter(|b| !b.trim().is_empty())
+            .unwrap_or_else(|| "bun".to_string());
+
+        let mut cmd = Command::new(&bun);
+        cmd.arg(&scripts.host)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(root) = workspace_root.as_ref().filter(|root| root.is_dir()) {
+            cmd.current_dir(root);
+        }
+        // Extension `require('vscode')` resolves to the extracted tiny
+        // package under `<cache>/<hash>/node_modules/vscode`, whose index.js
+        // re-exports the shim. Preserve any inherited NODE_PATH afterwards.
+        let mut node_paths = vec![scripts.node_path.clone()];
+        if let Some(existing) = std::env::var_os("NODE_PATH") {
+            node_paths.extend(std::env::split_paths(&existing));
+        }
+        if let Ok(joined) = std::env::join_paths(&node_paths) {
+            cmd.env("NODE_PATH", joined);
+        } else {
+            cmd.env("NODE_PATH", &scripts.node_path);
+        }
+
+        let mut child = cmd.spawn().map_err(|e| {
+            format!(
+                "failed to start extension host with '{bun}' ({}): {e}",
+                scripts.host.display()
+            )
+        })?;
+        let pid = child.id();
+        let stdin = child.stdin.take().ok_or("extension host has no stdin")?;
+        let stdout = child.stdout.take().ok_or("extension host has no stdout")?;
+        let stderr = child.stderr.take();
+
+        let (tx, rx) = mpsc::channel::<String>();
+        let proc = Arc::new(ProcessState::new(child));
+
+        // Writer thread: sole owner of the child's stdin.
+        {
+            let mut stdin = stdin;
+            thread::Builder::new()
+                .name("bucode-exthost-writer".into())
+                .spawn(move || {
+                    for line in rx {
+                        if stdin.write_all(line.as_bytes()).is_err()
+                            || stdin.write_all(b"\n").is_err()
+                            || stdin.flush().is_err()
+                        {
+                            break;
+                        }
+                    }
+                    // Dropping stdin closes the pipe, which also tells the
+                    // host to exit.
+                    drop(stdin);
+                })
+                .map_err(|e| format!("cannot spawn exthost writer thread: {e}"))?;
+        }
+
+        // Stderr thread: forward as log events.
+        if let Some(stderr) = stderr {
+            let callback = on_event.clone();
+            let _ = thread::Builder::new()
+                .name("bucode-exthost-stderr".into())
+                .spawn(move || {
+                    let reader = BufReader::new(stderr);
+                    for line in reader.lines().map_while(Result::ok) {
+                        if line.trim().is_empty() {
+                            continue;
+                        }
+                        callback(ExtHostEvent::Log { message: line });
+                    }
+                });
+        }
+
+        // Reader thread: parse JSON lines, dispatch events, reap on EOF.
+        {
+            let callback = on_event;
+            let proc_reader = proc.clone();
+            thread::Builder::new()
+                .name("bucode-exthost-reader".into())
+                .spawn(move || {
+                    let reader = BufReader::new(stdout);
+                    for line in reader.lines().map_while(Result::ok) {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let value: Value = match serde_json::from_str(trimmed) {
+                            Ok(value) => value,
+                            Err(err) => {
+                                callback(ExtHostEvent::Log {
+                                    message: format!("invalid event from extension host: {err}: {trimmed}"),
+                                });
+                                continue;
+                            }
+                        };
+                        match parse_event(value) {
+                            Ok(Some(event)) => callback(event),
+                            Ok(None) => {}
+                            Err(err) => callback(ExtHostEvent::Log { message: err }),
+                        }
+                    }
+                    let code = proc_reader.reap();
+                    callback(ExtHostEvent::Exited { code });
+                })
+                .map_err(|e| format!("cannot spawn exthost reader thread: {e}"))?;
+        }
+
+        let host = ExtensionHost {
+            inner: Arc::new(HostInner {
+                tx: Mutex::new(Some(tx)),
+                proc,
+                closed: AtomicBool::new(false),
+                pid: Some(pid),
+            }),
+        };
+
+        let init = json!({
+            "type": "init",
+            "extensionsDirs": extensions_dirs
+                .iter()
+                .map(|dir| dir.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            "workspaceRoot": workspace_root
+                .as_ref()
+                .map(|root| root.to_string_lossy().into_owned()),
+            "settings": options.settings,
+        });
+        host.send_raw(&init);
+
+        Ok(host)
+    }
+
+    /// Raw serialization/send escape hatch for the parent side.
+    pub fn send(&self, msg: ExtHostMessage) -> bool {
+        match serde_json::to_value(&msg) {
+            Ok(value) => self.send_raw(&value),
+            Err(err) => {
+                let _ = err;
+                false
+            }
+        }
+    }
+
+    fn send_raw(&self, value: &Value) -> bool {
+        let mut line = match serde_json::to_string(value) {
+            Ok(line) => line,
+            Err(_) => return false,
+        };
+        line.push('\n');
+        let guard = self.inner.tx.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_ref() {
+            Some(tx) => tx.send(line).is_ok(),
+            None => false,
+        }
+    }
+
+    /// Execute a contributed/registered command; `request_id` is echoed in
+    /// [`ExtHostEvent::CommandResult`].
+    pub fn execute_command(&self, command: &str, request_id: i64) -> bool {
+        self.execute_command_with_args(command, Vec::new(), request_id)
+    }
+
+    /// Like [`ExtensionHost::execute_command`] with JavaScript arguments.
+    pub fn execute_command_with_args(
+        &self,
+        command: &str,
+        args: Vec<Value>,
+        request_id: i64,
+    ) -> bool {
+        self.send(ExtHostMessage::ExecuteCommand {
+            id: request_id,
+            command: command.to_string(),
+            args,
+        })
+    }
+
+    pub fn did_open(
+        &self,
+        path: impl Into<PathBuf>,
+        language_id: impl Into<String>,
+        text: impl Into<String>,
+        version: i64,
+    ) -> bool {
+        self.send(ExtHostMessage::DidOpen {
+            path: path.into(),
+            language_id: language_id.into(),
+            text: text.into(),
+            version,
+        })
+    }
+
+    pub fn did_change(
+        &self,
+        path: impl Into<PathBuf>,
+        text: impl Into<String>,
+        version: i64,
+    ) -> bool {
+        self.send(ExtHostMessage::DidChange {
+            path: path.into(),
+            text: text.into(),
+            version,
+        })
+    }
+
+    pub fn did_save(&self, path: impl Into<PathBuf>) -> bool {
+        self.send(ExtHostMessage::DidSave { path: path.into() })
+    }
+
+    pub fn set_active_editor(&self, editor: Option<ActiveEditorSnapshot>) -> bool {
+        self.send(ExtHostMessage::SetActiveEditor { editor })
+    }
+
+    pub fn update_settings(&self, settings: Value) -> bool {
+        self.send(ExtHostMessage::UpdateSettings { settings })
+    }
+
+    /// Acknowledge an [`ExtHostEvent::ApplyEdits`] request, resolving the
+    /// extension's `edit()` promise.
+    pub fn ack_edit(&self, request_id: i64, ok: bool) -> bool {
+        self.send(ExtHostMessage::AckEdit {
+            id: request_id,
+            ok,
+        })
+    }
+
+    /// OS process id of the Bun host, if it was spawned.
+    pub fn pid(&self) -> Option<u32> {
+        self.inner.pid
+    }
+
+    /// Whether the host has not been shut down and has not exited yet.
+    pub fn is_running(&self) -> bool {
+        !self.inner.closed.load(Ordering::SeqCst) && !self.inner.proc.has_exited()
+    }
+
+    /// Gracefully stop the host: send `shutdown`, close stdin, wait up to
+    /// 1.5s for exit, then kill and reap the process. Idempotent. `Exited` is
+    /// emitted by the reader thread once the process is reaped.
+    pub fn shutdown(&self) {
+        if self.inner.closed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let _ = self.send(ExtHostMessage::Shutdown);
+        if let Ok(mut tx) = self.inner.tx.lock() {
+            tx.take();
+        }
+        if !self.inner.proc.wait_exited(Duration::from_millis(1500)) {
+            self.inner.proc.kill();
+            if !self.inner.proc.wait_exited(Duration::from_millis(2000)) {
+                let _ = self.inner.proc.reap();
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Process bookkeeping
+// ---------------------------------------------------------------------------
+
+struct ProcessState {
+    child: Mutex<Option<Child>>,
+    exit_code: Mutex<Option<Option<i32>>>,
+    cv: Condvar,
+}
+
+impl Drop for ProcessState {
+    fn drop(&mut self) {
+        self.kill();
+        let _ = self.reap();
+    }
+}
+
+impl ProcessState {
+    fn new(child: Child) -> Self {
+        Self {
+            child: Mutex::new(Some(child)),
+            exit_code: Mutex::new(None),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn has_exited(&self) -> bool {
+        self.exit_code
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    fn kill(&self) {
+        let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(child) = guard.as_mut() {
+            let _ = child.kill();
+        }
+    }
+
+    /// Wait for and reap the child (once); returns its exit code. Concurrent
+    /// callers are serialized by the child mutex so nobody leaves a zombie.
+    fn reap(&self) -> Option<i32> {
+        let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(mut child) = guard.take() {
+            let code = child.wait().ok().and_then(|status| status.code());
+            let mut ec = self.exit_code.lock().unwrap_or_else(|e| e.into_inner());
+            if ec.is_none() {
+                *ec = Some(code);
+            }
+            self.cv.notify_all();
+            return ec.as_ref().copied().flatten();
+        }
+        drop(guard);
+        let ec = self.exit_code.lock().unwrap_or_else(|e| e.into_inner());
+        ec.as_ref().copied().flatten()
+    }
+
+    fn wait_exited(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut ec = self.exit_code.lock().unwrap_or_else(|e| e.into_inner());
+        while ec.is_none() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (guard, result) = self
+                .cv
+                .wait_timeout(ec, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            ec = guard;
+            if result.timed_out() && ec.is_none() {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Embedded script extraction
+// ---------------------------------------------------------------------------
+
+struct ExtractedScripts {
+    host: PathBuf,
+    node_path: PathBuf,
+}
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn fnv1a64(hash: &mut u64, bytes: &[u8]) {
+    for byte in bytes {
+        *hash ^= u64::from(*byte);
+        *hash = hash.wrapping_mul(0x100000001b3);
+    }
+    *hash ^= 0xff;
+    *hash = hash.wrapping_mul(0x100000001b3);
+}
+
+fn scripts_hash() -> String {
+    let mut hash = 0xcbf29ce484222325u64;
+    fnv1a64(&mut hash, b"bucode-exthost-v1");
+    fnv1a64(&mut hash, HOST_JS.as_bytes());
+    fnv1a64(&mut hash, SHIM_JS.as_bytes());
+    fnv1a64(&mut hash, SHIM_PACKAGE_JSON.as_bytes());
+    fnv1a64(&mut hash, SHIM_INDEX_JS.as_bytes());
+    format!("{hash:016x}")
+}
+
+fn default_cache_root() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+        if !xdg.trim().is_empty() {
+            return PathBuf::from(xdg).join("bucode").join("exthost");
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.trim().is_empty() {
+            return PathBuf::from(home)
+                .join(".cache")
+                .join("bucode")
+                .join("exthost");
+        }
+    }
+    std::env::temp_dir().join("bucode-exthost-cache")
+}
+
+fn write_if_changed(path: &Path, contents: &str) -> Result<(), String> {
+    if let Ok(existing) = std::fs::read_to_string(path) {
+        if existing == contents {
+            return Ok(());
+        }
+    }
+    let counter = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "script".into());
+    let tmp = path.with_file_name(format!(
+        ".{file_name}.tmp-{}-{counter}",
+        std::process::id()
+    ));
+    std::fs::write(&tmp, contents).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        // Another process/thread may have won the race with identical
+        // content; that is fine.
+        if let Ok(existing) = std::fs::read_to_string(path) {
+            if existing == contents {
+                return Ok(());
+            }
+        }
+        return Err(format!("rename {}: {err}", path.display()));
+    }
+    Ok(())
+}
+
+fn extract_scripts(cache_override: Option<&Path>) -> Result<ExtractedScripts, String> {
+    let hash = scripts_hash();
+    let roots: Vec<PathBuf> = if let Some(dir) = cache_override {
+        vec![dir.to_path_buf()]
+    } else {
+        vec![
+            default_cache_root(),
+            std::env::temp_dir().join("bucode-exthost-cache"),
+        ]
+    };
+    let mut last_err = None;
+    for root in roots {
+        let dir = root.join(&hash);
+        let shim_pkg = dir.join("node_modules").join("vscode");
+        let result = (|| -> Result<(), String> {
+            std::fs::create_dir_all(&shim_pkg)
+                .map_err(|e| format!("create {}: {e}", shim_pkg.display()))?;
+            write_if_changed(&dir.join("host.js"), HOST_JS)?;
+            write_if_changed(&dir.join("vscode-shim.js"), SHIM_JS)?;
+            write_if_changed(&shim_pkg.join("package.json"), SHIM_PACKAGE_JSON)?;
+            write_if_changed(&shim_pkg.join("index.js"), SHIM_INDEX_JS)?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                return Ok(ExtractedScripts {
+                    host: dir.join("host.js"),
+                    node_path: dir.join("node_modules"),
+                });
+            }
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(format!(
+        "cannot extract extension host scripts: {}",
+        last_err.unwrap_or_else(|| "no writable cache directory".into())
+    ))
+}
+
+fn absolutize(path: &Path, base: Option<&Path>) -> PathBuf {
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    if let Some(base) = base {
+        return base.join(path);
+    }
+    std::env::current_dir()
+        .map(|cwd| cwd.join(path))
+        .unwrap_or_else(|_| path.to_path_buf())
+}
+
+// ---------------------------------------------------------------------------
+// Event parsing
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct RawReady {
+    #[serde(default)]
+    extensions: Vec<ExtensionInfo>,
+    #[serde(default)]
+    commands: Vec<CommandContribution>,
+}
+
+#[derive(Deserialize)]
+struct RawLog {
+    #[serde(default)]
+    message: String,
+}
+
+#[derive(Deserialize)]
+struct RawMessage {
+    #[serde(default)]
+    level: String,
+    #[serde(default)]
+    text: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawStatusBar {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    tooltip: Option<String>,
+    #[serde(default)]
+    command: Option<String>,
+    #[serde(default)]
+    visible: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawApplyEdits {
+    #[serde(default)]
+    request_id: i64,
+    #[serde(default)]
+    path: PathBuf,
+    #[serde(default)]
+    edits: Vec<ExtEdit>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawCommandResult {
+    #[serde(default)]
+    request_id: i64,
+    #[serde(default)]
+    ok: bool,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawOutput {
+    #[serde(default = "default_output_channel")]
+    channel: String,
+    #[serde(default)]
+    text: String,
+}
+
+fn default_output_channel() -> String {
+    "Extension Host".to_string()
+}
+
+fn parse_event(value: Value) -> Result<Option<ExtHostEvent>, String> {
+    let kind = match value.get("type").and_then(Value::as_str) {
+        Some(kind) => kind.to_string(),
+        None => return Ok(None),
+    };
+    let event = match kind.as_str() {
+        "ready" => {
+            let raw: RawReady =
+                serde_json::from_value(value).map_err(|e| format!("bad ready event: {e}"))?;
+            ExtHostEvent::Ready {
+                extensions: raw.extensions,
+                commands: raw.commands,
+            }
+        }
+        "log" => {
+            let raw: RawLog =
+                serde_json::from_value(value).map_err(|e| format!("bad log event: {e}"))?;
+            ExtHostEvent::Log {
+                message: raw.message,
+            }
+        }
+        "message" => {
+            let raw: RawMessage =
+                serde_json::from_value(value).map_err(|e| format!("bad message event: {e}"))?;
+            ExtHostEvent::Message {
+                level: raw.level,
+                text: raw.text,
+            }
+        }
+        "statusBar" => {
+            let raw: RawStatusBar =
+                serde_json::from_value(value).map_err(|e| format!("bad statusBar event: {e}"))?;
+            ExtHostEvent::StatusBar {
+                id: raw.id,
+                text: raw.text,
+                tooltip: raw.tooltip,
+                command: raw.command,
+                visible: raw.visible,
+            }
+        }
+        "applyEdits" => {
+            let raw: RawApplyEdits =
+                serde_json::from_value(value).map_err(|e| format!("bad applyEdits event: {e}"))?;
+            ExtHostEvent::ApplyEdits {
+                request_id: raw.request_id,
+                path: raw.path,
+                edits: raw.edits,
+            }
+        }
+        "commandResult" => {
+            let raw: RawCommandResult = serde_json::from_value(value)
+                .map_err(|e| format!("bad commandResult event: {e}"))?;
+            ExtHostEvent::CommandResult {
+                request_id: raw.request_id,
+                ok: raw.ok,
+                error: raw.error,
+            }
+        }
+        "output" => {
+            let raw: RawOutput =
+                serde_json::from_value(value).map_err(|e| format!("bad output event: {e}"))?;
+            ExtHostEvent::Output {
+                channel: raw.channel,
+                text: raw.text,
+            }
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(event))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serializes_ext_host_messages_with_camel_case_fields() {
+        let msg = ExtHostMessage::DidOpen {
+            path: PathBuf::from("/tmp/a.txt"),
+            language_id: "plaintext".into(),
+            text: "abc".into(),
+            version: 2,
+        };
+        let value = serde_json::to_value(&msg).unwrap();
+        assert_eq!(value["type"], "didOpen");
+        assert_eq!(value["path"], "/tmp/a.txt");
+        assert_eq!(value["languageId"], "plaintext");
+        assert_eq!(value["text"], "abc");
+        assert_eq!(value["version"], 2);
+
+        let active = serde_json::to_value(ExtHostMessage::SetActiveEditor {
+            editor: Some(ActiveEditorSnapshot::new("/tmp/a.txt", "rust", "fn main() {}")),
+        })
+        .unwrap();
+        assert_eq!(active["type"], "setActiveEditor");
+        assert_eq!(active["editor"]["languageId"], "rust");
+        assert_eq!(active["editor"]["text"], "fn main() {}");
+        assert_eq!(active["editor"]["version"], 1);
+    }
+
+    #[test]
+    fn parses_apply_edits_and_ready_events() {
+        let event = parse_event(json!({
+            "type": "applyEdits",
+            "requestId": 7,
+            "path": "/tmp/a.txt",
+            "edits": [
+                { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 0 }, "text": "X" }
+            ]
+        }))
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            event,
+            ExtHostEvent::ApplyEdits {
+                request_id: 7,
+                path: PathBuf::from("/tmp/a.txt"),
+                edits: vec![ExtEdit {
+                    start: ExtPosition::new(0, 0),
+                    end: ExtPosition::new(0, 0),
+                    text: "X".into(),
+                }],
+            }
+        );
+
+        let ready = parse_event(json!({
+            "type": "ready",
+            "extensions": [{ "id": "demo", "name": "demo", "version": "1.0.0", "path": "/tmp/ext", "main": "index.js" }],
+            "commands": [{ "command": "sample.hello", "title": "Hello", "extension": "demo" }]
+        }))
+        .unwrap()
+        .unwrap();
+        match ready {
+            ExtHostEvent::Ready {
+                extensions,
+                commands,
+            } => {
+                assert_eq!(extensions.len(), 1);
+                assert_eq!(extensions[0].id, "demo");
+                assert_eq!(extensions[0].path, PathBuf::from("/tmp/ext"));
+                assert_eq!(commands[0].command, "sample.hello");
+                assert_eq!(commands[0].title, "Hello");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn scripts_hash_is_stable() {
+        assert_eq!(scripts_hash(), scripts_hash());
+        assert_eq!(scripts_hash().len(), 16);
+    }
+}

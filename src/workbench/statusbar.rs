@@ -47,6 +47,26 @@ impl Workbench {
         }
 
         let mut right = div().class("status-right");
+        let ext_items: Vec<(String, crate::workbench::ExtStatusItem)> = self
+            .ext_status_items
+            .iter()
+            .filter(|(_, item)| item.visible && !item.text.is_empty())
+            .map(|(id, item)| (id.clone(), item.clone()))
+            .collect();
+        for (id, item) in ext_items {
+            let command = item.command.clone();
+            let mut el = div()
+                .id(format!("status-ext-{id}"))
+                .class("status-item")
+                .child(item.text.clone());
+            if let Some(cmd) = command {
+                el = el.on_click(cx.listener(move |this, _, _, cx| {
+                    this.run_extension_command(&cmd, cx);
+                    cx.notify();
+                }));
+            }
+            right = right.child(el);
+        }
         let (errors, warnings) = self.workspace_diagnostic_counts();
         if errors > 0 || warnings > 0 {
             right = right.child(

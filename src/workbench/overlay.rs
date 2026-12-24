@@ -54,6 +54,37 @@ impl Workbench {
                         ));
                     }
                 }
+                for cmd in &self.ext_commands {
+                    if cmd.command.is_empty() || cmd.title.is_empty() {
+                        continue;
+                    }
+                    let label = match &cmd.category {
+                        Some(cat) if !cat.is_empty() => format!("{}: {}", cat, cmd.title),
+                        _ => cmd.title.clone(),
+                    };
+                    let payload = PalettePayload::ExtensionCommand(cmd.command.clone());
+                    if query.is_empty() {
+                        scored.push((
+                            0,
+                            PaletteItem {
+                                label,
+                                detail: "extension".to_string(),
+                                positions: Vec::new(),
+                                payload,
+                            },
+                        ));
+                    } else if let Some(m) = fuzzy_match(query, &label) {
+                        scored.push((
+                            m.score,
+                            PaletteItem {
+                                label,
+                                detail: "extension".to_string(),
+                                positions: m.positions,
+                                payload,
+                            },
+                        ));
+                    }
+                }
             }
             PaletteMode::ColorTheme => {
                 for theme in Theme::ALL {
@@ -165,6 +196,10 @@ impl Workbench {
                         serde_json::Value::String(theme.name().to_string()),
                     );
                     self.status_message = Some(format!("Color theme: {}", theme.name()));
+                }
+                PalettePayload::ExtensionCommand(command) => {
+                    self.run_extension_command(&command, cx);
+                    return;
                 }
             }
         }

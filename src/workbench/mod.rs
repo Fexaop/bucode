@@ -6,6 +6,7 @@
 //! UI-free under `crate::model`.
 
 mod editor;
+mod extensions;
 mod git;
 mod lsp;
 mod overlay;
@@ -32,6 +33,7 @@ use crate::model::workspace::{SearchHit, Workspace};
 use crate::services::DebouncedWriter;
 use crate::services::lsp::{CompletionItem, Diagnostic, LspClient};
 use crate::services::pty::TerminalSession;
+use crate::services::exthost::{CommandContribution, ExtensionHost, ExtensionInfo};
 use crate::services::watcher::{FileWatcher, WatchCallback};
 use std::sync::Arc;
 use crate::model::terminal::TerminalModel;
@@ -93,6 +95,7 @@ pub enum PalettePayload {
     Command(&'static str),
     File(PathBuf),
     Theme(Theme),
+    ExtensionCommand(String),
 }
 
 #[derive(Clone, Debug)]
@@ -193,6 +196,14 @@ pub struct CompletionState {
     pub path: PathBuf,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct ExtStatusItem {
+    pub text: String,
+    pub tooltip: Option<String>,
+    pub command: Option<String>,
+    pub visible: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct HoverState {
     pub text: String,
@@ -283,6 +294,16 @@ pub struct Workbench {
     git_root: Option<PathBuf>,
     git_generation: u64,
 
+    pub exthost: Option<ExtensionHost>,
+    exthost_root: Option<PathBuf>,
+    pub exthost_ready: bool,
+    pub extensions: Vec<ExtensionInfo>,
+    pub ext_commands: Vec<CommandContribution>,
+    pub ext_status_items: std::collections::BTreeMap<String, ExtStatusItem>,
+    ext_open_docs: HashMap<PathBuf, u64>,
+    ext_active: Option<(PathBuf, u64)>,
+    ext_request_counter: i64,
+
     pub geom: Geom,
     pub char_w: f32,
     pub char_measured: bool,
@@ -345,6 +366,15 @@ impl Workbench {
             scm_message: String::new(),
             git_root: None,
             git_generation: 0,
+            exthost: None,
+            exthost_root: None,
+            exthost_ready: false,
+            extensions: Vec::new(),
+            ext_commands: Vec::new(),
+            ext_status_items: std::collections::BTreeMap::new(),
+            ext_open_docs: HashMap::new(),
+            ext_active: None,
+            ext_request_counter: 0,
             geom: Geom::default(),
             char_w: DEFAULT_CHAR_W,
             char_measured: false,
@@ -546,6 +576,7 @@ impl Workbench {
                 if let Some(saved) = self.docs[idx].doc.path.clone() {
                     self.on_saved_path(&saved);
                     self.lsp_did_save(&saved);
+                    self.exthost_did_save(&saved);
                 }
                 self.schedule_session_save();
             }
@@ -800,6 +831,7 @@ impl Workbench {
                         self.git_root = None;
                         self.git_status = GitStatus::default();
                         self.scm_message.clear();
+                        self.reset_exthost_for_workspace();
                         self.reload_config();
                         self.schedule_session_save();
                     }
@@ -1001,6 +1033,12 @@ impl Workbench {
         self.keymap = keymap;
         if self.workspace.set_excludes(&self.settings.files_exclude) {
             self.workspace.reload();
+        }
+        if let Some(host) = &self.exthost {
+            host.update_settings(crate::model::settings::raw_settings(
+                &self.config_dir,
+                self.workspace.root.as_deref(),
+            ));
         }
         if !warnings.is_empty() {
             self.status_message = Some(format!("Config: {}", warnings.join("; ")));
@@ -1310,6 +1348,8 @@ impl Render for Workbench {
         self.ensure_lsp_services(cx);
         self.ensure_watcher(cx);
         self.ensure_git_status(cx);
+        self.ensure_exthost(cx);
+        self.sync_exthost_documents();
         let sidebar_w = if self.sidebar_visible { SIDEBAR_W } else { 0.0 };
         let vp_x = ACTIVITY_W + sidebar_w;
         let breadcrumb_h = if self.settings.breadcrumbs {
@@ -1396,6 +1436,9 @@ impl Render for Workbench {
 
 impl Drop for Workbench {
     fn drop(&mut self) {
+        if let Some(host) = &self.exthost {
+            host.shutdown();
+        }
         self.lsp_shutdown_all();
         if let Some(view) = &self.terminal {
             if let Some(session) = &view.session {

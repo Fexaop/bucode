@@ -216,6 +216,24 @@ fn merge_values(base: &mut Value, overlay: &Value) {
     }
 }
 
+/// Raw merged settings JSON (user + workspace), for consumers like the
+/// extension host's `workspace.getConfiguration`.
+pub fn raw_settings(config: &Path, root: Option<&Path>) -> Value {
+    let mut merged = Value::Object(Map::new());
+    let mut layers: Vec<PathBuf> = vec![user_settings_path(config)];
+    if let Some(root) = root {
+        layers.push(root.join(".vscode").join("settings.json"));
+    }
+    for path in layers {
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Ok(value) = parse_jsonc(&text) {
+                merge_values(&mut merged, &value);
+            }
+        }
+    }
+    merged
+}
+
 impl Settings {
     /// Load settings for a workspace: user settings overlaid with
     /// `<root>/.vscode/settings.json`. Returns warnings for unreadable files.

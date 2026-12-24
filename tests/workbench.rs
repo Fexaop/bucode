@@ -1090,3 +1090,113 @@ fn git_panel_stage_commit_and_discard() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+#[test]
+fn extension_host_runs_command_edits_and_shows_status() {
+    let dir = temp_dir("exthost-ws");
+    let file = dir.join("sample.txt");
+    std::fs::write(&file, "hello").unwrap();
+    let cfg = temp_config("exthost");
+    let ext_dir = cfg.join("extensions").join("sample-ext");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("package.json"),
+        r#"{
+            "name": "sample-ext",
+            "displayName": "Sample Extension",
+            "version": "1.2.3",
+            "main": "./extension.js",
+            "activationEvents": ["onCommand:sample.hello"],
+            "contributes": {
+                "commands": [
+                    { "command": "sample.hello", "title": "Hello", "category": "Sample" }
+                ]
+            }
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("extension.js"),
+        r#"
+const vscode = require('vscode');
+exports.activate = function (context) {
+  context.subscriptions.push(vscode.commands.registerCommand('sample.hello', async () => {
+    const editor = vscode.window.activeTextEditor;
+    const text = editor ? editor.document.getText() : 'no-editor';
+    vscode.window.showInformationMessage('hello ' + text);
+    const status = vscode.window.createStatusBarItem();
+    status.text = 'EXT-READY';
+    status.show();
+    if (editor) {
+      await editor.edit(function (edit) {
+        edit.insert(new vscode.Position(0, 0), 'X');
+      });
+    }
+  }));
+};
+exports.deactivate = function () {};
+"#,
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        let ready = pump_until(cx, w, &h, timeout, |wb| {
+            wb.exthost_ready
+                && wb
+                    .ext_commands
+                    .iter()
+                    .any(|c| c.command == "sample.hello" && c.title == "Hello")
+        });
+        assert!(
+            ready,
+            "extension host did not become ready; status: {:?}",
+            wb(&h, cx).status_message
+        );
+        // A couple of frames let the active-editor snapshot reach Bun.
+        for _ in 0..3 {
+            cx.draw(w);
+            cx.run_pending();
+        }
+        cx.simulate_key_with(w, "", "p", true, true);
+        cx.draw(w);
+        type_str(cx, w, "hello");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let worked = pump_until(cx, w, &h, timeout, |wb| {
+            wb.docs[0].doc.text() == "Xhello"
+                && wb
+                    .lsp_output
+                    .iter()
+                    .any(|l| l.contains("hello hello"))
+        });
+        assert!(
+            worked,
+            "extension command did not apply; text={:?} output={:?} status={:?}",
+            wb(&h, cx).docs[0].doc.text(),
+            wb(&h, cx).lsp_output,
+            wb(&h, cx).status_message
+        );
+        cx.draw(w);
+        let status_item = wb(&h, cx)
+            .ext_status_items
+            .iter()
+            .find(|(_, item)| item.text == "EXT-READY")
+            .map(|(id, _)| id.clone())
+            .expect("extension status bar item");
+        assert!(
+            cx.element_bounds(w, &format!("status-ext-{status_item}")).is_some(),
+            "extension status bar item not rendered"
+        );
+        // Extensions view lists the installed extension.
+        let b = cx.element_bounds(w, "activity-Extensions").expect("extensions activity item");
+        cx.simulate_click(w, b.origin.x + 20.0, b.origin.y + 20.0);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).sidebar, SidebarView::Extensions);
+        assert!(cx.element_bounds(w, "ext-row-0").is_some());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
