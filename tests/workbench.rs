@@ -1636,3 +1636,52 @@ fn multi_cursor_add_edit_backspace_return_and_escape() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+#[test]
+fn ctrl_tab_and_ctrl_shift_tab_cycle_editor_tabs() {
+    let dir = temp_dir("tabcycle");
+    std::fs::write(dir.join("a.txt"), "alpha\n").unwrap();
+    std::fs::write(dir.join("b.txt"), "beta\n").unwrap();
+    let file = dir.join("a.txt");
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+        assert_eq!(wb(&h, cx).active, Some(0));
+        // Open a second file from the explorer.
+        let b = cx.element_bounds(w, "tree-b.txt").expect("b.txt row");
+        cx.simulate_click(w, b.origin.x + 40.0, b.origin.y + 10.0);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs.len(), 2);
+        assert_eq!(wb(&h, cx).active, Some(1));
+        // Ctrl+Tab moves to the next (wrapping) tab.
+        cx.simulate_key_with(w, "", "Tab", true, false);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).active, Some(0));
+        assert_eq!(wb(&h, cx).focus, bucode::workbench::FocusArea::Editor);
+        assert_eq!(wb(&h, cx).docs[0].doc.name(), "a.txt");
+        // Ctrl+Shift+Tab moves to the previous tab.
+        cx.simulate_key_with(w, "", "Tab", true, true);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).active, Some(1));
+        assert_eq!(wb(&h, cx).docs[1].doc.name(), "b.txt");
+        cx.simulate_key_with(w, "", "Tab", true, true);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).active, Some(0), "previous wraps backwards");
+        // New untitled tab gives three tabs; cycle forward and backward with wrap.
+        cx.simulate_key_with(w, "", "n", true, false);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs.len(), 3);
+        assert_eq!(wb(&h, cx).active, Some(2));
+        for expected in [0usize, 1, 2, 0] {
+            cx.simulate_key_with(w, "", "Tab", true, false);
+            cx.draw(w);
+            assert_eq!(wb(&h, cx).active, Some(expected));
+        }
+        for expected in [2usize, 1, 0, 2] {
+            cx.simulate_key_with(w, "", "Tab", true, true);
+            cx.draw(w);
+            assert_eq!(wb(&h, cx).active, Some(expected));
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}

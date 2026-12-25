@@ -178,6 +178,7 @@ bucode --help
 | `Ctrl+K Ctrl+T` | Color Theme |
 | `Ctrl+S` / `Ctrl+Shift+S` | Save / Save As |
 | `Ctrl+N` | New Text File |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous editor tab (wraps) |
 | `Ctrl+W` | Close Editor |
 | `Ctrl+F` / `Ctrl+H` | Find / Replace (`Enter` next, `Shift+Enter` previous, `Esc` close) |
 | `Ctrl+G` | Go to Line/Column (`line` or `line:column`) |
@@ -356,13 +357,13 @@ cargo test
 ```
 
 Covers 103 model/service unit tests, 7 extension-host integration tests
-(`tests/exthost.rs`, real Bun host + shim) and 19 headless end-to-end tests
+(`tests/exthost.rs`, real Bun host + shim) and 20 headless end-to-end tests
 (`tests/workbench.rs`) that drive the real window, layout, keys and mouse
 events: editing, undo/redo, save, tabs and confirmation, explorer, search,
 palette, quick open, find/replace, go to line, diagnostics/completion/hover/
 definition/format/go-to-symbol through the mock LSP server, terminal, git,
 settings reload, session restore, word wrap, folding, multi-cursor, auto-save,
-and extension host commands.
+tab cycling, and extension host commands.
 
 Visual checks can be regenerated with:
 

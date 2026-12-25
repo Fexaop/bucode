@@ -202,10 +202,13 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> bool {
         let mods = &e.keystroke.modifiers;
+        // Shift+Tab can arrive as ISO_Left_Tab/BackTab (with or without the
+        // shift modifier set), which normalizes to "tab" + shift.
         let chord = Chord {
             key: normalize_key(&e.keystroke.key),
             ctrl: mods.control,
-            shift: mods.shift,
+            shift: mods.shift
+                || matches!(e.keystroke.key.as_str(), "ISO_Left_Tab" | "BackTab"),
             alt: mods.alt,
         };
         let is_fn_key = chord.key.len() >= 2

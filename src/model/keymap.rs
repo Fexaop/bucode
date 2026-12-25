@@ -76,7 +76,7 @@ pub fn normalize_key(raw: &str) -> String {
         "enter" | "return" | "kp_enter" => "return".into(),
         "backspace" | "back_space" => "backspace".into(),
         "delete" | "del" => "delete".into(),
-        "tab" => "tab".into(),
+        "tab" | "backtab" | "iso_left_tab" => "tab".into(),
         "space" | "spacebar" => "space".into(),
         "up" | "arrowup" => "up".into(),
         "down" | "arrowdown" => "down".into(),

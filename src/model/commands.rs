@@ -76,6 +76,18 @@ pub const COMMANDS: &[Command] = &[
         keybinding: None,
     },
     Command {
+        id: "view.next_editor",
+        title: "Next Editor",
+        group: CommandGroup::View,
+        keybinding: Some("Ctrl+Tab"),
+    },
+    Command {
+        id: "view.prev_editor",
+        title: "Previous Editor",
+        group: CommandGroup::View,
+        keybinding: Some("Ctrl+Shift+Tab"),
+    },
+    Command {
         id: "edit.undo",
         title: "Undo",
         group: CommandGroup::Edit,

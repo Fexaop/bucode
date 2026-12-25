@@ -561,6 +561,22 @@ impl Workbench {
         }
     }
 
+    /// Switch to the next (`delta > 0`) or previous editor tab, wrapping
+    /// around. Does nothing with fewer than two open documents.
+    pub fn cycle_editor(&mut self, delta: isize) {
+        let n = self.docs.len();
+        if n < 2 {
+            return;
+        }
+        let cur = self.active.unwrap_or(0).min(n - 1);
+        let next = if delta >= 0 {
+            (cur + 1) % n
+        } else {
+            (cur + n - 1) % n
+        };
+        self.activate_doc(next);
+    }
+
     pub fn activate_doc(&mut self, idx: usize) {
         if idx < self.docs.len() {
             self.active = Some(idx);
@@ -773,6 +789,8 @@ impl Workbench {
             }
             "view.command_palette" => self.open_palette(PaletteMode::Command),
             "view.quick_open" => self.open_palette(PaletteMode::QuickOpen),
+            "view.next_editor" => self.cycle_editor(1),
+            "view.prev_editor" => self.cycle_editor(-1),
             "view.toggle_sidebar" => {
                 self.sidebar_visible = !self.sidebar_visible;
             }
