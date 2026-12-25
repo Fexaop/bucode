@@ -252,14 +252,54 @@ directory containing a subfolder exists, or when settings/workspace changes
 require it; no npm install or network access is used. The Extensions sidebar
 lists loaded extensions, and contributed commands appear in the palette.
 
+## Screenshots
+
+<details>
+<summary>Command palette, find, search, quick open, selection, light theme, welcome</summary>
+
+| | |
+|---|---|
+| ![Command palette](docs/screenshots/palette.png) | ![Find widget](docs/screenshots/find.png) |
+| ![Search panel](docs/screenshots/search.png) | ![Quick open](docs/screenshots/quickopen.png) |
+| ![Select all](docs/screenshots/select.png) | ![Light theme](docs/screenshots/light.png) |
+| ![Welcome](docs/screenshots/welcome.png) | |
+
+</details>
+
 ## Benchmarks
 
-Full medians, spread across rounds, package sizes, caveats and the
-large-file micro-benchmarks: [bench/RESULTS.md](bench/RESULTS.md),
-[bench/RESULTS_LARGE_FILES.md](bench/RESULTS_LARGE_FILES.md). Method and
-reproduction: [bench/README.md](bench/README.md).
+Against the official **rscode 1.151.0.5** release and **VS Code 1.150.0** on
+Linux (private Xvfb 1600×1000, warm cache, load 2.5–3.7, 6 startup rounds + 3
+long 60–90 s idle rounds, all rounds completed). All three opened the same
+folder — the rscode repository checkout (2,787 files, 723 directories) — with
+their own empty user-data/extensions dirs and rscode's documented Linux flags
+for VS Code/rscode:
 
-<!--BENCHMARK-->
+| Metric | bucode 0.2.0 | rscode 1.151.0.5 | VS Code 1.150.0 |
+|---|---:|---:|---:|
+| First window (s) | **0.03** | 0.84 | 0.49 |
+| Ready (s) | **0.24** | 2.72 | 7.80 |
+| CPU until ready (s) | **0.28** | 3.38 | 16.68 |
+| Quit (s) | **0.06** | 0.19 | 0.90 |
+| Idle CPU (% of a core) | **0.0** | 0.57 | 0.20 |
+| Peak RSS (MiB) | **37** | 432 | 1,973 |
+| PSS at idle (MiB) | **25** | 330 | 717 |
+| Processes at idle | **1** | 2 | 12 |
+| inotify watches at idle | **722** | 725 | 759 |
+| Extension host PSS (MiB) | **0** (lazy; none installed) | 112 | 80 |
+
+bucode 0.2 is heavier than the 0.1 core (0.05 s ready, 0.03 CPU-s, 27 MiB peak
+RSS, 0 watches) because it now starts the recursive file watcher and git
+status: 0.24 s to ready, 0.28 CPU-s, 37 MiB peak RSS, 25 MiB PSS, one native
+process, 0.0% idle CPU and 0.06 s to quit. That is still **11× faster to ready
+than rscode** and **32× faster than VS Code**, with **12× / 53× less peak
+RSS**. rscode stays ahead of VS Code on ready time (2.9×), CPU to ready
+(4.9×), peak RSS (4.6×), PSS (2.2×) and quit (4.7×); VS Code maps its first
+window sooner (0.49 s vs 0.84 s) and idles slightly lower in this run. Full
+tables, spreads, package sizes, the 0.1 baseline, a cross-check against
+rscode's published macOS numbers and caveats: [bench/RESULTS.md](bench/RESULTS.md).
+Method, definitions and reproduction: [bench/README.md](bench/README.md);
+large-file and scroll micro-benchmarks: [bench/RESULTS_LARGE_FILES.md](bench/RESULTS_LARGE_FILES.md).
 
 ## Architecture
 
