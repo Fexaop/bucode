@@ -1,0 +1,190 @@
+{
+  "document": {
+    "char_len": 5242889,
+    "chunk_count": 642,
+    "from_text_mb_s": 933.62,
+    "from_text_ms": 5.3555,
+    "hwm_after_edits_mib": 29.563,
+    "hwm_after_from_text_mib": 16.805,
+    "language": "rust",
+    "line_count": 109804,
+    "rss_after_drop_input_mib": 11.641,
+    "rss_after_edits_mib": 29.563,
+    "rss_after_from_text_mib": 16.805,
+    "syntax_enabled": true
+  },
+  "edit_dirty_after_all_groups": false,
+  "edits": [
+    {
+      "dirty_after_edits": true,
+      "dirty_after_redo": true,
+      "dirty_after_restore": false,
+      "dirty_after_undo": false,
+      "edit_total_ms": 0.0573,
+      "edits": 200,
+      "per_edit_us": 0.2864,
+      "redo_per_us": 0.2447,
+      "redo_total_ms": 0.0489,
+      "redone": 200,
+      "restore_undo_per_us": 0.2818,
+      "restored": 200,
+      "target": "end",
+      "undo_per_us": 0.2951,
+      "undo_total_ms": 0.059,
+      "undone": 200
+    },
+    {
+      "dirty_after_edits": true,
+      "dirty_after_redo": true,
+      "dirty_after_restore": false,
+      "dirty_after_undo": false,
+      "edit_total_ms": 0.1961,
+      "edits": 200,
+      "per_edit_us": 0.9807,
+      "redo_per_us": 0.8337,
+      "redo_total_ms": 0.1667,
+      "redone": 200,
+      "restore_undo_per_us": 1.1087,
+      "restored": 200,
+      "target": "middle",
+      "undo_per_us": 1.2623,
+      "undo_total_ms": 0.2525,
+      "undone": 200
+    },
+    {
+      "dirty_after_edits": true,
+      "dirty_after_redo": true,
+      "dirty_after_restore": false,
+      "dirty_after_undo": false,
+      "edit_total_ms": 0.7168,
+      "edits": 200,
+      "per_edit_us": 3.5839,
+      "redo_per_us": 1.299,
+      "redo_total_ms": 0.2598,
+      "redone": 200,
+      "restore_undo_per_us": 1.3504,
+      "restored": 200,
+      "target": "random_middle",
+      "undo_per_us": 1.261,
+      "undo_total_ms": 0.2522,
+      "undone": 200
+    }
+  ],
+  "file": {
+    "bytes": 5242889,
+    "expected_needle_occurrences": 550,
+    "mib": 5.0,
+    "rows_generated": 109803
+  },
+  "find": {
+    "case_sensitive": true,
+    "full": {
+      "expected": 550,
+      "matches": 550,
+      "ms": 1.4601,
+      "per_mib_ms": 0.292
+    },
+    "limit_1000": {
+      "expected": 550,
+      "matches": 550,
+      "ms": 1.517
+    },
+    "query": "needle"
+  },
+  "generator": {
+    "hwm_mib": 8.492,
+    "ms": 2.8932,
+    "needle_expected": 550,
+    "needle_period_lines": 200,
+    "rows": 109803,
+    "rss_mib": 8.492
+  },
+  "highlight": {
+    "end_line_exclusive": 100131,
+    "first_window_ms": 32.13,
+    "lines": 131,
+    "repeated_window_ms": 0.0073,
+    "start_line": 100000,
+    "syntax_enabled": true,
+    "tokens": 1214,
+    "us_per_line_repeat": 0.0556
+  },
+  "limits": {
+    "max_syntax_chars": 8000000,
+    "max_syntax_lines": 150000
+  },
+  "line_access": [
+    {
+      "borrowed": 2000,
+      "line_index": 0,
+      "line_len": 45,
+      "owned": 0,
+      "reps": 2000,
+      "us_per_access": 0.0219,
+      "which": "first"
+    },
+    {
+      "borrowed": 2000,
+      "line_index": 54902,
+      "line_len": 48,
+      "owned": 0,
+      "reps": 2000,
+      "us_per_access": 0.0327,
+      "which": "middle"
+    },
+    {
+      "borrowed": 2000,
+      "line_index": 109803,
+      "line_len": 0,
+      "owned": 0,
+      "reps": 2000,
+      "us_per_access": 0.0108,
+      "which": "last"
+    }
+  ],
+  "memory": {
+    "baseline_rss_mib": 3.184,
+    "note": "peak_rss_mib is Linux VmHWM over the whole process (generator + doc + syntax state cache + reopen); use the per-phase peak fields to attribute it",
+    "open_peak_to_file_ratio": 3.361,
+    "peak_rss_after_edits_mib": 29.563,
+    "peak_rss_after_from_text_mib": 16.805,
+    "peak_rss_after_generate_mib": 8.492,
+    "peak_rss_after_highlight_mib": 28.043,
+    "peak_rss_after_reopen_mib": 29.551,
+    "peak_rss_after_save_mib": 29.563,
+    "peak_rss_before_highlight_mib": 16.746,
+    "peak_rss_mib": 29.551,
+    "peak_to_file_ratio": 5.91,
+    "rss_after_cleanup_mib": 22.996,
+    "rss_after_edits_mib": 29.563,
+    "rss_after_highlight_mib": 28.043,
+    "rss_before_highlight_mib": 11.664
+  },
+  "mode": "mb",
+  "pid": 45920,
+  "reopen": {
+    "chunk_count": 642,
+    "content_spot_check": true,
+    "content_spot_mismatch": null,
+    "dirty": false,
+    "hwm_after_open_mib": 29.551,
+    "line_count": 109804,
+    "mb_s": 1833.92,
+    "ms": 2.7264,
+    "rss_after_open_mib": 22.996,
+    "rss_before_open_mib": 19.629,
+    "syntax_enabled": true
+  },
+  "requested_lines": null,
+  "requested_mb": 5.0,
+  "save": {
+    "bytes_written": 5242889,
+    "dirty_after_save": false,
+    "hwm_after_save_mib": 29.563,
+    "mb_s": 3477.9,
+    "ms": 1.4377,
+    "rss_after_save_mib": 29.563
+  },
+  "schema": 1,
+  "temp_path": null
+}

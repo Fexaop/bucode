@@ -252,6 +252,10 @@ Requires `bun` on `PATH`. The host is started lazily when an extensions
 directory containing a subfolder exists, or when settings/workspace changes
 require it; no npm install or network access is used. The Extensions sidebar
 lists loaded extensions, and contributed commands appear in the palette.
+A ready-to-copy example lives in
+[`examples/extensions/hello-bucode/`](examples/extensions/hello-bucode/);
+copy it into `<workspace>/.bucode/extensions/` and run
+**Hello: Hello from bucode** or **Hello: Insert Timestamp** from the palette.
 
 ## Screenshots
 
@@ -312,7 +316,9 @@ and paints typing faster (8.78 vs 30.50 ms median). Full tables, spreads,
 package sizes, the earlier as-shipped run and caveats:
 [bench/RESULTS.md](bench/RESULTS.md). Method, definitions and reproduction:
 [bench/README.md](bench/README.md); large-file and scroll micro-benchmarks:
-[bench/RESULTS_LARGE_FILES.md](bench/RESULTS_LARGE_FILES.md).
+[bench/RESULTS_LARGE_FILES.md](bench/RESULTS_LARGE_FILES.md); flame graphs and
+optimization results:
+[bench/RESULTS_OPTIMIZATIONS.md](bench/RESULTS_OPTIMIZATIONS.md).
 
 ## Architecture
 

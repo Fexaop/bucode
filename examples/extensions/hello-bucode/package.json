@@ -1,0 +1,22 @@
+{
+  "name": "hello-bucode",
+  "publisher": "bucode",
+  "version": "0.1.0",
+  "engines": { "vscode": "^1.90.0" },
+  "activationEvents": ["onCommand:hello-bucode.hello", "onCommand:hello-bucode.insertTimestamp"],
+  "main": "./extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "hello-bucode.hello",
+        "title": "Hello from bucode",
+        "category": "Hello"
+      },
+      {
+        "command": "hello-bucode.insertTimestamp",
+        "title": "Insert Timestamp",
+        "category": "Hello"
+      }
+    ]
+  }
+}

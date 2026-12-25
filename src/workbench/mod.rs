@@ -17,6 +17,7 @@ mod titlebar;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use blenderui::prelude::*;
 
@@ -87,7 +88,7 @@ pub struct MinimapBar {
 pub struct MinimapCache {
     pub version: u64,
     pub rows: usize,
-    pub bars: Vec<MinimapBar>,
+    pub bars: Rc<Vec<MinimapBar>>,
 }
 
 pub struct OpenDoc {

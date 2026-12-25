@@ -706,6 +706,7 @@ html, body {
   font-size: 13px;
   line-height: 19px;
   height: 19px;
+  color: var(--tk-punctuation);
 }
 
 .cursor {
@@ -1983,6 +1984,14 @@ html, body {
   overflow: hidden;
   z-index: 8;
   cursor: pointer;
+}
+
+.minimap-canvas {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 100%;
+  height: 100%;
 }
 
 .minimap-line {

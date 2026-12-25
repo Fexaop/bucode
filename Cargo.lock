@@ -172,6 +172,7 @@ name = "bucode"
 version = "0.2.0"
 dependencies = [
  "blenderui",
+ "memchr",
  "notify",
  "png",
  "portable-pty",
