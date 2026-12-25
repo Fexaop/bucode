@@ -1,21 +1,33 @@
 #!/usr/bin/env python3
 """Benchmark bucode against rscode and VS Code on Linux, using rscode's definitions.
 
-Metrics (rscode docs/performance.md, "Whole app, measured from outside"):
-  window_s   launch -> first on-screen window wider than 400 px
-  ready_s    launch -> start of the first 2 s after the window with the process tree
-             using under 10% of a core in each 0.5 s
-  cpu_s      CPU time of the process tree at ready (including exited children)
-  idle_pct   CPU of the tree from IDLE_FROM s after launch over IDLE_SECONDS
-  quit_s     WM_DELETE_WINDOW to the window -> every process of the tree is gone
-  memory     peak anonymous/RSS of the tree, sum of per-process peaks, and PSS,
-             anonymous and RSS of the tree at the end of the idle window (MiB)
-  processes  processes in the tree at the end of the idle window
-  exthost    PSS of extension-host processes at the end of the idle window (MiB)
+Apples to apples: no editor loads bundled extensions (VS Code gets an empty
+built-in extensions dir; rscode keeps only the two theme packages it needs to
+start), and all three get the same user settings, the same workspace and the
+same test extension (bench/fixtures/extensions/bench-first-call) installed and
+activated at launch. The extension host therefore runs in every editor, and its
+first answer from the main thread is timed. VS Code 1.150's built-in agent host
+(copilot-runtime) cannot be turned off with flags or settings; it is included
+in the totals and reported separately.
 
-All three editors open the same folder, each with its own user-data and empty
-extensions dir, warm file cache, one warm-up run not counted, randomised order
-per round. Windows open on a private Xvfb display, never on the live desktop.
+Metrics (rscode docs/performance.md, "Whole app, measured from outside"):
+  window_s     launch -> first on-screen window wider than 400 px
+  ready_s      launch -> start of the first 2 s after the window with the process tree
+               using under 10% of a core in each 0.5 s
+  extension_s  launch -> first answer the test extension gets from the main thread
+  cpu_s        CPU time of the process tree at ready (including exited children)
+  idle_pct     CPU of the tree from IDLE_FROM s after launch over IDLE_SECONDS
+  quit_s       WM_DELETE_WINDOW to the window -> every process of the tree is gone
+  memory       peak anonymous/RSS of the tree, sum of per-process peaks, and PSS,
+               anonymous and RSS of the tree at the end of the idle window (MiB)
+  processes    processes in the tree at the end of the idle window
+  exthost      PSS of extension-host processes at the end of the idle window (MiB)
+  agenthost    PSS of VS Code's built-in agent-host processes at the end of the idle
+               window (MiB; 0 for bucode and rscode)
+
+All three editors open the same folder, each with its own user-data dir, warm
+file cache, one warm-up run not counted, randomised order per round. Windows
+open on a private Xvfb display, never on the live desktop.
 
     python3 bench/bench.py --folder <dir> --runs 6 --long-runs 3
 
@@ -41,6 +53,10 @@ import sampler  # noqa: E402
 import window as xwin  # noqa: E402
 
 SETTINGS = {"chat.disableAIFeatures": True}
+FIXTURE = os.path.join(HERE, 'fixtures', 'extensions', 'bench-first-call')
+# rscode refuses to open a window when its default colour or icon theme is
+# missing; these two packages only contribute themes and have no activation code.
+RSCODE_THEME_PACKAGES = ('theme-defaults', 'theme-seti')
 REPO = os.path.dirname(HERE)
 DEFAULT_BUCODE = os.path.join(REPO, 'target', 'release', 'bucode')
 DEFAULT_RSCODE = '/tmp/rscode-release/RSCode-linux-x64/rscode'
@@ -127,11 +143,11 @@ def parse_sampler_output(text):
     if not lines:
         return None
     head = lines[0].split()
-    if len(head) != 13:
+    if len(head) != 15:
         return None
     keys = ['peak_anonymous_mib', 'peak_rss_mib', 'process_peaks_rss_mib', 'pss_mib', 'anonymous_mib',
             'rss_mib', 'swap_mib', 'watches', 'max_user_watches', 'max_load', 'processes',
-            'exthost_pss_mib', 'exthost_processes']
+            'exthost_pss_mib', 'exthost_processes', 'agenthost_pss_mib', 'agenthost_processes']
     info = {key: (float(v) if key == 'max_load' else int(v)) for key, v in zip(keys, head)}
     procs = []
     for line in lines[1:]:
@@ -182,8 +198,43 @@ class App:
     def command(self, data_dir, folder):
         if self.name == 'bucode':
             return [self.binary, folder]
-        return [self.binary, *self.flags, '--disable-workspace-trust', '--user-data-dir', f'{data_dir}/user-data',
-                '--extensions-dir', f'{data_dir}/extensions', folder]
+        cmd = [self.binary, *self.flags]
+        if self.name == 'vscode':
+            cmd += ['--builtin-extensions-dir', f'{data_dir}/builtin-extensions',
+                    '--shared-data-dir', f'{data_dir}/shared-data']
+        cmd += ['--disable-workspace-trust', '--user-data-dir', f'{data_dir}/user-data',
+                '--extensions-dir', f'{data_dir}/user-data/extensions', folder]
+        return cmd
+
+    def environment(self, data_dir, base):
+        env = dict(base)
+        if self.name == 'bucode':
+            env['BUCODE_CONFIG_DIR'] = f'{data_dir}/user-data'
+        elif self.name == 'rscode':
+            env['VSCODE_GPUI_EXTENSIONS'] = f'{data_dir}/builtin-extensions'
+        return env
+
+
+def prepare_data_dir(app, data, settings=None):
+    """Create the matched profile and extension dirs for one editor."""
+    user_data = os.path.join(data, 'user-data')
+    extensions = os.path.join(user_data, 'extensions')
+    builtins = os.path.join(data, 'builtin-extensions')
+    os.makedirs(os.path.join(user_data, 'User'), exist_ok=True)
+    os.makedirs(extensions, exist_ok=True)
+    os.makedirs(builtins, exist_ok=True)
+    os.makedirs(os.path.join(data, 'shared-data'), exist_ok=True)
+    with open(os.path.join(user_data, 'User', 'settings.json'), 'w') as file:
+        json.dump(SETTINGS if settings is None else settings, file)
+    shutil.copytree(FIXTURE, os.path.join(extensions, 'bench-first-call'))
+    if app.name == 'rscode':
+        source = os.path.join(os.path.dirname(app.binary), 'resources', 'app', 'extensions')
+        for name in RSCODE_THEME_PACKAGES:
+            src = os.path.join(source, name)
+            if not os.path.isdir(src):
+                sys.exit(f'bench: rscode is missing built-in theme package {src}')
+            shutil.copytree(src, os.path.join(builtins, name))
+    return data
 
 
 def detect_version(binary):
@@ -214,6 +265,8 @@ def make_apps(selected):
             '--disable-extension', 'GitHub.copilot-chat',
         ]),
     }
+    if not os.path.isdir(FIXTURE):
+        sys.exit(f'bench: missing test extension: {FIXTURE}')
     apps = []
     for name in selected:
         binary, flags = specs[name]
@@ -270,15 +323,18 @@ def run_once(app, data_dir, folder, env, long_run, args, scratch, round_index):
     wait_for_quiet(args.max_load, args.load_wait)
     before = [w for w, _, _ in xwin.wide_windows()]
     cmd = app.command(data_dir, folder)
-    app_env = dict(env)
+    app_env = app.environment(data_dir, env)
     app_env['BENCH_DATA'] = data_dir
     app_env['FOLDER'] = folder
+    marker = os.path.join(data_dir, 'first-call')
+    if os.path.exists(marker):
+        os.remove(marker)
     start = time.time()
     log_file = open(app_log_path, 'ab')
     proc = subprocess.Popen(cmd, env=app_env, stdin=subprocess.DEVNULL, stdout=log_file,
                             stderr=subprocess.STDOUT, start_new_session=True)
     sampler_proc = subprocess.Popen(
-        [sys.executable, os.path.join(HERE, 'sampler.py'), 'watch', str(proc.pid), cpu_log],
+        [sys.executable, os.path.join(HERE, 'sampler.py'), 'watch', str(proc.pid), cpu_log, app_log_path],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
     metrics = {'app': app.name, 'round': round_index, 'long': int(long_run)}
@@ -292,6 +348,18 @@ def run_once(app, data_dir, folder, env, long_run, args, scratch, round_index):
         metrics['window_s'] = round(shown - start, 3)
         metrics['ready_s'] = round(ready_at - start, 3)
         metrics['cpu_s'] = round(cpu_at_ready, 3)
+        extension_deadline = time.time() + 180.0
+        while True:
+            text = read_text(marker).strip()
+            if text:
+                try:
+                    metrics['extension_s'] = round(float(text) - start, 3)
+                    break
+                except ValueError:
+                    pass
+            if time.time() >= extension_deadline:
+                raise TimeoutError('test extension did not answer within 180 s')
+            time.sleep(0.05)
         if long_run:
             target = start + args.idle_from
             while time.time() < target:
@@ -315,7 +383,7 @@ def run_once(app, data_dir, folder, env, long_run, args, scratch, round_index):
         if long_run:
             for key in ('peak_anonymous_mib', 'peak_rss_mib', 'process_peaks_rss_mib', 'pss_mib',
                         'anonymous_mib', 'rss_mib', 'swap_mib', 'watches', 'max_load', 'processes',
-                        'exthost_pss_mib', 'exthost_processes'):
+                        'exthost_pss_mib', 'exthost_processes', 'agenthost_pss_mib', 'agenthost_processes'):
                 metrics[key] = info[key]
             with open(os.path.join(scratch, 'logs', f'{app.name}-{round_index}.procs'), 'w') as file:
                 for pid, pss, cmdline in sorted(info['_processes_detail'], key=lambda v: -v[1]):
@@ -369,14 +437,15 @@ def run_once(app, data_dir, folder, env, long_run, args, scratch, round_index):
                 pass
 
 
-COLUMNS = ['app', 'round', 'long', 'window_s', 'ready_s', 'cpu_s', 'idle_pct', 'quit_s',
+COLUMNS = ['app', 'round', 'long', 'window_s', 'ready_s', 'extension_s', 'cpu_s', 'idle_pct', 'quit_s',
            'peak_anonymous_mib', 'peak_rss_mib', 'process_peaks_rss_mib', 'pss_mib', 'anonymous_mib',
-           'rss_mib', 'exthost_pss_mib', 'exthost_processes', 'processes', 'watches', 'max_load',
-           'swap_mib', 'error']
+           'rss_mib', 'exthost_pss_mib', 'exthost_processes', 'agenthost_pss_mib',
+           'agenthost_processes', 'processes', 'watches', 'max_load', 'swap_mib', 'error']
 
-MEDIAN_COLUMNS_ALL = ['window_s', 'ready_s', 'cpu_s', 'quit_s']
+MEDIAN_COLUMNS_ALL = ['window_s', 'ready_s', 'extension_s', 'cpu_s', 'quit_s']
 MEDIAN_COLUMNS_LONG = ['idle_pct', 'peak_anonymous_mib', 'peak_rss_mib', 'process_peaks_rss_mib',
                        'pss_mib', 'anonymous_mib', 'rss_mib', 'exthost_pss_mib', 'exthost_processes',
+                       'agenthost_pss_mib', 'agenthost_processes', 'core_pss_mib',
                        'processes', 'watches', 'swap_mib', 'max_load']
 
 
@@ -397,6 +466,10 @@ def summarize(rows, apps):
             entry[key] = median([r.get(key) for r in mine])
         for key in MEDIAN_COLUMNS_LONG:
             entry[key] = median([r.get(key) for r in longs])
+        if longs:
+            entry['core_pss_mib'] = median([
+                (r.get('pss_mib') or 0) - (r.get('agenthost_pss_mib') or 0) for r in longs
+            ])
         summary[app.name] = entry
     return summary
 
@@ -419,6 +492,7 @@ def print_report(summary, apps, meta):
     rows = [
         ('window_s', 'First window (s)', 2),
         ('ready_s', 'Ready (s)', 2),
+        ('extension_s', 'Extension first answer (s)', 2),
         ('cpu_s', 'CPU until ready (s)', 2),
         ('quit_s', 'Quit (s)', 2),
         ('idle_pct', 'Idle CPU (% of a core)', 1),
@@ -426,6 +500,8 @@ def print_report(summary, apps, meta):
         ('peak_rss_mib', 'Peak RSS (MiB)', 0),
         ('process_peaks_rss_mib', "Sum of processes' peak RSS (MiB)", 0),
         ('pss_mib', 'PSS at idle (MiB)', 0),
+        ('agenthost_pss_mib', 'Agent host PSS (MiB)', 0),
+        ('core_pss_mib', 'PSS at idle excluding agent host (MiB)', 0),
         ('anonymous_mib', 'Anonymous at idle (MiB)', 0),
         ('rss_mib', 'RSS at idle (MiB)', 0),
         ('exthost_pss_mib', 'Extension host PSS (MiB)', 0),
@@ -461,7 +537,8 @@ def main():
     parser.add_argument('--seed', type=int, default=20261224)
     parser.add_argument('--apps', default='bucode,rscode,vscode')
     parser.add_argument('--out', default=os.path.join(HERE, 'results', 'latest.tsv'))
-    parser.add_argument('--no-xvfb', action='store_true', help='use the existing $DISPLAY instead of a private Xvfb')
+    parser.add_argument('--no-xvfb', action='store_true',
+                        help='use the existing $DISPLAY instead of a private Xvfb (opens windows on your live desktop)')
     parser.add_argument('--keep', action='store_true', help='keep the scratch dir and app logs')
     args = parser.parse_args()
 
@@ -493,12 +570,7 @@ def main():
     try:
         data_dirs = {}
         for app in apps:
-            data = os.path.join(scratch, app.name)
-            os.makedirs(os.path.join(data, 'user-data', 'User'), exist_ok=True)
-            os.makedirs(os.path.join(data, 'extensions'), exist_ok=True)
-            with open(os.path.join(data, 'user-data', 'User', 'settings.json'), 'w') as file:
-                json.dump(SETTINGS, file)
-            data_dirs[app.name] = data
+            data_dirs[app.name] = prepare_data_dir(app, os.path.join(scratch, app.name))
 
         rng = random.Random(args.seed)
         total = args.warmup + args.runs
@@ -538,7 +610,10 @@ def main():
             'idle_from': args.idle_from,
             'idle_seconds': args.idle_seconds,
             'settings': SETTINGS,
-            'apps': {app.name: {'version': app.version, 'binary': app.binary} for app in apps},
+            'fixture': os.path.relpath(FIXTURE, REPO),
+            'configuration': 'matched: no bundled extensions, same test extension activated in every app',
+            'apps': {app.name: {'version': app.version, 'binary': app.binary, 'flags': app.flags}
+                     for app in apps},
             'python': platform.python_version(),
         }
         cpuinfo = read_text('/proc/cpuinfo')

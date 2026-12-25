@@ -3,14 +3,15 @@
 
 Adapted from rscode's port/tools/perf/bench-memory.py (Apache-2.0, rokartur/rscode).
 
-    sampler.py watch <root-pid> <cpu-log>
+    sampler.py watch <root-pid> <cpu-log> [app-log]
         Samples the process tree under <root-pid> every 50 ms until SIGTERM.
         Appends "<epoch> <CPU s of the tree so far>" to <cpu-log> on every scan.
         On SIGTERM prints one summary line to stdout:
           <peak anonymous> <peak RSS> <sum of per-process peak RSS> <settled PSS>
           <settled anonymous> <settled RSS> <max swap> <inotify watches>
           <fs.inotify.max_user_watches> <max 1-min load> <processes>
-          <extension host PSS> <extension host processes> <extension host count note>
+          <extension host PSS> <extension host processes>
+          <agent host PSS> <agent host processes>
         followed by "<pid> <Pss MiB> <command>" for every process of the tree.
     sampler.py ready <cpu-log> <shown epoch>
         Prints "<ready epoch> <CPU s>" for the start of the first 2 s after <shown>
@@ -19,11 +20,14 @@ Adapted from rscode's port/tools/perf/bench-memory.py (Apache-2.0, rokartur/rsco
 
 Definitions follow rscode docs/performance.md: "ready" is the start of the first
 quiet 2 s; peak memory is the largest sampled sum over the process tree; the
-extension host is identified by its command line (rscode's bootstrap-exthost.js
-or VS Code's --dns-result-order).
+extension host is identified by its command line (rscode's bootstrap-exthost.js,
+bucode's bun .../exthost/<hash>/host.js, or VS Code's --dns-result-order). The
+agent host is VS Code's built-in copilot-runtime and the node utility process
+that hosts it; the other editors report 0.
 """
 import glob
 import os
+import re
 import signal
 import sys
 import time
@@ -105,10 +109,42 @@ def command_of(pid):
 
 
 def is_extension_host(cmd):
-    return 'bootstrap-exthost' in cmd or '--dns-result-order' in cmd
+    return (
+        'bootstrap-exthost' in cmd
+        or '--dns-result-order' in cmd
+        or (cmd.startswith('bun ') and '/exthost/' in cmd and cmd.endswith('host.js'))
+    )
 
 
-def watch(root, cpu_log):
+def is_agent_host(cmd):
+    return 'copilot-runtime' in cmd
+
+
+def host_groups(processes, parents, root, agent_roots=()):
+    """Return (extension host pids, agent host pids) for the settled tree.
+
+    VS Code's agent host is a node utility process that spawns copilot-runtime;
+    the utility process has a generic command line, so it is found from the
+    pid VS Code prints on the agent host's stderr (`[AgentHost:stderr] (node:PID)`)
+    and, as a fallback, as the parent of a copilot-runtime process. Its whole
+    subtree is counted.
+    """
+    ext = sorted(pid for pid, (_, cmd) in processes.items() if is_extension_host(cmd))
+    agent = {pid for pid, (_, cmd) in processes.items() if is_agent_host(cmd)}
+    roots = {parents.get(pid) for pid in list(agent)}
+    roots |= {pid for pid in agent_roots if pid in processes}
+    agent |= {pid for pid in roots if pid in processes and pid != root}
+    changed = True
+    while changed:
+        changed = False
+        for pid in processes:
+            if pid not in agent and parents.get(pid) in agent:
+                agent.add(pid)
+                changed = True
+    return ext, sorted(agent)
+
+
+def watch(root, cpu_log, app_log=None):
     members = {key for key in list_processes() if key[0] == root}
     if not members:
         sys.exit(f'sampler: no process {root}')
@@ -146,13 +182,21 @@ def watch(root, cpu_log):
         return mib(sum(fields.get(name, 0) for fields in settled.values()))
 
     processes = {pid: (settled[pid].get('Pss', 0), command_of(pid)) for pid in pids}
-    exthost = [pid for pid, (_, cmd) in processes.items() if is_extension_host(cmd)]
+    parents = {pid: parent for (pid, _), (parent, *_) in tree.items()}
+    log_pids = set()
+    if app_log:
+        log_pids = {
+            int(pid)
+            for pid in re.findall(r'\[AgentHost:stderr\] \(node:(\d+)\)', read(app_log))
+        }
+    exthost, agenthost = host_groups(processes, parents, root, log_pids)
     exthost_pss = mib(sum(processes[pid][0] for pid in exthost))
+    agenthost_pss = mib(sum(processes[pid][0] for pid in agenthost))
     print(
         mib(peak_anonymous), mib(peak_rss), mib(sum(process_peaks.values())), total('Pss'), total('Anonymous'),
         total('Rss'), mib(peak_swap), sum(watches(pid) for pid in pids),
         read('/proc/sys/fs/inotify/max_user_watches').strip(), round(peak_load, 1), len(pids),
-        exthost_pss, len(exthost),
+        exthost_pss, len(exthost), agenthost_pss, len(agenthost),
     )
     for pid in pids:
         pss, cmd = processes[pid]
@@ -197,6 +241,20 @@ def selftest():
     assert me in {pid for pid, _ in list_processes()}
     assert kib(read(f'/proc/{me}/smaps_rollup'))['Pss'] > 0
     assert is_extension_host('bun bootstrap-exthost.js') and not is_extension_host('bucode .')
+    assert is_extension_host('bun /home/u/.cache/bucode/exthost/abc123/host.js')
+    assert not is_extension_host('bun /tmp/other/host.js')
+    assert is_agent_host('copilot-runtime --headless') and not is_agent_host('bucode .')
+    procs = {
+        1: (100, 'bucode /tmp'),
+        2: (50, 'bun /home/u/.cache/bucode/exthost/abc123/host.js'),
+        3: (80, 'code --type=utility'),
+        4: (40, 'copilot-runtime --headless'),
+        5: (10, 'dconf watch /system/proxy/'),
+    }
+    parents = {1: 0, 2: 1, 3: 1, 4: 3, 5: 1}
+    assert host_groups(procs, parents, 1) == ([2], [3, 4])
+    assert host_groups(procs, parents, 1, {3}) == ([2], [3, 4])
+    assert host_groups({1: (0, 'app'), 2: (0, 'code'), 3: (0, 'x')}, {1: 0, 2: 1, 3: 1}, 1, {1, 3}) == ([], [3])
     print('sampler selftest: ok')
 
 
@@ -204,8 +262,8 @@ if __name__ == '__main__':
     if sys.argv[1:] == ['selftest']:
         selftest()
     elif sys.argv[1:2] == ['watch']:
-        watch(int(sys.argv[2]), sys.argv[3])
+        watch(int(sys.argv[2]), sys.argv[3], sys.argv[4] if len(sys.argv) > 4 else None)
     elif sys.argv[1:2] == ['ready']:
         ready_command(sys.argv[2], float(sys.argv[3]))
     else:
-        sys.exit('usage: sampler.py watch <root-pid> <cpu-log> | ready <cpu-log> <shown epoch> | selftest')
+        sys.exit('usage: sampler.py watch <root-pid> <cpu-log> [app-log] | ready <cpu-log> <shown epoch> | selftest')

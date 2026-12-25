@@ -1,0 +1,36 @@
+{
+  "date": "2026-12-25 18:21:18 IST",
+  "display": "Xvfb :90 1600x1000x24",
+  "runs": 3,
+  "warmup": 1,
+  "keys_per_run": 30,
+  "settings": {
+    "chat.disableAIFeatures": true,
+    "editor.cursorBlinking": "solid"
+  },
+  "configuration": "matched: no bundled extensions, same test extension, plain-text file opened",
+  "load_before_run": 2.59,
+  "apps": {
+    "bucode": {
+      "version": "bucode 0.2.0",
+      "binary": "/home/gunit/Documents/bucode/target/release/bucode",
+      "flags": []
+    },
+    "rscode": {
+      "version": "1.151.0.5",
+      "binary": "/tmp/rscode-release/RSCode-linux-x64/rscode",
+      "flags": []
+    },
+    "vscode": {
+      "version": "1.150.0",
+      "binary": "/usr/share/code/code",
+      "flags": [
+        "--no-sandbox",
+        "--disable-dev-shm-usage",
+        "--disable-extension",
+        "GitHub.copilot-chat"
+      ]
+    }
+  },
+  "python": "3.14.10"
+}

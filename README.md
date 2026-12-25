@@ -270,37 +270,49 @@ lists loaded extensions, and contributed commands appear in the palette.
 ## Benchmarks
 
 Against the official **rscode 1.151.0.5** release and **VS Code 1.150.0** on
-Linux (private Xvfb 1600×1000, warm cache, load 2.5–3.7, 6 startup rounds + 3
-long 60–90 s idle rounds, all rounds completed). All three opened the same
-folder — the rscode repository checkout (2,787 files, 723 directories) — with
-their own empty user-data/extensions dirs and rscode's documented Linux flags
-for VS Code/rscode:
+Linux in a matched configuration: all three open the same folder (the rscode
+checkout, 2,787 files / 723 dirs), get fresh isolated profiles, load **no
+bundled extensions** (VS Code's built-in extensions dir is empty; rscode keeps
+only its two theme-only packages needed to open a window), and install and
+activate the **same test extension** (`bench/fixtures/extensions/bench-first-call`),
+so every editor starts an extension host during the measured launch. Runs use
+a private Xvfb display (real X11 windows, software rendering; never headless,
+never the live desktop), 6 startup rounds + 3 long 60–90 s idle rounds, and
+3 typing rounds × 30 keys; load 1.6–3.1.
 
 | Metric | bucode 0.2.0 | rscode 1.151.0.5 | VS Code 1.150.0 |
 |---|---:|---:|---:|
-| First window (s) | **0.03** | 0.84 | 0.49 |
-| Ready (s) | **0.24** | 2.72 | 7.80 |
-| CPU until ready (s) | **0.28** | 3.38 | 16.68 |
-| Quit (s) | **0.06** | 0.19 | 0.90 |
-| Idle CPU (% of a core) | **0.0** | 0.57 | 0.20 |
-| Peak RSS (MiB) | **37** | 432 | 1,973 |
-| PSS at idle (MiB) | **25** | 330 | 717 |
-| Processes at idle | **1** | 2 | 12 |
-| inotify watches at idle | **722** | 725 | 759 |
-| Extension host PSS (MiB) | **0** (lazy; none installed) | 112 | 80 |
+| First window (s) | **0.03** | 0.63 | 0.39 |
+| Ready (s) | **0.17** | 1.10 | 3.99 |
+| Extension first answer (s) | **0.05** | 0.89 | 1.53 |
+| CPU until ready (s) | **0.23** | 1.16 | 6.50 |
+| Quit (s) | **0.06** | 0.12 | 1.01 |
+| Idle CPU (% of a core) | **0.0** | 0.43 | 0.20 |
+| Peak RSS (MiB) | **82** | 317 | 1,754 |
+| PSS at idle (MiB) | **63** | 208 | 666 |
+| PSS excluding VS Code agent host (MiB) | **63** | 208 | 519 |
+| Extension host PSS (MiB) | **38** | 53 | 52 |
+| Typing to first paint, median (ms) | **4.88** | 30.50 | 8.78 |
+| Typing to first paint, p95 (ms) | **7.39** | 36.49 | 15.05 |
+| Processes at idle | **2** | 2 | 12 |
+| inotify watches at idle | **722** | 725 | 758 |
 
-bucode 0.2 is heavier than the 0.1 core (0.05 s ready, 0.03 CPU-s, 27 MiB peak
-RSS, 0 watches) because it now starts the recursive file watcher and git
-status: 0.24 s to ready, 0.28 CPU-s, 37 MiB peak RSS, 25 MiB PSS, one native
-process, 0.0% idle CPU and 0.06 s to quit. That is still **11× faster to ready
-than rscode** and **32× faster than VS Code**, with **12× / 53× less peak
-RSS**. rscode stays ahead of VS Code on ready time (2.9×), CPU to ready
-(4.9×), peak RSS (4.6×), PSS (2.2×) and quit (4.7×); VS Code maps its first
-window sooner (0.49 s vs 0.84 s) and idles slightly lower in this run. Full
-tables, spreads, package sizes, the 0.1 baseline, a cross-check against
-rscode's published macOS numbers and caveats: [bench/RESULTS.md](bench/RESULTS.md).
-Method, definitions and reproduction: [bench/README.md](bench/README.md);
-large-file and scroll micro-benchmarks: [bench/RESULTS_LARGE_FILES.md](bench/RESULTS_LARGE_FILES.md).
+bucode 0.2 runs one native process plus the Bun extension host (2 processes,
+host 38 MiB PSS): 0.17 s to ready, extension first answer in 0.05 s, 0.23
+CPU-s, 82 MiB peak RSS, 63 MiB PSS at idle, 0.0% idle CPU, 0.06 s to quit and
+4.88 ms median typing-to-paint. That is **23× faster to ready** and **21×
+lower peak RSS** than VS Code (29× lower CPU to ready, 10.6× lower PSS, 8.2×
+lower excluding VS Code's built-in AI agent host, 16× faster quit, 1.8× faster
+typing), and **6.3× faster to ready**, **3.9× lower peak RSS**, **3.3× lower
+PSS**, **2.0× faster quit**, **6.3× faster typing** than rscode. rscode stays
+ahead of VS Code on ready (3.6×), CPU (5.6×), peak RSS (5.5×), PSS (3.2×;
+2.5× excluding agent host), extension answer (1.7×) and quit (8.2×); VS Code
+maps its first window sooner (0.39 vs 0.63 s), idles lower (0.20% vs 0.43%)
+and paints typing faster (8.78 vs 30.50 ms median). Full tables, spreads,
+package sizes, the earlier as-shipped run and caveats:
+[bench/RESULTS.md](bench/RESULTS.md). Method, definitions and reproduction:
+[bench/README.md](bench/README.md); large-file and scroll micro-benchmarks:
+[bench/RESULTS_LARGE_FILES.md](bench/RESULTS_LARGE_FILES.md).
 
 ## Architecture
 

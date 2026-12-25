@@ -15,7 +15,7 @@ the following components:
 | `portable-pty` 0.9 | Pseudo-terminal sessions for the integrated terminal | MIT |
 | `notify` 8 | Recursive filesystem watcher (inotify/FSEvents/ReadDirectoryChangesW) | CC0-1.0 OR MIT |
 | [Bun](https://bun.sh) | Runtime for the extension host (optional; not bundled — required only when running extensions) | MIT |
-| [rscode](https://github.com/rokartur/rscode) | Design inspiration for layering, command model and architecture; `bench/sampler.py` and the metric definitions in `bench/` are adapted from rscode's `port/tools/perf/bench` and `bench-memory.py` | Apache-2.0 |
+| [rscode](https://github.com/rokartur/rscode) | Design inspiration for layering, command model and architecture; `bench/sampler.py`, the metric definitions in `bench/` and the `bench-first-call` test extension are adapted from rscode's `port/tools/perf/bench`, `bench-memory.py` and `port/fixtures/extensions/bench-first-call` | Apache-2.0 |
 
 Blender's UI engine and BUI are distributed under the GNU GPL; consequently
 bucode is distributed under the GNU GPL-3.0-or-later as well.
