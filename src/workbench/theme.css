@@ -1223,6 +1223,12 @@ html, body {
   padding: 0 4px;
 }
 
+.palette-hint {
+  font-size: 12px;
+  color: var(--fg);
+  padding: 0 4px;
+}
+
 .confirm-box {
   margin-top: 120px;
   width: 420px;

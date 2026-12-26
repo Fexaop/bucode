@@ -30,6 +30,7 @@ impl Workbench {
         self.ext_open_docs.clear();
         self.ext_active = None;
         self.ext_provider_pending.clear();
+        self.clear_ext_prompts();
         self.extension_color_themes.clear();
         self.extension_icon_themes.clear();
         self.preview_color_theme = None;
@@ -62,6 +63,7 @@ impl Workbench {
         self.ext_open_docs.clear();
         self.ext_active = None;
         self.ext_provider_pending.clear();
+        self.clear_ext_prompts();
         self.extension_color_themes.clear();
         self.extension_icon_themes.clear();
         self.apply_theme_state();
@@ -297,6 +299,40 @@ impl Workbench {
             } => {
                 self.on_ext_provider_result(request_id, handled, result);
             }
+            ExtHostEvent::ShowQuickPick {
+                request_id,
+                items,
+                title,
+                placeholder,
+                can_pick_many,
+            } => {
+                self.enqueue_ext_prompt(super::ExtPrompt::QuickPick(
+                    super::ExtQuickPickState::new(
+                        request_id,
+                        items,
+                        title,
+                        placeholder,
+                        can_pick_many,
+                    ),
+                ));
+            }
+            ExtHostEvent::ShowInputBox {
+                request_id,
+                title,
+                prompt,
+                placeholder,
+                value,
+                password,
+            } => {
+                self.enqueue_ext_prompt(super::ExtPrompt::InputBox(super::ExtInputBoxState {
+                    request_id,
+                    title,
+                    prompt,
+                    placeholder,
+                    value,
+                    password,
+                }));
+            }
             ExtHostEvent::Exited { code } => {
                 self.exthost = None;
                 self.exthost_ready = false;
@@ -306,11 +342,64 @@ impl Workbench {
                 self.ext_open_docs.clear();
                 self.ext_active = None;
                 self.ext_provider_pending.clear();
+                self.clear_ext_prompts();
                 self.extension_color_themes.clear();
                 self.extension_icon_themes.clear();
                 self.apply_theme_state();
                 self.push_output(format!("extension host exited ({code:?})"));
             }
+        }
+    }
+
+    /// Drop queued/running extension prompts (host reset or exit). The
+    /// extension-side promise simply stays unresolved when the host is gone.
+    fn clear_ext_prompts(&mut self) {
+        self.ext_prompt_queue.clear();
+        if matches!(
+            self.overlay,
+            super::Overlay::ExtQuickPick(_) | super::Overlay::ExtInputBox(_)
+        ) {
+            self.overlay = super::Overlay::None;
+            self.focus = super::FocusArea::Editor;
+        }
+    }
+
+    pub(super) fn show_ext_prompt(&mut self, prompt: super::ExtPrompt) {
+        match prompt {
+            super::ExtPrompt::QuickPick(state) => {
+                self.overlay = super::Overlay::ExtQuickPick(state);
+                self.focus = super::FocusArea::Palette;
+            }
+            super::ExtPrompt::InputBox(state) => {
+                self.overlay = super::Overlay::ExtInputBox(state);
+                self.focus = super::FocusArea::Input;
+            }
+        }
+    }
+
+    fn enqueue_ext_prompt(&mut self, prompt: super::ExtPrompt) {
+        if matches!(self.overlay, super::Overlay::None) {
+            self.show_ext_prompt(prompt);
+        } else {
+            self.ext_prompt_queue.push_back(prompt);
+        }
+    }
+
+    /// Resolve the currently shown extension prompt with `value` (`null`
+    /// cancels) and show the next queued prompt, if any.
+    pub(super) fn finish_ext_prompt(&mut self, value: serde_json::Value) {
+        let request_id = match &self.overlay {
+            super::Overlay::ExtQuickPick(state) => state.request_id,
+            super::Overlay::ExtInputBox(state) => state.request_id,
+            _ => return,
+        };
+        self.overlay = super::Overlay::None;
+        if let Some(host) = &self.exthost {
+            host.respond_prompt(request_id, value);
+        }
+        self.focus = super::FocusArea::Editor;
+        if let Some(next) = self.ext_prompt_queue.pop_front() {
+            self.show_ext_prompt(next);
         }
     }
 

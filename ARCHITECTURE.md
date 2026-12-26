@@ -299,7 +299,11 @@ render through the same row mapping as the primary.
   the document snapshot plus feature parameters and receive `ProviderResult`
   with a `handled` flag and LSP-normalized JSON, which the workbench reuses
   with `services/lsp.rs` parsers. LSP clients stay primary; provider fallback
-  runs when no LSP client exists for the language. Shutdown closes stdin and
+  runs when no LSP client exists for the language. Interactive prompts use
+  host `showQuickPick`/`showInputBox` events and parent `promptResult`
+  replies; the workbench renders them as overlays (queued behind any other
+  overlay) and resolves the extension promise with an item index, index
+  array or input string, or `null` on cancel. Shutdown closes stdin and
   waits/kills the child.
 - **Autosave**: `afterDelay` spawns a short-lived timer thread per dirty
   version; on wake it verifies settings and that the version is still the
@@ -370,9 +374,10 @@ render through the same row mapping as the primary.
   watch expressions, inline values, exception UI, data breakpoints or
   `vscode.debug` API; adapters must be configured in `bucode.debugAdapters`.
 - Extension shim is a focused subset; no marketplace, debugger API, webviews,
-  task/terminal API, or interactive quick pick/input box; some provider
-  registrations (semantic tokens, code lens, inlay hints, signature help,
-  folding) are no-ops. It scans standard VS Code extension directories so
+  task/terminal API, open/save dialogs, message-item selection, or input
+  validation callbacks; some provider registrations (semantic tokens, code
+  lens, inlay hints, signature help, folding) are no-ops. It scans standard
+  VS Code extension directories so
   installed theme/icon/extension folders load directly; custom `.woff`
   icon-font glyphs are not loaded (SVG/PNG icon paths and built-in
   glyph/badge themes are used instead). Requires `bun` for extensions.

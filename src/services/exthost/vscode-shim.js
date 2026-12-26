@@ -67,6 +67,12 @@ function standaloneBridge() {
     requestEdit() {
       return Promise.resolve(false);
     },
+    requestQuickPick() {
+      return Promise.resolve(null);
+    },
+    requestInputBox() {
+      return Promise.resolve(null);
+    },
     getCommands() {
       return [];
     },
@@ -1256,11 +1262,67 @@ const window = {
     bridge.send({ type: 'message', level: 'error', text: String(message) });
     return Promise.resolve(undefined);
   },
-  showQuickPick(_items, _options) {
-    return Promise.resolve(undefined);
+  async showQuickPick(itemsOrThenable, options, token) {
+    if (token && token.isCancellationRequested) return undefined;
+    let items;
+    try {
+      items = await itemsOrThenable;
+    } catch (err) {
+      bridge.log(`showQuickPick items failed: ${err && err.message ? err.message : err}`);
+      return undefined;
+    }
+    if (!Array.isArray(items)) return undefined;
+    const rawOptions = options && typeof options === 'object' ? options : {};
+    const normalized = items.map((item) => {
+      if (typeof item === 'string') return { label: item };
+      if (item && typeof item === 'object') {
+        const out = { label: item.label !== undefined ? String(item.label) : '' };
+        if (item.description !== undefined && item.description !== null) {
+          out.description = String(item.description);
+        }
+        if (item.detail !== undefined && item.detail !== null) {
+          out.detail = String(item.detail);
+        }
+        if (item.picked !== undefined) out.picked = Boolean(item.picked);
+        return out;
+      }
+      return { label: String(item) };
+    });
+    const title = rawOptions.title;
+    const placeholder =
+      rawOptions.placeHolder !== undefined ? rawOptions.placeHolder : rawOptions.placeholder;
+    const result = await bridge.requestQuickPick(normalized, {
+      title,
+      placeholder: placeholder !== undefined && placeholder !== null ? String(placeholder) : undefined,
+      canPickMany: Boolean(rawOptions.canPickMany),
+    });
+    if (token && token.isCancellationRequested) return undefined;
+    if (result === null || result === undefined) return undefined;
+    if (rawOptions.canPickMany) {
+      const indices = Array.isArray(result) ? result : [];
+      return indices
+        .map((index) => (Number.isInteger(index) ? items[index] : undefined))
+        .filter((item) => item !== undefined);
+    }
+    const index = typeof result === 'number' ? result : -1;
+    return index >= 0 && index < items.length ? items[index] : undefined;
   },
-  showInputBox(_options, _token) {
-    return Promise.resolve(undefined);
+  async showInputBox(options, token) {
+    if (token && token.isCancellationRequested) return undefined;
+    const rawOptions = options && typeof options === 'object' ? options : {};
+    const placeholder =
+      rawOptions.placeHolder !== undefined ? rawOptions.placeHolder : rawOptions.placeholder;
+    const value = await bridge.requestInputBox({
+      title: rawOptions.title,
+      prompt: rawOptions.prompt,
+      placeholder: placeholder !== undefined && placeholder !== null ? String(placeholder) : undefined,
+      value:
+        rawOptions.value !== undefined && rawOptions.value !== null ? String(rawOptions.value) : '',
+      password: Boolean(rawOptions.password),
+    });
+    if (token && token.isCancellationRequested) return undefined;
+    if (value === null || value === undefined) return undefined;
+    return typeof value === 'string' ? value : String(value);
   },
   showOpenDialog(_options) {
     return Promise.resolve(undefined);

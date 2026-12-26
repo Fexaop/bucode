@@ -84,8 +84,17 @@ const state = {
   providers: [], // { kind, selector, provider, extra, token }
   nextProviderToken: 1,
   pendingEdits: new Map(), // requestId -> resolve(ok)
+  pendingPrompts: new Map(), // requestId -> resolve(value)
   nextId: 1,
 };
+
+function promptRequest(type, fields) {
+  const requestId = state.nextId++;
+  return new Promise((resolve) => {
+    state.pendingPrompts.set(requestId, resolve);
+    send({ type, requestId, ...fields });
+  });
+}
 
 function keyFor(pathValue) {
   const str = String(pathValue);
@@ -225,6 +234,25 @@ const bridge = {
         state.pendingEdits.delete(requestId);
         resolve(Boolean(ok));
       });
+    });
+  },
+  requestQuickPick(items, options) {
+    const opts = options && typeof options === 'object' ? options : {};
+    return promptRequest('showQuickPick', {
+      items: Array.isArray(items) ? items : [],
+      title: typeof opts.title === 'string' ? opts.title : null,
+      placeholder: typeof opts.placeholder === 'string' ? opts.placeholder : null,
+      canPickMany: Boolean(opts.canPickMany),
+    });
+  },
+  requestInputBox(options) {
+    const opts = options && typeof options === 'object' ? options : {};
+    return promptRequest('showInputBox', {
+      title: typeof opts.title === 'string' ? opts.title : null,
+      prompt: typeof opts.prompt === 'string' ? opts.prompt : null,
+      placeholder: typeof opts.placeholder === 'string' ? opts.placeholder : null,
+      value: typeof opts.value === 'string' ? opts.value : '',
+      password: Boolean(opts.password),
     });
   },
   dispatch: {
@@ -745,6 +773,14 @@ function handleAckEdit(msg) {
   if (resolve) resolve(msg.ok !== false);
 }
 
+function handlePromptResult(msg) {
+  const resolve = state.pendingPrompts.get(msg.id);
+  if (resolve) {
+    state.pendingPrompts.delete(msg.id);
+    resolve(msg.value === undefined ? null : msg.value);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Language feature providers
 // ---------------------------------------------------------------------------
@@ -1228,6 +1264,9 @@ function handleLine(line) {
         break;
       case 'ackEdit':
         handleAckEdit(msg);
+        break;
+      case 'promptResult':
+        handlePromptResult(msg);
         break;
       case 'provide':
         handleProvide(msg);

@@ -1223,6 +1223,152 @@ exports.deactivate = function () {};
 }
 
 #[test]
+fn extension_quick_pick_and_input_box_prompts_work() {
+    let dir = temp_dir("ext-prompts");
+    let file = dir.join("sample.txt");
+    std::fs::write(&file, "hello").unwrap();
+    let cfg = temp_config("ext-prompts");
+    let ext_dir = cfg.join("extensions").join("prompt-ext");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("package.json"),
+        r#"{
+            "name": "prompt-ext",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "./extension.js",
+            "activationEvents": ["onCommand:sample.prompt"],
+            "contributes": {
+                "commands": [
+                    { "command": "sample.prompt", "title": "Prompt Flow", "category": "Sample" }
+                ]
+            }
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("extension.js"),
+        r#"
+const vscode = require('vscode');
+
+exports.activate = function (context) {
+  context.subscriptions.push(vscode.commands.registerCommand('sample.prompt', async () => {
+    const pick = await vscode.window.showQuickPick([
+      { label: 'Alpha', description: 'first' },
+      { label: 'Beta', description: 'second' },
+    ], { title: 'Choose option', placeHolder: 'Pick an option' });
+    if (!pick) {
+      vscode.window.showInformationMessage('prompt-cancelled');
+      return;
+    }
+    const name = await vscode.window.showInputBox({
+      title: 'Name',
+      prompt: 'Enter your name',
+      value: 'draft',
+    });
+    console.log('FLOW:' + JSON.stringify([pick.label, name]));
+  }));
+};
+"#,
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        let ready = pump_until(cx, w, &h, timeout, |wb| {
+            wb.exthost_ready
+                && wb
+                    .ext_commands
+                    .iter()
+                    .any(|c| c.command == "sample.prompt")
+        });
+        assert!(ready, "extension host not ready; status: {:?}", wb(&h, cx).status_message);
+
+        // Run the command and inspect the quick pick overlay.
+        cx.simulate_key_with(w, "", "p", true, true);
+        cx.draw(w);
+        type_str(cx, w, "prompt");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let showing_pick = pump_until(cx, w, &h, timeout, |wb| {
+            matches!(wb.overlay, Overlay::ExtQuickPick(_))
+        });
+        assert!(showing_pick, "quick pick did not open; status: {:?}", wb(&h, cx).status_message);
+        if let Overlay::ExtQuickPick(state) = &wb(&h, cx).overlay {
+            assert_eq!(state.title.as_deref(), Some("Choose option"));
+            assert_eq!(state.placeholder.as_deref(), Some("Pick an option"));
+            assert_eq!(state.items.len(), 2);
+            assert_eq!(state.items[0].label, "Alpha");
+            assert_eq!(state.items[1].description.as_deref(), Some("second"));
+        }
+        type_str(cx, w, "Beta");
+        cx.draw(w);
+        if let Overlay::ExtQuickPick(state) = &wb(&h, cx).overlay {
+            assert_eq!(state.filtered, vec![1]);
+        }
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let showing_input = pump_until(cx, w, &h, timeout, |wb| {
+            matches!(wb.overlay, Overlay::ExtInputBox(_))
+        });
+        assert!(showing_input, "input box did not open; status: {:?}", wb(&h, cx).status_message);
+        if let Overlay::ExtInputBox(state) = &wb(&h, cx).overlay {
+            assert_eq!(state.title.as_deref(), Some("Name"));
+            assert_eq!(state.prompt.as_deref(), Some("Enter your name"));
+            assert_eq!(state.value, "draft");
+        }
+        type_str(cx, w, "-x");
+        cx.draw(w);
+        if let Overlay::ExtInputBox(state) = &wb(&h, cx).overlay {
+            assert_eq!(state.value, "draft-x");
+        }
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let worked = pump_until(cx, w, &h, timeout, |wb| {
+            wb.lsp_output
+                .iter()
+                .any(|line| line.contains(r#"FLOW:["Beta","draft-x"]"#))
+                && matches!(wb.overlay, Overlay::None)
+        });
+        assert!(
+            worked,
+            "prompt flow did not finish; output={:?} status={:?}",
+            wb(&h, cx).lsp_output,
+            wb(&h, cx).status_message
+        );
+
+        // Escape cancels the prompt and resolves showQuickPick to undefined.
+        cx.simulate_key_with(w, "", "p", true, true);
+        cx.draw(w);
+        type_str(cx, w, "prompt");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let showing_pick = pump_until(cx, w, &h, timeout, |wb| {
+            matches!(wb.overlay, Overlay::ExtQuickPick(_))
+        });
+        assert!(showing_pick, "second quick pick did not open");
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        let cancelled = pump_until(cx, w, &h, timeout, |wb| {
+            wb.lsp_output
+                .iter()
+                .any(|line| line.contains("prompt-cancelled"))
+                && matches!(wb.overlay, Overlay::None)
+        });
+        assert!(
+            cancelled,
+            "prompt cancellation not observed; output={:?}",
+            wb(&h, cx).lsp_output
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn extension_language_providers_work_without_lsp() {
     let dir = temp_dir("ext-lang");
     let file = dir.join("sample.py");

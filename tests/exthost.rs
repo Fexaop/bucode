@@ -1184,6 +1184,172 @@ exports.activate = function (context) {
 }
 
 #[test]
+fn quick_pick_and_input_box_round_trip() {
+    let root = temp_root("prompts");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    let source = r#"
+const vscode = require('vscode');
+
+exports.activate = function (context) {
+  context.subscriptions.push(vscode.commands.registerCommand('prompt.demo', async () => {
+    const single = await vscode.window.showQuickPick([
+      { label: 'Alpha', description: 'first', detail: 'a1', picked: true },
+      'Beta',
+    ], { title: 'Pick one', placeHolder: 'Choose an item' });
+    const many = await vscode.window.showQuickPick(['One', 'Two', 'Three'], { canPickMany: true });
+    const text = await vscode.window.showInputBox({
+      title: 'Name',
+      prompt: 'Enter your name',
+      placeHolder: 'type here',
+      value: 'seed',
+    });
+    const cancelled = await vscode.window.showInputBox({ title: 'Cancel me' });
+    console.log('PROMPT:' + JSON.stringify({
+      single: single && typeof single === 'object' ? single.label : single,
+      many,
+      text,
+      cancelled: cancelled === undefined,
+    }));
+  }));
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "prompts",
+        &json!({
+            "name": "prompt-ext",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "extension.js",
+            "activationEvents": ["onCommand:prompt.demo"],
+            "contributes": {
+                "commands": [{ "command": "prompt.demo", "title": "Prompt Demo" }]
+            }
+        }),
+        "extension.js",
+        source,
+    );
+
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace.clone()),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    h.wait_ready(timeout);
+    assert!(h.host.execute_command("prompt.demo", 1));
+
+    let pick = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::ShowQuickPick { .. }))
+        .expect("quick pick event");
+    let request_id = match pick {
+        ExtHostEvent::ShowQuickPick {
+            request_id,
+            items,
+            title,
+            placeholder,
+            can_pick_many,
+        } => {
+            assert_eq!(items.len(), 2);
+            assert_eq!(items[0].label, "Alpha");
+            assert_eq!(items[0].description.as_deref(), Some("first"));
+            assert_eq!(items[0].detail.as_deref(), Some("a1"));
+            assert!(items[0].picked);
+            assert_eq!(items[1].label, "Beta");
+            assert_eq!(title.as_deref(), Some("Pick one"));
+            assert_eq!(placeholder.as_deref(), Some("Choose an item"));
+            assert!(!can_pick_many);
+            request_id
+        }
+        other => unreachable!("unexpected event: {other:?}"),
+    };
+    assert!(h.host.respond_prompt(request_id, json!(1)));
+
+    let many = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::ShowQuickPick { .. }))
+        .expect("multi quick pick event");
+    let request_id = match many {
+        ExtHostEvent::ShowQuickPick {
+            request_id,
+            items,
+            can_pick_many,
+            ..
+        } => {
+            assert!(can_pick_many);
+            assert_eq!(
+                items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(),
+                vec!["One", "Two", "Three"]
+            );
+            request_id
+        }
+        other => unreachable!("unexpected event: {other:?}"),
+    };
+    assert!(h.host.respond_prompt(request_id, json!([0, 2])));
+
+    let input = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::ShowInputBox { .. }))
+        .expect("input box event");
+    let request_id = match input {
+        ExtHostEvent::ShowInputBox {
+            request_id,
+            title,
+            prompt,
+            placeholder,
+            value,
+            password,
+        } => {
+            assert_eq!(title.as_deref(), Some("Name"));
+            assert_eq!(prompt.as_deref(), Some("Enter your name"));
+            assert_eq!(placeholder.as_deref(), Some("type here"));
+            assert_eq!(value, "seed");
+            assert!(!password);
+            request_id
+        }
+        other => unreachable!("unexpected event: {other:?}"),
+    };
+    assert!(h.host.respond_prompt(request_id, json!("Ada")));
+
+    let cancel = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::ShowInputBox { .. }))
+        .expect("cancel input box event");
+    let request_id = match cancel {
+        ExtHostEvent::ShowInputBox { request_id, .. } => request_id,
+        other => unreachable!("unexpected event: {other:?}"),
+    };
+    assert!(h.host.respond_prompt(request_id, Value::Null));
+
+    let output = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::Output { text, .. } if text.contains("PROMPT:"))
+        })
+        .expect("prompt output event");
+    let text = match output {
+        ExtHostEvent::Output { text, .. } => text,
+        other => unreachable!("unexpected event: {other:?}"),
+    };
+    let json_start = text.find("PROMPT:").unwrap() + "PROMPT:".len();
+    let parsed: Value = serde_json::from_str(text[json_start..].trim()).unwrap();
+    assert_eq!(parsed["single"], "Beta");
+    assert_eq!(parsed["many"], json!(["One", "Three"]));
+    assert_eq!(parsed["text"], "Ada");
+    assert_eq!(parsed["cancelled"], true);
+
+    let result = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::CommandResult { .. }))
+        .expect("command result");
+    match result {
+        ExtHostEvent::CommandResult { ok, error, .. } => assert!(ok, "error: {error:?}"),
+        other => unreachable!("unexpected event: {other:?}"),
+    }
+    let code = h.shutdown_and_wait(timeout);
+    assert_eq!(code, Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn disabled_extensions_are_listed_without_commands_or_activation() {
     let root = temp_root("disabled-ext");
     let extensions_dir = root.join("extensions");

@@ -213,6 +213,14 @@ impl Workbench {
                 self.confirm_key(e, window, cx);
                 return;
             }
+            Overlay::ExtQuickPick(_) => {
+                self.ext_quickpick_key(e, window, cx);
+                return;
+            }
+            Overlay::ExtInputBox(_) => {
+                self.ext_input_key(e, window, cx);
+                return;
+            }
             Overlay::None => {}
         }
         if self.menu.is_some() {

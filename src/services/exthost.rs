@@ -294,6 +294,20 @@ pub struct ExtDiagnostic {
     pub code: Option<String>,
 }
 
+/// One normalized item for `window.showQuickPick`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtQuickPickItem {
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub detail: Option<String>,
+    #[serde(default)]
+    pub picked: bool,
+}
+
 /// Messages sent from Rust to the Bun extension host.
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "type")]
@@ -340,6 +354,11 @@ pub enum ExtHostMessage {
         kind: String,
         params: Value,
     },
+    /// Result of a host `showQuickPick`/`showInputBox` request. For quick
+    /// picks `value` is a selected item index, an array of indices (picking
+    /// many) or `null`; for input boxes it is the entered string or `null`.
+    #[serde(rename = "promptResult")]
+    PromptResult { id: i64, value: Value },
     #[serde(rename = "shutdown")]
     Shutdown,
 }
@@ -407,6 +426,27 @@ pub enum ExtHostEvent {
         kind: String,
         handled: bool,
         result: Result<Value, String>,
+    },
+    /// `window.showQuickPick` request. The parent shows the quick pick and
+    /// replies with [`ExtHostMessage::PromptResult`] carrying a selected item
+    /// index, an array of indices when `can_pick_many`, or `null`.
+    ShowQuickPick {
+        request_id: i64,
+        items: Vec<ExtQuickPickItem>,
+        title: Option<String>,
+        placeholder: Option<String>,
+        can_pick_many: bool,
+    },
+    /// `window.showInputBox` request. The parent shows the input box and
+    /// replies with [`ExtHostMessage::PromptResult`] carrying a string or
+    /// `null`.
+    ShowInputBox {
+        request_id: i64,
+        title: Option<String>,
+        prompt: Option<String>,
+        placeholder: Option<String>,
+        value: String,
+        password: bool,
     },
     /// The Bun process exited (stdout closed and the child was reaped).
     Exited { code: Option<i32> },
@@ -769,6 +809,14 @@ impl ExtensionHost {
         })
     }
 
+    /// Answer a host `showQuickPick` / `showInputBox` request.
+    pub fn respond_prompt(&self, request_id: i64, value: Value) -> bool {
+        self.send(ExtHostMessage::PromptResult {
+            id: request_id,
+            value,
+        })
+    }
+
     /// OS process id of the Bun host, if it was spawned.
     pub fn pid(&self) -> Option<u32> {
         self.inner.pid
@@ -1102,6 +1150,38 @@ struct RawOpenDocument {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawShowQuickPick {
+    #[serde(default)]
+    request_id: i64,
+    #[serde(default)]
+    items: Vec<ExtQuickPickItem>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    placeholder: Option<String>,
+    #[serde(default)]
+    can_pick_many: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawShowInputBox {
+    #[serde(default)]
+    request_id: i64,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    prompt: Option<String>,
+    #[serde(default)]
+    placeholder: Option<String>,
+    #[serde(default)]
+    value: String,
+    #[serde(default)]
+    password: bool,
+}
+
+#[derive(Deserialize)]
 struct RawProvideResult {
     #[serde(default)]
     id: i64,
@@ -1223,6 +1303,29 @@ fn parse_event(value: Value) -> Result<Option<ExtHostEvent>, String> {
                         .error
                         .unwrap_or_else(|| "extension provider failed".into()))
                 },
+            }
+        }
+        "showQuickPick" => {
+            let raw: RawShowQuickPick = serde_json::from_value(value)
+                .map_err(|e| format!("bad showQuickPick event: {e}"))?;
+            ExtHostEvent::ShowQuickPick {
+                request_id: raw.request_id,
+                items: raw.items,
+                title: raw.title,
+                placeholder: raw.placeholder,
+                can_pick_many: raw.can_pick_many,
+            }
+        }
+        "showInputBox" => {
+            let raw: RawShowInputBox = serde_json::from_value(value)
+                .map_err(|e| format!("bad showInputBox event: {e}"))?;
+            ExtHostEvent::ShowInputBox {
+                request_id: raw.request_id,
+                title: raw.title,
+                prompt: raw.prompt,
+                placeholder: raw.placeholder,
+                value: raw.value,
+                password: raw.password,
             }
         }
         _ => return Ok(None),
@@ -1380,6 +1483,76 @@ mod tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[test]
+    fn prompt_requests_and_results_round_trip_shapes() {
+        let msg = ExtHostMessage::PromptResult {
+            id: 9,
+            value: json!(1),
+        };
+        let value = serde_json::to_value(&msg).unwrap();
+        assert_eq!(value["type"], "promptResult");
+        assert_eq!(value["id"], 9);
+        assert_eq!(value["value"], 1);
+
+        let quick = parse_event(json!({
+            "type": "showQuickPick",
+            "requestId": 11,
+            "items": [
+                { "label": "One", "description": "first", "detail": "d1", "picked": true },
+                { "label": "Two" }
+            ],
+            "title": "Pick one",
+            "placeholder": "Choose",
+            "canPickMany": true
+        }))
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            quick,
+            ExtHostEvent::ShowQuickPick {
+                request_id: 11,
+                items: vec![
+                    ExtQuickPickItem {
+                        label: "One".into(),
+                        description: Some("first".into()),
+                        detail: Some("d1".into()),
+                        picked: true,
+                    },
+                    ExtQuickPickItem {
+                        label: "Two".into(),
+                        ..Default::default()
+                    },
+                ],
+                title: Some("Pick one".into()),
+                placeholder: Some("Choose".into()),
+                can_pick_many: true,
+            }
+        );
+
+        let input = parse_event(json!({
+            "type": "showInputBox",
+            "requestId": 12,
+            "title": "Name",
+            "prompt": "Enter a name",
+            "placeholder": "name",
+            "value": "draft",
+            "password": true
+        }))
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            input,
+            ExtHostEvent::ShowInputBox {
+                request_id: 12,
+                title: Some("Name".into()),
+                prompt: Some("Enter a name".into()),
+                placeholder: Some("name".into()),
+                value: "draft".into(),
+                password: true,
+            }
+        );
     }
 
     #[test]

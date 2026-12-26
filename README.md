@@ -205,8 +205,12 @@ debugger surfaces remain approximate. See
   and workspace symbols, code actions (including extension commands),
   formatting (used for format document and format-on-save), prepare/rename.
   LSP servers remain the primary source; extension providers fill in when
-  no client is running for the language. Edits flow back to open buffers and
-  are acknowledged. No `vscode.debug` API.
+  no client is running for the language. `window.showQuickPick` (filtering,
+  accepted/cancelled results, `canPickMany` checkboxes) and
+  `window.showInputBox` (prefill, prompt/placeholder, password masking,
+  accept/cancel) are interactive overlays that resolve extension promises.
+  Edits flow back to open buffers and are acknowledged. No `vscode.debug`
+  API.
 
 ## Install and run
 
@@ -493,8 +497,8 @@ More detail, invariants and trade-offs: [ARCHITECTURE.md](ARCHITECTURE.md).
 cargo test
 ```
 
-Covers 119 model/service unit tests, 10 extension-host integration tests
-(`tests/exthost.rs`, real Bun host + shim) and 38 headless end-to-end tests
+Covers 120 model/service unit tests, 11 extension-host integration tests
+(`tests/exthost.rs`, real Bun host + shim) and 39 headless end-to-end tests
 (`tests/workbench.rs`) that drive the real window, layout, keys and mouse
 events: editing, undo/redo, save, tabs and confirmation, explorer, search,
 palette, quick open, find/replace, go to line, diagnostics/completion/hover/
@@ -508,7 +512,8 @@ and .bucode workspace settings, extension enable/disable menus, live search
 options, built-in and extension color/icon theme hover previews, resizable
 sidebar/panel splitters, session restore, word wrap, folding, multi-cursor,
 auto-save, tab cycling, and extension host commands/edits/status/diagnostics/
-workspace APIs and language feature providers without LSP.
+workspace APIs, interactive quick pick/input box prompts, and language feature
+providers without LSP.
 
 Visual checks can be regenerated with:
 
@@ -539,8 +544,9 @@ Still missing or approximate:
 - **Extensions**: no marketplace/installer; VS Code extension folders,
   color themes, icon themes and contributed commands can be used directly
   from the scanned extension directories. The `vscode` shim covers a focused
-  subset (no debug API, no webviews, no full event set, quick pick/input box
-  and several registration APIs are still stubs, no task/terminal API, custom
+  subset (no debug API, no webviews, no full event set, open/save dialogs and
+  several registration APIs are still stubs, message items are not returned,
+  `validateInput`/`onDidSelectItem` are ignored, no task/terminal API, custom
   icon-font `.woff` themes fall back to built-in badges); extension
   activation latency is not tuned.
 - **Editor**: no split editor groups, tab reordering or overflow scrolling, no

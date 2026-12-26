@@ -18,7 +18,7 @@ mod statusbar;
 mod themes;
 mod titlebar;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -235,6 +235,46 @@ pub struct InputState {
     pub purpose: InputPurpose,
 }
 
+/// One item rendered by an extension `window.showQuickPick` prompt.
+#[derive(Clone, Debug)]
+pub struct ExtQuickPickItemState {
+    pub label: String,
+    pub description: Option<String>,
+    pub detail: Option<String>,
+    pub picked: bool,
+}
+
+#[derive(Debug)]
+pub struct ExtQuickPickState {
+    pub request_id: i64,
+    pub title: Option<String>,
+    pub placeholder: Option<String>,
+    pub items: Vec<ExtQuickPickItemState>,
+    /// Indices into `items` matching the current filter, in item order.
+    pub filtered: Vec<usize>,
+    pub query: String,
+    pub selected: usize,
+    pub can_pick_many: bool,
+    /// Checked state per item, indexed like `items`.
+    pub checked: Vec<bool>,
+}
+
+#[derive(Debug)]
+pub struct ExtInputBoxState {
+    pub request_id: i64,
+    pub title: Option<String>,
+    pub prompt: Option<String>,
+    pub placeholder: Option<String>,
+    pub value: String,
+    pub password: bool,
+}
+
+#[derive(Debug)]
+pub enum ExtPrompt {
+    QuickPick(ExtQuickPickState),
+    InputBox(ExtInputBoxState),
+}
+
 #[derive(Clone, Debug)]
 pub enum ConfirmAction {
     CloseTab(usize),
@@ -253,6 +293,8 @@ pub enum Overlay {
     Palette(PaletteState),
     Input(InputState),
     Confirm(ConfirmState),
+    ExtQuickPick(ExtQuickPickState),
+    ExtInputBox(ExtInputBoxState),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -451,6 +493,9 @@ pub struct Workbench {
     /// Pending extension language-provider requests keyed by request id, with
     /// the target language used for "no language server" fallback messages.
     ext_provider_pending: HashMap<i64, (LspRequestTag, Option<Language>)>,
+    /// Extension `showQuickPick` / `showInputBox` prompts waiting for the
+    /// current overlay to close.
+    ext_prompt_queue: VecDeque<ExtPrompt>,
 
     /// Built-in and extension-contributed themes.
     pub builtin_color_themes: Vec<ColorTheme>,
@@ -567,6 +612,7 @@ impl Workbench {
             ext_active: None,
             ext_request_counter: 0,
             ext_provider_pending: HashMap::new(),
+            ext_prompt_queue: VecDeque::new(),
             builtin_color_themes: crate::model::theme::builtin_color_themes(),
             extension_color_themes: Vec::new(),
             builtin_icon_themes: crate::model::theme::builtin_icon_themes(),
@@ -2556,6 +2602,11 @@ impl Render for Workbench {
 
         if let Some(layer) = self.render_menu_layer(cx) {
             root = root.child(layer);
+        }
+        if matches!(self.overlay, Overlay::None) {
+            if let Some(prompt) = self.ext_prompt_queue.pop_front() {
+                self.show_ext_prompt(prompt);
+            }
         }
         if let Some(layer) = self.render_overlay(cx) {
             root = root.child(layer);
