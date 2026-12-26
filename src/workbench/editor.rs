@@ -8,13 +8,15 @@ use blenderui::prelude::*;
 use std::rc::Rc;
 
 use crate::model::document::{
-    Motion, Position, TAB_WIDTH, byte_of_col, char_col_from_utf16, display_col, expand_tabs,
+    Motion, Position, TAB_WIDTH, byte_of_col, char_col_from_utf16, display_col,
+    expand_tabs_with_width,
 };
 use crate::model::keymap::{Chord, Lookup, normalize_key};
+use crate::model::settings::Theme;
 use crate::model::syntax::TokenKind;
 
-use super::sidebar::file_icon;
-use super::{FocusArea, LINE_H, OpenDoc, Overlay, SidebarView, TEXT_PAD, Workbench};
+use super::LINE_H;
+use super::{FocusArea, OpenDoc, Overlay, SidebarView, TEXT_PAD, Workbench};
 
 /// One visible display row (a logical line, or a wrapped segment of it).
 struct RowView {
@@ -133,6 +135,62 @@ fn token_class(kind: TokenKind) -> &'static str {
     }
 }
 
+/// Style group for adjacent tokens that share the same color in every theme.
+/// `Inherit` means the token uses `.code-line`'s own color and can be emitted
+/// as a bare text run instead of a styled element.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpanStyle {
+    Inherit,
+    Class(&'static str),
+}
+
+fn token_style(kind: TokenKind) -> SpanStyle {
+    match kind {
+        TokenKind::Operator | TokenKind::Punctuation => SpanStyle::Inherit,
+        TokenKind::Function | TokenKind::Macro => SpanStyle::Class("tk-function"),
+        TokenKind::Property | TokenKind::Variable => SpanStyle::Class("tk-property"),
+        TokenKind::Constant | TokenKind::Link => SpanStyle::Class("tk-constant"),
+        _ => SpanStyle::Class(token_class(kind)),
+    }
+}
+
+/// Minimap bar colors matching the CSS variables (including opacity).
+fn minimap_colors(theme: Theme) -> (Rgba, Rgba, Rgba) {
+    let (dim, comment, keyword) = match theme {
+        Theme::Dark => (rgb(0x9d9d9d), rgb(0x6a9955), rgb(0x569cd6)),
+        Theme::Light => (rgb(0x6f6f6f), rgb(0x008000), rgb(0x0000ff)),
+        Theme::HighContrast => (rgb(0xd4d4d4), rgb(0x7ca668), rgb(0x569cd6)),
+    };
+    (
+        dim.opacity(0.35),
+        comment.opacity(0.55),
+        keyword.opacity(0.55),
+    )
+}
+
+/// Control keys that belong to the terminal (SIGINT, kill line, word delete,
+/// copy/paste) rather than to the global keymap.
+fn terminal_preempts_keymap(e: &KeyDownEvent) -> bool {
+    let key = e.keystroke.key.to_ascii_lowercase();
+    let mods = &e.keystroke.modifiers;
+    if mods.control && mods.shift && matches!(key.as_str(), "c" | "v") {
+        return true;
+    }
+    if mods.shift && key == "insert" {
+        return true;
+    }
+    if mods.control && key == "insert" {
+        return true;
+    }
+    if mods.control && !mods.alt && !mods.shift {
+        return matches!(
+            key.as_str(),
+            "a" | "c" | "d" | "e" | "k" | "l" | "u" | "v" | "w" | "z"
+        );
+    }
+    false
+}
+
 impl Workbench {
     // ---- key dispatch -----------------------------------------------------
 
@@ -177,6 +235,10 @@ impl Workbench {
         if self.completion.is_some() && self.completion_key(e, cx) {
             return;
         }
+        if self.focus == FocusArea::Terminal && terminal_preempts_keymap(e) {
+            self.terminal_key(e, window, cx);
+            return;
+        }
         if self.try_keymap(e, window, cx) {
             return;
         }
@@ -187,6 +249,7 @@ impl Workbench {
             FocusArea::Explorer => self.explorer_key(e, window, cx),
             FocusArea::Terminal => self.terminal_key(e, window, cx),
             FocusArea::ScmInput => self.scm_key(e, window, cx),
+            FocusArea::Settings => self.settings_key(e, cx),
             FocusArea::Editor => self.editor_key(e, window, cx),
             _ => {}
         }
@@ -628,7 +691,8 @@ impl Workbench {
 
     fn search_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = e.keystroke.key.as_str();
-        let mods = &e.keystroke.modifiers;
+        let mods = e.keystroke.modifiers;
+        let mut changed = false;
         match key {
             "Escape" => {
                 if self.sidebar == SidebarView::Search {
@@ -640,13 +704,21 @@ impl Workbench {
                 let _ = window;
             }
             "BackSpace" => {
-                self.search_query.pop();
-                self.invalidate_search();
+                if mods.control || mods.alt {
+                    super::delete_word_backward(&mut self.search_query);
+                } else {
+                    self.search_query.pop();
+                }
+                changed = true;
+            }
+            "Delete" if mods.control => {
+                super::delete_word_forward(&mut self.search_query);
+                changed = true;
             }
             "space" => {
                 if !mods.control && !mods.alt {
                     self.search_query.push(' ');
-                    self.invalidate_search();
+                    changed = true;
                 }
             }
             _ => {
@@ -654,10 +726,17 @@ impl Workbench {
                     if let Some(ch) = e.keystroke.key_char.as_deref() {
                         if !ch.is_empty() && ch.chars().all(|c| !c.is_control()) {
                             self.search_query.push_str(ch);
-                            self.invalidate_search();
+                            changed = true;
                         }
                     }
                 }
+            }
+        }
+        if changed {
+            if self.search_query.trim().is_empty() {
+                self.invalidate_search();
+            } else {
+                self.run_search(cx);
             }
         }
         cx.notify();
@@ -810,9 +889,17 @@ impl Workbench {
             }
             "BackSpace" => {
                 if self.find.focus_replace {
-                    self.find.replace.pop();
+                    if mods.control || mods.alt {
+                        super::delete_word_backward(&mut self.find.replace);
+                    } else {
+                        self.find.replace.pop();
+                    }
                 } else {
-                    self.find.query.pop();
+                    if mods.control || mods.alt {
+                        super::delete_word_backward(&mut self.find.query);
+                    } else {
+                        self.find.query.pop();
+                    }
                     self.find.index = 0;
                     self.jump_to_find(0);
                 }
@@ -855,6 +942,14 @@ impl Workbench {
     ) -> Div {
         let mut col = div().class("editor-col");
         col = col.child(self.render_tabs(cx));
+        if self.settings_open {
+            col = col.child(self.render_settings_view(cx));
+            if self.panel_visible {
+                col = col.child(self.render_panel_resizer(cx));
+                col = col.child(self.render_panel(window, cx));
+            }
+            return col;
+        }
         if self.settings.breadcrumbs {
             col = col.child(self.render_breadcrumbs(cx));
         }
@@ -864,18 +959,48 @@ impl Workbench {
             col = col.child(self.render_welcome(cx));
         }
         if self.panel_visible {
+            col = col.child(self.render_panel_resizer(cx));
             col = col.child(self.render_panel(window, cx));
         }
         col
     }
 
+    fn render_panel_resizer(&mut self, cx: &mut Context<Self>) -> Div {
+        let dragging = self.resize_drag == Some(super::ResizeDrag::Panel);
+        let class = if dragging {
+            "resizer resizer-h dragging"
+        } else {
+            "resizer resizer-h"
+        };
+        div()
+            .id("panel-resizer")
+            .class(class)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.resize_drag = Some(super::ResizeDrag::Panel);
+                    this.focus = FocusArea::Editor;
+                    cx.notify();
+                }),
+            )
+            .on_double_click(cx.listener(|this, _, _, cx| {
+                this.panel_h = super::PANEL_H;
+                this.schedule_session_save();
+                cx.notify();
+            }))
+    }
+
     fn render_tabs(&mut self, cx: &mut Context<Self>) -> Div {
         let mut bar = div().class("tabs-bar");
+        let settings_open = self.settings_open;
         for i in 0..self.docs.len() {
-            let active = self.active == Some(i);
+            let active = !settings_open && self.active == Some(i);
             let name = self.doc_display_name(i);
             let dirty = self.docs[i].doc.dirty;
             let lang = self.docs[i].doc.language;
+            let doc_path = self.docs[i].doc.path.clone();
+            let icon = self.file_icon_for(lang, doc_path.as_deref(), &name);
             let class = if active { "tab active" } else { "tab" };
             let mut tab = div()
                 .id(format!("tab-{i}"))
@@ -883,12 +1008,13 @@ impl Workbench {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
+                        this.settings_open = false;
                         this.activate_doc(i);
                         cx.notify();
                     }),
                 )
                 .child(div().class("tab-top"))
-                .child(file_icon(lang))
+                .child(icon)
                 .child(span().class("tab-name").child(name));
             if dirty {
                 tab = tab.child(div().class("tab-dirty").child(div().class("tab-dirty-dot")));
@@ -908,11 +1034,48 @@ impl Workbench {
                     .child(
                         img()
                             .src("assets/icons/close.svg")
-                            .css("width", "11px")
-                            .css("height", "11px"),
+                            .w(px(11.0))
+                            .h(px(11.0)),
                     ),
             );
             bar = bar.child(tab);
+        }
+        if settings_open {
+            let class = if settings_open { "tab active" } else { "tab" };
+            bar = bar.child(
+                div()
+                    .id("tab-settings")
+                    .class(class)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.open_settings_view(cx);
+                        }),
+                    )
+                    .child(div().class("tab-top"))
+                    .child(div().class("icon").child(img().src("assets/icons/settings.svg")))
+                    .child(span().class("tab-name").child("Settings"))
+                    .child(
+                        div()
+                            .id("tab-close-settings")
+                            .class("tab-close")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.settings_open = false;
+                                    this.focus = FocusArea::Editor;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                img()
+                                    .src("assets/icons/close.svg")
+                                    .w(px(11.0))
+                                    .h(px(11.0)),
+                            ),
+                    ),
+            );
         }
         bar.child(div().class("tabs-spacer"))
     }
@@ -1035,8 +1198,10 @@ impl Workbench {
         let last_row = (first_row + visible_rows).min(row_count.saturating_sub(1));
 
         let mut rows: Vec<RowView> = Vec::with_capacity(last_row - first_row + 1);
-        let mut line_cache: HashMap<usize, Rc<String>> = HashMap::new();
-        let mut len_cache: HashMap<usize, usize> = HashMap::new();
+        // Rows are ordered by line, so consecutive wrapped rows reuse the
+        // previous line's string without per-frame hash-map bookkeeping.
+        let mut cached_line = usize::MAX;
+        let mut cached_text: Rc<String> = Rc::new(String::new());
         for r in first_row..=last_row {
             let (line, start_col, end_col, first_seg, foldable, folded) = if let Some(w) = &wrap {
                 match w.row(r) {
@@ -1051,17 +1216,18 @@ impl Workbench {
                     None => continue,
                 }
             } else {
-                // Unwrapped fast path: the line end column is the char count
-                // of the fetched line; avoid a separate rope line_len scan.
+                // Unwrapped fast path: line end column comes from the rope's
+                // cached line lengths (O(log chunks), no char scan).
                 (r, 0, usize::MAX, true, false, false)
             };
-            let text = line_cache
-                .entry(line)
-                .or_insert_with(|| Rc::new(self.docs[idx].doc.line(line).into_owned()))
-                .clone();
-            let line_len = *len_cache
-                .entry(line)
-                .or_insert_with(|| text.chars().count());
+            let text = if line == cached_line {
+                cached_text.clone()
+            } else {
+                cached_line = line;
+                cached_text = Rc::new(self.docs[idx].doc.line(line).into_owned());
+                cached_text.clone()
+            };
+            let line_len = self.docs[idx].doc.line_len(line);
             let end_col = if end_col == usize::MAX { line_len } else { end_col };
             rows.push(RowView {
                 row: r,
@@ -1124,10 +1290,10 @@ impl Workbench {
                     layers.push(
                         div()
                             .class("current-line")
-                            .css("left", format!("{}px", gutter_w))
-                            .css("top", format!("{y}px"))
-                            .css("width", format!("{}px", (vp_w - gutter_w - 14.0).max(10.0)))
-                            .css("height", format!("{LINE_H}px")),
+                            .left(px(gutter_w))
+                            .top(px(y))
+                            .w(px((vp_w - gutter_w - 14.0).max(10.0)))
+                            .h(px(LINE_H)),
                     );
                 }
             }
@@ -1156,10 +1322,10 @@ impl Workbench {
                         rects.push(
                             div()
                                 .class("sel")
-                                .css("left", format!("{x}px"))
-                                .css("top", format!("{y}px"))
-                                .css("width", format!("{w}px"))
-                                .css("height", format!("{LINE_H}px")),
+                                .left(px(x))
+                                .top(px(y))
+                                .w(px(w))
+                                .h(px(LINE_H)),
                         );
                     }
                 }
@@ -1183,10 +1349,10 @@ impl Workbench {
                     rects.push(
                         div()
                             .class(class)
-                            .css("left", format!("{x}px"))
-                            .css("top", format!("{y}px"))
-                            .css("width", format!("{w}px"))
-                            .css("height", format!("{LINE_H}px")),
+                            .left(px(x))
+                            .top(px(y))
+                            .w(px(w))
+                            .h(px(LINE_H)),
                     );
                 }
             }
@@ -1244,9 +1410,9 @@ impl Workbench {
                 rects.push(
                     div()
                         .class(format!("squiggle sev-{}", diag.severity_code()))
-                        .css("left", format!("{x}px"))
-                        .css("top", format!("{}px", y + LINE_H - 3.0))
-                        .css("width", format!("{w}px")),
+                        .left(px(x))
+                        .top(px(y + LINE_H - 3.0))
+                        .w(px(w)),
                 );
             }
         }
@@ -1277,10 +1443,10 @@ impl Workbench {
                     div()
                         .id(format!("bracket-match-{bi}"))
                         .class("bracket-match")
-                        .css("left", format!("{x}px"))
-                        .css("top", format!("{y}px"))
-                        .css("width", format!("{char_w}px"))
-                        .css("height", format!("{}px", LINE_H - 2.0)),
+                        .left(px(x))
+                        .top(px(y))
+                        .w(px(char_w))
+                        .h(px(LINE_H - 2.0)),
                 );
             }
         }
@@ -1291,7 +1457,7 @@ impl Workbench {
         let mut numbers: Vec<Div> = Vec::new();
         for rv in &rows {
             let y = rv.row as f32 * LINE_H - scroll_y;
-            let tokens = self.docs[idx].doc.highlight_line(rv.line);
+            let tokens = self.docs[idx].doc.highlight_line_ref(rv.line);
             let start_byte = if rv.start_col == 0 {
                 0
             } else {
@@ -1303,39 +1469,58 @@ impl Workbench {
                 byte_of_col(&rv.text, rv.end_col)
             };
 
-            let mut spans: Vec<Div> = Vec::new();
-            let mut pos = start_byte;
+            let mut spans: Vec<AnyElement> = Vec::new();
             let mut disp = 0usize;
-            let emit =
-                |text: &str, kind: Option<TokenKind>, spans: &mut Vec<Div>, disp: &mut usize| {
-                    if text.is_empty() {
-                        return;
+            let emit = |s: usize,
+                        e: usize,
+                        style: Option<SpanStyle>,
+                        spans: &mut Vec<AnyElement>,
+                        disp: &mut usize| {
+                if e <= s {
+                    return;
+                }
+                let (expanded, next) = expand_tabs_with_width(&rv.text[s..e], *disp);
+                *disp = next;
+                match style.unwrap_or(SpanStyle::Inherit) {
+                    SpanStyle::Inherit => spans.push(expanded.into_any_element()),
+                    SpanStyle::Class(c) => {
+                        spans.push(span().class(c).child(expanded).into_any_element())
                     }
-                    let expanded = expand_tabs(text, *disp);
-                    *disp += expanded.chars().count();
-                    let el = span().child(expanded);
-                    spans.push(match kind {
-                        Some(k) => el.class(token_class(k)),
-                        None => el,
-                    });
-                };
-            for tok in &tokens {
+                }
+            };
+            // Merge adjacent runs with the same style. Punctuation/operators
+            // inherit the line color, so they become bare text children instead
+            // of styled BUI elements; this cuts each highlighted line from ~13
+            // elements to ~5 spans plus text runs.
+            let mut run_style: Option<SpanStyle> = None;
+            let mut run_start = start_byte;
+            let mut run_end = start_byte;
+            for tok in tokens {
                 let ts = tok.start.max(start_byte).min(end_byte);
                 let te = tok.end.min(end_byte).max(ts);
                 if te <= ts {
                     continue;
                 }
-                if ts > pos {
-                    emit(&rv.text[pos..ts], None, &mut spans, &mut disp);
-                    pos = ts;
-                }
-                if te > pos {
-                    emit(&rv.text[pos..te], Some(tok.kind), &mut spans, &mut disp);
-                    pos = te;
+                let style = token_style(tok.kind);
+                if run_style.is_none() {
+                    run_start = start_byte;
+                    run_end = te;
+                    run_style = Some(style);
+                } else if run_style == Some(style) {
+                    run_end = te;
+                } else {
+                    emit(run_start, run_end, run_style, &mut spans, &mut disp);
+                    run_start = run_end;
+                    run_end = te;
+                    run_style = Some(style);
                 }
             }
-            if pos < end_byte {
-                emit(&rv.text[pos..end_byte], None, &mut spans, &mut disp);
+            if let Some(style) = run_style {
+                // Include any trailing whitespace in the last token's run.
+                run_end = end_byte.max(run_end);
+                emit(run_start, run_end, Some(style), &mut spans, &mut disp);
+            } else if start_byte < end_byte {
+                emit(start_byte, end_byte, None, &mut spans, &mut disp);
             }
 
             // Row ids are only needed for wrap/fold tests and debugging;
@@ -1345,17 +1530,15 @@ impl Workbench {
                 div()
                     .id(format!("code-row-{}", rv.row))
                     .class("code-line code")
-                    .css("top", format!("{y}px"))
-                    .css("left", format!("{text_left}px"))
+                    .top(px(y))
+                    .left(px(text_left))
             } else {
                 div()
                     .class("code-line code")
-                    .css("top", format!("{y}px"))
-                    .css("left", format!("{text_left}px"))
+                    .top(px(y))
+                    .left(px(text_left))
             };
-            for s in spans {
-                line_el = line_el.child(s);
-            }
+            line_el = line_el.children(spans);
             if rv.folded {
                 line_el = line_el.child(span().class("fold-ellipsis").child("…"));
             }
@@ -1369,7 +1552,7 @@ impl Workbench {
                             "fold-chevron{}",
                             if rv.folded { " collapsed" } else { "" }
                         ))
-                        .css("top", format!("{y}px"))
+                        .top(px(y))
                         .child(if rv.folded { "▸" } else { "▾" }),
                 );
             }
@@ -1383,8 +1566,8 @@ impl Workbench {
                 numbers.push(
                     div()
                         .class(num_class)
-                        .css("top", format!("{y}px"))
-                        .css("width", format!("{gutter_w}px"))
+                        .top(px(y))
+                        .w(px(gutter_w))
                         .child(format!("{}", rv.line + 1)),
                 );
             }
@@ -1398,10 +1581,10 @@ impl Workbench {
             layers.push(
                 div()
                     .class("cursor")
-                    .css("left", format!("{x}px"))
-                    .css("top", format!("{y}px"))
-                    .css("height", format!("{}px", LINE_H - 2.0))
-                    .css("width", "2px"),
+                    .left(px(x))
+                    .top(px(y))
+                    .h(px(LINE_H - 2.0))
+                    .w(px(2.0)),
             );
         }
 
@@ -1430,17 +1613,17 @@ impl Workbench {
             layers.push(
                 div()
                     .class("cursor cursor-extra")
-                    .css("left", format!("{x}px"))
-                    .css("top", format!("{y}px"))
-                    .css("height", format!("{}px", LINE_H - 2.0))
-                    .css("width", "2px"),
+                    .left(px(x))
+                    .top(px(y))
+                    .h(px(LINE_H - 2.0))
+                    .w(px(2.0)),
             );
         }
 
         // gutter (fixed horizontally, scrolls vertically with the text)
         let mut gutter = div()
             .class("gutter")
-            .css("width", format!("{gutter_w}px"))
+            .w(px(gutter_w))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, e: &MouseDownEvent, _, cx| {
@@ -1501,8 +1684,8 @@ impl Workbench {
             scrollbar = scrollbar.child(
                 div()
                     .class("scrollbar-thumb")
-                    .css("top", format!("{thumb_top}px"))
-                    .css("height", format!("{thumb_h}px")),
+                    .top(px(thumb_top))
+                    .h(px(thumb_h)),
             );
         }
 
@@ -1698,8 +1881,8 @@ impl Workbench {
                                 .child(
                                     img()
                                         .src("assets/icons/chevron-right.svg")
-                                        .css("width", "12px")
-                                        .css("height", "12px")
+                                        .w(px(12.0))
+                                        .h(px(12.0))
                                         .css("transform", "rotate(-90deg)"),
                                 ),
                         )
@@ -1717,8 +1900,8 @@ impl Workbench {
                                 .child(
                                     img()
                                         .src("assets/icons/chevron-right.svg")
-                                        .css("width", "12px")
-                                        .css("height", "12px")
+                                        .w(px(12.0))
+                                        .h(px(12.0))
                                         .css("transform", "rotate(90deg)"),
                                 ),
                         )
@@ -1738,8 +1921,8 @@ impl Workbench {
                                 .child(
                                     img()
                                         .src("assets/icons/close.svg")
-                                        .css("width", "12px")
-                                        .css("height", "12px"),
+                                        .w(px(12.0))
+                                        .h(px(12.0)),
                                 ),
                         ),
                 );
@@ -1819,18 +2002,18 @@ impl Workbench {
             .minimap
             .as_ref()
             .is_some_and(|c| c.version == version && c.rows == rows);
-        let bars: Vec<super::MinimapBar> = if cached {
+        let bars: Rc<Vec<super::MinimapBar>> = if cached {
             self.docs[idx].minimap.as_ref().unwrap().bars.clone()
         } else {
             let line_count = self.docs[idx].doc.line_count();
-            let mut bars: Vec<super::MinimapBar> = Vec::new();
+            let mut bars: Vec<super::MinimapBar> = Vec::with_capacity(rows);
             if line_count > 0 {
                 for r in 0..rows {
                     let li = r * line_count / rows;
                     if li >= line_count {
                         continue;
                     }
-                    let text = self.docs[idx].doc.line(li).into_owned();
+                    let text = self.docs[idx].doc.line(li);
                     let trimmed = text.trim_start();
                     if trimmed.is_empty() {
                         continue;
@@ -1851,6 +2034,7 @@ impl Workbench {
                     bars.push(super::MinimapBar { row: r, width, kind });
                 }
             }
+            let bars = Rc::new(bars);
             self.docs[idx].minimap = Some(super::MinimapCache {
                 version,
                 rows,
@@ -1858,6 +2042,7 @@ impl Workbench {
             });
             bars
         };
+        let (base, comment, keyword) = minimap_colors(self.settings.theme);
         let mut minimap = div()
             .id("minimap")
             .class("minimap")
@@ -1882,20 +2067,28 @@ impl Workbench {
                     cx.stop_propagation();
                     cx.notify();
                 }),
-            );
-        for bar in bars {
-            let class = match bar.kind {
-                1 => "minimap-line comment",
-                2 => "minimap-line keyword",
-                _ => "minimap-line",
-            };
-            minimap = minimap.child(
-                div()
-                    .class(class)
-                    .css("top", format!("{}px", bar.row as f32 * 3.0))
-                    .css("width", format!("{:.1}px", bar.width)),
-            );
-        }
+            )
+            // Paint every bar on one canvas instead of building hundreds of
+            // absolutely-positioned divs every frame.
+            .child(canvas(move |bounds, painter| {
+                let x = bounds.origin.x + 4.0;
+                let oy = bounds.origin.y;
+                for bar in bars.iter() {
+                    let color = match bar.kind {
+                        1 => comment,
+                        2 => keyword,
+                        _ => base,
+                    };
+                    painter.fill(
+                        Bounds {
+                            origin: point(x, oy + bar.row as f32 * 3.0),
+                            size: size(bar.width, 2.0),
+                        },
+                        color,
+                    );
+                }
+            }).class("minimap-canvas"));
+        let _ = &mut minimap;
         minimap
     }
 }

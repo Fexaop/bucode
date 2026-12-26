@@ -675,3 +675,212 @@ fn send_serializes_messages_for_protocol() {
         json!({ "type": "didChange", "path": "/tmp/a", "text": "x", "version": 4 })
     );
 }
+
+#[test]
+fn diagnostics_workspace_fs_and_extensions_api_work() {
+    let root = temp_root("api");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    let source = r#"
+const vscode = require('vscode');
+const fs = require('fs');
+const path = require('path');
+
+exports.activate = function (context) {
+  context.subscriptions.push(vscode.commands.registerCommand('sample.tools', async () => {
+    const root = vscode.workspace.rootPath;
+    const uri = vscode.Uri.file(path.join(root, 'created.txt'));
+    await vscode.workspace.fs.writeFile(uri, Buffer.from('hello-fs'));
+    const bytes = await vscode.workspace.fs.readFile(uri);
+    const stat = await vscode.workspace.fs.stat(uri);
+    const entries = await vscode.workspace.fs.readDirectory(vscode.Uri.file(root));
+    const doc = await vscode.workspace.openTextDocument(uri);
+    const diskPath = path.join(root, 'disk.txt');
+    fs.writeFileSync(diskPath, 'disk-text');
+    const diskDoc = await vscode.workspace.openTextDocument(vscode.Uri.file(diskPath));
+    const coll = vscode.languages.createDiagnosticCollection('demo');
+    coll.set(doc.uri, [
+      new vscode.Diagnostic(new vscode.Range(0, 0, 0, 5), 'bad word', vscode.DiagnosticSeverity.Warning)
+    ]);
+    const found = await vscode.workspace.findFiles('**/*.txt');
+    const ext = vscode.extensions.getExtension('acme.tools');
+    const active = vscode.window.activeTextEditor;
+    vscode.window.showInformationMessage(
+      'tools:' + Buffer.from(bytes).toString() + ':' + stat.size + ':' + entries.length + ':' +
+      doc.getText() + ':' + diskDoc.getText() + ':' + found.length + ':' +
+      (ext ? ext.id : 'none') + ':' + (active ? active.document.getText() : 'no-editor') + ':' +
+      (vscode.workspace.textDocuments.length >= 1) + ':' + vscode.extensions.all.length
+    );
+    await vscode.commands.executeCommand('vscode.openWith', vscode.Uri.file(diskPath), 'default');
+    await vscode.workspace.getConfiguration('sample').update('value', 'updated');
+    await vscode.workspace.getConfiguration('sample').update(
+      'workspaceSetting', 'ws', vscode.ConfigurationTarget.Workspace
+    );
+  }));
+  return {};
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "tools",
+        &json!({
+            "name": "tools",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "index.js",
+            "activationEvents": ["onCommand:sample.tools"],
+            "contributes": { "commands": [{ "command": "sample.tools", "title": "Tools" }] }
+        }),
+        "index.js",
+        source,
+    );
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace.clone()),
+        settings: json!({ "sample.value": "initial" }),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    h.wait_ready(timeout);
+    let active_path = workspace.join("sample.txt");
+    assert!(h.host.set_active_editor(Some(ActiveEditorSnapshot::new(
+        &active_path,
+        "plaintext",
+        "hello",
+    ))));
+    assert!(h.host.execute_command("sample.tools", 31));
+
+    let message = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::Message { text, .. } if text.starts_with("tools:"))
+        })
+        .unwrap_or_else(|| panic!("tools command should report its results; events: {:?}", h.events));
+    match message {
+        ExtHostEvent::Message { level, text } => {
+            assert_eq!(level, "info");
+            assert_eq!(
+                text,
+                format!(
+                    "tools:hello-fs:8:1:hello-fs:disk-text:2:acme.tools:hello:true:{}",
+                    1
+                ),
+                "text={text}"
+            );
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+
+    let diag = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::Diagnostics { .. }))
+        .expect("diagnostics event should arrive");
+    match diag {
+        ExtHostEvent::Diagnostics { path, diagnostics } => {
+            assert_eq!(path, workspace.join("created.txt"));
+            assert_eq!(diagnostics.len(), 1);
+            assert_eq!(diagnostics[0].severity, 1);
+            assert_eq!(diagnostics[0].message, "bad word");
+            assert_eq!(diagnostics[0].start.line, 0);
+            assert_eq!(diagnostics[0].end.character, 5);
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+
+    let update = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::SettingUpdate { .. }))
+        .expect("configuration.update should notify the workbench");
+    match update {
+        ExtHostEvent::SettingUpdate { key, value, target } => {
+            assert_eq!(key, "sample.value");
+            assert_eq!(value, json!("updated"));
+            assert_eq!(target, None);
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    let ws_update = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::SettingUpdate { .. })
+        })
+        .expect("workspace configuration.update should notify the workbench");
+    match ws_update {
+        ExtHostEvent::SettingUpdate { key, value, target } => {
+            assert_eq!(key, "sample.workspaceSetting");
+            assert_eq!(value, json!("ws"));
+            assert_eq!(target, Some(2));
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    let opened = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::OpenDocument { .. }))
+        .expect("vscode.openWith should emit OpenDocument instead of failing");
+    match opened {
+        ExtHostEvent::OpenDocument { path } => {
+            assert_eq!(path, workspace.join("disk.txt"));
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+
+    let result = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::CommandResult { request_id: 31, .. })
+        })
+        .expect("command result");
+    match result {
+        ExtHostEvent::CommandResult { ok, error, .. } => assert!(ok, "error: {error:?}"),
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    assert_eq!(fs::read_to_string(workspace.join("created.txt")).unwrap(), "hello-fs");
+    let code = h.shutdown_and_wait(timeout);
+    assert_eq!(code, Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn disabled_extensions_are_listed_without_commands_or_activation() {
+    let root = temp_root("disabled-ext");
+    let extensions_dir = root.join("extensions");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    write_extension(
+        &extensions_dir,
+        "sample",
+        &sample_package(),
+        "extension.js",
+        sample_source(),
+    );
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        disabled_extensions: vec!["acme.sample-ext".to_string()],
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    let (extensions, commands) = h.wait_ready(timeout);
+    assert_eq!(extensions.len(), 1);
+    assert!(!extensions[0].enabled, "extension should be marked disabled");
+    assert!(extensions[0].display_name.is_empty() || extensions[0].display_name == "sample-ext");
+    assert!(
+        command_exists(&commands, "sample.hello").is_none(),
+        "disabled extension commands must not be contributed: {commands:?}"
+    );
+    assert!(h.host.execute_command("sample.hello", 5));
+    let result = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::CommandResult { request_id: 5, .. })
+        })
+        .expect("disabled command should return a failure result");
+    match result {
+        ExtHostEvent::CommandResult { ok, error, .. } => {
+            assert!(!ok);
+            assert!(error.unwrap_or_default().contains("sample.hello"));
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    let activated = h.wait_for(Duration::from_millis(250), |e| match e {
+        ExtHostEvent::Log { message } => message.contains("activated"),
+        _ => false,
+    });
+    assert!(activated.is_none(), "disabled extension must not activate");
+    let code = h.shutdown_and_wait(timeout);
+    assert_eq!(code, Some(0));
+    let _ = fs::remove_dir_all(&root);
+}

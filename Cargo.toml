@@ -7,6 +7,7 @@ license = "GPL-3.0-or-later"
 
 [dependencies]
 blenderui = "0.6"
+memchr = "2"
 png = "0.18"
 notify = "8"
 portable-pty = "0.9"

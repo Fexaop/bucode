@@ -323,7 +323,7 @@ fn find_goto_line_and_search_panel() {
         cx.simulate_key(w, "", "Return");
         cx.draw(w);
         let got_results = pump_until(cx, w, &h, std::time::Duration::from_secs(5), |wb| {
-            wb.search_searched && !wb.search_running && wb.search_results.len() == 3
+            wb.search_searched && !wb.search_running && wb.search_results.len() == 4
         });
         assert!(got_results, "search results did not arrive");
         cx.draw(w);
@@ -1684,4 +1684,1067 @@ fn ctrl_tab_and_ctrl_shift_tab_cycle_editor_tabs() {
         }
     });
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn copy_dir_all(src: &Path, dst: &Path) {
+    std::fs::create_dir_all(dst).unwrap();
+    for entry in std::fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        let target = dst.join(entry.file_name());
+        if path.is_dir() {
+            copy_dir_all(&path, &target);
+        } else {
+            std::fs::copy(&path, &target).unwrap();
+        }
+    }
+}
+
+#[test]
+fn builtin_color_and_icon_themes_are_selectable_and_persisted() {
+    let dir = temp_dir("themes-builtin");
+    std::fs::write(dir.join("main.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+    let cfg = temp_config("themes-builtin");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&dir), &cfg);
+        let w = h.id;
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.active_color_theme.id, "dark-modern");
+            assert_eq!(wb.active_icon_theme.id, "bucode-classic");
+            assert!(wb.color_theme_list().len() >= 6);
+            assert!(wb.icon_theme_list().len() >= 3);
+        }
+
+        // Color theme palette (Ctrl+K Ctrl+T) selects Monokai and persists it.
+        cx.simulate_key_with(w, "", "k", true, false);
+        cx.draw(w);
+        cx.simulate_key_with(w, "", "t", true, false);
+        cx.draw(w);
+        type_str(cx, w, "monokai");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.settings.color_theme, "Monokai");
+            assert_eq!(wb.active_color_theme.id, "monokai");
+            assert_eq!(
+                wb.active_color_theme.vars.get("tk-keyword").map(String::as_str),
+                Some("#f92672")
+            );
+            assert!(wb.theme_css.contains("--bg: #272822;"));
+        }
+        let (settings, warnings) = bucode::model::settings::Settings::load(&cfg, Some(&dir));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(settings.color_theme, "Monokai");
+        assert_eq!(settings.theme, Theme::Dark);
+
+        // Icon theme palette (Ctrl+K Ctrl+M) selects a built-in glyph theme.
+        cx.simulate_key_with(w, "", "k", true, false);
+        cx.draw(w);
+        cx.simulate_key_with(w, "", "m", true, false);
+        cx.draw(w);
+        type_str(cx, w, "glyphs");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.settings.icon_theme, "Bucode Glyphs");
+            assert_eq!(wb.active_icon_theme.id, "bucode-glyphs");
+            assert_eq!(
+                wb.active_icon_theme
+                    .file_definition("main.rs", Some("rust"))
+                    .and_then(|d| d.font_character.as_deref()),
+                Some("R")
+            );
+        }
+        let raw = bucode::model::settings::raw_settings(&cfg, Some(&dir));
+        assert_eq!(raw["workbench.iconTheme"], "Bucode Glyphs");
+
+        // Light built-in theme switches the base class and variables.
+        h.update(cx, |wb, _, _| {
+            assert!(wb.select_color_theme("Solarized Light"));
+            assert!(wb.select_icon_theme("Bucode Pastel"));
+        })
+        .unwrap();
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.settings.theme, Theme::Light);
+            assert_eq!(wb.active_color_theme.id, "solarized-light");
+            assert!(wb.theme_css.contains("--bg: #fdf6e3;"));
+            assert_eq!(wb.active_icon_theme.id, "bucode-pastel");
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn vscode_extension_contributed_themes_and_icons_load_without_activation() {
+    let dir = temp_dir("themes-ext-ws");
+    std::fs::write(dir.join("main.rs"), "fn main() {}\n").unwrap();
+    let cfg = temp_config("themes-ext");
+    let example = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("examples")
+        .join("extensions")
+        .join("bucode-themes");
+    copy_dir_all(&example, &cfg.join("extensions").join("bucode-themes"));
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        r#"{ "workbench.colorTheme": "Aurora Light", "workbench.iconTheme": "Aurora Icons" }"#,
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&dir), &cfg);
+        let w = h.id;
+        let loaded = pump_until(cx, w, &h, timeout, |wb| {
+            wb.extension_color_themes
+                .iter()
+                .any(|t| t.label == "Aurora Light")
+                && wb.extension_icon_themes
+                    .iter()
+                    .any(|t| t.label == "Aurora Icons")
+        });
+        assert!(
+            loaded,
+            "extension themes did not load; extensions={:?} output={:?}",
+            wb(&h, cx).extensions,
+            wb(&h, cx).lsp_output
+        );
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.active_color_theme.label, "Aurora Light");
+            assert_eq!(wb.settings.theme, Theme::Light);
+            assert_eq!(
+                wb.active_color_theme.vars.get("bg").map(String::as_str),
+                Some("#f7f8fc")
+            );
+            assert_eq!(
+                wb.active_color_theme.vars.get("tk-keyword").map(String::as_str),
+                Some("#7a3ec8")
+            );
+            assert_eq!(wb.active_icon_theme.label, "Aurora Icons");
+            let rust_icon = wb
+                .active_icon_theme
+                .file_definition("main.rs", Some("rust"))
+                .and_then(|d| d.icon_path.clone())
+                .expect("Aurora rust icon");
+            assert!(rust_icon.exists(), "{}", rust_icon.display());
+            assert!(rust_icon.ends_with("icons/rust.svg"));
+            assert_eq!(
+                wb.active_icon_theme
+                    .file_definition("Cargo.toml", Some("toml"))
+                    .and_then(|d| d.font_character.as_deref()),
+                Some("C")
+            );
+        }
+        // Switch to the contributed dark theme via the palette and persist it.
+        h.update(cx, |wb, _, _| {
+            assert!(wb.select_color_theme("Aurora Dark"));
+        })
+        .unwrap();
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.settings.theme, Theme::Dark);
+            assert_eq!(
+                wb.active_color_theme.vars.get("bg").map(String::as_str),
+                Some("#171a26")
+            );
+            assert_eq!(
+                wb.active_color_theme.vars.get("tk-control").map(String::as_str),
+                Some("#f7768e")
+            );
+        }
+        let raw = bucode::model::settings::raw_settings(&cfg, Some(&dir));
+        assert_eq!(raw["workbench.colorTheme"], "Aurora Dark");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn sidebar_and_panel_splitters_resize_the_workbench() {
+    let dir = temp_dir("resize");
+    std::fs::write(dir.join("a.txt"), "hello\n").unwrap();
+    std::fs::write(dir.join("b.txt"), "world\n").unwrap();
+    let file = dir.join("a.txt");
+    let cfg = temp_config("resize");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.sidebar_w, bucode::workbench::SIDEBAR_W);
+            assert_eq!(wb.panel_h, bucode::workbench::PANEL_H);
+        }
+        let sb = cx.element_bounds(w, "sidebar-resizer").expect("sidebar resizer");
+        assert!(sb.size.width > 0.0);
+        let from = (sb.origin.x + 2.0, sb.origin.y + 200.0);
+        cx.simulate_drag(w, from, (from.0 + 96.0, from.1));
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(
+                wb.sidebar_w > bucode::workbench::SIDEBAR_W + 60.0,
+                "sidebar_w = {}",
+                wb.sidebar_w
+            );
+            assert_eq!(
+                wb.geom.vp_x,
+                bucode::workbench::ACTIVITY_W + wb.sidebar_w + 4.0
+            );
+            assert_eq!(wb.resize_drag, None);
+        }
+
+        // Open the bottom panel and drag its top splitter upward.
+        cx.simulate_key_with(w, "", "j", true, false);
+        cx.draw(w);
+        assert!(wb(&h, cx).panel_visible);
+        let pr = cx.element_bounds(w, "panel-resizer").expect("panel resizer");
+        assert!(pr.size.height > 0.0);
+        assert!(cx.element_bounds(w, "panel-tab-output").is_some());
+        let from = (pr.origin.x + 200.0, pr.origin.y + 2.0);
+        cx.simulate_drag(w, from, (from.0, from.1 - 90.0));
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(
+                wb.panel_h > bucode::workbench::PANEL_H + 50.0,
+                "panel_h = {}",
+                wb.panel_h
+            );
+            assert_eq!(wb.resize_drag, None);
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn terminal_control_keys_do_not_trigger_global_bindings() {
+    let dir = temp_dir("term-keys");
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "hello\n").unwrap();
+    let cfg = temp_config("term-keys");
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, _, cx| {
+            wb.start_terminal_command(
+                vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "printf 'READY\\n'; IFS= read -r line; printf 'GOT:%s\\n' \"$line\"".into(),
+                ],
+                Some(dir.clone()),
+                cx,
+            );
+        })
+        .unwrap();
+        cx.draw(w);
+        let ready = pump_until(cx, w, &h, timeout, |wb| {
+            wb.terminal
+                .as_ref()
+                .is_some_and(|t| t.model.screen_text().contains("READY"))
+        });
+        assert!(ready, "terminal did not become ready");
+        // Ctrl+W is word-delete in the terminal, not Close Editor.
+        type_str(cx, w, "foo bar");
+        cx.simulate_key_with(w, "", "w", true, false);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs.len(), 1, "Ctrl+W closed the editor");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let got = pump_until(cx, w, &h, timeout, |wb| {
+            wb.terminal
+                .as_ref()
+                .is_some_and(|t| t.model.screen_text().contains("GOT:foo") && !t.model.screen_text().contains("GOT:foo bar"))
+        });
+        assert!(
+            got,
+            "ctrl+w did not erase the word; screen: {:?}",
+            wb(&h, cx).terminal.as_ref().map(|t| t.model.all_text())
+        );
+        assert_eq!(wb(&h, cx).docs.len(), 1);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[cfg(unix)]
+#[test]
+fn installed_vscode_theme_and_icon_extension_folders_work_directly() {
+    use std::os::unix::fs::symlink;
+    let Some(home) = std::env::var_os("HOME") else {
+        return;
+    };
+    let vscode_exts = PathBuf::from(home).join(".vscode").join("extensions");
+    if !vscode_exts.is_dir() {
+        return;
+    }
+    let mut theme_ext = None;
+    let mut icon_ext = None;
+    if let Ok(entries) = std::fs::read_dir(&vscode_exts) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if theme_ext.is_none()
+                && (name.starts_with("akamud.vscode-theme-onedark")
+                    || name.starts_with("zhuangtongfa.material-theme"))
+            {
+                theme_ext = Some(path.clone());
+            }
+            if icon_ext.is_none()
+                && (name.starts_with("pkief.material-icon-theme")
+                    || name.starts_with("vscode-icons-team.vscode-icons"))
+            {
+                icon_ext = Some(path);
+            }
+        }
+    }
+    let (Some(theme_ext), Some(icon_ext)) = (theme_ext, icon_ext) else {
+        return;
+    };
+    let theme_label = if theme_ext
+        .file_name()
+        .map(|n| n.to_string_lossy().starts_with("akamud"))
+        .unwrap_or(false)
+    {
+        "Atom One Dark"
+    } else {
+        "One Dark Pro"
+    };
+    let icon_label = if icon_ext
+        .file_name()
+        .map(|n| n.to_string_lossy().starts_with("pkief"))
+        .unwrap_or(false)
+    {
+        "Material Icon Theme"
+    } else {
+        "VSCode Icons"
+    };
+    let dir = temp_dir("vscode-real-ws");
+    std::fs::write(dir.join("main.ts"), "export const x = 1;\n").unwrap();
+    let cfg = temp_config("vscode-real");
+    let ext_dir = cfg.join("extensions");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    symlink(&theme_ext, ext_dir.join("real-color")).unwrap();
+    symlink(&icon_ext, ext_dir.join("real-icons")).unwrap();
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(
+            "{{ \"workbench.colorTheme\": \"{theme_label}\", \"workbench.iconTheme\": \"{icon_label}\" }}"
+        ),
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&dir), &cfg);
+        let w = h.id;
+        let loaded = pump_until(cx, w, &h, timeout, |wb| {
+            wb.extension_color_themes
+                .iter()
+                .any(|t| t.label == theme_label)
+                && wb.extension_icon_themes
+                    .iter()
+                    .any(|t| t.label == icon_label)
+        });
+        assert!(
+            loaded,
+            "real VS Code extensions did not load; extensions={:?} output={:?}",
+            wb(&h, cx).extensions,
+            wb(&h, cx).lsp_output
+        );
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.active_color_theme.label, theme_label);
+            assert!(wb.active_color_theme.vars.contains_key("bg"));
+            assert!(wb.active_color_theme.vars.contains_key("tk-keyword"));
+            assert_eq!(wb.active_icon_theme.label, icon_label);
+            assert!(wb.active_icon_theme.definitions.len() > 5);
+            let icon = wb
+                .active_icon_theme
+                .file_definition("main.ts", Some("typescript"));
+            // Material Icon Theme uses SVG icon paths; VS Code Icons may use
+            // its own associations too.
+            assert!(icon.is_some(), "no TS icon in {}", icon_label);
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn terminal_ctrl_backtick_default_shell_accepts_typing() {
+    let dir = temp_dir("term-default-shell");
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "hello\n").unwrap();
+    let cfg = temp_config("term-default-shell");
+    let timeout = std::time::Duration::from_secs(20);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.simulate_key_with(w, "", "`", true, false);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.panel_visible);
+            assert_eq!(wb.panel_tab, bucode::workbench::PanelTab::Terminal);
+            assert_eq!(wb.focus, bucode::workbench::FocusArea::Terminal);
+            assert!(wb.terminal.is_some(), "terminal did not start");
+        }
+        // Wait for the interactive shell prompt, then type a command.
+        let started = pump_until(cx, w, &h, timeout, |wb| {
+            wb.terminal.as_ref().is_some_and(|t| {
+                let text = t.model.all_text();
+                text.contains('$') || text.contains("❯")
+            })
+        });
+        assert!(
+            started,
+            "terminal produced no prompt; screen: {:?}",
+            wb(&h, cx).terminal.as_ref().map(|t| t.model.all_text())
+        );
+        type_str(cx, w, "echo BUCODE_TERMINAL_OK");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let got = pump_until(cx, w, &h, timeout, |wb| {
+            wb.terminal
+                .as_ref()
+                .is_some_and(|t| t.model.all_text().matches("BUCODE_TERMINAL_OK").count() >= 2)
+        });
+        assert!(
+            got,
+            "terminal did not run typed command; screen: {:?}",
+            wb(&h, cx).terminal.as_ref().map(|t| t.model.all_text())
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn workspace_bucode_settings_override_vscode_and_user_settings() {
+    let dir = temp_dir("bucode-settings");
+    std::fs::write(dir.join("a.txt"), "hello world\n").unwrap();
+    std::fs::create_dir_all(dir.join(".bucode")).unwrap();
+    std::fs::create_dir_all(dir.join(".vscode")).unwrap();
+    std::fs::write(
+        dir.join(".vscode/settings.json"),
+        r#"{ "editor.wordWrap": "off", "editor.minimap.enabled": false }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join(".bucode/settings.json"),
+        r#"{ "editor.wordWrap": "on", "breadcrumbs.enabled": false, "workbench.colorTheme": "Dracula", "workbench.iconTheme": "Bucode Glyphs" }"#,
+    )
+    .unwrap();
+    let cfg = temp_config("bucode-settings-cfg");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        r#"{ "workbench.colorTheme": "Light Modern", "editor.wordWrap": "off", "editor.minimap.enabled": true }"#,
+    )
+    .unwrap();
+    let file = dir.join("a.txt");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.settings.word_wrap, ".bucode should override .vscode/user");
+            assert!(!wb.settings.breadcrumbs);
+            assert!(!wb.settings.minimap, ".vscode should override user");
+            assert_eq!(wb.settings.color_theme, "Dracula");
+            assert_eq!(wb.active_color_theme.id, "dracula");
+            assert_eq!(wb.active_icon_theme.id, "bucode-glyphs");
+        }
+        let raw = bucode::model::settings::raw_settings(&cfg, Some(&dir));
+        assert_eq!(raw["editor.wordWrap"], "on");
+        assert_eq!(raw["workbench.colorTheme"], "Dracula");
+        assert_eq!(
+            bucode::model::settings::workspace_settings_path(&dir),
+            dir.join(".bucode/settings.json")
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn settings_view_opens_from_bottom_gear_has_scope_search_and_toggles() {
+    let dir = temp_dir("settings-ui");
+    std::fs::write(dir.join("a.txt"), "hello\n").unwrap();
+    let file = dir.join("a.txt");
+    let cfg = temp_config("settings-ui");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        let ext_bounds = cx.element_bounds(w, "activity-Extensions").unwrap();
+        let settings_bounds = cx.element_bounds(w, "activity-Settings").unwrap();
+        assert!(
+            settings_bounds.origin.y > ext_bounds.origin.y + 60.0,
+            "settings gear should sit at the bottom of the activity bar: settings={settings_bounds:?} extensions={ext_bounds:?}"
+        );
+        cx.simulate_click(
+            w,
+            settings_bounds.origin.x + 20.0,
+            settings_bounds.origin.y + 20.0,
+        );
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.settings_open);
+            assert_eq!(wb.focus, bucode::workbench::FocusArea::Settings);
+        }
+        assert!(cx.element_bounds(w, "tab-settings").is_some());
+        assert!(cx.element_bounds(w, "settings-page").is_some());
+        assert!(cx.element_bounds(w, "settings-search").is_some());
+        assert!(cx.element_bounds(w, "settings-row-color-theme").is_some());
+        assert!(cx.element_bounds(w, "settings-row-word-wrap").is_some());
+
+        // Toggle word wrap in User scope.
+        let row = cx.element_bounds(w, "settings-row-word-wrap").unwrap();
+        cx.simulate_click(w, row.origin.x + 80.0, row.origin.y + 16.0);
+        cx.draw(w);
+        assert!(wb(&h, cx).settings.word_wrap);
+        let user_text = std::fs::read_to_string(cfg.join("User/settings.json")).unwrap();
+        assert!(user_text.contains("\"editor.wordWrap\": \"on\""), "{user_text}");
+
+        // Switch to Workspace scope and toggle minimap; writes .bucode/settings.json.
+        let scope = cx.element_bounds(w, "settings-scope-workspace").unwrap();
+        cx.simulate_click(w, scope.origin.x + 20.0, scope.origin.y + 10.0);
+        cx.draw(w);
+        assert_eq!(
+            wb(&h, cx).settings_scope,
+            bucode::workbench::SettingsScope::Workspace
+        );
+        let row = cx.element_bounds(w, "settings-row-minimap").unwrap();
+        cx.simulate_click(w, row.origin.x + 80.0, row.origin.y + 16.0);
+        cx.draw(w);
+        assert!(!wb(&h, cx).settings.minimap);
+        let ws_text =
+            std::fs::read_to_string(dir.join(".bucode/settings.json")).unwrap();
+        assert!(
+            ws_text.contains("\"editor.minimap.enabled\": false"),
+            "{ws_text}"
+        );
+
+        // Search filters the page; Ctrl+Backspace deletes a word in the search box.
+        let search = cx.element_bounds(w, "settings-search").unwrap();
+        cx.simulate_click(w, search.origin.x + 40.0, search.origin.y + 12.0);
+        cx.draw(w);
+        type_str(cx, w, "terminal shell");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).settings_query, "terminal shell");
+        assert!(cx.element_bounds(w, "settings-row-terminal-shell").is_some());
+        assert!(cx.element_bounds(w, "settings-row-color-theme").is_none());
+        cx.simulate_key_with(w, "", "BackSpace", true, false);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).settings_query, "terminal ");
+        // Close the Settings tab and return to the editor.
+        let close = cx.element_bounds(w, "tab-close-settings").unwrap();
+        cx.simulate_click(w, close.origin.x + 5.0, close.origin.y + 8.0);
+        cx.draw(w);
+        assert!(!wb(&h, cx).settings_open);
+        assert!(cx.element_bounds(w, "tab-0").is_some());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn palette_theme_hover_preview_and_ctrl_backspace() {
+    let dir = temp_dir("theme-preview");
+    std::fs::write(dir.join("a.rs"), "fn main() {}\n").unwrap();
+    let file = dir.join("a.rs");
+    let cfg = temp_config("theme-preview");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.simulate_key_with(w, "", "k", true, false);
+        cx.draw(w);
+        cx.simulate_key_with(w, "", "t", true, false);
+        cx.draw(w);
+        // Monokai is row 3 in the built-in list.
+        let row = cx
+            .element_bounds(w, "palette-item-3")
+            .expect("monokai row");
+        cx.simulate_mouse_move(w, row.origin.x + 80.0, row.origin.y + row.size.height / 2.0);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.active_color_theme.id, "dark-modern");
+            assert_eq!(
+                wb.preview_color_theme.as_ref().map(|t| t.id.as_str()),
+                Some("monokai")
+            );
+            assert!(wb.rendered_theme_css().contains("--bg: #272822;"));
+        }
+        // Moving off the row restores the active theme preview.
+        cx.simulate_mouse_move(w, 1000.0, 700.0);
+        cx.draw(w);
+        assert!(wb(&h, cx).preview_color_theme.is_none());
+        // Ctrl+Backspace deletes words in the palette query.
+        type_str(cx, w, "foo bar");
+        cx.draw(w);
+        cx.simulate_key_with(w, "", "BackSpace", true, false);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            if let Overlay::Palette(s) = &wb.overlay {
+                assert_eq!(s.query, "foo ");
+            } else {
+                panic!("palette closed");
+            }
+        }
+        cx.simulate_key_with(w, "", "BackSpace", true, false);
+        cx.draw(w);
+        if let Overlay::Palette(s) = &wb(&h, cx).overlay {
+            assert_eq!(s.query, "");
+        } else {
+            panic!("palette closed");
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn ctrl_shift_k_deletes_line_separately_from_ctrl_shift_p() {
+    let dir = temp_dir("delete-line");
+    let file = dir.join("lines.txt");
+    std::fs::write(&file, "one\ntwo\nthree\n").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(1, 0), false);
+        })
+        .unwrap();
+        cx.simulate_key_with(w, "", "k", true, true);
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "one\nthree\n");
+        assert_eq!(wb(&h, cx).docs[0].doc.cursor(), Position::new(1, 0));
+        // Ctrl+Shift+P still opens the command palette.
+        cx.simulate_key_with(w, "", "p", true, true);
+        cx.draw(w);
+        assert!(matches!(
+            &wb(&h, cx).overlay,
+            Overlay::Palette(s) if s.mode == PaletteMode::Command
+        ));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn search_is_live_with_case_whole_word_and_multiple_hits_per_line() {
+    let dir = temp_dir("search-live");
+    std::fs::write(dir.join("a.txt"), "Beta beta beta\nbetamax\n").unwrap();
+    let cfg = temp_config("search-live");
+    let timeout = std::time::Duration::from_secs(5);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&dir), &cfg);
+        let w = h.id;
+        cx.simulate_key_with(w, "", "f", true, true);
+        cx.draw(w);
+        type_str(cx, w, "beta");
+        cx.draw(w);
+        // Live search runs without pressing Enter and returns every hit.
+        let got = pump_until(cx, w, &h, timeout, |wb| {
+            wb.search_searched && !wb.search_running && wb.search_results.len() == 4
+        });
+        assert!(
+            got,
+            "live search results mismatch: {:?}",
+            wb(&h, cx).search_results
+        );
+        let hit0 = wb(&h, cx).search_results[0].clone();
+        assert_eq!((hit0.line, hit0.col), (0, 0));
+        let cols: Vec<usize> = wb(&h, cx)
+            .search_results
+            .iter()
+            .filter(|h| h.line == 0)
+            .map(|h| h.col)
+            .collect();
+        assert_eq!(cols, vec![0, 5, 10]);
+
+        // Case-sensitive: "beta" (lowercase) matches twice on line 0 plus betamax.
+        let case = cx.element_bounds(w, "search-case").unwrap();
+        cx.simulate_click(w, case.origin.x + 10.0, case.origin.y + 10.0);
+        cx.draw(w);
+        let got = pump_until(cx, w, &h, timeout, |wb| {
+            wb.search_searched && !wb.search_running && wb.search_results.len() == 3
+        });
+        assert!(got, "case sensitive search failed: {:?}", wb(&h, cx).search_results);
+
+        // Whole word: only the two standalone beta words remain.
+        let word = cx.element_bounds(w, "search-word").unwrap();
+        cx.simulate_click(w, word.origin.x + 10.0, word.origin.y + 10.0);
+        cx.draw(w);
+        let got = pump_until(cx, w, &h, timeout, |wb| {
+            wb.search_searched && !wb.search_running && wb.search_results.len() == 2
+        });
+        assert!(got, "whole word search failed: {:?}", wb(&h, cx).search_results);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn extensions_can_be_disabled_globally_and_per_workspace() {
+    let dir = temp_dir("ext-toggle-ws");
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "hello\n").unwrap();
+    let cfg = temp_config("ext-toggle");
+    let ext_dir = cfg.join("extensions").join("sample");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("package.json"),
+        r#"{
+            "name": "sample-ext",
+            "publisher": "acme",
+            "displayName": "Sample Extension",
+            "description": "Adds a sample command",
+            "version": "1.2.3",
+            "main": "./extension.js",
+            "activationEvents": ["onCommand:sample.hello"],
+            "contributes": { "commands": [{ "command": "sample.hello", "title": "Hello" }] }
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("extension.js"),
+        "const vscode=require('vscode'); exports.activate=function(){ vscode.commands.registerCommand('sample.hello',()=>{}); };",
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        let ready = pump_until(cx, w, &h, timeout, |wb| {
+            wb.exthost_ready
+                && wb.ext_commands.iter().any(|c| c.command == "sample.hello")
+        });
+        assert!(ready, "extension host not ready");
+        let b = cx.element_bounds(w, "activity-Extensions").unwrap();
+        cx.simulate_click(w, b.origin.x + 20.0, b.origin.y + 20.0);
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "ext-row-0").is_some());
+        // VS Code-like gear menu per row (not raw G/W buttons).
+        assert!(cx.element_bounds(w, "ext-global-0").is_none());
+        let gear = cx.element_bounds(w, "ext-manage-0").expect("ext gear");
+        cx.simulate_click(w, gear.origin.x + 8.0, gear.origin.y + 8.0);
+        cx.draw(w);
+        let disable = cx.element_bounds(w, "ext-menu-global-0").expect("disable item");
+        cx.simulate_click(w, disable.origin.x + 20.0, disable.origin.y + 8.0);
+        cx.draw(w);
+        let disabled = pump_until(cx, w, &h, timeout, |wb| {
+            wb.exthost_ready
+                && !wb.ext_commands.iter().any(|c| c.command == "sample.hello")
+                && wb.extension_state.is_globally_disabled("acme.sample-ext")
+        });
+        assert!(
+            disabled,
+            "global disable failed: state={:?} ext={:?} status={:?}",
+            wb(&h, cx).extension_state,
+            wb(&h, cx).extensions,
+            wb(&h, cx).status_message
+        );
+        assert!(wb(&h, cx).extensions.iter().any(|e| !e.enabled));
+        let global_state = std::fs::read_to_string(cfg.join("extensions.json")).unwrap();
+        assert!(global_state.contains("acme.sample-ext"), "{global_state}");
+
+        // Enable globally from the gear menu again.
+        for _ in 0..2 {
+            cx.run_pending();
+            cx.draw(w);
+        }
+        let gear = cx.element_bounds(w, "ext-manage-0").expect("ext gear");
+        cx.simulate_click(w, gear.origin.x + 8.0, gear.origin.y + 8.0);
+        cx.draw(w);
+        let enable = cx.element_bounds(w, "ext-menu-global-0").expect("enable item");
+        cx.simulate_click(w, enable.origin.x + 20.0, enable.origin.y + 8.0);
+        cx.draw(w);
+        let enabled_again = pump_until(cx, w, &h, timeout, |wb| {
+            wb.exthost_ready && wb.ext_commands.iter().any(|c| c.command == "sample.hello")
+        });
+        assert!(enabled_again, "global enable failed");
+        for _ in 0..3 {
+            cx.run_pending();
+            cx.draw(w);
+        }
+
+        // Disable for this workspace, then enable for workspace.
+        let gear = cx.element_bounds(w, "ext-manage-0").expect("ext gear");
+        cx.simulate_click(w, gear.origin.x + 8.0, gear.origin.y + 8.0);
+        cx.draw(w);
+        let ws_item = cx
+            .element_bounds(w, "ext-menu-workspace-0")
+            .expect("workspace toggle item");
+        cx.simulate_click(w, ws_item.origin.x + 20.0, ws_item.origin.y + 8.0);
+        cx.draw(w);
+        let ws_disabled = pump_until(cx, w, &h, timeout, |wb| {
+            wb.exthost_ready
+                && !wb.ext_commands.iter().any(|c| c.command == "sample.hello")
+                && wb.extension_state.is_disabled("acme.sample-ext")
+        });
+        assert!(ws_disabled, "workspace disable failed");
+        let ws_state =
+            std::fs::read_to_string(dir.join(".bucode/extensions.json")).unwrap();
+        assert!(ws_state.contains("acme.sample-ext"), "{ws_state}");
+        for _ in 0..3 {
+            cx.run_pending();
+            cx.draw(w);
+        }
+
+        let gear = cx.element_bounds(w, "ext-manage-0").expect("ext gear");
+        cx.simulate_click(w, gear.origin.x + 8.0, gear.origin.y + 8.0);
+        cx.draw(w);
+        let ws_item = cx
+            .element_bounds(w, "ext-menu-workspace-0")
+            .expect("workspace toggle item");
+        cx.simulate_click(w, ws_item.origin.x + 20.0, ws_item.origin.y + 8.0);
+        cx.draw(w);
+        let ws_enabled = pump_until(cx, w, &h, timeout, |wb| {
+            wb.exthost_ready && wb.ext_commands.iter().any(|c| c.command == "sample.hello")
+        });
+        assert!(ws_enabled, "workspace enable failed");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn source_control_more_menu_branch_stash_and_amend() {
+    if std::process::Command::new("git")
+        .arg("--version")
+        .output()
+        .map(|o| !o.status.success())
+        .unwrap_or(true)
+    {
+        return;
+    }
+    let dir = temp_dir("scm-vscode");
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    run(&["init", "-q"]);
+    run(&["config", "user.email", "test@example.com"]);
+    run(&["config", "user.name", "Test"]);
+    std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+    run(&["add", "a.txt"]);
+    run(&["commit", "-q", "-m", "initial"]);
+    let initial_branch = run(&["symbolic-ref", "--short", "HEAD"]).trim().to_string();
+    let cfg = temp_config("scm-vscode");
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&dir), &cfg);
+        let w = h.id;
+        let loaded = pump_until(cx, w, &h, timeout, |wb| {
+            wb.git_status.is_repo && wb.git_status.branch.is_some()
+        });
+        assert!(loaded);
+        cx.simulate_key_with(w, "", "g", true, true);
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "scm-input-box").is_some());
+        assert!(cx.element_bounds(w, "scm-commit").is_some());
+        assert!(cx.element_bounds(w, "scm-more").is_some());
+        // Toolbar is moved into a VS Code-like overflow menu.
+        assert!(cx.element_bounds(w, "scm-toolbar").is_none());
+
+        let more = cx.element_bounds(w, "scm-more").unwrap();
+        cx.simulate_click(w, more.origin.x + 8.0, more.origin.y + 8.0);
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "scm-fetch").is_some());
+        assert!(cx.element_bounds(w, "scm-pull").is_some());
+        assert!(cx.element_bounds(w, "scm-push").is_some());
+        let new_branch = cx.element_bounds(w, "scm-new-branch").unwrap();
+        cx.simulate_click(w, new_branch.origin.x + 30.0, new_branch.origin.y + 8.0);
+        cx.draw(w);
+        assert!(matches!(wb(&h, cx).overlay, Overlay::Input(_)));
+        type_str(cx, w, "feature");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let branched = pump_until(cx, w, &h, timeout, |wb| {
+            wb.git_status.branch.as_deref() == Some("feature")
+                && wb.git_branches.iter().any(|b| b == &initial_branch)
+        });
+        assert!(branched, "branch not created: {:?}", wb(&h, cx).git_status);
+
+        // Modify the file, stash and pop via the overflow menu.
+        std::fs::write(dir.join("a.txt"), "two\n").unwrap();
+        let refresh = cx.element_bounds(w, "scm-refresh").unwrap();
+        cx.simulate_click(w, refresh.origin.x + 8.0, refresh.origin.y + 8.0);
+        cx.draw(w);
+        let dirty = pump_until(cx, w, &h, timeout, |wb| wb.git_status.change_count() == 1);
+        assert!(dirty);
+        let more = cx.element_bounds(w, "scm-more").unwrap();
+        cx.simulate_click(w, more.origin.x + 8.0, more.origin.y + 8.0);
+        cx.draw(w);
+        let stash = cx.element_bounds(w, "scm-stash").unwrap();
+        cx.simulate_click(w, stash.origin.x + 20.0, stash.origin.y + 8.0);
+        cx.draw(w);
+        let stashed = pump_until(cx, w, &h, timeout, |wb| {
+            wb.git_status.change_count() == 0 && !wb.git_status.stashes.is_empty()
+        });
+        assert!(stashed, "stash failed: {:?}", wb(&h, cx).git_status);
+        let more = cx.element_bounds(w, "scm-more").unwrap();
+        cx.simulate_click(w, more.origin.x + 8.0, more.origin.y + 8.0);
+        cx.draw(w);
+        let pop = cx.element_bounds(w, "scm-stash-pop").unwrap();
+        cx.simulate_click(w, pop.origin.x + 20.0, pop.origin.y + 8.0);
+        cx.draw(w);
+        let popped = pump_until(cx, w, &h, timeout, |wb| {
+            wb.git_status.change_count() == 1 && wb.git_status.stashes.is_empty()
+        });
+        assert!(popped, "stash pop failed: {:?}", wb(&h, cx).git_status);
+
+        // Stage all from the section header, amend the commit.
+        let stage_all = cx.element_bounds(w, "scm-stage-all").expect("stage all");
+        cx.simulate_click(w, stage_all.origin.x + 20.0, stage_all.origin.y + 8.0);
+        cx.draw(w);
+        let staged = pump_until(cx, w, &h, timeout, |wb| wb.git_status.staged.len() == 1);
+        assert!(staged);
+        let amend = cx.element_bounds(w, "scm-amend").unwrap();
+        cx.simulate_click(w, amend.origin.x + 8.0, amend.origin.y + 10.0);
+        cx.draw(w);
+        assert!(wb(&h, cx).scm_amend);
+        let input = cx.element_bounds(w, "scm-input-box").unwrap();
+        cx.simulate_click(w, input.origin.x + 30.0, input.origin.y + 14.0);
+        cx.draw(w);
+        type_str(cx, w, "amended message");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let amended = pump_until(cx, w, &h, timeout, |wb| {
+            wb.git_status.change_count() == 0 && !wb.scm_amend
+        });
+        assert!(amended, "amend failed: {:?}", wb(&h, cx).status_message);
+        let log = run(&["log", "--format=%s", "-1"]);
+        assert_eq!(log.trim(), "amended message");
+        let branches = run(&["branch", "--format=%(refname:short)"]);
+        assert!(
+            branches.contains(&initial_branch) && branches.contains("feature"),
+            "{branches}"
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn terminal_ui_auto_starts_selection_copy_paste_and_context_menu() {
+    let dir = temp_dir("term-vscode-ui");
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "hello\n").unwrap();
+    let cfg = temp_config("term-vscode-ui");
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        // Open the panel on Output, then click the Terminal tab: it must start
+        // automatically (no "Start Terminal" button).
+        cx.simulate_key_with(w, "", "j", true, false);
+        cx.draw(w);
+        assert!(wb(&h, cx).panel_visible);
+        assert!(wb(&h, cx).terminal.is_none());
+        let tab = cx.element_bounds(w, "panel-tab-terminal").expect("terminal tab");
+        cx.simulate_click(w, tab.origin.x + 20.0, tab.origin.y + 12.0);
+        cx.draw(w);
+        assert!(wb(&h, cx).terminal.is_some(), "terminal should auto-start on focus");
+        assert!(
+            cx.element_bounds(w, "terminal-start").is_none(),
+            "Start Terminal button must be gone"
+        );
+        assert!(cx.element_bounds(w, "panel-terminal-new").is_some());
+        assert!(cx.element_bounds(w, "panel-terminal-clear").is_some());
+        assert!(cx.element_bounds(w, "panel-terminal-restart").is_some());
+
+        // Start a deterministic command in the auto-started terminal.
+        h.update(cx, |wb, _, cx| {
+            wb.start_terminal_command(
+                vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "printf 'HELLO_WORLD\\n'; IFS= read -r line; echo GOT:$line".into(),
+                ],
+                Some(dir.clone()),
+                cx,
+            );
+        })
+        .unwrap();
+        cx.draw(w);
+        let ready = pump_until(cx, w, &h, timeout, |wb| {
+            wb.terminal
+                .as_ref()
+                .is_some_and(|t| t.model.screen_text().contains("HELLO_WORLD"))
+        });
+        assert!(ready, "terminal command did not print HELLO_WORLD");
+
+        // Drag-select HELLO_WORLD in the terminal grid.
+        let bounds = cx.element_bounds(w, "terminal").expect("terminal bounds");
+        let char_w = (wb(&h, cx).char_w * 12.0 / 13.0).max(4.0);
+        let y = bounds.origin.y + 8.0;
+        cx.simulate_drag(
+            w,
+            (bounds.origin.x + 1.0, y),
+            (bounds.origin.x + 10.0 * char_w + 2.0, y),
+        );
+        cx.draw(w);
+        assert!(wb(&h, cx).terminal_selection_range().is_some());
+        let selected = wb(&h, cx).terminal_selected_text();
+        assert_eq!(selected.as_deref(), Some("HELLO_WORLD"));
+
+        // Right-click context menu has VS Code-style actions.
+        cx.simulate_button(w, bounds.origin.x + 80.0, bounds.origin.y + 30.0, MouseButton::Right);
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "terminal-menu").is_some());
+        let copy_item = cx.element_bounds(w, "terminal-menu-copy").expect("copy item");
+        cx.simulate_click(w, copy_item.origin.x + 20.0, copy_item.origin.y + 8.0);
+        cx.draw(w);
+
+        // Ctrl+C copied the selection instead of interrupting the shell.
+        cx.simulate_key_with(w, "", "c", true, false);
+        cx.draw(w);
+        assert_eq!(
+            wb(&h, cx).terminal.as_ref().and_then(|t| t.exited),
+            None,
+            "Ctrl+C with a selection must copy, not SIGINT"
+        );
+        // Ctrl+V pastes the selection; the shell reads it and echoes GOT:...
+        cx.simulate_key_with(w, "", "v", true, false);
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let pasted = pump_until(cx, w, &h, timeout, |wb| {
+            wb.terminal
+                .as_ref()
+                .is_some_and(|t| t.model.all_text().contains("GOT:HELLO_WORLD"))
+        });
+        assert!(
+            pasted,
+            "Ctrl+V paste failed; screen: {:?}",
+            wb(&h, cx).terminal.as_ref().map(|t| t.model.all_text())
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
 }

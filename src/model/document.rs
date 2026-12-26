@@ -146,15 +146,22 @@ pub struct TextDocument {
     changes: Vec<DocumentChange>,
 }
 
-pub fn normalize_newlines(text: &str) -> String {
-    if text.contains('\r') {
-        text.replace("\r\n", "\n").replace('\r', "\n")
+fn normalize_newlines_cow(text: &str) -> Cow<'_, str> {
+    if text.as_bytes().contains(&b'\r') {
+        Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
     } else {
-        text.to_string()
+        Cow::Borrowed(text)
     }
 }
 
+pub fn normalize_newlines(text: &str) -> String {
+    normalize_newlines_cow(text).into_owned()
+}
+
 pub fn byte_of_col(line: &str, col: usize) -> usize {
+    if line.is_ascii() {
+        return col.min(line.len());
+    }
     line.char_indices()
         .nth(col)
         .map(|(b, _)| b)
@@ -163,11 +170,17 @@ pub fn byte_of_col(line: &str, col: usize) -> usize {
 
 pub fn col_of_byte(line: &str, byte: usize) -> usize {
     let byte = byte.min(line.len());
+    if line.is_ascii() {
+        return byte;
+    }
     line[..byte].chars().count()
 }
 
 /// UTF-16 code units before character column `col` (LSP column units).
 pub fn utf16_col(line: &str, col: usize) -> u32 {
+    if line.is_ascii() {
+        return col.min(line.len()) as u32;
+    }
     line.chars().take(col).map(|c| c.len_utf16() as u32).sum()
 }
 
@@ -187,6 +200,9 @@ pub fn char_col_from_utf16(line: &str, utf16: u32) -> usize {
 
 /// Display column of a character column, expanding tabs to the next tab stop.
 pub fn display_col(line: &str, raw_col: usize) -> usize {
+    if line.is_ascii() && !line.as_bytes().contains(&b'\t') {
+        return raw_col.min(line.len());
+    }
     let mut disp = 0;
     for (i, ch) in line.chars().enumerate() {
         if i >= raw_col {
@@ -203,6 +219,9 @@ pub fn display_col(line: &str, raw_col: usize) -> usize {
 
 /// Nearest character column for a target display column.
 pub fn raw_col_for_display(line: &str, target_disp: usize) -> usize {
+    if line.is_ascii() && !line.as_bytes().contains(&b'\t') {
+        return target_disp.min(line.len());
+    }
     let mut disp = 0;
     for (i, ch) in line.chars().enumerate() {
         let w = if ch == '\t' {
@@ -225,8 +244,19 @@ pub fn raw_col_for_display(line: &str, target_disp: usize) -> usize {
 
 /// Expand tabs in `text` starting at display column `start_disp`.
 pub fn expand_tabs(text: &str, start_disp: usize) -> String {
-    if !text.contains('\t') {
-        return text.to_string();
+    expand_tabs_with_width(text, start_disp).0
+}
+
+/// Expand tabs and also return the display width of the result, avoiding a
+/// second pass over the expanded text in hot rendering loops.
+pub(crate) fn expand_tabs_with_width(text: &str, start_disp: usize) -> (String, usize) {
+    if memchr::memchr(b'\t', text.as_bytes()).is_none() {
+        let width = if text.is_ascii() {
+            text.len()
+        } else {
+            text.chars().count()
+        };
+        return (text.to_string(), start_disp + width);
     }
     let mut out = String::with_capacity(text.len());
     let mut disp = start_disp;
@@ -242,7 +272,7 @@ pub fn expand_tabs(text: &str, start_disp: usize) -> String {
             disp += 1;
         }
     }
-    out
+    (out, disp)
 }
 
 fn is_word_char(c: char) -> bool {
@@ -255,7 +285,7 @@ impl TextDocument {
     }
 
     pub fn from_text(path: Option<PathBuf>, text: &str) -> Self {
-        let text = normalize_newlines(text);
+        let text = normalize_newlines_cow(text);
         let rope = Rope::from_str(&text);
         let line_count = rope.line_count();
         let language = path
@@ -310,7 +340,7 @@ impl TextDocument {
             Ok(text) => text,
             Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
         };
-        let text = normalize_newlines(&text);
+        let text = normalize_newlines_cow(&text);
         self.rope = Rope::from_str(&text);
         self.undo.clear();
         self.redo.clear();
@@ -529,25 +559,36 @@ impl TextDocument {
             return out;
         }
         let needle = if case_sensitive {
-            query.to_string()
+            Cow::Borrowed(query)
         } else {
-            query.to_lowercase()
+            Cow::Owned(query.to_lowercase())
         };
+        let finder = memchr::memmem::Finder::new(needle.as_bytes());
         self.rope.for_each_line_while(|li, line| {
             let hay = if case_sensitive {
                 Cow::Borrowed(line)
             } else {
                 Cow::Owned(line.to_lowercase())
             };
+            let ascii = hay.is_ascii();
+            let hay_bytes = hay.as_bytes();
             let mut from = 0;
-            while from <= hay.len() {
-                let Some(rel) = hay[from..].find(&needle) else {
+            while from <= hay_bytes.len() {
+                let Some(rel) = finder.find(&hay_bytes[from..]) else {
                     break;
                 };
                 let bstart = from + rel;
                 let bend = bstart + needle.len();
-                let start_col = hay[..bstart].chars().count();
-                let end_col = hay[..bend].chars().count();
+                let start_col = if ascii {
+                    bstart
+                } else {
+                    hay[..bstart].chars().count()
+                };
+                let end_col = if ascii {
+                    bend
+                } else {
+                    hay[..bend].chars().count()
+                };
                 out.push(FindMatch {
                     start: Position::new(li, start_col),
                     end: Position::new(li, end_col),
@@ -577,6 +618,11 @@ impl TextDocument {
 
     pub fn highlight_line(&mut self, idx: usize) -> Vec<Token> {
         self.syntax.tokens_for(&self.rope, idx).to_vec()
+    }
+
+    /// Borrow the cached token slice for `idx` without cloning it.
+    pub fn highlight_line_ref(&mut self, idx: usize) -> &[Token] {
+        self.syntax.tokens_for(&self.rope, idx)
     }
 
     pub fn syntax_enabled(&self) -> bool {
@@ -829,7 +875,7 @@ impl TextDocument {
     // ---- editing ----------------------------------------------------------
 
     fn end_of_text(start: Position, text: &str) -> Position {
-        let newlines = text.matches('\n').count();
+        let newlines = memchr::memchr_iter(b'\n', text.as_bytes()).count();
         if newlines == 0 {
             Position::new(start.line, start.col + text.chars().count())
         } else {
@@ -851,6 +897,19 @@ impl TextDocument {
         let el = end.line.min(line_count.saturating_sub(1));
         let start_col = start.col.min(self.line_len(sl));
         let end_col = end.col.min(self.line_len(el));
+        self.replace_span_valid(
+            Position::new(sl, start_col),
+            Position::new(el, end_col),
+            text,
+        )
+    }
+
+    /// `replace_span` for positions that are already clamped and ordered.
+    fn replace_span_valid(&mut self, start: Position, end: Position, text: &str) -> String {
+        let sl = start.line;
+        let el = end.line;
+        let start_col = start.col;
+        let end_col = end.col;
         let s_off = self.rope.line_start(sl) + start_col;
         let e_off = self.rope.line_start(el) + end_col;
         let start_utf16 = {
@@ -866,8 +925,8 @@ impl TextDocument {
         self.version = self.version.wrapping_add(1);
         self.syntax.on_lines_changed(self.rope.line_count(), sl);
         self.changes.push(DocumentChange {
-            start: Position::new(sl, start_col),
-            end: Position::new(el, end_col),
+            start,
+            end,
             start_utf16,
             end_utf16,
             removed: old_text.clone(),
@@ -908,7 +967,7 @@ impl TextDocument {
         };
         let (start, end) = design;
         let before = self.selection;
-        let old_text = self.replace_span(start, end, text);
+        let old_text = self.replace_span_valid(start, end, text);
         let before_rev = self.revision;
         let after_rev = self.next_revision;
         self.next_revision = self.next_revision.wrapping_add(1);
@@ -978,7 +1037,7 @@ impl TextDocument {
     }
 
     pub fn insert_text(&mut self, text: &str) {
-        let text = normalize_newlines(text);
+        let text = normalize_newlines_cow(text);
         if text.is_empty() {
             return;
         }
@@ -1007,7 +1066,7 @@ impl TextDocument {
     /// Replace `[start, end)` with `text` as one undoable edit, leaving the
     /// cursor after the inserted text.
     pub fn apply_edit(&mut self, start: Position, end: Position, text: &str) {
-        let text = normalize_newlines(text);
+        let text = normalize_newlines_cow(text);
         let (start, end) = if start <= end {
             (start, end)
         } else {

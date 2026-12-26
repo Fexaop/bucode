@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="741" viewBox="0 0 860 741" role="img" aria-label="bucode vs rscode vs VS Code — matched run">
+<rect width="860" height="741" fill="#1d1d2b"/><rect x="0.5" y="0.5" width="859" height="740" fill="none" stroke="#303045"/>
+<text x="22" y="27" fill="#ececf5" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="15" font-weight="600">bucode vs rscode vs VS Code — matched run</text>
+<text x="22" y="46" fill="#9a9ab4" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">Median startup, memory, idle and process counts from the matched benchmark (2026-12-25)</text>
+<circle cx="726" cy="21" r="4.2" fill="#c9a227"/>
+<text x="738" y="25" fill="#d6d6e4" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="11">VS Code 1.150.0</text>
+<circle cx="604" cy="21" r="4.2" fill="#2fb392"/>
+<text x="616" y="25" fill="#d6d6e4" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="11">rscode 1.151.0.5</text>
+<circle cx="508" cy="21" r="4.2" fill="#8b7cf6"/>
+<text x="520" y="25" fill="#d6d6e4" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="11">bucode 0.2.0</text>
+<text x="22" y="79" fill="#c9c9da" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12.5">First window (s)</text>
+<line x1="168" y1="62" x2="168" y2="111" stroke="#3a3a52" stroke-width="1"/>
+<rect x="168" y="64" width="12.00" height="12" rx="3.00" fill="#8b7cf6"/>
+<text x="186.00" y="75" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">0.03</text>
+<rect x="168" y="79" width="413.64" height="12" rx="3.00" fill="#2fb392"/>
+<text x="587.64" y="90" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">0.63</text>
+<rect x="168" y="94" width="352.31" height="12" rx="3.00" fill="#c9a227"/>
+<text x="526.31" y="105" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">0.39</text>
+<text x="22" y="150" fill="#c9c9da" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12.5">Ready (s)</text>
+<line x1="22" y1="123" x2="838" y2="123" stroke="#2b2b3d" stroke-width="1"/>
+<line x1="168" y1="133" x2="168" y2="182" stroke="#3a3a52" stroke-width="1"/>
+<rect x="168" y="135" width="12.00" height="12" rx="3.00" fill="#8b7cf6"/>
+<text x="186.00" y="146" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">0.17</text>
+<rect x="168" y="150" width="243.39" height="12" rx="3.00" fill="#2fb392"/>
+<text x="417.39" y="161" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">1.10</text>
+<rect x="168" y="165" width="405.67" height="12" rx="3.00" fill="#c9a227"/>
+<text x="579.67" y="176" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">3.99</text>
+<text x="22" y="221" fill="#c9c9da" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12.5">CPU to ready (s)</text>
+<line x1="22" y1="194" x2="838" y2="194" stroke="#2b2b3d" stroke-width="1"/>
+<line x1="168" y1="204" x2="168" y2="253" stroke="#3a3a52" stroke-width="1"/>
+<rect x="168" y="206" width="12.00" height="12" rx="3.00" fill="#8b7cf6"/>
+<text x="186.00" y="217" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">0.23</text>
+<rect x="168" y="221" width="218.49" height="12" rx="3.00" fill="#2fb392"/>
+<text x="392.49" y="232" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">1.16</text>
+<rect x="168" y="236" width="435.57" height="12" rx="3.00" fill="#c9a227"/>
+<text x="609.57" y="247" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">6.50</text>
+<text x="22" y="292" fill="#c9c9da" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12.5">Quit (s)</text>
+<line x1="22" y1="265" x2="838" y2="265" stroke="#2b2b3d" stroke-width="1"/>
+<line x1="168" y1="275" x2="168" y2="324" stroke="#3a3a52" stroke-width="1"/>
+<rect x="168" y="277" width="12.00" height="12" rx="3.00" fill="#8b7cf6"/>
+<text x="186.00" y="288" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">0.06</text>
+<rect x="168" y="292" width="98.25" height="12" rx="3.00" fill="#2fb392"/>
+<text x="272.25" y="303" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">0.12</text>
+<rect x="168" y="307" width="363.72" height="12" rx="3.00" fill="#c9a227"/>
+<text x="537.72" y="318" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">1.01</text>
+<text x="22" y="363" fill="#c9c9da" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12.5">Idle CPU (%)</text>
+<line x1="22" y1="336" x2="838" y2="336" stroke="#2b2b3d" stroke-width="1"/>
+<line x1="168" y1="346" x2="168" y2="395" stroke="#3a3a52" stroke-width="1"/>
+<text x="172.00" y="359" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">0.0</text>
+<rect x="168" y="363" width="108.38" height="12" rx="3.00" fill="#2fb392"/>
+<text x="282.38" y="374" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">0.43</text>
+<rect x="168" y="378" width="12.00" height="12" rx="3.00" fill="#c9a227"/>
+<text x="186.00" y="389" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">0.2</text>
+<text x="22" y="434" fill="#c9c9da" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12.5">Peak RSS (MiB)</text>
+<line x1="22" y1="407" x2="838" y2="407" stroke="#2b2b3d" stroke-width="1"/>
+<line x1="168" y1="417" x2="168" y2="466" stroke="#3a3a52" stroke-width="1"/>
+<rect x="168" y="419" width="12.00" height="12" rx="3.00" fill="#8b7cf6"/>
+<text x="186.00" y="430" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">82</text>
+<rect x="168" y="434" width="182.25" height="12" rx="3.00" fill="#2fb392"/>
+<text x="356.25" y="445" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">317</text>
+<rect x="168" y="449" width="397.64" height="12" rx="3.00" fill="#c9a227"/>
+<text x="571.64" y="460" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">1,754</text>
+<text x="22" y="505" fill="#c9c9da" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12.5">PSS at idle (MiB)</text>
+<line x1="22" y1="478" x2="838" y2="478" stroke="#2b2b3d" stroke-width="1"/>
+<line x1="168" y1="488" x2="168" y2="537" stroke="#3a3a52" stroke-width="1"/>
+<rect x="168" y="490" width="12.00" height="12" rx="3.00" fill="#8b7cf6"/>
+<text x="186.00" y="501" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">63</text>
+<rect x="168" y="505" width="162.38" height="12" rx="3.00" fill="#2fb392"/>
+<text x="336.38" y="516" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">208</text>
+<rect x="168" y="520" width="308.90" height="12" rx="3.00" fill="#c9a227"/>
+<text x="482.90" y="531" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">666</text>
+<text x="22" y="576" fill="#c9c9da" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12.5">Processes</text>
+<line x1="22" y1="549" x2="838" y2="549" stroke="#2b2b3d" stroke-width="1"/>
+<line x1="168" y1="559" x2="168" y2="608" stroke="#3a3a52" stroke-width="1"/>
+<rect x="168" y="561" width="12.00" height="12" rx="3.00" fill="#8b7cf6"/>
+<text x="186.00" y="572" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">2</text>
+<rect x="168" y="576" width="12.00" height="12" rx="3.00" fill="#2fb392"/>
+<text x="186.00" y="587" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">2</text>
+<rect x="168" y="591" width="237.59" height="12" rx="3.00" fill="#c9a227"/>
+<text x="411.59" y="602" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">12</text>
+<text x="22" y="647" fill="#c9c9da" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12.5">watches</text>
+<line x1="22" y1="620" x2="838" y2="620" stroke="#2b2b3d" stroke-width="1"/>
+<line x1="168" y1="630" x2="168" y2="679" stroke="#3a3a52" stroke-width="1"/>
+<rect x="168" y="632" width="12.00" height="12" rx="3.00" fill="#8b7cf6"/>
+<text x="186.00" y="643" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">722</text>
+<rect x="168" y="647" width="12.52" height="12" rx="3.00" fill="#2fb392"/>
+<text x="186.52" y="658" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">725</text>
+<rect x="168" y="662" width="18.13" height="12" rx="3.00" fill="#c9a227"/>
+<text x="192.13" y="673" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">758</text>
+<text x="22" y="725" fill="#81819b" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10">Apple scale (log ratio): +10% = 2× bar length; bar = 12px · (1 + ln(v/min) / ln 1.1), same 12px baseline grid for every metric.</text>
+</svg>

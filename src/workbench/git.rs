@@ -15,7 +15,16 @@ pub(super) enum GitAction {
     Unstage(String),
     Discard { rel_path: String, untracked: bool },
     Commit(String),
+    AmendCommit(String),
     StageAll,
+    UnstageAll,
+    Fetch,
+    Pull,
+    Push,
+    Stash(String),
+    StashPop,
+    CreateBranch(String),
+    Checkout(String),
 }
 
 struct ActionResult {
@@ -47,10 +56,54 @@ impl GitAction {
                     clear_message: true,
                 })
             }
+            GitAction::AmendCommit(message) => {
+                git::amend_commit(root, &message).map(|message| ActionResult {
+                    message,
+                    clear_message: true,
+                })
+            }
             GitAction::StageAll => git::stage_all(root).map(|message| ActionResult {
                 message,
                 clear_message: false,
             }),
+            GitAction::UnstageAll => git::unstage_all(root).map(|message| ActionResult {
+                message,
+                clear_message: false,
+            }),
+            GitAction::Fetch => git::fetch(root).map(|message| ActionResult {
+                message,
+                clear_message: false,
+            }),
+            GitAction::Pull => git::pull(root).map(|message| ActionResult {
+                message,
+                clear_message: false,
+            }),
+            GitAction::Push => git::push(root).map(|message| ActionResult {
+                message,
+                clear_message: false,
+            }),
+            GitAction::Stash(message) => git::stash_push(root, &message).map(|message| {
+                ActionResult {
+                    message,
+                    clear_message: true,
+                }
+            }),
+            GitAction::StashPop => git::stash_pop(root).map(|message| ActionResult {
+                message,
+                clear_message: false,
+            }),
+            GitAction::CreateBranch(name) => {
+                git::create_branch(root, &name).map(|message| ActionResult {
+                    message,
+                    clear_message: false,
+                })
+            }
+            GitAction::Checkout(name) => {
+                git::checkout_branch(root, &name).map(|message| ActionResult {
+                    message,
+                    clear_message: false,
+                })
+            }
         }
     }
 }
@@ -79,11 +132,26 @@ impl Workbench {
             .name("bucode-git".into())
             .spawn(move || {
                 let status = git::query_status(&root);
+                let branches = if status.is_repo {
+                    git::branches(&root)
+                } else {
+                    Vec::new()
+                };
                 sender.send(move |app| {
                     weak.update(app, |wb, cx| {
                         if generation == wb.git_generation {
                             if status.branch.is_some() {
                                 wb.workspace.git_branch = status.branch.clone();
+                            }
+                            if status.is_repo {
+                                wb.git_branches = branches;
+                                if let Some(branch) = status.branch.clone() {
+                                    if !wb.git_branches.contains(&branch) {
+                                        wb.git_branches.insert(0, branch);
+                                    }
+                                }
+                            } else {
+                                wb.git_branches.clear();
                             }
                             wb.git_status = status;
                         }
@@ -111,6 +179,7 @@ impl Workbench {
                                 wb.push_output(format!("git: {}", res.message));
                                 if res.clear_message {
                                     wb.scm_message.clear();
+                                    wb.scm_amend = false;
                                 }
                             }
                             Err(e) => {
@@ -139,13 +208,22 @@ impl Workbench {
             }
             "Return" | "KP_Enter" => {
                 let msg = self.scm_message.trim().to_string();
-                if !msg.is_empty() {
+                let amend = self.scm_amend;
+                if !msg.is_empty() || amend {
                     self.focus = FocusArea::Explorer;
-                    self.run_git_action(GitAction::Commit(msg), cx);
+                    if amend {
+                        self.run_git_action(GitAction::AmendCommit(msg), cx);
+                    } else {
+                        self.run_git_action(GitAction::Commit(msg), cx);
+                    }
                 }
             }
             "BackSpace" => {
-                self.scm_message.pop();
+                if mods.control || mods.alt {
+                    super::delete_word_backward(&mut self.scm_message);
+                } else {
+                    self.scm_message.pop();
+                }
             }
             "space" if !mods.control && !mods.alt => {
                 self.scm_message.push(' ');
@@ -221,8 +299,24 @@ impl Workbench {
         body = body.child(
             div()
                 .class("scm-header")
-                .child(img().src("assets/icons/git.svg").css("width", "14px").css("height", "14px"))
-                .child(span().class("scm-branch").child(branch_text))
+                .child(
+                    img()
+                        .src("assets/icons/git.svg")
+                        .css("width", "14px")
+                        .css("height", "14px"),
+                )
+                .child(
+                    div()
+                        .id("scm-branch")
+                        .class("scm-branch")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.refresh_git(cx);
+                            this.scm_more_open = false;
+                            this.open_palette(super::PaletteMode::Branches);
+                            cx.notify();
+                        }))
+                        .child(branch_text),
+                )
                 .child(
                     div()
                         .id("scm-refresh")
@@ -236,8 +330,70 @@ impl Workbench {
                             }),
                         )
                         .child("↻"),
+                )
+                .child(
+                    div()
+                        .id("scm-more")
+                        .class(if self.scm_more_open {
+                            "scm-refresh active"
+                        } else {
+                            "scm-refresh"
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.scm_more_open = !this.scm_more_open;
+                            cx.notify();
+                        }))
+                        .child("⋯"),
                 ),
         );
+        if self.scm_more_open {
+            let item = |id: &'static str, label: &'static str| {
+                div()
+                    .id(id)
+                    .class("scm-more-item")
+                    .child(label.to_string())
+            };
+            let mut menu = div().class("scm-more-menu");
+            menu = menu
+                .child(item("scm-fetch", "Fetch").on_click(cx.listener(|this, _, _, cx| {
+                    this.scm_more_open = false;
+                    this.run_git_action(GitAction::Fetch, cx);
+                    cx.notify();
+                })))
+                .child(item("scm-pull", "Pull").on_click(cx.listener(|this, _, _, cx| {
+                    this.scm_more_open = false;
+                    this.run_git_action(GitAction::Pull, cx);
+                    cx.notify();
+                })))
+                .child(item("scm-push", "Push").on_click(cx.listener(|this, _, _, cx| {
+                    this.scm_more_open = false;
+                    this.run_git_action(GitAction::Push, cx);
+                    cx.notify();
+                })))
+                .child(item("scm-stash", "Stash Changes").on_click(cx.listener(|this, _, _, cx| {
+                    this.scm_more_open = false;
+                    let msg = this.scm_message.trim().to_string();
+                    this.run_git_action(GitAction::Stash(msg), cx);
+                    cx.notify();
+                })))
+                .child(item("scm-stash-pop", "Pop Stash").on_click(cx.listener(|this, _, _, cx| {
+                    this.scm_more_open = false;
+                    this.run_git_action(GitAction::StashPop, cx);
+                    cx.notify();
+                })))
+                .child(item("scm-new-branch", "Create Branch...").on_click(cx.listener(|this, _, _, cx| {
+                    this.scm_more_open = false;
+                    this.overlay = Overlay::Input(super::InputState {
+                        title: "Create Branch".to_string(),
+                        value: String::new(),
+                        purpose: super::InputPurpose::NewBranch,
+                    });
+                    this.focus = FocusArea::Input;
+                    cx.notify();
+                })));
+            body = body.child(menu);
+        }
 
         // Commit message input.
         let focused = self.focus == FocusArea::ScmInput;
@@ -251,8 +407,15 @@ impl Workbench {
         } else {
             "scm-input"
         });
+        let placeholder = format!(
+            "Message (Ctrl+Enter to commit on '{}')",
+            self.git_status
+                .branch
+                .clone()
+                .unwrap_or_else(|| "HEAD".to_string())
+        );
         if self.scm_message.is_empty() {
-            input = input.child("Message (Enter to commit)");
+            input = input.child(placeholder);
         } else {
             input = input.child(self.scm_message.clone());
         }
@@ -273,12 +436,13 @@ impl Workbench {
                 )
                 .child(input),
         );
-        let can_commit = !self.scm_message.trim().is_empty();
+        let can_commit = !self.scm_message.trim().is_empty() || self.scm_amend;
         let commit_class = if can_commit {
             "btn scm-commit"
         } else {
             "btn scm-commit disabled"
         };
+        let amend = self.scm_amend;
         body = body.child(
             div()
                 .class("scm-commit-row")
@@ -288,44 +452,55 @@ impl Workbench {
                         .class(commit_class)
                         .on_click(cx.listener(|this, _, _, cx| {
                             let msg = this.scm_message.trim().to_string();
-                            if !msg.is_empty() {
+                            let amend = this.scm_amend;
+                            if !msg.is_empty() || amend {
                                 this.focus = FocusArea::Explorer;
-                                this.run_git_action(GitAction::Commit(msg), cx);
+                                if amend {
+                                    this.run_git_action(GitAction::AmendCommit(msg), cx);
+                                } else {
+                                    this.run_git_action(GitAction::Commit(msg), cx);
+                                }
                             }
                             cx.notify();
                         }))
-                        .child("✓ Commit"),
+                        .child(if amend { "✓ Amend" } else { "Commit" }),
                 )
                 .child(
                     div()
-                        .id("scm-stage-all")
-                        .class("btn secondary scm-stage-all")
+                        .id("scm-amend")
+                        .class(if amend {
+                            "btn secondary scm-amend active"
+                        } else {
+                            "btn secondary scm-amend"
+                        })
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.run_git_action(GitAction::StageAll, cx);
+                            this.scm_amend = !this.scm_amend;
                             cx.notify();
                         }))
-                        .child("Stage All"),
+                        .child("▾"),
                 ),
         );
 
         let staged = self.git_status.staged.clone();
+        let conflicts = self.git_status.conflicts.clone();
         let mut changes = self.git_status.unstaged.clone();
-        changes.extend(self.git_status.conflicts.clone());
-        if staged.is_empty() && changes.is_empty() {
+        if staged.is_empty() && changes.is_empty() && conflicts.is_empty() {
             body = body.child(
                 div()
                     .class("sidebar-empty")
                     .child("No changes in the working tree."),
             );
-            return body;
-        }
-        if !staged.is_empty() {
-            body = body.child(self.render_git_section("Staged Changes", &staged, true, cx));
-        }
-        if !changes.is_empty() {
-            let mut changes = changes;
-            changes.sort_by(|a, b| a.path.cmp(&b.path));
-            body = body.child(self.render_git_section("Changes", &changes, false, cx));
+        } else {
+            if !conflicts.is_empty() {
+                body = body.child(self.render_git_section("Merge Changes", &conflicts, false, cx));
+            }
+            if !staged.is_empty() {
+                body = body.child(self.render_git_section("Staged Changes", &staged, true, cx));
+            }
+            if !changes.is_empty() {
+                changes.sort_by(|a, b| a.path.cmp(&b.path));
+                body = body.child(self.render_git_section("Changes", &changes, false, cx));
+            }
         }
         body
     }
@@ -338,10 +513,30 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Div {
         let mut section = div().class("scm-section");
+        let action = if staged {
+            div()
+                .id("scm-unstage-all")
+                .class("scm-section-action")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.run_git_action(GitAction::UnstageAll, cx);
+                    cx.notify();
+                }))
+                .child("Unstage All")
+        } else {
+            div()
+                .id(if title == "Changes" { "scm-stage-all" } else { "scm-stage-merge" })
+                .class("scm-section-action")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.run_git_action(GitAction::StageAll, cx);
+                    cx.notify();
+                }))
+                .child("Stage All")
+        };
         section = section.child(
             div()
-                .class("section-header")
-                .child(format!("{} ({})", title.to_uppercase(), changes.len())),
+                .class("section-header scm-section-header")
+                .child(format!("{} ({})", title.to_uppercase(), changes.len()))
+                .child(action),
         );
         for (i, change) in changes.iter().enumerate() {
             let path = change.path.clone();
@@ -356,6 +551,9 @@ impl Workbench {
             } else {
                 format!("scm-change-{i}")
             };
+            let status_label = if status == '?' { 'U' } else { status };
+            let lang = crate::model::syntax::Language::from_path(Path::new(&path));
+            let icon = self.file_icon_for(lang, Some(Path::new(&path)), &name);
             let mut row = div()
                 .id(row_id)
                 .class("scm-row")
@@ -366,11 +564,7 @@ impl Workbench {
                         cx.notify();
                     }),
                 )
-                .child(
-                    span()
-                        .class(format!("scm-status st-{}", status.to_ascii_lowercase()))
-                        .child(status.to_string()),
-                )
+                .child(icon)
                 .child(span().class("scm-name").child(name));
             if !dir.is_empty() {
                 row = row.child(span().class("scm-dir").child(dir));
@@ -431,6 +625,19 @@ impl Workbench {
                             }),
                         )
                         .child("↺"),
+                );
+                // Status letter moves to the far right in VS Code's SCM rows.
+                row = row.child(
+                    span()
+                        .class(format!("scm-status right st-{}", status_label.to_ascii_lowercase()))
+                        .child(status_label.to_string()),
+                );
+            }
+            if staged {
+                row = row.child(
+                    span()
+                        .class(format!("scm-status right st-{}", status_label.to_ascii_lowercase()))
+                        .child(status_label.to_string()),
                 );
             }
             section = section.child(row);

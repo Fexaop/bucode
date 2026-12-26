@@ -13,6 +13,8 @@
 'use strict';
 
 const nodePath = require('node:path');
+const nodeFs = require('node:fs');
+const nodeFsPromises = require('node:fs/promises');
 
 function standaloneBridge() {
   return {
@@ -34,6 +36,24 @@ function standaloneBridge() {
     },
     getDocument() {
       return undefined;
+    },
+    getDocuments() {
+      return [];
+    },
+    getExtensions() {
+      return [];
+    },
+    isExtensionActive() {
+      return false;
+    },
+    activateExtension() {
+      return Promise.reject(new Error('extension host bridge is not installed'));
+    },
+    updateSetting() {
+      return false;
+    },
+    showDocument() {
+      return false;
     },
     registerCommand() {},
     unregisterCommand() {},
@@ -351,6 +371,18 @@ class MarkdownString {
   appendCodeblock(code, language) {
     this.value += `\n\`\`\`${language || ''}\n${code || ''}\n\`\`\`\n`;
     return this;
+  }
+}
+
+class Diagnostic {
+  constructor(range, message, severity) {
+    this.range = asRange(range);
+    this.message = String(message === undefined || message === null ? '' : message);
+    this.severity = typeof severity === 'number' ? severity : 0;
+    this.source = undefined;
+    this.code = undefined;
+    this.relatedInformation = undefined;
+    this.tags = undefined;
   }
 }
 
@@ -913,9 +945,11 @@ function getConfiguration(section) {
         workspaceFolderValue: undefined,
       };
     },
-    update(key, _value, _configurationTarget) {
+    update(key, value, configurationTarget) {
       if (bridge.updateSetting) {
-        bridge.updateSetting(fullKey(key), _value);
+        bridge.updateSetting(fullKey(key), value, configurationTarget);
+      } else {
+        bridge.send({ type: 'settingUpdate', key: fullKey(key), value, target: configurationTarget });
       }
       return Promise.resolve();
     },
@@ -931,6 +965,64 @@ function pathOfUriOrPath(value) {
   if (value && value.uri && typeof value.uri.fsPath === 'string') return value.uri.fsPath;
   if (value && typeof value.path === 'string') return value.path;
   return undefined;
+}
+
+const LANGUAGE_BY_EXT = {
+  rs: 'rust', py: 'python', pyw: 'python', js: 'javascript', mjs: 'javascript', cjs: 'javascript',
+  jsx: 'javascript', ts: 'typescript', tsx: 'typescript', json: 'json', jsonc: 'jsonc',
+  toml: 'toml', yaml: 'yaml', yml: 'yaml', md: 'markdown', markdown: 'markdown', mdx: 'markdown',
+  c: 'c', h: 'c', cpp: 'cpp', cc: 'cpp', cxx: 'cpp', hpp: 'cpp', hh: 'cpp', go: 'go',
+  java: 'java', html: 'html', htm: 'html', css: 'css', scss: 'scss', less: 'less',
+  sh: 'shellscript', bash: 'shellscript', zsh: 'shellscript', fish: 'shellscript',
+  rb: 'ruby', php: 'php', sql: 'sql', lua: 'lua', cs: 'csharp', swift: 'swift',
+  xml: 'xml', svg: 'xml', txt: 'plaintext', log: 'plaintext', lock: 'plaintext',
+};
+
+function languageIdForPath(path) {
+  const ext = nodePath.extname(String(path || '')).slice(1).toLowerCase();
+  return LANGUAGE_BY_EXT[ext] || 'plaintext';
+}
+
+function globToRegExp(pattern) {
+  let text = String(pattern || '**/*').replace(/\\/g, '/').replace(/^\.?\//, '');
+  let out = '^';
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '*') {
+      if (text[i + 1] === '*') {
+        i++;
+        if (text[i + 1] === '/') {
+          i++;
+          out += '(?:.*/)?';
+        } else {
+          out += '.*';
+        }
+      } else {
+        out += '[^/]*';
+      }
+    } else if (ch === '?') {
+      out += '[^/]';
+    } else if (ch === '{') {
+      const close = text.indexOf('}', i + 1);
+      if (close > i) {
+        const options = text.slice(i + 1, close).split(',').map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+        out += `(?:${options.join('|')})`;
+        i = close;
+      } else {
+        out += '\\{';
+      }
+    } else if ('+.^$()|[]'.includes(ch)) {
+      out += `\\${ch}`;
+    } else {
+      out += ch;
+    }
+  }
+  out += '$';
+  try {
+    return new RegExp(out, 'i');
+  } catch (_err) {
+    return /^.*$/;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -949,7 +1041,30 @@ const commands = {
     });
   },
   executeCommand(command, ...args) {
-    return Promise.resolve().then(() => bridge.executeCommand(String(command), args));
+    const id = String(command);
+    const pathArg = (value) => pathOfUriOrPath(value);
+    if (id === 'vscode.open' || id === 'vscode.openWith' || id === 'vscode.openWith.default') {
+      const target = pathArg(args[0]);
+      if (target && bridge.showDocument) bridge.showDocument(target);
+      return Promise.resolve();
+    }
+    if (id === 'vscode.diff' || id === 'vscode.changes') {
+      const target = pathArg(args[0]) || pathArg(args[1]);
+      if (target && bridge.showDocument) bridge.showDocument(target);
+      return Promise.resolve();
+    }
+    if (
+      id === 'setContext' ||
+      id.startsWith('workbench.action.') ||
+      id.startsWith('vscode.') ||
+      id.startsWith('editor.action.')
+    ) {
+      // Built-in VS Code commands extensions commonly invoke; ignore when we
+      // do not have a dedicated implementation instead of reporting the
+      // command as missing.
+      return Promise.resolve(undefined);
+    }
+    return Promise.resolve().then(() => bridge.executeCommand(id, args));
   },
   getCommands(_filterInternal) {
     return Promise.resolve(bridge.getCommands ? bridge.getCommands() : []);
@@ -1106,7 +1221,10 @@ const workspace = {
     return undefined;
   },
   get textDocuments() {
-    return [];
+    const snapshots = bridge.getDocuments ? bridge.getDocuments() : [];
+    return (snapshots || [])
+      .map((snapshot) => documentFromSnapshot(snapshot))
+      .filter(Boolean);
   },
   getConfiguration,
   openTextDocument(uriOrPathOrOptions) {
@@ -1125,10 +1243,17 @@ const workspace = {
       }
       path = pathOfUriOrPath(uriOrPathOrOptions);
     }
-    const snapshot = path && bridge.getDocument ? bridge.getDocument(path) : undefined;
-    if (snapshot) return Promise.resolve(documentFromSnapshot(snapshot) || new TextDocument(snapshot));
     if (!path) return Promise.reject(new Error('cannot open document: no path'));
-    return Promise.resolve(documentFromSnapshot({ path, languageId, text: '', version: 1 }) || new TextDocument({ path, languageId, text: '', version: 1 }));
+    const snapshot = bridge.getDocument ? bridge.getDocument(path) : undefined;
+    if (snapshot) return Promise.resolve(documentFromSnapshot(snapshot) || new TextDocument(snapshot));
+    languageId = languageIdForPath(path);
+    try {
+      const text = nodeFs.readFileSync(path, 'utf8');
+      const diskSnapshot = { path, languageId, text, version: 1 };
+      return Promise.resolve(documentFromSnapshot(diskSnapshot) || new TextDocument(diskSnapshot));
+    } catch (_err) {
+      return Promise.resolve(documentFromSnapshot({ path, languageId, text: '', version: 1 }) || new TextDocument({ path, languageId, text: '', version: 1 }));
+    }
   },
   applyEdit(edit, _token) {
     if (!edit || typeof edit.entries !== 'function') return Promise.resolve(false);
@@ -1169,8 +1294,134 @@ const workspace = {
     if (p !== root && !p.startsWith(root.endsWith(nodePath.sep) ? root : root + nodePath.sep)) return undefined;
     return { uri: Uri.file(root), name: nodePath.basename(root), index: 0 };
   },
-  findFiles(_include, _exclude, _maxResults, _token) {
-    return Promise.resolve([]);
+  findFiles(include, exclude, maxResults, _token) {
+    return new Promise((resolve) => {
+      const root = bridge.getWorkspaceRoot ? bridge.getWorkspaceRoot() : null;
+      if (!root) return resolve([]);
+      const includes = (Array.isArray(include) ? include : [include || '**/*']).map(globToRegExp);
+      let excludes = [];
+      if (exclude && typeof exclude === 'object' && !Array.isArray(exclude)) {
+        excludes = Object.entries(exclude)
+          .filter(([, enabled]) => Boolean(enabled))
+          .map(([glob]) => globToRegExp(glob));
+      } else if (exclude) {
+        excludes = (Array.isArray(exclude) ? exclude : [exclude]).map(globToRegExp);
+      }
+      const limit = typeof maxResults === 'number' && maxResults > 0 ? maxResults : 10000;
+      const out = [];
+      const walk = (dir) => {
+        if (out.length >= limit) return;
+        let entries;
+        try {
+          entries = nodeFs.readdirSync(dir, { withFileTypes: true });
+        } catch (_err) {
+          return;
+        }
+        entries.sort((a, b) => String(a.name).localeCompare(String(b.name)));
+        for (const entry of entries) {
+          if (out.length >= limit) return;
+          if (entry.name === 'node_modules' || entry.name === '.git') continue;
+          const full = nodePath.join(dir, entry.name);
+          const rel = nodePath.relative(root, full).split(nodePath.sep).join('/');
+          if (excludes.some((re) => re.test(rel))) continue;
+          if (entry.isDirectory()) {
+            walk(full);
+          } else if (entry.isFile() || entry.isSymbolicLink()) {
+            if (includes.some((re) => re.test(rel) || re.test(entry.name))) {
+              out.push(Uri.file(full));
+            }
+          }
+        }
+      };
+      walk(root);
+      resolve(out.slice(0, limit));
+    });
+  },
+  fs: {
+    async readFile(uri) {
+      const path = pathOfUriOrPath(uri);
+      if (!path) throw new Error('fs.readFile requires a file URI');
+      return new Uint8Array(await nodeFsPromises.readFile(path));
+    },
+    async writeFile(uri, content) {
+      const path = pathOfUriOrPath(uri);
+      if (!path) throw new Error('fs.writeFile requires a file URI');
+      await nodeFsPromises.mkdir(nodePath.dirname(path), { recursive: true });
+      await nodeFsPromises.writeFile(path, Buffer.from(content));
+    },
+    async appendFile(uri, content) {
+      const path = pathOfUriOrPath(uri);
+      if (!path) throw new Error('fs.appendFile requires a file URI');
+      await nodeFsPromises.mkdir(nodePath.dirname(path), { recursive: true });
+      await nodeFsPromises.appendFile(path, Buffer.from(content));
+    },
+    async stat(uri) {
+      const path = pathOfUriOrPath(uri);
+      if (!path) throw new Error('fs.stat requires a file URI');
+      const stat = await nodeFsPromises.stat(path);
+      return {
+        type: stat.isDirectory() ? FileType.Directory : stat.isFile() ? FileType.File : FileType.Unknown,
+        ctime: stat.ctimeMs,
+        mtime: stat.mtimeMs,
+        size: stat.size,
+      };
+    },
+    async readDirectory(uri) {
+      const path = pathOfUriOrPath(uri);
+      if (!path) throw new Error('fs.readDirectory requires a directory URI');
+      const entries = await nodeFsPromises.readdir(path, { withFileTypes: true });
+      return entries
+        .map((entry) => {
+          let type = entry.isDirectory() ? FileType.Directory : entry.isFile() ? FileType.File : FileType.Unknown;
+          if (entry.isSymbolicLink()) type |= FileType.SymbolicLink;
+          return [entry.name, type];
+        })
+        .sort((a, b) => String(a[0]).localeCompare(String(b[0])));
+    },
+    async createDirectory(uri) {
+      const path = pathOfUriOrPath(uri);
+      if (!path) throw new Error('fs.createDirectory requires a directory URI');
+      await nodeFsPromises.mkdir(path, { recursive: true });
+    },
+    async delete(uri, options) {
+      const path = pathOfUriOrPath(uri);
+      if (!path) throw new Error('fs.delete requires a file URI');
+      await nodeFsPromises.rm(path, { recursive: Boolean(options && options.recursive), force: true });
+    },
+    async rename(source, target, options) {
+      const from = pathOfUriOrPath(source);
+      const to = pathOfUriOrPath(target);
+      if (!from || !to) throw new Error('fs.rename requires file URIs');
+      if (!(options && options.overwrite)) {
+        try {
+          await nodeFsPromises.access(to);
+          throw new Error(`file already exists: ${to}`);
+        } catch (err) {
+          if (err && err.code !== 'ENOENT') throw err;
+        }
+      } else {
+        await nodeFsPromises.rm(to, { recursive: true, force: true });
+      }
+      await nodeFsPromises.mkdir(nodePath.dirname(to), { recursive: true });
+      await nodeFsPromises.rename(from, to);
+    },
+    async copy(source, target, options) {
+      const from = pathOfUriOrPath(source);
+      const to = pathOfUriOrPath(target);
+      if (!from || !to) throw new Error('fs.copy requires file URIs');
+      if (!(options && options.overwrite)) {
+        try {
+          await nodeFsPromises.access(to);
+          throw new Error(`file already exists: ${to}`);
+        } catch (err) {
+          if (err && err.code !== 'ENOENT') throw err;
+        }
+      } else {
+        await nodeFsPromises.rm(to, { recursive: true, force: true });
+      }
+      await nodeFsPromises.mkdir(nodePath.dirname(to), { recursive: true });
+      await nodeFsPromises.cp(from, to, { recursive: true });
+    },
   },
   createFileSystemWatcher(_globPattern) {
     return {
@@ -1200,18 +1451,60 @@ const workspace = {
   onDidChangeWorkspaceFolders: new EventEmitter().event,
 };
 
+function emitDiagnostics(uri, diagnostics) {
+  const path = pathOfUriOrPath(uri);
+  if (!path) return;
+  const list = (Array.isArray(diagnostics) ? diagnostics : []).map((diag) => {
+    const range = diag && diag.range ? diag.range : {};
+    const start = range.start || {};
+    const end = range.end || {};
+    let code;
+    if (diag && diag.code !== undefined && diag.code !== null) {
+      if (typeof diag.code === 'object' && diag.code.value !== undefined) {
+        code = String(diag.code.value);
+      } else {
+        code = String(diag.code);
+      }
+    }
+    return {
+      start: { line: Number(start.line) || 0, character: Number(start.character) || 0 },
+      end: { line: Number(end.line) || 0, character: Number(end.character) || 0 },
+      severity: diag && typeof diag.severity === 'number' ? diag.severity : 0,
+      message: diag && diag.message !== undefined ? String(diag.message) : '',
+      source: diag && diag.source !== undefined ? String(diag.source) : undefined,
+      code,
+    };
+  });
+  bridge.send({ type: 'diagnostics', path, diagnostics: list });
+}
+
 function diagnosticCollection(name) {
   const map = new Map();
+  const paths = new Map();
   const keyOf = (uri) => (uri && typeof uri.toString === 'function' ? uri.toString() : String(uri));
+  const remember = (uri) => {
+    const key = keyOf(uri);
+    const path = pathOfUriOrPath(uri);
+    if (path) paths.set(key, path);
+    return key;
+  };
   return {
     name,
     set(uriOrEntries, diagnostics) {
       if (Array.isArray(uriOrEntries)) {
         for (const pair of uriOrEntries) {
-          if (pair && pair[0] !== undefined) map.set(keyOf(pair[0]), pair[1] || []);
+          if (pair && pair[0] !== undefined) {
+            const key = remember(pair[0]);
+            const list = pair[1] || [];
+            map.set(key, list);
+            emitDiagnostics(pair[0], list);
+          }
         }
       } else if (uriOrEntries !== undefined) {
-        map.set(keyOf(uriOrEntries), diagnostics || []);
+        const key = remember(uriOrEntries);
+        const list = diagnostics || [];
+        map.set(key, list);
+        emitDiagnostics(uriOrEntries, list);
       }
     },
     get(uri) {
@@ -1221,9 +1514,16 @@ function diagnosticCollection(name) {
       return map.has(keyOf(uri));
     },
     delete(uri) {
-      map.delete(keyOf(uri));
+      const key = keyOf(uri);
+      map.delete(key);
+      const path = paths.get(key);
+      if (path) bridge.send({ type: 'diagnostics', path, diagnostics: [] });
     },
     clear() {
+      for (const [key] of Array.from(map)) {
+        const path = paths.get(key);
+        if (path) bridge.send({ type: 'diagnostics', path, diagnostics: [] });
+      }
       map.clear();
     },
     forEach(callback, thisArg) {
@@ -1232,7 +1532,7 @@ function diagnosticCollection(name) {
       }
     },
     dispose() {
-      map.clear();
+      this.clear();
     },
   };
 }
@@ -1271,17 +1571,39 @@ const languages = {
     return 100;
   },
   getLanguages() {
-    return Promise.resolve(['plaintext']);
+    return Promise.resolve(Array.from(new Set(Object.values(LANGUAGE_BY_EXT))));
   },
   onDidChangeDiagnostics: new EventEmitter().event,
 };
 
+function extensionFromMetadata(meta) {
+  if (!meta) return undefined;
+  const id = String(meta.id || '');
+  return {
+    id,
+    extensionPath: meta.path,
+    extensionUri: Uri.file(meta.path),
+    packageJSON: meta.packageJSON || {},
+    get isActive() {
+      return bridge.isExtensionActive ? Boolean(bridge.isExtensionActive(id)) : Boolean(meta.active);
+    },
+    activate() {
+      return bridge.activateExtension ? bridge.activateExtension(id) : Promise.resolve(undefined);
+    },
+    exports: meta.exports,
+  };
+}
+
 const extensions = {
   getExtension(_id) {
-    return undefined;
+    if (_id === undefined || _id === null) return undefined;
+    const wanted = String(_id).toLowerCase();
+    const all = bridge.getExtensions ? bridge.getExtensions() : [];
+    return extensionFromMetadata(all.find((ext) => String(ext.id).toLowerCase() === wanted));
   },
   get all() {
-    return [];
+    const all = bridge.getExtensions ? bridge.getExtensions() : [];
+    return all.map(extensionFromMetadata).filter(Boolean);
   },
   onDidChange: onDidChangeExtensionsEmitter.event,
 };
@@ -1358,6 +1680,7 @@ const api = {
   TextEditor,
   TextEditorEdit,
   MarkdownString,
+  Diagnostic,
   CancellationError,
   CancellationTokenSource,
   StatusBarAlignment,

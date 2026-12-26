@@ -61,11 +61,19 @@ pub struct ExtensionHostOptions {
     /// Explicit extensions directory. When `None`, the host scans
     /// [`ExtensionHost::default_extensions_dirs`] for the workspace root.
     pub extensions_dir: Option<PathBuf>,
+    /// Additional extension directories to scan in order (after
+    /// `extensions_dir`, or together with the defaults when it is `None`).
+    /// Used to pick up VS Code-compatible extension folders directly.
+    pub extensions_dirs: Vec<PathBuf>,
     /// Workspace root exposed to extensions (`workspace.rootPath`,
     /// `workspace.workspaceFolders`) and used as the host's working directory.
     pub workspace_root: Option<PathBuf>,
     /// Initial settings snapshot served by `workspace.getConfiguration`.
     pub settings: Value,
+    /// Extension ids disabled globally or for this workspace. Disabled
+    /// extensions are still listed, but commands/themes are not loaded and
+    /// they are never activated.
+    pub disabled_extensions: Vec<String>,
     /// Bun executable (default `bun`). Missing executables fail `start` with a
     /// clear error instead of panicking.
     pub bun: Option<String>,
@@ -77,8 +85,10 @@ impl Default for ExtensionHostOptions {
     fn default() -> Self {
         Self {
             extensions_dir: None,
+            extensions_dirs: Vec::new(),
             workspace_root: None,
             settings: Value::Object(serde_json::Map::new()),
+            disabled_extensions: Vec::new(),
             bun: None,
             cache_dir: None,
         }
@@ -91,6 +101,11 @@ impl ExtensionHostOptions {
         self
     }
 
+    pub fn with_extensions_dirs(mut self, dirs: impl IntoIterator<Item = PathBuf>) -> Self {
+        self.extensions_dirs = dirs.into_iter().collect();
+        self
+    }
+
     pub fn with_workspace_root(mut self, root: impl Into<PathBuf>) -> Self {
         self.workspace_root = Some(root.into());
         self
@@ -98,6 +113,11 @@ impl ExtensionHostOptions {
 
     pub fn with_settings(mut self, settings: Value) -> Self {
         self.settings = settings;
+        self
+    }
+
+    pub fn with_disabled_extensions(mut self, ids: impl IntoIterator<Item = String>) -> Self {
+        self.disabled_extensions = ids.into_iter().collect();
         self
     }
 
@@ -116,11 +136,64 @@ pub struct ExtensionInfo {
     #[serde(default)]
     pub name: String,
     #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub publisher: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub icon: Option<PathBuf>,
+    #[serde(default)]
     pub version: String,
     #[serde(default)]
     pub path: PathBuf,
     #[serde(default)]
     pub main: String,
+    /// `contributes.themes` entries (resolved to absolute file paths).
+    #[serde(default)]
+    pub themes: Vec<ThemeContribution>,
+    /// `contributes.iconThemes` entries (resolved to absolute file paths).
+    #[serde(default)]
+    pub icon_themes: Vec<IconThemeContribution>,
+    /// Whether the extension is enabled (false when disabled globally or in
+    /// this workspace). Disabled extensions are listed but never activated.
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+}
+
+fn default_enabled() -> bool {
+    true
+}
+
+/// One color theme declared in an extension's `contributes.themes`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThemeContribution {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub path: PathBuf,
+    #[serde(default)]
+    pub extension: Option<String>,
+    /// VS Code `uiTheme` hint (`vs-dark`, `vs`, `vs-light`, `hc-black`).
+    #[serde(default)]
+    pub ui_theme: Option<String>,
+}
+
+/// One icon theme declared in an extension's `contributes.iconThemes`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IconThemeContribution {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub path: PathBuf,
+    #[serde(default)]
+    pub extension: Option<String>,
 }
 
 /// One command declared in an extension's `contributes.commands`.
@@ -201,6 +274,26 @@ pub struct ExtEdit {
     pub text: String,
 }
 
+/// One diagnostic published by an extension `DiagnosticCollection`
+/// (`languages.createDiagnosticCollection`). Severity is the VS Code enum
+/// (0 error, 1 warning, 2 information, 3 hint).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtDiagnostic {
+    #[serde(default)]
+    pub start: ExtPosition,
+    #[serde(default)]
+    pub end: ExtPosition,
+    #[serde(default)]
+    pub severity: u8,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub code: Option<String>,
+}
+
 /// Messages sent from Rust to the Bun extension host.
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "type")]
@@ -278,8 +371,54 @@ pub enum ExtHostEvent {
     },
     /// Output channel text (also used for extension `console.*` output).
     Output { channel: String, text: String },
+    /// Diagnostics published for a file through a `DiagnosticCollection`.
+    /// An empty list clears the file's extension diagnostics.
+    Diagnostics {
+        path: PathBuf,
+        diagnostics: Vec<ExtDiagnostic>,
+    },
+    /// `workspace.getConfiguration(...).update(key, value)` request.
+    /// `target`: 1 global (user), 2 workspace, 3 workspace folder.
+    SettingUpdate {
+        key: String,
+        value: Value,
+        target: Option<u8>,
+    },
+    /// The extension asked to open a document (`vscode.open`, `vscode.openWith`).
+    OpenDocument { path: PathBuf },
     /// The Bun process exited (stdout closed and the child was reaped).
     Exited { code: Option<i32> },
+}
+
+/// Standard VS Code extension directories on Linux/macOS, including
+/// `VSCODE_EXTENSIONS` when set. Extensions contributed as plain VS Code
+/// folders (`package.json` with `contributes.commands/themes/iconThemes`) can
+/// therefore be used directly without repackaging.
+pub fn vscode_extensions_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(extra) = std::env::var("VSCODE_EXTENSIONS") {
+        for part in extra.split(':') {
+            let part = part.trim();
+            if !part.is_empty() {
+                dirs.push(PathBuf::from(part));
+            }
+        }
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    if let Some(home) = home {
+        for rel in [
+            ".vscode/extensions",
+            ".vscode-insiders/extensions",
+            ".vscode-oss/extensions",
+            ".vscode-server/extensions",
+        ] {
+            let dir = home.join(rel);
+            if !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+    }
+    dirs
 }
 
 /// Cloneable handle to a running extension host. All clones share one Bun
@@ -319,12 +458,15 @@ impl Drop for HostInner {
 impl ExtensionHost {
     /// Default extensions directories scanned when
     /// [`ExtensionHostOptions::extensions_dir`] is `None`: the per-user
-    /// `<config>/extensions` directory followed by
-    /// `<workspace>/.bucode/extensions` (when a workspace root is given).
+    /// `<config>/extensions` directory, `<workspace>/.bucode/extensions`,
+    /// and standard VS Code extension directories (so installed VS Code
+    /// extensions/themes can be used directly).
     pub fn default_extensions_dirs(workspace_root: Option<&Path>) -> Vec<PathBuf> {
         let mut dirs = vec![crate::model::settings::config_dir().join("extensions")];
         if let Some(root) = workspace_root {
             dirs.push(root.join(".bucode").join("extensions"));
+            dirs.push(root.join(".vscode").join("extensions"));
+            dirs.extend(vscode_extensions_dirs());
         }
         dirs
     }
@@ -341,9 +483,24 @@ impl ExtensionHost {
             .workspace_root
             .as_deref()
             .map(|root| absolutize(root, None));
-        let extensions_dirs: Vec<PathBuf> = match &options.extensions_dir {
-            Some(dir) => vec![absolutize(dir, workspace_root.as_deref())],
-            None => Self::default_extensions_dirs(workspace_root.as_deref())
+        let extensions_dirs: Vec<PathBuf> = match (&options.extensions_dir, options.extensions_dirs.is_empty()) {
+            (Some(dir), true) => vec![absolutize(dir, workspace_root.as_deref())],
+            (Some(dir), false) => {
+                let mut dirs = vec![absolutize(dir, workspace_root.as_deref())];
+                dirs.extend(
+                    options
+                        .extensions_dirs
+                        .iter()
+                        .map(|d| absolutize(d, workspace_root.as_deref())),
+                );
+                dirs
+            }
+            (None, false) => options
+                .extensions_dirs
+                .iter()
+                .map(|d| absolutize(d, workspace_root.as_deref()))
+                .collect(),
+            (None, true) => Self::default_extensions_dirs(workspace_root.as_deref())
                 .into_iter()
                 .map(|dir| absolutize(&dir, workspace_root.as_deref()))
                 .collect(),
@@ -480,6 +637,7 @@ impl ExtensionHost {
                 .as_ref()
                 .map(|root| root.to_string_lossy().into_owned()),
             "settings": options.settings,
+            "disabledExtensions": options.disabled_extensions,
         });
         host.send_raw(&init);
 
@@ -887,6 +1045,30 @@ struct RawOutput {
     text: String,
 }
 
+#[derive(Deserialize)]
+struct RawDiagnostics {
+    #[serde(default)]
+    path: PathBuf,
+    #[serde(default)]
+    diagnostics: Vec<ExtDiagnostic>,
+}
+
+#[derive(Deserialize)]
+struct RawSettingUpdate {
+    #[serde(default)]
+    key: String,
+    #[serde(default)]
+    value: Value,
+    #[serde(default)]
+    target: Option<u8>,
+}
+
+#[derive(Deserialize)]
+struct RawOpenDocument {
+    #[serde(default)]
+    path: PathBuf,
+}
+
 fn default_output_channel() -> String {
     "Extension Host".to_string()
 }
@@ -956,6 +1138,28 @@ fn parse_event(value: Value) -> Result<Option<ExtHostEvent>, String> {
                 channel: raw.channel,
                 text: raw.text,
             }
+        }
+        "diagnostics" => {
+            let raw: RawDiagnostics =
+                serde_json::from_value(value).map_err(|e| format!("bad diagnostics event: {e}"))?;
+            ExtHostEvent::Diagnostics {
+                path: raw.path,
+                diagnostics: raw.diagnostics,
+            }
+        }
+        "settingUpdate" => {
+            let raw: RawSettingUpdate =
+                serde_json::from_value(value).map_err(|e| format!("bad settingUpdate event: {e}"))?;
+            ExtHostEvent::SettingUpdate {
+                key: raw.key,
+                value: raw.value,
+                target: raw.target,
+            }
+        }
+        "openDocument" => {
+            let raw: RawOpenDocument =
+                serde_json::from_value(value).map_err(|e| format!("bad openDocument event: {e}"))?;
+            ExtHostEvent::OpenDocument { path: raw.path }
         }
         _ => return Ok(None),
     };

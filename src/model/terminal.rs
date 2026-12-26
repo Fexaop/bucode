@@ -76,7 +76,11 @@ pub struct TerminalModel {
     underline: bool,
     inverse: bool,
     csi: String,
-    csi_private: bool,
+    csi_prefix: Option<char>,
+    osc: String,
+    responses: Vec<u8>,
+    /// DECSET 2004 bracketed-paste mode.
+    pub bracketed_paste: bool,
     state: State,
     pending_utf8: Vec<u8>,
 }
@@ -100,10 +104,19 @@ impl TerminalModel {
             underline: false,
             inverse: false,
             csi: String::new(),
-            csi_private: false,
+            csi_prefix: None,
+            osc: String::new(),
+            responses: Vec::new(),
+            bracketed_paste: false,
             state: State::Normal,
             pending_utf8: Vec::new(),
         }
+    }
+
+    /// Bytes that must be written back to the PTY (terminal query replies:
+    /// device attributes, cursor position, window size, color queries).
+    pub fn take_responses(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.responses)
     }
 
     pub fn rows(&self) -> usize {
@@ -138,6 +151,23 @@ impl TerminalModel {
         }
         self.cursor_row = 0;
         self.cursor_col = 0;
+    }
+
+    /// Clear the screen and scrollback (`Clear Terminal`).
+    pub fn clear_all(&mut self) {
+        self.clear();
+        self.scrollback.clear();
+    }
+
+    /// Row `idx` of the combined scrollback + screen buffer.
+    pub fn row_at(&self, idx: usize) -> Option<&[Cell]> {
+        if idx < self.scrollback.len() {
+            self.scrollback.get(idx).map(Vec::as_slice)
+        } else {
+            self.screen
+                .get(idx - self.scrollback.len())
+                .map(Vec::as_slice)
+        }
     }
 
     pub fn resize(&mut self, rows: usize, cols: usize) {
@@ -206,9 +236,11 @@ impl TerminalModel {
                         i += 1;
                         continue;
                     }
-                    // Multi-byte UTF-8.
+                    // Multi-byte UTF-8. Decode from the full remaining slice so
+                    // consecutive multi-byte chars (fish/powerline prompts) are
+                    // not mistaken for an incomplete sequence.
                     let remaining = &data[i..];
-                    match std::str::from_utf8(&remaining[..remaining.len().min(4)]) {
+                    match std::str::from_utf8(remaining) {
                         Ok(s) => {
                             if let Some(ch) = s.chars().next() {
                                 self.put_char(ch);
@@ -218,12 +250,23 @@ impl TerminalModel {
                             }
                         }
                         Err(err) => {
-                            if err.error_len().is_none() {
+                            let valid = err.valid_up_to();
+                            if valid > 0 {
+                                if let Ok(s) = std::str::from_utf8(&remaining[..valid]) {
+                                    if let Some(ch) = s.chars().next() {
+                                        self.put_char(ch);
+                                        i += ch.len_utf8();
+                                        continue;
+                                    }
+                                }
+                                i += 1;
+                            } else if err.error_len().is_none() {
                                 // Incomplete sequence at the end of this chunk.
                                 self.pending_utf8 = remaining.to_vec();
                                 break;
+                            } else {
+                                i += 1;
                             }
-                            i += err.valid_up_to().max(1);
                         }
                     }
                 }
@@ -233,9 +276,10 @@ impl TerminalModel {
                         b'[' => {
                             self.state = State::Csi;
                             self.csi.clear();
-                            self.csi_private = false;
+                            self.csi_prefix = None;
                         }
                         b']' => {
+                            self.osc.clear();
                             self.state = State::Osc { esc: false };
                         }
                         b'(' | b')' | b'*' | b'+' => {
@@ -271,8 +315,12 @@ impl TerminalModel {
                 }
                 State::Osc { mut esc } => {
                     if b == 0x07 || (esc && b == b'\\') {
+                        self.finish_osc();
                         self.state = State::Normal;
                     } else {
+                        if !esc && b != 0x1b && self.osc.len() < 256 {
+                            self.osc.push(b as char);
+                        }
                         esc = b == 0x1b;
                         self.state = State::Osc { esc };
                     }
@@ -284,7 +332,7 @@ impl TerminalModel {
                         self.state = State::Normal;
                     } else if b == b'?' || b == b'>' || b == b'!' || b == b'<' {
                         if self.csi.is_empty() {
-                            self.csi_private = true;
+                            self.csi_prefix = Some(b as char);
                         }
                     } else if b.is_ascii_digit() || b == b';' || b == b':' || b == b' ' {
                         if self.csi.len() < 64 {
@@ -297,6 +345,25 @@ impl TerminalModel {
                 }
             }
         }
+    }
+
+    /// Answer terminal queries (OSC 10/11/12 color queries) so interactive
+    /// shells such as fish do not stall waiting for a reply.
+    fn finish_osc(&mut self) {
+        let query = self.osc.as_str();
+        for code in ["10", "11", "12"] {
+            if query == format!("{code};?") || query.starts_with(&format!("{code};?;")) {
+                let color = match code {
+                    "10" => "rgb:cccc/cccc/cccc",
+                    "12" => "rgb:aeae/afaf/adad",
+                    _ => "rgb:1f1f/1f1f/1f1f",
+                };
+                self.responses
+                    .extend_from_slice(format!("\x1b]{code};{color}\x1b\\").as_bytes());
+                break;
+            }
+        }
+        self.osc.clear();
     }
 
     fn control(&mut self, b: u8) {
@@ -416,7 +483,8 @@ impl TerminalModel {
     }
 
     fn execute_csi(&mut self, final_byte: char) {
-        let private = self.csi_private;
+        let prefix = self.csi_prefix;
+        let private = prefix.is_some();
         let raw = self.csi.clone();
         let nums: Vec<i64> = raw
             .split(';')
@@ -507,7 +575,44 @@ impl TerminalModel {
                 self.cursor_row = self.saved_cursor.0.min(self.rows - 1);
                 self.cursor_col = self.saved_cursor.1.min(self.cols - 1);
             }
-            'h' | 'l' | 'r' | 'n' => {}
+            'c' => match prefix {
+                // Primary device attributes (DA1) — fish and other shells query
+                // this during startup and block for up to 10 s without a reply.
+                None => self
+                    .responses
+                    .extend_from_slice(b"\x1b[?62;1;2;6;9;15;18;21;22c"),
+                Some('>') => self.responses.extend_from_slice(b"\x1b[>0;0;0c"),
+                _ => {}
+            },
+            'n' => match (prefix, nums.first().copied().unwrap_or(0)) {
+                (None, 5) => self.responses.extend_from_slice(b"\x1b[0n"),
+                (None, 6) => {
+                    let reply = format!("\x1b[{};{}R", self.cursor_row + 1, self.cursor_col + 1);
+                    self.responses.extend_from_slice(reply.as_bytes());
+                }
+                (Some('?'), 6) => {
+                    let reply = format!("\x1b[?{};{}R", self.cursor_row + 1, self.cursor_col + 1);
+                    self.responses.extend_from_slice(reply.as_bytes());
+                }
+                _ => {}
+            },
+            't' => match nums.first().copied().unwrap_or(0) {
+                18 => {
+                    let reply = format!("\x1b[8;{};{}t", self.rows, self.cols);
+                    self.responses.extend_from_slice(reply.as_bytes());
+                }
+                14 => {
+                    let reply = format!("\x1b[4;{};{}t", self.rows * 16, self.cols * 8);
+                    self.responses.extend_from_slice(reply.as_bytes());
+                }
+                _ => {}
+            },
+            'h' | 'l' if prefix == Some('?') => {
+                if raw.split(';').any(|part| part.trim() == "2004") {
+                    self.bracketed_paste = final_byte == 'h';
+                }
+            }
+            'h' | 'l' | 'r' => {}
             _ => {}
         }
     }
@@ -637,6 +742,29 @@ mod tests {
                     .to_string()
             })
             .collect()
+    }
+
+    #[test]
+    fn answers_terminal_queries_and_consecutive_utf8() {
+        let mut t = TerminalModel::new(10, 80);
+        t.feed(b"\x1b]11;?\x1b\\\x1b[6n\x1b[0c");
+        let replies = String::from_utf8(t.take_responses()).unwrap();
+        assert!(replies.starts_with("\x1b]11;rgb:"), "{replies:?}");
+        assert!(replies.contains(";1R"), "{replies:?}");
+        assert!(replies.contains("\x1b[?62;"), "{replies:?}");
+        t.feed(b"\x1b[5n\x1b[>c\x1b[18t\x1b[?2004h");
+        let replies = String::from_utf8(t.take_responses()).unwrap();
+        assert!(replies.contains("\x1b[0n"), "{replies:?}");
+        assert!(replies.contains("\x1b[>0;0;0c"), "{replies:?}");
+        assert!(replies.contains("\x1b[8;10;80t"), "{replies:?}");
+        assert!(t.bracketed_paste);
+        t.feed(b"\x1b[?2004l");
+        assert!(!t.bracketed_paste);
+        // Consecutive multi-byte UTF-8 chars in one chunk (powerline/fish prompt).
+        t.feed("┌──(user)─[]─[$ ]\r\n└──$ ".as_bytes());
+        let text = t.all_text();
+        assert!(text.contains("┌──(user)"), "{text:?}");
+        assert!(text.contains("└──$"), "{text:?}");
     }
 
     #[test]

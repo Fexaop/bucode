@@ -11,7 +11,7 @@ use crate::model::terminal::{Cell, TermColor, TerminalModel};
 use crate::services::pty::{TerminalCallback, TerminalEvent, TerminalSession, TerminalSpec};
 
 use super::{
-    FONT_SIZE, FocusArea, PANEL_H, PanelTab, TERM_FONT, TERM_LINE_H, TerminalView, Workbench,
+    FONT_SIZE, FocusArea, PanelTab, TERM_FONT, TERM_LINE_H, TerminalView, Workbench,
 };
 
 const PANEL_HEADER_H: f32 = 30.0;
@@ -88,7 +88,7 @@ impl Workbench {
     }
 
     fn terminal_rows_hint(&self) -> u16 {
-        (((PANEL_H - PANEL_HEADER_H - 12.0) / TERM_LINE_H).floor() as i64).clamp(4, 200) as u16
+        (((self.panel_h - PANEL_HEADER_H - 12.0) / TERM_LINE_H).floor() as i64).clamp(4, 200) as u16
     }
 
     fn terminal_cols_hint(&self) -> u16 {
@@ -128,6 +128,10 @@ impl Workbench {
                     generation,
                     exited: None,
                     scroll_back: 0,
+                    selection_anchor: None,
+                    selection_head: None,
+                    selecting: false,
+                    menu_pos: None,
                 });
             }
             Err(e) => {
@@ -140,6 +144,10 @@ impl Workbench {
                     generation,
                     exited: Some(-1),
                     scroll_back: 0,
+                    selection_anchor: None,
+                    selection_head: None,
+                    selecting: false,
+                    menu_pos: None,
                 });
             }
         }
@@ -155,6 +163,12 @@ impl Workbench {
         match event {
             TerminalEvent::Output(bytes) => {
                 view.model.feed(&bytes);
+                let replies = view.model.take_responses();
+                if !replies.is_empty() {
+                    if let Some(session) = &view.session {
+                        session.write(&replies);
+                    }
+                }
                 let max = view.model.scrollback_len();
                 view.scroll_back = view.scroll_back.min(max);
             }
@@ -165,34 +179,232 @@ impl Workbench {
         }
     }
 
+    pub fn terminal_selection_range(&self) -> Option<((usize, usize), (usize, usize))> {
+        let view = self.terminal.as_ref()?;
+        let a = view.selection_anchor?;
+        let b = view.selection_head?;
+        if a == b {
+            return None;
+        }
+        if a <= b {
+            Some((a, b))
+        } else {
+            Some((b, a))
+        }
+    }
+
+    pub fn terminal_selected_text(&self) -> Option<String> {
+        let view = self.terminal.as_ref()?;
+        let ((sr, sc), (er, ec)) = self.terminal_selection_range()?;
+        let mut lines = Vec::new();
+        for row_idx in sr..=er {
+            let Some(row) = view.model.row_at(row_idx) else {
+                continue;
+            };
+            let start_col = if row_idx == sr { sc } else { 0 };
+            let end_col = if row_idx == er {
+                ec.min(row.len().saturating_sub(1))
+            } else {
+                row.len().saturating_sub(1)
+            };
+            if start_col > end_col || start_col >= row.len() {
+                lines.push(String::new());
+                continue;
+            }
+            let end_col = end_col.min(row.len().saturating_sub(1));
+            let text: String = row[start_col..=end_col]
+                .iter()
+                .map(|c| c.ch)
+                .collect();
+            lines.push(text.trim_end().to_string());
+        }
+        let result = lines.join("\n");
+        if result.trim().is_empty() {
+            None
+        } else {
+            Some(result)
+        }
+    }
+
+    fn terminal_copy_selection(&mut self, window: &mut Window) -> bool {
+        let Some(text) = self.terminal_selected_text() else {
+            return false;
+        };
+        window.write_clipboard(&text);
+        self.status_message = Some("Copied terminal selection".into());
+        true
+    }
+
+    fn terminal_paste_clipboard(&mut self, window: &mut Window) -> bool {
+        let Some(text) = window.read_clipboard() else {
+            return false;
+        };
+        let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
+        if let Some(view) = self.terminal.as_mut() {
+            if let Some(session) = &view.session {
+                if view.model.bracketed_paste {
+                    session.write(b"\x1b[200~");
+                    session.write(normalized.as_bytes());
+                    session.write(b"\x1b[201~");
+                } else {
+                    session.write(normalized.as_bytes());
+                }
+                view.scroll_back = 0;
+                view.selection_anchor = None;
+                view.selection_head = None;
+                view.menu_pos = None;
+                return true;
+            }
+        }
+        false
+    }
+
+    fn terminal_select_all(&mut self) {
+        if let Some(view) = self.terminal.as_mut() {
+            let total = view.model.scrollback_len() + view.model.rows();
+            if total > 0 {
+                view.selection_anchor = Some((0, 0));
+                view.selection_head =
+                    Some((total - 1, view.cols.saturating_sub(1).min(view.model.cols().saturating_sub(1))));
+                view.scroll_back = 0;
+            }
+            view.menu_pos = None;
+        }
+    }
+
+    fn terminal_clear(&mut self) {
+        if let Some(view) = self.terminal.as_mut() {
+            view.model.clear_all();
+            view.scroll_back = 0;
+            view.selection_anchor = None;
+            view.selection_head = None;
+            view.menu_pos = None;
+        }
+    }
+
+    fn terminal_kill(&mut self) {
+        if let Some(view) = self.terminal.as_mut() {
+            if let Some(session) = view.session.take() {
+                session.kill();
+            }
+            view.exited = Some(0);
+            view.selection_anchor = None;
+            view.selection_head = None;
+            view.menu_pos = None;
+        }
+    }
+
     // ---- terminal input -----------------------------------------------------
 
     pub(super) fn terminal_key(
         &mut self,
         e: &KeyDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let key = e.keystroke.key.as_str();
+        let lower = key.to_ascii_lowercase();
         let mods = e.keystroke.modifiers.clone();
+
+        // VS Code terminal clipboard interactions:
+        // - Ctrl+C copies when there is a selection, otherwise sends SIGINT.
+        // - Ctrl+Shift+C / Ctrl+Insert copy the selection when present.
+        // - Ctrl+V / Ctrl+Shift+V / Shift+Insert paste.
+        let copy_shortcut = (mods.control && mods.shift && lower == "c")
+            || (mods.control && key == "Insert");
+        if copy_shortcut {
+            if self.terminal_copy_selection(window) {
+                cx.notify();
+            }
+            return;
+        }
+        let plain_ctrl_c = mods.control && !mods.alt && !mods.shift && lower == "c";
+        if plain_ctrl_c && self.terminal_copy_selection(window) {
+            cx.notify();
+            return;
+        }
+        let paste_shortcut = (mods.control && !mods.alt && lower == "v")
+            || (mods.control && mods.shift && lower == "v")
+            || (mods.shift && lower == "insert");
+        if paste_shortcut {
+            self.terminal_paste_clipboard(window);
+            cx.notify();
+            return;
+        }
+
+        if let Some(view) = self.terminal.as_mut() {
+            view.selection_anchor = None;
+            view.selection_head = None;
+            view.menu_pos = None;
+        }
+        let modified_arrow = mods.control || mods.alt || mods.shift;
+        let param = 1
+            + if mods.shift { 1 } else { 0 }
+            + if mods.alt { 2 } else { 0 }
+            + if mods.control { 4 } else { 0 };
+        let csi = |letter: &str| -> Vec<u8> {
+            if modified_arrow {
+                format!("\x1b[1;{param}{letter}").into_bytes()
+            } else {
+                format!("\x1b[{letter}").into_bytes()
+            }
+        };
+        let tilde = |code: &str| -> Vec<u8> {
+            if modified_arrow {
+                format!("\x1b[{code};{param}~").into_bytes()
+            } else {
+                format!("\x1b[{code}~").into_bytes()
+            }
+        };
+
         let bytes: Option<Vec<u8>> = match key {
             "Return" | "KP_Enter" => Some(b"\r".to_vec()),
-            "BackSpace" => Some(vec![0x7f]),
-            "Tab" => Some(b"\t".to_vec()),
+            "BackSpace" => {
+                if mods.alt {
+                    Some(vec![0x1b, 0x7f])
+                } else if mods.control {
+                    Some(vec![0x08])
+                } else {
+                    Some(vec![0x7f])
+                }
+            }
+            "Tab" => Some(if mods.shift {
+                b"\x1b[Z".to_vec()
+            } else {
+                b"\t".to_vec()
+            }),
+            "ISO_Left_Tab" | "BackTab" => Some(b"\x1b[Z".to_vec()),
             "Escape" => Some(vec![0x1b]),
-            "Up" => Some(b"\x1b[A".to_vec()),
-            "Down" => Some(b"\x1b[B".to_vec()),
-            "Right" => Some(b"\x1b[C".to_vec()),
-            "Left" => Some(b"\x1b[D".to_vec()),
-            "Home" => Some(b"\x1b[H".to_vec()),
-            "End" => Some(b"\x1b[F".to_vec()),
-            "Prior" | "Page_Up" => Some(b"\x1b[5~".to_vec()),
-            "Next" | "Page_Down" => Some(b"\x1b[6~".to_vec()),
-            "Delete" => Some(b"\x1b[3~".to_vec()),
+            "Insert" => Some(tilde("2")),
+            "Delete" => Some(tilde("3")),
+            "Up" => Some(csi("A")),
+            "Down" => Some(csi("B")),
+            "Right" => Some(csi("C")),
+            "Left" => Some(csi("D")),
+            "Home" => Some(csi("H")),
+            "End" => Some(csi("F")),
+            "Prior" | "Page_Up" => Some(tilde("5")),
+            "Next" | "Page_Down" => Some(tilde("6")),
+            "F1" | "F2" | "F3" | "F4" => {
+                let code = match key {
+                    "F1" => b"OP".as_slice(),
+                    "F2" => b"OQ".as_slice(),
+                    "F3" => b"OR".as_slice(),
+                    _ => b"OS".as_slice(),
+                };
+                Some(code.to_vec())
+            }
+            "F5" => Some(b"\x1b[15~".to_vec()),
+            "F6" => Some(b"\x1b[17~".to_vec()),
+            "F7" => Some(b"\x1b[18~".to_vec()),
+            "F8" => Some(b"\x1b[19~".to_vec()),
+            "F9" => Some(b"\x1b[20~".to_vec()),
+            "F10" => Some(b"\x1b[21~".to_vec()),
+            "F11" => Some(b"\x1b[23~".to_vec()),
+            "F12" => Some(b"\x1b[24~".to_vec()),
             "space" if !mods.control && !mods.alt => Some(vec![b' ']),
             _ => {
                 if mods.control && !mods.alt {
-                    let lower = key.to_ascii_lowercase();
                     match lower.as_str() {
                         "c" => Some(vec![0x03]),
                         "d" => Some(vec![0x04]),
@@ -206,16 +418,15 @@ impl Workbench {
                         "backspace" => Some(vec![0x08]),
                         _ => None,
                     }
-                } else if !mods.control && !mods.alt {
+                } else if !mods.control {
                     if let Some(ch) = e.keystroke.key_char.as_deref() {
                         if !ch.is_empty() && ch.chars().all(|c| !c.is_control()) {
+                            let mut v = Vec::new();
                             if mods.alt {
-                                let mut v = vec![0x1b];
-                                v.extend_from_slice(ch.as_bytes());
-                                Some(v)
-                            } else {
-                                Some(ch.as_bytes().to_vec())
+                                v.push(0x1b);
                             }
+                            v.extend_from_slice(ch.as_bytes());
+                            Some(v)
                         } else {
                             None
                         }
@@ -295,11 +506,12 @@ impl Workbench {
                 cx,
             ))
             .child(div().class("panel-spacer"));
-        if self.panel_tab == PanelTab::Terminal && self.terminal.is_some() {
+        if self.panel_tab == PanelTab::Terminal {
             header = header.child(
                 div()
-                    .id("panel-terminal-restart")
+                    .id("panel-terminal-new")
                     .class("panel-action")
+                    .title("New Terminal")
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
@@ -309,7 +521,55 @@ impl Workbench {
                             cx.notify();
                         }),
                     )
-                    .child("Restart"),
+                    .child("+"),
+            );
+            header = header.child(
+                div()
+                    .id("panel-terminal-clear")
+                    .class("panel-action")
+                    .title("Clear Terminal")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.terminal_clear();
+                            cx.notify();
+                        }),
+                    )
+                    .child("⌫"),
+            );
+            if self.terminal.is_some() {
+                header = header.child(
+                    div()
+                        .id("panel-terminal-kill")
+                        .class("panel-action")
+                        .title("Kill Terminal")
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.terminal_kill();
+                                cx.notify();
+                            }),
+                        )
+                        .child("🗑"),
+                );
+            }
+            header = header.child(
+                div()
+                    .id("panel-terminal-restart")
+                    .class("panel-action")
+                    .title("Restart Terminal")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.restart_terminal(cx);
+                            this.focus = FocusArea::Terminal;
+                            cx.notify();
+                        }),
+                    )
+                    .child("↻"),
             );
         }
         header = header.child(
@@ -335,7 +595,11 @@ impl Workbench {
             PanelTab::Output => self.render_output_body(cx),
             PanelTab::Terminal => self.render_terminal_body(cx),
         };
-        div().class("panel").child(header).child(body)
+        div()
+            .class("panel")
+            .style(format!("height: {}px;", self.panel_h))
+            .child(header)
+            .child(body)
     }
 
     fn render_problems_body(&mut self, cx: &mut Context<Self>) -> Div {
@@ -420,26 +684,20 @@ impl Workbench {
     }
 
     fn render_terminal_body(&mut self, cx: &mut Context<Self>) -> Div {
-        let Some(_) = self.terminal.as_ref() else {
-            return div().id("panel-body").class("panel-body").child(
-                div()
-                    .class("panel-empty")
-                    .child(
-                        div()
-                            .id("terminal-start")
-                            .class("btn")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.ensure_terminal(cx);
-                                this.focus = FocusArea::Terminal;
-                                cx.notify();
-                            }))
-                            .child("Start Terminal"),
-                    ),
-            );
-        };
+        // VS Code starts the terminal automatically when the Terminal panel is
+        // focused — there is no "Start Terminal" button.
+        if self.terminal.is_none() {
+            self.ensure_terminal(cx);
+        }
+        if self.terminal.is_none() {
+            return div()
+                .id("panel-body")
+                .class("panel-body panel-terminal")
+                .child(div().class("terminal-starting").child("Starting terminal…"));
+        }
         // Keep the PTY size in sync with the panel dimensions.
         let panel_w = self.geom.vp_w;
-        let body_h = PANEL_H - PANEL_HEADER_H;
+        let body_h = self.panel_h - PANEL_HEADER_H;
         let term_char_w = (self.char_w * TERM_FONT / FONT_SIZE).max(4.0);
         let cols = (((panel_w - 18.0) / term_char_w).floor() as i64)
             .clamp(20, 500) as usize;
@@ -469,24 +727,94 @@ impl Workbench {
         let cursor_combined = view.model.scrollback_len() + crow;
         let cursor_visible = view.exited.is_none() && scroll_back == 0;
         let cursor_display = cursor_combined.checked_sub(start).filter(|r| *r < visible.len());
+        let selection = self.terminal_selection_range();
+        let focused = self.focus == FocusArea::Terminal;
 
         let mut terminal = div()
             .id("terminal")
-            .class("terminal")
+            .class(if focused {
+                "terminal focused"
+            } else {
+                "terminal"
+            })
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
+                cx.listener(move |this, e: &MouseDownEvent, window, cx| {
                     this.focus = FocusArea::Terminal;
                     cx.stop_propagation();
+                    let cell = {
+                        let Some(view) = this.terminal.as_ref() else {
+                            return;
+                        };
+                        let Some(bounds) = window.bounds_of("terminal") else {
+                            return;
+                        };
+                        let rel_x = e.position.x.0 - bounds.origin.x;
+                        let rel_y = e.position.y.0 - bounds.origin.y;
+                        terminal_cell_at(view, rel_x, rel_y, term_char_w)
+                    };
+                    if let Some(view) = this.terminal.as_mut() {
+                        view.menu_pos = None;
+                        view.selecting = true;
+                        view.selection_anchor = Some(cell);
+                        view.selection_head = Some(cell);
+                    }
                     cx.notify();
                 }),
             )
+            .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, window, cx| {
+                if e.pressed_button != Some(MouseButton::Left) {
+                    return;
+                }
+                let cell = {
+                    let Some(view) = this.terminal.as_ref() else {
+                        return;
+                    };
+                    if !view.selecting {
+                        return;
+                    }
+                    let Some(bounds) = window.bounds_of("terminal") else {
+                        return;
+                    };
+                    let rel_x = e.position.x.0 - bounds.origin.x;
+                    let rel_y = e.position.y.0 - bounds.origin.y;
+                    terminal_cell_at(view, rel_x, rel_y, term_char_w)
+                };
+                if let Some(view) = this.terminal.as_mut() {
+                    view.selection_head = Some(cell);
+                }
+                cx.notify();
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if let Some(view) = this.terminal.as_mut() {
+                        view.selecting = false;
+                    }
+                    cx.notify();
+                }),
+            )
+            .on_context_menu(cx.listener(|this, e: &ContextMenuEvent, window, cx| {
+                cx.stop_propagation();
+                this.focus = FocusArea::Terminal;
+                let pos = window.bounds_of("terminal").map(|bounds| {
+                    (
+                        e.position.x.0 - bounds.origin.x,
+                        e.position.y.0 - bounds.origin.y,
+                    )
+                });
+                if let Some(view) = this.terminal.as_mut() {
+                    view.menu_pos = pos.or(Some((12.0, 12.0)));
+                }
+                cx.notify();
+            }))
             .on_scroll_wheel(cx.listener(|this, e: &ScrollWheelEvent, _, cx| {
                 if let Some(view) = this.terminal.as_mut() {
                     let max_back = view.model.scrollback_len();
                     let delta = e.delta.round() as i32;
                     let cur = view.scroll_back as i32;
                     view.scroll_back = (cur + delta).clamp(0, max_back as i32) as usize;
+                    view.menu_pos = None;
                 }
                 cx.stop_propagation();
                 cx.notify();
@@ -519,7 +847,12 @@ impl Workbench {
                 let is_cursor = cursor_visible
                     && cursor_display == Some(ri)
                     && ci == ccol;
-                let sig = cell_style(cell, is_cursor);
+                let abs_row = start + ri;
+                let is_selected = selection.is_some_and(|(a, b)| {
+                    let pos = (abs_row, ci);
+                    pos >= a && pos <= b
+                });
+                let sig = cell_style(cell, is_cursor, focused, is_selected);
                 if run_sig.as_ref() != Some(&sig) {
                     flush(&mut run_text, &mut run_sig, &mut spans);
                     run_sig = Some(sig);
@@ -539,16 +872,110 @@ impl Workbench {
                     .child(format!("[process exited with code {code}]")),
             );
         }
-        div().id("panel-body").class("panel-body panel-terminal").child(terminal)
+        let menu_pos = view.menu_pos;
+        let mut body = div()
+            .id("panel-body")
+            .class("panel-body panel-terminal")
+            .child(terminal);
+        if let Some((mx, my)) = menu_pos {
+            let menu_item = |id: &'static str, label: &'static str| {
+                div()
+                    .id(id)
+                    .class("terminal-menu-item")
+                    .child(label.to_string())
+            };
+            let menu = div()
+                .id("terminal-menu")
+                .class("terminal-menu")
+                .style(format!("left: {mx:.1}px; top: {my:.1}px;"))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    menu_item("terminal-menu-copy", "Copy")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.terminal_copy_selection(window);
+                            if let Some(view) = this.terminal.as_mut() {
+                                view.menu_pos = None;
+                            }
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    menu_item("terminal-menu-paste", "Paste")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.terminal_paste_clipboard(window);
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    menu_item("terminal-menu-select-all", "Select All")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.terminal_select_all();
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    menu_item("terminal-menu-clear", "Clear")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.terminal_clear();
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    menu_item("terminal-menu-restart", "Restart Terminal")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.restart_terminal(cx);
+                            cx.notify();
+                        })),
+                );
+            body = body.child(menu);
+        }
+        body
     }
 }
 
+fn terminal_visible_start(view: &TerminalView) -> usize {
+    let total = view.model.scrollback_len() + view.model.rows();
+    let max_back = total.saturating_sub(view.rows.max(1));
+    let back = view.scroll_back.min(max_back);
+    total.saturating_sub(back).saturating_sub(view.rows.max(1))
+}
+
+fn terminal_cell_at(
+    view: &TerminalView,
+    rel_x: f32,
+    rel_y: f32,
+    term_char_w: f32,
+) -> (usize, usize) {
+    let start = terminal_visible_start(view);
+    let row = ((rel_y / TERM_LINE_H).floor().max(0.0) as usize)
+        .min(view.rows.saturating_sub(1));
+    let col = ((rel_x / term_char_w.max(1.0)).floor().max(0.0) as usize)
+        .min(view.cols.saturating_sub(1));
+    (start + row, col)
+}
+
 /// Class and optional inline colors for one terminal cell.
-fn cell_style(cell: &Cell, is_cursor: bool) -> (String, Option<String>, Option<String>) {
+fn cell_style(
+    cell: &Cell,
+    is_cursor: bool,
+    focused: bool,
+    is_selected: bool,
+) -> (String, Option<String>, Option<String>) {
     if is_cursor {
-        return ("term-cursor".to_string(), None, None);
+        return (
+            if focused {
+                "term-cursor".to_string()
+            } else {
+                "term-cursor unfocused".to_string()
+            },
+            None,
+            None,
+        );
     }
     let mut classes: Vec<String> = Vec::new();
+    if is_selected {
+        classes.push("term-selected".to_string());
+    }
     let (fg, bg) = if cell.inverse {
         (cell.bg, cell.fg)
     } else {

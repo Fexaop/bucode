@@ -52,6 +52,15 @@ measured from outside"), with extension activation measured in the same launch.
 Raw data: [`results/2026-12-25.tsv`](results/2026-12-25.tsv) and
 [`results/2026-12-25.meta.json`](results/2026-12-25.meta.json).
 
+![Benchmark graph: bucode vs rscode vs VS Code (matched run, Apple scale)](results/2026-12-25.svg)
+
+The chart is rendered by `bench/graph.py`. Its horizontal bars use an
+**Apple scale** — a log-ratio transform where the smallest positive value of
+each metric gets a 12 px baseline and every +10% step doubles the bar length
+(`length = 12px · (1 + ln(v/min) / ln 1.1)`), so 10% differences are as visible
+as a 2× difference on a linear axis instead of being flattened by the 50×
+memory range.
+
 | Metric | bucode 0.2.0 | rscode 1.151.0.5 | VS Code 1.150.0 |
 |---|---:|---:|---:|
 | First window (s) | **0.03** | 0.63 | 0.39 |
@@ -173,6 +182,8 @@ as a like-for-like comparison:
 | Peak RSS (MiB) | 37 → 82 | 432 → 317 | 1,973 → 1,754 |
 | PSS at idle (MiB) | 25 → 63 | 330 → 208 | 717 → 666 (519 without agent host) |
 | Extension host PSS (MiB) | 0 → 38 | 112 → 53 | 80 → 52 |
+
+![Shipped benchmark run graph (Apple scale)](results/2026-12-25-shipped.svg)
 
 bucode's memory rise is the extension host now running the same test
 extension (~38 MiB PSS, plus its share of the profile). rscode's and VS Code's

@@ -23,29 +23,61 @@ use std::fmt;
 pub const CHUNK_TARGET: usize = 8 * 1024;
 pub const CHUNK_MAX: usize = 16 * 1024;
 
+/// Count chars, detect ASCII, and collect the char offset of every newline in
+/// one pass. `nl_offsets` fits in `u32` because chunks never exceed
+/// `CHUNK_MAX` chars.
+fn analyze(text: &str) -> (usize, bool, Vec<u32>) {
+    if text.is_ascii() {
+        let nls: Vec<u32> = memchr::memchr_iter(b'\n', text.as_bytes())
+            .map(|b| b as u32)
+            .collect();
+        (text.len(), true, nls)
+    } else {
+        let mut nls = Vec::new();
+        let mut chars = 0usize;
+        for ch in text.chars() {
+            if ch == '\n' {
+                nls.push(chars as u32);
+            }
+            chars += 1;
+        }
+        (chars, false, nls)
+    }
+}
+
 #[derive(Clone)]
 struct Chunk {
     text: String,
     chars: usize,
-    newlines: usize,
+    ascii: bool,
+    /// Char offsets of every `\n` inside this chunk.
+    nl_offsets: Vec<u32>,
 }
 
 impl Chunk {
     fn new(text: String) -> Self {
-        let chars = text.chars().count();
-        let newlines = text.as_bytes().iter().filter(|&&b| b == b'\n').count();
+        let (chars, ascii, nl_offsets) = analyze(&text);
         Chunk {
             text,
             chars,
-            newlines,
+            ascii,
+            nl_offsets,
         }
     }
 
-    fn refresh(&mut self) {
-        self.chars = self.text.chars().count();
-        self.newlines = self.text.as_bytes().iter().filter(|&&b| b == b'\n').count();
+    #[inline]
+    fn newlines(&self) -> usize {
+        self.nl_offsets.len()
     }
 
+    fn refresh(&mut self) {
+        let (chars, ascii, nl_offsets) = analyze(&self.text);
+        self.chars = chars;
+        self.ascii = ascii;
+        self.nl_offsets = nl_offsets;
+    }
+
+    #[inline]
     fn byte_of(&self, char_off: usize) -> usize {
         if char_off == 0 {
             return 0;
@@ -53,11 +85,61 @@ impl Chunk {
         if char_off >= self.chars {
             return self.text.len();
         }
+        if self.ascii {
+            return char_off;
+        }
         self.text
             .char_indices()
             .nth(char_off)
             .map(|(b, _)| b)
             .unwrap_or(self.text.len())
+    }
+
+    /// Insert `text` (`add_chars` chars) at char offset `off`, keeping the
+    /// newline index, char count and ASCII flag up to date.
+    fn insert_at(&mut self, off: usize, byte: usize, text: &str, add_chars: usize) {
+        let (_, ascii, new_nls) = analyze(text);
+        let nl_at = self.nl_offsets.partition_point(|&o| (o as usize) < off);
+        self.text.insert_str(byte, text);
+        for o in &mut self.nl_offsets[nl_at..] {
+            *o += add_chars as u32;
+        }
+        let new_nls = new_nls.into_iter().map(|o| o + off as u32);
+        self.nl_offsets.splice(nl_at..nl_at, new_nls);
+        self.chars += add_chars;
+        self.ascii &= ascii;
+    }
+
+    /// Remove the char range `[start, end)` from this chunk.
+    fn remove_range(&mut self, start: usize, end: usize) {
+        let b0 = self.byte_of(start);
+        let b1 = self.byte_of(end);
+        self.text.replace_range(b0..b1, "");
+        let a = self.nl_offsets.partition_point(|&o| (o as usize) < start);
+        let b = self.nl_offsets.partition_point(|&o| (o as usize) < end);
+        self.nl_offsets.drain(a..b);
+        let removed = end - start;
+        for o in &mut self.nl_offsets[a..] {
+            *o -= removed as u32;
+        }
+        self.chars -= removed;
+        // A chunk that was ASCII stays ASCII; a non-ASCII chunk may become
+        // ASCII after a deletion.
+        if !self.ascii {
+            self.ascii = self.text.is_ascii();
+        }
+    }
+
+    /// Append `other` to this chunk, merging its caches.
+    fn append(&mut self, other: Chunk) {
+        let base = self.chars;
+        self.text.push_str(&other.text);
+        self.chars += other.chars;
+        if !other.ascii {
+            self.ascii = false;
+        }
+        self.nl_offsets
+            .extend(other.nl_offsets.iter().map(|&o| base as u32 + o));
     }
 }
 
@@ -144,14 +226,15 @@ impl Rope {
         if from > 0 {
             // Ensure the base at `from` is set from the previous chunk.
             self.char_prefix[from] = self.char_prefix[from - 1] + self.chunks[from - 1].chars;
-            self.line_prefix[from] = self.line_prefix[from - 1] + self.chunks[from - 1].newlines;
+            self.line_prefix[from] =
+                self.line_prefix[from - 1] + self.chunks[from - 1].newlines();
         } else {
             self.char_prefix[0] = 0;
             self.line_prefix[0] = 0;
         }
         for i in from..n {
             self.char_prefix[i + 1] = self.char_prefix[i] + self.chunks[i].chars;
-            self.line_prefix[i + 1] = self.line_prefix[i] + self.chunks[i].newlines;
+            self.line_prefix[i + 1] = self.line_prefix[i] + self.chunks[i].newlines();
         }
     }
 
@@ -168,43 +251,41 @@ impl Rope {
         (c, at - self.char_prefix[c])
     }
 
-    /// Character offset of the start of `line` (clamped to the last line).
-    pub fn line_start(&self, line: usize) -> usize {
-        if line == 0 {
-            return 0;
+    /// Character offset of global newline `newline_idx`, if it exists.
+    #[inline]
+    fn newline_char_offset(&self, newline_idx: usize) -> Option<usize> {
+        if newline_idx >= self.newline_count() {
+            return None;
         }
-        let total_lines = self.line_count();
-        if line >= total_lines {
-            return self.char_len();
-        }
-        // Line `line` starts after newline index `line - 1`.
-        let newline_idx = line - 1;
         let c = self
             .line_prefix
             .partition_point(|&p| p <= newline_idx)
             .saturating_sub(1)
             .min(self.chunks.len() - 1);
         let k = newline_idx - self.line_prefix[c];
-        let chunk = &self.chunks[c];
-        let mut seen = 0usize;
-        let mut chars = 0usize;
-        for ch in chunk.text.chars() {
-            chars += 1;
-            if ch == '\n' {
-                if seen == k {
-                    return self.char_prefix[c] + chars;
-                }
-                seen += 1;
-            }
+        self.chunks[c]
+            .nl_offsets
+            .get(k)
+            .map(|&off| self.char_prefix[c] + off as usize)
+    }
+
+    /// Character offset of the start of `line` (clamped to the last line).
+    pub fn line_start(&self, line: usize) -> usize {
+        if line == 0 {
+            return 0;
         }
-        // The newline is guaranteed to be in this chunk by line_prefix.
-        self.char_prefix[c] + chunk.chars
+        if line >= self.line_count() {
+            return self.char_len();
+        }
+        // Line `line` starts after newline index `line - 1`.
+        self.newline_char_offset(line - 1)
+            .map_or(self.char_len(), |off| off + 1)
     }
 
     /// Exclusive char offset of the end of `line`, excluding its newline.
     pub fn line_end(&self, line: usize) -> usize {
-        if line + 1 < self.line_count() {
-            self.line_start(line + 1).saturating_sub(1)
+        if line < self.newline_count() {
+            self.newline_char_offset(line).unwrap_or(self.char_len())
         } else {
             self.char_len()
         }
@@ -214,7 +295,18 @@ impl Rope {
         if line >= self.line_count() {
             return 0;
         }
-        self.line_end(line).saturating_sub(self.line_start(line))
+        let start = if line == 0 {
+            0
+        } else {
+            self.newline_char_offset(line - 1)
+                .map_or(self.char_len(), |off| off + 1)
+        };
+        let end = if line < self.newline_count() {
+            self.newline_char_offset(line).unwrap_or(self.char_len())
+        } else {
+            self.char_len()
+        };
+        end.saturating_sub(start)
     }
 
     /// The text of `line` without its newline. Borrowed when it fits in one
@@ -299,13 +391,15 @@ impl Rope {
         }
         let at = at.min(self.char_len());
         let (ci, off) = self.locate(at);
-        let add_chars = text.chars().count();
+        let add_chars = if text.is_ascii() {
+            text.len()
+        } else {
+            text.chars().count()
+        };
         if self.chunks[ci].chars + add_chars <= CHUNK_MAX {
             let chunk = &mut self.chunks[ci];
             let byte = chunk.byte_of(off);
-            chunk.text.insert_str(byte, text);
-            chunk.chars += add_chars;
-            chunk.newlines += text.as_bytes().iter().filter(|&&b| b == b'\n').count();
+            chunk.insert_at(off, byte, text, add_chars);
             self.recompute_from(ci);
             return;
         }
@@ -345,11 +439,7 @@ impl Rope {
         let (ci, oi) = self.locate(start);
         let (cj, oj) = self.locate(end);
         if ci == cj {
-            let chunk = &mut self.chunks[ci];
-            let b0 = chunk.byte_of(oi);
-            let b1 = chunk.byte_of(oj);
-            chunk.text.replace_range(b0..b1, "");
-            chunk.refresh();
+            self.chunks[ci].remove_range(oi, oj);
             self.normalize_from(ci);
             return;
         }
@@ -377,13 +467,23 @@ impl Rope {
             // First chunk fully removed: it becomes the tail's chunk.
             self.chunks[ci] = Chunk::new(tail);
         } else if !tail.is_empty() {
-            let with_tail = self.chunks[ci].chars + tail.chars().count();
-            if with_tail <= CHUNK_MAX {
-                let chunk = &mut self.chunks[ci];
-                chunk.text.push_str(&tail);
-                chunk.refresh();
+            let tail_chunk = Chunk::new(tail);
+            if self.chunks[ci].chars + tail_chunk.chars <= CHUNK_MAX {
+                let cur = &mut self.chunks[ci];
+                cur.text.push_str(&tail_chunk.text);
+                cur.chars += tail_chunk.chars;
+                if !tail_chunk.ascii {
+                    cur.ascii = false;
+                }
+                let base = cur.chars - tail_chunk.chars;
+                cur.nl_offsets.extend(
+                    tail_chunk
+                        .nl_offsets
+                        .iter()
+                        .map(|&o| base as u32 + o),
+                );
             } else {
-                self.chunks.insert(ci + 1, Chunk::new(tail));
+                self.chunks.insert(ci + 1, tail_chunk);
             }
         }
         if self.chunks.is_empty() {
@@ -417,10 +517,7 @@ impl Rope {
         while j + 1 < self.chunks.len() {
             if self.chunks[j].chars + self.chunks[j + 1].chars <= CHUNK_TARGET {
                 let next = self.chunks.remove(j + 1);
-                let cur = &mut self.chunks[j];
-                cur.text.push_str(&next.text);
-                cur.chars += next.chars;
-                cur.newlines += next.newlines;
+                self.chunks[j].append(next);
             } else {
                 j += 1;
             }
@@ -508,6 +605,25 @@ fn split_chunks(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = text;
     while !rest.is_empty() {
+        // ASCII fast path: char counts equal byte counts, so one vectorized
+        // is_ascii check plus a backwards newline search replaces per-char
+        // decoding. Non-ASCII prefixes fall back to the exact char scan.
+        let probe = rest.len().min(CHUNK_TARGET);
+        if rest.as_bytes()[..probe].is_ascii() {
+            if rest.len() <= CHUNK_TARGET {
+                out.push(rest.to_string());
+                break;
+            }
+            let window = &rest.as_bytes()[CHUNK_TARGET / 2 - 1..CHUNK_TARGET];
+            let cut_byte = match memchr::memrchr(b'\n', window) {
+                Some(pos) => CHUNK_TARGET / 2 + pos,
+                None => CHUNK_TARGET,
+            };
+            let (head, tail) = rest.split_at(cut_byte);
+            out.push(head.to_string());
+            rest = tail;
+            continue;
+        }
         let mut count = 0usize;
         let mut last_nl: Option<(usize, usize)> = None; // (chars after nl, byte after nl)
         let mut cut_at_target: Option<usize> = None; // byte offset after CHUNK_TARGET chars
@@ -557,13 +673,24 @@ mod tests {
             assert_eq!(r.char_prefix[i], chars);
             assert_eq!(r.line_prefix[i], lines);
             assert_eq!(c.chars, c.text.chars().count());
-            assert_eq!(c.newlines, c.text.as_bytes().iter().filter(|&&b| b == b'\n').count());
+            let expected_nls: Vec<usize> = c
+                .text
+                .chars()
+                .enumerate()
+                .filter(|(_, ch)| *ch == '\n')
+                .map(|(idx, _)| idx)
+                .collect();
+            assert_eq!(
+                c.nl_offsets.iter().map(|&o| o as usize).collect::<Vec<_>>(),
+                expected_nls
+            );
+            assert_eq!(c.ascii, c.text.is_ascii());
             assert!(c.chars <= CHUNK_MAX, "chunk {i} has {} chars", c.chars);
             if r.chunks.len() > 1 {
                 assert!(c.chars > 0, "empty chunk {i} in multi-chunk rope");
             }
             chars += c.chars;
-            lines += c.newlines;
+            lines += c.newlines();
         }
         assert_eq!(r.char_prefix[r.chunks.len()], chars);
         assert_eq!(r.line_prefix[r.chunks.len()], lines);

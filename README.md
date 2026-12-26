@@ -30,16 +30,35 @@ marketplace. See [Roadmap and gaps](#roadmap-and-gaps).
   buttons (`WindowDecorations::Client`).
 - **Activity bar / sidebar**: Explorer (lazy folder tree, conflicts-ignored
   names such as `.git`, `node_modules`, `target`, reveal-on-open), Search
-  (async workspace search, grouped results, click-through), Source Control
-  (branch, changed files, stage/unstage, commit message, discard with
-  confirmation, refresh), and Extensions.
-- **Themes**: Dark Modern, Light Modern and High Contrast via CSS variables
-  (`workbench.colorTheme`), switchable from the palette (`Color Theme`,
-  `Ctrl+K Ctrl+T`) or the CLI screenshot `--state light`.
+  (live debounced workspace search, case/whole-word toggles, every hit on a
+  line, click-through), Source Control (branch switcher, sync/fetch/pull/push
+  menu, commit/amend, staged/unstaged/merge groups, per-file and bulk
+  stage/unstage/discard, stash/pop, create branch, file icons and status
+  letters like VS Code), Extensions (VS Code-style cards with icons,
+  descriptions, publisher/version and a per-row gear menu for Enable/Disable
+  globally or per workspace), and a Settings gear pinned to the bottom of the
+  activity bar.
+- **Graphical Settings**: clicking the bottom gear or `Ctrl+Alt+,` opens a
+  VS Code-style Settings editor tab with search, User/Workspace scope tabs,
+  category sections, switches and dropdown-like controls; changes write
+  `settings.json` (User) or `.bucode/settings.json` (Workspace).
+- **Themes & icons**: built-in color themes (Dark Modern, Light Modern, High
+  Contrast, Monokai, Dracula, Nord, One Dark, Gruvbox Dark, Solarized Light)
+  and file icon themes (Classic badges, Glyphs, Pastel), switchable from the
+  palette (`Color Theme` `Ctrl+K Ctrl+T`, `File Icon Theme` `Ctrl+K Ctrl+M`)
+  or `workbench.colorTheme` / `workbench.iconTheme`. VS Code color-theme JSON
+  (`colors`, `tokenColors`, `include`) and icon-theme JSON (`iconDefinitions`,
+  `fileExtensions`, `fileNames`, `folderNames`, language ids) contributed by
+  VS Code extensions load without activating the extension.
+- **Resizable panes**: drag the sidebar's right edge or the bottom panel's top
+  edge to resize (`sidebar_w` / `panel_h`); double-click a splitter to reset
+  it to the default size. The terminal PTY resizes with the panel.
 - **Settings and keybindings**: JSONC user settings at
-  `<config>/User/settings.json` (merged with `<workspace>/.vscode/settings.json`),
-  user keybindings at `<config>/User/keybindings.json` (chords, `when`
-  contexts); both reload when saved. `Ctrl+,` opens settings.
+  `<config>/User/settings.json`, overlaid by `<workspace>/.vscode/settings.json`
+  and then `<workspace>/.bucode/settings.json` (highest priority). User
+  keybindings at `<config>/User/keybindings.json` (chords, `when` contexts);
+  settings and keybindings reload when saved. `Ctrl+,` opens Settings (JSON),
+  `Ctrl+Alt+,` opens the Settings UI.
 - **Session restore**: open tabs, active tab, cursor and scroll positions are
   saved per workspace root and restored on the next launch.
 - **Bottom panel** (`Ctrl+J`): Problems (diagnostics from every open document),
@@ -106,17 +125,30 @@ marketplace. See [Roadmap and gaps](#roadmap-and-gaps).
   (`typescript-language-server --stdio`), or configured per language with
   `bucode.lspServers`. Servers are shut down when files/folders close.
 - **Integrated terminal** (`services/pty.rs`, `model/terminal.rs`):
-  portable-pty shell session, VT100 screen/cursor/colour model, keyboard
-  input, resize handling, scrollback, bottom-panel Terminal tab (``Ctrl+` ``).
-- **Git SCM** (`model/git.rs`, `workbench/git.rs`): branch and status from the
-  `git` CLI, staged/unstaged groups, stage/unstage/commit/discard, refreshed
-  on file-watcher events.
+  portable-pty shell session, VT100 screen/cursor/colour model, auto-start on
+  Terminal focus, resize handling (the PTY tracks the resizable panel),
+  scrollback, mouse drag-selection with highlight, VS Code-style clipboard
+  (`Ctrl+C` copies a selection or sends SIGINT, `Ctrl+Shift+C` copies,
+  `Ctrl+V`/`Ctrl+Shift+V` paste with bracketed-paste support, `Shift+Insert`),
+  right-click Copy/Paste/Select All/Clear/Restart menu, and panel toolbar
+  icons (new, clear, kill, restart, close). The terminal answers device
+  attribute, cursor-position, window-size and OSC color queries, so fish and
+  other interactive shells do not stall on startup, and decodes consecutive
+  multi-byte UTF-8 (powerline/fish prompts) correctly. Final PTY output is
+  drained before `Exited`, and terminal control keys (`Ctrl+W/K/U/A/E/Z`,
+  `Ctrl+C`, etc.) go to the shell instead of editor/global keybindings.
+- **Git SCM** (`model/git.rs`, `workbench/git.rs`): branch/upstream/ahead/
+  behind, branch palette + create branch, overflow menu (fetch, pull, push,
+  stash, pop stash, create branch), staged/unstaged/merge sections,
+  per-file stage/unstage/discard, stage-all/unstage-all, commit/amend and
+  recent-commit/stash querying, refreshed on file-watcher events.
 - **File watcher** (`services/watcher.rs`): recursive `notify` watcher on the
   workspace; refreshes the tree, reloads clean open buffers changed on disk,
   keeps dirty buffers with a status warning, and reloads workspace settings
-  when `.vscode/settings.json` changes.
-- **Async search**: workspace search runs on worker threads with exclude
-  globs (`bucode.searchExclude` / `search.exclude`), generation counters drop
+  when `.vscode/settings.json` or `.bucode/settings.json` changes.
+- **Async search**: live worker-thread search as you type (80 ms debounce),
+  exclude globs (`bucode.searchExclude` / `search.exclude`), case-sensitive
+  and whole-word toggles, multiple hits per line, generation counters drop
   stale results.
 - **Bun extension host** (`services/exthost.rs`, `services/exthost/host.js`,
   `services/exthost/vscode-shim.js`): spawns `bun` running an embedded host
@@ -156,7 +188,8 @@ bucode [PATH]                 open a file or folder (default: current folder)
 bucode --screenshot FILE [--state STATE] [PATH]
                               render headlessly to a PNG
                               states: editor, palette, quickopen, find, select,
-                                      search, welcome, light
+                                      search, welcome, light, settings,
+                                      extensions, scm, terminal
 bucode --version
 bucode --help
 ```
@@ -171,11 +204,16 @@ bucode --help
 | `Ctrl+Shift+E` | Show Explorer |
 | `Ctrl+Shift+F` | Show Search |
 | `Ctrl+Shift+G` | Show Source Control |
+| `Ctrl+Shift+X` | Show Extensions |
 | `Ctrl+J` | Toggle Panel |
 | `Ctrl+Shift+M` | Problems |
-| ``Ctrl+` `` | Toggle Terminal |
+| ``Ctrl+` `` | Toggle Terminal (auto-starts shell) |
+| ``Ctrl+Shift+` `` | New Terminal |
 | `Ctrl+,` | Open Settings (JSON) |
-| `Ctrl+K Ctrl+T` | Color Theme |
+| `Ctrl+Alt+,` | Open Settings (UI) |
+| `Ctrl+K Ctrl+T` | Color Theme (hover previews themes) |
+| `Ctrl+K Ctrl+M` | File Icon Theme |
+| `Ctrl+Shift+K` | Delete Line |
 | `Ctrl+S` / `Ctrl+Shift+S` | Save / Save As |
 | `Ctrl+N` | New Text File |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous editor tab (wraps) |
@@ -213,13 +251,16 @@ and `findInputFocus` (negate with `!`). Command ids are the ones in
 
 ### Settings
 
-`<config>/User/settings.json` is JSONC (comments allowed) and is merged over
-`<workspace>/.vscode/settings.json`. `<config>` is `$BUCODE_CONFIG_DIR`, else
-`$XDG_CONFIG_HOME/bucode`, else `~/.config/bucode`.
+`<config>/User/settings.json` is JSONC (comments allowed), overlaid by
+`<workspace>/.vscode/settings.json` and `<workspace>/.bucode/settings.json`
+(highest priority). `<config>` is `$BUCODE_CONFIG_DIR`, else
+`$XDG_CONFIG_HOME/bucode`, else `~/.config/bucode`. The Settings UI writes to
+the selected User or Workspace scope (`.bucode/settings.json`).
 
 | Setting | Default | Notes |
 |---|---|---|
-| `workbench.colorTheme` | `"Dark Modern"` | `"Dark Modern"`, `"Light Modern"`, `"High Contrast"` (aliases: `light`, `hc`) |
+| `workbench.colorTheme` | `"Dark Modern"` | Built-ins: Dark Modern, Light Modern, High Contrast, Monokai, Dracula, Nord, One Dark, Gruvbox Dark, Solarized Light; plus VS Code extension themes |
+| `workbench.iconTheme` | `"Bucode Classic"` | Built-ins: Bucode Classic, Bucode Glyphs, Bucode Pastel; plus VS Code extension icon themes |
 | `editor.wordWrap` | `false` | `true`/`false` or `"on"`/`"off"`; off above 50,000 lines |
 | `editor.minimap.enabled` | `true` | Minimap column |
 | `editor.lineNumbers` | `true` | `true`/`false` (or `"on"`/`"off"`) |
@@ -234,13 +275,19 @@ and `findInputFocus` (negate with `!`). Command ids are the ones in
 
 ### Extensions
 
-Place an extension folder under `<config>/extensions/<id>/` or
-`<workspace>/.bucode/extensions/<id>/`:
+VS Code-compatible extension folders work directly. bucode scans, in order:
+`<config>/extensions/`, `<workspace>/.bucode/extensions/`,
+`<workspace>/.vscode/extensions/`, `$VSCODE_EXTENSIONS` (colon-separated
+paths), `~/.vscode/extensions/`, `~/.vscode-insiders/extensions/`,
+`~/.vscode-oss/extensions/` and `~/.vscode-server/extensions/`. Copy or
+symlink an installed VS Code extension/theme folder into any of these
+locations (no repackaging needed):
 
 ```text
 my-ext/
-  package.json    { name, version, main, activationEvents: ["onCommand:my.hello"],
-                    contributes: { commands: [{ command: "my.hello", title: "Hello" }] } }
+  package.json    { name, publisher, version, main,
+                    activationEvents: ["onCommand:my.hello"],
+                    contributes: { commands: [...], themes: [...], iconThemes: [...] } }
   extension.js    const vscode = require('vscode');
                   exports.activate = (ctx) => {
                     ctx.subscriptions.push(vscode.commands.registerCommand('my.hello',
@@ -248,10 +295,31 @@ my-ext/
                   };
 ```
 
+Theme and icon-theme contributions are read from each manifest at discovery
+time, so a VS Code theme package works without running its main file:
+`contributes.themes` color files (including `include` and `tokenColors`) and
+`contributes.iconThemes` icon JSON/SVG folders. Commands, settings
+(`workspace.getConfiguration`, `update`), document events, edits, status bar
+items, `window.show*Message`, diagnostics collections,
+`workspace.openTextDocument` (disk-backed), `workspace.fs`, `findFiles` and
+`extensions.getExtension/all/activate` are available in the shim.
+
 Requires `bun` on `PATH`. The host is started lazily when an extensions
 directory containing a subfolder exists, or when settings/workspace changes
 require it; no npm install or network access is used. The Extensions sidebar
-lists loaded extensions, and contributed commands appear in the palette.
+shows VS Code-style cards with package icons, display name, description and
+publisher/version; the per-row gear menu enables/disables extensions globally
+(`<config>/extensions.json`) or for the workspace
+(`<workspace>/.bucode/extensions.json`, with workspace enable overriding a
+global disable). Disabled extensions stay listed but contribute no commands,
+themes, or activation. Built-in VS Code commands such as `vscode.open`,
+`vscode.openWith` and `vscode.diff` are handled by the shim.
+Examples live in [`examples/extensions/hello-bucode/`](examples/extensions/hello-bucode/)
+(commands + edits) and [`examples/extensions/bucode-themes/`](examples/extensions/bucode-themes/)
+(VS Code-format Aurora Dark/Light color themes and Aurora SVG icon theme); copy
+either into `<workspace>/.bucode/extensions/` and pick the themes from the
+palette. `hello-bucode` adds **Hello: Hello from bucode** and **Hello: Insert
+Timestamp** commands.
 
 ## Screenshots
 
@@ -312,7 +380,9 @@ and paints typing faster (8.78 vs 30.50 ms median). Full tables, spreads,
 package sizes, the earlier as-shipped run and caveats:
 [bench/RESULTS.md](bench/RESULTS.md). Method, definitions and reproduction:
 [bench/README.md](bench/README.md); large-file and scroll micro-benchmarks:
-[bench/RESULTS_LARGE_FILES.md](bench/RESULTS_LARGE_FILES.md).
+[bench/RESULTS_LARGE_FILES.md](bench/RESULTS_LARGE_FILES.md); flame graphs and
+optimization results:
+[bench/RESULTS_OPTIMIZATIONS.md](bench/RESULTS_OPTIMIZATIONS.md).
 
 ## Architecture
 
@@ -331,7 +401,8 @@ src/
     syntax.rs             syntect/two-face TextMate highlighter + caches
     viewmap.rs            word-wrap/folding row layout + fold detection
     workspace.rs          folder tree, file index, git branch, search
-    settings.rs           JSONC settings, themes, config dirs
+    settings.rs           JSONC settings, theme classes, config dirs
+    theme.rs              color themes + VS Code theme/icon-theme JSON parsers
     keymap.rs             chords, when contexts, user keybindings
     session.rs            per-workspace session save/restore
     git.rs                git status parsing
@@ -355,9 +426,10 @@ src/
     lsp.rs                diagnostics, completion, hover, symbols, formatting
     panel.rs              Problems / Output / Terminal panel
     extensions.rs         extension host bridge
+    themes.rs             active theme/icon state, extension theme loading
     overlay.rs            command palette, quick open, input, confirm
     statusbar.rs          status bar
-    theme.css             Dark Modern / Light / High Contrast CSS variables
+    theme.css             built-in looks + file badge/icon CSS variables
 ```
 
 More detail, invariants and trade-offs: [ARCHITECTURE.md](ARCHITECTURE.md).
@@ -368,14 +440,19 @@ More detail, invariants and trade-offs: [ARCHITECTURE.md](ARCHITECTURE.md).
 cargo test
 ```
 
-Covers 103 model/service unit tests, 7 extension-host integration tests
-(`tests/exthost.rs`, real Bun host + shim) and 20 headless end-to-end tests
+Covers 111 model/service unit tests, 9 extension-host integration tests
+(`tests/exthost.rs`, real Bun host + shim) and 34 headless end-to-end tests
 (`tests/workbench.rs`) that drive the real window, layout, keys and mouse
 events: editing, undo/redo, save, tabs and confirmation, explorer, search,
 palette, quick open, find/replace, go to line, diagnostics/completion/hover/
-definition/format/go-to-symbol through the mock LSP server, terminal, git,
-settings reload, session restore, word wrap, folding, multi-cursor, auto-save,
-tab cycling, and extension host commands.
+definition/format/go-to-symbol through the mock LSP server, terminal (real
+fish shell auto-start, queries/UTF-8 prompts, selection/copy/paste/context
+menu, control keys), extended git actions, graphical Settings UI and .bucode
+workspace settings, extension enable/disable menus, live search options,
+built-in and extension color/icon theme hover previews, resizable
+sidebar/panel splitters, session restore, word wrap, folding, multi-cursor,
+auto-save, tab cycling, and extension host commands/edits/status/diagnostics/
+workspace APIs.
 
 Visual checks can be regenerated with:
 
@@ -395,9 +472,12 @@ auto-save, go-to-symbol, word wrap, folding, multi-cursor.
 Still missing or approximate:
 
 - **Debugger / DAP**: not implemented.
-- **Extensions**: no marketplace/installer; the `vscode` shim covers a focused
+- **Extensions**: no marketplace/installer; VS Code extension folders,
+  color themes, icon themes and contributed commands can be used directly
+  from the scanned extension directories. The `vscode` shim covers a focused
   subset (no debug API, no full event set, no webviews, no language feature
-  providers, no task/terminal API); extension activation latency is not tuned.
+  providers, no task/terminal API, custom icon-font `.woff` themes fall back
+  to built-in badges); extension activation latency is not tuned.
 - **Editor**: no split editor groups, tab reordering or overflow scrolling, no
   code actions/rename/references, no snippet engine, no IME in custom prompt
   fields; find is single-line and capped at 2,000 matches; folds are heuristic

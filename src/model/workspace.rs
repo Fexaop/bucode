@@ -382,11 +382,36 @@ pub fn search_text_ex(
     limit: usize,
     excludes: &[String],
 ) -> Vec<SearchHit> {
+    search_text_options(root, query, limit, excludes, false, false)
+}
+
+fn is_word_boundary(text: &str, start: usize, end: usize) -> bool {
+    let before = text[..start].chars().next_back();
+    let after = text[end..].chars().next();
+    let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    !word(before) && !word(after)
+}
+
+/// Search with options: case sensitivity and whole-word matching. Returns
+/// every match on a line (up to a per-file cap), with the cursor column
+/// measured against the original line.
+pub fn search_text_options(
+    root: &Path,
+    query: &str,
+    limit: usize,
+    excludes: &[String],
+    case_sensitive: bool,
+    whole_word: bool,
+) -> Vec<SearchHit> {
     let query = query.trim();
-    if query.is_empty() {
+    if query.is_empty() || limit == 0 {
         return Vec::new();
     }
-    let needle = query.to_lowercase();
+    let needle = if case_sensitive {
+        query.to_string()
+    } else {
+        query.to_lowercase()
+    };
     let mut hits = Vec::new();
     let files = collect_files_ex(root, 20_000, excludes);
     for path in files {
@@ -408,9 +433,29 @@ pub fn search_text_ex(
         }
         let text = String::from_utf8_lossy(&bytes);
         for (li, line) in text.lines().enumerate() {
-            let lower = line.to_lowercase();
-            if let Some(byte) = lower.find(&needle) {
-                let col = lower[..byte].chars().count();
+            let hay = if case_sensitive {
+                line.to_string()
+            } else {
+                line.to_lowercase()
+            };
+            let mut from = 0usize;
+            let mut line_hits = 0usize;
+            while from <= hay.len() {
+                let Some(rel) = hay[from..].find(&needle) else {
+                    break;
+                };
+                let byte = from + rel;
+                let end = byte + needle.len();
+                from = end.max(byte + 1);
+                if whole_word && !is_word_boundary(line, byte, end) {
+                    continue;
+                }
+                // Byte offset to char column in the original line (for
+                // lowercasing that changes byte length fall back safely).
+                let col = line
+                    .get(..byte)
+                    .map(|prefix| prefix.chars().count())
+                    .unwrap_or_else(|| line.chars().count());
                 let preview = line.trim().chars().take(200).collect();
                 hits.push(SearchHit {
                     path: path.clone(),
@@ -418,9 +463,13 @@ pub fn search_text_ex(
                     col,
                     preview,
                 });
-                if hits.len() >= limit {
+                line_hits += 1;
+                if hits.len() >= limit || line_hits >= 50 {
                     break;
                 }
+            }
+            if hits.len() >= limit {
+                break;
             }
         }
     }

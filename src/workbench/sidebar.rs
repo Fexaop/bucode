@@ -5,7 +5,7 @@ use std::thread;
 use blenderui::prelude::*;
 
 use crate::model::syntax::Language;
-use crate::model::workspace::search_text_ex;
+use crate::model::workspace::search_text_options;
 
 use super::{FocusArea, SidebarView, Workbench};
 
@@ -38,7 +38,7 @@ pub(super) fn lang_class(lang: Language) -> &'static str {
 }
 
 /// A small colored file badge (or a generic document icon).
-pub(super) fn file_icon(lang: Language) -> Div {
+pub(super) fn classic_file_icon(lang: Language) -> Div {
     if lang == Language::Plain {
         div()
             .class("icon")
@@ -109,6 +109,25 @@ impl Workbench {
             }
             bar = bar.child(item);
         }
+        // VS Code places the Manage / Settings gear at the bottom of the
+        // activity bar, separated from the views.
+        let settings_active = self.settings_open;
+        bar = bar
+            .child(div().class("activity-spacer"))
+            .child(
+                div()
+                    .id("activity-Settings")
+                    .class(if settings_active {
+                        "activity-item active"
+                    } else {
+                        "activity-item"
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_settings_view(cx);
+                    }))
+                    .child(div().class("activity-indicator"))
+                    .child(img().src("assets/icons/settings.svg")),
+            );
         bar
     }
 
@@ -118,15 +137,18 @@ impl Workbench {
             SidebarView::Search => "Search",
             SidebarView::SourceControl => "Source Control",
             SidebarView::Extensions => "Extensions",
+            SidebarView::Settings => "Settings",
         };
         let body = match self.sidebar {
             SidebarView::Explorer => self.render_explorer_body(cx),
             SidebarView::Search => self.render_search_body(cx),
             SidebarView::SourceControl => self.render_scm_body(cx),
             SidebarView::Extensions => self.render_extensions_body(cx),
+            SidebarView::Settings => self.render_settings_body(cx),
         };
         div()
             .class("sidebar")
+            .style(format!("width: {}px;", self.sidebar_w))
             .child(div().class("sidebar-title").child(title.to_uppercase()))
             .child(body)
     }
@@ -207,19 +229,15 @@ impl Workbench {
                 } else {
                     "assets/icons/chevron-right.svg"
                 };
-                let folder_icon = if row.expanded {
-                    "assets/icons/folder-open.svg"
-                } else {
-                    "assets/icons/folder.svg"
-                };
                 row_el = row_el
                     .child(div().class("chevron").child(img().src(chev)))
-                    .child(div().class("icon").child(img().src(folder_icon)))
+                    .child(self.folder_icon_for(&row.name, row.expanded))
                     .child(div().class("tree-label").child(row.name.clone()));
             } else {
+                let icon = self.file_icon_for(lang, Some(row.path.as_path()), &row.name);
                 row_el = row_el
                     .child(div().class("chevron"))
-                    .child(file_icon(lang))
+                    .child(icon)
                     .child(div().class("tree-label").child(row.name.clone()));
             }
             body = body.child(row_el);
@@ -259,20 +277,60 @@ impl Workbench {
             )
             .child(input);
 
+        let has_query = !self.search_query.trim().is_empty();
+        let case_on = self.search_case_sensitive;
+        let word_on = self.search_whole_word;
+        let options = div()
+            .class("search-options")
+            .child(
+                div()
+                    .id("search-case")
+                    .class(if case_on {
+                        "search-option active"
+                    } else {
+                        "search-option"
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.search_case_sensitive = !this.search_case_sensitive;
+                        if !this.search_query.trim().is_empty() {
+                            this.run_search(cx);
+                        }
+                        cx.notify();
+                    }))
+                    .child("Aa"),
+            )
+            .child(
+                div()
+                    .id("search-word")
+                    .class(if word_on {
+                        "search-option active"
+                    } else {
+                        "search-option"
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.search_whole_word = !this.search_whole_word;
+                        if !this.search_query.trim().is_empty() {
+                            this.run_search(cx);
+                        }
+                        cx.notify();
+                    }))
+                    .child("ab"),
+            );
         let mut body = div()
             .class("sidebar-body")
             .id("search-scroll")
-            .child(box_el);
+            .child(box_el)
+            .child(options);
 
         if self.search_running {
             body = body.child(div().class("sidebar-empty").child("Searching..."));
             return body;
         }
-        if !self.search_searched {
+        if !self.search_searched || !has_query {
             body = body.child(
                 div()
                     .class("sidebar-empty")
-                    .child("Search across the workspace. Press Enter to run the search."),
+                    .child("Type to search across the workspace (live results)."),
             );
             return body;
         }
@@ -296,10 +354,15 @@ impl Workbench {
             let path = results[i].path.clone();
             let lang = Language::from_path(&path);
             let rel = self.rel_path(&path);
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let icon = self.file_icon_for(lang, Some(&path), &name);
             body = body.child(
                 div()
                     .class("search-file")
-                    .child(file_icon(lang))
+                    .child(icon)
                     .child(span().class("tree-label").child(rel)),
             );
             while i < results.len() && results[i].path == path {
@@ -336,6 +399,10 @@ impl Workbench {
     /// Cancel any in-flight search and clear its results.
     pub(crate) fn invalidate_search(&mut self) {
         self.search_generation = self.search_generation.wrapping_add(1);
+        self.search_token.fetch_add(
+            1,
+            std::sync::atomic::Ordering::SeqCst,
+        );
         self.search_searched = false;
         self.search_running = false;
         self.search_results.clear();
@@ -346,25 +413,49 @@ impl Workbench {
     pub(crate) fn run_search(&mut self, cx: &mut Context<Self>) {
         self.search_generation = self.search_generation.wrapping_add(1);
         let generation = self.search_generation;
+        let token = self
+            .search_token
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        let shared_token = self.search_token.clone();
         let query = self.search_query.clone();
-        self.search_searched = true;
         self.search_results.clear();
         let Some(root) = self.workspace.root.clone() else {
             self.search_running = false;
+            self.search_searched = false;
             return;
         };
         if query.trim().is_empty() {
             self.search_running = false;
+            self.search_searched = false;
             return;
         }
+        self.search_searched = true;
         self.search_running = true;
         let excludes = self.settings.search_exclude.clone();
+        let case_sensitive = self.search_case_sensitive;
+        let whole_word = self.search_whole_word;
         let sender = cx.ui_sender();
         let weak = cx.weak_entity();
         let _ = thread::Builder::new()
             .name("bucode-search".into())
             .spawn(move || {
-                let hits = search_text_ex(&root, &query, 300, &excludes);
+                // Coalesce rapid keystrokes: only the latest query scans.
+                thread::sleep(std::time::Duration::from_millis(80));
+                if shared_token.load(std::sync::atomic::Ordering::SeqCst) != token {
+                    return;
+                }
+                let hits = search_text_options(
+                    &root,
+                    &query,
+                    300,
+                    &excludes,
+                    case_sensitive,
+                    whole_word,
+                );
+                if shared_token.load(std::sync::atomic::Ordering::SeqCst) != token {
+                    return;
+                }
                 let count = hits.len();
                 sender.send(move |app| {
                     weak.update(app, |wb, cx| {

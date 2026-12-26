@@ -1,0 +1,1446 @@
+//! Color themes and file icon themes.
+//!
+//! Color themes are plain CSS custom-property maps applied to the workbench
+//! root, plus a base [`Theme`] class (dark/light/high-contrast). Built-in
+//! themes cover the original three looks and a handful of popular palettes;
+//! extension-contributed VS Code theme JSON files are parsed with the same
+//! model.
+//!
+//! Icon themes follow the VS Code `contributes.iconThemes` JSON shape:
+//! `iconDefinitions`, `file`, `folder`, `folderExpanded`, `fileExtensions`,
+//! `fileNames`, `languageIds`, `folderNames` and `folderNamesExpanded`.
+//! Icons can be SVG/PNG files or font characters.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+
+use super::settings::Theme;
+
+/// A resolved color theme: base class, display label and CSS variable values
+/// (keys are custom-property names without the leading `--`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ColorTheme {
+    pub id: String,
+    pub label: String,
+    pub kind: Theme,
+    pub vars: BTreeMap<String, String>,
+    pub path: Option<PathBuf>,
+    pub is_builtin: bool,
+}
+
+impl ColorTheme {
+    /// CSS declaration block for this theme, suitable for `.style(...)` on
+    /// the workbench root element.
+    pub fn css(&self) -> String {
+        let mut css = String::new();
+        for (key, value) in &self.vars {
+            css.push_str("--");
+            css.push_str(key);
+            css.push_str(": ");
+            css.push_str(value);
+            css.push_str("; ");
+        }
+        css
+    }
+
+    /// CSS-safe class suffix for the theme.
+    pub fn slug(&self) -> String {
+        slugify(&self.label)
+    }
+}
+
+/// One icon definition from an icon theme.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IconDefinition {
+    pub icon_path: Option<PathBuf>,
+    pub font_character: Option<String>,
+    pub font_color: Option<String>,
+    pub font_size: Option<String>,
+    pub font_family: Option<String>,
+}
+
+impl IconDefinition {
+    pub fn has_visual(&self) -> bool {
+        self.icon_path.is_some() || self.font_character.is_some()
+    }
+}
+
+/// Resolved icon theme. Association maps store icon definition ids.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IconTheme {
+    pub id: String,
+    pub label: String,
+    pub is_builtin: bool,
+    /// The built-in classic look renders the existing colored CSS badges.
+    pub builtin_badges: bool,
+    pub definitions: BTreeMap<String, IconDefinition>,
+    pub file: Option<String>,
+    pub folder: Option<String>,
+    pub folder_expanded: Option<String>,
+    pub file_extensions: BTreeMap<String, String>,
+    pub file_names: BTreeMap<String, String>,
+    pub language_ids: BTreeMap<String, String>,
+    pub folder_names: BTreeMap<String, String>,
+    pub folder_names_expanded: BTreeMap<String, String>,
+}
+
+impl IconTheme {
+    pub fn definition(&self, id: &str) -> Option<&IconDefinition> {
+        self.definitions.get(id).filter(|d| d.has_visual())
+    }
+
+    /// Icon definition for a file, in VS Code precedence order: exact file
+    /// name, longest extension suffix, language id, then the default file icon.
+    pub fn file_definition(&self, name: &str, language_id: Option<&str>) -> Option<&IconDefinition> {
+        if self.builtin_badges {
+            return None;
+        }
+        if let Some(id) = self.file_names.get(name) {
+            if let Some(def) = self.definition(id) {
+                return Some(def);
+            }
+        }
+        let lower = name.to_ascii_lowercase();
+        let mut best: Option<(usize, &str)> = None;
+        for (ext, id) in &self.file_extensions {
+            if ext.is_empty() || !lower.ends_with(ext.as_str()) {
+                continue;
+            }
+            let boundary = lower.len() == ext.len()
+                || lower.as_bytes()[lower.len() - ext.len() - 1] == b'.';
+            if !boundary {
+                continue;
+            }
+            if best.is_none_or(|(len, _)| ext.len() > len) {
+                best = Some((ext.len(), id));
+            }
+        }
+        if let Some((_, id)) = best {
+            if let Some(def) = self.definition(id) {
+                return Some(def);
+            }
+        }
+        if let Some(lang) = language_id {
+            if let Some(id) = self.language_ids.get(lang) {
+                if let Some(def) = self.definition(id) {
+                    return Some(def);
+                }
+            }
+        }
+        self.file
+            .as_deref()
+            .and_then(|id| self.definition(id))
+    }
+
+    /// Icon definition for a folder, preferring expanded/folder-name specific
+    /// entries and falling back to the generic folder icon.
+    pub fn folder_definition(&self, name: &str, expanded: bool) -> Option<&IconDefinition> {
+        if self.builtin_badges {
+            return None;
+        }
+        let named = if expanded {
+            self.folder_names_expanded.get(name)
+        } else {
+            self.folder_names.get(name)
+        };
+        if let Some(def) = named.and_then(|id| self.definition(id)) {
+            return Some(def);
+        }
+        let fallback = if expanded {
+            self.folder_expanded.as_deref().or(self.folder.as_deref())
+        } else {
+            self.folder.as_deref()
+        };
+        fallback.and_then(|id| self.definition(id))
+    }
+}
+
+pub fn slugify(label: &str) -> String {
+    let mut out = String::new();
+    let mut dash = false;
+    for ch in label.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            dash = false;
+        } else if !dash && !out.is_empty() {
+            out.push('-');
+            dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "theme".to_string()
+    } else {
+        out
+    }
+}
+
+// ===========================================================================
+// Built-in color themes
+// ===========================================================================
+
+const BASE_DARK: &[(&str, &str)] = &[
+    ("bg", "#1f1f1f"),
+    ("bg-alt", "#181818"),
+    ("border", "#2b2b2b"),
+    ("fg", "#cccccc"),
+    ("fg-dim", "#9d9d9d"),
+    ("fg-title", "#e7e7e7"),
+    ("fg-section", "#bbbbbb"),
+    ("hover", "#2a2d2e"),
+    ("selected", "#37373d"),
+    ("input-bg", "#313131"),
+    ("input-border", "#3c3c3c"),
+    ("popup-bg", "#252526"),
+    ("popup-border", "#454545"),
+    ("active-bg", "#04395e"),
+    ("active-fg", "#ffffff"),
+    ("accent", "#0078d4"),
+    ("accent-hover", "#026ec1"),
+    ("tab-close-hover", "#4d4d4d"),
+    ("close-hover", "#c42b1c"),
+    ("placeholder", "#7a7a7a"),
+    ("placeholder-dim", "#8b8b8b"),
+    ("match", "#4fc1ff"),
+    ("match-active", "#9cdcfe"),
+    ("selection", "#264f78"),
+    ("current-line", "#282828"),
+    ("line-number", "#6e7681"),
+    ("cursor", "#aeafad"),
+    ("crumb-sep", "#6e6e6e"),
+    ("find-match", "rgba(234, 92, 0, 0.33)"),
+    ("find-current", "rgba(81, 92, 106, 0.85)"),
+    ("find-current-border", "#c8c8c8"),
+    ("bracket-match", "#888888"),
+    ("scrollbar", "rgba(121, 121, 121, 0.4)"),
+    ("scrollbar-hover", "rgba(160, 160, 160, 0.6)"),
+    ("shadow", "rgba(0, 0, 0, 0.5)"),
+    ("error", "#f14c4c"),
+    ("warning", "#cca700"),
+    ("info", "#3794ff"),
+    ("badge-fg", "#1f1f1f"),
+    ("tk-comment", "#6a9955"),
+    ("tk-keyword", "#569cd6"),
+    ("tk-control", "#c586c0"),
+    ("tk-type", "#4ec9b0"),
+    ("tk-function", "#dcdcaa"),
+    ("tk-macro", "#dcdcaa"),
+    ("tk-string", "#ce9178"),
+    ("tk-number", "#b5cea8"),
+    ("tk-operator", "#d4d4d4"),
+    ("tk-punctuation", "#d4d4d4"),
+    ("tk-property", "#9cdcfe"),
+    ("tk-tag", "#569cd6"),
+    ("tk-attribute", "#9cdcfe"),
+    ("tk-constant", "#4fc1ff"),
+    ("tk-variable", "#9cdcfe"),
+    ("tk-heading", "#569cd6"),
+    ("tk-link", "#4fc1ff"),
+    ("tk-emphasis", "#d4d4d4"),
+    ("tk-plain", "#d4d4d4"),
+];
+
+const BASE_LIGHT: &[(&str, &str)] = &[
+    ("bg", "#ffffff"),
+    ("bg-alt", "#f3f3f3"),
+    ("border", "#e5e5e5"),
+    ("fg", "#3b3b3b"),
+    ("fg-dim", "#6f6f6f"),
+    ("fg-title", "#1d1d1d"),
+    ("fg-section", "#424242"),
+    ("hover", "#e8e8e8"),
+    ("selected", "#dce8f5"),
+    ("input-bg", "#ffffff"),
+    ("input-border", "#cecece"),
+    ("popup-bg", "#f8f8f8"),
+    ("popup-border", "#c8c8c8"),
+    ("active-bg", "#0060c0"),
+    ("active-fg", "#ffffff"),
+    ("accent", "#005fb8"),
+    ("accent-hover", "#0258a8"),
+    ("tab-close-hover", "#c8c8c8"),
+    ("close-hover", "#e81123"),
+    ("placeholder", "#767676"),
+    ("placeholder-dim", "#8b8b8b"),
+    ("match", "#0066bf"),
+    ("match-active", "#0000ff"),
+    ("selection", "#add6ff"),
+    ("current-line", "#f2f2f2"),
+    ("line-number", "#237893"),
+    ("cursor", "#000000"),
+    ("crumb-sep", "#9d9d9d"),
+    ("find-match", "rgba(234, 92, 0, 0.25)"),
+    ("find-current", "rgba(255, 150, 50, 0.5)"),
+    ("find-current-border", "#f38518"),
+    ("bracket-match", "#8a8a8a"),
+    ("scrollbar", "rgba(100, 100, 100, 0.4)"),
+    ("scrollbar-hover", "rgba(100, 100, 100, 0.7)"),
+    ("shadow", "rgba(0, 0, 0, 0.2)"),
+    ("error", "#e51400"),
+    ("warning", "#bf8803"),
+    ("info", "#1a85ff"),
+    ("badge-fg", "#ffffff"),
+    ("tk-comment", "#008000"),
+    ("tk-keyword", "#0000ff"),
+    ("tk-control", "#af00db"),
+    ("tk-type", "#267f99"),
+    ("tk-function", "#795e26"),
+    ("tk-macro", "#795e26"),
+    ("tk-string", "#a31515"),
+    ("tk-number", "#098658"),
+    ("tk-operator", "#000000"),
+    ("tk-punctuation", "#000000"),
+    ("tk-property", "#001080"),
+    ("tk-tag", "#800000"),
+    ("tk-attribute", "#0451a5"),
+    ("tk-constant", "#0070c1"),
+    ("tk-variable", "#001080"),
+    ("tk-heading", "#800000"),
+    ("tk-link", "#0070c1"),
+    ("tk-emphasis", "#000000"),
+    ("tk-plain", "#000000"),
+];
+
+const BASE_HC: &[(&str, &str)] = &[
+    ("bg", "#000000"),
+    ("bg-alt", "#000000"),
+    ("border", "#6fc3df"),
+    ("fg", "#ffffff"),
+    ("fg-dim", "#d4d4d4"),
+    ("fg-title", "#ffffff"),
+    ("fg-section", "#ffffff"),
+    ("hover", "#1f1f1f"),
+    ("selected", "#0f4a85"),
+    ("input-bg", "#000000"),
+    ("input-border", "#6fc3df"),
+    ("popup-bg", "#000000"),
+    ("popup-border", "#6fc3df"),
+    ("active-bg", "#0078d4"),
+    ("active-fg", "#ffffff"),
+    ("accent", "#f38518"),
+    ("accent-hover", "#f8a24a"),
+    ("selection", "#264f78"),
+    ("current-line", "#0a0a0a"),
+    ("line-number", "#ffffff"),
+    ("cursor", "#ffffff"),
+    ("crumb-sep", "#d4d4d4"),
+    ("match", "#9cdcfe"),
+    ("match-active", "#ffffff"),
+    ("find-current-border", "#f38518"),
+    ("bracket-match", "#ffffff"),
+    ("error", "#f48771"),
+    ("warning", "#cca700"),
+    ("info", "#3794ff"),
+    ("badge-fg", "#000000"),
+    ("tk-comment", "#7ca668"),
+    ("tk-keyword", "#569cd6"),
+    ("tk-control", "#d670d6"),
+    ("tk-type", "#4ec9b0"),
+    ("tk-function", "#dcdcaa"),
+    ("tk-macro", "#dcdcaa"),
+    ("tk-string", "#ce9178"),
+    ("tk-number", "#b5cea8"),
+    ("tk-operator", "#d4d4d4"),
+    ("tk-punctuation", "#d4d4d4"),
+    ("tk-property", "#9cdcfe"),
+    ("tk-tag", "#569cd6"),
+    ("tk-attribute", "#9cdcfe"),
+    ("tk-constant", "#4fc1ff"),
+    ("tk-variable", "#9cdcfe"),
+    ("tk-heading", "#569cd6"),
+    ("tk-link", "#4fc1ff"),
+    ("tk-emphasis", "#ffffff"),
+    ("tk-plain", "#ffffff"),
+];
+
+/// Base CSS variables matching `src/workbench/theme.css` for a theme class.
+pub fn base_vars(kind: Theme) -> BTreeMap<String, String> {
+    let base = match kind {
+        Theme::Dark => BASE_DARK,
+        Theme::Light => BASE_LIGHT,
+        Theme::HighContrast => BASE_HC,
+    };
+    base.iter()
+        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+        .collect()
+}
+
+fn theme_with_overrides(
+    id: &str,
+    label: &str,
+    kind: Theme,
+    overrides: &[(&str, &str)],
+) -> ColorTheme {
+    let mut vars = base_vars(kind);
+    for (k, v) in overrides {
+        vars.insert((*k).to_string(), (*v).to_string());
+    }
+    ColorTheme {
+        id: id.to_string(),
+        label: label.to_string(),
+        kind,
+        vars,
+        path: None,
+        is_builtin: true,
+    }
+}
+
+const MONOKAI: &[(&str, &str)] = &[
+    ("bg", "#272822"),
+    ("bg-alt", "#1e1f1c"),
+    ("border", "#3b3d35"),
+    ("fg", "#f8f8f2"),
+    ("fg-dim", "#a6a69c"),
+    ("fg-title", "#f8f8f2"),
+    ("fg-section", "#f8f8f2"),
+    ("hover", "#3e3d32"),
+    ("selected", "#49483e"),
+    ("input-bg", "#1e1f1c"),
+    ("input-border", "#49483e"),
+    ("popup-bg", "#1e1f1c"),
+    ("popup-border", "#49483e"),
+    ("active-bg", "#49483e"),
+    ("accent", "#a6e22e"),
+    ("accent-hover", "#8fc923"),
+    ("selection", "#49483e"),
+    ("current-line", "#32332c"),
+    ("line-number", "#75715e"),
+    ("cursor", "#f8f8f0"),
+    ("match", "#e6db74"),
+    ("tk-comment", "#75715e"),
+    ("tk-keyword", "#f92672"),
+    ("tk-control", "#f92672"),
+    ("tk-type", "#66d9ef"),
+    ("tk-function", "#a6e22e"),
+    ("tk-macro", "#a6e22e"),
+    ("tk-string", "#e6db74"),
+    ("tk-number", "#ae81ff"),
+    ("tk-operator", "#f92672"),
+    ("tk-punctuation", "#f8f8f2"),
+    ("tk-property", "#f8f8f2"),
+    ("tk-tag", "#f92672"),
+    ("tk-attribute", "#a6e22e"),
+    ("tk-constant", "#ae81ff"),
+    ("tk-variable", "#f8f8f2"),
+    ("tk-heading", "#a6e22e"),
+    ("tk-link", "#66d9ef"),
+    ("tk-plain", "#f8f8f2"),
+];
+
+const DRACULA: &[(&str, &str)] = &[
+    ("bg", "#282a36"),
+    ("bg-alt", "#21222c"),
+    ("border", "#44475a"),
+    ("fg", "#f8f8f2"),
+    ("fg-dim", "#6272a4"),
+    ("fg-title", "#f8f8f2"),
+    ("fg-section", "#f8f8f2"),
+    ("hover", "#44475a"),
+    ("selected", "#44475a"),
+    ("input-bg", "#21222c"),
+    ("input-border", "#44475a"),
+    ("popup-bg", "#21222c"),
+    ("popup-border", "#44475a"),
+    ("active-bg", "#44475a"),
+    ("accent", "#bd93f9"),
+    ("accent-hover", "#a97ef0"),
+    ("selection", "#44475a"),
+    ("current-line", "#44475a"),
+    ("line-number", "#6272a4"),
+    ("cursor", "#f8f8f2"),
+    ("match", "#50fa7b"),
+    ("tk-comment", "#6272a4"),
+    ("tk-keyword", "#ff79c6"),
+    ("tk-control", "#ff79c6"),
+    ("tk-type", "#8be9fd"),
+    ("tk-function", "#50fa7b"),
+    ("tk-macro", "#50fa7b"),
+    ("tk-string", "#f1fa8c"),
+    ("tk-number", "#bd93f9"),
+    ("tk-operator", "#ff79c6"),
+    ("tk-punctuation", "#f8f8f2"),
+    ("tk-property", "#f8f8f2"),
+    ("tk-tag", "#ff79c6"),
+    ("tk-attribute", "#50fa7b"),
+    ("tk-constant", "#bd93f9"),
+    ("tk-variable", "#f8f8f2"),
+    ("tk-heading", "#bd93f9"),
+    ("tk-link", "#8be9fd"),
+    ("tk-plain", "#f8f8f2"),
+];
+
+const NORD: &[(&str, &str)] = &[
+    ("bg", "#2e3440"),
+    ("bg-alt", "#272c36"),
+    ("border", "#3b4252"),
+    ("fg", "#d8dee9"),
+    ("fg-dim", "#81a1c1"),
+    ("fg-title", "#eceff4"),
+    ("fg-section", "#e5e9f0"),
+    ("hover", "#3b4252"),
+    ("selected", "#434c5e"),
+    ("input-bg", "#2e3440"),
+    ("input-border", "#4c566a"),
+    ("popup-bg", "#3b4252"),
+    ("popup-border", "#4c566a"),
+    ("active-bg", "#434c5e"),
+    ("accent", "#88c0d0"),
+    ("accent-hover", "#8fbcbb"),
+    ("selection", "#434c5e"),
+    ("current-line", "#3b4252"),
+    ("line-number", "#4c566a"),
+    ("cursor", "#d8dee9"),
+    ("match", "#88c0d0"),
+    ("tk-comment", "#616e88"),
+    ("tk-keyword", "#81a1c1"),
+    ("tk-control", "#81a1c1"),
+    ("tk-type", "#8fbcbb"),
+    ("tk-function", "#88c0d0"),
+    ("tk-macro", "#88c0d0"),
+    ("tk-string", "#a3be8c"),
+    ("tk-number", "#b48ead"),
+    ("tk-operator", "#81a1c1"),
+    ("tk-punctuation", "#eceff4"),
+    ("tk-property", "#d8dee9"),
+    ("tk-tag", "#81a1c1"),
+    ("tk-attribute", "#8fbcbb"),
+    ("tk-constant", "#b48ead"),
+    ("tk-variable", "#d8dee9"),
+    ("tk-heading", "#88c0d0"),
+    ("tk-link", "#8fbcbb"),
+    ("tk-plain", "#d8dee9"),
+];
+
+const ONE_DARK: &[(&str, &str)] = &[
+    ("bg", "#282c34"),
+    ("bg-alt", "#21252b"),
+    ("border", "#3e4451"),
+    ("fg", "#abb2bf"),
+    ("fg-dim", "#5c6370"),
+    ("fg-title", "#e6e6e6"),
+    ("fg-section", "#d7dae0"),
+    ("hover", "#2c313a"),
+    ("selected", "#3e4451"),
+    ("input-bg", "#1d1f23"),
+    ("input-border", "#3e4451"),
+    ("popup-bg", "#21252b"),
+    ("popup-border", "#3e4451"),
+    ("active-bg", "#3e4451"),
+    ("accent", "#61afef"),
+    ("accent-hover", "#528bff"),
+    ("selection", "#3e4451"),
+    ("current-line", "#2c313c"),
+    ("line-number", "#495162"),
+    ("cursor", "#528bff"),
+    ("match", "#e5c07b"),
+    ("tk-comment", "#5c6370"),
+    ("tk-keyword", "#c678dd"),
+    ("tk-control", "#c678dd"),
+    ("tk-type", "#e5c07b"),
+    ("tk-function", "#61afef"),
+    ("tk-macro", "#56b6c2"),
+    ("tk-string", "#98c379"),
+    ("tk-number", "#d19a66"),
+    ("tk-operator", "#56b6c2"),
+    ("tk-punctuation", "#abb2bf"),
+    ("tk-property", "#e06c75"),
+    ("tk-tag", "#e06c75"),
+    ("tk-attribute", "#d19a66"),
+    ("tk-constant", "#d19a66"),
+    ("tk-variable", "#e06c75"),
+    ("tk-heading", "#61afef"),
+    ("tk-link", "#61afef"),
+    ("tk-plain", "#abb2bf"),
+];
+
+const SOLARIZED_LIGHT: &[(&str, &str)] = &[
+    ("bg", "#fdf6e3"),
+    ("bg-alt", "#eee8d5"),
+    ("border", "#d3cbb7"),
+    ("fg", "#657b83"),
+    ("fg-dim", "#93a1a1"),
+    ("fg-title", "#073642"),
+    ("fg-section", "#586e75"),
+    ("hover", "#eee8d5"),
+    ("selected", "#dfd8c4"),
+    ("input-bg", "#fffbf0"),
+    ("input-border", "#d3cbb7"),
+    ("popup-bg", "#fdf6e3"),
+    ("popup-border", "#d3cbb7"),
+    ("active-bg", "#268bd2"),
+    ("accent", "#268bd2"),
+    ("accent-hover", "#1f6fa8"),
+    ("selection", "#e4dcc6"),
+    ("current-line", "#f4edda"),
+    ("line-number", "#93a1a1"),
+    ("cursor", "#586e75"),
+    ("match", "#b58900"),
+    ("badge-fg", "#fdf6e3"),
+    ("tk-comment", "#93a1a1"),
+    ("tk-keyword", "#859900"),
+    ("tk-control", "#859900"),
+    ("tk-type", "#b58900"),
+    ("tk-function", "#268bd2"),
+    ("tk-macro", "#cb4b16"),
+    ("tk-string", "#2aa198"),
+    ("tk-number", "#d33682"),
+    ("tk-operator", "#859900"),
+    ("tk-punctuation", "#657b83"),
+    ("tk-property", "#268bd2"),
+    ("tk-tag", "#268bd2"),
+    ("tk-attribute", "#b58900"),
+    ("tk-constant", "#d33682"),
+    ("tk-variable", "#657b83"),
+    ("tk-heading", "#268bd2"),
+    ("tk-link", "#2aa198"),
+    ("tk-plain", "#657b83"),
+];
+
+const GRUVBOX_DARK: &[(&str, &str)] = &[
+    ("bg", "#282828"),
+    ("bg-alt", "#1d2021"),
+    ("border", "#3c3836"),
+    ("fg", "#ebdbb2"),
+    ("fg-dim", "#a89984"),
+    ("fg-title", "#fbf1c7"),
+    ("fg-section", "#d5c4a1"),
+    ("hover", "#3c3836"),
+    ("selected", "#504945"),
+    ("input-bg", "#1d2021"),
+    ("input-border", "#504945"),
+    ("popup-bg", "#3c3836"),
+    ("popup-border", "#504945"),
+    ("active-bg", "#504945"),
+    ("accent", "#fabd2f"),
+    ("accent-hover", "#d79921"),
+    ("selection", "#504945"),
+    ("current-line", "#32302f"),
+    ("line-number", "#7c6f64"),
+    ("cursor", "#ebdbb2"),
+    ("match", "#fabd2f"),
+    ("tk-comment", "#928374"),
+    ("tk-keyword", "#fb4934"),
+    ("tk-control", "#fb4934"),
+    ("tk-type", "#fabd2f"),
+    ("tk-function", "#b8bb26"),
+    ("tk-macro", "#fe8019"),
+    ("tk-string", "#b8bb26"),
+    ("tk-number", "#d3869b"),
+    ("tk-operator", "#fe8019"),
+    ("tk-punctuation", "#ebdbb2"),
+    ("tk-property", "#83a598"),
+    ("tk-tag", "#fb4934"),
+    ("tk-attribute", "#fabd2f"),
+    ("tk-constant", "#d3869b"),
+    ("tk-variable", "#ebdbb2"),
+    ("tk-heading", "#b8bb26"),
+    ("tk-link", "#83a598"),
+    ("tk-plain", "#ebdbb2"),
+];
+
+/// Built-in color themes, with the original three first.
+pub fn builtin_color_themes() -> Vec<ColorTheme> {
+    vec![
+        theme_with_overrides("dark-modern", Theme::Dark.name(), Theme::Dark, &[]),
+        theme_with_overrides("light-modern", Theme::Light.name(), Theme::Light, &[]),
+        theme_with_overrides("high-contrast", Theme::HighContrast.name(), Theme::HighContrast, &[]),
+        theme_with_overrides("monokai", "Monokai", Theme::Dark, MONOKAI),
+        theme_with_overrides("dracula", "Dracula", Theme::Dark, DRACULA),
+        theme_with_overrides("nord", "Nord", Theme::Dark, NORD),
+        theme_with_overrides("one-dark", "One Dark", Theme::Dark, ONE_DARK),
+        theme_with_overrides("gruvbox-dark", "Gruvbox Dark", Theme::Dark, GRUVBOX_DARK),
+        theme_with_overrides("solarized-light", "Solarized Light", Theme::Light, SOLARIZED_LIGHT),
+    ]
+}
+
+/// Find a color theme by id or display label (case-insensitive), with a few
+/// VS Code default-theme aliases.
+pub fn find_color_theme<'a>(themes: &'a [ColorTheme], name: &str) -> Option<&'a ColorTheme> {
+    let wanted = name.trim();
+    if wanted.is_empty() {
+        return None;
+    }
+    let alias = match wanted.to_ascii_lowercase().as_str() {
+        "dark+" | "default dark+" | "dark modern" => Some("dark-modern"),
+        "light+" | "default light+" | "light modern" => Some("light-modern"),
+        "hc" | "highcontrast" | "default high contrast" | "high contrast" => Some("high-contrast"),
+        _ => None,
+    };
+    let check = |theme: &&'a ColorTheme| {
+        theme.id.eq_ignore_ascii_case(wanted)
+            || theme.label.eq_ignore_ascii_case(wanted)
+            || alias.is_some_and(|a| theme.id == a)
+    };
+    themes.iter().find(|t| check(t))
+}
+
+/// Base [`Theme`] class for a built-in color theme name (extension themes fall
+/// back to `Theme::from_name`).
+pub fn builtin_theme_kind(name: &str) -> Option<Theme> {
+    let builtins = builtin_color_themes();
+    find_color_theme(&builtins, name).map(|t| t.kind)
+}
+
+// ===========================================================================
+// VS Code color-theme JSON parsing
+// ===========================================================================
+
+fn parse_color_hex(value: &str) -> Option<(u8, u8, u8)> {
+    let hex = value.trim().trim_start_matches('#');
+    if hex.len() == 3 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+        let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+        let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+        return Some((r, g, b));
+    }
+    if hex.len() >= 6 && hex[..6].chars().all(|c| c.is_ascii_hexdigit()) {
+        let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+        return Some((r, g, b));
+    }
+    None
+}
+
+fn luminance(value: &str) -> Option<f32> {
+    let (r, g, b) = parse_color_hex(value)?;
+    Some((0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b)) / 255.0)
+}
+
+fn vscode_color_var(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "editor.background" | "panel.background" | "terminal.background" => "bg",
+        "sideBar.background"
+        | "activityBar.background"
+        | "titleBar.activeBackground"
+        | "statusBar.background"
+        | "tab.activeBackground" => "bg-alt",
+        "editor.foreground" | "sideBar.foreground" | "foreground" => "fg",
+        "descriptionForeground" | "editorLineNumber.foreground" => "line-number",
+        "editorLineNumber.activeForeground" => "fg",
+        "editorCursor.foreground" => "cursor",
+        "editor.selectionBackground" | "editor.inactiveSelectionBackground" => "selection",
+        "editor.lineHighlightBackground" => "current-line",
+        "editor.findMatchBackground" | "editor.findMatchHighlightBackground" => "find-match",
+        "editor.findMatchBorder" | "editor.findMatchHighlightBorder" => "find-current-border",
+        "editorBracketMatch.border" => "bracket-match",
+        "focusBorder"
+        | "sideBar.border"
+        | "panel.border"
+        | "editorGroup.border"
+        | "tab.border"
+        | "input.border"
+        | "menu.border"
+        | "quickInput.border"
+        | "editorSuggestWidget.border" => "border",
+        "button.background" | "activityBarBadge.background" | "badge.background" => "accent",
+        "button.hoverBackground" => "accent-hover",
+        "list.hoverBackground" => "hover",
+        "list.activeSelectionBackground" | "list.inactiveSelectionBackground" => "selected",
+        "list.activeSelectionForeground" => "active-fg",
+        "input.background" => "input-bg",
+        "menu.background" | "quickInput.background" | "editorSuggestWidget.background" => "popup-bg",
+        "scrollbarSlider.background" => "scrollbar",
+        "scrollbarSlider.hoverBackground" => "scrollbar-hover",
+        "errorForeground" | "editorError.foreground" => "error",
+        "editorWarning.foreground" => "warning",
+        "editorInfo.foreground" => "info",
+        "terminal.foreground" => "fg",
+        _ => return None,
+    })
+}
+
+fn token_vars_for_scope(scope: &str) -> Vec<&'static str> {
+    let s = scope.trim();
+    let lower = s.to_ascii_lowercase();
+    if lower.is_empty() || lower == "source" || lower == "text" || lower == "text.plain" {
+        return vec!["tk-plain"];
+    }
+    if lower.starts_with("comment") || lower.starts_with("punctuation.definition.comment") {
+        return vec!["tk-comment"];
+    }
+    if lower.starts_with("keyword.control") {
+        return vec!["tk-control"];
+    }
+    if lower.starts_with("keyword.operator") {
+        return vec!["tk-operator"];
+    }
+    if lower.starts_with("keyword") || lower.starts_with("storage") {
+        return vec!["tk-keyword"];
+    }
+    if lower.contains("macro") {
+        return vec!["tk-macro"];
+    }
+    if lower.starts_with("entity.name.function")
+        || lower.starts_with("support.function")
+        || lower.starts_with("variable.function")
+    {
+        return vec!["tk-function"];
+    }
+    if lower.starts_with("entity.name.type")
+        || lower.starts_with("entity.name.class")
+        || lower.starts_with("entity.name.struct")
+        || lower.starts_with("entity.name.enum")
+        || lower.starts_with("entity.name.interface")
+        || lower.starts_with("entity.other.inherited-class")
+        || lower.starts_with("support.type")
+        || lower.starts_with("support.class")
+    {
+        return vec!["tk-type"];
+    }
+    if lower.starts_with("string") || lower.starts_with("punctuation.definition.string") {
+        return vec!["tk-string"];
+    }
+    if lower.starts_with("constant.numeric") {
+        return vec!["tk-number"];
+    }
+    if lower.starts_with("constant") || lower.starts_with("support.constant") {
+        return vec!["tk-constant"];
+    }
+    if lower.starts_with("entity.name.tag") || lower.starts_with("punctuation.definition.tag") {
+        return vec!["tk-tag"];
+    }
+    if lower.starts_with("entity.other.attribute-name") {
+        return vec!["tk-attribute"];
+    }
+    if lower.starts_with("variable.other.property")
+        || lower.starts_with("variable.other.member")
+        || lower.contains("mapping.key")
+        || lower.ends_with("object-literal.key")
+    {
+        return vec!["tk-property"];
+    }
+    if lower.starts_with("variable") || lower.starts_with("meta.definition.variable") {
+        return vec!["tk-variable"];
+    }
+    if lower.starts_with("markup.heading") {
+        return vec!["tk-heading"];
+    }
+    if lower.starts_with("markup.underline.link") || lower.starts_with("string.other.link") {
+        return vec!["tk-link"];
+    }
+    if lower.starts_with("markup.italic")
+        || lower.starts_with("markup.bold")
+        || lower.starts_with("markup.raw")
+        || lower.starts_with("markup.quote")
+    {
+        return vec!["tk-emphasis"];
+    }
+    if lower.starts_with("punctuation") {
+        return vec!["tk-punctuation"];
+    }
+    Vec::new()
+}
+
+fn apply_token_entries(vars: &mut BTreeMap<String, String>, entries: &Value) {
+    let Some(list) = entries.as_array() else {
+        return;
+    };
+    for entry in list {
+        let Some(settings) = entry.get("settings") else {
+            continue;
+        };
+        let Some(fg) = settings.get("foreground").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(scopes) = entry.get("scope") else {
+            continue;
+        };
+        let mut apply_scope = |scope: &str| {
+            for var in token_vars_for_scope(scope) {
+                vars.insert(var.to_string(), fg.to_string());
+            }
+        };
+        match scopes {
+            Value::String(s) => {
+                for part in s.split(',') {
+                    apply_scope(part);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    if let Some(s) = item.as_str() {
+                        for part in s.split(',') {
+                            apply_scope(part);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn load_theme_value(path: &Path, depth: u8) -> Result<Value, String> {
+    if depth > 4 {
+        return Err("theme include nesting too deep".into());
+    }
+    let text = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let value = super::settings::parse_jsonc(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    let Some(include) = value.get("include").and_then(Value::as_str) else {
+        return Ok(value);
+    };
+    let base_path = path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(include);
+    let mut base = load_theme_value(&base_path, depth + 1)?;
+    merge_theme_values(&mut base, &value);
+    Ok(base)
+}
+
+fn merge_theme_values(base: &mut Value, overlay: &Value) {
+    match (base, overlay) {
+        (Value::Object(a), Value::Object(b)) => {
+            for (k, v) in b {
+                match (k.as_str(), a.get_mut(k)) {
+                    ("tokenColors", Some(Value::Array(existing))) => {
+                        if let Some(items) = v.as_array() {
+                            existing.extend(items.iter().cloned());
+                        }
+                    }
+                    (_, Some(slot @ Value::Object(_))) if v.is_object() => {
+                        merge_theme_values(slot, v);
+                    }
+                    _ => {
+                        a.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+        (slot, overlay) => *slot = overlay.clone(),
+    }
+}
+
+/// Parse a VS Code color theme JSON value. `base_dir` is used to resolve
+/// `tokenColors`/`include` relative paths.
+pub fn parse_color_theme_json(
+    value: &Value,
+    base_dir: &Path,
+    id: &str,
+    fallback_label: &str,
+    path: Option<PathBuf>,
+) -> Result<ColorTheme, String> {
+    let label = value
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(fallback_label)
+        .to_string();
+    let type_name = value
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("dark")
+        .to_ascii_lowercase();
+    let mut kind = match type_name.as_str() {
+        "light" | "vs" | "vs-light" => Theme::Light,
+        "hc" | "high contrast" | "hc-black" | "hc-light" => Theme::HighContrast,
+        _ => Theme::Dark,
+    };
+    // Some themes omit `type`: infer from the editor background luminance.
+    if value.get("type").is_none() {
+        if let Some(bg) = value
+            .get("colors")
+            .and_then(|c| c.get("editor.background"))
+            .and_then(Value::as_str)
+        {
+            if luminance(bg).is_some_and(|l| l > 0.55) {
+                kind = Theme::Light;
+            }
+        }
+    }
+    let mut vars = base_vars(kind);
+    if let Some(colors) = value.get("colors").and_then(Value::as_object) {
+        for (key, raw) in colors {
+            let Some(color) = raw.as_str() else {
+                continue;
+            };
+            if let Some(var) = vscode_color_var(key) {
+                vars.insert(var.to_string(), color.to_string());
+            }
+            if key == "editor.foreground" {
+                vars.insert("tk-plain".to_string(), color.to_string());
+            }
+            if key == "button.background" {
+                vars.insert("accent".to_string(), color.to_string());
+            }
+        }
+    }
+    // Color theme tokenColors may be an inline array or a path to a JSON file.
+    match value.get("tokenColors") {
+        Some(Value::Array(_)) => {
+            if let Some(entries) = value.get("tokenColors") {
+                apply_token_entries(&mut vars, entries);
+            }
+        }
+        Some(Value::String(rel)) => {
+            let token_path = base_dir.join(rel);
+            match std::fs::read_to_string(&token_path)
+                .ok()
+                .and_then(|text| super::settings::parse_jsonc(&text).ok())
+            {
+                Some(entries) => apply_token_entries(&mut vars, &entries),
+                None => return Err(format!("cannot read tokenColors {}", token_path.display())),
+            }
+        }
+        _ => {}
+    }
+    Ok(ColorTheme {
+        id: id.to_string(),
+        label,
+        kind,
+        vars,
+        path,
+        is_builtin: false,
+    })
+}
+
+/// Load a color theme from a JSON file path.
+pub fn load_color_theme_file(path: &Path, id: &str, fallback_label: &str) -> Result<ColorTheme, String> {
+    let value = load_theme_value(path, 0)?;
+    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    parse_color_theme_json(&value, base_dir, id, fallback_label, Some(path.to_path_buf()))
+}
+
+// ===========================================================================
+// Icon themes
+// ===========================================================================
+
+fn parse_icon_definitions(value: &Value, base_dir: &Path) -> BTreeMap<String, IconDefinition> {
+    let mut out = BTreeMap::new();
+    let Some(defs) = value.get("iconDefinitions").and_then(Value::as_object) else {
+        return out;
+    };
+    for (id, raw) in defs {
+        let Some(obj) = raw.as_object() else {
+            continue;
+        };
+        let icon_path = obj.get("iconPath").and_then(Value::as_str).map(|p| {
+            let path = Path::new(p);
+            if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                base_dir.join(path)
+            }
+        });
+        let font_character = obj
+            .get("fontCharacter")
+            .and_then(Value::as_str)
+            .map(decode_font_character);
+        let font_color = obj.get("fontColor").and_then(Value::as_str).map(str::to_string);
+        let font_size = obj.get("fontSize").and_then(Value::as_str).map(str::to_string);
+        let font_family = obj.get("fontFamily").and_then(Value::as_str).map(str::to_string);
+        out.insert(
+            id.clone(),
+            IconDefinition {
+                icon_path,
+                font_character,
+                font_color,
+                font_size,
+                font_family,
+            },
+        );
+    }
+    out
+}
+
+/// VS Code stores `fontCharacter` as a literal character or as a `\uXXXX`
+/// style escape (`"\\E001"` means U+E001).
+fn decode_font_character(raw: &str) -> String {
+    let s = raw.trim();
+    let Some(hex) = s.strip_prefix('\\') else {
+        return s.to_string();
+    };
+    if (hex.len() == 4 || hex.len() == 6) && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        if let Ok(code) = u32::from_str_radix(hex, 16) {
+            if let Some(ch) = char::from_u32(code) {
+                return ch.to_string();
+            }
+        }
+    }
+    s.to_string()
+}
+
+fn string_map(value: &Value, key: &str, lowercase_keys: bool) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let Some(obj) = value.get(key).and_then(Value::as_object) else {
+        return out;
+    };
+    for (k, v) in obj {
+        let Some(id) = v.as_str() else {
+            continue;
+        };
+        let key = if lowercase_keys {
+            k.trim_start_matches('.').to_ascii_lowercase()
+        } else {
+            k.clone()
+        };
+        out.insert(key, id.to_string());
+    }
+    out
+}
+
+/// Parse a VS Code icon theme JSON value.
+pub fn parse_icon_theme_json(
+    value: &Value,
+    base_dir: &Path,
+    id: &str,
+    fallback_label: &str,
+) -> Result<IconTheme, String> {
+    let label = value
+        .get("label")
+        .or_else(|| value.get("name"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(fallback_label)
+        .to_string();
+    Ok(IconTheme {
+        id: id.to_string(),
+        label,
+        is_builtin: false,
+        builtin_badges: false,
+        definitions: parse_icon_definitions(value, base_dir),
+        file: value.get("file").and_then(Value::as_str).map(str::to_string),
+        folder: value.get("folder").and_then(Value::as_str).map(str::to_string),
+        folder_expanded: value
+            .get("folderExpanded")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        file_extensions: string_map(value, "fileExtensions", true),
+        file_names: string_map(value, "fileNames", false),
+        language_ids: string_map(value, "languageIds", false),
+        folder_names: string_map(value, "folderNames", false),
+        folder_names_expanded: string_map(value, "folderNamesExpanded", false),
+    })
+}
+
+/// Load an icon theme JSON file from disk.
+pub fn load_icon_theme_file(path: &Path, id: &str, fallback_label: &str) -> Result<IconTheme, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let value = super::settings::parse_jsonc(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    parse_icon_theme_json(&value, base_dir, id, fallback_label)
+}
+
+fn glyph_icon_theme(
+    id: &str,
+    label: &str,
+    glyphs: &[(&str, &str, &str, &str)],
+) -> IconTheme {
+    let mut defs = BTreeMap::new();
+    let mut file_extensions = BTreeMap::new();
+    let mut file_names = BTreeMap::new();
+    let mut language_ids = BTreeMap::new();
+    for (def_id, extensions, names, language) in glyphs {
+        let glyph = def_id
+            .split_once(':')
+            .map(|(g, _)| g)
+            .unwrap_or(def_id);
+        let color = def_id
+            .split_once(':')
+            .map(|(_, c)| c)
+            .unwrap_or("#cccccc");
+        defs.insert(
+            def_id.to_string(),
+            IconDefinition {
+                icon_path: None,
+                font_character: Some(glyph.to_string()),
+                font_color: Some(color.to_string()),
+                font_size: Some("11px".to_string()),
+                font_family: None,
+            },
+        );
+        for ext in extensions.split_whitespace() {
+            file_extensions.insert(ext.to_ascii_lowercase(), def_id.to_string());
+        }
+        for name in names.split_whitespace() {
+            file_names.insert(name.to_string(), def_id.to_string());
+        }
+        if !language.is_empty() {
+            language_ids.insert(language.to_string(), def_id.to_string());
+        }
+    }
+    IconTheme {
+        id: id.to_string(),
+        label: label.to_string(),
+        is_builtin: true,
+        builtin_badges: false,
+        definitions: defs,
+        file: None,
+        folder: None,
+        folder_expanded: None,
+        file_extensions,
+        file_names,
+        language_ids,
+        folder_names: BTreeMap::new(),
+        folder_names_expanded: BTreeMap::new(),
+    }
+}
+
+/// Built-in file icon themes.
+pub fn builtin_icon_themes() -> Vec<IconTheme> {
+    let classic = IconTheme {
+        id: "bucode-classic".to_string(),
+        label: "Bucode Classic".to_string(),
+        is_builtin: true,
+        builtin_badges: true,
+        ..Default::default()
+    };
+    let glyphs = &[
+        ("R:#dea584", "rs", "", "rust"),
+        ("P:#4b8bbe", "py pyw", "", "python"),
+        ("J:#f0db4f", "js mjs cjs jsx", "package-lock.json", "javascript"),
+        ("T:#3178c6", "ts tsx", "tsconfig.json", "typescript"),
+        ("{}:#cbcb41", "json jsonc", "", "json"),
+        ("M:#519aba", "md markdown mdx", "README.md", "markdown"),
+        ("G:#00add8", "go", "go.mod go.sum", "go"),
+        ("C:#599eff", "c h", "", "c"),
+        ("#:#f34b7d", "cpp cc cxx hpp hh", "", "cpp"),
+        ("<>:#e34c26", "html htm", "", "html"),
+        ("~:#563d7c", "css scss sass less", "", "css"),
+        ("$:#4d5a5e", "sh bash zsh fish", ".bashrc .zshrc", "shellscript"),
+        ("T:#9b9b9b", "toml", "Cargo.toml", "toml"),
+        ("Y:#cb171e", "yaml yml", "", "yaml"),
+        ("J:#cc3e44", "java", "", "java"),
+        ("§:#68217a", "cs", "", "csharp"),
+        ("S:#f05138", "swift", "", "swift"),
+        ("R:#cc342d", "rb", "Gemfile", "ruby"),
+        ("L:#000080", "lua", "", "lua"),
+        ("Q:#e38c00", "sql", "", "sql"),
+        ("X:#8a918c", "xml svg", "", "xml"),
+        ("◆:#6f6f6f", "txt lock log", ".gitignore .editorconfig", "plaintext"),
+    ];
+    let pastel = &[
+        ("R:#ffb4a2", "rs", "", "rust"),
+        ("P:#ffd6a5", "py pyw", "", "python"),
+        ("J:#fdffb6", "js mjs cjs jsx", "package-lock.json", "javascript"),
+        ("T:#a0c4ff", "ts tsx", "tsconfig.json", "typescript"),
+        ("{}:#bdb2ff", "json jsonc", "", "json"),
+        ("M:#b8f2e6", "md markdown mdx", "README.md", "markdown"),
+        ("G:#9bf6ff", "go", "go.mod go.sum", "go"),
+        ("C:#caffbf", "c h", "", "c"),
+        ("#:#ffadad", "cpp cc cxx hpp hh", "", "cpp"),
+        ("<>:#ffc6ff", "html htm", "", "html"),
+        ("~:#bdb2ff", "css scss sass less", "", "css"),
+        ("$:#b8f2e6", "sh bash zsh fish", ".bashrc .zshrc", "shellscript"),
+        ("T:#ffd6a5", "toml", "Cargo.toml", "toml"),
+        ("Y:#ffadad", "yaml yml", "", "yaml"),
+        ("J:#ffc6ff", "java", "", "java"),
+        ("§:#caffbf", "cs", "", "csharp"),
+        ("S:#ffb4a2", "swift", "", "swift"),
+        ("R:#ffadad", "rb", "Gemfile", "ruby"),
+        ("L:#a0c4ff", "lua", "", "lua"),
+        ("Q:#fdffb6", "sql", "", "sql"),
+        ("X:#bdb2ff", "xml svg", "", "xml"),
+        ("◆:#9a9a9a", "txt lock log", ".gitignore .editorconfig", "plaintext"),
+    ];
+    vec![
+        classic,
+        glyph_icon_theme("bucode-glyphs", "Bucode Glyphs", glyphs),
+        glyph_icon_theme("bucode-pastel", "Bucode Pastel", pastel),
+    ]
+}
+
+/// Find an icon theme by id or label (case-insensitive).
+pub fn find_icon_theme<'a>(themes: &'a [IconTheme], name: &str) -> Option<&'a IconTheme> {
+    let wanted = name.trim();
+    if wanted.is_empty() {
+        return None;
+    }
+    themes.iter().find(|t| {
+        t.id.eq_ignore_ascii_case(wanted) || t.label.eq_ignore_ascii_case(wanted)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_themes_are_complete_and_selectable() {
+        let themes = builtin_color_themes();
+        assert!(themes.len() >= 6);
+        assert_eq!(find_color_theme(&themes, "Light Modern").unwrap().kind, Theme::Light);
+        assert_eq!(find_color_theme(&themes, "high contrast").unwrap().kind, Theme::HighContrast);
+        let monokai = find_color_theme(&themes, "Monokai").unwrap();
+        assert_eq!(monokai.kind, Theme::Dark);
+        assert_eq!(monokai.vars.get("tk-keyword").map(String::as_str), Some("#f92672"));
+        assert_eq!(monokai.vars.get("bg").map(String::as_str), Some("#272822"));
+        assert!(monokai.css().contains("--tk-keyword: #f92672;"));
+        // Every theme defines all base variables of its class.
+        for theme in &themes {
+            for key in base_vars(theme.kind).keys() {
+                assert!(theme.vars.contains_key(key), "{} missing {key}", theme.label);
+            }
+        }
+        assert_eq!(builtin_theme_kind("Solarized Light"), Some(Theme::Light));
+        assert_eq!(builtin_theme_kind("Dracula"), Some(Theme::Dark));
+    }
+
+    #[test]
+    fn parses_extension_color_theme_json() {
+        let value = serde_json::json!({
+            "name": "Test Theme",
+            "type": "dark",
+            "colors": {
+                "editor.background": "#101010",
+                "editor.foreground": "#eeeeee",
+                "editorLineNumber.foreground": "#555555",
+                "focusBorder": "#ff00ff",
+                "button.background": "#00aa88"
+            },
+            "tokenColors": [
+                { "scope": "comment", "settings": { "foreground": "#008800" } },
+                { "scope": ["keyword", "storage"], "settings": { "foreground": "#ff5555" } },
+                { "scope": "string", "settings": { "foreground": "#ffee88" } },
+                { "scope": "entity.name.function", "settings": { "foreground": "#66ccff" } }
+            ]
+        });
+        let theme = parse_color_theme_json(&value, Path::new("/tmp"), "ext.theme", "Fallback", None).unwrap();
+        assert_eq!(theme.label, "Test Theme");
+        assert_eq!(theme.kind, Theme::Dark);
+        assert_eq!(theme.vars["bg"], "#101010");
+        assert_eq!(theme.vars["fg"], "#eeeeee");
+        assert_eq!(theme.vars["tk-plain"], "#eeeeee");
+        assert_eq!(theme.vars["line-number"], "#555555");
+        assert_eq!(theme.vars["accent"], "#00aa88");
+        assert_eq!(theme.vars["border"], "#ff00ff");
+        assert_eq!(theme.vars["tk-comment"], "#008800");
+        assert_eq!(theme.vars["tk-keyword"], "#ff5555");
+        assert_eq!(theme.vars["tk-string"], "#ffee88");
+        assert_eq!(theme.vars["tk-function"], "#66ccff");
+        assert!(!theme.is_builtin);
+    }
+
+    #[test]
+    fn parses_icon_theme_json_and_resolves_associations() {
+        let dir = std::env::temp_dir().join(format!("bucode-icon-theme-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let value = serde_json::json!({
+            "iconDefinitions": {
+                "rust": { "iconPath": "./rust.svg" },
+                "ts": { "fontCharacter": "T", "fontColor": "#3178c6" },
+                "cargo": { "fontCharacter": "\\E001", "fontColor": "#dea584" },
+                "folder": { "iconPath": "/abs/folder.svg" }
+            },
+            "file": "rust",
+            "folder": "folder",
+            "fileExtensions": { "rs": "rust", "d.ts": "ts", "ts": "ts" },
+            "fileNames": { "Cargo.toml": "cargo" },
+            "languageIds": { "rust": "rust" }
+        });
+        let theme = parse_icon_theme_json(&value, &dir, "ext.icons", "Fallback").unwrap();
+        assert_eq!(theme.label, "Fallback");
+        assert_eq!(
+            theme.file_definition("main.rs", None).unwrap().icon_path.as_deref(),
+            Some(dir.join("rust.svg").as_path())
+        );
+        let main_ts = theme.file_definition("main.ts", Some("typescript")).unwrap();
+        assert_eq!(main_ts.font_character.as_deref(), Some("T"));
+        assert_eq!(theme.file_definition("types.d.ts", None).unwrap().font_character.as_deref(), Some("T"));
+        assert_eq!(theme.file_definition("Cargo.toml", Some("toml")).unwrap().font_character.as_deref(), Some("\u{E001}"));
+        assert_eq!(theme.file_definition("unknown.xyz", Some("rust")).unwrap().icon_path.as_deref(), Some(dir.join("rust.svg").as_path()));
+        assert_eq!(theme.folder_definition("src", false).unwrap().icon_path.as_deref(), Some(Path::new("/abs/folder.svg")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn builtin_icon_themes_resolve_files_and_folders() {
+        let themes = builtin_icon_themes();
+        assert!(themes.len() >= 3);
+        let classic = find_icon_theme(&themes, "Bucode Classic").unwrap();
+        assert!(classic.builtin_badges);
+        let glyphs = find_icon_theme(&themes, "Bucode Glyphs").unwrap();
+        assert_eq!(glyphs.file_definition("main.rs", Some("rust")).unwrap().font_character.as_deref(), Some("R"));
+        assert_eq!(glyphs.file_definition("Cargo.toml", Some("toml")).unwrap().font_character.as_deref(), Some("T"));
+        assert_eq!(glyphs.file_definition("app.tsx", None).unwrap().font_color.as_deref(), Some("#3178c6"));
+    }
+
+    #[test]
+    fn loads_real_vscode_installed_theme_and_icon_theme_files() {
+        let Some(home) = std::env::var_os("HOME") else {
+            return;
+        };
+        let root = PathBuf::from(home).join(".vscode").join("extensions");
+        if !root.is_dir() {
+            return;
+        }
+        let mut color_candidates = 0usize;
+        let mut color_loaded = 0usize;
+        let mut icon_candidates = 0usize;
+        let mut icon_loaded = 0usize;
+        let mut entries: Vec<_> = std::fs::read_dir(&root)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        entries.sort();
+        for dir in entries {
+            let manifest_path = dir.join("package.json");
+            let Ok(text) = std::fs::read_to_string(&manifest_path) else {
+                continue;
+            };
+            let Ok(manifest) = super::super::settings::parse_jsonc(&text) else {
+                continue;
+            };
+            let contributes = manifest.get("contributes");
+            if let Some(themes) = contributes.and_then(|c| c.get("themes")).and_then(Value::as_array) {
+                for item in themes {
+                    let Some(rel) = item.get("path").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let path = dir.join(rel);
+                    if !path.exists() {
+                        continue;
+                    }
+                    color_candidates += 1;
+                    if let Ok(theme) = load_color_theme_file(&path, "test", "Test") {
+                        if theme.vars.contains_key("bg") && theme.vars.contains_key("tk-keyword") {
+                            color_loaded += 1;
+                        }
+                    }
+                    if color_loaded > 0 {
+                        break;
+                    }
+                }
+            }
+            if let Some(icon_themes) = contributes.and_then(|c| c.get("iconThemes")).and_then(Value::as_array) {
+                for item in icon_themes {
+                    let Some(rel) = item.get("path").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let path = dir.join(rel);
+                    if !path.exists() {
+                        continue;
+                    }
+                    icon_candidates += 1;
+                    if let Ok(theme) = load_icon_theme_file(&path, "test", "Test") {
+                        if theme.file_definition("main.ts", Some("typescript")).is_some()
+                            || theme.file_definition("main.rs", Some("rust")).is_some()
+                        {
+                            icon_loaded += 1;
+                        }
+                    }
+                    if icon_loaded > 0 {
+                        break;
+                    }
+                }
+            }
+            if color_loaded > 0 && icon_loaded > 0 {
+                break;
+            }
+        }
+        if color_candidates > 0 {
+            assert!(color_loaded > 0, "could not parse any installed VS Code color theme");
+        }
+        if icon_candidates > 0 {
+            assert!(icon_loaded > 0, "could not parse any installed VS Code icon theme");
+        }
+    }
+}

@@ -36,6 +36,7 @@ One crate, three layers, plus process glue:
 | `src/model/session.rs` | Per-workspace session file (open files, active index, cursor, scroll). |
 | `src/model/git.rs` | `git status --porcelain` parsing, staged/unstaged groups. |
 | `src/model/terminal.rs` | VT100 screen/cursor/colour model with scrollback. |
+| `src/model/theme.rs` | Built-in color/icon themes, VS Code theme JSON and icon-theme JSON parsers. |
 | `src/model/fuzzy.rs` | Subsequence fuzzy match, scoring, highlight runs, ranking. |
 | `src/model/commands.rs` | `COMMANDS` table: id, title, group, keybinding. |
 | `src/services/` | Background work and external integrations; talk to the UI through `UiSender`/`WeakEntity`. |
@@ -210,8 +211,37 @@ render through the same row mapping as the primary.
   requests formatting and writes in the response handler when the save was
   deferred (`formatting_before_save`).
 - **Terminal**: `services/pty.rs` reader thread feeds `model/terminal.rs`
-  through `UiSender`; key input writes to the PTY; panel tabs show Problems
-  (from the diagnostics store), Output (service log) and Terminal.
+  through `UiSender`; the model replies to terminal queries (DA1/DSR/window
+  size/OSC color), which the panel writes back to the PTY. Key input writes
+  to the PTY with VS Code-style clipboard chords and control-key pre-emption;
+  mouse drag selection, copy/paste, and a right-click context menu are handled
+  in `workbench/panel.rs`. The waiter thread lets the reader drain final PTY
+  output before sending `Exited`; the Terminal tab auto-starts the shell, has
+  VS Code-like toolbar actions, and resizing the panel resizes the PTY.
+- **Settings**: `model/settings.rs` merges user `<config>/User/settings.json`,
+  workspace `.vscode/settings.json`, and workspace `.bucode/settings.json`.
+  `workbench/settings.rs` renders a VS Code-style editor page (search,
+  User/Workspace scope tabs, switches/selects) opened by the bottom activity
+  gear or `Ctrl+Alt+,`; writes go to the selected scope's JSON file.
+- **Extensions state**: `model/extension_state.rs` stores global disabled ids
+  (`<config>/extensions.json`) and workspace overrides
+  (`<workspace>/.bucode/extensions.json`). The host receives the effective
+  disabled list at init, lists disabled extensions without commands/themes or
+  activation; the Extensions sidebar exposes Enable/Disable global/workspace
+  via a VS Code-style per-row gear menu.
+- **Git SCM**: `model/git.rs` runs status plus branch/fetch/pull/push/stash/
+  amend/create-branch operations; `workbench/git.rs` renders a VS Code-style
+  sidebar (branch row with refresh/overflow menu, commit box, section actions,
+  hover file actions, status letters on the right, file icons).
+- **Themes / icon themes**: `model/theme.rs` supplies built-ins and parses
+  VS Code `contributes.themes` (color JSON including `include`/`tokenColors`)
+  and `contributes.iconThemes` files. The workbench collects those
+  contributions at extension discovery time (no activation needed) and
+  resolves `workbench.colorTheme`/`workbench.iconTheme` into CSS variable
+  overrides applied on the root and an `IconTheme` used by explorer/tabs/search.
+- **Splitters**: `sidebar-resizer` and `panel-resizer` drag state updates
+  `sidebar_w`/`panel_h`; geometry and terminal PTY dimensions follow, and
+  double-click resets to defaults.
 - **Git**: commands shell out to `git` on worker threads and post status
   back; generation guards prevent stale updates after folder changes.
 - **Watcher**: `notify` recursive watcher posts changed paths; handler
@@ -289,7 +319,11 @@ render through the same row mapping as the primary.
 - Find is single-line, capped at 2,000 matches; workspace search skips files
   over 512 KiB / >20,000 files and returns limited hits per file.
 - Extension shim is a focused subset; no marketplace, debugger, webviews,
-  language providers or task/terminal API. Requires `bun` for extensions.
+  language providers or task/terminal API. It scans standard VS Code
+  extension directories so installed theme/icon/extension folders load
+  directly; custom `.woff` icon-font glyphs are not loaded (SVG/PNG icon paths
+  and built-in glyph/badge themes are used instead). Requires `bun` for
+  extensions.
 - Native window close does not prompt for dirty buffers.
 - Developed on Linux/X11 (and Xvfb); macOS experimental, Windows unverified.
 

@@ -289,6 +289,8 @@ pub struct SyntaxHighlighter {
     token_cache: HashMap<usize, Vec<Token>>,
     kind_cache: HashMap<Scope, Option<TokenKind>>,
     meta_cache: HashMap<Scope, bool>,
+    /// Reusable line + `\n` buffer for grammar parsing.
+    line_buf: String,
 }
 
 impl SyntaxHighlighter {
@@ -303,6 +305,7 @@ impl SyntaxHighlighter {
             token_cache: HashMap::new(),
             kind_cache: HashMap::new(),
             meta_cache: HashMap::new(),
+            line_buf: String::new(),
         }
     }
 
@@ -317,17 +320,17 @@ impl SyntaxHighlighter {
         self.last_idx = usize::MAX;
         self.last_tokens.clear();
         self.token_cache.clear();
+        self.states.clear();
         if self.syntax.is_none() || line_count > MAX_SYNTAX_LINES {
-            self.states.clear();
             return;
         }
-        self.states.clear();
-        self.states.resize_with(line_count + 1, || None);
+        // The state table is grown lazily as lines are parsed, so opening a
+        // large file doesn't allocate one slot per line up front.
         if let Some(syntax) = self.syntax {
-            self.states[0] = Some(LineState {
+            self.states.push(Some(LineState {
                 parse: ParseState::new(syntax),
                 scopes: ScopeStack::new(),
-            });
+            }));
         }
     }
 
@@ -358,7 +361,6 @@ impl SyntaxHighlighter {
             self.valid_states = 0;
             return;
         }
-        self.states.resize_with(line_count + 1, || None);
         self.valid_states = self.valid_states.min(line_count);
     }
 
@@ -403,30 +405,26 @@ impl SyntaxHighlighter {
             }
             self.token_cache.insert(self.last_idx, prev);
         }
-        if self.states.len() < line_count + 1 {
-            self.states.resize_with(line_count + 1, || None);
-        }
         if idx > self.valid_states.saturating_add(RESYNC_WINDOW) {
             let start = idx.saturating_sub(RESYNC_LINES).min(line_count - 1);
             let fresh = self.syntax.map(|syntax| LineState {
                 parse: ParseState::new(syntax),
                 scopes: ScopeStack::new(),
             });
-            for slot in self.states.iter_mut() {
-                *slot = None;
+            self.states.clear();
+            self.states.resize_with(idx + 2, || None);
+            if let Some(fresh) = fresh {
+                self.states[start] = Some(fresh);
             }
             self.token_cache.clear();
-            if let Some(fresh) = fresh {
-                if start < self.states.len() {
-                    self.states[start] = Some(fresh);
-                }
-            }
             self.valid_states = start;
             self.last_idx = usize::MAX;
         }
         if self.states.is_empty() || (self.valid_states == 0 && self.states[0].is_none()) {
             if let Some(syntax) = self.syntax {
-                self.states.resize_with(line_count + 1, || None);
+                if self.states.len() <= idx + 1 {
+                    self.states.resize_with(idx + 2, || None);
+                }
                 self.states[0] = Some(LineState {
                     parse: ParseState::new(syntax),
                     scopes: ScopeStack::new(),
@@ -434,6 +432,10 @@ impl SyntaxHighlighter {
                 self.valid_states = 0;
             }
         }
+        if self.states.len() < idx + 2 {
+            self.states.resize_with(idx + 2, || None);
+        }
+        let mut line_buf = std::mem::take(&mut self.line_buf);
         let mut k = idx.min(self.valid_states);
         while k <= idx && k < line_count {
             let Some(mut state) = self.states[k].clone() else {
@@ -446,16 +448,18 @@ impl SyntaxHighlighter {
                 self.valid_states = 0;
                 continue;
             };
-            let mut line_nl = rope.line(k).into_owned();
-            line_nl.push('\n');
-            let line_bytes = line_nl.len() - 1;
-            let ops = match state.parse.parse_line(&line_nl, &SYNTAX_SET) {
+            line_buf.clear();
+            let line = rope.line(k);
+            line_buf.push_str(&line);
+            line_buf.push('\n');
+            let line_bytes = line_buf.len() - 1;
+            let ops = match state.parse.parse_line(&line_buf, &SYNTAX_SET) {
                 Ok(ops) => ops,
                 Err(_) => Vec::new(),
             };
             let mut stack = state.scopes.clone();
             if k == idx {
-                self.last_tokens = self.emit_tokens(&line_nl[..line_bytes], &ops, &mut stack);
+                self.last_tokens = self.emit_tokens(&line_buf[..line_bytes], &ops, &mut stack);
                 self.last_idx = idx;
             } else {
                 for (_, op) in &ops {
@@ -469,6 +473,7 @@ impl SyntaxHighlighter {
             self.valid_states = self.valid_states.max(k + 1);
             k += 1;
         }
+        self.line_buf = line_buf;
         if idx >= line_count {
             self.last_tokens.clear();
             self.last_idx = usize::MAX;

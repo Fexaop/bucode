@@ -18,6 +18,7 @@ Results for this machine and versions: [RESULTS.md](RESULTS.md).
 | `typing.py` | Typing-to-first-paint benchmark: real X11 window on Xvfb, XTEST key injection, XDamage timing, Ctrl+S buffer check; writes TSV/meta like `bench.py`. |
 | `run.sh` | One-shot full run (builds release bucode, calls `bench.py`). |
 | `large_file.py` | Large-file benchmark orchestrator: builds/runs `src/bin/largefile-bench.rs` per size and writes `RESULTS_LARGE_FILES.md`. |
+| `graph.py` | Renders benchmark TSVs as dark horizontal grouped-bar SVG charts with the "Apple scale" (log-ratio: +10% = 2× bar length). |
 | `largefile-bench.rs` | (in `src/bin/`) Rope-backed `TextDocument` benchmark: open, edits, undo/redo, find, save, line access, peak RSS. |
 | `fixtures/extensions/bench-first-call/` | Test extension installed in all three editors: records launch to the first answer from the main thread (`extension_s`). |
 | `results/` | Raw TSV (`<date>.tsv`), metadata (`<date>.meta.json`) and docs. |
