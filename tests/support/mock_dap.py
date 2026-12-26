@@ -17,6 +17,7 @@ class Server:
     def __init__(self):
         self.seq = 1
         self.breakpoints = {}  # path -> [lines]
+        self.raw_breakpoints = {}  # path -> [breakpoint dicts as received]
         self.program = None
         self.stop_line = 1
         self.stop_path = None
@@ -113,6 +114,8 @@ class Server:
                     "supportsTerminateRequest": True,
                     "supportsRestartRequest": False,
                     "supportsConditionalBreakpoints": True,
+                    "supportsHitConditionalBreakpoints": True,
+                    "supportsLogPoints": True,
                     "supportsEvaluateForHovers": True,
                     "supportsStepBack": False,
                     "exceptionBreakpointFilters": [],
@@ -138,6 +141,7 @@ class Server:
                 result.append({"id": len(lines), "verified": True, "line": line})
             if path:
                 self.breakpoints[path] = lines
+                self.raw_breakpoints[path] = raw_bps
                 if lines:
                     self.stop_path = path
                     self.stop_line = lines[0]
@@ -236,7 +240,19 @@ class Server:
             self.respond(req, {"variables": variables})
         elif command == "evaluate":
             expr = args.get("expression", "")
-            if expr.strip() == "x":
+            if expr.strip() == "__breakpoints__":
+                result = json.dumps(
+                    {path: self.raw_breakpoints.get(path, []) for path in sorted(self.raw_breakpoints)}
+                )
+                vtype = "json"
+            elif expr.strip() == "unknown_var":
+                self.respond(
+                    req,
+                    success=False,
+                    message="NameError: name 'unknown_var' is not defined",
+                )
+                return
+            elif expr.strip() == "x":
                 result = "42"
                 vtype = "int"
             elif expr.strip() == "msg":

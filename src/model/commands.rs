@@ -342,6 +342,12 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("F9"),
     },
     Command {
+        id: "debug.add_watch",
+        title: "Add Watch Expression",
+        group: CommandGroup::Run,
+        keybinding: None,
+    },
+    Command {
         id: "debug.open_launch",
         title: "Open launch.json",
         group: CommandGroup::Run,

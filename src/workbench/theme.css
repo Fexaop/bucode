@@ -2947,6 +2947,80 @@ html, body {
   color: var(--fg);
 }
 
+.debug-bp-badge {
+  flex: none;
+  font-size: 9px;
+  text-transform: uppercase;
+  letter-spacing: 0.3px;
+  color: var(--fg-dim);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  padding: 0 3px;
+  line-height: 14px;
+}
+
+.debug-watch-header {
+  justify-content: space-between;
+}
+
+.debug-header-btn {
+  width: 18px;
+  height: 18px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 3px;
+  font-size: 15px;
+  line-height: 1;
+  color: var(--fg);
+  cursor: pointer;
+}
+
+.debug-header-btn:hover {
+  background: var(--hover);
+}
+
+.debug-watch-row {
+  height: 22px;
+  flex: none;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  padding: 0 8px 0 16px;
+  gap: 4px;
+  font-size: 12px;
+  font-family: 'JetBrains Mono', monospace;
+  white-space: nowrap;
+  overflow: hidden;
+  cursor: pointer;
+}
+
+.debug-watch-row:hover {
+  background: var(--hover);
+}
+
+.debug-watch-expr {
+  color: var(--tk-property);
+  flex: none;
+}
+
+.debug-watch-sep {
+  color: var(--fg-dim);
+  flex: none;
+}
+
+.debug-watch-value {
+  flex: 1;
+  min-width: 0;
+  color: var(--tk-number);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.debug-watch-value.error {
+  color: var(--error);
+}
+
 .debug-bp-remove {
   width: 16px;
   height: 16px;
@@ -3151,6 +3225,28 @@ html, body {
 
 .breakpoint-dot.verified {
   background: var(--error);
+}
+
+.breakpoint-dot.conditional {
+  box-shadow: 0 0 0 1.5px var(--bg), 0 0 0 2.5px var(--warning);
+}
+
+.breakpoint-dot.logpoint {
+  border-radius: 2px;
+  background: var(--warning);
+}
+
+.breakpoint-menu {
+  position: absolute;
+  min-width: 200px;
+  padding: 4px 0;
+  background: var(--popup-bg);
+  border: 1px solid var(--popup-border);
+  border-radius: 4px;
+  box-shadow: 0 4px 14px var(--shadow);
+  z-index: 200;
+  display: flex;
+  flex-direction: column;
 }
 
 .debug-exec-glyph {

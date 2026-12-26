@@ -209,6 +209,10 @@ impl Workbench {
                 self.input_key(e, window, cx);
                 return;
             }
+            Overlay::DebugInput(_) => {
+                self.debug_input_key(e, window, cx);
+                return;
+            }
             Overlay::Confirm(_) => {
                 self.confirm_key(e, window, cx);
                 return;
@@ -222,6 +226,14 @@ impl Workbench {
                 return;
             }
             Overlay::None => {}
+        }
+        if self.debug_bp_menu.is_some() {
+            if e.keystroke.key == "Escape" {
+                self.debug_bp_menu = None;
+                cx.notify();
+                return;
+            }
+            self.debug_bp_menu = None;
         }
         if self.menu.is_some() {
             if e.keystroke.key == "Escape" {
@@ -1625,21 +1637,22 @@ impl Workbench {
             }
 
             if rv.first_seg && bp_lines.contains(&rv.line) {
-                let verified = self
-                    .debug
-                    .breakpoints
-                    .iter()
-                    .find(|b| {
-                        b.line == rv.line
-                            && doc_key.as_deref()
-                                == Some(crate::model::debug::normalize_path(&b.path).as_path())
-                    })
-                    .is_some_and(|b| b.verified);
-                let class = if verified {
-                    "breakpoint-dot verified"
-                } else {
-                    "breakpoint-dot"
-                };
+                let bp = self.debug.breakpoints.iter().find(|b| {
+                    b.line == rv.line
+                        && doc_key.as_deref()
+                            == Some(crate::model::debug::normalize_path(&b.path).as_path())
+                });
+                let mut class = String::from("breakpoint-dot");
+                if let Some(bp) = bp {
+                    if bp.verified {
+                        class.push_str(" verified");
+                    }
+                    if bp.log_message.is_some() {
+                        class.push_str(" logpoint");
+                    } else if bp.condition.is_some() || bp.hit_condition.is_some() {
+                        class.push_str(" conditional");
+                    }
+                }
                 numbers.push(
                     div()
                         .id(format!("breakpoint-dot-{}", rv.line))
@@ -1754,7 +1767,31 @@ impl Workbench {
                     cx.stop_propagation();
                     cx.notify();
                 }),
-            );
+            )
+            .on_context_menu(cx.listener(|this, e: &ContextMenuEvent, _, cx| {
+                cx.stop_propagation();
+                this.refresh_active_wrap();
+                let rel_y = e.position.y.0 - this.geom.vp_y;
+                let scroll_y = this.active_doc().map(|o| o.scroll_y).unwrap_or(0.0);
+                let row_count = this.active_row_count().max(1);
+                let row = ((rel_y + scroll_y) / LINE_H).floor().max(0.0) as usize;
+                let row = row.min(row_count.saturating_sub(1));
+                let line = this.line_for_row(row);
+                let Some(path) = this
+                    .active
+                    .and_then(|i| this.docs.get(i))
+                    .and_then(|o| o.doc.path.clone())
+                else {
+                    return;
+                };
+                this.debug_bp_menu = Some(super::BreakpointMenuState {
+                    path,
+                    line,
+                    x: e.position.x.0 + 4.0,
+                    y: e.position.y.0 + 4.0,
+                });
+                cx.notify();
+            }));
         for n in numbers {
             gutter = gutter.child(n);
         }

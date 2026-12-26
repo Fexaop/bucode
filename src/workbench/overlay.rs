@@ -11,9 +11,9 @@ use crate::model::settings::Theme;
 use crate::services::exthost::ExtQuickPickItem;
 
 use super::{
-    ConfirmAction, ConfirmState, ExtInputBoxState, ExtQuickPickItemState, ExtQuickPickState,
-    FocusArea, InputState, Overlay, PaletteItem, PaletteMode, PalettePayload, PaletteState,
-    Workbench,
+    ConfirmAction, ConfirmState, DebugInputState, ExtInputBoxState, ExtQuickPickItemState,
+    ExtQuickPickState, FocusArea, InputState, Overlay, PaletteItem, PaletteMode, PalettePayload,
+    PaletteState, Workbench,
 };
 
 const PALETTE_ROWS: usize = 12;
@@ -732,6 +732,59 @@ impl Workbench {
         cx.notify();
     }
 
+    pub(crate) fn debug_input_key(
+        &mut self,
+        e: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = e.keystroke.key.as_str();
+        let mods = &e.keystroke.modifiers;
+        match key {
+            "Escape" => {
+                self.overlay = Overlay::None;
+                self.focus = FocusArea::Editor;
+            }
+            "Return" | "KP_Enter" => {
+                self.submit_debug_input(window, cx);
+                return;
+            }
+            "BackSpace" => {
+                if let Overlay::DebugInput(state) = &mut self.overlay {
+                    if mods.control || mods.alt {
+                        super::delete_word_backward(&mut state.value);
+                    } else {
+                        state.value.pop();
+                    }
+                }
+            }
+            "Delete" => {
+                if mods.control {
+                    if let Overlay::DebugInput(state) = &mut self.overlay {
+                        super::delete_word_forward(&mut state.value);
+                    }
+                }
+            }
+            "space" => {
+                if let Overlay::DebugInput(state) = &mut self.overlay {
+                    state.value.push(' ');
+                }
+            }
+            _ => {
+                if !mods.control && !mods.alt {
+                    if let Some(ch) = e.keystroke.key_char.as_deref() {
+                        if !ch.is_empty() && ch.chars().all(|c| !c.is_control()) {
+                            if let Overlay::DebugInput(state) = &mut self.overlay {
+                                state.value.push_str(ch);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
     pub(crate) fn confirm_key(
         &mut self,
         e: &KeyDownEvent,
@@ -815,6 +868,7 @@ impl Workbench {
             Overlay::None => return None,
             Overlay::Palette(state) => self.render_palette(state, cx),
             Overlay::Input(state) => self.render_input_prompt(state, cx),
+            Overlay::DebugInput(state) => self.render_debug_input_prompt(state, cx),
             Overlay::Confirm(state) => self.render_confirm(state, cx),
             Overlay::ExtQuickPick(state) => self.render_ext_quick_pick(state, cx),
             Overlay::ExtInputBox(state) => self.render_ext_input_box(state, cx),
@@ -1196,6 +1250,24 @@ impl Workbench {
     }
 
     fn render_input_prompt(&self, state: &InputState, _cx: &mut Context<Self>) -> Div {
+        let mut input = span().class(if state.value.is_empty() {
+            "palette-input placeholder"
+        } else {
+            "palette-input"
+        });
+        if state.value.is_empty() {
+            input = input.child("Type a value and press Enter");
+        } else {
+            input = input.child(state.value.clone());
+        }
+        div()
+            .class("palette-box")
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(div().class("palette-title").child(state.title.clone()))
+            .child(div().class("palette-input-row").child(input))
+    }
+
+    fn render_debug_input_prompt(&self, state: &DebugInputState, _cx: &mut Context<Self>) -> Div {
         let mut input = span().class(if state.value.is_empty() {
             "palette-input placeholder"
         } else {

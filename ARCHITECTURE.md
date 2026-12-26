@@ -237,10 +237,17 @@ render through the same row mapping as the primary.
   `threads → stackTrace → scopes → variables` chain; `Continued`/`Terminated`/
   `Exited` reset stop state or the whole session. `Output` lines append to
   `DebugState::console`, rendered by the Debug Console panel, and the prompt
-  sends `evaluate`. Breakpoint toggles (gutter click, F9, sidebar remove)
-  re-send `setBreakpoints` for that file while a session is initialized.
-  `debug_client.shutdown()` runs on stop/restart/drop; the UI only receives
-  callbacks through `UiSender`.
+  sends `evaluate`. Breakpoint toggles (gutter click, F9, sidebar remove) and
+  condition/hit-count/log-message edits (right-click gutter dot or sidebar row
+  → `#breakpoint-menu` → `Overlay::DebugInput`) re-send `setBreakpoints` for
+  that file while a session is initialized; payloads include `condition`,
+  `hitCondition` and `logMessage` only when the adapter advertised the matching
+  capability. Watch expressions live in `DebugState::watches`; they evaluate
+  through `evaluate` with context `watch` (`DapRequestTag::EvaluateWatch`) on
+  stop, frame selection and add-while-stopped, clear results on resume/
+  termination while keeping expressions, and render in the sidebar WATCH
+  section with inline errors. `debug_client.shutdown()` runs on stop/restart/
+  drop; the UI only receives callbacks through `UiSender`.
 - **Terminal**: `services/pty.rs` reader thread feeds `model/terminal.rs`
   through `UiSender`; the model replies to terminal queries (DA1/DSR/window
   size/OSC color), which the panel writes back to the PTY. Key input writes
@@ -267,9 +274,11 @@ render through the same row mapping as the primary.
 - **Debugger state**: `DebugState` is cloned/UI-facing data owned by
   `Workbench`; `variables_by_ref` maps each scope reference to its variables
   and `rebuild_variables` mirrors the first scope into `variables` for tests
-  and status summaries. `current_line` and `breakpoints` drive editor
-  decorations (paused-line highlight, execution glyph, gutter dots); the
-  decorator reads normalized paths per frame without touching DAP.
+  and status summaries. Breakpoints carry optional `condition`,
+  `hit_condition` and `log_message`; `watches` stores expression/value/error
+  rows. `current_line` and `breakpoints` drive editor decorations (paused-line
+  highlight, execution glyph, gutter dots with conditional/logpoint classes);
+  the decorator reads normalized paths per frame without touching DAP.
 - **Themes / icon themes**: `model/theme.rs` supplies built-ins and parses
   VS Code `contributes.themes` (color JSON including `include`/`tokenColors`)
   and `contributes.iconThemes` files. The workbench collects those
@@ -369,9 +378,9 @@ render through the same row mapping as the primary.
   document highlights or lightbulb UI; code actions are invoked from the
   palette. Rename is single-cursor and applies whole-file edits without a
   preview step.
-- Debugger UI covers breakpoints, stepping, call stack, scopes/variables,
-  evaluate and launch/attach configs. No breakpoint conditions/logpoints,
-  watch expressions, inline values, exception UI, data breakpoints or
+- Debugger UI covers breakpoints (with condition/hit-count/logpoint editing),
+  watch expressions, stepping, call stack, scopes/variables, evaluate and
+  launch/attach configs. No inline values, exception UI, data breakpoints or
   `vscode.debug` API; adapters must be configured in `bucode.debugAdapters`.
 - Extension shim is a focused subset; no marketplace, debugger API, webviews,
   task/terminal API, open/save dialogs, message-item selection, or input

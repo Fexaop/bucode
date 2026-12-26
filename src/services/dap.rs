@@ -19,7 +19,7 @@ use std::thread;
 
 use serde_json::{Value, json};
 
-use crate::model::debug::{DapFrame, DapScope, DapVariable};
+use crate::model::debug::{Breakpoint, DapFrame, DapScope, DapVariable};
 
 pub type DapCallback = Arc<dyn Fn(DapEvent) + Send + Sync>;
 
@@ -49,6 +49,7 @@ pub enum DapRequestTag {
     Pause { thread_id: i64 },
     Disconnect,
     Evaluate,
+    EvaluateWatch { index: usize, expression: String },
     SetExceptionBreakpoints,
     Restart,
 }
@@ -144,6 +145,9 @@ pub struct DapCapabilities {
     pub supports_terminate: bool,
     pub supports_configuration_done: bool,
     pub supports_restart: bool,
+    pub supports_conditional_breakpoints: bool,
+    pub supports_hit_conditional_breakpoints: bool,
+    pub supports_log_points: bool,
 }
 
 impl Default for DapCapabilities {
@@ -153,6 +157,9 @@ impl Default for DapCapabilities {
             supports_terminate: false,
             supports_configuration_done: false,
             supports_restart: false,
+            supports_conditional_breakpoints: false,
+            supports_hit_conditional_breakpoints: false,
+            supports_log_points: false,
         }
     }
 }
@@ -164,6 +171,9 @@ pub fn parse_capabilities(result: &Value) -> DapCapabilities {
         supports_terminate: flag("supportsTerminateRequest"),
         supports_configuration_done: flag("supportsConfigurationDoneRequest"),
         supports_restart: flag("supportsRestartRequest"),
+        supports_conditional_breakpoints: flag("supportsConditionalBreakpoints"),
+        supports_hit_conditional_breakpoints: flag("supportsHitConditionalBreakpoints"),
+        supports_log_points: flag("supportsLogPoints"),
     }
 }
 
@@ -333,23 +343,38 @@ pub fn initialize_args(adapter_id: &str) -> Value {
     })
 }
 
-/// DAP `setBreakpoints` arguments for one source file.
-pub fn set_breakpoints_args(path: &Path, lines: &[usize]) -> Value {
+/// DAP `setBreakpoints` arguments for one source file. Breakpoint lines are
+/// 0-based in the model and 1-based on the wire. Conditional/hit-count/log
+/// options are emitted when set; callers gate them on adapter capabilities.
+pub fn set_breakpoints_args(path: &Path, breakpoints: &[Breakpoint]) -> Value {
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let breakpoints: Vec<Value> = lines
+    let items: Vec<Value> = breakpoints
         .iter()
-        .map(|line| json!({ "line": line + 1 }))
+        .map(|bp| {
+            let mut obj = json!({ "line": bp.line + 1 });
+            if let Some(condition) = bp.condition.as_deref().filter(|s| !s.is_empty()) {
+                obj["condition"] = json!(condition);
+            }
+            if let Some(hit) = bp.hit_condition.as_deref().filter(|s| !s.is_empty()) {
+                obj["hitCondition"] = json!(hit);
+            }
+            if let Some(log) = bp.log_message.as_deref().filter(|s| !s.is_empty()) {
+                obj["logMessage"] = json!(log);
+            }
+            obj
+        })
         .collect();
+    let lines: Vec<usize> = breakpoints.iter().map(|bp| bp.line + 1).collect();
     json!({
         "source": {
             "name": name,
             "path": path.display().to_string(),
         },
-        "breakpoints": breakpoints,
-        "lines": lines.iter().map(|l| l + 1).collect::<Vec<_>>(),
+        "breakpoints": items,
+        "lines": lines,
         "sourceModified": false,
     })
 }
@@ -698,12 +723,18 @@ mod tests {
         let caps = parse_capabilities(&json!({
             "supportsConfigurationDoneRequest": true,
             "supportsTerminateRequest": true,
-            "supportsRestartRequest": false
+            "supportsRestartRequest": false,
+            "supportsConditionalBreakpoints": true,
+            "supportsHitConditionalBreakpoints": true,
+            "supportsLogPoints": true
         }));
         assert!(caps.supports_configuration_done);
         assert!(caps.supports_terminate);
         assert!(!caps.supports_restart);
         assert!(caps.supports_evaluate);
+        assert!(caps.supports_conditional_breakpoints);
+        assert!(caps.supports_hit_conditional_breakpoints);
+        assert!(caps.supports_log_points);
 
         let threads = parse_threads(&json!({"threads": [{"id": 1, "name": "main"}, {"id": 2}]}));
         assert_eq!(threads, vec![1, 2]);
@@ -754,10 +785,45 @@ mod tests {
         assert!(!bps[1].verified);
         assert_eq!(bps[1].message.as_deref(), Some("no code"));
 
-        let args = set_breakpoints_args(Path::new("/tmp/a.rs"), &[0, 4]);
+        let path = Path::new("/tmp/a.rs");
+        let bps = vec![
+            Breakpoint {
+                path: path.to_path_buf(),
+                line: 0,
+                verified: false,
+                condition: Some("x > 1".into()),
+                hit_condition: Some("3".into()),
+                log_message: None,
+            },
+            Breakpoint {
+                path: path.to_path_buf(),
+                line: 4,
+                verified: false,
+                condition: None,
+                hit_condition: None,
+                log_message: Some("x={x}".into()),
+            },
+            Breakpoint {
+                path: path.to_path_buf(),
+                line: 7,
+                verified: false,
+                condition: None,
+                hit_condition: None,
+                log_message: None,
+            },
+        ];
+        let args = set_breakpoints_args(path, &bps);
         assert_eq!(args["source"]["path"], "/tmp/a.rs");
         assert_eq!(args["source"]["name"], "a.rs");
+        assert_eq!(args["breakpoints"][0]["line"], 1);
+        assert_eq!(args["breakpoints"][0]["condition"], "x > 1");
+        assert_eq!(args["breakpoints"][0]["hitCondition"], "3");
+        assert!(args["breakpoints"][0].get("logMessage").is_none());
         assert_eq!(args["breakpoints"][1]["line"], 5);
+        assert_eq!(args["breakpoints"][1]["logMessage"], "x={x}");
+        assert!(args["breakpoints"][1].get("condition").is_none());
+        assert_eq!(args["breakpoints"][2]["line"], 8);
+        assert_eq!(args["lines"], json!([1, 5, 8]));
     }
 
     #[test]

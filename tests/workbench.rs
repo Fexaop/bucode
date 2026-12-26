@@ -3571,6 +3571,300 @@ fn debugger_dap_session_breakpoints_stepping_evaluate_and_console() {
     let _ = std::fs::remove_dir_all(&cfg);
 }
 
+#[test]
+fn debugger_watch_expressions_and_breakpoint_options() {
+    use bucode::workbench::{FocusArea, Overlay};
+
+    let dir = temp_dir("debug-watch");
+    let file = dir.join("sample.py");
+    std::fs::write(&file, "x = 1\ny = 2\nmsg = \"hello\"\nprint(x)\nprint(msg)\n").unwrap();
+    std::fs::create_dir_all(dir.join(".vscode")).unwrap();
+    std::fs::write(
+        dir.join(".vscode/launch.json"),
+        r#"{
+            "version": "0.2.0",
+            "configurations": [
+                {
+                    "name": "Mock Debug",
+                    "type": "mock",
+                    "request": "launch",
+                    "program": "${file}",
+                    "cwd": "${workspaceFolder}"
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+    let cfg = temp_config("debug-watch");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_dap.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.debugAdapters": {{ "mock": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        // Set a breakpoint on line 1 and open Run and Debug.
+        let (x, y) = point_for(&h, cx, 1, 2);
+        cx.simulate_click(w, x, y);
+        cx.draw(w);
+        cx.simulate_key(w, "", "F9");
+        cx.draw(w);
+        cx.simulate_key_with(w, "", "d", true, true);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).sidebar, SidebarView::RunDebug);
+        let dot = cx
+            .element_bounds(w, "breakpoint-dot-1")
+            .expect("gutter breakpoint dot");
+
+        // Right-click breakpoint -> edit condition.
+        cx.simulate_button(
+            w,
+            dot.origin.x + 2.0,
+            dot.origin.y + 2.0,
+            MouseButton::Right,
+        );
+        cx.draw(w);
+        assert!(
+            cx.element_bounds(w, "breakpoint-menu").is_some(),
+            "breakpoint context menu missing"
+        );
+        let cond = cx
+            .element_bounds(w, "breakpoint-menu-condition")
+            .expect("condition menu item");
+        cx.simulate_click(w, cond.origin.x + 20.0, cond.origin.y + 8.0);
+        cx.draw(w);
+        assert!(
+            matches!(wb(&h, cx).overlay, Overlay::DebugInput(_)),
+            "condition prompt did not open"
+        );
+        type_str(cx, w, "x > 1");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+
+        // Edit hit count.
+        cx.simulate_button(
+            w,
+            dot.origin.x + 2.0,
+            dot.origin.y + 2.0,
+            MouseButton::Right,
+        );
+        cx.draw(w);
+        let hit = cx
+            .element_bounds(w, "breakpoint-menu-hit-condition")
+            .expect("hit condition menu item");
+        cx.simulate_click(w, hit.origin.x + 20.0, hit.origin.y + 8.0);
+        cx.draw(w);
+        type_str(cx, w, "3");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+
+        // Edit log message.
+        cx.simulate_button(
+            w,
+            dot.origin.x + 2.0,
+            dot.origin.y + 2.0,
+            MouseButton::Right,
+        );
+        cx.draw(w);
+        let log = cx
+            .element_bounds(w, "breakpoint-menu-log-message")
+            .expect("log message menu item");
+        cx.simulate_click(w, log.origin.x + 20.0, log.origin.y + 8.0);
+        cx.draw(w);
+        type_str(cx, w, "x={x}");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let bp = wb.debug.breakpoint(&file, 1).expect("breakpoint");
+            assert_eq!(bp.condition.as_deref(), Some("x > 1"));
+            assert_eq!(bp.hit_condition.as_deref(), Some("3"));
+            assert_eq!(bp.log_message.as_deref(), Some("x={x}"));
+        }
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "debug-bp-0").is_some());
+
+        // Add watch expressions through the WATCH section.
+        for expr in ["x", "msg", "unknown_var"] {
+            let add = cx
+                .element_bounds(w, "debug-watch-add")
+                .expect("watch add button");
+            cx.simulate_click(w, add.origin.x + 4.0, add.origin.y + 4.0);
+            cx.draw(w);
+            assert!(matches!(wb(&h, cx).overlay, Overlay::DebugInput(_)));
+            type_str(cx, w, expr);
+            cx.simulate_key(w, "", "Return");
+            cx.draw(w);
+        }
+        assert_eq!(wb(&h, cx).debug.watches.len(), 3);
+
+        // Start debugging; watches evaluate on stop.
+        cx.simulate_key(w, "", "F5");
+        cx.draw(w);
+        let stopped = pump_until(cx, w, &h, timeout, |w| {
+            w.debug.is_stopped()
+                && !w.debug.variables.is_empty()
+                && w.debug
+                    .watches
+                    .iter()
+                    .all(|watch| watch.value.is_some() || watch.error.is_some())
+        });
+        assert!(
+            stopped,
+            "debugger did not stop with watch results; console: {:?}",
+            wb(&h, cx).debug.console
+        );
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.debug.watches[0].value.as_deref(), Some("42"));
+            assert_eq!(wb.debug.watches[1].value.as_deref(), Some("\"hello\""));
+            assert!(
+                wb.debug.watches[2]
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("NameError")),
+                "watch error: {:?}",
+                wb.debug.watches[2]
+            );
+        }
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "debug-watch-0").is_some());
+        assert!(cx.element_bounds(w, "debug-watch-2").is_some());
+
+        // The adapter received the conditional/hit-count/logpoint fields.
+        let prompt = cx
+            .element_bounds(w, "debug-console-input")
+            .expect("debug console prompt");
+        cx.simulate_click(w, prompt.origin.x + 20.0, prompt.origin.y + 8.0);
+        cx.draw(w);
+        type_str(cx, w, "__breakpoints__");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let received = pump_until(cx, w, &h, timeout, |w| {
+            w.debug.console.iter().any(|line| {
+                line.contains("\"condition\": \"x > 1\"")
+                    && line.contains("\"hitCondition\": \"3\"")
+                    && line.contains("\"logMessage\": \"x={x}\"")
+            })
+        });
+        assert!(
+            received,
+            "adapter did not receive breakpoint options; console: {:?}",
+            wb(&h, cx).debug.console
+        );
+
+        // Adding a watch while stopped evaluates it immediately.
+        let add = cx
+            .element_bounds(w, "debug-watch-add")
+            .expect("watch add button");
+        cx.simulate_click(w, add.origin.x + 4.0, add.origin.y + 4.0);
+        cx.draw(w);
+        type_str(cx, w, "x + 0");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let evaluated = pump_until(cx, w, &h, timeout, |w| {
+            w.debug.watches.len() == 4
+                && w.debug.watches[3].value.as_deref() == Some("eval:x + 0")
+        });
+        assert!(
+            evaluated,
+            "watch added while stopped was not evaluated: {:?}",
+            wb(&h, cx).debug.watches
+        );
+
+        // Remove a watch row.
+        cx.draw(w);
+        let remove = cx
+            .element_bounds(w, "debug-watch-remove-0")
+            .expect("watch remove button");
+        cx.simulate_click(w, remove.origin.x + 4.0, remove.origin.y + 4.0);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).debug.watches.len(), 3);
+        assert!(cx.element_bounds(w, "debug-watch-3").is_none());
+
+        // Editing a breakpoint condition while initialized syncs live.
+        let dot = cx
+            .element_bounds(w, "breakpoint-dot-1")
+            .expect("gutter breakpoint dot");
+        cx.simulate_button(
+            w,
+            dot.origin.x + 2.0,
+            dot.origin.y + 2.0,
+            MouseButton::Right,
+        );
+        cx.draw(w);
+        let cond = cx
+            .element_bounds(w, "breakpoint-menu-condition")
+            .expect("condition menu item");
+        cx.simulate_click(w, cond.origin.x + 20.0, cond.origin.y + 8.0);
+        cx.draw(w);
+        for _ in 0..5 {
+            cx.simulate_key(w, "", "BackSpace");
+            cx.draw(w);
+        }
+        type_str(cx, w, "x > 2");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(
+                wb.debug
+                    .breakpoint(&file, 1)
+                    .and_then(|b| b.condition.as_deref()),
+                Some("x > 2")
+            );
+        }
+        let prompt = cx
+            .element_bounds(w, "debug-console-input")
+            .expect("debug console prompt");
+        cx.simulate_click(w, prompt.origin.x + 20.0, prompt.origin.y + 8.0);
+        cx.draw(w);
+        type_str(cx, w, "__breakpoints__");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let updated = pump_until(cx, w, &h, timeout, |w| {
+            w.debug
+                .console
+                .iter()
+                .rev()
+                .any(|line| line.contains("\"condition\": \"x > 2\""))
+        });
+        assert!(
+            updated,
+            "live breakpoint update not received; console: {:?}",
+            wb(&h, cx).debug.console
+        );
+
+        // Continue to terminate; watches survive with cleared results.
+        cx.simulate_key(w, "", "F5");
+        cx.draw(w);
+        let terminated = pump_until(cx, w, &h, timeout, |w| !w.debug.is_active());
+        assert!(terminated, "debug session did not terminate");
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.debug.watches.len(), 3);
+            assert!(
+                wb.debug
+                    .watches
+                    .iter()
+                    .all(|watch| watch.value.is_none() && watch.error.is_none())
+            );
+        }
+        let _ = FocusArea::Editor;
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
 fn lsp_config(name: &str) -> PathBuf {
     let cfg = temp_config(name);
     std::fs::create_dir_all(cfg.join("User")).unwrap();

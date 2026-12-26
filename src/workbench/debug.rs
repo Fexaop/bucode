@@ -10,7 +10,8 @@ use blenderui::prelude::*;
 use serde_json::{Value, json};
 
 use crate::model::debug::{
-    DapFrame, DebugStatus, LaunchConfig, load_launch_configs, normalize_path, resolve_config,
+    Breakpoint, DapFrame, DebugStatus, LaunchConfig, load_launch_configs, normalize_path,
+    resolve_config,
 };
 use crate::model::document::Position;
 use crate::services::dap::{
@@ -20,7 +21,10 @@ use crate::services::dap::{
 };
 use crate::services::lsp::command_available;
 
-use super::{FocusArea, LINE_H, PanelTab, SidebarView, Workbench};
+use super::{
+    BreakpointField, BreakpointMenuState, DebugInputState, DebugInputTarget, FocusArea, LINE_H,
+    Overlay, PanelTab, SidebarView, Workbench,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DebugStep {
@@ -327,13 +331,27 @@ impl Workbench {
         }
     }
 
-    fn debug_breakpoint_lines_for(&self, path: &Path) -> Vec<usize> {
+    fn debug_breakpoint_payload(&self, bp: &Breakpoint) -> Breakpoint {
+        let mut out = bp.clone();
+        if !self.debug.supports_conditional_breakpoints {
+            out.condition = None;
+        }
+        if !self.debug.supports_hit_conditional_breakpoints {
+            out.hit_condition = None;
+        }
+        if !self.debug.supports_log_points {
+            out.log_message = None;
+        }
+        out
+    }
+
+    fn debug_breakpoints_for_path(&self, path: &Path) -> Vec<Breakpoint> {
         let key = normalize_path(path);
         self.debug
             .breakpoints
             .iter()
             .filter(|b| normalize_path(&b.path) == key)
-            .map(|b| b.line)
+            .map(|b| self.debug_breakpoint_payload(b))
             .collect()
     }
 
@@ -341,10 +359,10 @@ impl Workbench {
         let Some(client) = self.debug_client.clone() else {
             return;
         };
-        let lines = self.debug_breakpoint_lines_for(path);
+        let breakpoints = self.debug_breakpoints_for_path(path);
         client.request(
             "setBreakpoints",
-            set_breakpoints_args(path, &lines),
+            set_breakpoints_args(path, &breakpoints),
             DapRequestTag::SetBreakpoints(path.to_path_buf()),
         );
     }
@@ -354,20 +372,141 @@ impl Workbench {
             return;
         };
         // Group by normalized path, preserving a representative path.
-        let mut groups: std::collections::BTreeMap<PathBuf, (PathBuf, Vec<usize>)> =
+        let mut groups: std::collections::BTreeMap<PathBuf, (PathBuf, Vec<Breakpoint>)> =
             std::collections::BTreeMap::new();
         for bp in &self.debug.breakpoints {
             let key = normalize_path(&bp.path);
             let entry = groups
                 .entry(key)
                 .or_insert_with(|| (bp.path.clone(), Vec::new()));
-            entry.1.push(bp.line);
+            entry.1.push(self.debug_breakpoint_payload(bp));
         }
-        for (_, (path, lines)) in groups {
+        for (_, (path, breakpoints)) in groups {
             client.request(
                 "setBreakpoints",
-                set_breakpoints_args(&path, &lines),
+                set_breakpoints_args(&path, &breakpoints),
                 DapRequestTag::SetBreakpoints(path),
+            );
+        }
+    }
+
+    pub(super) fn debug_open_breakpoint_field_prompt(
+        &mut self,
+        path: PathBuf,
+        line: usize,
+        field: BreakpointField,
+    ) {
+        self.debug_bp_menu = None;
+        let existing = self.debug.breakpoint(&path, line);
+        let (title, value) = match field {
+            BreakpointField::Condition => (
+                "Edit Breakpoint Condition",
+                existing.and_then(|b| b.condition.clone()).unwrap_or_default(),
+            ),
+            BreakpointField::HitCondition => (
+                "Edit Breakpoint Hit Count",
+                existing
+                    .and_then(|b| b.hit_condition.clone())
+                    .unwrap_or_default(),
+            ),
+            BreakpointField::LogMessage => (
+                "Edit Breakpoint Log Message",
+                existing
+                    .and_then(|b| b.log_message.clone())
+                    .unwrap_or_default(),
+            ),
+        };
+        self.overlay = Overlay::DebugInput(DebugInputState {
+            title: title.to_string(),
+            value,
+            target: DebugInputTarget::BreakpointField { path, line, field },
+        });
+        self.focus = FocusArea::Input;
+    }
+
+    pub(super) fn submit_debug_input(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Overlay::DebugInput(state) = std::mem::replace(&mut self.overlay, Overlay::None) else {
+            return;
+        };
+        self.focus = FocusArea::Editor;
+        match state.target {
+            DebugInputTarget::AddWatch => {
+                if self.debug.add_watch(&state.value) {
+                    let expr = state.value.trim().to_string();
+                    self.status_message = Some(format!("Added watch expression: {expr}"));
+                    self.debug_evaluate_watches();
+                }
+            }
+            DebugInputTarget::BreakpointField { path, line, field } => {
+                let field_name = match field {
+                    BreakpointField::Condition => {
+                        self.debug
+                            .set_breakpoint_condition(&path, line, &state.value);
+                        "condition"
+                    }
+                    BreakpointField::HitCondition => {
+                        self.debug
+                            .set_breakpoint_hit_condition(&path, line, &state.value);
+                        "hit count"
+                    }
+                    BreakpointField::LogMessage => {
+                        self.debug
+                            .set_breakpoint_log_message(&path, line, &state.value);
+                        "log message"
+                    }
+                };
+                if self.debug_initialized {
+                    self.debug_sync_breakpoints_for_path(&path);
+                }
+                self.status_message =
+                    Some(format!("Updated breakpoint {field_name} at line {}", line + 1));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn debug_add_watch_prompt(&mut self) {
+        self.overlay = Overlay::DebugInput(DebugInputState {
+            title: "Add Watch Expression".into(),
+            value: String::new(),
+            target: DebugInputTarget::AddWatch,
+        });
+        self.focus = FocusArea::Input;
+    }
+
+    pub(super) fn debug_evaluate_watches(&mut self) {
+        if self.debug.status != DebugStatus::Stopped {
+            return;
+        }
+        let Some(client) = self.debug_client.clone() else {
+            return;
+        };
+        let frame_id = self
+            .debug
+            .frames
+            .get(self.debug.selected_frame)
+            .map(|f| f.id);
+        let watches: Vec<(usize, String)> = self
+            .debug
+            .watches
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| !w.expression.is_empty())
+            .map(|(i, w)| (i, w.expression.clone()))
+            .collect();
+        for (index, expression) in watches {
+            let mut args = json!({ "expression": expression, "context": "watch" });
+            if let Some(id) = frame_id {
+                args["frameId"] = json!(id);
+            }
+            client.request(
+                "evaluate",
+                args,
+                DapRequestTag::EvaluateWatch { index, expression },
             );
         }
     }
@@ -461,6 +600,7 @@ impl Workbench {
                     DapRequestTag::Scopes { frame_id: frame.id },
                 );
             }
+            self.debug_evaluate_watches();
         }
         cx.notify();
     }
@@ -699,6 +839,11 @@ impl Workbench {
                     self.debug.supports_terminate = caps.supports_terminate;
                     self.debug.supports_configuration_done = caps.supports_configuration_done;
                     self.debug.supports_restart = caps.supports_restart;
+                    self.debug.supports_conditional_breakpoints =
+                        caps.supports_conditional_breakpoints;
+                    self.debug.supports_hit_conditional_breakpoints =
+                        caps.supports_hit_conditional_breakpoints;
+                    self.debug.supports_log_points = caps.supports_log_points;
                     if let (Some(client), Some(config)) =
                         (self.debug_client.clone(), self.debug_config.clone())
                     {
@@ -793,6 +938,7 @@ impl Workbench {
                                 DapRequestTag::Scopes { frame_id: frame.id },
                             );
                         }
+                        self.debug_evaluate_watches();
                     }
                 }
                 Err(error) => self
@@ -876,6 +1022,27 @@ impl Workbench {
                     .debug
                     .push_console(format!("Evaluation failed: {error}")),
             },
+            DapRequestTag::EvaluateWatch { index, expression } => {
+                let target = if self
+                    .debug
+                    .watches
+                    .get(index)
+                    .is_some_and(|w| w.expression == expression)
+                {
+                    Some(index)
+                } else {
+                    self.debug
+                        .watches
+                        .iter()
+                        .position(|w| w.expression == expression)
+                };
+                if let Some(idx) = target {
+                    match result {
+                        Ok(value) => self.debug.set_watch_result(idx, Ok(parse_evaluate(&value))),
+                        Err(error) => self.debug.set_watch_result(idx, Err(error)),
+                    }
+                }
+            }
         }
     }
 
@@ -1027,23 +1194,122 @@ impl Workbench {
                     "debug-bp-dot"
                 };
                 let path_remove = bp.path.clone();
-                body = body.child(
+                let menu_path = bp.path.clone();
+                let mut badges = String::new();
+                if bp.log_message.is_some() {
+                    badges.push_str("log");
+                }
+                if bp.condition.is_some() {
+                    if !badges.is_empty() {
+                        badges.push(' ');
+                    }
+                    badges.push_str("cond");
+                }
+                if bp.hit_condition.is_some() {
+                    if !badges.is_empty() {
+                        badges.push(' ');
+                    }
+                    badges.push_str("hit");
+                }
+                let mut row = div()
+                    .id(format!("debug-bp-{i}"))
+                    .class("debug-bp-row")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.debug_open_location(&path, line);
+                        cx.notify();
+                    }))
+                    .on_context_menu(cx.listener(move |this, e: &ContextMenuEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.debug_bp_menu = Some(BreakpointMenuState {
+                            path: menu_path.clone(),
+                            line,
+                            x: e.position.x.0,
+                            y: e.position.y.0,
+                        });
+                        cx.notify();
+                    }))
+                    .child(div().class(dot_class))
+                    .child(span().class("debug-bp-label").child(label));
+                if !badges.is_empty() {
+                    row = row.child(span().class("debug-bp-badge").child(badges));
+                }
+                row = row.child(
                     div()
-                        .id(format!("debug-bp-{i}"))
-                        .class("debug-bp-row")
+                        .id(format!("debug-bp-remove-{i}"))
+                        .class("debug-bp-remove")
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.debug_open_location(&path, line);
+                            cx.stop_propagation();
+                            this.debug_remove_breakpoint(&path_remove, line);
                             cx.notify();
                         }))
-                        .child(div().class(dot_class))
-                        .child(span().class("debug-bp-label").child(label))
+                        .child("×"),
+                );
+                body = body.child(row);
+            }
+        }
+
+        // Watch expressions.
+        let watches = self.debug.watches.clone();
+        let stopped = status == DebugStatus::Stopped;
+        body = body.child(
+            div()
+                .class("debug-section-header debug-watch-header")
+                .child(span().child("WATCH"))
+                .child(
+                    div()
+                        .id("debug-watch-add")
+                        .class("debug-header-btn")
+                        .title("Add Expression")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.debug_add_watch_prompt();
+                            cx.notify();
+                        }))
+                        .child("+"),
+                ),
+        );
+        if watches.is_empty() {
+            body = body.child(
+                div()
+                    .class("debug-empty-small")
+                    .child("Add an expression to watch its value while debugging."),
+            );
+        } else {
+            for (i, watch) in watches.iter().enumerate() {
+                let value_text = if let Some(error) = &watch.error {
+                    error.clone()
+                } else if let Some(value) = &watch.value {
+                    value.clone()
+                } else if stopped {
+                    "…".to_string()
+                } else {
+                    String::new()
+                };
+                let value_class = if watch.error.is_some() {
+                    "debug-watch-value error"
+                } else {
+                    "debug-watch-value"
+                };
+                body = body.child(
+                    div()
+                        .id(format!("debug-watch-{i}"))
+                        .class("debug-watch-row")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.debug_evaluate_watches();
+                            cx.notify();
+                        }))
+                        .child(span().class("debug-watch-expr").child(watch.expression.clone()))
+                        .child(span().class("debug-watch-sep").child(" = "))
+                        .child(span().class(value_class).child(value_text))
                         .child(
                             div()
-                                .id(format!("debug-bp-remove-{i}"))
+                                .id(format!("debug-watch-remove-{i}"))
                                 .class("debug-bp-remove")
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
-                                    this.debug_remove_breakpoint(&path_remove, line);
+                                    this.debug.remove_watch(i);
+                                    this.status_message =
+                                        Some("Removed watch expression".into());
                                     cx.notify();
                                 }))
                                 .child("×"),
@@ -1284,6 +1550,94 @@ impl Workbench {
         }
         body = body.child(prompt);
         body
+    }
+
+    // ---- rendering: breakpoint context menu --------------------------------
+
+    pub(super) fn render_breakpoint_menu_layer(&mut self, cx: &mut Context<Self>) -> Option<Div> {
+        let menu = self.debug_bp_menu.clone()?;
+        let has_bp = self.debug.breakpoint_at(&menu.path, menu.line);
+        let scrim = div().class("menu-scrim").on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.debug_bp_menu = None;
+                cx.notify();
+            }),
+        );
+        let item = |id: &'static str, label: &'static str| {
+            div().id(id).class("terminal-menu-item").child(label)
+        };
+        let line = menu.line;
+        let (condition_label, hit_label, log_label) = if has_bp {
+            (
+                "Edit Condition...",
+                "Edit Hit Count...",
+                "Edit Log Message...",
+            )
+        } else {
+            (
+                "Add Conditional Breakpoint...",
+                "Add Hit Count Breakpoint...",
+                "Add Logpoint...",
+            )
+        };
+        let path_condition = menu.path.clone();
+        let path_hit = menu.path.clone();
+        let path_log = menu.path.clone();
+        let mut dropdown = div()
+            .id("breakpoint-menu")
+            .class("breakpoint-menu")
+            .style(format!("left: {:.1}px; top: {:.1}px;", menu.x, menu.y))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                item("breakpoint-menu-condition", condition_label).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.debug_open_breakpoint_field_prompt(
+                            path_condition.clone(),
+                            line,
+                            BreakpointField::Condition,
+                        );
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                item("breakpoint-menu-hit-condition", hit_label).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.debug_open_breakpoint_field_prompt(
+                            path_hit.clone(),
+                            line,
+                            BreakpointField::HitCondition,
+                        );
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                item("breakpoint-menu-log-message", log_label).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.debug_open_breakpoint_field_prompt(
+                            path_log.clone(),
+                            line,
+                            BreakpointField::LogMessage,
+                        );
+                        cx.notify();
+                    },
+                )),
+            );
+        if has_bp {
+            let path_remove = menu.path.clone();
+            dropdown = dropdown.child(
+                item("breakpoint-menu-remove", "Remove Breakpoint").on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.debug_bp_menu = None;
+                        this.debug_remove_breakpoint(&path_remove, line);
+                        cx.notify();
+                    },
+                )),
+            );
+        }
+        Some(div().child(scrim).child(dropdown))
     }
 
     pub(super) fn debug_status_text(&self) -> Option<String> {

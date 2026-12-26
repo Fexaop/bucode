@@ -37,8 +37,9 @@ debugger surfaces remain approximate. See
   stage/unstage/discard, stash/pop, create branch, file icons and status
   letters like VS Code), Run and Debug (launch configurations from
   `.vscode/launch.json`, Start/Continue and Stop controls, breakpoints with
-  verified state and remove buttons, call stack with frame selection, scope
-  variables, and "Open launch.json"), Extensions (VS Code-style cards with
+  verified state, condition/hit-count/logpoint badges and remove buttons,
+  watch expressions, call stack with frame selection, scope variables, and
+  "Open launch.json"), Extensions (VS Code-style cards with
   icons, descriptions, publisher/version and a per-row gear menu for
   Enable/Disable globally or per workspace), and a Settings gear pinned to the
   bottom of the activity bar.
@@ -124,11 +125,15 @@ debugger surfaces remain approximate. See
   Actions (`Ctrl+.` palette, applying edits and/or `workspace/executeCommand`),
   Format Document (`Shift+Alt+F`) and format-on-save.
 - **Debugging (DAP)**: gutter breakpoints (click the left glyph margin or
-  `F9`), paused-line highlight and execution glyph, floating debug toolbar
-  (`F5` continue/start, `F6` pause, `F10` step over, `F11` step into,
-  `Shift+F11` step out, `Shift+F5` stop, `Ctrl+Shift+F5` restart), Run and
-  Debug sidebar (`Ctrl+Shift+D`), Debug Console evaluation prompt, call-stack
-  frame switching, variables grouped by scope, and status-bar debug indicator.
+  `F9`), right-click breakpoint menu to edit condition, hit count and log
+  message (conditional/logpoint gutter markers and sidebar badges), paused-line
+  highlight and execution glyph, floating debug toolbar (`F5` continue/start,
+  `F6` pause, `F10` step over, `F11` step into, `Shift+F11` step out,
+  `Shift+F5` stop, `Ctrl+Shift+F5` restart), Run and Debug sidebar
+  (`Ctrl+Shift+D`), watch expressions (add with `+` or the
+  `Add Watch Expression` command, re-evaluate on stop/frame select/click,
+  errors shown inline), Debug Console evaluation prompt, call-stack frame
+  switching, variables grouped by scope, and status-bar debug indicator.
   Launch and attach configurations load from `.vscode/launch.json` (JSONC,
   `${workspaceFolder}`/`${file}`/`${env:...}` substitution); adapters are
   configured with `bucode.debugAdapters`.
@@ -157,7 +162,11 @@ debugger surfaces remain approximate. See
   `configurationDone`), `stopped`/`continued`/`terminated`/`exited`/`output`
   events, threads → stackTrace → scopes → variables traversal, `next`,
   `stepIn`, `stepOut`, `pause`, `continue`, `evaluate` and `disconnect`.
-  Adapters are configured per launch type with `bucode.debugAdapters`
+  Breakpoint payloads carry `condition`, `hitCondition` and `logMessage` when
+  the adapter advertises the matching capability; watch expressions evaluate
+  through `evaluate` with context `watch` on stop, frame selection and
+  add-while-stopped. Adapters are configured per launch type with
+  `bucode.debugAdapters`
   (`{"mock": ["python3", "adapter.py"]}`). The client runs on a background
   thread and posts UI updates asynchronously; the UI never blocks on DAP.
 - **Integrated terminal** (`services/pty.rs`, `model/terminal.rs`):
@@ -497,15 +506,16 @@ More detail, invariants and trade-offs: [ARCHITECTURE.md](ARCHITECTURE.md).
 cargo test
 ```
 
-Covers 120 model/service unit tests, 11 extension-host integration tests
-(`tests/exthost.rs`, real Bun host + shim) and 39 headless end-to-end tests
+Covers 122 model/service unit tests, 11 extension-host integration tests
+(`tests/exthost.rs`, real Bun host + shim) and 40 headless end-to-end tests
 (`tests/workbench.rs`) that drive the real window, layout, keys and mouse
 events: editing, undo/redo, save, tabs and confirmation, explorer, search,
 palette, quick open, find/replace, go to line, diagnostics/completion/hover/
 definition/format/go-to-symbol/rename/references/code-actions/workspace-
 symbols through the mock LSP server, editor parity (go to bracket, word wrap
 toggle, duplicate/move line, next/previous problem), DAP debugger sessions
-(breakpoints, stepping, call stack, variables, evaluate, Debug Console),
+(breakpoints, stepping, call stack, variables, evaluate, Debug Console,
+conditional/hit-count/logpoint breakpoint editing and watch expressions),
 terminal (real fish shell auto-start, queries/UTF-8 prompts, selection/copy/
 paste/context menu, control keys), extended git actions, graphical Settings UI
 and .bucode workspace settings, extension enable/disable menus, live search
@@ -531,15 +541,16 @@ and workspace symbols), DAP debugger, PTY terminal, git SCM, file watcher,
 async search, bottom panel, Bun extension host (commands, diagnostics,
 workspace APIs and language feature providers), replace, brackets, minimap,
 auto-save, go-to-symbol, word wrap, folding, multi-cursor, duplicate/move
-line, go to bracket and next/previous problem.
+line, go to bracket, next/previous problem, conditional/hit-count/logpoint
+breakpoints and watch expressions.
 
 Still missing or approximate:
 
-- **Debugger / DAP**: breakpoints, stepping, call stack, scopes/variables,
-  evaluate and launch/attach configs work; there is no breakpoint condition/
-  hit-count/logpoint editor, watch expressions, inline values, exception
-  breakpoint UI, data breakpoints, instruction stepping, multi-thread picker,
-  or `vscode.debug` extension API. Adapters must be configured explicitly in
+- **Debugger / DAP**: breakpoints (with condition/hit-count/logpoint editing),
+  watch expressions, stepping, call stack, scopes/variables, evaluate and
+  launch/attach configs work; there are no inline values, exception breakpoint
+  UI, data breakpoints, instruction stepping, multi-thread picker, or
+  `vscode.debug` extension API. Adapters must be configured explicitly in
   `bucode.debugAdapters`.
 - **Extensions**: no marketplace/installer; VS Code extension folders,
   color themes, icon themes and contributed commands can be used directly

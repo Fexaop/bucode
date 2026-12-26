@@ -32,7 +32,21 @@ pub struct Breakpoint {
     pub path: PathBuf,
     pub line: usize,
     pub verified: bool,
+    /// Expression breakpoint (DAP `condition`).
     pub condition: Option<String>,
+    /// Hit-count expression (DAP `hitCondition`).
+    pub hit_condition: Option<String>,
+    /// Logpoint message (DAP `logMessage`); a breakpoint with this set logs
+    /// instead of stopping the debuggee.
+    pub log_message: Option<String>,
+}
+
+/// One entry in the WATCH section. Values are filled while stopped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WatchExpr {
+    pub expression: String,
+    pub value: Option<String>,
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,6 +109,8 @@ pub struct DebugState {
     pub current_line: Option<(PathBuf, usize)>,
     pub stop_reason: Option<String>,
     pub breakpoints: Vec<Breakpoint>,
+    /// Watch expressions evaluated at each stop/frame selection.
+    pub watches: Vec<WatchExpr>,
     /// Lines printed to the Debug Console.
     pub console: Vec<String>,
     /// Prompt contents in the Debug Console.
@@ -109,6 +125,12 @@ pub struct DebugState {
     pub supports_configuration_done: bool,
     /// Whether the adapter advertised `supportsRestartRequest`.
     pub supports_restart: bool,
+    /// Whether the adapter advertised `supportsConditionalBreakpoints`.
+    pub supports_conditional_breakpoints: bool,
+    /// Whether the adapter advertised `supportsHitConditionalBreakpoints`.
+    pub supports_hit_conditional_breakpoints: bool,
+    /// Whether the adapter advertised `supportsLogPoints`.
+    pub supports_log_points: bool,
 }
 
 impl Default for DebugState {
@@ -125,6 +147,7 @@ impl Default for DebugState {
             current_line: None,
             stop_reason: None,
             breakpoints: Vec::new(),
+            watches: Vec::new(),
             console: Vec::new(),
             console_input: String::new(),
             selected_config: 0,
@@ -132,6 +155,9 @@ impl Default for DebugState {
             supports_terminate: false,
             supports_configuration_done: true,
             supports_restart: false,
+            supports_conditional_breakpoints: true,
+            supports_hit_conditional_breakpoints: true,
+            supports_log_points: true,
         }
     }
 }
@@ -146,10 +172,21 @@ impl DebugState {
     }
 
     pub fn breakpoint_at(&self, path: &Path, line: usize) -> bool {
+        self.breakpoint(path, line).is_some()
+    }
+
+    pub fn breakpoint(&self, path: &Path, line: usize) -> Option<&Breakpoint> {
         let key = normalize_path(path);
         self.breakpoints
             .iter()
-            .any(|b| b.line == line && normalize_path(&b.path) == key)
+            .find(|b| b.line == line && normalize_path(&b.path) == key)
+    }
+
+    pub fn breakpoint_mut(&mut self, path: &Path, line: usize) -> Option<&mut Breakpoint> {
+        let key = normalize_path(path);
+        self.breakpoints
+            .iter_mut()
+            .find(|b| b.line == line && normalize_path(&b.path) == key)
     }
 
     pub fn breakpoints_for(&self, path: &Path) -> Vec<&Breakpoint> {
@@ -160,36 +197,114 @@ impl DebugState {
             .collect()
     }
 
-    /// Toggle a breakpoint and return whether it is now set.
-    pub fn toggle_breakpoint(&mut self, path: &Path, line: usize) -> bool {
+    /// Ensure a breakpoint exists at `(path, line)` and return its index.
+    fn ensure_breakpoint_index(&mut self, path: &Path, line: usize) -> usize {
         let key = normalize_path(path);
         if let Some(pos) = self
             .breakpoints
             .iter()
             .position(|b| b.line == line && normalize_path(&b.path) == key)
         {
+            return pos;
+        }
+        self.breakpoints.push(Breakpoint {
+            path: path.to_path_buf(),
+            line,
+            verified: false,
+            condition: None,
+            hit_condition: None,
+            log_message: None,
+        });
+        self.breakpoints.sort_by(|a, b| {
+            normalize_path(&a.path)
+                .cmp(&normalize_path(&b.path))
+                .then(a.line.cmp(&b.line))
+        });
+        self.breakpoints
+            .iter()
+            .position(|b| b.line == line && normalize_path(&b.path) == key)
+            .unwrap_or(self.breakpoints.len().saturating_sub(1))
+    }
+
+    /// Toggle a breakpoint and return whether it is now set.
+    pub fn toggle_breakpoint(&mut self, path: &Path, line: usize) -> bool {
+        if let Some(pos) = self.breakpoint_index(path, line) {
             self.breakpoints.remove(pos);
             false
         } else {
-            self.breakpoints.push(Breakpoint {
-                path: path.to_path_buf(),
-                line,
-                verified: false,
-                condition: None,
-            });
-            self.breakpoints.sort_by(|a, b| {
-                normalize_path(&a.path)
-                    .cmp(&normalize_path(&b.path))
-                    .then(a.line.cmp(&b.line))
-            });
+            self.ensure_breakpoint_index(path, line);
             true
         }
+    }
+
+    fn breakpoint_index(&self, path: &Path, line: usize) -> Option<usize> {
+        let key = normalize_path(path);
+        self.breakpoints
+            .iter()
+            .position(|b| b.line == line && normalize_path(&b.path) == key)
+    }
+
+    pub fn set_breakpoint_condition(&mut self, path: &Path, line: usize, condition: &str) {
+        let pos = self.ensure_breakpoint_index(path, line);
+        self.breakpoints[pos].condition = clean_option(condition);
+    }
+
+    pub fn set_breakpoint_hit_condition(&mut self, path: &Path, line: usize, condition: &str) {
+        let pos = self.ensure_breakpoint_index(path, line);
+        self.breakpoints[pos].hit_condition = clean_option(condition);
+    }
+
+    pub fn set_breakpoint_log_message(&mut self, path: &Path, line: usize, message: &str) {
+        let pos = self.ensure_breakpoint_index(path, line);
+        self.breakpoints[pos].log_message = clean_option(message);
     }
 
     pub fn remove_breakpoint(&mut self, path: &Path, line: usize) {
         let key = normalize_path(path);
         self.breakpoints
             .retain(|b| !(b.line == line && normalize_path(&b.path) == key));
+    }
+
+    /// Add a watch expression. Empty or duplicate expressions are ignored.
+    pub fn add_watch(&mut self, expression: &str) -> bool {
+        let expr = expression.trim();
+        if expr.is_empty() || self.watches.iter().any(|w| w.expression == expr) {
+            return false;
+        }
+        self.watches.push(WatchExpr {
+            expression: expr.to_string(),
+            value: None,
+            error: None,
+        });
+        true
+    }
+
+    pub fn remove_watch(&mut self, index: usize) {
+        if index < self.watches.len() {
+            self.watches.remove(index);
+        }
+    }
+
+    pub fn set_watch_result(&mut self, index: usize, result: Result<String, String>) {
+        if let Some(watch) = self.watches.get_mut(index) {
+            match result {
+                Ok(value) => {
+                    watch.value = Some(value);
+                    watch.error = None;
+                }
+                Err(error) => {
+                    watch.value = None;
+                    watch.error = Some(error);
+                }
+            }
+        }
+    }
+
+    pub fn clear_watch_results(&mut self) {
+        for watch in &mut self.watches {
+            watch.value = None;
+            watch.error = None;
+        }
     }
 
     pub fn push_console(&mut self, line: String) {
@@ -211,6 +326,7 @@ impl DebugState {
         self.variables_by_ref.clear();
         self.current_line = None;
         self.stop_reason = None;
+        self.clear_watch_results();
     }
 
     /// Clear per-stop stack/variable state (when resuming or before a new stop).
@@ -222,6 +338,7 @@ impl DebugState {
         self.variables_by_ref.clear();
         self.current_line = None;
         self.stop_reason = None;
+        self.clear_watch_results();
     }
 
     /// Recompute the flat `variables` list from the first scope in `scopes`.
@@ -238,6 +355,15 @@ impl DebugState {
 
 pub fn normalize_path(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn clean_option(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
 }
 
 /// Parse `.vscode/launch.json` (JSONC). Missing file yields an empty list.
@@ -486,5 +612,45 @@ mod tests {
         assert!(!state.breakpoint_at(&path, 3));
         state.remove_breakpoint(&path, 1);
         assert!(state.breakpoints.is_empty());
+    }
+
+    #[test]
+    fn edits_breakpoint_condition_hit_count_and_log_message() {
+        let mut state = DebugState::default();
+        let path = PathBuf::from("/tmp/a.rs");
+        state.set_breakpoint_condition(&path, 4, " x > 1 ");
+        state.set_breakpoint_hit_condition(&path, 4, "5");
+        state.set_breakpoint_log_message(&path, 4, "x is {x}");
+        let bp = state.breakpoint(&path, 4).expect("breakpoint created");
+        assert_eq!(bp.condition.as_deref(), Some("x > 1"));
+        assert_eq!(bp.hit_condition.as_deref(), Some("5"));
+        assert_eq!(bp.log_message.as_deref(), Some("x is {x}"));
+
+        // Blank values clear the field without removing the breakpoint.
+        state.set_breakpoint_condition(&path, 4, "   ");
+        assert!(state.breakpoint(&path, 4).unwrap().condition.is_none());
+        state.breakpoint_mut(&path, 4).unwrap().verified = true;
+        assert!(state.breakpoint_at(&path, 4));
+    }
+
+    #[test]
+    fn adds_removes_and_updates_watch_expressions() {
+        let mut state = DebugState::default();
+        assert!(state.add_watch("x + 1"));
+        assert!(state.add_watch("msg"));
+        assert!(!state.add_watch("  "));
+        assert!(!state.add_watch("msg"));
+        assert_eq!(state.watches.len(), 2);
+        state.set_watch_result(0, Ok("42".into()));
+        state.set_watch_result(1, Err("not available".into()));
+        assert_eq!(state.watches[0].value.as_deref(), Some("42"));
+        assert_eq!(state.watches[1].error.as_deref(), Some("not available"));
+        state.clear_stopped_state();
+        assert!(state.watches[0].value.is_none());
+        assert!(state.watches[1].error.is_none());
+        assert_eq!(state.watches.len(), 2, "watches survive stops");
+        state.remove_watch(0);
+        assert_eq!(state.watches.len(), 1);
+        assert_eq!(state.watches[0].expression, "msg");
     }
 }

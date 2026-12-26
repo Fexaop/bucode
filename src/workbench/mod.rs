@@ -235,6 +235,39 @@ pub struct InputState {
     pub purpose: InputPurpose,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BreakpointField {
+    Condition,
+    HitCondition,
+    LogMessage,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DebugInputTarget {
+    BreakpointField {
+        path: PathBuf,
+        line: usize,
+        field: BreakpointField,
+    },
+    AddWatch,
+}
+
+#[derive(Debug)]
+pub struct DebugInputState {
+    pub title: String,
+    pub value: String,
+    pub target: DebugInputTarget,
+}
+
+/// Right-click menu for a source breakpoint, positioned in window coords.
+#[derive(Clone, Debug)]
+pub struct BreakpointMenuState {
+    pub path: PathBuf,
+    pub line: usize,
+    pub x: f32,
+    pub y: f32,
+}
+
 /// One item rendered by an extension `window.showQuickPick` prompt.
 #[derive(Clone, Debug)]
 pub struct ExtQuickPickItemState {
@@ -292,6 +325,7 @@ pub enum Overlay {
     None,
     Palette(PaletteState),
     Input(InputState),
+    DebugInput(DebugInputState),
     Confirm(ConfirmState),
     ExtQuickPick(ExtQuickPickState),
     ExtInputBox(ExtInputBoxState),
@@ -467,6 +501,7 @@ pub struct Workbench {
     debug_generation: u64,
     debug_initialized: bool,
     debug_config: Option<LaunchConfig>,
+    pub debug_bp_menu: Option<BreakpointMenuState>,
 
     watcher: Option<FileWatcher>,
     watcher_root: Option<PathBuf>,
@@ -591,6 +626,7 @@ impl Workbench {
             debug_generation: 0,
             debug_initialized: false,
             debug_config: None,
+            debug_bp_menu: None,
             watcher: None,
             watcher_root: None,
             watcher_generation: 0,
@@ -1072,6 +1108,7 @@ impl Workbench {
             "debug.step_out" => self.debug_step(debug::DebugStep::Out, cx),
             "debug.pause" => self.debug_pause(cx),
             "debug.toggle_breakpoint" => self.debug_toggle_breakpoint(cx),
+            "debug.add_watch" => self.debug_add_watch_prompt(),
             "debug.open_launch" => self.debug_open_launch(),
             "terminal.toggle" => {
                 if self.panel_visible && self.panel_tab == PanelTab::Terminal {
@@ -2601,6 +2638,9 @@ impl Render for Workbench {
             .child(self.render_statusbar(cx));
 
         if let Some(layer) = self.render_menu_layer(cx) {
+            root = root.child(layer);
+        }
+        if let Some(layer) = self.render_breakpoint_menu_layer(cx) {
             root = root.child(layer);
         }
         if matches!(self.overlay, Overlay::None) {
