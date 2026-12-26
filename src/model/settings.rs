@@ -1,5 +1,6 @@
 //! User settings: VS Code-style dotted keys in JSONC, merged from the user
-//! config dir and the workspace's `.vscode/settings.json`.
+//! config dir, the workspace's `.vscode/settings.json` and bucode's own
+//! `<workspace>/.bucode/settings.json` (highest priority).
 //!
 //! The config dir is `$BUCODE_CONFIG_DIR`, else `$XDG_CONFIG_HOME/bucode`,
 //! else `~/.config/bucode`. User settings live in `<config>/User/settings.json`.
@@ -46,7 +47,12 @@ impl Theme {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
+    /// Base theme class (dark / light / high contrast).
     pub theme: Theme,
+    /// Selected color theme name/id (built-in or extension-contributed).
+    pub color_theme: String,
+    /// Selected icon theme id/label (`workbench.iconTheme`).
+    pub icon_theme: String,
     /// `editor.wordWrap`: render long lines folded to the viewport width.
     pub word_wrap: bool,
     /// `editor.minimap.enabled`: draw the minimap column.
@@ -78,6 +84,8 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             theme: Theme::Dark,
+            color_theme: Theme::Dark.name().to_string(),
+            icon_theme: "Bucode Classic".to_string(),
             word_wrap: false,
             minimap: true,
             line_numbers: true,
@@ -118,6 +126,21 @@ pub fn user_settings_path(config: &Path) -> PathBuf {
 
 pub fn user_keybindings_path(config: &Path) -> PathBuf {
     config.join("User").join("keybindings.json")
+}
+
+pub fn workspace_settings_path(root: &Path) -> PathBuf {
+    root.join(".bucode").join("settings.json")
+}
+
+/// Settings layers in increasing priority: user, `.vscode/settings.json`,
+/// `.bucode/settings.json`.
+pub fn settings_layers(config: &Path, root: Option<&Path>) -> Vec<PathBuf> {
+    let mut layers = vec![user_settings_path(config)];
+    if let Some(root) = root {
+        layers.push(root.join(".vscode").join("settings.json"));
+        layers.push(workspace_settings_path(root));
+    }
+    layers
 }
 
 /// Strip `//` and `/* */` comments and trailing commas (JSONC), preserving
@@ -220,11 +243,7 @@ fn merge_values(base: &mut Value, overlay: &Value) {
 /// extension host's `workspace.getConfiguration`.
 pub fn raw_settings(config: &Path, root: Option<&Path>) -> Value {
     let mut merged = Value::Object(Map::new());
-    let mut layers: Vec<PathBuf> = vec![user_settings_path(config)];
-    if let Some(root) = root {
-        layers.push(root.join(".vscode").join("settings.json"));
-    }
-    for path in layers {
+    for path in settings_layers(config, root) {
         if let Ok(text) = std::fs::read_to_string(&path) {
             if let Ok(value) = parse_jsonc(&text) {
                 merge_values(&mut merged, &value);
@@ -236,14 +255,12 @@ pub fn raw_settings(config: &Path, root: Option<&Path>) -> Value {
 
 impl Settings {
     /// Load settings for a workspace: user settings overlaid with
-    /// `<root>/.vscode/settings.json`. Returns warnings for unreadable files.
+    /// `<root>/.vscode/settings.json` and `<root>/.bucode/settings.json`.
+    /// Returns warnings for unreadable files.
     pub fn load(config: &Path, root: Option<&Path>) -> (Settings, Vec<String>) {
         let mut merged = Value::Object(Map::new());
         let mut warnings = Vec::new();
-        let mut layers: Vec<PathBuf> = vec![user_settings_path(config)];
-        if let Some(root) = root {
-            layers.push(root.join(".vscode").join("settings.json"));
-        }
+        let layers = settings_layers(config, root);
         for path in layers {
             match std::fs::read_to_string(&path) {
                 Ok(text) => match parse_jsonc(&text) {
@@ -271,8 +288,28 @@ impl Settings {
         let mut s = Settings::default();
         if let Some(val) = Self::lookup(v, &["workbench.colorTheme", "theme"]) {
             match val.as_str() {
-                Some(name) => s.theme = Theme::from_name(name),
+                Some(name) => {
+                    let name = name.trim();
+                    s.theme = crate::model::theme::builtin_theme_kind(name)
+                        .unwrap_or_else(|| Theme::from_name(name));
+                    s.color_theme = if name.is_empty() {
+                        s.theme.name().to_string()
+                    } else {
+                        name.to_string()
+                    };
+                }
                 None => warnings.push("workbench.colorTheme: expected a string".into()),
+            }
+        }
+        if let Some(val) = Self::lookup(v, &["workbench.iconTheme"]) {
+            match val.as_str() {
+                Some(name) => {
+                    let name = name.trim();
+                    if !name.is_empty() {
+                        s.icon_theme = name.to_string();
+                    }
+                }
+                None => warnings.push("workbench.iconTheme: expected a string".into()),
             }
         }
         if let Some(val) = Self::lookup(v, &["editor.wordWrap", "wordWrap", "word_wrap"]) {
@@ -367,12 +404,11 @@ fn string_list(v: &Value) -> Vec<String> {
     }
 }
 
-/// Merge one setting into the user's settings.json (creating it if needed),
+/// Merge one setting into a settings.json file (creating it if needed),
 /// keeping all other keys. Returns a warning on malformed existing JSON.
-pub fn write_user_setting(config: &Path, key: &str, value: Value) -> Result<(), String> {
-    let path = user_settings_path(config);
+pub fn write_setting_file(path: &Path, key: &str, value: Value) -> Result<(), String> {
     let mut root = {
-        match std::fs::read_to_string(&path) {
+        match std::fs::read_to_string(path) {
             Ok(text) => parse_jsonc(&text).unwrap_or_else(|_| Value::Object(Map::new())),
             Err(_) => Value::Object(Map::new()),
         }
@@ -387,7 +423,17 @@ pub fn write_user_setting(config: &Path, key: &str, value: Value) -> Result<(), 
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let pretty = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
-    std::fs::write(&path, format!("{pretty}\n")).map_err(|e| e.to_string())
+    std::fs::write(path, format!("{pretty}\n")).map_err(|e| e.to_string())
+}
+
+/// Merge one setting into the user's `settings.json`.
+pub fn write_user_setting(config: &Path, key: &str, value: Value) -> Result<(), String> {
+    write_setting_file(&user_settings_path(config), key, value)
+}
+
+/// Merge one setting into the workspace's `.bucode/settings.json`.
+pub fn write_workspace_setting(root: &Path, key: &str, value: Value) -> Result<(), String> {
+    write_setting_file(&workspace_settings_path(root), key, value)
 }
 
 #[cfg(test)]

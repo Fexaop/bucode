@@ -226,6 +226,38 @@ fn screenshot_mode(cli: &Cli, out: &std::path::Path) {
                     cx.draw(w);
                 }
             }
+            "settings" => {
+                let _ = handle.update(cx, |wb, window, cx| {
+                    wb.execute_command("preferences.open_settings_ui", window, cx);
+                });
+                for _ in 0..2 {
+                    cx.draw(w);
+                }
+            }
+            "extensions" => {
+                cx.simulate_key_with(w, "", "x", true, true);
+                for _ in 0..6 {
+                    cx.run_pending();
+                    cx.draw(w);
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+            "scm" => {
+                cx.simulate_key_with(w, "", "g", true, true);
+                for _ in 0..6 {
+                    cx.run_pending();
+                    cx.draw(w);
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+            "terminal" => {
+                cx.simulate_key_with(w, "", "`", true, false);
+                for _ in 0..30 {
+                    cx.run_pending();
+                    cx.draw(w);
+                    std::thread::sleep(std::time::Duration::from_millis(35));
+                }
+            }
             _ => {}
         }
         let (width, height, pixels) = cx.draw(w);

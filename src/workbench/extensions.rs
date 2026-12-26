@@ -8,6 +8,7 @@ use std::sync::Arc;
 use blenderui::prelude::*;
 
 use crate::model::document::{Position, char_col_from_utf16};
+use crate::services::lsp::Diagnostic;
 use crate::services::exthost::{
     ActiveEditorSnapshot, ExtEdit, ExtHostEvent, ExtHostEventCallback, ExtensionHost,
     ExtensionHostOptions,
@@ -28,6 +29,16 @@ impl Workbench {
         self.ext_status_items.clear();
         self.ext_open_docs.clear();
         self.ext_active = None;
+        self.extension_color_themes.clear();
+        self.extension_icon_themes.clear();
+        self.preview_color_theme = None;
+        self.preview_icon_theme = None;
+        self.extension_state =
+            crate::model::extension_state::ExtensionState::load(
+                &self.config_dir,
+                self.workspace.root.as_deref(),
+            );
+        self.apply_theme_state();
     }
 
     /// Start the Bun extension host once per workspace when an extensions
@@ -49,25 +60,35 @@ impl Workbench {
         self.ext_status_items.clear();
         self.ext_open_docs.clear();
         self.ext_active = None;
+        self.extension_color_themes.clear();
+        self.extension_icon_themes.clear();
+        self.apply_theme_state();
 
-        let candidates = [
+        let mut candidates = vec![
             self.config_dir.join("extensions"),
             root.join(".bucode").join("extensions"),
+            root.join(".vscode").join("extensions"),
         ];
-        let dir = candidates.into_iter().find(|dir| {
+        for dir in crate::services::exthost::vscode_extensions_dirs() {
+            if !candidates.contains(&dir) {
+                candidates.push(dir);
+            }
+        }
+        let has_extension = candidates.iter().any(|dir| {
             dir.is_dir()
                 && std::fs::read_dir(dir)
                     .map(|it| it.flatten().any(|e| e.path().is_dir()))
                     .unwrap_or(false)
         });
-        let Some(dir) = dir else {
+        if !has_extension {
             return;
-        };
+        }
         let settings = crate::model::settings::raw_settings(&self.config_dir, Some(&root));
         let options = ExtensionHostOptions::default()
-            .with_extensions_dir(dir)
+            .with_extensions_dirs(candidates)
             .with_workspace_root(root)
-            .with_settings(settings);
+            .with_settings(settings)
+            .with_disabled_extensions(self.extension_state.effective_disabled_ids());
         let sender = cx.ui_sender();
         let weak = cx.weak_entity();
         let callback: ExtHostEventCallback = Arc::new(move |event| {
@@ -97,7 +118,21 @@ impl Workbench {
                 commands,
             } => {
                 self.extensions = extensions;
-                self.ext_commands = commands;
+                self.ext_commands = commands
+                    .into_iter()
+                    .filter(|cmd| {
+                        cmd.extension
+                            .as_deref()
+                            .map(|ext_id| {
+                                self.extensions
+                                    .iter()
+                                    .find(|e| e.id == ext_id)
+                                    .map(|e| e.enabled)
+                                    .unwrap_or(true)
+                            })
+                            .unwrap_or(true)
+                    })
+                    .collect();
                 self.exthost_ready = true;
                 self.status_message = Some(format!(
                     "Extension host ready: {} extension(s), {} command(s)",
@@ -111,6 +146,7 @@ impl Workbench {
                 ));
                 self.ext_open_docs.clear();
                 self.ext_active = None;
+                self.load_extension_themes();
                 self.sync_exthost_documents();
             }
             ExtHostEvent::Log { message } => {
@@ -175,6 +211,82 @@ impl Workbench {
             ExtHostEvent::Output { channel, text } => {
                 self.push_output(format!("[{channel}] {}", text.trim_end()));
             }
+            ExtHostEvent::Diagnostics { path, diagnostics } => {
+                let key = Self::diag_key(&path);
+                if diagnostics.is_empty() {
+                    self.diagnostics.remove(&key);
+                } else {
+                    let converted = diagnostics
+                        .into_iter()
+                        .map(|d| Diagnostic {
+                            range: crate::services::lsp::LspRange {
+                                start: crate::services::lsp::LspPosition {
+                                    line: d.start.line,
+                                    character: d.start.character,
+                                },
+                                end: crate::services::lsp::LspPosition {
+                                    line: d.end.line,
+                                    character: d.end.character,
+                                },
+                            },
+                            severity: Some(d.severity.saturating_add(1).clamp(1, 4)),
+                            code: d.code.map(serde_json::Value::String),
+                            source: d.source,
+                            message: d.message,
+                            tags: None,
+                        })
+                        .collect();
+                    self.diagnostics.insert(key, converted);
+                }
+            }
+            ExtHostEvent::SettingUpdate { key, value, target } => {
+                if !key.is_empty() {
+                    let workspace_target = matches!(target, Some(2) | Some(3));
+                    let result = if workspace_target {
+                        self.workspace
+                            .root
+                            .as_ref()
+                            .ok_or_else(|| "no workspace open".to_string())
+                            .and_then(|root| {
+                                crate::model::settings::write_workspace_setting(root, &key, value)
+                            })
+                    } else {
+                        crate::model::settings::write_user_setting(&self.config_dir, &key, value)
+                    };
+                    if let Err(err) = result {
+                        self.push_output(format!("Extension setting update '{key}' failed: {err}"));
+                    } else {
+                        self.reload_config();
+                        self.status_message = Some(format!(
+                            "Setting updated{}: {key}",
+                            if workspace_target { " (workspace)" } else { "" }
+                        ));
+                    }
+                }
+            }
+            ExtHostEvent::OpenDocument { path } => {
+                let root = self.workspace.root.clone();
+                let target = if path.is_absolute() {
+                    path
+                } else if let Some(root) = root {
+                    root.join(path)
+                } else {
+                    path
+                };
+                if target.is_file() {
+                    self.load_file(&target);
+                    self.status_message = Some(format!(
+                        "Opened {}",
+                        target
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| target.display().to_string())
+                    ));
+                } else {
+                    self.status_message =
+                        Some(format!("Cannot open {}: file not found", target.display()));
+                }
+            }
             ExtHostEvent::Exited { code } => {
                 self.exthost = None;
                 self.exthost_ready = false;
@@ -183,6 +295,9 @@ impl Workbench {
                 self.ext_status_items.clear();
                 self.ext_open_docs.clear();
                 self.ext_active = None;
+                self.extension_color_themes.clear();
+                self.extension_icon_themes.clear();
+                self.apply_theme_state();
                 self.push_output(format!("extension host exited ({code:?})"));
             }
         }
@@ -311,7 +426,48 @@ impl Workbench {
         true
     }
 
-    pub(super) fn render_extensions_body(&mut self, _cx: &mut Context<Self>) -> Div {
+    fn toggle_extension_global(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.ext_menu = None;
+        self.extension_state.toggle_global(id);
+        if let Err(err) = self.extension_state.save_global(&self.config_dir) {
+            self.status_message = Some(format!("Cannot save extension state: {err}"));
+            return;
+        }
+        if let Some(root) = self.workspace.root.clone() {
+            let _ = self.extension_state.save_workspace(&root);
+        }
+        let state = if self.extension_state.is_disabled(id) {
+            "disabled globally"
+        } else {
+            "enabled globally"
+        };
+        self.status_message = Some(format!("{id}: {state}"));
+        self.reset_exthost_for_workspace();
+        cx.notify();
+    }
+
+    fn toggle_extension_workspace(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.ext_menu = None;
+        let Some(root) = self.workspace.root.clone() else {
+            self.status_message = Some("Open a folder to use workspace extension overrides".into());
+            return;
+        };
+        self.extension_state.toggle_workspace(id);
+        if let Err(err) = self.extension_state.save_workspace(&root) {
+            self.status_message = Some(format!("Cannot save extension state: {err}"));
+            return;
+        }
+        let state = if self.extension_state.is_disabled(id) {
+            "disabled for workspace"
+        } else {
+            "enabled for workspace"
+        };
+        self.status_message = Some(format!("{id}: {state}"));
+        self.reset_exthost_for_workspace();
+        cx.notify();
+    }
+
+    pub(super) fn render_extensions_body(&mut self, cx: &mut Context<Self>) -> Div {
         let mut body = div().id("extensions-scroll").class("sidebar-body");
         if self.exthost.is_none() {
             return body.child(
@@ -335,42 +491,148 @@ impl Workbench {
                     .child("No extensions installed."),
             );
         }
+        let extensions = self.extensions.clone();
+        let disabled_count = extensions
+            .iter()
+            .filter(|ext| self.extension_state.is_disabled(&ext.id))
+            .count();
         body = body.child(
             div()
                 .class("section-header")
-                .child(format!("INSTALLED ({})", self.extensions.len())),
+                .child(if disabled_count > 0 {
+                    format!(
+                        "INSTALLED ({}) · {} DISABLED",
+                        extensions.len(),
+                        disabled_count
+                    )
+                } else {
+                    format!("INSTALLED ({})", extensions.len())
+                }),
         );
-        let extensions = self.extensions.clone();
-        let commands = self.ext_commands.clone();
         for (i, ext) in extensions.iter().enumerate() {
-            let cmd_count = commands
-                .iter()
-                .filter(|c| c.extension.as_deref() == Some(ext.id.as_str()))
-                .count();
-            let mut row = div().id(format!("ext-row-{i}")).class("ext-row");
-            row = row
-                .child(
-                    div()
-                        .class("file-badge fi-ts")
-                        .child("EXT"),
-                )
+            let display_name = if ext.display_name.is_empty() {
+                ext.name.clone()
+            } else {
+                ext.display_name.clone()
+            };
+            let enabled = !self.extension_state.is_disabled(&ext.id);
+            let globally_disabled = self.extension_state.is_globally_disabled(&ext.id);
+            let workspace_overridden = self.extension_state.is_workspace_overridden(&ext.id);
+            let menu_open = self.ext_menu.as_deref() == Some(ext.id.as_str());
+            let mut item = div().class("ext-item");
+            let icon_el = if let Some(icon_path) = ext.icon.as_ref().filter(|p| p.exists()) {
+                div()
+                    .class("ext-icon ext-icon-image")
+                    .child(img().src(icon_path.to_string_lossy().into_owned()))
+            } else {
+                let letter = display_name
+                    .chars()
+                    .find(|c| c.is_alphanumeric())
+                    .map(|c| c.to_ascii_uppercase().to_string())
+                    .unwrap_or_else(|| "E".to_string());
+                let palette = ["#3b82f6", "#8b5cf6", "#ec4899", "#ef4444", "#f59e0b", "#10b981", "#06b6d4"];
+                let hash = ext
+                    .id
+                    .bytes()
+                    .fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize));
+                div()
+                    .class("ext-icon")
+                    .style(format!("background: {};", palette[hash % palette.len()]))
+                    .child(letter)
+            };
+            let description = if !ext.description.is_empty() {
+                ext.description.clone()
+            } else if !enabled {
+                "Disabled".to_string()
+            } else {
+                ext.id.clone()
+            };
+            let meta = if !enabled {
+                "Disabled".to_string()
+            } else if !ext.publisher.is_empty() {
+                format!("{} · v{}", ext.publisher, ext.version)
+            } else {
+                format!("v{}", ext.version)
+            };
+            let row = div()
+                .id(format!("ext-row-{i}"))
+                .class(if enabled {
+                    "ext-row"
+                } else {
+                    "ext-row ext-row-disabled"
+                })
+                .child(icon_el)
                 .child(
                     div()
                         .class("ext-info")
+                        .child(div().class("ext-name").child(display_name))
+                        .child(div().class("ext-desc").child(description))
                         .child(
-                            div()
-                                .class("ext-name")
-                                .child(format!("{} {}", ext.name, ext.version)),
-                        )
-                        .child(
-                            div().class("ext-meta").child(if cmd_count > 0 {
-                                format!("{cmd_count} command(s)")
+                            div().class("ext-meta").child(if workspace_overridden {
+                                format!("{meta} · workspace")
                             } else {
-                                ext.id.clone()
+                                meta
                             }),
                         ),
+                )
+                .child(
+                    div()
+                        .id(format!("ext-manage-{i}"))
+                        .class("ext-gear")
+                        .on_click(cx.listener({
+                            let id = ext.id.clone();
+                            move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                if this.ext_menu.as_deref() == Some(id.as_str()) {
+                                    this.ext_menu = None;
+                                } else {
+                                    this.ext_menu = Some(id.clone());
+                                }
+                                cx.notify();
+                            }
+                        }))
+                        .child("⚙"),
                 );
-            body = body.child(row);
+            item = item.child(row);
+            if menu_open {
+                let global_label = if globally_disabled { "Enable" } else { "Disable" };
+                let workspace_label = if enabled {
+                    "Disable (Workspace)"
+                } else {
+                    "Enable (Workspace)"
+                };
+                item = item.child(
+                    div()
+                        .class("ext-menu")
+                        .child(
+                            div()
+                                .id(format!("ext-menu-global-{i}"))
+                                .class("ext-menu-item")
+                                .on_click(cx.listener({
+                                    let id = ext.id.clone();
+                                    move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_extension_global(&id, cx);
+                                    }
+                                }))
+                                .child(global_label),
+                        )
+                        .child(
+                            div()
+                                .id(format!("ext-menu-workspace-{i}"))
+                                .class("ext-menu-item")
+                                .on_click(cx.listener({
+                                    let id = ext.id.clone();
+                                    move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_extension_workspace(&id, cx);
+                                    }
+                                }))
+                                .child(workspace_label),
+                        ),
+                );
+            }
+            body = body.child(item);
         }
         body
     }

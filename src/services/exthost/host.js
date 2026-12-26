@@ -76,6 +76,7 @@ const state = {
   extensionsDirs: [],
   workspaceRoot: null,
   settings: {},
+  disabledExtensions: new Set(),
   documents: new Map(), // key -> { path, languageId, version, text }
   activeKey: null,
   extensions: [],
@@ -136,6 +137,45 @@ const bridge = {
   },
   getActiveSnapshot,
   getDocument: getDocumentSnapshot,
+  getDocuments() {
+    return Array.from(state.documents.values()).map(snapshotOf);
+  },
+  getExtensions() {
+    return state.extensions.map((ext) => ({
+      id: ext.id,
+      name: ext.name,
+      displayName: ext.displayName,
+      publisher: ext.publisher,
+      version: ext.version,
+      path: ext.dir,
+      main: ext.mainRel,
+      packageJSON: ext.manifest,
+      active: ext.activated,
+      enabled: ext.enabled,
+      failed: ext.failed,
+    }));
+  },
+  isExtensionActive(extensionId) {
+    const id = String(extensionId).toLowerCase();
+    const ext = state.extensions.find((e) => e.id.toLowerCase() === id);
+    return Boolean(ext && ext.activated);
+  },
+  activateExtension(extensionId) {
+    const id = String(extensionId).toLowerCase();
+    const ext = state.extensions.find((e) => e.id.toLowerCase() === id);
+    if (!ext) return Promise.reject(new Error(`extension '${extensionId}' is not installed`));
+    if (ext.disabled) return Promise.reject(new Error(`extension '${extensionId}' is disabled`));
+    return activateExtension(ext);
+  },
+  updateSetting(key, value, target) {
+    send({ type: 'settingUpdate', key: String(key), value, target });
+    return true;
+  },
+  showDocument(pathValue) {
+    if (pathValue === undefined || pathValue === null || pathValue === '') return false;
+    send({ type: 'openDocument', path: String(pathValue) });
+    return true;
+  },
   registerCommand(command, handler, token) {
     state.commands.set(String(command), { handler, token });
   },
@@ -209,6 +249,36 @@ function readManifest(extensionDir) {
     return null;
   }
   if (!manifest || typeof manifest !== 'object') return null;
+  // VS Code packages localize labels through package.nls.json (`%key%`).
+  try {
+    const nlsPath = nodePath.join(extensionDir, 'package.nls.json');
+    if (fs.existsSync(nlsPath)) {
+      const nlsRaw = fs.readFileSync(nlsPath, 'utf8').replace(/^\uFEFF/, '');
+      const nls = JSON.parse(nlsRaw);
+      if (nls && typeof nls === 'object') {
+        const localize = (value) => {
+          if (typeof value !== 'string') return value;
+          const match = /^%(.+)%$/.exec(value);
+          return match && typeof nls[match[1]] === 'string' ? nls[match[1]] : value;
+        };
+        if (manifest.contributes) {
+          for (const list of ['commands', 'themes', 'iconThemes']) {
+            if (Array.isArray(manifest.contributes[list])) {
+              for (const item of manifest.contributes[list]) {
+                if (item && typeof item.label === 'string') item.label = localize(item.label);
+                if (item && typeof item.title === 'string') item.title = localize(item.title);
+                if (item && typeof item.category === 'string') item.category = localize(item.category);
+              }
+            }
+          }
+        }
+        if (typeof manifest.displayName === 'string') manifest.displayName = localize(manifest.displayName);
+        if (typeof manifest.description === 'string') manifest.description = localize(manifest.description);
+      }
+    }
+  } catch (_err) {
+    // Localization is best-effort; raw labels still work.
+  }
   return manifest;
 }
 
@@ -251,11 +321,21 @@ function discoverExtensions() {
       if (seenIds.has(id)) continue;
       seenIds.add(id);
       const version = typeof manifest.version === 'string' ? manifest.version : '0.0.0';
+      const displayName =
+        typeof manifest.displayName === 'string' && manifest.displayName
+          ? manifest.displayName
+          : name;
+      const description = typeof manifest.description === 'string' ? manifest.description : '';
+      const iconPath =
+        typeof manifest.icon === 'string' && manifest.icon
+          ? nodePath.resolve(extensionDir, manifest.icon)
+          : undefined;
       const mainRel = typeof manifest.main === 'string' && manifest.main ? manifest.main : 'index.js';
       const mainPath = nodePath.resolve(extensionDir, mainRel);
+      const enabled = !state.disabledExtensions.has(id.toLowerCase());
       const contributedCommands = [];
       const contributions = [];
-      const rawCommands = manifest.contributes && Array.isArray(manifest.contributes.commands) ? manifest.contributes.commands : [];
+      const rawCommands = enabled && manifest.contributes && Array.isArray(manifest.contributes.commands) ? manifest.contributes.commands : [];
       for (const item of rawCommands) {
         if (!item || typeof item.command !== 'string' || !item.command) continue;
         const title = typeof item.title === 'string' ? item.title : item.command;
@@ -268,9 +348,53 @@ function discoverExtensions() {
       const activationEvents = Array.isArray(manifest.activationEvents)
         ? manifest.activationEvents.filter((e) => typeof e === 'string')
         : [];
+      // Theme and icon-theme contributions are resolved to absolute paths at
+      // discovery time so the workbench can apply them without activating the
+      // extension's main module.
+      const themes = [];
+      const rawThemes =
+        enabled && manifest.contributes && Array.isArray(manifest.contributes.themes) ? manifest.contributes.themes : [];
+      for (const item of rawThemes) {
+        if (!item || typeof item.label !== 'string' || typeof item.path !== 'string') continue;
+        const label = item.label.trim();
+        if (!label || !item.path.trim()) continue;
+        const slug = label.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'theme';
+        const stableId =
+          typeof item.id === 'string' && item.id.trim() ? item.id.trim() : label;
+        const theme = {
+          id: `${id}.${stableId.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || slug}`,
+          label,
+          path: nodePath.resolve(extensionDir, item.path),
+          extension: id,
+        };
+        if (typeof item.uiTheme === 'string') theme.uiTheme = item.uiTheme;
+        themes.push(theme);
+      }
+      const iconThemes = [];
+      const rawIconThemes =
+        enabled && manifest.contributes && Array.isArray(manifest.contributes.iconThemes)
+          ? manifest.contributes.iconThemes
+          : [];
+      for (const item of rawIconThemes) {
+        if (!item || typeof item.path !== 'string' || !item.path.trim()) continue;
+        const themeId = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : id;
+        const label =
+          typeof item.label === 'string' && item.label.trim() ? item.label.trim() : themeId;
+        iconThemes.push({
+          id: themeId,
+          label,
+          path: nodePath.resolve(extensionDir, item.path),
+          extension: id,
+        });
+      }
       state.extensions.push({
         id,
         name,
+        displayName,
+        publisher,
+        description,
+        iconPath,
+        enabled,
         version,
         dir: extensionDir,
         manifest,
@@ -279,6 +403,10 @@ function discoverExtensions() {
         activationEvents,
         contributedCommands,
         contributions,
+        themes,
+        iconThemes,
+        enabled,
+        disabled: !enabled,
         activated: false,
         failed: false,
         activating: null,
@@ -373,6 +501,7 @@ function makeExtensionContext(ext) {
 }
 
 function activateExtension(ext) {
+  if (ext.disabled) return Promise.resolve(undefined);
   if (ext.activated) return Promise.resolve(ext.api);
   if (ext.failed) return Promise.resolve(undefined);
   if (ext.activating) return ext.activating;
@@ -426,6 +555,7 @@ async function resolveCommand(command) {
   const activationEvent = `onCommand:${command}`;
   const candidates = state.extensions.filter(
     (ext) =>
+      !ext.disabled &&
       !ext.activated &&
       !ext.failed &&
       (ext.activationEvents.includes(activationEvent) || ext.contributedCommands.includes(command))
@@ -440,6 +570,7 @@ async function resolveCommand(command) {
 
 function activateStartupExtensions() {
   for (const ext of state.extensions) {
+    if (ext.disabled) continue;
     const eager = ext.activationEvents.includes('*') || ext.activationEvents.includes('onStartupFinished');
     if (eager) {
       activateExtension(ext).catch((err) => log(`startup activation error: ${err && err.stack ? err.stack : err}`));
@@ -461,15 +592,27 @@ function handleInit(msg) {
       : [];
   state.workspaceRoot = typeof msg.workspaceRoot === 'string' && msg.workspaceRoot ? msg.workspaceRoot : null;
   state.settings = msg.settings && typeof msg.settings === 'object' && !Array.isArray(msg.settings) ? msg.settings : {};
+  state.disabledExtensions = new Set(
+    (Array.isArray(msg.disabledExtensions) ? msg.disabledExtensions : [])
+      .filter((id) => typeof id === 'string')
+      .map((id) => id.toLowerCase())
+  );
 
   discoverExtensions();
 
   const extensions = state.extensions.map((ext) => ({
     id: ext.id,
     name: ext.name,
+    displayName: ext.displayName,
+    publisher: ext.publisher,
+    description: ext.description,
+    icon: ext.iconPath,
     version: ext.version,
     path: ext.dir,
     main: ext.mainRel,
+    themes: ext.themes,
+    iconThemes: ext.iconThemes,
+    enabled: ext.enabled,
   }));
   const commands = [];
   for (const ext of state.extensions) {

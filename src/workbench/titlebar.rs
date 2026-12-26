@@ -14,8 +14,9 @@ const MENUS: &[(CommandGroup, &str, f32)] = &[
     (CommandGroup::Selection, "Selection", 110.0),
     (CommandGroup::View, "View", 179.0),
     (CommandGroup::Go, "Go", 219.0),
-    (CommandGroup::Terminal, "Terminal", 249.0),
-    (CommandGroup::Help, "Help", 319.0),
+    (CommandGroup::Preferences, "Preferences", 249.0),
+    (CommandGroup::Terminal, "Terminal", 355.0),
+    (CommandGroup::Help, "Help", 420.0),
 ];
 
 impl Workbench {

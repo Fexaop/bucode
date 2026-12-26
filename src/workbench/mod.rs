@@ -11,8 +11,10 @@ mod git;
 mod lsp;
 mod overlay;
 mod panel;
+mod settings;
 mod sidebar;
 mod statusbar;
+mod themes;
 mod titlebar;
 
 use std::collections::{HashMap, HashSet};
@@ -23,6 +25,7 @@ use blenderui::prelude::*;
 
 use crate::model::commands::CommandGroup;
 use crate::model::document::{Position, TextDocument, display_col, raw_col_for_display};
+use crate::model::extension_state::ExtensionState;
 use crate::model::git::GitStatus;
 use crate::model::keymap::{Chord, KeyContext, Keymap};
 use crate::model::session::{SessionFile, SessionState, encode_session, load_session, session_path};
@@ -30,6 +33,7 @@ use crate::model::settings::{
     Settings, Theme, config_dir, user_keybindings_path, user_settings_path,
 };
 use crate::model::syntax::Language;
+use crate::model::theme::{ColorTheme, IconTheme};
 use crate::model::workspace::{SearchHit, Workspace};
 use crate::services::DebouncedWriter;
 use crate::services::lsp::{CompletionItem, Diagnostic, LspClient};
@@ -61,6 +65,7 @@ pub enum SidebarView {
     Search,
     SourceControl,
     Extensions,
+    Settings,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,6 +79,13 @@ pub enum FocusArea {
     Title,
     Terminal,
     ScmInput,
+    Settings,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsScope {
+    User,
+    Workspace,
 }
 
 #[derive(Clone, Debug)]
@@ -135,7 +147,9 @@ pub fn compute_max_line_cols(doc: &TextDocument) -> usize {
 pub enum PaletteMode {
     Command,
     QuickOpen,
+    Branches,
     ColorTheme,
+    IconTheme,
     Symbols,
 }
 
@@ -143,13 +157,22 @@ pub enum PaletteMode {
 pub enum PalettePayload {
     Command(&'static str),
     File(PathBuf),
+    Branch(String),
     Theme(Theme),
+    NamedColorTheme(String),
+    IconTheme(String),
     ExtensionCommand(String),
     Location {
         path: PathBuf,
         line: usize,
         utf16_col: u32,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResizeDrag {
+    Sidebar,
+    Panel,
 }
 
 #[derive(Clone, Debug)]
@@ -173,6 +196,8 @@ pub enum InputPurpose {
     OpenFolder,
     SaveAs,
     GoToLine,
+    TerminalShell,
+    NewBranch,
 }
 
 #[derive(Debug)]
@@ -235,6 +260,12 @@ pub struct TerminalView {
     pub generation: u64,
     pub exited: Option<i32>,
     pub scroll_back: usize,
+    /// Mouse selection in absolute scrollback+screen coordinates: (row, col).
+    pub selection_anchor: Option<(usize, usize)>,
+    pub selection_head: Option<(usize, usize)>,
+    pub selecting: bool,
+    /// Right-click context menu position relative to the terminal element.
+    pub menu_pos: Option<(f32, f32)>,
 }
 
 #[derive(Clone, Debug)]
@@ -307,6 +338,10 @@ pub struct Workbench {
 
     pub sidebar: SidebarView,
     pub sidebar_visible: bool,
+    /// Resizable sidebar width and bottom-panel height in logical pixels.
+    pub sidebar_w: f32,
+    pub panel_h: f32,
+    pub resize_drag: Option<ResizeDrag>,
     pub focus: FocusArea,
     pub overlay: Overlay,
     pub menu: Option<CommandGroup>,
@@ -317,7 +352,10 @@ pub struct Workbench {
     pub search_results: Vec<SearchHit>,
     pub search_searched: bool,
     pub search_running: bool,
+    pub search_case_sensitive: bool,
+    pub search_whole_word: bool,
     search_generation: u64,
+    search_token: Arc<std::sync::atomic::AtomicU64>,
 
     pub status_message: Option<String>,
 
@@ -350,6 +388,9 @@ pub struct Workbench {
     watcher_generation: u64,
 
     pub git_status: GitStatus,
+    pub git_branches: Vec<String>,
+    pub scm_amend: bool,
+    pub scm_more_open: bool,
     pub scm_message: String,
     git_root: Option<PathBuf>,
     git_generation: u64,
@@ -360,9 +401,29 @@ pub struct Workbench {
     pub extensions: Vec<ExtensionInfo>,
     pub ext_commands: Vec<CommandContribution>,
     pub ext_status_items: std::collections::BTreeMap<String, ExtStatusItem>,
+    pub ext_menu: Option<String>,
     ext_open_docs: HashMap<PathBuf, u64>,
     ext_active: Option<(PathBuf, u64)>,
     ext_request_counter: i64,
+
+    /// Built-in and extension-contributed themes.
+    pub builtin_color_themes: Vec<ColorTheme>,
+    pub extension_color_themes: Vec<ColorTheme>,
+    pub builtin_icon_themes: Vec<IconTheme>,
+    pub extension_icon_themes: Vec<IconTheme>,
+    pub active_color_theme: ColorTheme,
+    pub active_icon_theme: IconTheme,
+    pub theme_css: String,
+    /// Temporary theme shown while hovering a palette row (not persisted).
+    pub preview_color_theme: Option<ColorTheme>,
+    pub preview_icon_theme: Option<IconTheme>,
+    /// Global / workspace extension enable-disable state.
+    pub extension_state: ExtensionState,
+
+    /// Graphical Settings editor tab (VS Code-style full page).
+    pub settings_open: bool,
+    pub settings_query: String,
+    pub settings_scope: SettingsScope,
 
     pub geom: Geom,
     pub char_w: f32,
@@ -390,6 +451,9 @@ impl Workbench {
             untitled_counter: 0,
             sidebar: SidebarView::Explorer,
             sidebar_visible: true,
+            sidebar_w: SIDEBAR_W,
+            panel_h: PANEL_H,
+            resize_drag: None,
             focus: FocusArea::Editor,
             overlay: Overlay::None,
             menu: None,
@@ -399,7 +463,10 @@ impl Workbench {
             search_results: Vec::new(),
             search_searched: false,
             search_running: false,
+            search_case_sensitive: false,
+            search_whole_word: false,
             search_generation: 0,
+            search_token: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             status_message: None,
             settings: Settings::default(),
             config_dir: config_dir.clone(),
@@ -426,6 +493,9 @@ impl Workbench {
             watcher_root: None,
             watcher_generation: 0,
             git_status: GitStatus::default(),
+            git_branches: Vec::new(),
+            scm_amend: false,
+            scm_more_open: false,
             scm_message: String::new(),
             git_root: None,
             git_generation: 0,
@@ -435,9 +505,29 @@ impl Workbench {
             extensions: Vec::new(),
             ext_commands: Vec::new(),
             ext_status_items: std::collections::BTreeMap::new(),
+            ext_menu: None,
             ext_open_docs: HashMap::new(),
             ext_active: None,
             ext_request_counter: 0,
+            builtin_color_themes: crate::model::theme::builtin_color_themes(),
+            extension_color_themes: Vec::new(),
+            builtin_icon_themes: crate::model::theme::builtin_icon_themes(),
+            extension_icon_themes: Vec::new(),
+            active_color_theme: crate::model::theme::builtin_color_themes()
+                .into_iter()
+                .next()
+                .expect("built-in color themes"),
+            active_icon_theme: crate::model::theme::builtin_icon_themes()
+                .into_iter()
+                .next()
+                .expect("built-in icon themes"),
+            theme_css: String::new(),
+            preview_color_theme: None,
+            preview_icon_theme: None,
+            extension_state: ExtensionState::default(),
+            settings_open: false,
+            settings_query: String::new(),
+            settings_scope: SettingsScope::User,
             geom: Geom::default(),
             char_w: DEFAULT_CHAR_W,
             char_measured: false,
@@ -446,19 +536,32 @@ impl Workbench {
         };
         let explicit_file = initial.is_some_and(|p| p.is_file());
         if let Some(path) = initial {
+            // Relative CLI paths (e.g. `bucode README.md`) need the current
+            // directory prefix before deriving the workspace folder; an empty
+            // parent path would otherwise leave the workspace unopened.
+            let path = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                std::env::current_dir()
+                    .map(|cwd| cwd.join(path))
+                    .unwrap_or_else(|_| path.to_path_buf())
+            };
             if path.is_dir() {
-                let _ = wb.workspace.open(path.to_path_buf());
+                let _ = wb.workspace.open(path);
             } else if path.is_file() {
                 if let Some(parent) = path.parent() {
                     let _ = wb.workspace.open(parent.to_path_buf());
                 }
-                wb.load_file(path);
+                wb.load_file(&path);
             }
         }
         // Workspace settings override the user layer.
         let (settings, ws_warnings) = Settings::load(&config_dir, wb.workspace.root.as_deref());
         warnings.extend(ws_warnings);
         wb.settings = settings;
+        wb.extension_state =
+            ExtensionState::load(&config_dir, wb.workspace.root.as_deref());
+        wb.apply_theme_state();
         if wb.workspace.set_excludes(&wb.settings.files_exclude) {
             wb.workspace.reload();
         }
@@ -618,6 +721,35 @@ impl Workbench {
         self.schedule_session_save();
     }
 
+    fn delete_selected_lines(&mut self) {
+        let Some(open) = self.active_doc_mut() else {
+            return;
+        };
+        let (a, b) = open
+            .doc
+            .selected_range()
+            .unwrap_or((open.doc.cursor(), open.doc.cursor()));
+        let first = a.line.min(b.line);
+        let last = a.line.max(b.line).min(open.doc.line_count().saturating_sub(1));
+        let line_count = open.doc.line_count();
+        if first == 0 && last + 1 >= line_count {
+            let end = Position::new(last, open.doc.line_len(last));
+            open.doc.apply_edit(Position::new(0, 0), end, "");
+            open.doc.set_cursor(Position::new(0, 0), false);
+        } else if last + 1 < line_count {
+            let start = Position::new(first, 0);
+            let end = Position::new(last + 1, 0);
+            open.doc.apply_edit(start, end, "");
+            open.doc.set_cursor(Position::new(first.min(open.doc.line_count().saturating_sub(1)), 0), false);
+        } else {
+            let start = Position::new(first.saturating_sub(1), open.doc.line_len(first.saturating_sub(1)));
+            let end = Position::new(last, open.doc.line_len(last));
+            open.doc.apply_edit(start, end, "");
+            open.doc.set_cursor(start, false);
+        }
+        self.ensure_cursor_visible();
+    }
+
     fn request_close_tab(&mut self, idx: usize) {
         let Some(open) = self.docs.get(idx) else {
             return;
@@ -719,7 +851,10 @@ impl Workbench {
             "file.save" => self.save_active(),
             "file.save_as" => self.save_as_prompt(),
             "file.close_editor" => {
-                if let Some(idx) = self.active {
+                if self.settings_open {
+                    self.settings_open = false;
+                    self.focus = FocusArea::Editor;
+                } else if let Some(idx) = self.active {
                     self.request_close_tab(idx);
                 }
             }
@@ -744,6 +879,7 @@ impl Workbench {
                 }
                 self.ensure_cursor_visible();
             }
+            "edit.delete_line" => self.delete_selected_lines(),
             "edit.redo" => {
                 if let Some(open) = self.active_doc_mut() {
                     open.doc.redo();
@@ -853,6 +989,11 @@ impl Workbench {
                 self.sidebar_visible = true;
                 self.focus = FocusArea::Search;
             }
+            "view.extensions" => {
+                self.sidebar = SidebarView::Extensions;
+                self.sidebar_visible = true;
+                self.focus = FocusArea::Explorer;
+            }
             "go.definition" => self.lsp_goto_definition(cx),
             "go.symbol" => self.lsp_request_symbols(cx),
             "editor.completion" => self.lsp_trigger_completion(cx),
@@ -876,6 +1017,23 @@ impl Workbench {
                 }
                 self.load_file(&path);
             }
+            "preferences.open_settings_ui" | "preferences.settings" => {
+                self.open_settings_view(cx);
+            }
+            "preferences.open_workspace_settings" => {
+                if let Some(root) = self.workspace.root.clone() {
+                    let path = crate::model::settings::workspace_settings_path(&root);
+                    if !path.exists() {
+                        if let Some(parent) = path.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        let _ = std::fs::write(&path, "{\n}\n");
+                    }
+                    self.load_file(&path);
+                } else {
+                    self.status_message = Some("Open a folder first".into());
+                }
+            }
             "preferences.open_keybindings" => {
                 let path = user_keybindings_path(&self.config_dir);
                 if !path.exists() {
@@ -888,6 +1046,9 @@ impl Workbench {
             }
             "preferences.color_theme" => {
                 self.open_palette(PaletteMode::ColorTheme);
+            }
+            "preferences.icon_theme" => {
+                self.open_palette(PaletteMode::IconTheme);
             }
             "help.about" => {
                 self.status_message = Some(format!(
@@ -935,6 +1096,9 @@ impl Workbench {
                         self.find = FindState::default();
                         self.git_root = None;
                         self.git_status = GitStatus::default();
+                        self.git_branches.clear();
+                        self.scm_amend = false;
+                        self.scm_more_open = false;
                         self.scm_message.clear();
                         self.reset_exthost_for_workspace();
                         self.reload_config();
@@ -970,6 +1134,28 @@ impl Workbench {
                             self.status_message = Some(format!("Save failed: {e}"));
                         }
                     }
+                }
+            }
+            InputPurpose::TerminalShell => {
+                let value = if value.is_empty() {
+                    "$SHELL".to_string()
+                } else {
+                    value
+                };
+                let scope = self.settings_scope;
+                self.write_setting_in_scope(
+                    scope,
+                    "bucode.terminalShell",
+                    serde_json::Value::String(value),
+                    cx,
+                );
+            }
+            InputPurpose::NewBranch => {
+                if !value.trim().is_empty() {
+                    self.run_git_action(
+                        git::GitAction::CreateBranch(value.trim().to_string()),
+                        cx,
+                    );
                 }
             }
             InputPurpose::GoToLine => {
@@ -1406,6 +1592,7 @@ impl Workbench {
         warnings.extend(keymap.load_user(&user_keys));
         self.settings = settings;
         self.keymap = keymap;
+        self.apply_theme_state();
         if self.workspace.set_excludes(&self.settings.files_exclude) {
             self.workspace.reload();
         }
@@ -1429,7 +1616,16 @@ impl Workbench {
             .root
             .as_ref()
             .map(|r| r.join(".vscode").join("settings.json"));
-        if path == user_settings || path == user_keys || Some(path.to_path_buf()) == ws_settings {
+        let bucode_settings = self
+            .workspace
+            .root
+            .as_ref()
+            .map(|r| crate::model::settings::workspace_settings_path(r));
+        if path == user_settings
+            || path == user_keys
+            || Some(path.to_path_buf()) == ws_settings
+            || Some(path.to_path_buf()) == bucode_settings
+        {
             self.reload_config();
         }
     }
@@ -1442,6 +1638,7 @@ impl Workbench {
             SidebarView::Search => "Search",
             SidebarView::SourceControl => "SourceControl",
             SidebarView::Extensions => "Extensions",
+            SidebarView::Settings => "Settings",
         }
     }
 
@@ -1450,6 +1647,7 @@ impl Workbench {
             "Search" => SidebarView::Search,
             "SourceControl" => SidebarView::SourceControl,
             "Extensions" => SidebarView::Extensions,
+            "Settings" => SidebarView::Settings,
             _ => SidebarView::Explorer,
         }
     }
@@ -1719,6 +1917,7 @@ impl Workbench {
         };
         let mut touched_tree = false;
         let mut settings_touched = false;
+        let mut extension_state_touched = false;
         for path in &paths {
             let rel = path.strip_prefix(&root).ok();
             let inside_git = rel
@@ -1728,13 +1927,21 @@ impl Workbench {
                 touched_tree = true;
             }
             if let Some(rel) = rel {
-                if rel == Path::new(".vscode/settings.json") {
+                if rel == Path::new(".vscode/settings.json")
+                    || rel == Path::new(".bucode/settings.json")
+                {
                     settings_touched = true;
+                }
+                if rel == Path::new(".bucode/extensions.json") {
+                    extension_state_touched = true;
                 }
             }
         }
         if touched_tree {
             self.workspace.reload();
+        }
+        if extension_state_touched {
+            self.reset_exthost_for_workspace();
         }
         if settings_touched {
             let (fresh, _) = Settings::load(&self.config_dir, Some(&root));
@@ -1796,6 +2003,38 @@ impl Workbench {
     }
 }
 
+/// Delete the word before the cursor in a single-line prompt (`Ctrl+Backspace`).
+pub(super) fn delete_word_backward(text: &mut String) {
+    while text.ends_with(char::is_whitespace) {
+        text.pop();
+    }
+    let cut = text
+        .char_indices()
+        .rev()
+        .find(|(_, ch)| ch.is_whitespace())
+        .map(|(idx, ch)| idx + ch.len_utf8())
+        .unwrap_or(0);
+    text.truncate(cut);
+}
+
+/// Delete the word after the cursor in a single-line prompt (`Ctrl+Delete`).
+pub(super) fn delete_word_forward(text: &mut String) {
+    let cut = text
+        .char_indices()
+        .find(|(_, ch)| !ch.is_whitespace())
+        .map(|(start, _)| {
+            let rest = &text[start..];
+            start
+                + rest
+                    .char_indices()
+                    .find(|(_, ch)| ch.is_whitespace())
+                    .map(|(idx, _)| idx)
+                    .unwrap_or(rest.len())
+        })
+        .unwrap_or(0);
+    text.drain(..cut);
+}
+
 fn expand_home(value: &str) -> PathBuf {
     let v = value.trim();
     if v == "~" {
@@ -1809,6 +2048,50 @@ fn expand_home(value: &str) -> PathBuf {
         }
     }
     PathBuf::from(v)
+}
+
+impl Workbench {
+    fn update_resize(&mut self, x: f32, y: f32) {
+        match self.resize_drag {
+            Some(ResizeDrag::Sidebar) => {
+                let max = (self.geom.win_w * 0.55).max(260.0);
+                self.sidebar_w = (x - ACTIVITY_W).clamp(160.0, max);
+                self.schedule_session_save();
+            }
+            Some(ResizeDrag::Panel) => {
+                let max = (self.geom.win_h - TITLE_H - TAB_H - STATUS_H - 120.0).max(120.0);
+                let proposed = self.geom.win_h - STATUS_H - y;
+                self.panel_h = proposed.clamp(100.0, max);
+                self.schedule_session_save();
+            }
+            None => {}
+        }
+    }
+
+    fn render_sidebar_resizer(&mut self, cx: &mut Context<Self>) -> Div {
+        let dragging = self.resize_drag == Some(ResizeDrag::Sidebar);
+        let class = if dragging {
+            "resizer resizer-v dragging"
+        } else {
+            "resizer resizer-v"
+        };
+        div()
+            .id("sidebar-resizer")
+            .class(class)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.resize_drag = Some(ResizeDrag::Sidebar);
+                    cx.notify();
+                }),
+            )
+            .on_double_click(cx.listener(|this, _, _, cx| {
+                this.sidebar_w = SIDEBAR_W;
+                this.schedule_session_save();
+                cx.notify();
+            }))
+    }
 }
 
 // ==========================================================================
@@ -1827,20 +2110,22 @@ impl Render for Workbench {
         self.ensure_exthost(cx);
         self.sync_exthost_documents();
         self.autosave_after_render(cx);
-        let sidebar_w = if self.sidebar_visible { SIDEBAR_W } else { 0.0 };
-        let vp_x = ACTIVITY_W + sidebar_w;
+        let sidebar_w = if self.sidebar_visible { self.sidebar_w } else { 0.0 };
+        let resizer_w = if self.sidebar_visible { 4.0 } else { 0.0 };
+        let vp_x = ACTIVITY_W + sidebar_w + resizer_w;
         let breadcrumb_h = if self.settings.breadcrumbs {
             BREADCRUMB_H
         } else {
             0.0
         };
         let vp_y = TITLE_H + TAB_H + breadcrumb_h;
-        let panel_h = if self.panel_visible { PANEL_H } else { 0.0 };
+        let panel_h = if self.panel_visible { self.panel_h } else { 0.0 };
+        let panel_resizer_h = if self.panel_visible { 4.0 } else { 0.0 };
         self.geom = Geom {
             vp_x,
             vp_y,
             vp_w: (win_w - vp_x).max(100.0),
-            vp_h: (win_h - vp_y - STATUS_H - panel_h).max(80.0),
+            vp_h: (win_h - vp_y - STATUS_H - panel_h - panel_resizer_h).max(80.0),
             win_w,
             win_h,
         };
@@ -1869,7 +2154,7 @@ impl Render for Workbench {
             window.refresh();
         }
 
-        let need_focus = window.focused_id().is_none();
+        let need_focus = window.focused_id() != Some("app");
         if need_focus {
             window.focus_id("app");
         }
@@ -1890,15 +2175,38 @@ impl Render for Workbench {
 
         let mut main = div().class("main").child(self.render_activity(cx));
         if self.sidebar_visible {
-            main = main.child(self.render_sidebar(cx));
+            main = main
+                .child(self.render_sidebar(cx))
+                .child(self.render_sidebar_resizer(cx));
         }
         main = main.child(self.render_editor_col(window, cx));
 
-        let app_class = format!("app theme-{}", self.settings.theme.css_class());
+        let rendered_theme = self.rendered_color_theme().clone();
+        let theme_css = self.rendered_theme_css();
+        let app_class = format!(
+            "app theme-{} color-theme-{}",
+            rendered_theme.kind.css_class(),
+            rendered_theme.slug()
+        );
         let mut root = body()
             .id("app")
             .class(app_class)
+            .style(theme_css)
             .child(style().child(CSS))
+            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
+                if this.resize_drag.is_some() {
+                    this.update_resize(e.position.x.0, e.position.y.0);
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.resize_drag.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
                 this.handle_key(e, window, cx);
             }))

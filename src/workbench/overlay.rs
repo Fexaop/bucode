@@ -4,7 +4,7 @@ use blenderui::prelude::*;
 
 use crate::model::commands::COMMANDS;
 use crate::model::fuzzy::{fuzzy_match, highlight_runs};
-use crate::model::settings::{Theme, write_user_setting};
+use crate::model::settings::Theme;
 
 use super::{
     ConfirmAction, ConfirmState, FocusArea, InputState, Overlay, PaletteItem, PaletteMode,
@@ -16,6 +16,7 @@ const MAX_FILE_ITEMS: usize = 200;
 
 impl Workbench {
     pub(crate) fn open_palette(&mut self, mode: PaletteMode) {
+        self.clear_theme_preview();
         let items = self.build_palette_items(mode, "");
         self.overlay = Overlay::Palette(PaletteState {
             mode,
@@ -24,6 +25,16 @@ impl Workbench {
             items,
         });
         self.focus = FocusArea::Palette;
+    }
+
+    fn preview_palette_row(&mut self, idx: usize) {
+        let payload = match &self.overlay {
+            Overlay::Palette(state) => state.items.get(idx).map(|item| item.payload.clone()),
+            _ => None,
+        };
+        if let Some(payload) = payload {
+            self.preview_palette_payload(&payload);
+        }
     }
 
     fn build_palette_items(&self, mode: PaletteMode, query: &str) -> Vec<PaletteItem> {
@@ -44,7 +55,9 @@ impl Workbench {
                         ));
                     } else if let Some(m) = fuzzy_match(query, &label) {
                         scored.push((
-                            m.score,
+                            // Prefer built-in commands over extension commands on
+                            // an otherwise equal match (e.g. "Format Document").
+                            m.score + 1000,
                             PaletteItem {
                                 label,
                                 detail: cmd.keybinding.unwrap_or("").to_string(),
@@ -120,12 +133,18 @@ impl Workbench {
                 }
             }
             PaletteMode::ColorTheme => {
-                for theme in Theme::ALL {
-                    let label = theme.name().to_string();
-                    let detail = if theme == self.settings.theme {
+                for theme in self.color_theme_list() {
+                    let label = theme.label.clone();
+                    let detail = if theme.id == self.active_color_theme.id {
                         "Active".to_string()
                     } else {
                         String::new()
+                    };
+                    let payload = match theme.id.as_str() {
+                        "dark-modern" => PalettePayload::Theme(Theme::Dark),
+                        "light-modern" => PalettePayload::Theme(Theme::Light),
+                        "high-contrast" => PalettePayload::Theme(Theme::HighContrast),
+                        _ => PalettePayload::NamedColorTheme(theme.id.clone()),
                     };
                     if query.is_empty() {
                         scored.push((
@@ -134,7 +153,7 @@ impl Workbench {
                                 label,
                                 detail,
                                 positions: Vec::new(),
-                                payload: PalettePayload::Theme(theme),
+                                payload,
                             },
                         ));
                     } else if let Some(m) = fuzzy_match(query, &label) {
@@ -144,7 +163,72 @@ impl Workbench {
                                 label,
                                 detail,
                                 positions: m.positions,
-                                payload: PalettePayload::Theme(theme),
+                                payload,
+                            },
+                        ));
+                    }
+                }
+            }
+            PaletteMode::IconTheme => {
+                for theme in self.icon_theme_list() {
+                    let label = theme.label.clone();
+                    let detail = if theme.id == self.active_icon_theme.id {
+                        "Active".to_string()
+                    } else {
+                        String::new()
+                    };
+                    let payload = PalettePayload::IconTheme(theme.id.clone());
+                    if query.is_empty() {
+                        scored.push((
+                            0,
+                            PaletteItem {
+                                label,
+                                detail,
+                                positions: Vec::new(),
+                                payload,
+                            },
+                        ));
+                    } else if let Some(m) = fuzzy_match(query, &label) {
+                        scored.push((
+                            m.score,
+                            PaletteItem {
+                                label,
+                                detail,
+                                positions: m.positions,
+                                payload,
+                            },
+                        ));
+                    }
+                }
+            }
+            PaletteMode::Branches => {
+                let current = self.git_status.branch.clone();
+                for branch in &self.git_branches {
+                    let label = branch.clone();
+                    let detail = if current.as_deref() == Some(branch.as_str()) {
+                        "Current".to_string()
+                    } else {
+                        String::new()
+                    };
+                    let payload = PalettePayload::Branch(branch.clone());
+                    if query.is_empty() {
+                        scored.push((
+                            0,
+                            PaletteItem {
+                                label,
+                                detail,
+                                positions: Vec::new(),
+                                payload,
+                            },
+                        ));
+                    } else if let Some(m) = fuzzy_match(query, &label) {
+                        scored.push((
+                            m.score,
+                            PaletteItem {
+                                label,
+                                detail,
+                                positions: m.positions,
+                                payload,
                             },
                         ));
                     }
@@ -211,6 +295,7 @@ impl Workbench {
         let Overlay::Palette(state) = std::mem::replace(&mut self.overlay, Overlay::None) else {
             return;
         };
+        self.clear_theme_preview();
         self.focus = FocusArea::Editor;
         if let Some(item) = state.items.get(idx) {
             match item.payload.clone() {
@@ -221,14 +306,18 @@ impl Workbench {
                 PalettePayload::File(path) => {
                     self.load_file(&path);
                 }
+                PalettePayload::Branch(branch) => {
+                    self.run_git_action(super::git::GitAction::Checkout(branch), cx);
+                    return;
+                }
                 PalettePayload::Theme(theme) => {
-                    self.settings.theme = theme;
-                    let _ = write_user_setting(
-                        &self.config_dir,
-                        "workbench.colorTheme",
-                        serde_json::Value::String(theme.name().to_string()),
-                    );
-                    self.status_message = Some(format!("Color theme: {}", theme.name()));
+                    self.select_color_theme(theme.name());
+                }
+                PalettePayload::NamedColorTheme(name) => {
+                    self.select_color_theme(&name);
+                }
+                PalettePayload::IconTheme(name) => {
+                    self.select_icon_theme(&name);
                 }
                 PalettePayload::ExtensionCommand(command) => {
                     self.run_extension_command(&command, cx);
@@ -271,6 +360,7 @@ impl Workbench {
         match key {
             "Escape" => {
                 self.overlay = Overlay::None;
+                self.clear_theme_preview();
                 self.focus = FocusArea::Editor;
             }
             "Up" | "Prior" | "Page_Up" => {
@@ -300,12 +390,34 @@ impl Workbench {
                 return;
             }
             "BackSpace" => {
-                let mut q = match &self.overlay {
-                    Overlay::Palette(s) => s.query.clone(),
-                    _ => String::new(),
+                let q = match &mut self.overlay {
+                    Overlay::Palette(s) => &mut s.query,
+                    _ => {
+                        cx.notify();
+                        return;
+                    }
                 };
-                q.pop();
-                self.rebuild_palette(&q);
+                if mods.control || mods.alt {
+                    super::delete_word_backward(q);
+                } else {
+                    q.pop();
+                }
+                let query = q.clone();
+                self.rebuild_palette(&query);
+            }
+            "Delete" => {
+                let q = match &mut self.overlay {
+                    Overlay::Palette(s) => &mut s.query,
+                    _ => {
+                        cx.notify();
+                        return;
+                    }
+                };
+                if mods.control {
+                    super::delete_word_forward(q);
+                    let query = q.clone();
+                    self.rebuild_palette(&query);
+                }
             }
             "space" => {
                 if !mods.control && !mods.alt {
@@ -352,7 +464,18 @@ impl Workbench {
             }
             "BackSpace" => {
                 if let Overlay::Input(state) = &mut self.overlay {
-                    state.value.pop();
+                    if mods.control || mods.alt {
+                        super::delete_word_backward(&mut state.value);
+                    } else {
+                        state.value.pop();
+                    }
+                }
+            }
+            "Delete" => {
+                if mods.control {
+                    if let Overlay::Input(state) = &mut self.overlay {
+                        super::delete_word_forward(&mut state.value);
+                    }
                 }
             }
             "space" => {
@@ -467,6 +590,7 @@ impl Workbench {
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
                         this.overlay = Overlay::None;
+                        this.clear_theme_preview();
                         this.focus = FocusArea::Editor;
                         cx.notify();
                     }),
@@ -479,7 +603,9 @@ impl Workbench {
         let placeholder = match state.mode {
             PaletteMode::Command => "Type the name of a command to run.",
             PaletteMode::QuickOpen => "Search files by name",
+            PaletteMode::Branches => "Switch to a branch",
             PaletteMode::ColorTheme => "Select color theme",
+            PaletteMode::IconTheme => "Select file icon theme",
             PaletteMode::Symbols => "Go to symbol in editor",
         };
         let input = if state.query.is_empty() {
@@ -516,6 +642,14 @@ impl Workbench {
                 let mut row = div()
                     .id(format!("palette-item-{i}"))
                     .class(class)
+                    .on_mouse_enter(cx.listener(move |this, _, _, cx| {
+                        this.preview_palette_row(i);
+                        cx.notify();
+                    }))
+                    .on_mouse_leave(cx.listener(|this, _, _, cx| {
+                        this.clear_theme_preview();
+                        cx.notify();
+                    }))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {

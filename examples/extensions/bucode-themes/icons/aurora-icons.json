@@ -1,0 +1,23 @@
+{
+  "iconDefinitions": {
+    "aurora-rust": { "iconPath": "./rust.svg" },
+    "aurora-folder": { "iconPath": "./folder.svg" },
+    "aurora-folder-open": { "iconPath": "./folder-open.svg" },
+    "aurora-config": { "fontCharacter": "C", "fontColor": "#e0af68" },
+    "aurora-file": { "iconPath": "./file.svg" }
+  },
+  "file": "aurora-file",
+  "folder": "aurora-folder",
+  "folderExpanded": "aurora-folder-open",
+  "fileExtensions": {
+    "rs": "aurora-rust",
+    "toml": "aurora-config",
+    "json": "aurora-config",
+    "yaml": "aurora-config",
+    "yml": "aurora-config"
+  },
+  "fileNames": {
+    "Cargo.toml": "aurora-config",
+    "package.json": "aurora-config"
+  }
+}

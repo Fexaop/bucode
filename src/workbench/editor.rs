@@ -15,8 +15,8 @@ use crate::model::keymap::{Chord, Lookup, normalize_key};
 use crate::model::settings::Theme;
 use crate::model::syntax::TokenKind;
 
-use super::sidebar::file_icon;
-use super::{FocusArea, LINE_H, OpenDoc, Overlay, SidebarView, TEXT_PAD, Workbench};
+use super::LINE_H;
+use super::{FocusArea, OpenDoc, Overlay, SidebarView, TEXT_PAD, Workbench};
 
 /// One visible display row (a logical line, or a wrapped segment of it).
 struct RowView {
@@ -168,6 +168,29 @@ fn minimap_colors(theme: Theme) -> (Rgba, Rgba, Rgba) {
     )
 }
 
+/// Control keys that belong to the terminal (SIGINT, kill line, word delete,
+/// copy/paste) rather than to the global keymap.
+fn terminal_preempts_keymap(e: &KeyDownEvent) -> bool {
+    let key = e.keystroke.key.to_ascii_lowercase();
+    let mods = &e.keystroke.modifiers;
+    if mods.control && mods.shift && matches!(key.as_str(), "c" | "v") {
+        return true;
+    }
+    if mods.shift && key == "insert" {
+        return true;
+    }
+    if mods.control && key == "insert" {
+        return true;
+    }
+    if mods.control && !mods.alt && !mods.shift {
+        return matches!(
+            key.as_str(),
+            "a" | "c" | "d" | "e" | "k" | "l" | "u" | "v" | "w" | "z"
+        );
+    }
+    false
+}
+
 impl Workbench {
     // ---- key dispatch -----------------------------------------------------
 
@@ -212,6 +235,10 @@ impl Workbench {
         if self.completion.is_some() && self.completion_key(e, cx) {
             return;
         }
+        if self.focus == FocusArea::Terminal && terminal_preempts_keymap(e) {
+            self.terminal_key(e, window, cx);
+            return;
+        }
         if self.try_keymap(e, window, cx) {
             return;
         }
@@ -222,6 +249,7 @@ impl Workbench {
             FocusArea::Explorer => self.explorer_key(e, window, cx),
             FocusArea::Terminal => self.terminal_key(e, window, cx),
             FocusArea::ScmInput => self.scm_key(e, window, cx),
+            FocusArea::Settings => self.settings_key(e, cx),
             FocusArea::Editor => self.editor_key(e, window, cx),
             _ => {}
         }
@@ -663,7 +691,8 @@ impl Workbench {
 
     fn search_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = e.keystroke.key.as_str();
-        let mods = &e.keystroke.modifiers;
+        let mods = e.keystroke.modifiers;
+        let mut changed = false;
         match key {
             "Escape" => {
                 if self.sidebar == SidebarView::Search {
@@ -675,13 +704,21 @@ impl Workbench {
                 let _ = window;
             }
             "BackSpace" => {
-                self.search_query.pop();
-                self.invalidate_search();
+                if mods.control || mods.alt {
+                    super::delete_word_backward(&mut self.search_query);
+                } else {
+                    self.search_query.pop();
+                }
+                changed = true;
+            }
+            "Delete" if mods.control => {
+                super::delete_word_forward(&mut self.search_query);
+                changed = true;
             }
             "space" => {
                 if !mods.control && !mods.alt {
                     self.search_query.push(' ');
-                    self.invalidate_search();
+                    changed = true;
                 }
             }
             _ => {
@@ -689,10 +726,17 @@ impl Workbench {
                     if let Some(ch) = e.keystroke.key_char.as_deref() {
                         if !ch.is_empty() && ch.chars().all(|c| !c.is_control()) {
                             self.search_query.push_str(ch);
-                            self.invalidate_search();
+                            changed = true;
                         }
                     }
                 }
+            }
+        }
+        if changed {
+            if self.search_query.trim().is_empty() {
+                self.invalidate_search();
+            } else {
+                self.run_search(cx);
             }
         }
         cx.notify();
@@ -845,9 +889,17 @@ impl Workbench {
             }
             "BackSpace" => {
                 if self.find.focus_replace {
-                    self.find.replace.pop();
+                    if mods.control || mods.alt {
+                        super::delete_word_backward(&mut self.find.replace);
+                    } else {
+                        self.find.replace.pop();
+                    }
                 } else {
-                    self.find.query.pop();
+                    if mods.control || mods.alt {
+                        super::delete_word_backward(&mut self.find.query);
+                    } else {
+                        self.find.query.pop();
+                    }
                     self.find.index = 0;
                     self.jump_to_find(0);
                 }
@@ -890,6 +942,14 @@ impl Workbench {
     ) -> Div {
         let mut col = div().class("editor-col");
         col = col.child(self.render_tabs(cx));
+        if self.settings_open {
+            col = col.child(self.render_settings_view(cx));
+            if self.panel_visible {
+                col = col.child(self.render_panel_resizer(cx));
+                col = col.child(self.render_panel(window, cx));
+            }
+            return col;
+        }
         if self.settings.breadcrumbs {
             col = col.child(self.render_breadcrumbs(cx));
         }
@@ -899,18 +959,48 @@ impl Workbench {
             col = col.child(self.render_welcome(cx));
         }
         if self.panel_visible {
+            col = col.child(self.render_panel_resizer(cx));
             col = col.child(self.render_panel(window, cx));
         }
         col
     }
 
+    fn render_panel_resizer(&mut self, cx: &mut Context<Self>) -> Div {
+        let dragging = self.resize_drag == Some(super::ResizeDrag::Panel);
+        let class = if dragging {
+            "resizer resizer-h dragging"
+        } else {
+            "resizer resizer-h"
+        };
+        div()
+            .id("panel-resizer")
+            .class(class)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.resize_drag = Some(super::ResizeDrag::Panel);
+                    this.focus = FocusArea::Editor;
+                    cx.notify();
+                }),
+            )
+            .on_double_click(cx.listener(|this, _, _, cx| {
+                this.panel_h = super::PANEL_H;
+                this.schedule_session_save();
+                cx.notify();
+            }))
+    }
+
     fn render_tabs(&mut self, cx: &mut Context<Self>) -> Div {
         let mut bar = div().class("tabs-bar");
+        let settings_open = self.settings_open;
         for i in 0..self.docs.len() {
-            let active = self.active == Some(i);
+            let active = !settings_open && self.active == Some(i);
             let name = self.doc_display_name(i);
             let dirty = self.docs[i].doc.dirty;
             let lang = self.docs[i].doc.language;
+            let doc_path = self.docs[i].doc.path.clone();
+            let icon = self.file_icon_for(lang, doc_path.as_deref(), &name);
             let class = if active { "tab active" } else { "tab" };
             let mut tab = div()
                 .id(format!("tab-{i}"))
@@ -918,12 +1008,13 @@ impl Workbench {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
+                        this.settings_open = false;
                         this.activate_doc(i);
                         cx.notify();
                     }),
                 )
                 .child(div().class("tab-top"))
-                .child(file_icon(lang))
+                .child(icon)
                 .child(span().class("tab-name").child(name));
             if dirty {
                 tab = tab.child(div().class("tab-dirty").child(div().class("tab-dirty-dot")));
@@ -948,6 +1039,43 @@ impl Workbench {
                     ),
             );
             bar = bar.child(tab);
+        }
+        if settings_open {
+            let class = if settings_open { "tab active" } else { "tab" };
+            bar = bar.child(
+                div()
+                    .id("tab-settings")
+                    .class(class)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.open_settings_view(cx);
+                        }),
+                    )
+                    .child(div().class("tab-top"))
+                    .child(div().class("icon").child(img().src("assets/icons/settings.svg")))
+                    .child(span().class("tab-name").child("Settings"))
+                    .child(
+                        div()
+                            .id("tab-close-settings")
+                            .class("tab-close")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.settings_open = false;
+                                    this.focus = FocusArea::Editor;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                img()
+                                    .src("assets/icons/close.svg")
+                                    .w(px(11.0))
+                                    .h(px(11.0)),
+                            ),
+                    ),
+            );
         }
         bar.child(div().class("tabs-spacer"))
     }

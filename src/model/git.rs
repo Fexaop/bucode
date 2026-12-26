@@ -22,6 +22,7 @@ pub struct GitChange {
 pub struct GitStatus {
     pub is_repo: bool,
     pub branch: Option<String>,
+    pub upstream: Option<String>,
     pub ahead: usize,
     pub behind: usize,
     /// Index changes (already staged).
@@ -29,6 +30,10 @@ pub struct GitStatus {
     /// Working-tree changes, including untracked files with status '?'.
     pub unstaged: Vec<GitChange>,
     pub conflicts: Vec<GitChange>,
+    /// Recent commit summaries (`<short-sha> <subject>`), newest first.
+    pub recent_commits: Vec<String>,
+    /// Stash entries (`stash@{0}: ...`), newest first.
+    pub stashes: Vec<String>,
 }
 
 impl GitStatus {
@@ -156,19 +161,47 @@ pub fn query_status(root: &Path) -> GitStatus {
             Some((a, b))
         })
         .unwrap_or((0, 0));
+    let upstream = run_git(
+        root,
+        &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
+    )
+    .ok()
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty());
     let (staged, unstaged, conflicts) =
         match run_git(root, &["status", "--porcelain=v1", "-z", "--untracked-files=normal"]) {
             Ok(out) => parse_porcelain_z(&out),
             Err(_) => (Vec::new(), Vec::new(), Vec::new()),
         };
+    let recent_commits = run_git(root, &["log", "--pretty=format:%h %s", "-n", "8"])
+        .map(|out| {
+            out.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let stashes = run_git(root, &["stash", "list", "-n", "5"])
+        .map(|out| {
+            out.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
     GitStatus {
         is_repo: true,
         branch,
+        upstream,
         ahead,
         behind,
         staged,
         unstaged,
         conflicts,
+        recent_commits,
+        stashes,
     }
 }
 
@@ -210,6 +243,128 @@ pub fn commit(root: &Path, message: &str) -> Result<String, String> {
 
 pub fn stage_all(root: &Path) -> Result<String, String> {
     run_git(root, &["add", "-A"]).map(|_| "Staged all changes".to_string())
+}
+
+pub fn unstage_all(root: &Path) -> Result<String, String> {
+    match run_git(root, &["reset", "-q", "HEAD"]) {
+        Ok(_) => Ok("Unstaged all changes".to_string()),
+        Err(_) => run_git(root, &["rm", "-r", "--cached", "-q", "."])
+            .map(|_| "Unstaged all changes".to_string()),
+    }
+}
+
+pub fn amend_commit(root: &Path, message: &str) -> Result<String, String> {
+    let message = message.trim();
+    let args: Vec<&str> = if message.is_empty() {
+        vec!["commit", "--amend", "--no-edit"]
+    } else {
+        vec!["commit", "--amend", "-m", message]
+    };
+    run_git(root, &args).map(|out| {
+        out.lines()
+            .find(|l| l.contains("] "))
+            .unwrap_or("Amended commit")
+            .trim()
+            .to_string()
+    })
+}
+
+pub fn fetch(root: &Path) -> Result<String, String> {
+    run_git(root, &["fetch", "--prune"]).map(|_| "Fetched remote changes".to_string())
+}
+
+pub fn pull(root: &Path) -> Result<String, String> {
+    let out = run_git(root, &["pull"])?;
+    let summary = out
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("Pulled")
+        .trim()
+        .to_string();
+    Ok(summary)
+}
+
+pub fn push(root: &Path) -> Result<String, String> {
+    match run_git(root, &["push"]) {
+        Ok(out) => Ok(out
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("Pushed")
+            .trim()
+            .to_string()),
+        Err(first_err) => {
+            // A fresh local branch without an upstream: publish it to origin.
+            let branch = run_git(root, &["symbolic-ref", "--short", "HEAD"])?;
+            let branch = branch.trim();
+            if branch.is_empty() {
+                return Err(first_err);
+            }
+            run_git(root, &["push", "-u", "origin", branch])
+                .map(|_| format!("Published branch {branch}"))
+                .map_err(|_| first_err)
+        }
+    }
+}
+
+pub fn branches(root: &Path) -> Vec<String> {
+    let mut out: Vec<String> = run_git(
+        root,
+        &["branch", "--format=%(refname:short)", "--sort=-committerdate"],
+    )
+    .map(|text| {
+        text.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect()
+    })
+    .unwrap_or_default();
+    out.sort();
+    out.dedup();
+    out
+}
+
+pub fn checkout_branch(root: &Path, name: &str) -> Result<String, String> {
+    if name.trim().is_empty() {
+        return Err("empty branch name".into());
+    }
+    run_git(root, &["checkout", name.trim()]).map(|_| format!("Switched to branch {name}"))
+}
+
+pub fn create_branch(root: &Path, name: &str) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("empty branch name".into());
+    }
+    run_git(root, &["checkout", "-b", name]).map(|_| format!("Created and checked out {name}"))
+}
+
+pub fn stash_push(root: &Path, message: &str) -> Result<String, String> {
+    let message = message.trim();
+    let args: Vec<&str> = if message.is_empty() {
+        vec!["stash", "push", "--include-untracked"]
+    } else {
+        vec!["stash", "push", "--include-untracked", "-m", message]
+    };
+    run_git(root, &args).map(|out| {
+        let first = out.lines().next().unwrap_or("Saved stash").trim();
+        if first.is_empty() {
+            "Saved stash".to_string()
+        } else {
+            first.to_string()
+        }
+    })
+}
+
+pub fn stash_pop(root: &Path) -> Result<String, String> {
+    run_git(root, &["stash", "pop"]).map(|out| {
+        let first = out.lines().next().unwrap_or("Popped stash").trim();
+        if first.is_empty() {
+            "Popped stash".to_string()
+        } else {
+            first.to_string()
+        }
+    })
 }
 
 #[cfg(test)]

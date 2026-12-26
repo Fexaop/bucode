@@ -184,6 +184,12 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Ctrl+/"),
     },
     Command {
+        id: "edit.delete_line",
+        title: "Delete Line",
+        group: CommandGroup::Edit,
+        keybinding: Some("Ctrl+Shift+K"),
+    },
+    Command {
         id: "selection.select_all",
         title: "Select All",
         group: CommandGroup::Selection,
@@ -226,6 +232,12 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Ctrl+Shift+G"),
     },
     Command {
+        id: "view.extensions",
+        title: "Show Extensions",
+        group: CommandGroup::View,
+        keybinding: Some("Ctrl+Shift+X"),
+    },
+    Command {
         id: "go.definition",
         title: "Go to Definition",
         group: CommandGroup::Go,
@@ -262,6 +274,18 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Ctrl+,"),
     },
     Command {
+        id: "preferences.open_settings_ui",
+        title: "Settings",
+        group: CommandGroup::Preferences,
+        keybinding: Some("Ctrl+Alt+,"),
+    },
+    Command {
+        id: "preferences.open_workspace_settings",
+        title: "Open Workspace Settings (.bucode/settings.json)",
+        group: CommandGroup::Preferences,
+        keybinding: None,
+    },
+    Command {
         id: "preferences.open_keybindings",
         title: "Open Keyboard Shortcuts (JSON)",
         group: CommandGroup::Preferences,
@@ -272,6 +296,12 @@ pub const COMMANDS: &[Command] = &[
         title: "Color Theme",
         group: CommandGroup::Preferences,
         keybinding: Some("Ctrl+K Ctrl+T"),
+    },
+    Command {
+        id: "preferences.icon_theme",
+        title: "File Icon Theme",
+        group: CommandGroup::Preferences,
+        keybinding: Some("Ctrl+K Ctrl+M"),
     },
     Command {
         id: "view.toggle_panel",
@@ -301,7 +331,7 @@ pub const COMMANDS: &[Command] = &[
         id: "terminal.new",
         title: "Create New Terminal",
         group: CommandGroup::Terminal,
-        keybinding: None,
+        keybinding: Some("Ctrl+Shift+`"),
     },
     Command {
         id: "help.about",

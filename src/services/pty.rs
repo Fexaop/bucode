@@ -43,14 +43,77 @@ impl TerminalSpec {
                     "/bin/sh".to_string()
                 }
             });
+        let mut command = split_command_line(&program);
+        if command.is_empty() {
+            command.push(if cfg!(windows) {
+                "cmd.exe".to_string()
+            } else {
+                "/bin/sh".to_string()
+            });
+        }
         TerminalSpec {
-            command: vec![program],
+            command,
             cwd,
             env: Vec::new(),
             rows,
             cols,
         }
     }
+}
+
+/// Split a shell setting such as `"/bin/bash -l"` into argv, honoring simple
+/// single/double quotes and backslash escapes.
+fn split_command_line(input: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut started = false;
+    for ch in input.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            started = true;
+            continue;
+        }
+        if ch == '\\' && quote != Some('\'') {
+            escaped = true;
+            started = true;
+            continue;
+        }
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else {
+                current.push(ch);
+            }
+            started = true;
+            continue;
+        }
+        match ch {
+            '\'' | '"' => {
+                quote = Some(ch);
+                started = true;
+            }
+            c if c.is_whitespace() => {
+                if started {
+                    args.push(std::mem::take(&mut current));
+                    started = false;
+                }
+            }
+            c => {
+                current.push(c);
+                started = true;
+            }
+        }
+    }
+    if escaped {
+        current.push('\\');
+    }
+    if started || !current.is_empty() {
+        args.push(current);
+    }
+    args
 }
 
 struct Inner {
@@ -138,6 +201,7 @@ impl TerminalSession {
         });
 
         // Reader thread: PTY output -> callback.
+        let (drain_tx, drain_rx) = std::sync::mpsc::channel::<()>();
         {
             let callback = callback.clone();
             let _ = thread::Builder::new()
@@ -151,9 +215,11 @@ impl TerminalSession {
                             Err(_) => break,
                         }
                     }
+                    let _ = drain_tx.send(());
                 });
         }
-        // Waiter thread: child exit -> callback.
+        // Waiter thread: wait for the child, let the reader drain any final
+        // output (so Exited never overtakes the last Output event), then report.
         {
             let callback = callback.clone();
             let alive = inner.alive.clone();
@@ -162,6 +228,7 @@ impl TerminalSession {
                 .spawn(move || {
                     let status = child.wait();
                     alive.store(false, Ordering::SeqCst);
+                    let _ = drain_rx.recv_timeout(std::time::Duration::from_millis(1000));
                     let code = status.ok().map(|s| s.exit_code() as i32);
                     callback(TerminalEvent::Exited(code));
                 });
@@ -208,6 +275,14 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn shell_spec_splits_arguments_and_quotes() {
+        let spec = TerminalSpec::shell(Some("/bin/sh -l -c 'echo hi'"), None, 10, 40);
+        assert_eq!(spec.command, vec!["/bin/sh", "-l", "-c", "echo hi"]);
+        let spec = TerminalSpec::shell(Some("  "), None, 10, 40);
+        assert_eq!(spec.command.len(), 1);
+    }
 
     #[test]
     fn runs_command_and_streams_output() {

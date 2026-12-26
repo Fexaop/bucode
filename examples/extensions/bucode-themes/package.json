@@ -1,0 +1,32 @@
+{
+  "name": "aurora-themes",
+  "publisher": "bucode",
+  "displayName": "Aurora Color & Icon Themes",
+  "version": "0.1.0",
+  "engines": { "vscode": "^1.90.0" },
+  "categories": ["Themes"],
+  "description": "A VS Code-compatible color theme and SVG file icon theme for bucode.",
+  "contributes": {
+    "themes": [
+      {
+        "id": "Aurora Dark",
+        "label": "Aurora Dark",
+        "uiTheme": "vs-dark",
+        "path": "./themes/aurora-dark.json"
+      },
+      {
+        "id": "Aurora Light",
+        "label": "Aurora Light",
+        "uiTheme": "vs",
+        "path": "./themes/aurora-light.json"
+      }
+    ],
+    "iconThemes": [
+      {
+        "id": "aurora-icons",
+        "label": "Aurora Icons",
+        "path": "./icons/aurora-icons.json"
+      }
+    ]
+  }
+}
