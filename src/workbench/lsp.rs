@@ -13,12 +13,15 @@ use std::thread;
 use blenderui::prelude::*;
 use serde_json::json;
 
-use crate::model::document::{Position, char_col_from_utf16, display_col, utf16_col};
+use crate::model::document::{
+    Position, TextDocument, char_col_from_utf16, display_col, utf16_col,
+};
 use crate::model::syntax::Language;
 use crate::services::lsp::{
-    CompletionItem, Diagnostic, LspCallback, LspClient, LspEvent, LspRequestTag, ServerSpec,
-    command_available, parse_completion, parse_hover, parse_locations, parse_symbols,
-    parse_text_edits, uri_from_path,
+    CompletionItem, Diagnostic, LspCallback, LspClient, LspEvent, LspPosition, LspRequestTag,
+    ServerSpec, TextEdit, WorkspaceEdit, command_available, parse_code_actions, parse_completion,
+    parse_hover, parse_locations, parse_symbols, parse_text_edits, parse_workspace_edit,
+    uri_from_path,
 };
 
 use super::{CompletionState, HoverState, LINE_H, TEXT_PAD, Workbench};
@@ -257,6 +260,14 @@ impl Workbench {
         {
             self.hover = None;
         }
+        self.references.retain(|loc| Self::diag_key(&loc.path) != key);
+        if self
+            .rename_target
+            .as_ref()
+            .is_some_and(|(p, _, _)| Self::diag_key(p) == key)
+        {
+            self.rename_target = None;
+        }
     }
 
     /// Send accumulated incremental changes for every open document to its
@@ -309,6 +320,9 @@ impl Workbench {
         self.diagnostics.clear();
         self.completion = None;
         self.hover = None;
+        self.references.clear();
+        self.code_actions.clear();
+        self.rename_target = None;
     }
 
     // ---- requests -----------------------------------------------------------
@@ -448,6 +462,269 @@ impl Workbench {
         let _ = idx;
     }
 
+    fn active_path_matches(&self, path: &Path) -> bool {
+        self.active_doc()
+            .and_then(|o| o.doc.path.as_ref())
+            .is_some_and(|p| Self::diag_key(p) == Self::diag_key(path))
+    }
+
+    fn reject_no_lsp_target(&mut self) -> bool {
+        if self.active.is_none() || self.active_doc().is_none() {
+            self.status_message = Some("No active editor".into());
+            return true;
+        }
+        if self.active_doc().is_some_and(|o| o.doc.path.is_none()) {
+            self.status_message = Some("No language server for untitled document".into());
+            return true;
+        }
+        false
+    }
+
+    fn active_lsp_target(&self) -> Option<(PathBuf, Language, Position)> {
+        let open = self.active_doc()?;
+        let path = open.doc.path.clone()?;
+        Some((path, open.doc.language, open.doc.cursor()))
+    }
+
+    fn resolved_lsp_position(open: &super::OpenDoc, pos: Position) -> LspPosition {
+        let line_text = open.doc.line(pos.line).into_owned();
+        LspPosition {
+            line: pos.line as u32,
+            character: utf16_col(&line_text, pos.col),
+        }
+    }
+
+    pub(super) fn lsp_rename_symbol(&mut self, cx: &mut Context<Self>) {
+        self.ensure_lsp_services(cx);
+        if self.reject_no_lsp_target() {
+            return;
+        }
+        let Some((path, lang, pos)) = self.active_lsp_target() else {
+            return;
+        };
+        if !self.lsp_clients.contains_key(&lang) {
+            self.status_message = Some(format!("No language server for {}", lang.name()));
+            return;
+        }
+        let Some(open) = self.active_doc() else {
+            return;
+        };
+        let lsp_pos = Self::resolved_lsp_position(open, pos);
+        self.rename_target = Some((path, lang, lsp_pos));
+        self.open_input(super::InputPurpose::RenameSymbol, "Rename Symbol", "");
+    }
+
+    pub(super) fn lsp_submit_rename(&mut self, new_name: &str) {
+        let Some((path, lang, pos)) = self.rename_target.take() else {
+            self.status_message = Some("No rename target".into());
+            return;
+        };
+        if new_name.is_empty() {
+            self.status_message = Some("Rename cancelled".into());
+            return;
+        }
+        let Some(client) = self.lsp_clients.get(&lang).cloned() else {
+            self.status_message = Some(format!("No language server for {}", lang.name()));
+            return;
+        };
+        client.request(
+            "textDocument/rename",
+            json!({
+                "textDocument": { "uri": uri_from_path(&path) },
+                "position": { "line": pos.line, "character": pos.character },
+                "newName": new_name,
+            }),
+            LspRequestTag::Rename {
+                path,
+                pos,
+                new_name: new_name.to_string(),
+            },
+        );
+    }
+
+    pub(super) fn lsp_find_references(&mut self, cx: &mut Context<Self>) {
+        self.ensure_lsp_services(cx);
+        if self.reject_no_lsp_target() {
+            return;
+        }
+        let Some((path, lang, pos)) = self.active_lsp_target() else {
+            return;
+        };
+        let Some(client) = self.lsp_clients.get(&lang).cloned() else {
+            self.status_message = Some(format!("No language server for {}", lang.name()));
+            return;
+        };
+        let Some(open) = self.active_doc() else {
+            return;
+        };
+        let lsp_pos = Self::resolved_lsp_position(open, pos);
+        client.request(
+            "textDocument/references",
+            json!({
+                "textDocument": { "uri": uri_from_path(&path) },
+                "position": { "line": lsp_pos.line, "character": lsp_pos.character },
+                "context": { "includeDeclaration": true },
+            }),
+            LspRequestTag::References {
+                path,
+                pos: lsp_pos,
+            },
+        );
+    }
+
+    pub(super) fn lsp_code_actions(&mut self, cx: &mut Context<Self>) {
+        self.ensure_lsp_services(cx);
+        if self.reject_no_lsp_target() {
+            return;
+        }
+        let Some((path, lang, cursor)) = self.active_lsp_target() else {
+            return;
+        };
+        let Some(client) = self.lsp_clients.get(&lang).cloned() else {
+            self.status_message = Some(format!("No language server for {}", lang.name()));
+            return;
+        };
+        let Some(open) = self.active_doc() else {
+            return;
+        };
+        let (start, end) = open.doc.selected_range().unwrap_or((cursor, cursor));
+        let start_lsp = Self::resolved_lsp_position(open, start);
+        let end_lsp = Self::resolved_lsp_position(open, end);
+        let diagnostics: Vec<serde_json::Value> = self
+            .diagnostics_for(&path)
+            .iter()
+            .filter(|d| {
+                d.range.start.line <= end_lsp.line && d.range.end.line >= start_lsp.line
+            })
+            .map(|d| d.to_lsp_json())
+            .collect();
+        client.request(
+            "textDocument/codeAction",
+            json!({
+                "textDocument": { "uri": uri_from_path(&path) },
+                "range": {
+                    "start": { "line": start_lsp.line, "character": start_lsp.character },
+                    "end": { "line": end_lsp.line, "character": end_lsp.character },
+                },
+                "context": { "diagnostics": diagnostics },
+            }),
+            LspRequestTag::CodeAction {
+                path,
+                pos: start_lsp,
+            },
+        );
+    }
+
+    pub(super) fn send_lsp_command(
+        &mut self,
+        command: String,
+        arguments: Vec<serde_json::Value>,
+    ) -> bool {
+        let Some(lang) = self.active_doc().map(|o| o.doc.language) else {
+            self.status_message = Some("No active editor".into());
+            return false;
+        };
+        let Some(client) = self.lsp_clients.get(&lang).cloned() else {
+            self.status_message = Some(format!("No language server for {}", lang.name()));
+            return false;
+        };
+        client.request(
+            "workspace/executeCommand",
+            json!({ "command": command, "arguments": arguments }),
+            LspRequestTag::ExecuteCommand {
+                command: command.clone(),
+            },
+        );
+        true
+    }
+
+    pub(super) fn apply_code_action(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let Some(action) = self.code_actions.get(idx).cloned() else {
+            return;
+        };
+        let mut edit_status = None;
+        if let Some(edit) = &action.edit {
+            let stats = self.apply_workspace_edit(edit);
+            edit_status = Some(Self::format_workspace_edit_status(
+                &format!("Applied code action: {}", action.title),
+                &stats,
+            ));
+        }
+        let mut command_sent = false;
+        let mut command_name = None;
+        if let Some((command, arguments)) = action.command.clone() {
+            command_name = Some(command.clone());
+            command_sent = self.send_lsp_command(command, arguments);
+        }
+        if let Some(status) = edit_status {
+            self.status_message = Some(status);
+        } else if let Some(command) = command_name {
+            if command_sent {
+                self.status_message = Some(format!("Running command: {command}"));
+            }
+        } else {
+            self.status_message = Some("Code action has no edit or command".into());
+        }
+        cx.notify();
+    }
+
+    fn format_workspace_edit_status(prefix: &str, stats: &WorkspaceEditStats) -> String {
+        let base = format!(
+            "{prefix} ({} file(s), {} edit(s))",
+            stats.files, stats.edits
+        );
+        if stats.errors.is_empty() {
+            base
+        } else {
+            let first = stats.errors.first().map(String::as_str).unwrap_or("");
+            format!("{base} with {} error(s): {first}", stats.errors.len())
+        }
+    }
+
+    /// Apply a parsed WorkspaceEdit to open buffers and unopened files on disk.
+    fn apply_workspace_edit(&mut self, edit: &WorkspaceEdit) -> WorkspaceEditStats {
+        let mut stats = WorkspaceEditStats::default();
+        let mut open_changed = false;
+        for (path, edits) in &edit.files {
+            if edits.is_empty() {
+                continue;
+            }
+            let key = Self::diag_key(path);
+            if let Some(idx) = self
+                .docs
+                .iter()
+                .position(|o| o.doc.path.as_ref().is_some_and(|p| Self::diag_key(p) == key))
+            {
+                apply_edits_to_doc(&mut self.docs[idx].doc, edits);
+                self.docs[idx].max_line_cols =
+                    super::compute_max_line_cols(&self.docs[idx].doc);
+                stats.files += 1;
+                stats.edits += edits.len();
+                open_changed = true;
+                continue;
+            }
+            match std::fs::read_to_string(path) {
+                Ok(text) => {
+                    let mut doc = TextDocument::from_text(Some(path.clone()), &text);
+                    apply_edits_to_doc(&mut doc, edits);
+                    match std::fs::write(path, doc.text()) {
+                        Ok(()) => {
+                            stats.files += 1;
+                            stats.edits += edits.len();
+                        }
+                        Err(e) => stats.errors.push(format!("{}: {e}", path.display())),
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => stats.errors.push(format!("{}: {e}", path.display())),
+            }
+        }
+        if open_changed {
+            self.ensure_cursor_visible();
+        }
+        stats
+    }
+
     fn on_lsp_response(&mut self, tag: LspRequestTag, result: Result<serde_json::Value, String>) {
         match tag {
             LspRequestTag::Completion { path, pos } => {
@@ -567,6 +844,71 @@ impl Workbench {
                 self.symbols = syms;
                 self.open_palette(super::PaletteMode::Symbols);
             }
+            LspRequestTag::Rename { path, new_name, .. } => {
+                let value = match result {
+                    Ok(value) => value,
+                    Err(e) => {
+                        self.status_message = Some(format!("Rename failed: {e}"));
+                        return;
+                    }
+                };
+                if !self.active_path_matches(&path) {
+                    return;
+                }
+                let edit = parse_workspace_edit(&value);
+                if edit.is_empty() {
+                    self.status_message = Some("No rename available".into());
+                    return;
+                }
+                let stats = self.apply_workspace_edit(&edit);
+                self.status_message = Some(Self::format_workspace_edit_status(
+                    &format!("Renamed symbol to {new_name}"),
+                    &stats,
+                ));
+            }
+            LspRequestTag::References { path, .. } => {
+                let value = match result {
+                    Ok(value) => value,
+                    Err(e) => {
+                        self.status_message = Some(format!("Find references failed: {e}"));
+                        return;
+                    }
+                };
+                if !self.active_path_matches(&path) {
+                    return;
+                }
+                let locations = parse_locations(&value);
+                if locations.is_empty() {
+                    self.references.clear();
+                    self.status_message = Some("No references found".into());
+                    return;
+                }
+                self.references = locations;
+                self.open_palette(super::PaletteMode::References);
+            }
+            LspRequestTag::CodeAction { path, .. } => {
+                let value = match result {
+                    Ok(value) => value,
+                    Err(e) => {
+                        self.status_message = Some(format!("Code actions failed: {e}"));
+                        return;
+                    }
+                };
+                if !self.active_path_matches(&path) {
+                    return;
+                }
+                let actions = parse_code_actions(&value);
+                if actions.is_empty() {
+                    self.status_message = Some("No code actions available".into());
+                    return;
+                }
+                self.code_actions = actions;
+                self.open_palette(super::PaletteMode::CodeActions);
+            }
+            LspRequestTag::ExecuteCommand { command } => match result {
+                Ok(_) => self.status_message = Some(format!("Command completed: {command}")),
+                Err(e) => self.status_message = Some(format!("Command failed: {e}")),
+            },
         }
     }
 
@@ -579,30 +921,7 @@ impl Workbench {
         else {
             return;
         };
-        // Convert UTF-16 ranges to character positions against the document
-        // before applying anything, then apply bottom-up.
-        let mut converted: Vec<(Position, Position, String)> = Vec::with_capacity(edits.len());
-        {
-            let doc = &self.docs[idx].doc;
-            let line_count = doc.line_count();
-            for edit in edits {
-                let sl = (edit.range.start.line as usize).min(line_count.saturating_sub(1));
-                let el = (edit.range.end.line as usize).min(line_count.saturating_sub(1));
-                let start_line = doc.line(sl).into_owned();
-                let end_line = doc.line(el).into_owned();
-                let sc = char_col_from_utf16(&start_line, edit.range.start.character);
-                let ec = char_col_from_utf16(&end_line, edit.range.end.character);
-                converted.push((
-                    Position::new(sl, sc),
-                    Position::new(el, ec),
-                    edit.new_text.clone(),
-                ));
-            }
-        }
-        converted.sort_by(|a, b| b.0.cmp(&a.0));
-        for (start, end, text) in converted {
-            self.docs[idx].doc.apply_edit(start, end, &text);
-        }
+        apply_edits_to_doc(&mut self.docs[idx].doc, edits);
         self.ensure_cursor_visible();
         self.status_message = Some("Formatted document".into());
     }
@@ -921,5 +1240,37 @@ impl Workbench {
             }
         }
         (errors, warnings)
+    }
+}
+
+#[derive(Default)]
+struct WorkspaceEditStats {
+    files: usize,
+    edits: usize,
+    errors: Vec<String>,
+}
+
+/// Apply LSP TextEdits to a document: convert UTF-16 ranges against the
+/// original text first, then apply bottom-up so earlier edits do not shift
+/// later ranges.
+fn apply_edits_to_doc(doc: &mut TextDocument, edits: &[TextEdit]) {
+    let line_count = doc.line_count();
+    let mut converted: Vec<(Position, Position, String)> = Vec::with_capacity(edits.len());
+    for edit in edits {
+        let sl = (edit.range.start.line as usize).min(line_count.saturating_sub(1));
+        let el = (edit.range.end.line as usize).min(line_count.saturating_sub(1));
+        let start_line = doc.line(sl).into_owned();
+        let end_line = doc.line(el).into_owned();
+        let sc = char_col_from_utf16(&start_line, edit.range.start.character);
+        let ec = char_col_from_utf16(&end_line, edit.range.end.character);
+        converted.push((
+            Position::new(sl, sc),
+            Position::new(el, ec),
+            edit.new_text.clone(),
+        ));
+    }
+    converted.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (start, end, text) in converted {
+        doc.apply_edit(start, end, &text);
     }
 }

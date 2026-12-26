@@ -9,10 +9,20 @@ Speaks LSP over stdin/stdout (Content-Length framing) and implements:
 - textDocument/hover (returns the current line in a markdown code block)
 - textDocument/definition (returns line 0, column 0 of the document)
 - textDocument/formatting (replaces "fmt_me" with "FORMATTED" across the doc)
+- textDocument/rename (WorkspaceEdit documentChanges replacing all "fmt_me"
+  occurrences with the requested newName; if an unopened sibling file
+  "rename_other.py" exists next to the document, it is included too so
+  unopened-file edit application can be tested)
+- textDocument/references (current doc line 0 col 0 plus the next line col 0)
+- textDocument/codeAction (edit-based "Replace with FORMATTED" quickfix plus a
+  command-only "Run Mock Command" action with command "mock.run")
+- workspace/executeCommand (logs "command:<command>:<arguments-json>" and succeeds)
 - workspace/configuration server->client request right after initialized
 """
 import json
+import os
 import sys
+from urllib.parse import quote, unquote, urlparse
 
 
 def read_msg():
@@ -42,6 +52,43 @@ def send(obj):
 
 def log(msg):
     send({"jsonrpc": "2.0", "method": "window/logMessage", "params": {"type": 3, "message": msg}})
+
+
+def uri_to_path(uri):
+    return unquote(urlparse(uri).path)
+
+
+def path_to_uri(path):
+    return "file://" + quote(path)
+
+
+def occurrences(text, needle):
+    out = []
+    for li, line in enumerate(text.split("\n")):
+        start = 0
+        while True:
+            idx = line.find(needle, start)
+            if idx < 0:
+                break
+            end = idx + len(needle)
+            out.append(
+                {
+                    "range": {
+                        "start": {"line": li, "character": col_utf16(line, idx)},
+                        "end": {"line": li, "character": col_utf16(line, end)},
+                    },
+                    "newText": "",
+                }
+            )
+            start = end
+    return out
+
+
+def replace_edits(text, needle, replacement):
+    edits = occurrences(text, needle)
+    for e in edits:
+        e["newText"] = replacement
+    return edits
 
 
 DOCS = {}
@@ -137,6 +184,10 @@ def handle(msg):
                         "hoverProvider": True,
                         "definitionProvider": True,
                         "documentFormattingProvider": True,
+                        "renameProvider": True,
+                        "referencesProvider": True,
+                        "codeActionProvider": True,
+                        "executeCommandProvider": {"commands": ["mock.run"]},
                     },
                     "serverInfo": {"name": "mock-lsp", "version": "1.0"},
                 },
@@ -279,6 +330,104 @@ def handle(msg):
                 ],
             }
         )
+        return
+
+    if method == "textDocument/rename":
+        uri = params["textDocument"]["uri"]
+        new_name = params.get("newName", "renamed")
+        doc = DOCS.get(uri, {"text": ""})
+        changes = [
+            {
+                "textDocument": {"uri": uri, "version": doc.get("version", 0)},
+                "edits": replace_edits(doc["text"], "fmt_me", new_name),
+            }
+        ]
+        # Unopened-file coverage: only included when the test creates it.
+        other = os.path.join(os.path.dirname(uri_to_path(uri)), "rename_other.py")
+        if os.path.isfile(other):
+            try:
+                with open(other, "r", encoding="utf-8") as fh:
+                    other_text = fh.read()
+            except OSError:
+                other_text = ""
+            other_edits = replace_edits(other_text, "fmt_me", new_name)
+            if other_edits:
+                changes.append(
+                    {
+                        "textDocument": {"uri": path_to_uri(other)},
+                        "edits": other_edits,
+                    }
+                )
+        send({"jsonrpc": "2.0", "id": mid, "result": {"documentChanges": changes}})
+        return
+
+    if method == "textDocument/references":
+        uri = params["textDocument"]["uri"]
+        doc = DOCS.get(uri, {"text": ""})
+        lines = doc["text"].split("\n")
+        second_line = 1 if len(lines) > 1 else 0
+        second_end = col_utf16(lines[second_line], min(3, len(lines[second_line])))
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": mid,
+                "result": [
+                    {
+                        "uri": uri,
+                        "range": {
+                            "start": {"line": 0, "character": 0},
+                            "end": {"line": 0, "character": col_utf16(lines[0], min(3, len(lines[0])))},
+                        },
+                    },
+                    {
+                        "uri": uri,
+                        "range": {
+                            "start": {"line": second_line, "character": 0},
+                            "end": {"line": second_line, "character": second_end},
+                        },
+                    },
+                ],
+            }
+        )
+        return
+
+    if method == "textDocument/codeAction":
+        uri = params["textDocument"]["uri"]
+        doc = DOCS.get(uri, {"text": ""})
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": mid,
+                "result": [
+                    {
+                        "title": "Replace with FORMATTED",
+                        "kind": "quickfix",
+                        "isPreferred": True,
+                        "edit": {
+                            "documentChanges": [
+                                {
+                                    "textDocument": {"uri": uri, "version": doc.get("version", 0)},
+                                    "edits": replace_edits(doc["text"], "fmt_me", "FORMATTED"),
+                                }
+                            ]
+                        },
+                    },
+                    {
+                        "title": "Run Mock Command",
+                        "kind": "quickfix",
+                        "command": "mock.run",
+                        "arguments": ["mock-arg"],
+                    },
+                ],
+            }
+        )
+        return
+
+    if method == "workspace/executeCommand":
+        command = params.get("command", "")
+        arguments = params.get("arguments", [])
+        log("command:" + str(command) + ":" + json.dumps(arguments))
+        send({"jsonrpc": "2.0", "id": mid, "result": None})
         return
 
     if method == "shutdown":

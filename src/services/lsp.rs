@@ -40,6 +40,22 @@ pub enum LspRequestTag {
     Definition { path: PathBuf, pos: Position },
     Formatting { path: PathBuf, save_after: bool },
     DocumentSymbol { path: PathBuf },
+    Rename {
+        path: PathBuf,
+        pos: LspPosition,
+        new_name: String,
+    },
+    References {
+        path: PathBuf,
+        pos: LspPosition,
+    },
+    CodeAction {
+        path: PathBuf,
+        pos: LspPosition,
+    },
+    ExecuteCommand {
+        command: String,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -113,6 +129,30 @@ impl Diagnostic {
     pub fn is_warning(&self) -> bool {
         self.severity_code() == 2
     }
+
+    /// Serialize as an LSP `Diagnostic` object for `textDocument/codeAction`
+    /// context, omitting unset optional fields.
+    pub fn to_lsp_json(&self) -> Value {
+        let mut obj = serde_json::Map::new();
+        obj.insert(
+            "range".into(),
+            serde_json::to_value(self.range).unwrap_or(Value::Null),
+        );
+        obj.insert("message".into(), Value::String(self.message.clone()));
+        if let Some(severity) = self.severity {
+            obj.insert("severity".into(), json!(severity));
+        }
+        if let Some(code) = &self.code {
+            obj.insert("code".into(), code.clone());
+        }
+        if let Some(source) = &self.source {
+            obj.insert("source".into(), Value::String(source.clone()));
+        }
+        if let Some(tags) = &self.tags {
+            obj.insert("tags".into(), json!(tags));
+        }
+        Value::Object(obj)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -137,6 +177,134 @@ pub struct CompletionItem {
 pub struct LspLocation {
     pub path: PathBuf,
     pub range: LspRange,
+}
+
+/// Parsed `WorkspaceEdit`: edits grouped by target file, first-seen order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkspaceEdit {
+    pub files: Vec<(PathBuf, Vec<TextEdit>)>,
+}
+
+impl WorkspaceEdit {
+    pub fn edit_count(&self) -> usize {
+        self.files.iter().map(|(_, edits)| edits.len()).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.edit_count() == 0
+    }
+}
+
+/// Parse a `WorkspaceEdit`, accepting both `changes` (URI map) and
+/// `documentChanges` (`TextDocumentEdit[]`); resource operations are skipped.
+pub fn parse_workspace_edit(result: &Value) -> WorkspaceEdit {
+    let mut out = WorkspaceEdit::default();
+
+    fn add_edits(out: &mut WorkspaceEdit, uri: &str, raw: &Value) {
+        let Some(path) = path_from_uri(uri) else {
+            return;
+        };
+        let Some(list) = raw.as_array() else {
+            return;
+        };
+        let edits: Vec<TextEdit> = list
+            .iter()
+            .filter_map(|v| serde_json::from_value::<TextEdit>(v.clone()).ok())
+            .collect();
+        if edits.is_empty() {
+            return;
+        }
+        if let Some((_, existing)) = out.files.iter_mut().find(|(p, _)| p == &path) {
+            existing.extend(edits);
+        } else {
+            out.files.push((path, edits));
+        }
+    }
+
+    if let Some(changes) = result.get("changes").and_then(|v| v.as_object()) {
+        for (uri, raw) in changes {
+            add_edits(&mut out, uri, raw);
+        }
+    }
+    if let Some(doc_changes) = result.get("documentChanges").and_then(|v| v.as_array()) {
+        for change in doc_changes {
+            let Some(uri) = change
+                .pointer("/textDocument/uri")
+                .and_then(|v| v.as_str())
+            else {
+                continue;
+            };
+            if let Some(raw) = change.get("edits") {
+                add_edits(&mut out, uri, raw);
+            }
+        }
+    }
+    out
+}
+
+/// Parsed LSP `CodeAction` (or bare `Command` entry in the result array).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodeAction {
+    pub title: String,
+    pub kind: Option<String>,
+    pub is_preferred: bool,
+    pub edit: Option<WorkspaceEdit>,
+    pub command: Option<(String, Vec<Value>)>,
+}
+
+/// Parse `textDocument/codeAction` results; actions without an edit or command
+/// are dropped because bucode does not resolve actions.
+pub fn parse_code_actions(result: &Value) -> Vec<CodeAction> {
+    let Some(items) = result.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let Some(title) = item.get("title").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let kind = item
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let is_preferred = item
+            .get("isPreferred")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let edit = item
+            .get("edit")
+            .filter(|v| v.is_object())
+            .map(parse_workspace_edit);
+        let command = item.get("command").and_then(|cmd| {
+            if let Some(name) = cmd.as_str() {
+                let args = item
+                    .get("arguments")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                Some((name.to_string(), args))
+            } else {
+                let name = cmd.get("command").and_then(|v| v.as_str())?.to_string();
+                let args = cmd
+                    .get("arguments")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                Some((name, args))
+            }
+        });
+        if edit.is_none() && command.is_none() {
+            continue;
+        }
+        out.push(CodeAction {
+            title: title.to_string(),
+            kind,
+            is_preferred,
+            edit,
+            command,
+        });
+    }
+    out
 }
 
 pub fn completion_kind_label(kind: Option<u32>) -> &'static str {
@@ -766,6 +934,24 @@ fn initialize_params(spec: &ServerSpec) -> Value {
                     "dynamicRegistration": false,
                     "hierarchicalDocumentSymbolSupport": true
                 },
+                "rename": { "dynamicRegistration": false, "prepareSupport": false },
+                "references": { "dynamicRegistration": false },
+                "codeAction": {
+                    "dynamicRegistration": false,
+                    "isPreferredSupport": true,
+                    "codeActionLiteralSupport": {
+                        "codeActionKind": {
+                            "valueSet": [
+                                "quickfix",
+                                "refactor",
+                                "refactor.extract",
+                                "refactor.inline",
+                                "refactor.rewrite",
+                                "source"
+                            ]
+                        }
+                    }
+                },
                 "publishDiagnostics": { "relatedInformation": false, "versionSupport": false }
             }
         }
@@ -1058,6 +1244,88 @@ mod tests {
         }
         assert!(hovered, "no hover response");
         client.shutdown();
+    }
+
+    #[test]
+    fn parses_workspace_edit_changes_and_document_changes() {
+        let edit = parse_workspace_edit(&json!({
+            "changes": {
+                "file:///tmp/a.rs": [
+                    {"range": {"start": {"line": 1, "character": 2}, "end": {"line": 1, "character": 5}},
+                     "newText": "renamed"}
+                ]
+            }
+        }));
+        assert_eq!(edit.files.len(), 1);
+        assert_eq!(edit.files[0].0, PathBuf::from("/tmp/a.rs"));
+        assert_eq!(edit.files[0].1.len(), 1);
+        assert_eq!(edit.files[0].1[0].new_text, "renamed");
+        assert_eq!(edit.files[0].1[0].range.start, LspPosition { line: 1, character: 2 });
+        assert_eq!(edit.edit_count(), 1);
+
+        let edit = parse_workspace_edit(&json!({
+            "documentChanges": [
+                {
+                    "textDocument": {"uri": "file:///tmp/b.rs", "version": 3},
+                    "edits": [
+                        {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 6}},
+                         "newText": "one"},
+                        {"range": {"start": {"line": 2, "character": 4}, "end": {"line": 2, "character": 10}},
+                         "newText": "two"}
+                    ]
+                },
+                {"kind": "create", "uri": "file:///tmp/new.rs"},
+                {"textDocument": {"uri": "file:///tmp/c.rs"}, "edits": []}
+            ]
+        }));
+        assert_eq!(edit.files.len(), 1);
+        assert_eq!(edit.files[0].0, PathBuf::from("/tmp/b.rs"));
+        assert_eq!(edit.files[0].1.len(), 2);
+        assert_eq!(edit.files[0].1[1].new_text, "two");
+        assert_eq!(edit.edit_count(), 2);
+        assert!(parse_workspace_edit(&json!(null)).is_empty());
+    }
+
+    #[test]
+    fn parses_code_actions_with_edits_and_commands() {
+        let actions = parse_code_actions(&json!([
+            {
+                "title": "Replace with FORMATTED",
+                "kind": "quickfix",
+                "isPreferred": true,
+                "edit": {
+                    "documentChanges": [{
+                        "textDocument": {"uri": "file:///tmp/a.rs"},
+                        "edits": [{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}}, "newText": "X"}]
+                    }]
+                }
+            },
+            {
+                "title": "Run Mock Command",
+                "command": "mock.run",
+                "arguments": ["arg-1"]
+            },
+            {
+                "title": "Plain Command",
+                "command": {"title": "Plain Command", "command": "mock.plain", "arguments": [1, true]}
+            },
+            {"title": "No-op action", "kind": "quickfix"}
+        ]));
+        assert_eq!(actions.len(), 3);
+        assert_eq!(actions[0].title, "Replace with FORMATTED");
+        assert_eq!(actions[0].kind.as_deref(), Some("quickfix"));
+        assert!(actions[0].is_preferred);
+        assert_eq!(actions[0].edit.as_ref().unwrap().edit_count(), 1);
+        assert!(actions[0].command.is_none());
+        assert_eq!(
+            actions[1].command,
+            Some(("mock.run".to_string(), vec![json!("arg-1")]))
+        );
+        assert_eq!(
+            actions[2].command,
+            Some(("mock.plain".to_string(), vec![json!(1), json!(true)]))
+        );
+        assert!(parse_code_actions(&json!(null)).is_empty());
     }
 
     #[test]
