@@ -58,7 +58,9 @@ USAGE:
     bucode [PATH]                 open a file or folder (default: current folder)
     bucode --screenshot FILE [--state STATE] [PATH]
                                   render headlessly to a PNG
-                                  states: editor, palette, quickopen, find, select, search, light, welcome
+                                  states: editor, palette, quickopen, find, select, search, light, welcome,
+                                          settings, extensions, scm, terminal, split, debug, extviews,
+                                          marketplace
     bucode --version
     bucode --help
 
@@ -257,6 +259,210 @@ fn screenshot_mode(cli: &Cli, out: &std::path::Path) {
                     cx.draw(w);
                     std::thread::sleep(std::time::Duration::from_millis(35));
                 }
+            }
+            "split" => {
+                cx.simulate_key_with(w, "\\", "\\", true, false);
+                for _ in 0..3 {
+                    cx.draw(w);
+                }
+            }
+            "marketplace" => {
+                for _ in 0..4 {
+                    cx.draw(w);
+                }
+                if let Some(b) = cx.element_bounds(w, "activity-Extensions") {
+                    cx.simulate_click(w, b.origin.x + 20.0, b.origin.y + 20.0);
+                }
+                cx.draw(w);
+                for ch in "python".chars() {
+                    let key = ch.to_string();
+                    cx.simulate_key(w, &key, &key);
+                    cx.draw(w);
+                }
+                for _ in 0..160 {
+                    cx.run_pending();
+                    cx.draw(w);
+                    let done = {
+                        let wb = handle.root().read(cx);
+                        !wb.ext_marketplace_loading
+                            && (!wb.ext_marketplace_results.is_empty()
+                                || wb.ext_marketplace_error.is_some())
+                    };
+                    let _ = done;
+                    if !handle.root().read(cx).ext_marketplace_loading
+                        && (!handle.root().read(cx).ext_marketplace_results.is_empty()
+                            || handle.root().read(cx).ext_marketplace_error.is_some())
+                    {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                }
+                for _ in 0..2 {
+                    cx.run_pending();
+                    cx.draw(w);
+                }
+            }
+            "extviews" => {
+                for _ in 0..150 {
+                    cx.run_pending();
+                    cx.draw(w);
+                    let ready = {
+                        let wb = handle.root().read(cx);
+                        wb.exthost_ready
+                            && wb.ext_views.iter().any(|v| v.id == "parity.explorer")
+                            && wb
+                                .ext_view_containers
+                                .iter()
+                                .any(|c| c.id == "parity")
+                    };
+                    if ready {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                let _ = handle.update(cx, |wb, _, cx| {
+                    wb.sidebar = crate::workbench::SidebarView::ExtensionView;
+                    wb.ext_sidebar_container = "parity".to_string();
+                    wb.sidebar_visible = true;
+                    wb.focus = crate::workbench::FocusArea::Explorer;
+                    cx.notify();
+                });
+                for _ in 0..80 {
+                    cx.run_pending();
+                    cx.draw(w);
+                    let loaded = {
+                        let wb = handle.root().read(cx);
+                        wb.ext_tree
+                            .get("parity.explorer")
+                            .is_some_and(|state| state.roots.len() >= 2)
+                    };
+                    if loaded {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                let root = {
+                    let wb = handle.root().read(cx);
+                    wb.ext_tree
+                        .get("parity.explorer")
+                        .and_then(|state| state.roots.first())
+                        .map(|node| (node.key.clone(), node.handle.clone()))
+                };
+                if let Some((key, tree_handle)) = root {
+                    let _ = handle.update(cx, |wb, _, cx| {
+                        wb.toggle_ext_tree_node("parity.explorer", &key, &tree_handle, cx);
+                    });
+                    for _ in 0..80 {
+                        cx.run_pending();
+                        cx.draw(w);
+                        let loaded = {
+                            let wb = handle.root().read(cx);
+                            wb.ext_tree
+                                .get("parity.explorer")
+                                .is_some_and(|state| state.children.len() >= 1)
+                        };
+                        if loaded {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(15));
+                    }
+                }
+                let host = handle.root().read(cx).exthost.clone();
+                if let Some(host) = host {
+                    let _ = host.execute_command("parity.openWebview", 500);
+                }
+                for _ in 0..100 {
+                    cx.run_pending();
+                    cx.draw(w);
+                    let opened = {
+                        let wb = handle.root().read(cx);
+                        wb.ext_webviews
+                            .values()
+                            .any(|panel| panel.html.contains("Parity Webview") && wb.active_webview.is_some())
+                    };
+                    if opened {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                let panel_id = handle.root().read(cx).active_webview.clone();
+                if let Some(panel_id) = panel_id {
+                    let _ = handle.update(cx, |wb, _, cx| {
+                        wb.send_webview_message(
+                            &panel_id,
+                            serde_json::json!({
+                                "type": "click",
+                                "id": "ping-btn",
+                                "data": "ping",
+                                "text": "Send ping to extension"
+                            }),
+                            cx,
+                        );
+                    });
+                    for _ in 0..100 {
+                        cx.run_pending();
+                        cx.draw(w);
+                        let replied = {
+                            let wb = handle.root().read(cx);
+                            wb.ext_webviews.get(&panel_id).is_some_and(|panel| {
+                                panel.html.contains("Received from webview")
+                                    && !panel.received_messages.is_empty()
+                            })
+                        };
+                        if replied {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(15));
+                    }
+                }
+                cx.draw(w);
+            }
+            "debug" => {
+                let _ = handle.update(cx, |wb, _window, cx| {
+                    if wb.docs.is_empty() {
+                        return;
+                    }
+                    wb.docs[0]
+                        .doc
+                        .set_cursor(crate::model::document::Position::new(12, 0), false);
+                    wb.debug_toggle_breakpoint_at_cursor(cx);
+                    wb.sidebar = crate::workbench::SidebarView::Run;
+                    wb.sidebar_visible = true;
+                    wb.focus = crate::workbench::FocusArea::Explorer;
+                    wb.start_debugging(false, cx);
+                    cx.notify();
+                });
+                for _ in 0..120 {
+                    cx.run_pending();
+                    cx.draw(w);
+                    let ready = {
+                        let wb = handle.root().read(cx);
+                        wb.debug.status == crate::workbench::DebugStatus::Paused
+                            && !wb.debug.stack.is_empty()
+                            && wb.debug.variables.len() >= 2
+                    };
+                    if ready {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                let _ = handle.update(cx, |wb, _window, cx| {
+                    wb.debug_evaluate("1 + 1", cx);
+                    cx.notify();
+                });
+                for _ in 0..30 {
+                    cx.run_pending();
+                    cx.draw(w);
+                    let ready = {
+                        let wb = handle.root().read(cx);
+                        wb.debug.output.iter().any(|line| line == "> 2")
+                    };
+                    if ready {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                cx.draw(w);
             }
             _ => {}
         }

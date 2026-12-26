@@ -8,13 +8,33 @@ use std::sync::Arc;
 use blenderui::prelude::*;
 
 use crate::model::document::{Position, char_col_from_utf16};
-use crate::services::lsp::Diagnostic;
 use crate::services::exthost::{
     ActiveEditorSnapshot, ExtEdit, ExtHostEvent, ExtHostEventCallback, ExtensionHost,
-    ExtensionHostOptions,
+    ExtensionHostOptions, ExtTreeItem, ViewContribution,
 };
+use crate::services::lsp::Diagnostic;
+use crate::services::{marketplace, vsix};
+use serde_json::Value;
 
-use super::Workbench;
+use super::{FocusArea, InputPurpose, SidebarView, Workbench};
+
+fn extension_letter_icon(display_name: &str, id: &str) -> Div {
+    let letter = display_name
+        .chars()
+        .find(|c| c.is_alphanumeric())
+        .map(|c| c.to_ascii_uppercase().to_string())
+        .unwrap_or_else(|| "E".to_string());
+    let palette = [
+        "#3b82f6", "#8b5cf6", "#ec4899", "#ef4444", "#f59e0b", "#10b981", "#06b6d4",
+    ];
+    let hash = id
+        .bytes()
+        .fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize));
+    div()
+        .class("ext-icon")
+        .style(format!("background: {};", palette[hash % palette.len()]))
+        .child(letter)
+}
 
 impl Workbench {
     pub(super) fn reset_exthost_for_workspace(&mut self) {
@@ -27,6 +47,12 @@ impl Workbench {
         self.extensions.clear();
         self.ext_commands.clear();
         self.ext_status_items.clear();
+        self.ext_views.clear();
+        self.ext_view_containers.clear();
+        self.ext_sidebar_container.clear();
+        self.ext_tree.clear();
+        self.ext_webviews.clear();
+        self.active_webview = None;
         self.ext_open_docs.clear();
         self.ext_active = None;
         self.extension_color_themes.clear();
@@ -58,6 +84,12 @@ impl Workbench {
         self.extensions.clear();
         self.ext_commands.clear();
         self.ext_status_items.clear();
+        self.ext_views.clear();
+        self.ext_view_containers.clear();
+        self.ext_sidebar_container.clear();
+        self.ext_tree.clear();
+        self.ext_webviews.clear();
+        self.active_webview = None;
         self.ext_open_docs.clear();
         self.ext_active = None;
         self.extension_color_themes.clear();
@@ -95,7 +127,7 @@ impl Workbench {
             let sender = sender.clone();
             sender.send(move |app| {
                 weak.update(app, |wb, cx| {
-                    wb.on_exthost_event(event);
+                    wb.on_exthost_event(event, cx);
                     cx.notify();
                 });
             });
@@ -111,7 +143,61 @@ impl Workbench {
         }
     }
 
-    pub(super) fn on_exthost_event(&mut self, event: ExtHostEvent) {
+    /// Evaluate a VS Code-style `when` clause with the default context.
+    /// Context keys set by extensions are not yet tracked; unknown keys are
+    /// false, matching views hidden until their extension activates.
+    fn extension_when_matches(when: Option<&str>) -> bool {
+        let Some(when) = when.map(str::trim).filter(|w| !w.is_empty()) else {
+            return true;
+        };
+        fn eval_clause(raw: &str) -> bool {
+            let clause = raw.trim().trim_matches(|c| c == '(' || c == ')').trim();
+            if clause.is_empty() {
+                return true;
+            }
+            if clause == "true" {
+                return true;
+            }
+            if clause == "false" {
+                return false;
+            }
+            if let Some(rest) = clause.strip_prefix('!') {
+                return !eval_clause(rest);
+            }
+            for op in ["==", "!="] {
+                if let Some(pos) = clause.find(op) {
+                    let key = clause[..pos].trim();
+                    let value = clause[pos + op.len()..]
+                        .trim()
+                        .trim_matches(|c| c == '\'' || c == '"');
+                    let actual = match key {
+                        "true" => "true",
+                        "false" => "false",
+                        _ => "",
+                    };
+                    return if op == "==" {
+                        actual == value
+                    } else {
+                        actual != value
+                    };
+                }
+            }
+            // Any unknown context key defaults to false.
+            false
+        }
+        fn eval_and(part: &str) -> bool {
+            part.split("&&").all(|clause| {
+                let clause = clause.trim();
+                if let Some(pos) = clause.find("||") {
+                    let _ = pos;
+                }
+                eval_clause(clause)
+            })
+        }
+        when.split("||").any(|part| eval_and(part))
+    }
+
+    pub(super) fn on_exthost_event(&mut self, event: ExtHostEvent, cx: &mut Context<Self>) {
         match event {
             ExtHostEvent::Ready {
                 extensions,
@@ -134,16 +220,49 @@ impl Workbench {
                     })
                     .collect();
                 self.exthost_ready = true;
-                self.status_message = Some(format!(
-                    "Extension host ready: {} extension(s), {} command(s)",
-                    self.extensions.len(),
-                    self.ext_commands.len()
-                ));
                 self.push_output(format!(
                     "extension host ready: {} extension(s), {} command(s)",
                     self.extensions.len(),
                     self.ext_commands.len()
                 ));
+                self.ext_views = self
+                    .extensions
+                    .iter()
+                    .filter(|ext| ext.enabled)
+                    .flat_map(|ext| ext.views.iter().cloned())
+                    .filter(|view| {
+                        view.kind == "tree"
+                            && Self::extension_when_matches(view.when.as_deref())
+                    })
+                    .collect();
+                self.ext_view_containers = self
+                    .extensions
+                    .iter()
+                    .filter(|ext| ext.enabled)
+                    .flat_map(|ext| ext.view_containers.iter().cloned())
+                    .filter(|container| {
+                        Self::extension_when_matches(container.when.as_deref())
+                            && self
+                                .ext_views
+                                .iter()
+                                .any(|view| view.container == container.id)
+                    })
+                    .collect();
+                self.ext_tree.clear();
+                for view in &self.ext_views {
+                    self.ext_tree.insert(
+                        view.id.clone(),
+                        super::ExtTreeViewState {
+                            view_id: view.id.clone(),
+                            ..Default::default()
+                        },
+                    );
+                }
+                if self.ext_sidebar_container.is_empty() {
+                    if let Some(container) = self.ext_view_containers.first() {
+                        self.ext_sidebar_container = container.id.clone();
+                    }
+                }
                 self.ext_open_docs.clear();
                 self.ext_active = None;
                 self.load_extension_themes();
@@ -264,6 +383,98 @@ impl Workbench {
                     }
                 }
             }
+            ExtHostEvent::TreeProvider { view_id } => {
+                let state = self.ext_tree.entry(view_id.clone()).or_insert_with(|| {
+                    super::ExtTreeViewState {
+                        view_id: view_id.clone(),
+                        ..Default::default()
+                    }
+                });
+                // Retry only if an earlier request failed; a root request may
+                // already be in flight while the provider registers during
+                // lazy onView activation.
+                if state.error.is_some() {
+                    state.requested = false;
+                }
+                state.error = None;
+            }
+            ExtHostEvent::TreeRefresh { view_id } => {
+                if let Some(state) = self.ext_tree.get_mut(&view_id) {
+                    state.roots.clear();
+                    state.children.clear();
+                    state.handle_keys.clear();
+                    state.pending.clear();
+                    state.requested = false;
+                    state.error = None;
+                }
+            }
+            ExtHostEvent::TreeChildren {
+                request_id: _,
+                view_id,
+                parent,
+                items,
+                error,
+            } => {
+                self.on_ext_tree_children(&view_id, parent, items, error, cx);
+            }
+            ExtHostEvent::WebviewCreated {
+                panel_id,
+                view_type,
+                title,
+            } => {
+                self.ext_webviews.insert(
+                    panel_id.clone(),
+                    super::ExtWebviewPanel {
+                        id: panel_id.clone(),
+                        view_type,
+                        title: title.clone(),
+                        ..Default::default()
+                    },
+                );
+                self.active_webview = Some(panel_id.clone());
+                self.settings_open = false;
+                self.focus = FocusArea::Editor;
+                self.status_message = Some(format!("Opened webview: {title}"));
+                self.push_output(format!("[webview {panel_id}] created '{title}'"));
+            }
+            ExtHostEvent::WebviewUpdate { panel_id, html } => {
+                if let Some(panel) = self.ext_webviews.get_mut(&panel_id) {
+                    panel.html = html;
+                } else {
+                    self.ext_webviews.insert(
+                        panel_id.clone(),
+                        super::ExtWebviewPanel {
+                            id: panel_id.clone(),
+                            title: "Webview".to_string(),
+                            html,
+                            ..Default::default()
+                        },
+                    );
+                    self.active_webview = Some(panel_id);
+                    self.settings_open = false;
+                }
+            }
+            ExtHostEvent::WebviewPostMessage { panel_id, message } => {
+                if let Some(panel) = self.ext_webviews.get_mut(&panel_id) {
+                    panel.received_messages.push(message.clone());
+                }
+                self.push_output(format!("[webview {panel_id}] {message}"));
+                self.status_message = Some(format!("Webview message: {message}"));
+            }
+            ExtHostEvent::WebviewReveal { panel_id } => {
+                if self.ext_webviews.contains_key(&panel_id) {
+                    self.active_webview = Some(panel_id);
+                    self.settings_open = false;
+                    self.focus = FocusArea::Editor;
+                }
+            }
+            ExtHostEvent::WebviewDispose { panel_id } => {
+                self.ext_webviews.remove(&panel_id);
+                if self.active_webview.as_deref() == Some(panel_id.as_str()) {
+                    self.active_webview = None;
+                    self.focus = FocusArea::Editor;
+                }
+            }
             ExtHostEvent::OpenDocument { path } => {
                 let root = self.workspace.root.clone();
                 let target = if path.is_absolute() {
@@ -293,6 +504,12 @@ impl Workbench {
                 self.extensions.clear();
                 self.ext_commands.clear();
                 self.ext_status_items.clear();
+                self.ext_views.clear();
+                self.ext_view_containers.clear();
+                self.ext_sidebar_container.clear();
+                self.ext_tree.clear();
+                self.ext_webviews.clear();
+                self.active_webview = None;
                 self.ext_open_docs.clear();
                 self.ext_active = None;
                 self.extension_color_themes.clear();
@@ -301,6 +518,153 @@ impl Workbench {
                 self.push_output(format!("extension host exited ({code:?})"));
             }
         }
+    }
+
+    fn on_ext_tree_children(
+        &mut self,
+        view_id: &str,
+        parent: Option<String>,
+        items: Vec<ExtTreeItem>,
+        error: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut auto_requests: Vec<String> = Vec::new();
+        if let Some(state) = self.ext_tree.get_mut(view_id) {
+            state.error = error;
+            let nodes: Vec<super::ExtTreeItemNode> = items
+                .into_iter()
+                .map(super::ExtTreeItemNode::from_contribution)
+                .collect();
+            let parent_key = parent
+                .as_ref()
+                .and_then(|handle| state.handle_keys.get(handle).cloned());
+            if let Some(key) = parent_key.clone() {
+                state.pending.remove(&key);
+                state.children.insert(key, nodes.clone());
+            } else if parent.is_none() {
+                state.roots = nodes.clone();
+                state.requested = true;
+                state.pending.clear();
+            }
+            for node in &nodes {
+                state
+                    .handle_keys
+                    .insert(node.handle.clone(), node.key.clone());
+                if node.collapsible_state == 2 {
+                    state.expanded.insert(node.key.clone());
+                }
+                if node.is_collapsible()
+                    && state.expanded.contains(&node.key)
+                    && !state.children.contains_key(&node.key)
+                    && !state.pending.contains(&node.key)
+                {
+                    state.pending.insert(node.key.clone());
+                    auto_requests.push(node.handle.clone());
+                }
+            }
+        }
+        for handle in auto_requests {
+            self.request_ext_tree_children(view_id, Some(handle), cx);
+        }
+    }
+
+    pub(crate) fn request_ext_tree_children(
+        &mut self,
+        view_id: &str,
+        parent: Option<String>,
+        _cx: &mut Context<Self>,
+    ) {
+        let Some(host) = self.exthost.clone() else {
+            return;
+        };
+        self.ext_tree_request_counter += 1;
+        let request_id = self.ext_tree_request_counter;
+        host.request_tree_children(view_id, parent.as_deref(), request_id);
+        let state = self
+            .ext_tree
+            .entry(view_id.to_string())
+            .or_insert_with(|| super::ExtTreeViewState {
+                view_id: view_id.to_string(),
+                ..Default::default()
+            });
+        if let Some(handle) = parent {
+            if let Some(key) = state.handle_keys.get(&handle).cloned() {
+                state.pending.insert(key);
+            }
+        } else {
+            state.requested = true;
+        }
+    }
+
+    pub(crate) fn ensure_ext_tree_root(&mut self, view_id: &str, cx: &mut Context<Self>) {
+        if self.exthost.is_none() {
+            return;
+        }
+        let state = self.ext_tree.entry(view_id.to_string()).or_insert_with(|| {
+            super::ExtTreeViewState {
+                view_id: view_id.to_string(),
+                ..Default::default()
+            }
+        });
+        if state.requested {
+            return;
+        }
+        self.request_ext_tree_children(view_id, None, cx);
+    }
+
+    pub(crate) fn toggle_ext_tree_node(
+        &mut self,
+        view_id: &str,
+        key: &str,
+        handle: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let mut need_request = false;
+        if let Some(state) = self.ext_tree.get_mut(view_id) {
+            if state.expanded.contains(key) {
+                state.expanded.remove(key);
+            } else {
+                state.expanded.insert(key.to_string());
+                if !state.children.contains_key(key) && !state.pending.contains(key) {
+                    need_request = true;
+                }
+            }
+        }
+        if need_request {
+            self.request_ext_tree_children(view_id, Some(handle.to_string()), cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn send_webview_message(
+        &mut self,
+        panel_id: &str,
+        message: Value,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(host) = self.exthost.clone() else {
+            self.status_message = Some("Extension host is not running".into());
+            cx.notify();
+            return;
+        };
+        if let Some(panel) = self.ext_webviews.get_mut(panel_id) {
+            panel.sent_messages.push(message.clone());
+        }
+        host.webview_message(panel_id, message.clone());
+        self.status_message = Some(format!("Webview sent: {message}"));
+        cx.notify();
+    }
+
+    pub(crate) fn close_ext_webview(&mut self, panel_id: &str, cx: &mut Context<Self>) {
+        self.ext_webviews.remove(panel_id);
+        if self.active_webview.as_deref() == Some(panel_id) {
+            self.active_webview = None;
+            self.focus = FocusArea::Editor;
+        }
+        if let Some(host) = self.exthost.clone() {
+            host.dispose_webview(panel_id);
+        }
+        cx.notify();
     }
 
     /// Send `didOpen`/`didChange` for changed documents and refresh the active
@@ -377,13 +741,22 @@ impl Workbench {
     }
 
     pub(super) fn run_extension_command(&mut self, command: &str, cx: &mut Context<Self>) {
+        self.run_extension_command_with_args(command, Vec::new(), cx);
+    }
+
+    pub(super) fn run_extension_command_with_args(
+        &mut self,
+        command: &str,
+        args: Vec<Value>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(host) = self.exthost.clone() else {
             self.status_message = Some("Extension host is not running".into());
             return;
         };
         self.ext_request_counter += 1;
         let request_id = self.ext_request_counter;
-        if host.execute_command(command, request_id) {
+        if host.execute_command_with_args(command, args, request_id) {
             self.status_message = Some(format!("Running extension command: {command}"));
         } else {
             self.status_message = Some("Extension host is not running".into());
@@ -467,10 +840,489 @@ impl Workbench {
         cx.notify();
     }
 
+    pub(super) fn extensions_search_key(
+        &mut self,
+        e: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = e.keystroke.key.as_str();
+        let mods = e.keystroke.modifiers;
+        let mut changed = false;
+        match key {
+            "Escape" => {
+                if !self.ext_search_query.is_empty() {
+                    self.ext_search_query.clear();
+                    changed = true;
+                } else {
+                    self.focus = FocusArea::Editor;
+                }
+            }
+            "Return" | "KP_Enter" => {
+                if !self.ext_search_query.trim().is_empty() {
+                    self.on_ext_search_changed(cx);
+                }
+            }
+            "BackSpace" => {
+                if mods.control || mods.alt {
+                    super::delete_word_backward(&mut self.ext_search_query);
+                } else {
+                    self.ext_search_query.pop();
+                }
+                changed = true;
+            }
+            "Delete" if mods.control => {
+                super::delete_word_forward(&mut self.ext_search_query);
+                changed = true;
+            }
+            "space" => {
+                if !mods.control && !mods.alt {
+                    self.ext_search_query.push(' ');
+                    changed = true;
+                }
+            }
+            _ => {
+                if !mods.control && !mods.alt {
+                    if let Some(ch) = e.keystroke.key_char.as_deref() {
+                        if !ch.is_empty() && ch.chars().all(|c| !c.is_control()) {
+                            self.ext_search_query.push_str(ch);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if changed {
+            self.on_ext_search_changed(cx);
+        }
+        cx.notify();
+    }
+
+    fn on_ext_search_changed(&mut self, cx: &mut Context<Self>) {
+        self.ext_search_generation += 1;
+        let generation = self.ext_search_generation;
+        let query = self.ext_search_query.trim().to_string();
+        if query.is_empty() {
+            self.ext_marketplace_results.clear();
+            self.ext_marketplace_loading = false;
+            self.ext_marketplace_error = None;
+            cx.notify();
+            return;
+        }
+        self.ext_marketplace_loading = true;
+        self.ext_marketplace_error = None;
+        let base = self.marketplace_base_url.clone();
+        let sender = cx.ui_sender();
+        let weak = cx.weak_entity();
+        let _ = std::thread::Builder::new()
+            .name("bucode-marketplace-search".into())
+            .spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(90));
+                let result = marketplace::search(&base, &query);
+                let sender = sender.clone();
+                let _ = sender.send(move |app| {
+                    weak.update(app, |wb, cx| {
+                        if wb.ext_search_generation != generation {
+                            return;
+                        }
+                        wb.ext_marketplace_loading = false;
+                        match result {
+                            Ok(items) => {
+                                wb.ext_marketplace_results = items;
+                                wb.ext_marketplace_error = None;
+                            }
+                            Err(err) => {
+                                wb.ext_marketplace_results.clear();
+                                wb.ext_marketplace_error = Some(err);
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+            });
+        cx.notify();
+    }
+
+    fn install_marketplace_result(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(ext) = self.ext_marketplace_results.get(index).cloned() else {
+            return;
+        };
+        let id = ext.id();
+        let key = id.to_ascii_lowercase();
+        if self.ext_pending_installs.contains(&key) {
+            return;
+        }
+        if let Some(installed) = self
+            .extensions
+            .iter()
+            .find(|e| e.id.eq_ignore_ascii_case(&id))
+        {
+            if installed.version == ext.version {
+                self.status_message =
+                    Some(format!("{id} v{} is already installed", ext.version));
+                cx.notify();
+                return;
+            }
+        }
+        let Some(url) = ext.download_url.clone() else {
+            self.status_message = Some(format!("No download URL for {id}"));
+            cx.notify();
+            return;
+        };
+        self.ext_pending_installs.insert(key.clone());
+        self.ext_install_counter += 1;
+        let counter = self.ext_install_counter;
+        let extensions_dir = self.config_dir.join("extensions");
+        let tmp = std::env::temp_dir().join(format!(
+            "bucode-vsix-download-{}-{}.vsix",
+            std::process::id(),
+            counter
+        ));
+        self.status_message = Some(format!(
+            "Installing {} v{}...",
+            ext.display_name, ext.version
+        ));
+        let sender = cx.ui_sender();
+        let weak = cx.weak_entity();
+        let display_id = id.clone();
+        let _ = std::thread::Builder::new()
+            .name("bucode-vsix-install".into())
+            .spawn(move || {
+                let result = marketplace::download_vsix(&url, &tmp)
+                    .and_then(|_| vsix::install_vsix(&tmp, &extensions_dir));
+                let _ = std::fs::remove_file(&tmp);
+                let _ = sender.send(move |app| {
+                    weak.update(app, |wb, cx| {
+                        wb.on_marketplace_install_finished(&display_id, &key, result, cx);
+                        cx.notify();
+                    });
+                });
+            });
+        cx.notify();
+    }
+
+    fn on_marketplace_install_finished(
+        &mut self,
+        id: &str,
+        key: &str,
+        result: Result<vsix::InstalledVsix, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.ext_pending_installs.remove(key);
+        match result {
+            Ok(installed) => {
+                let msg = format!("Installed {} v{}", installed.id, installed.version);
+                self.status_message = Some(msg);
+                self.push_output(format!(
+                    "Extension installed: {} v{}",
+                    installed.id, installed.version
+                ));
+                self.reset_exthost_for_workspace();
+            }
+            Err(err) => {
+                self.status_message = Some(format!("Install failed for {id}: {err}"));
+                self.push_output(format!("[extension] install failed for {id}: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn install_vsix_path(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let extensions_dir = self.config_dir.join("extensions");
+        match vsix::install_vsix(path, &extensions_dir) {
+            Ok(installed) => {
+                let msg = format!(
+                    "Installed {} v{} from VSIX",
+                    installed.id, installed.version
+                );
+                self.status_message = Some(msg.clone());
+                self.push_output(format!(
+                    "Extension installed: {} v{} ({})",
+                    installed.id,
+                    installed.version,
+                    installed.dir.display()
+                ));
+                self.reset_exthost_for_workspace();
+            }
+            Err(err) => {
+                self.status_message = Some(format!("Install failed: {err}"));
+                self.push_output(format!(
+                    "[extension] VSIX install failed ({}): {err}",
+                    path.display()
+                ));
+            }
+        }
+        cx.notify();
+    }
+
+    fn uninstall_extension(&mut self, id: &str, dir: &Path, cx: &mut Context<Self>) {
+        let config_root = self.config_dir.join("extensions");
+        let ws_root = self
+            .workspace
+            .root
+            .as_ref()
+            .map(|r| r.join(".bucode").join("extensions"));
+        let owner_root = if vsix::is_removable_extension_dir(dir, &config_root) {
+            Some(config_root)
+        } else if let Some(ws) = ws_root
+            .as_ref()
+            .filter(|ws| vsix::is_removable_extension_dir(dir, ws))
+        {
+            Some(ws.clone())
+        } else {
+            None
+        };
+        let Some(owner_root) = owner_root else {
+            self.status_message = Some(format!(
+                "Cannot uninstall {id}: extension is not in a writable extensions folder"
+            ));
+            cx.notify();
+            return;
+        };
+        match vsix::remove_extension_dir(dir, &owner_root) {
+            Ok(()) => {
+                let key = id.to_ascii_lowercase();
+                self.extension_state.global_disabled.remove(&key);
+                self.extension_state.workspace_disabled.remove(&key);
+                self.extension_state.workspace_enabled.remove(&key);
+                let _ = self.extension_state.save_global(&self.config_dir);
+                if let Some(root) = self.workspace.root.clone() {
+                    let _ = self.extension_state.save_workspace(&root);
+                }
+                self.ext_menu = None;
+                self.status_message = Some(format!("Uninstalled {id}"));
+                self.push_output(format!("Extension uninstalled: {id}"));
+                self.reset_exthost_for_workspace();
+            }
+            Err(err) => {
+                self.status_message = Some(format!("Uninstall failed: {err}"));
+                self.push_output(format!("[extension] uninstall failed for {id}: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn render_ext_tree_nodes(
+        &mut self,
+        view_id: &str,
+        nodes: &[super::ExtTreeItemNode],
+        depth: usize,
+        state: &super::ExtTreeViewState,
+        cx: &mut Context<Self>,
+    ) -> Vec<Div> {
+        let mut rows = Vec::new();
+        for node in nodes {
+            let expanded = node.is_collapsible() && state.expanded.contains(&node.key);
+            let pad = 8.0 + depth as f32 * 12.0;
+            let mut row = div()
+                .id(format!("ext-tree-item-{}-{}", view_id, node.handle))
+                .class("tree-row ext-tree-row")
+                .css("padding-left", format!("{pad}px"));
+            if node.is_collapsible() {
+                let chev = if expanded {
+                    "assets/icons/chevron-down.svg"
+                } else {
+                    "assets/icons/chevron-right.svg"
+                };
+                row = row.child(div().class("chevron").child(img().src(chev)));
+            } else {
+                row = row.child(div().class("chevron"));
+            }
+            if let Some(icon) = &node.icon {
+                if Path::new(icon).exists() {
+                    row = row.child(
+                        div()
+                            .class("icon ext-tree-icon")
+                            .child(img().src(icon.clone())),
+                    );
+                } else {
+                    row = row.child(div().class("ext-tree-icon-fallback").child("◆"));
+                }
+            } else {
+                row = row.child(div().class("ext-tree-icon-fallback").child("◆"));
+            }
+            row = row.child(span().class("tree-label").child(node.label.clone()));
+            if let Some(desc) = &node.description {
+                row = row.child(span().class("ext-tree-desc").child(desc.clone()));
+            }
+            if let Some(tooltip) = &node.tooltip {
+                row = row.title(tooltip.clone());
+            }
+            let view_id_owned = view_id.to_string();
+            let handle = node.handle.clone();
+            let key = node.key.clone();
+            let collapsible = node.is_collapsible();
+            let command = node.command.clone();
+            row = row.on_click(cx.listener(move |this, _, _, cx| {
+                if let Some((cmd, args)) = command.clone() {
+                    cx.stop_propagation();
+                    this.run_extension_command_with_args(&cmd, args, cx);
+                } else if collapsible {
+                    cx.stop_propagation();
+                    this.toggle_ext_tree_node(&view_id_owned, &key, &handle, cx);
+                }
+            }));
+            rows.push(row);
+            if expanded {
+                if let Some(children) = state.children.get(&node.key) {
+                    rows.extend(self.render_ext_tree_nodes(
+                        view_id, children, depth + 1, state, cx,
+                    ));
+                } else if state.pending.contains(&node.key) {
+                    rows.push(
+                        div()
+                            .class("ext-tree-loading")
+                            .css("padding-left", format!("{}px", 24.0 + depth as f32 * 12.0))
+                            .child("Loading…"),
+                    );
+                }
+            }
+        }
+        rows
+    }
+
+    pub(crate) fn render_ext_tree_view(
+        &mut self,
+        view_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        self.ensure_ext_tree_root(view_id, cx);
+        let state = self
+            .ext_tree
+            .get(view_id)
+            .cloned()
+            .unwrap_or_default();
+        let mut container = div()
+            .id(format!("ext-tree-{view_id}"))
+            .class("ext-tree");
+        if let Some(error) = &state.error {
+            return container.child(div().class("ext-tree-empty").child(error.clone()));
+        }
+        if state.roots.is_empty() {
+            return container.child(
+                div()
+                    .class("ext-tree-empty")
+                    .child(if state.requested { "No items" } else { "Loading…" }),
+            );
+        }
+        let rows = self.render_ext_tree_nodes(view_id, &state.roots, 0, &state, cx);
+        for row in rows {
+            container = container.child(row);
+        }
+        container
+    }
+
+    fn render_ext_view_section(
+        &mut self,
+        view: &ViewContribution,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        div()
+            .id(format!("ext-view-{}", view.id))
+            .class("ext-view-section")
+            .child(
+                div()
+                    .class("section-header")
+                    .child(
+                        div()
+                            .class("chevron")
+                            .child(img().src("assets/icons/chevron-down.svg")),
+                    )
+                    .child(view.name.clone()),
+            )
+            .child(self.render_ext_tree_view(&view.id, cx))
+    }
+
+    pub(crate) fn render_ext_explorer_views(&mut self, cx: &mut Context<Self>) -> Div {
+        let views: Vec<ViewContribution> = self
+            .ext_views
+            .iter()
+            .filter(|v| v.container == "explorer" && v.kind == "tree")
+            .cloned()
+            .collect();
+        let mut wrap = div().class("ext-explorer-views");
+        for view in &views {
+            wrap = wrap.child(self.render_ext_view_section(view, cx));
+        }
+        wrap
+    }
+
+    pub(crate) fn render_ext_custom_sidebar_body(&mut self, cx: &mut Context<Self>) -> Div {
+        let container = self.ext_sidebar_container.clone();
+        let views: Vec<ViewContribution> = self
+            .ext_views
+            .iter()
+            .filter(|v| v.container == container && v.kind == "tree")
+            .cloned()
+            .collect();
+        let mut body = div()
+            .id(format!("ext-container-{container}"))
+            .class("sidebar-body ext-container-body");
+        if views.is_empty() {
+            return body.child(
+                div()
+                    .class("placeholder-panel")
+                    .child("No views are contributed in this container."),
+            );
+        }
+        for view in &views {
+            body = body.child(self.render_ext_view_section(view, cx));
+        }
+        body
+    }
+
     pub(super) fn render_extensions_body(&mut self, cx: &mut Context<Self>) -> Div {
         let mut body = div().id("extensions-scroll").class("sidebar-body");
+        let focused = self.focus == FocusArea::ExtensionsSearch;
+        let query = self.ext_search_query.clone();
+
+        let mut input = span().class(if query.is_empty() {
+            "search-input placeholder"
+        } else {
+            "search-input"
+        });
+        if query.is_empty() {
+            input = input.child("Search Extensions in Marketplace");
+        } else {
+            input = input.child(query.clone());
+        }
+        if focused {
+            input = input.child(span().class("caret").child(""));
+        }
+        body = body.child(
+            div()
+                .id("extensions-search-box")
+                .class(if focused {
+                    "ext-search-box focus"
+                } else {
+                    "ext-search-box"
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.sidebar = SidebarView::Extensions;
+                        this.sidebar_visible = true;
+                        this.focus = FocusArea::ExtensionsSearch;
+                        cx.notify();
+                    }),
+                )
+                .child(input),
+        );
+        body = body.child(
+            div().class("ext-toolbar").child(
+                div()
+                    .id("ext-install-vsix")
+                    .class("ext-toolbar-btn")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_input(InputPurpose::InstallVsix, "Install from VSIX...", "");
+                        cx.notify();
+                    }))
+                    .child("⬇ Install from VSIX..."),
+            ),
+        );
+
         if self.exthost.is_none() {
-            return body.child(
+            body = body.child(
                 div()
                     .class("placeholder-panel")
                     .child("No extension host is running for this folder.")
@@ -478,28 +1330,45 @@ impl Workbench {
                         div()
                             .class("ext-path-hint")
                             .child(format!(
-                                "Add VS Code-style extensions under {} or <folder>/.bucode/extensions.",
+                                "Install a VSIX or add VS Code-style extensions under {} or <folder>/.bucode/extensions.",
                                 self.config_dir.join("extensions").display()
                             )),
                     ),
             );
-        }
-        if self.extensions.is_empty() {
-            return body.child(
+        } else if self.extensions.is_empty() && query.trim().is_empty() {
+            body = body.child(
                 div()
                     .class("placeholder-panel")
                     .child("No extensions installed."),
             );
         }
+
         let extensions = self.extensions.clone();
-        let disabled_count = extensions
+        let query_lower = query.trim().to_ascii_lowercase();
+        let matching_installed: Vec<(usize, super::ExtensionInfo)> = extensions
             .iter()
-            .filter(|ext| self.extension_state.is_disabled(&ext.id))
-            .count();
-        body = body.child(
-            div()
-                .class("section-header")
-                .child(if disabled_count > 0 {
+            .enumerate()
+            .filter(|(_, ext)| {
+                if query_lower.is_empty() {
+                    true
+                } else {
+                    format!(
+                        "{} {} {} {}",
+                        ext.display_name, ext.name, ext.id, ext.description
+                    )
+                    .to_ascii_lowercase()
+                    .contains(&query_lower)
+                }
+            })
+            .map(|(i, ext)| (i, ext.clone()))
+            .collect();
+        if !extensions.is_empty() {
+            let disabled_count = extensions
+                .iter()
+                .filter(|ext| self.extension_state.is_disabled(&ext.id))
+                .count();
+            let header = if query_lower.is_empty() {
+                if disabled_count > 0 {
                     format!(
                         "INSTALLED ({}) · {} DISABLED",
                         extensions.len(),
@@ -507,102 +1376,109 @@ impl Workbench {
                     )
                 } else {
                     format!("INSTALLED ({})", extensions.len())
-                }),
-        );
-        for (i, ext) in extensions.iter().enumerate() {
-            let display_name = if ext.display_name.is_empty() {
-                ext.name.clone()
+                }
             } else {
-                ext.display_name.clone()
+                format!("INSTALLED ({}) MATCHING", matching_installed.len())
             };
-            let enabled = !self.extension_state.is_disabled(&ext.id);
-            let globally_disabled = self.extension_state.is_globally_disabled(&ext.id);
-            let workspace_overridden = self.extension_state.is_workspace_overridden(&ext.id);
-            let menu_open = self.ext_menu.as_deref() == Some(ext.id.as_str());
-            let mut item = div().class("ext-item");
-            let icon_el = if let Some(icon_path) = ext.icon.as_ref().filter(|p| p.exists()) {
+            body = body.child(
                 div()
-                    .class("ext-icon ext-icon-image")
-                    .child(img().src(icon_path.to_string_lossy().into_owned()))
-            } else {
-                let letter = display_name
-                    .chars()
-                    .find(|c| c.is_alphanumeric())
-                    .map(|c| c.to_ascii_uppercase().to_string())
-                    .unwrap_or_else(|| "E".to_string());
-                let palette = ["#3b82f6", "#8b5cf6", "#ec4899", "#ef4444", "#f59e0b", "#10b981", "#06b6d4"];
-                let hash = ext
-                    .id
-                    .bytes()
-                    .fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize));
-                div()
-                    .class("ext-icon")
-                    .style(format!("background: {};", palette[hash % palette.len()]))
-                    .child(letter)
-            };
-            let description = if !ext.description.is_empty() {
-                ext.description.clone()
-            } else if !enabled {
-                "Disabled".to_string()
-            } else {
-                ext.id.clone()
-            };
-            let meta = if !enabled {
-                "Disabled".to_string()
-            } else if !ext.publisher.is_empty() {
-                format!("{} · v{}", ext.publisher, ext.version)
-            } else {
-                format!("v{}", ext.version)
-            };
-            let row = div()
-                .id(format!("ext-row-{i}"))
-                .class(if enabled {
-                    "ext-row"
-                } else {
-                    "ext-row ext-row-disabled"
-                })
-                .child(icon_el)
-                .child(
+                    .id("ext-installed-header")
+                    .class("section-header")
+                    .child(header),
+            );
+            if matching_installed.is_empty() && !query_lower.is_empty() {
+                body = body.child(
                     div()
-                        .class("ext-info")
-                        .child(div().class("ext-name").child(display_name))
-                        .child(div().class("ext-desc").child(description))
-                        .child(
-                            div().class("ext-meta").child(if workspace_overridden {
-                                format!("{meta} · workspace")
-                            } else {
-                                meta
-                            }),
-                        ),
-                )
-                .child(
-                    div()
-                        .id(format!("ext-manage-{i}"))
-                        .class("ext-gear")
-                        .on_click(cx.listener({
-                            let id = ext.id.clone();
-                            move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                if this.ext_menu.as_deref() == Some(id.as_str()) {
-                                    this.ext_menu = None;
-                                } else {
-                                    this.ext_menu = Some(id.clone());
-                                }
-                                cx.notify();
-                            }
-                        }))
-                        .child("⚙"),
+                        .class("ext-market-state")
+                        .child("No installed extensions match your search."),
                 );
-            item = item.child(row);
-            if menu_open {
-                let global_label = if globally_disabled { "Enable" } else { "Disable" };
-                let workspace_label = if enabled {
-                    "Disable (Workspace)"
+            }
+            let config_root = self.config_dir.join("extensions");
+            let ws_root = self
+                .workspace
+                .root
+                .as_ref()
+                .map(|r| r.join(".bucode").join("extensions"));
+            for (i, ext) in matching_installed {
+                let display_name = if ext.display_name.is_empty() {
+                    ext.name.clone()
                 } else {
-                    "Enable (Workspace)"
+                    ext.display_name.clone()
                 };
-                item = item.child(
+                let enabled = !self.extension_state.is_disabled(&ext.id);
+                let globally_disabled = self.extension_state.is_globally_disabled(&ext.id);
+                let workspace_overridden = self.extension_state.is_workspace_overridden(&ext.id);
+                let menu_open = self.ext_menu.as_deref() == Some(ext.id.as_str());
+                let mut item = div().class("ext-item");
+                let icon_el = if let Some(icon_path) = ext.icon.as_ref().filter(|p| p.exists()) {
                     div()
+                        .class("ext-icon ext-icon-image")
+                        .child(img().src(icon_path.to_string_lossy().into_owned()))
+                } else {
+                    extension_letter_icon(&display_name, &ext.id)
+                };
+                let description = if !ext.description.is_empty() {
+                    ext.description.clone()
+                } else if !enabled {
+                    "Disabled".to_string()
+                } else {
+                    ext.id.clone()
+                };
+                let meta = if !enabled {
+                    "Disabled".to_string()
+                } else if !ext.publisher.is_empty() {
+                    format!("{} · v{}", ext.publisher, ext.version)
+                } else {
+                    format!("v{}", ext.version)
+                };
+                let row = div()
+                    .id(format!("ext-row-{i}"))
+                    .class(if enabled {
+                        "ext-row"
+                    } else {
+                        "ext-row ext-row-disabled"
+                    })
+                    .child(icon_el)
+                    .child(
+                        div()
+                            .class("ext-info")
+                            .child(div().class("ext-name").child(display_name))
+                            .child(div().class("ext-desc").child(description))
+                            .child(
+                                div().class("ext-meta").child(if workspace_overridden {
+                                    format!("{meta} · workspace")
+                                } else {
+                                    meta
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(format!("ext-manage-{i}"))
+                            .class("ext-gear")
+                            .on_click(cx.listener({
+                                let id = ext.id.clone();
+                                move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if this.ext_menu.as_deref() == Some(id.as_str()) {
+                                        this.ext_menu = None;
+                                    } else {
+                                        this.ext_menu = Some(id.clone());
+                                    }
+                                    cx.notify();
+                                }
+                            }))
+                            .child("⚙"),
+                    );
+                item = item.child(row);
+                if menu_open {
+                    let global_label = if globally_disabled { "Enable" } else { "Disable" };
+                    let workspace_label = if enabled {
+                        "Disable (Workspace)"
+                    } else {
+                        "Enable (Workspace)"
+                    };
+                    let mut menu = div()
                         .class("ext-menu")
                         .child(
                             div()
@@ -629,10 +1505,139 @@ impl Workbench {
                                     }
                                 }))
                                 .child(workspace_label),
-                        ),
+                        );
+                    let removable = vsix::is_removable_extension_dir(&ext.path, &config_root)
+                        || ws_root.as_ref().is_some_and(|root| {
+                            vsix::is_removable_extension_dir(&ext.path, root)
+                        });
+                    if removable {
+                        let id = ext.id.clone();
+                        let dir = ext.path.clone();
+                        menu = menu.child(
+                            div()
+                                .id(format!("ext-menu-uninstall-{i}"))
+                                .class("ext-menu-item danger")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.uninstall_extension(&id, &dir, cx);
+                                }))
+                                .child("Uninstall"),
+                        );
+                    }
+                    item = item.child(menu);
+                }
+                body = body.child(item);
+            }
+        }
+
+        if !query_lower.is_empty() {
+            let results = self.ext_marketplace_results.clone();
+            let loading = self.ext_marketplace_loading;
+            body = body.child(
+                div()
+                    .id("ext-marketplace-header")
+                    .class("section-header")
+                    .child(if loading {
+                        "MARKETPLACE · searching…".to_string()
+                    } else {
+                        format!("MARKETPLACE ({})", results.len())
+                    }),
+            );
+            if loading {
+                body = body.child(
+                    div()
+                        .id("ext-market-loading")
+                        .class("ext-market-state")
+                        .child("Searching Open VSX…"),
                 );
             }
-            body = body.child(item);
+            if let Some(err) = self.ext_marketplace_error.clone() {
+                body = body.child(
+                    div()
+                        .id("ext-market-error")
+                        .class("ext-market-state error")
+                        .child(format!("Marketplace search failed: {err}")),
+                );
+            }
+            if !loading && self.ext_marketplace_error.is_none() && results.is_empty() {
+                body = body.child(
+                    div()
+                        .id("ext-market-empty")
+                        .class("ext-market-state")
+                        .child("No marketplace extensions found."),
+                );
+            }
+            for (mi, res) in results.iter().enumerate() {
+                let installed = extensions
+                    .iter()
+                    .find(|e| e.id.eq_ignore_ascii_case(&res.id()))
+                    .cloned();
+                let pending = self
+                    .ext_pending_installs
+                    .contains(&res.id().to_ascii_lowercase());
+                let same_version = installed
+                    .as_ref()
+                    .is_some_and(|e| e.version == res.version);
+                let label = if pending {
+                    "Installing…"
+                } else if same_version {
+                    "Installed"
+                } else if installed.is_some() {
+                    "Update"
+                } else {
+                    "Install"
+                };
+                let action_class = if pending {
+                    "ext-install-btn pending"
+                } else if same_version {
+                    "ext-install-btn installed"
+                } else if installed.is_some() {
+                    "ext-install-btn update"
+                } else {
+                    "ext-install-btn"
+                };
+                let icon_el = extension_letter_icon(&res.display_name, &res.id());
+                let description = if res.description.is_empty() {
+                    res.id()
+                } else {
+                    res.description.clone()
+                };
+                let publisher = if res.publisher().is_empty() {
+                    "Open VSX".to_string()
+                } else {
+                    res.publisher().to_string()
+                };
+                let meta = if res.download_count > 0 {
+                    format!(
+                        "{} · v{} · {} downloads",
+                        publisher, res.version, res.download_count
+                    )
+                } else {
+                    format!("{} · v{}", publisher, res.version)
+                };
+                let action = div()
+                    .id(format!("ext-market-install-{mi}"))
+                    .class(action_class)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.install_marketplace_result(mi, cx);
+                    }))
+                    .child(label);
+                body = body.child(
+                    div()
+                        .id(format!("ext-market-row-{mi}"))
+                        .class("ext-market-row")
+                        .child(icon_el)
+                        .child(
+                            div()
+                                .class("ext-info")
+                                .child(div().class("ext-name").child(res.display_name.clone()))
+                                .child(div().class("ext-desc").child(description))
+                                .child(div().class("ext-meta").child(meta)),
+                        )
+                        .child(action),
+                );
+            }
         }
         body
     }

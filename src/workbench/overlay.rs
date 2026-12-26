@@ -526,7 +526,7 @@ impl Workbench {
             return;
         };
         match state.action {
-            ConfirmAction::CloseTab(idx) => {
+            ConfirmAction::CloseTab(idx, group) => {
                 if save {
                     let has_path = self.docs.get(idx).is_some_and(|o| o.doc.path.is_some());
                     if has_path {
@@ -541,14 +541,14 @@ impl Workbench {
                                 }
                             }
                         }
-                        self.close_tab_now(idx);
+                        self.close_tab_in_group_now(idx, group);
                     } else {
                         // Untitled buffer: make it active and ask for a path.
                         self.active = Some(idx);
                         self.save_as_prompt();
                     }
                 } else {
-                    self.close_tab_now(idx);
+                    self.close_tab_in_group_now(idx, group);
                 }
             }
             ConfirmAction::DiscardFile {
@@ -698,7 +698,7 @@ impl Workbench {
                 .child("Cancel"),
         );
         match state.action {
-            ConfirmAction::CloseTab(_) => {
+            ConfirmAction::CloseTab(..) => {
                 buttons = buttons
                     .child(
                         div()

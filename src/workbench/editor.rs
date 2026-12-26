@@ -1,7 +1,7 @@
 //! The editor area: tabs, breadcrumbs, the virtualized text view, cursor,
 //! selection, find widget, and keyboard/mouse handling for editing.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use blenderui::prelude::*;
 
@@ -14,6 +14,7 @@ use crate::model::document::{
 use crate::model::keymap::{Chord, Lookup, normalize_key};
 use crate::model::settings::Theme;
 use crate::model::syntax::TokenKind;
+use crate::model::theme::ColorTheme;
 
 use super::LINE_H;
 use super::{FocusArea, OpenDoc, Overlay, SidebarView, TEXT_PAD, Workbench};
@@ -154,18 +155,62 @@ fn token_style(kind: TokenKind) -> SpanStyle {
     }
 }
 
-/// Minimap bar colors matching the CSS variables (including opacity).
-fn minimap_colors(theme: Theme) -> (Rgba, Rgba, Rgba) {
-    let (dim, comment, keyword) = match theme {
-        Theme::Dark => (rgb(0x9d9d9d), rgb(0x6a9955), rgb(0x569cd6)),
-        Theme::Light => (rgb(0x6f6f6f), rgb(0x008000), rgb(0x0000ff)),
-        Theme::HighContrast => (rgb(0xd4d4d4), rgb(0x7ca668), rgb(0x569cd6)),
+/// Minimap bar colors derived from the active color theme's token variables.
+fn minimap_colors(theme: &ColorTheme) -> [Rgba; 6] {
+    let fallback = |key: &str| -> Rgba {
+        match (theme.kind, key) {
+            (Theme::Light, "comment") => rgb(0x008000),
+            (Theme::Light, "keyword") => rgb(0x0000ff),
+            (Theme::Light, "string") => rgb(0xa31515),
+            (Theme::Light, "number") => rgb(0x098658),
+            (Theme::Light, "function") => rgb(0x795e26),
+            (Theme::Light, _) => rgb(0x6f6f6f),
+            (Theme::HighContrast, "comment") => rgb(0x7ca668),
+            (Theme::HighContrast, "keyword") => rgb(0x569cd6),
+            (Theme::HighContrast, "string") => rgb(0xce9178),
+            (Theme::HighContrast, "number") => rgb(0xb5cea8),
+            (Theme::HighContrast, "function") => rgb(0xdcdcaa),
+            (Theme::HighContrast, _) => rgb(0xd4d4d4),
+            (_, "comment") => rgb(0x6a9955),
+            (_, "keyword") => rgb(0x569cd6),
+            (_, "string") => rgb(0xce9178),
+            (_, "number") => rgb(0xb5cea8),
+            (_, "function") => rgb(0xdcdcaa),
+            (_, _) => rgb(0x9d9d9d),
+        }
     };
-    (
-        dim.opacity(0.35),
-        comment.opacity(0.55),
-        keyword.opacity(0.55),
-    )
+    let color = |var: &str, key: &str| -> Rgba {
+        theme
+            .vars
+            .get(var)
+            .and_then(|s| parse_color(s))
+            .unwrap_or_else(|| fallback(key))
+    };
+    [
+        color("fg-dim", "plain").opacity(0.48),
+        color("tk-comment", "comment").opacity(0.62),
+        color("tk-keyword", "keyword").opacity(0.68),
+        color("tk-string", "string").opacity(0.64),
+        color("tk-number", "number").opacity(0.64),
+        color("tk-function", "function").opacity(0.66),
+    ]
+}
+
+fn minimap_kind(kind: TokenKind) -> u8 {
+    match kind {
+        TokenKind::Comment => 1,
+        TokenKind::Keyword | TokenKind::Control => 2,
+        TokenKind::String | TokenKind::Heading | TokenKind::Link => 3,
+        TokenKind::Number | TokenKind::Constant => 4,
+        TokenKind::Type
+        | TokenKind::Function
+        | TokenKind::Macro
+        | TokenKind::Property
+        | TokenKind::Attribute
+        | TokenKind::Tag
+        | TokenKind::Variable => 5,
+        _ => 0,
+    }
 }
 
 /// Control keys that belong to the terminal (SIGINT, kill line, word delete,
@@ -223,6 +268,14 @@ impl Workbench {
             }
             self.menu = None;
         }
+        if self.editor_tab_menu.is_some() {
+            if e.keystroke.key == "Escape" {
+                self.editor_tab_menu = None;
+                cx.notify();
+                return;
+            }
+            self.editor_tab_menu = None;
+        }
 
         if self.hover.is_some() {
             if e.keystroke.key == "Escape" {
@@ -250,6 +303,7 @@ impl Workbench {
             FocusArea::Terminal => self.terminal_key(e, window, cx),
             FocusArea::ScmInput => self.scm_key(e, window, cx),
             FocusArea::Settings => self.settings_key(e, cx),
+            FocusArea::ExtensionsSearch => self.extensions_search_key(e, window, cx),
             FocusArea::Editor => self.editor_key(e, window, cx),
             _ => {}
         }
@@ -940,6 +994,15 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        if self.split.is_some() && !self.settings_open && self.active_webview.is_none() {
+            let mut col = div().class("editor-col");
+            col = col.child(self.render_editor_groups(cx));
+            if self.panel_visible {
+                col = col.child(self.render_panel_resizer(cx));
+                col = col.child(self.render_panel(window, cx));
+            }
+            return col;
+        }
         let mut col = div().class("editor-col");
         col = col.child(self.render_tabs(cx));
         if self.settings_open {
@@ -949,6 +1012,17 @@ impl Workbench {
                 col = col.child(self.render_panel(window, cx));
             }
             return col;
+        }
+        if let Some(panel_id) = self.active_webview.clone() {
+            if self.ext_webviews.contains_key(&panel_id) {
+                col = col.child(self.render_webview_panel(&panel_id, cx));
+                if self.panel_visible {
+                    col = col.child(self.render_panel_resizer(cx));
+                    col = col.child(self.render_panel(window, cx));
+                }
+                return col;
+            }
+            self.active_webview = None;
         }
         if self.settings.breadcrumbs {
             col = col.child(self.render_breadcrumbs(cx));
@@ -963,6 +1037,247 @@ impl Workbench {
             col = col.child(self.render_panel(window, cx));
         }
         col
+    }
+
+    fn render_editor_groups(&mut self, cx: &mut Context<Self>) -> Div {
+        let Some(split) = self.split.clone() else {
+            return div().class("editor-groups");
+        };
+        let left_focused = split.active_group == 0;
+        let (left_idx, right_idx) = if left_focused {
+            (self.active, split.secondary_active)
+        } else {
+            (split.primary_active, self.active)
+        };
+        let primary_tabs = split.primary_tabs.clone();
+        let secondary_tabs = split.secondary_tabs.clone();
+        let left_width = format!("width: {:.2}%; flex: none;", split.ratio * 100.0);
+        let mut row = div().class("editor-groups");
+        row = row.child(
+            self.render_editor_group(0, left_idx, left_focused, &primary_tabs, cx)
+                .style(left_width),
+        );
+        row = row.child(self.render_editor_split_resizer(cx));
+        row = row.child(
+            self.render_editor_group(1, right_idx, !left_focused, &secondary_tabs, cx)
+                .style("flex: 1;"),
+        );
+        row
+    }
+
+    fn render_editor_split_resizer(&mut self, cx: &mut Context<Self>) -> Div {
+        let dragging = self.resize_drag == Some(super::ResizeDrag::EditorSplit);
+        let class = if dragging {
+            "resizer resizer-v editor-split-resizer dragging"
+        } else {
+            "resizer resizer-v editor-split-resizer"
+        };
+        div()
+            .id("editor-split-resizer")
+            .class(class)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.resize_drag = Some(super::ResizeDrag::EditorSplit);
+                    cx.notify();
+                }),
+            )
+            .on_double_click(cx.listener(|this, _, _, cx| {
+                if let Some(split) = this.split.as_mut() {
+                    split.ratio = 0.5;
+                }
+                cx.notify();
+            }))
+    }
+
+    fn render_editor_group(
+        &mut self,
+        group: usize,
+        idx: Option<usize>,
+        focused: bool,
+        tabs: &[usize],
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let class = match (focused, group == 1) {
+            (true, true) => "editor-group focused split-right",
+            (true, false) => "editor-group focused",
+            (false, true) => "editor-group split-right",
+            (false, false) => "editor-group",
+        };
+        let mut pane = div()
+            .id(format!("editor-group-{group}"))
+            .class(class)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    this.focus_editor_group(group);
+                    cx.notify();
+                }),
+            );
+        pane = pane.child(self.render_group_tabs(group, tabs, idx, cx));
+        if self.settings.breadcrumbs {
+            pane = pane.child(self.render_breadcrumbs_for(idx, cx));
+        }
+        if let Some(i) = idx {
+            pane = pane.child(self.render_viewport_idx(i, group, focused, cx));
+        } else {
+            pane = pane.child(self.render_welcome(cx));
+        }
+        pane
+    }
+
+    fn render_group_tabs(
+        &mut self,
+        group: usize,
+        tabs: &[usize],
+        active_idx: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut bar = div().class("tabs-bar");
+        for &i in tabs {
+            if i >= self.docs.len() {
+                continue;
+            }
+            let active = active_idx == Some(i);
+            let name = self.doc_display_name(i);
+            let dirty = self.docs[i].doc.dirty;
+            let lang = self.docs[i].doc.language;
+            let doc_path = self.docs[i].doc.path.clone();
+            let icon = self.file_icon_for(lang, doc_path.as_deref(), &name);
+            let class = if active { "tab active" } else { "tab" };
+            let mut tab = div()
+                .id(format!("tab-{group}-{i}"))
+                .class(class)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.focus_editor_group(group);
+                        this.activate_doc(i);
+                        cx.notify();
+                    }),
+                )
+                .child(div().class("tab-top"))
+                .child(icon)
+                .child(span().class("tab-name").child(name));
+            if dirty {
+                tab = tab.child(div().class("tab-dirty").child(div().class("tab-dirty-dot")));
+            }
+            tab = tab.child(
+                div()
+                    .id(format!("tab-close-{group}-{i}"))
+                    .class("tab-close")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.request_close_tab_in_group(i, group);
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        img()
+                            .src("assets/icons/close.svg")
+                            .w(px(11.0))
+                            .h(px(11.0)),
+                    ),
+            );
+            bar = bar.child(tab);
+        }
+        bar = bar.child(div().class("tabs-spacer"));
+        bar.child(self.render_tab_actions(group, cx))
+    }
+
+    fn render_tab_actions(&mut self, group: usize, cx: &mut Context<Self>) -> Div {
+        let split_btn = div()
+            .id(format!("tab-split-{group}"))
+            .class("tabs-action")
+            .title("Split Editor Right")
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    if this.split.is_none() {
+                        this.focus_editor_group(group);
+                    }
+                    this.split_editor_group();
+                    cx.notify();
+                }),
+            )
+            .child(
+                img()
+                    .src("assets/icons/split.svg")
+                    .w(px(16.0))
+                    .h(px(16.0)),
+            );
+        let more_btn = div()
+            .id(format!("tab-more-{group}"))
+            .class("tabs-action more")
+            .title("More Actions...")
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    let pos = window
+                        .bounds_of(&format!("tab-more-{group}"))
+                        .map(|b| (b.origin.x, b.origin.y + b.size.height))
+                        .unwrap_or((e.position.x.0, e.position.y.0));
+                    this.editor_tab_menu = Some((group, pos.0, pos.1));
+                    cx.notify();
+                }),
+            )
+            .child("…");
+        div()
+            .class("tabs-actions")
+            .child(split_btn)
+            .child(more_btn)
+    }
+
+    pub(crate) fn render_editor_tab_menu_layer(&mut self, cx: &mut Context<Self>) -> Option<Div> {
+        let (_group, x, y) = self.editor_tab_menu?;
+        let entries: [(&str, &str, &str, &str); 5] = [
+            ("editor-tab-menu-split", "Split Editor Right", "Ctrl+\\", "view.split_editor"),
+            (
+                "editor-tab-menu-close-group",
+                "Close Editor Group",
+                "Ctrl+K W",
+                "view.close_editor_group",
+            ),
+            ("editor-tab-menu-save", "Save", "Ctrl+S", "file.save"),
+            ("editor-tab-menu-close-all", "Close All", "", "file.close_all"),
+            ("editor-tab-menu-settings", "Open Settings", "Ctrl+,", "preferences.open_settings"),
+        ];
+        let scrim = div().class("menu-scrim").on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.editor_tab_menu = None;
+                cx.notify();
+            }),
+        );
+        let mut dropdown = div()
+            .id("editor-tab-menu")
+            .class("menu-dropdown editor-tab-menu")
+            .style(format!(
+                "left: {:.1}px; top: {:.1}px;",
+                x.max(8.0),
+                y.max(8.0)
+            ));
+        for (id, label, key, cmd) in entries {
+            let mut row = div()
+                .id(id)
+                .class("menu-row")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.editor_tab_menu = None;
+                    this.execute_command(cmd, window, cx);
+                }))
+                .child(span().child(label.to_string()));
+            if !key.is_empty() {
+                row = row.child(span().class("mkey").child(key.to_string()));
+            }
+            dropdown = dropdown.child(row);
+        }
+        Some(div().child(scrim).child(dropdown))
     }
 
     fn render_panel_resizer(&mut self, cx: &mut Context<Self>) -> Div {
@@ -994,8 +1309,9 @@ impl Workbench {
     fn render_tabs(&mut self, cx: &mut Context<Self>) -> Div {
         let mut bar = div().class("tabs-bar");
         let settings_open = self.settings_open;
+        let webview_active = self.active_webview.is_some();
         for i in 0..self.docs.len() {
-            let active = !settings_open && self.active == Some(i);
+            let active = !settings_open && !webview_active && self.active == Some(i);
             let name = self.doc_display_name(i);
             let dirty = self.docs[i].doc.dirty;
             let lang = self.docs[i].doc.language;
@@ -1009,6 +1325,7 @@ impl Workbench {
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
                         this.settings_open = false;
+                        this.active_webview = None;
                         this.activate_doc(i);
                         cx.notify();
                     }),
@@ -1027,7 +1344,7 @@ impl Workbench {
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            this.request_close_tab(i);
+                            this.request_close_tab_in_group(i, 0);
                             cx.notify();
                         }),
                     )
@@ -1077,12 +1394,94 @@ impl Workbench {
                     ),
             );
         }
-        bar.child(div().class("tabs-spacer"))
+        let webviews: Vec<(String, String)> = self
+            .ext_webviews
+            .values()
+            .map(|panel| (panel.id.clone(), panel.title.clone()))
+            .collect();
+        for (panel_id, title) in webviews {
+            let active = !settings_open && self.active_webview.as_deref() == Some(panel_id.as_str());
+            let class = if active { "tab active" } else { "tab" };
+            let pid_click = panel_id.clone();
+            let pid_close = panel_id.clone();
+            bar = bar.child(
+                div()
+                    .id(format!("tab-webview-{panel_id}"))
+                    .class(class)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.settings_open = false;
+                            this.active_webview = Some(pid_click.clone());
+                            this.focus = FocusArea::Editor;
+                            cx.notify();
+                        }),
+                    )
+                    .child(div().class("tab-top"))
+                    .child(
+                        div()
+                            .class("icon")
+                            .child(img().src("assets/icons/webview.svg")),
+                    )
+                    .child(span().class("tab-name").child(title))
+                    .child(
+                        div()
+                            .id(format!("tab-close-webview-{panel_id}"))
+                            .class("tab-close")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.close_ext_webview(&pid_close, cx);
+                                }),
+                            )
+                            .child(
+                                img()
+                                    .src("assets/icons/close.svg")
+                                    .w(px(11.0))
+                                    .h(px(11.0)),
+                            ),
+                    ),
+            );
+        }
+        bar = bar.child(div().class("tabs-spacer"));
+        bar.child(self.render_tab_actions(0, cx))
     }
 
-    fn render_breadcrumbs(&mut self, _cx: &mut Context<Self>) -> Div {
+    fn active_scope_symbol_for(&self, doc_idx: Option<usize>) -> Option<String> {
+        let open = doc_idx.and_then(|i| self.docs.get(i))?;
+        let cursor_line = open.doc.cursor().line;
+        for line_idx in (0..=cursor_line.min(open.doc.line_count().saturating_sub(1))).rev() {
+            let line = open.doc.line(line_idx);
+            let trimmed = line.trim_start();
+            for kw in [
+                "def ", "class ", "async def ", "fn ", "pub fn ", "struct ", "enum ",
+                "trait ", "impl ", "function ", "const ", "interface ", "type ",
+            ] {
+                let Some(rest) = trimmed.strip_prefix(kw) else {
+                    continue;
+                };
+                let rest = rest.trim_start();
+                let name: String = rest
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$')
+                    .collect();
+                if !name.is_empty() {
+                    return Some(name);
+                }
+            }
+        }
+        None
+    }
+
+    fn render_breadcrumbs(&mut self, cx: &mut Context<Self>) -> Div {
+        let idx = self.active;
+        self.render_breadcrumbs_for(idx, cx)
+    }
+
+    fn render_breadcrumbs_for(&mut self, doc_idx: Option<usize>, _cx: &mut Context<Self>) -> Div {
         let mut crumbs = div().class("breadcrumbs");
-        let Some(open) = self.active_doc() else {
+        let Some(open) = doc_idx.and_then(|i| self.docs.get(i)) else {
             return crumbs;
         };
         let path = open.doc.path.clone();
@@ -1091,13 +1490,24 @@ impl Workbench {
                 let rel = self.rel_path(p);
                 rel.split('/').map(str::to_string).collect()
             }
-            None => vec![self.doc_display_name(self.active.unwrap())],
+            None => vec![self.doc_display_name(doc_idx.unwrap())],
         };
         for (i, seg) in segments.iter().enumerate() {
             if i > 0 {
                 crumbs = crumbs.child(span().class("crumb-sep").child("›"));
             }
-            crumbs = crumbs.child(span().child(seg.clone()));
+            crumbs = crumbs.child(span().class("crumb-item").child(seg.clone()));
+        }
+        if let Some(symbol) = self.active_scope_symbol_for(doc_idx) {
+            crumbs = crumbs
+                .child(span().class("crumb-sep").child("›"))
+                .child(
+                    div()
+                        .id("breadcrumb-symbol")
+                        .class("crumb-symbol")
+                        .child(span().class("crumb-symbol-badge").child("ƒ"))
+                        .child(span().child(symbol)),
+                );
         }
         crumbs
     }
@@ -1160,12 +1570,27 @@ impl Workbench {
     // ---- viewport ---------------------------------------------------------
 
     pub(crate) fn render_viewport(&mut self, cx: &mut Context<Self>) -> Div {
-        let idx = self.active.unwrap();
+        let Some(idx) = self.active else {
+            return div().class("editor-viewport");
+        };
+        self.render_viewport_idx(idx, 0, true, cx)
+    }
+
+    pub(crate) fn render_viewport_idx(
+        &mut self,
+        idx: usize,
+        group: usize,
+        focused: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        if idx >= self.docs.len() {
+            return div().class("editor-viewport");
+        }
         let char_w = self.char_w;
         let gutter_w = self.gutter_w;
         let vp_w = self.geom.vp_w;
         let vp_h = self.geom.vp_h;
-        let show_cursor = matches!(self.focus, FocusArea::Editor | FocusArea::Find);
+        let show_cursor = focused && matches!(self.focus, FocusArea::Editor | FocusArea::Find);
         let line_numbers = self.settings.line_numbers;
 
         let find_open = self.find.open;
@@ -1188,6 +1613,19 @@ impl Workbench {
                 open.doc.selection,
             )
         };
+        let doc_path = self.docs[idx]
+            .doc
+            .path
+            .clone()
+            .map(|p| p.canonicalize().unwrap_or(p));
+        let debug_breakpoints: BTreeSet<usize> = doc_path
+            .as_ref()
+            .and_then(|p| self.debug.breakpoint_lines(p))
+            .cloned()
+            .unwrap_or_default();
+        let debug_exec_line = doc_path
+            .as_ref()
+            .and_then(|p| self.debug.execution_location(p));
         // The wrap layout is moved out for the frame so the document can be
         // borrowed mutably for syntax highlighting while row data is read.
         let wrap = self.docs[idx].wrap.take();
@@ -1290,6 +1728,23 @@ impl Workbench {
                     layers.push(
                         div()
                             .class("current-line")
+                            .left(px(gutter_w))
+                            .top(px(y))
+                            .w(px((vp_w - gutter_w - 14.0).max(10.0)))
+                            .h(px(LINE_H)),
+                    );
+                }
+            }
+        }
+
+        if let Some(exec) = debug_exec_line {
+            for rv in &rows {
+                if rv.line == exec {
+                    let y = rv.row as f32 * LINE_H - scroll_y;
+                    layers.push(
+                        div()
+                            .id(format!("debug-line-{group}"))
+                            .class("debug-line")
                             .left(px(gutter_w))
                             .top(px(y))
                             .w(px((vp_w - gutter_w - 14.0).max(10.0)))
@@ -1571,6 +2026,23 @@ impl Workbench {
                         .child(format!("{}", rv.line + 1)),
                 );
             }
+            if rv.first_seg && debug_exec_line == Some(rv.line) {
+                numbers.push(
+                    div()
+                        .id(format!("debug-arrow-{group}"))
+                        .class("debug-arrow")
+                        .top(px(y))
+                        .child("▶"),
+                );
+            }
+            if rv.first_seg && debug_breakpoints.contains(&rv.line) {
+                numbers.push(
+                    div()
+                        .id(format!("breakpoint-{group}-{}", rv.line))
+                        .class("breakpoint-dot")
+                        .top(px(y + 5.0)),
+                );
+            }
         }
         layers.extend(line_els);
 
@@ -1626,22 +2098,31 @@ impl Workbench {
             .w(px(gutter_w))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                cx.listener(move |this, e: &MouseDownEvent, _, cx| {
                     this.refresh_active_wrap();
                     let rel_y = e.position.y.0 - this.geom.vp_y;
-                    let scroll_y = this.active_doc().map(|o| o.scroll_y).unwrap_or(0.0);
-                    let row_count = this.active_row_count().max(1);
+                    let scroll_y = this.docs.get(idx).map(|o| o.scroll_y).unwrap_or(0.0);
+                    let row_count = this.docs[idx].wrap.as_ref().map(|w| w.row_count()).unwrap_or_else(|| this.docs[idx].doc.line_count()).max(1);
                     let row = ((rel_y + scroll_y) / LINE_H).floor().max(0.0) as usize;
                     let row = row.min(row_count.saturating_sub(1));
-                    let line = this.line_for_row(row);
+                    let line = if let Some(w) = &this.docs[idx].wrap {
+                        w.row(row).map(|r| r.line).unwrap_or(row)
+                    } else {
+                        row
+                    };
                     let rel_x = e.position.x.0 - this.geom.vp_x;
-                    if rel_x < 18.0 && this.foldable_at_line(line) {
-                        this.toggle_fold_at(line);
+                    if rel_x < 18.0 {
+                        let is_active = idx == this.active.unwrap_or(idx);
+                        if is_active && this.foldable_at_line(line) {
+                            this.toggle_fold_at(line);
+                        } else {
+                            this.debug_toggle_breakpoint_for_line(idx, line, cx);
+                        }
                         cx.stop_propagation();
                         cx.notify();
                         return;
                     }
-                    if let Some(open) = this.active_doc_mut() {
+                    if let Some(open) = this.docs.get_mut(idx) {
                         open.doc.select_line_at(line);
                     }
                     this.focus = FocusArea::Editor;
@@ -1694,7 +2175,10 @@ impl Workbench {
             .class("editor-viewport")
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                    if this.split.is_some() {
+                        this.focus_editor_group(group);
+                    }
                     this.focus = FocusArea::Editor;
                     this.completion = None;
                     this.hover = None;
@@ -1763,7 +2247,7 @@ impl Workbench {
         viewport = viewport
             .child(
                 span()
-                    .id("charprobe")
+                    .id(if group == 0 { "charprobe" } else { "charprobe-1" })
                     .class("code probe")
                     .child("0000000000"),
             )
@@ -1775,11 +2259,11 @@ impl Workbench {
         // Put the wrap layout back after the frame's layer building.
         self.docs[idx].wrap = wrap;
         if self.settings.minimap {
-            let minimap = self.render_minimap(idx, cx);
+            let minimap = self.render_minimap(idx, group, cx);
             viewport = viewport.child(minimap);
         }
 
-        if find_open {
+        if find_open && focused {
             let mut input = div()
                 .id("find-input")
                 .class(if find_focus && !find_replace_focus {
@@ -1985,17 +2469,19 @@ impl Workbench {
             }
             viewport = viewport.child(widget);
         }
-        if let Some(popup) = self.render_completion_popup(cx) {
-            viewport = viewport.child(popup);
-        }
-        if let Some(popup) = self.render_hover_popup(cx) {
-            viewport = viewport.child(popup);
+        if focused {
+            if let Some(popup) = self.render_completion_popup(cx) {
+                viewport = viewport.child(popup);
+            }
+            if let Some(popup) = self.render_hover_popup(cx) {
+                viewport = viewport.child(popup);
+            }
         }
 
         viewport
     }
 
-    fn render_minimap(&mut self, idx: usize, cx: &mut Context<Self>) -> Div {
+    fn render_minimap(&mut self, idx: usize, group: usize, cx: &mut Context<Self>) -> Div {
         let rows = ((self.geom.vp_h / 3.0).floor() as usize).max(1);
         let version = self.docs[idx].doc.version;
         let cached = self.docs[idx]
@@ -2007,31 +2493,47 @@ impl Workbench {
         } else {
             let line_count = self.docs[idx].doc.line_count();
             let mut bars: Vec<super::MinimapBar> = Vec::with_capacity(rows);
+            const MINIMAP_COLS: usize = 88;
+            const SCALE: f32 = 0.72;
             if line_count > 0 {
                 for r in 0..rows {
                     let li = r * line_count / rows;
                     if li >= line_count {
                         continue;
                     }
-                    let text = self.docs[idx].doc.line(li);
-                    let trimmed = text.trim_start();
-                    if trimmed.is_empty() {
+                    let text = self.docs[idx].doc.line(li).into_owned();
+                    if text.trim().is_empty() {
                         continue;
                     }
-                    let width = ((text.chars().count().min(90) as f32) * 0.72).clamp(2.0, 60.0);
-                    let is_comment = trimmed.starts_with("//") || trimmed.starts_with('#');
-                    let is_keyword = !is_comment
-                        && ["fn ", "pub ", "let ", "const ", "struct ", "enum ", "impl ", "use ", "return ", "if ", "class ", "def "]
-                            .iter()
-                            .any(|kw| trimmed.starts_with(kw));
-                    let kind = if is_comment {
-                        1
-                    } else if is_keyword {
-                        2
-                    } else {
-                        0
-                    };
-                    bars.push(super::MinimapBar { row: r, width, kind });
+                    let tokens = self.docs[idx].doc.highlight_line_ref(li).to_vec();
+                    // Syntect tokens carry char columns; paint each token as
+                    // a mini colored run like VS Code's minimap.
+                    let mut painted = 0usize;
+                    for tok in tokens {
+                        if tok.start >= MINIMAP_COLS || painted >= 28 {
+                            break;
+                        }
+                        let end = tok.end.min(MINIMAP_COLS);
+                        if end <= tok.start {
+                            continue;
+                        }
+                        let has_ink = text
+                            .chars()
+                            .skip(tok.start)
+                            .take(end - tok.start)
+                            .any(|c| !c.is_whitespace());
+                        if !has_ink {
+                            continue;
+                        }
+                        let width = ((end - tok.start) as f32 * SCALE).max(1.0);
+                        bars.push(super::MinimapBar {
+                            row: r,
+                            x: tok.start as f32 * SCALE,
+                            width,
+                            kind: minimap_kind(tok.kind),
+                        });
+                        painted += 1;
+                    }
                 }
             }
             let bars = Rc::new(bars);
@@ -2042,24 +2544,35 @@ impl Workbench {
             });
             bars
         };
-        let (base, comment, keyword) = minimap_colors(self.settings.theme);
+        let colors = minimap_colors(&self.active_color_theme);
+        let scroll_y = self.docs[idx].scroll_y;
+        let vp_h = self.geom.vp_h.max(1.0);
+        let row_count = self.docs[idx].doc.line_count().max(1);
+        let content_h = row_count as f32 * LINE_H;
+        let slider_top = (scroll_y / content_h.max(1.0)).clamp(0.0, 1.0) * vp_h;
+        let slider_h = (vp_h / content_h.max(1.0) * vp_h).clamp(18.0, vp_h);
+        let minimap_id = if group == 0 { "minimap" } else { "minimap-1" };
         let mut minimap = div()
-            .id("minimap")
+            .id(minimap_id)
             .class("minimap")
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                    if this.split.is_some() {
+                        this.focus_editor_group(group);
+                    }
                     let rel_y = (e.position.y.0 - this.geom.vp_y).clamp(0.0, this.geom.vp_h.max(1.0));
                     let frac = rel_y / this.geom.vp_h.max(1.0);
                     this.refresh_active_wrap();
-                    let line_count = this.active_doc().map(|o| o.doc.line_count()).unwrap_or(0);
+                    let line_count = this.docs.get(idx).map(|o| o.doc.line_count()).unwrap_or(0);
                     let line = ((frac * line_count as f32).floor() as usize)
                         .min(line_count.saturating_sub(1));
                     let row = this
-                        .active_doc()
+                        .docs
+                        .get(idx)
                         .and_then(|o| o.wrap.as_ref().map(|w| w.row_for_line_start(line)))
                         .unwrap_or(line);
-                    if let Some(open) = this.active_doc_mut() {
+                    if let Some(open) = this.docs.get_mut(idx) {
                         open.scroll_y = row as f32 * LINE_H;
                     }
                     this.clamp_scroll();
@@ -2071,23 +2584,28 @@ impl Workbench {
             // Paint every bar on one canvas instead of building hundreds of
             // absolutely-positioned divs every frame.
             .child(canvas(move |bounds, painter| {
-                let x = bounds.origin.x + 4.0;
+                let x = bounds.origin.x + 2.0;
                 let oy = bounds.origin.y;
+                let max_x = bounds.origin.x + bounds.size.width - 2.0;
                 for bar in bars.iter() {
-                    let color = match bar.kind {
-                        1 => comment,
-                        2 => keyword,
-                        _ => base,
-                    };
+                    let bx = (x + bar.x).min(max_x);
+                    let width = bar.width.min((max_x - bx).max(1.0));
                     painter.fill(
                         Bounds {
-                            origin: point(x, oy + bar.row as f32 * 3.0),
-                            size: size(bar.width, 2.0),
+                            origin: point(bx, oy + bar.row as f32 * 3.0),
+                            size: size(width, 2.0),
                         },
-                        color,
+                        colors[bar.kind.min(5) as usize],
                     );
                 }
-            }).class("minimap-canvas"));
+            }).class("minimap-canvas"))
+            .child(
+                div()
+                    .id("minimap-slider")
+                    .class("minimap-slider")
+                    .top(px(slider_top))
+                    .h(px(slider_h)),
+            );
         let _ = &mut minimap;
         minimap
     }

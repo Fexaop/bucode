@@ -2748,3 +2748,1243 @@ fn terminal_ui_auto_starts_selection_copy_paste_and_context_menu() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+#[test]
+fn vscode_chrome_layout_menus_activity_explorer_statusbar_and_one_dark() {
+    let dir = temp_dir("vscode-chrome");
+    std::fs::write(dir.join("main.py"), "def main():\n    pass\n").unwrap();
+    std::fs::write(dir.join("other.py"), "x = 1\n").unwrap();
+    let file = dir.join("main.py");
+    let cfg = temp_config("vscode-chrome");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        // VS Code top-level menu order (no Preferences top-level entry).
+        for label in ["File", "Edit", "Selection", "View", "Go", "Run", "Terminal", "Help"] {
+            assert!(
+                cx.element_bounds(w, &format!("menu-{label}")).is_some(),
+                "missing menu {label}"
+            );
+        }
+        assert!(cx.element_bounds(w, "menu-Preferences").is_none());
+        // Command center group and right-side title actions.
+        assert!(cx.element_bounds(w, "title-center").is_some());
+        assert!(cx.element_bounds(w, "title-back").is_some());
+        assert!(cx.element_bounds(w, "title-forward").is_some());
+        assert!(cx.element_bounds(w, "title-update").is_some());
+        // Activity bar: top views + Run + bottom remote/accounts/gear.
+        let explorer = cx.element_bounds(w, "activity-Explorer").unwrap();
+        let settings = cx.element_bounds(w, "activity-Settings").unwrap();
+        let extensions = cx.element_bounds(w, "activity-Extensions").unwrap();
+        let run = cx.element_bounds(w, "activity-Run").unwrap();
+        assert!(run.origin.y > explorer.origin.y && run.origin.y < extensions.origin.y);
+        assert!(settings.origin.y > extensions.origin.y + 100.0);
+        assert!(cx.element_bounds(w, "activity-Remote").is_some());
+        assert!(cx.element_bounds(w, "activity-Accounts").is_some());
+        // Explorer: title case title, Open Editors, root folder, Outline/Timeline.
+        assert!(cx.element_bounds(w, "sidebar-more").is_some());
+        assert!(cx.element_bounds(w, "explorer-open-editors").is_some());
+        assert!(cx.element_bounds(w, "open-editor-0").is_some());
+        assert!(cx.element_bounds(w, "explorer-outline").is_some());
+        assert!(cx.element_bounds(w, "explorer-timeline").is_some());
+        // Status bar keeps VS Code-style remote + diagnostics items on the left.
+        assert!(cx.element_bounds(w, "status-remote").is_some());
+        assert!(cx.element_bounds(w, "status-diagnostics").is_some());
+
+        // Run view opens and has the Run and Debug placeholder.
+        let b = cx.element_bounds(w, "activity-Run").unwrap();
+        cx.simulate_click(w, b.origin.x + 20.0, b.origin.y + 20.0);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).sidebar, SidebarView::Run);
+        assert!(cx.element_bounds(w, "run-start").is_some());
+
+        // One Dark semantic surface vars match the open VS Code reference.
+        h.update(cx, |wb, _, _| {
+            assert!(wb.select_color_theme("One Dark"));
+        })
+        .unwrap();
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let vars = &wb.active_color_theme.vars;
+            assert_eq!(vars["titlebar-bg"], "#282c34");
+            assert_eq!(vars["activity-bg"], "#282c34");
+            assert_eq!(vars["sidebar-bg"], "#21252b");
+            assert_eq!(vars["statusbar-bg"], "#21252b");
+            assert_eq!(vars["tabbar-bg"], "#21252b");
+            assert_eq!(vars["tab-active-bg"], "#282c34");
+            assert_eq!(vars["panel-bg"], "#282c34");
+            assert_eq!(vars["panel-header-bg"], "#282c34");
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn breadcrumbs_scope_symbol_colored_minimap_and_terminal_panel_chrome() {
+    let dir = temp_dir("editor-parity");
+    let file = dir.join("sample.py");
+    std::fs::write(
+        &file,
+        "def alpha():\n    value = \"hello\"\n    return 1\n\nx = alpha()\n",
+    )
+    .unwrap();
+    let cfg = temp_config("editor-parity");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(1, 4), false);
+        })
+        .unwrap();
+        cx.draw(w);
+        assert!(
+            cx.element_bounds(w, "breadcrumb-symbol").is_some(),
+            "breadcrumbs should show the enclosing function symbol"
+        );
+        assert!(cx.element_bounds(w, "minimap-slider").is_some());
+        let bars = wb(&h, cx).docs[0]
+            .minimap
+            .as_ref()
+            .expect("minimap cache")
+            .bars
+            .clone();
+        let mut kinds: Vec<u8> = bars.iter().map(|b| b.kind).collect();
+        kinds.sort();
+        kinds.dedup();
+        assert!(
+            kinds.len() >= 2 && (kinds.contains(&2) || kinds.contains(&5)),
+            "minimap should use multiple token colors: {kinds:?}"
+        );
+        assert!(bars.iter().any(|b| b.x > 0.0), "indented tokens keep x offsets");
+
+        // Open the bottom terminal panel: VS Code-style shell tab + actions.
+        cx.simulate_key_with(w, "", "`", true, false);
+        cx.draw(w);
+        assert!(wb(&h, cx).panel_visible);
+        assert_eq!(wb(&h, cx).panel_tab, bucode::workbench::PanelTab::Terminal);
+        assert!(cx.element_bounds(w, "panel-terminal-split").is_some());
+        assert!(cx.element_bounds(w, "panel-terminal-restart").is_some());
+        let before = wb(&h, cx).panel_h;
+        let b = cx.element_bounds(w, "panel-maximize").expect("maximize action");
+        cx.simulate_click(w, b.origin.x + 8.0, b.origin.y + 10.0);
+        cx.draw(w);
+        assert!(wb(&h, cx).panel_h > before + 200.0);
+        let b = cx.element_bounds(w, "panel-maximize").expect("restore action");
+        cx.simulate_click(w, b.origin.x + 8.0, b.origin.y + 10.0);
+        cx.draw(w);
+        assert!((wb(&h, cx).panel_h - before).abs() < 1.0);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn split_editor_groups_tabs_focus_resize_and_close() {
+    let dir = temp_dir("split-editor");
+    let a = dir.join("a.py");
+    let b = dir.join("b.py");
+    std::fs::write(&a, "def a():\n    return 1\n").unwrap();
+    std::fs::write(&b, "def b():\n    return 2\n").unwrap();
+    let cfg = temp_config("split-editor");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&a), &cfg);
+        let w = h.id;
+        // Split Editor Right: Ctrl+\ (backslash).
+        cx.simulate_key_with(w, "\\", "\\", true, false);
+        cx.draw(w);
+        assert!(wb(&h, cx).split.is_some());
+        assert!(cx.element_bounds(w, "editor-group-0").is_some());
+        assert!(cx.element_bounds(w, "editor-group-1").is_some());
+        assert!(cx.element_bounds(w, "editor-split-resizer").is_some());
+        assert_eq!(wb(&h, cx).split.as_ref().unwrap().active_group, 1);
+
+        // Open b.py from the explorer into the focused secondary group.
+        let row = cx.element_bounds(w, "tree-b.py").expect("b.py row");
+        cx.simulate_click(w, row.origin.x + 40.0, row.origin.y + 10.0);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs.len(), 2);
+            assert_eq!(wb.active, Some(1));
+            let split = wb.split.as_ref().unwrap();
+            assert_eq!(split.active_group, 1);
+            assert_eq!(split.secondary_active, Some(1));
+            assert!(split.secondary_tabs.contains(&1));
+            assert_eq!(split.primary_tabs, vec![0]);
+        }
+        assert!(cx.element_bounds(w, "tab-1-1").is_some());
+        assert!(
+            cx.element_bounds(w, "tab-0-1").is_none(),
+            "a file opened in the secondary group must not appear in the primary group"
+        );
+        assert!(cx.element_bounds(w, "tab-split-0").is_some());
+        assert!(cx.element_bounds(w, "tab-more-0").is_some());
+        assert!(cx.element_bounds(w, "tab-split-1").is_some());
+        assert!(cx.element_bounds(w, "tab-more-1").is_some());
+        let more = cx.element_bounds(w, "tab-more-1").unwrap();
+        cx.simulate_click(w, more.origin.x + 8.0, more.origin.y + 12.0);
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "editor-tab-menu").is_some());
+        assert!(cx.element_bounds(w, "editor-tab-menu-split").is_some());
+        assert!(cx.element_bounds(w, "editor-tab-menu-close-all").is_some());
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        assert!(wb(&h, cx).editor_tab_menu.is_none());
+
+        // Clicking the left group's a.py tab swaps focus back to group 0.
+        let tab = cx.element_bounds(w, "tab-0-0").expect("group 0 tab");
+        cx.simulate_click(w, tab.origin.x + 20.0, tab.origin.y + 12.0);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.split.as_ref().unwrap().active_group, 0);
+            assert_eq!(wb.active, Some(0));
+        }
+        // Typing routes to the focused left document only.
+        type_str(cx, w, "X");
+        cx.draw(w);
+        assert!(text_of(&h, cx, 0).starts_with('X'));
+        assert!(!text_of(&h, cx, 1).starts_with('X'));
+
+        // Drag the splitter to resize the two groups.
+        let rz = cx.element_bounds(w, "editor-split-resizer").unwrap();
+        let before = wb(&h, cx).split.as_ref().unwrap().ratio;
+        cx.simulate_drag(
+            w,
+            (rz.origin.x + 2.0, rz.origin.y + 120.0),
+            (rz.origin.x + 120.0, rz.origin.y + 120.0),
+        );
+        cx.draw(w);
+        assert!(wb(&h, cx).split.as_ref().unwrap().ratio > before + 0.05);
+
+        // Close Editor Group merges back to a single editor.
+        cx.simulate_key_with(w, "", "k", true, false);
+        cx.draw(w);
+        cx.simulate_key(w, "", "w");
+        cx.draw(w);
+        assert!(wb(&h, cx).split.is_none());
+        assert!(cx.element_bounds(w, "editor-group-0").is_none());
+        assert!(cx.element_bounds(w, "tab-0").is_some());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+
+#[test]
+fn split_editor_group_tab_ownership_shared_tab_close_and_collapse() {
+    let dir = temp_dir("split-ownership");
+    let a = dir.join("a.py");
+    let b = dir.join("b.py");
+    let c = dir.join("c.py");
+    std::fs::write(&a, "def a():\n    return 1\n").unwrap();
+    std::fs::write(&b, "def b():\n    return 2\n").unwrap();
+    std::fs::write(&c, "def c():\n    return 3\n").unwrap();
+    let cfg = temp_config("split-ownership");
+    Application::headless().run(|cx| {
+        // Open a.py and b.py in the single group, with b.py active.
+        let h = open_with_config(cx, Some(&a), &cfg);
+        let w = h.id;
+        let row = cx.element_bounds(w, "tree-b.py").expect("b.py row");
+        cx.simulate_click(w, row.origin.x + 40.0, row.origin.y + 10.0);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs.len(), 2);
+        assert_eq!(wb(&h, cx).active, Some(1));
+
+        // Splitting duplicates only the active editor into the new group.
+        cx.simulate_key_with(w, "\\", "\\", true, false);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let split = wb.split.as_ref().expect("split");
+            assert_eq!(split.primary_tabs, vec![0, 1]);
+            assert_eq!(split.secondary_tabs, vec![1]);
+            assert_eq!(split.active_group, 1);
+            assert!(cx.element_bounds(w, "tab-0-0").is_some());
+            assert!(cx.element_bounds(w, "tab-0-1").is_some());
+            assert!(cx.element_bounds(w, "tab-1-1").is_some());
+            assert!(cx.element_bounds(w, "tab-1-0").is_none());
+        }
+
+        // Open c.py from the explorer: it belongs only to the focused group.
+        let row = cx.element_bounds(w, "tree-c.py").expect("c.py row");
+        cx.simulate_click(w, row.origin.x + 40.0, row.origin.y + 10.0);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let split = wb.split.as_ref().unwrap();
+            assert_eq!(wb.docs.len(), 3);
+            assert_eq!(split.primary_tabs, vec![0, 1]);
+            assert_eq!(split.secondary_tabs, vec![1, 2]);
+            assert!(cx.element_bounds(w, "tab-0-2").is_none());
+            assert!(cx.element_bounds(w, "tab-1-2").is_some());
+        }
+
+        // Activate b.py in the secondary group, then close it there: the
+        // buffer stays open in the primary group and c.py becomes active.
+        let tab_b = cx
+            .element_bounds(w, "tab-1-1")
+            .expect("secondary tab for b.py");
+        cx.simulate_click(w, tab_b.origin.x + 16.0, tab_b.origin.y + 12.0);
+        cx.draw(w);
+        let close_b = cx
+            .element_bounds(w, "tab-close-1-1")
+            .expect("secondary close button for b.py");
+        cx.simulate_click(w, close_b.origin.x + 8.0, close_b.origin.y + 8.0);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let split = wb.split.as_ref().expect("still split");
+            assert_eq!(wb.docs.len(), 3, "b.py still open in the primary group");
+            assert_eq!(split.primary_tabs, vec![0, 1]);
+            assert_eq!(split.secondary_tabs, vec![2]);
+            assert_eq!(split.active_group, 1);
+            assert_eq!(split.secondary_active, Some(2));
+            assert_eq!(wb.active, Some(2));
+            assert!(cx.element_bounds(w, "tab-0-1").is_some());
+            assert!(cx.element_bounds(w, "tab-1-1").is_none());
+        }
+
+        // Focus the primary group on a.py, then close it. The buffer is
+        // removed globally, both groups' indices are remapped, and b.py
+        // becomes active in the primary group while c.py stays in secondary.
+        let tab_a = cx
+            .element_bounds(w, "tab-0-0")
+            .expect("primary tab for a.py");
+        cx.simulate_click(w, tab_a.origin.x + 16.0, tab_a.origin.y + 12.0);
+        cx.draw(w);
+        let close_a = cx
+            .element_bounds(w, "tab-close-0-0")
+            .expect("primary close button for a.py");
+        cx.simulate_click(w, close_a.origin.x + 8.0, close_a.origin.y + 8.0);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let split = wb.split.as_ref().expect("still split");
+            assert_eq!(wb.docs.len(), 2);
+            assert_eq!(wb.doc_display_name(0), "b.py");
+            assert_eq!(wb.doc_display_name(1), "c.py");
+            assert_eq!(split.primary_tabs, vec![0]);
+            assert_eq!(split.secondary_tabs, vec![1]);
+            assert_eq!(split.primary_active, Some(0));
+            assert_eq!(split.secondary_active, Some(1));
+            assert_eq!(wb.active, Some(0));
+            assert_eq!(split.active_group, 0);
+        }
+
+        // Closing the last tab of the primary group collapses it and leaves a
+        // single editor with c.py.
+        let close_b = cx
+            .element_bounds(w, "tab-close-0-0")
+            .expect("primary close button for b.py");
+        cx.simulate_click(w, close_b.origin.x + 8.0, close_b.origin.y + 8.0);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.split.is_none(), "empty group collapses");
+            assert_eq!(wb.docs.len(), 1);
+            assert_eq!(wb.doc_display_name(0), "c.py");
+            assert_eq!(wb.active, Some(0));
+            assert!(cx.element_bounds(w, "editor-group-0").is_none());
+            assert!(cx.element_bounds(w, "tab-0").is_some());
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+fn write_mock_launch(dir: &Path) {
+    let adapter = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/mock_dap.py");
+    std::fs::create_dir_all(dir.join(".vscode")).unwrap();
+    let config = serde_json::json!({
+        "version": "0.2.0",
+        "configurations": [{
+            "name": "Mock Debug",
+            "type": "bucode-mock",
+            "request": "launch",
+            "program": "${workspaceFolder}/main.py",
+            "stopOnEntry": true,
+            "debugAdapterCommand": ["python3", adapter.to_string_lossy()]
+        }]
+    });
+    std::fs::write(
+        dir.join(".vscode/launch.json"),
+        serde_json::to_string_pretty(&config).unwrap(),
+    )
+    .unwrap();
+}
+
+fn pump_debug(cx: &mut App, w: WindowId, mut done: impl FnMut(&App) -> bool) -> bool {
+    for _ in 0..250 {
+        cx.run_pending();
+        cx.draw(w);
+        if done(cx) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    cx.run_pending();
+    cx.draw(w);
+    done(cx)
+}
+
+#[test]
+fn debugger_dap_breakpoint_stack_variables_stepping_evaluate_and_continue() {
+    let dir = temp_dir("debug-dap");
+    let file = dir.join("main.py");
+    std::fs::write(
+        &file,
+        "def mock_main():\n    message = \"hello\"\n    total = 1 + 2\n    return message\n\nmock_main()\n",
+    )
+    .unwrap();
+    write_mock_launch(&dir);
+    let cfg = temp_config("debug-dap");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.debug.configs.len(), 1);
+            assert_eq!(wb.debug.configs[0].name, "Mock Debug");
+        }
+
+        // Open the Run and Debug view through the activity bar.
+        let activity = cx.element_bounds(w, "activity-Run").expect("Run activity");
+        cx.simulate_click(w, activity.origin.x + 20.0, activity.origin.y + 20.0);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).sidebar, SidebarView::Run);
+        assert!(cx.element_bounds(w, "run-config-0").is_some());
+        assert!(cx.element_bounds(w, "run-start").is_some());
+
+        // Toggle a breakpoint on line 3 (0-based line 2) with F9.
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(2, 0), false);
+        })
+        .unwrap();
+        cx.draw(w);
+        cx.simulate_key(w, "", "F9");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let path = file.canonicalize().unwrap();
+            assert!(wb.debug.has_breakpoint(&path, 2));
+            assert_eq!(wb.debug.breakpoint_count(), 1);
+        }
+        assert!(cx.element_bounds(w, "breakpoint-0-2").is_some());
+        assert!(cx.element_bounds(w, "run-breakpoint-0").is_some());
+
+        // Start debugging from the Run view play button.
+        let play = cx.element_bounds(w, "run-start").expect("start button");
+        cx.simulate_click(w, play.origin.x + 10.0, play.origin.y + 10.0);
+        let paused = pump_debug(cx, w, |cx| {
+            let wb = wb(&h, cx);
+            wb.debug.status == bucode::workbench::DebugStatus::Paused
+                && !wb.debug.stack.is_empty()
+                && wb.debug.variables.len() >= 2
+                && wb.debug.output.iter().any(|l| l.contains("Set breakpoints: lines=[3]"))
+        });
+        cx.draw(w);
+        assert!(paused, "debugger did not pause with stack/variables");
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.debug.stop_reason.as_deref(), Some("breakpoint"));
+            assert_eq!(wb.debug.stack[0].name, "mock_main");
+            assert_eq!(wb.debug.stack[0].line, 2);
+            assert_eq!(
+                wb.debug.stack[0].source.as_ref().unwrap(),
+                &file.canonicalize().unwrap()
+            );
+            assert!(wb.debug.scopes.iter().any(|s| s.name == "Local"));
+            let locals = wb
+                .debug
+                .variables
+                .values()
+                .flatten()
+                .find(|v| v.name == "message")
+                .expect("local variable");
+            assert_eq!(locals.value, "'hello'");
+            assert!(wb.panel_visible);
+            assert_eq!(wb.panel_tab, bucode::workbench::PanelTab::DebugConsole);
+            assert!(wb.debug.output.iter().any(|l| l.contains("Mock debug adapter launched")));
+        }
+        assert!(cx.element_bounds(w, "run-session-status").is_some());
+        assert!(cx.element_bounds(w, "run-variables").is_some());
+        assert!(cx.element_bounds(w, "run-scope-0").is_some());
+        assert!(cx.element_bounds(w, "run-var-0-0").is_some());
+        assert!(cx.element_bounds(w, "run-callstack").is_some());
+        assert!(cx.element_bounds(w, "run-frame-0").is_some());
+        assert!(cx.element_bounds(w, "run-frame-1").is_some());
+        assert!(cx.element_bounds(w, "run-breakpoints").is_some());
+        assert!(cx.element_bounds(w, "panel-tab-debug").is_some());
+        assert!(cx.element_bounds(w, "panel-debug-clear").is_some());
+        assert!(cx.element_bounds(w, "debug-toolbar").is_some());
+        assert!(cx.element_bounds(w, "debug-continue").is_some());
+        assert!(cx.element_bounds(w, "debug-step-over").is_some());
+        assert!(cx.element_bounds(w, "debug-step-into").is_some());
+        assert!(cx.element_bounds(w, "debug-step-out").is_some());
+        assert!(cx.element_bounds(w, "debug-restart").is_some());
+        assert!(cx.element_bounds(w, "debug-stop").is_some());
+        assert!(cx.element_bounds(w, "debug-line-0").is_some());
+        assert!(cx.element_bounds(w, "debug-arrow-0").is_some());
+        assert!(cx.element_bounds(w, "status-debug").is_some());
+
+        // Step Over: adapter advances to the next line and refreshes values.
+        let step = cx.element_bounds(w, "debug-step-over").unwrap();
+        cx.simulate_click(w, step.origin.x + 10.0, step.origin.y + 10.0);
+        let stepped = pump_debug(cx, w, |cx| {
+            let wb = wb(&h, cx);
+            wb.debug.status == bucode::workbench::DebugStatus::Paused
+                && wb.debug.stack.first().is_some_and(|f| f.line == 3)
+                && wb.debug.stop_reason.as_deref() == Some("step")
+                && wb.debug
+                    .variables
+                    .values()
+                    .flatten()
+                    .any(|v| v.name == "total" && v.value == "3")
+        });
+        cx.draw(w);
+        assert!(stepped, "Step Over should pause on the next line");
+
+        // Selecting the second frame refreshes scopes for that frame.
+        let frame1 = cx.element_bounds(w, "run-frame-1").expect("second frame");
+        cx.simulate_click(w, frame1.origin.x + 20.0, frame1.origin.y + 10.0);
+        let frame_selected = pump_debug(cx, w, |cx| {
+            let wb = wb(&h, cx);
+            wb.debug.selected_frame == Some(2)
+                && wb.debug.scopes.first().is_some_and(|s| s.name == "Module")
+                && wb.debug.variables.contains_key(&2000)
+        });
+        cx.draw(w);
+        assert!(frame_selected, "frame selection should request new scopes");
+
+        // Evaluate an expression in the Debug Console.
+        h.update(cx, |wb, _, cx| {
+            wb.debug_evaluate("1 + 1", cx);
+        })
+        .unwrap();
+        let evaluated = pump_debug(cx, w, |cx| {
+            wb(&h, cx).debug.output.iter().any(|l| l == "> 2")
+        });
+        assert!(evaluated, "evaluate result should appear in Debug Console");
+
+        // Continue ends the session and leaves the Debug Console output visible.
+        let cont = cx.element_bounds(w, "debug-continue").expect("continue");
+        cx.simulate_click(w, cont.origin.x + 10.0, cont.origin.y + 10.0);
+        let ended = pump_debug(cx, w, |cx| {
+            let wb = wb(&h, cx);
+            wb.debug.status == bucode::workbench::DebugStatus::Terminated
+                && wb.debug.output.iter().any(|l| l.contains("Program finished"))
+        });
+        cx.draw(w);
+        assert!(ended, "continue should run to completion");
+        {
+            let wb = wb(&h, cx);
+            assert!(wb
+                .debug
+                .output
+                .iter()
+                .any(|l| l.contains("process exited with code 0")));
+            assert_eq!(wb.panel_tab, bucode::workbench::PanelTab::DebugConsole);
+            assert!(cx.element_bounds(w, "panel-tab-debug").is_some());
+            assert!(cx.element_bounds(w, "debug-toolbar").is_none());
+            assert!(cx.element_bounds(w, "status-debug").is_none());
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn debugger_stop_f5_and_run_without_debugging() {
+    let dir = temp_dir("debug-stop");
+    let file = dir.join("main.py");
+    std::fs::write(&file, "def mock_main():\n    return 1\n\nmock_main()\n").unwrap();
+    write_mock_launch(&dir);
+    let cfg = temp_config("debug-stop");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        // F5 starts the selected launch configuration directly.
+        cx.simulate_key(w, "", "F5");
+        let paused = pump_debug(cx, w, |cx| {
+            let wb = wb(&h, cx);
+            wb.debug.status == bucode::workbench::DebugStatus::Paused
+                && !wb.debug.stack.is_empty()
+        });
+        cx.draw(w);
+        assert!(paused, "F5 should start and pause the debug session");
+        assert_eq!(wb(&h, cx).sidebar, SidebarView::Run);
+
+        // Stop via the debug toolbar terminates the adapter and hides the UI.
+        let stop = cx.element_bounds(w, "debug-stop").expect("stop button");
+        cx.simulate_click(w, stop.origin.x + 10.0, stop.origin.y + 10.0);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.debug.status, bucode::workbench::DebugStatus::Terminated);
+            assert!(!wb.debug.is_active());
+            assert!(wb.debug.stack.is_empty());
+            assert_eq!(
+                wb.status_message.as_deref(),
+                Some("Debug session stopped")
+            );
+        }
+        assert!(cx.element_bounds(w, "debug-toolbar").is_none());
+
+        // Ctrl+F5 runs the same configuration without debugging.
+        cx.simulate_key_with(w, "", "F5", true, false);
+        let ran = pump_debug(cx, w, |cx| {
+            let wb = wb(&h, cx);
+            wb.debug.status == bucode::workbench::DebugStatus::Terminated
+                && wb.debug.no_debug
+                && wb
+                    .debug
+                    .output
+                    .iter()
+                    .any(|l| l.contains("Running without debugging"))
+        });
+        assert!(ran, "Run Without Debugging should launch with noDebug");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+fn pump_ext(cx: &mut App, w: WindowId, mut done: impl FnMut(&App) -> bool) -> bool {
+    for _ in 0..250 {
+        cx.run_pending();
+        cx.draw(w);
+        if done(cx) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    cx.run_pending();
+    cx.draw(w);
+    done(cx)
+}
+
+#[test]
+fn extension_tree_views_and_webview_panel_message_passing() {
+    let dir = temp_dir("ext-views");
+    let file = dir.join("main.py");
+    std::fs::write(&file, "def main():\n    return 1\n").unwrap();
+    let cfg = temp_config("ext-views");
+    let ext_dir = cfg.join("extensions").join("views-demo");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("package.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "name": "views-demo",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "displayName": "Views Demo",
+            "description": "Contributed tree views and webview panel",
+            "main": "./extension.js",
+            "activationEvents": ["onView:demo.explorer", "onView:demo.main", "onCommand:demo.openWebview"],
+            "contributes": {
+                "commands": [
+                    { "command": "demo.treePing", "title": "Tree Ping" },
+                    { "command": "demo.openWebview", "title": "Open Demo Webview" },
+                    { "command": "demo.disposeWebview", "title": "Dispose Demo Webview" }
+                ],
+                "viewsContainers": {
+                    "activitybar": [
+                        { "id": "demo", "title": "Demo", "icon": "icon.svg" }
+                    ]
+                },
+                "views": {
+                    "explorer": [
+                        { "id": "demo.explorer", "name": "Demo Explorer" }
+                    ],
+                    "demo": [
+                        { "id": "demo.main", "name": "Demo Main" },
+                        { "id": "demo.hidden", "name": "Hidden View", "when": "demo.flagEnabled" }
+                    ]
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("icon.svg"),
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 16 16\"><rect x=\"2\" y=\"2\" width=\"12\" height=\"12\" rx=\"3\" fill=\"#4fc1ff\"/></svg>",
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("extension.js"),
+        r#"
+const vscode = require('vscode');
+exports.activate = function (context) {
+  const icon = context.asAbsolutePath('icon.svg');
+  const rootItem = new vscode.TreeItem('Root Folder', vscode.TreeItemCollapsibleState.Collapsed);
+  rootItem.id = 'root-folder';
+  rootItem.description = 'folder';
+  rootItem.tooltip = 'Root tooltip';
+  rootItem.iconPath = icon;
+  const leaf = new vscode.TreeItem('Leaf Command', vscode.TreeItemCollapsibleState.None);
+  leaf.description = 'run';
+  leaf.command = { command: 'demo.treePing', title: 'Tree Ping', arguments: ['leaf-arg'] };
+  const childA = new vscode.TreeItem('Child A', vscode.TreeItemCollapsibleState.None);
+  childA.description = 'from root';
+  const childB = new vscode.TreeItem('Child B', vscode.TreeItemCollapsibleState.None);
+  context.subscriptions.push(vscode.window.registerTreeDataProvider('demo.explorer', {
+    onDidChangeTreeData: new vscode.EventEmitter().event,
+    getTreeItem: (element) => element,
+    getChildren: (element) => {
+      if (!element) return [rootItem, leaf];
+      if (element === rootItem) return [childA, childB];
+      return [];
+    },
+  }));
+  context.subscriptions.push(vscode.window.createTreeView('demo.main', {
+    treeDataProvider: {
+      getTreeItem: (element) => element,
+      getChildren: (element) => element ? [] : [new vscode.TreeItem('Main Root', vscode.TreeItemCollapsibleState.None)],
+    },
+  }));
+  context.subscriptions.push(vscode.commands.registerCommand('demo.treePing', (arg) => {
+    vscode.window.showInformationMessage('tree-ping:' + arg);
+  }));
+  let currentPanel;
+  context.subscriptions.push(vscode.commands.registerCommand('demo.openWebview', () => {
+    const panel = vscode.window.createWebviewPanel('demo.panel', 'Demo Webview', vscode.ViewColumn.One, { enableScripts: true });
+    currentPanel = panel;
+    panel.webview.html = '<html><head><style>h1 { color: red; }</style></head><body><h1>Hello Webview</h1><p id="status">Waiting for click</p><button id="ping-btn" data-message="ping">Ping Extension</button></body></html>';
+    panel.onDidDispose(() => vscode.window.showInformationMessage('webview-disposed'));
+    panel.webview.onDidReceiveMessage((msg) => {
+      vscode.window.showInformationMessage('webview-click:' + msg.type + ':' + msg.data);
+      panel.webview.html = '<h1>Hello Webview</h1><p>Received: ' + msg.data + '</p><button id="ping-btn" data-message="ping">Ping Extension</button>';
+      panel.webview.postMessage({ type: 'pong', data: msg.data });
+    });
+  }));
+  context.subscriptions.push(vscode.commands.registerCommand('demo.disposeWebview', () => {
+    if (currentPanel) currentPanel.dispose();
+  }));
+};
+"#,
+    )
+    .unwrap();
+
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        let ready = pump_ext(cx, w, |cx| {
+            let wb = wb(&h, cx);
+            wb.exthost_ready
+                && wb.ext_views.iter().any(|v| v.id == "demo.explorer")
+                && wb.ext_views.iter().any(|v| v.id == "demo.main")
+                && wb.ext_view_containers.iter().any(|c| c.id == "demo")
+        });
+        assert!(
+            ready,
+            "extension host did not expose contributions (ready={}, views={:?})",
+            wb(&h, cx).exthost_ready,
+            wb(&h, cx).ext_views,
+        );
+        {
+            let wb = wb(&h, cx);
+            let container = wb
+                .ext_view_containers
+                .iter()
+                .find(|c| c.id == "demo")
+                .expect("demo container");
+            assert_eq!(container.title, "Demo");
+            assert!(wb.ext_views.iter().any(|v| v.id == "demo.explorer" && v.container == "explorer"));
+            assert!(wb.ext_views.iter().any(|v| v.id == "demo.main" && v.container == "demo"));
+            assert!(
+                !wb.ext_views.iter().any(|v| v.id == "demo.hidden"),
+                "context-gated views should stay hidden while their when clause is false"
+            );
+        }
+        // Explorer contributed view renders in the sidebar and loads roots lazily.
+        let loaded = pump_ext(cx, w, |cx| {
+            let wb = wb(&h, cx);
+            wb.ext_tree
+                .get("demo.explorer")
+                .is_some_and(|s| s.roots.len() == 2)
+        });
+        cx.draw(w);
+        assert!(loaded, "explorer tree did not load roots");
+        let (root_handle, leaf_handle) = {
+            let wb = wb(&h, cx);
+            let state = wb.ext_tree.get("demo.explorer").unwrap();
+            assert_eq!(state.roots[0].label, "Root Folder");
+            assert_eq!(state.roots[0].description.as_deref(), Some("folder"));
+            assert_eq!(state.roots[0].tooltip.as_deref(), Some("Root tooltip"));
+            assert!(state.roots[0].icon.as_deref().unwrap().ends_with("icon.svg"));
+            assert_eq!(state.roots[0].collapsible_state, 1);
+            assert_eq!(state.roots[1].label, "Leaf Command");
+            assert_eq!(
+                state.roots[1].command.as_ref().unwrap().0,
+                "demo.treePing"
+            );
+            (
+                state.roots[0].handle.clone(),
+                state.roots[1].handle.clone(),
+            )
+        };
+        assert!(cx.element_bounds(w, "ext-view-demo.explorer").is_some());
+        assert!(cx.element_bounds(w, "ext-tree-demo.explorer").is_some());
+        let root_id = format!("ext-tree-item-demo.explorer-{root_handle}");
+        let leaf_id = format!("ext-tree-item-demo.explorer-{leaf_handle}");
+        let root_row = cx.element_bounds(w, &root_id).expect("root tree row");
+        cx.simulate_click(w, root_row.origin.x + 60.0, root_row.origin.y + 10.0);
+        let expanded = pump_ext(cx, w, |cx| {
+            let wb = wb(&h, cx);
+            wb.ext_tree
+                .get("demo.explorer")
+                .and_then(|s| s.children_of("root-folder"))
+                .is_some_and(|children| children.len() == 2)
+        });
+        cx.draw(w);
+        assert!(expanded, "clicking a collapsible node should load children");
+        {
+            let wb = wb(&h, cx);
+            let state = wb.ext_tree.get("demo.explorer").unwrap();
+            assert!(state.expanded.contains("root-folder"));
+            let children = state.children_of("root-folder").unwrap();
+            assert_eq!(children[0].label, "Child A");
+            assert_eq!(children[0].description.as_deref(), Some("from root"));
+            assert_eq!(children[1].label, "Child B");
+        }
+
+        // Clicking a leaf executes its command with serialized arguments.
+        let leaf_row = cx.element_bounds(w, &leaf_id).expect("leaf tree row");
+        cx.simulate_click(w, leaf_row.origin.x + 60.0, leaf_row.origin.y + 10.0);
+        let commanded = pump_ext(cx, w, |cx| {
+            wb(&h, cx)
+                .status_message
+                .as_deref()
+                .is_some_and(|msg| msg.contains("tree-ping:leaf-arg"))
+        });
+        assert!(commanded, "leaf command did not run with args");
+        assert!(cx.element_bounds(w, "activity-ext-demo").is_some());
+
+        // Custom activity-bar container opens its contributed view.
+        let activity = cx.element_bounds(w, "activity-ext-demo").expect("demo activity");
+        cx.simulate_click(w, activity.origin.x + 20.0, activity.origin.y + 20.0);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).sidebar, SidebarView::ExtensionView);
+        assert_eq!(wb(&h, cx).ext_sidebar_container, "demo");
+        let main_loaded = pump_ext(cx, w, |cx| {
+            let wb = wb(&h, cx);
+            wb.ext_tree
+                .get("demo.main")
+                .is_some_and(|s| s.roots.len() == 1 && s.roots[0].label == "Main Root")
+        });
+        cx.draw(w);
+        assert!(main_loaded, "custom container view did not load");
+        assert!(cx.element_bounds(w, "ext-view-demo.main").is_some());
+        let main_handle = wb(&h, cx).ext_tree["demo.main"].roots[0].handle.clone();
+        assert!(cx
+            .element_bounds(w, &format!("ext-tree-item-demo.main-{main_handle}"))
+            .is_some());
+
+        // Open the webview through an extension command.
+        let host = wb(&h, cx).exthost.clone().expect("host");
+        assert!(host.execute_command("demo.openWebview", 77));
+        let opened = pump_ext(cx, w, |cx| {
+            let wb = wb(&h, cx);
+            wb.ext_webviews.len() == 1
+                && wb.ext_webviews.values().any(|p| p.html.contains("Hello Webview"))
+                && wb.active_webview.is_some()
+        });
+        cx.draw(w);
+        assert!(opened, "webview panel did not open");
+        let panel_id = wb(&h, cx).active_webview.clone().unwrap();
+        assert!(cx
+            .element_bounds(w, &format!("tab-webview-{panel_id}"))
+            .is_some());
+        assert!(cx
+            .element_bounds(w, &format!("webview-panel-{panel_id}"))
+            .is_some());
+        assert!(cx
+            .element_bounds(w, &format!("webview-content-{panel_id}"))
+            .is_some());
+        let button_id = format!("webview-button-{panel_id}-0");
+        let button = cx
+            .element_bounds(w, &button_id)
+            .expect("webview button rendered");
+        cx.simulate_click(w, button.origin.x + 20.0, button.origin.y + 10.0);
+        let replied = pump_ext(cx, w, |cx| {
+            let wb = wb(&h, cx);
+            wb.ext_webviews
+                .get(&panel_id)
+                .is_some_and(|p| {
+                    p.html.contains("Received: ping")
+                        && p.sent_messages
+                            .iter()
+                            .any(|m| m["type"] == "click" && m["data"] == "ping")
+                        && p.received_messages
+                            .iter()
+                            .any(|m| m["type"] == "pong" && m["data"] == "ping")
+                })
+        });
+        cx.draw(w);
+        assert!(replied, "webview message round-trip failed");
+        assert!(cx
+            .element_bounds(w, &format!("webview-status-{panel_id}"))
+            .is_some());
+        assert!(wb(&h, cx)
+            .debug
+            .output
+            .iter()
+            .all(|_| true));
+        assert!(wb(&h, cx)
+            .lsp_output
+            .iter()
+            .any(|line| line.contains("[webview ")));
+
+        // Closing the tab notifies the extension's onDidDispose handler.
+        let close = cx
+            .element_bounds(w, &format!("tab-close-webview-{panel_id}"))
+            .expect("webview close button");
+        cx.simulate_click(w, close.origin.x + 8.0, close.origin.y + 8.0);
+        let closed = pump_ext(cx, w, |cx| {
+            let wb = wb(&h, cx);
+            wb.ext_webviews.is_empty()
+                && wb.active_webview.is_none()
+                && wb
+                    .status_message
+                    .as_deref()
+                    .is_some_and(|msg| msg.contains("webview-disposed"))
+        });
+        cx.draw(w);
+        assert!(closed, "closing webview tab should notify extension dispose");
+        assert!(cx.element_bounds(w, &format!("tab-webview-{panel_id}")).is_none());
+
+        // Reopen and let the extension dispose its panel; workbench removes it.
+        assert!(host.execute_command("demo.openWebview", 78));
+        let reopened = pump_ext(cx, w, |cx| wb(&h, cx).ext_webviews.len() == 1);
+        assert!(reopened, "webview did not reopen");
+        assert!(host.execute_command("demo.disposeWebview", 79));
+        let disposed = pump_ext(cx, w, |cx| {
+            let wb = wb(&h, cx);
+            wb.ext_webviews.is_empty() && wb.active_webview.is_none()
+        });
+        cx.draw(w);
+        assert!(disposed, "extension disposal should remove workbench panel");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+fn make_test_vsix(
+    dir: &Path,
+    name: &str,
+    version: &str,
+    display_name: &str,
+    command: &str,
+    message: &str,
+) -> PathBuf {
+    let src = dir.join(format!("src-{name}-{version}"));
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("package.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "name": name,
+            "publisher": "acme",
+            "version": version,
+            "displayName": display_name,
+            "description": "Test VSIX extension",
+            "main": "./extension.js",
+            "activationEvents": [format!("onCommand:{command}")],
+            "contributes": {
+                "commands": [{ "command": command, "title": display_name }]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("extension.js"),
+        format!(
+            "const vscode=require('vscode');\nexports.activate=function(){{vscode.commands.registerCommand({:?},()=>{{vscode.window.showInformationMessage({:?});}});}};\n",
+            command, message
+        ),
+    )
+    .unwrap();
+    let out = dir.join(format!("{name}-{version}.vsix"));
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/make_vsix.py");
+    let status = std::process::Command::new("python3")
+        .arg(&script)
+        .arg(&out)
+        .arg(&src)
+        .status()
+        .expect("run make_vsix.py");
+    assert!(status.success(), "make_vsix.py failed");
+    out
+}
+
+struct MockOpenVsx {
+    child: std::process::Child,
+    base_url: String,
+}
+
+impl MockOpenVsx {
+    fn start(vsix: &Path, version: &str, display_name: &str) -> Self {
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/mock_openvsx.py");
+        let mut child = std::process::Command::new("python3")
+            .arg(&script)
+            .arg(vsix)
+            .arg(version)
+            .arg(display_name)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("start mock Open VSX");
+        let stdout = child.stdout.take().expect("mock server stdout");
+        let mut reader = std::io::BufReader::new(stdout);
+        let mut line = String::new();
+        let _ = std::io::BufRead::read_line(&mut reader, &mut line);
+        let port: u16 = line.trim().parse().expect("mock Open VSX port");
+        Self {
+            child,
+            base_url: format!("http://127.0.0.1:{port}"),
+        }
+    }
+}
+
+impl Drop for MockOpenVsx {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn local_vsix_install_from_input_and_uninstall_ui() {
+    let dir = temp_dir("vsix-install");
+    let file = dir.join("main.py");
+    std::fs::write(&file, "print('hi')\n").unwrap();
+    let cfg = temp_config("vsix-install");
+    let vsix = make_test_vsix(
+        &dir,
+        "localdemo",
+        "1.0.0",
+        "Local VSIX Demo",
+        "acme.localHello",
+        "local-vsix-ok",
+    );
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        let activity = cx.element_bounds(w, "activity-Extensions").expect("extensions activity");
+        cx.simulate_click(w, activity.origin.x + 20.0, activity.origin.y + 20.0);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).sidebar, SidebarView::Extensions);
+        assert!(cx.element_bounds(w, "extensions-search-box").is_some());
+        assert!(cx.element_bounds(w, "ext-install-vsix").is_some());
+
+        // Local VSIX install via the input prompt.
+        let btn = cx.element_bounds(w, "ext-install-vsix").expect("install button");
+        cx.simulate_click(w, btn.origin.x + 20.0, btn.origin.y + 10.0);
+        cx.draw(w);
+        assert!(matches!(
+            &wb(&h, cx).overlay,
+            Overlay::Input(state) if state.purpose == bucode::workbench::InputPurpose::InstallVsix
+        ));
+        type_str(cx, w, &vsix.to_string_lossy());
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let installed = pump_until(cx, w, &h, timeout, |wb| {
+            wb.exthost_ready
+                && wb
+                    .extensions
+                    .iter()
+                    .any(|e| e.id == "acme.localdemo" && e.version == "1.0.0")
+                && wb
+                    .ext_commands
+                    .iter()
+                    .any(|c| c.command == "acme.localHello")
+                && wb
+                    .lsp_output
+                    .iter()
+                    .any(|l| l.contains("Extension installed: acme.localdemo v1.0.0"))
+        });
+        assert!(
+            installed,
+            "local VSIX was not installed: extensions={:?} output={:?} status={:?}",
+            wb(&h, cx).extensions,
+            wb(&h, cx).lsp_output,
+            wb(&h, cx).status_message
+        );
+        let installed_dir = cfg.join("extensions").join("acme.localdemo-1.0.0");
+        assert!(installed_dir.join("package.json").is_file());
+        cx.draw(w);
+        let row_index = wb(&h, cx)
+            .extensions
+            .iter()
+            .position(|e| e.id == "acme.localdemo")
+            .expect("installed row");
+        assert!(cx
+            .element_bounds(w, &format!("ext-row-{row_index}"))
+            .is_some());
+        let gear = cx
+            .element_bounds(w, &format!("ext-manage-{row_index}"))
+            .expect("installed gear");
+        cx.simulate_click(w, gear.origin.x + 8.0, gear.origin.y + 8.0);
+        cx.draw(w);
+        let uninstall = cx
+            .element_bounds(w, &format!("ext-menu-uninstall-{row_index}"))
+            .expect("uninstall menu item");
+        cx.simulate_click(w, uninstall.origin.x + 20.0, uninstall.origin.y + 8.0);
+        cx.draw(w);
+        let removed = pump_until(cx, w, &h, timeout, |wb| {
+            wb.exthost_ready
+                && !wb.extensions.iter().any(|e| e.id == "acme.localdemo")
+                && wb
+                    .lsp_output
+                    .iter()
+                    .any(|l| l.contains("Extension uninstalled: acme.localdemo"))
+        });
+        assert!(removed, "uninstall did not reload the extension host");
+        assert!(!installed_dir.exists());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn marketplace_search_update_and_uninstall_ui() {
+    let dir = temp_dir("market-install");
+    let file = dir.join("main.py");
+    std::fs::write(&file, "print('hi')\n").unwrap();
+    let cfg = temp_config("market-install");
+    // Preinstall v1 so the marketplace result exercises the Update path.
+    let vsix_v1 = make_test_vsix(
+        &dir,
+        "market",
+        "1.0.0",
+        "Marketplace Demo",
+        "acme.marketHello",
+        "market-v1",
+    );
+    let installed_v1 =
+        bucode::services::vsix::install_vsix(&vsix_v1, &cfg.join("extensions")).unwrap();
+    assert_eq!(installed_v1.id, "acme.market");
+    let vsix_v2 = make_test_vsix(
+        &dir,
+        "market",
+        "2.0.0",
+        "Marketplace Demo",
+        "acme.marketHello",
+        "market-v2",
+    );
+    let server = MockOpenVsx::start(&vsix_v2, "2.0.0", "Marketplace Demo");
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            wb.marketplace_base_url = server.base_url.clone();
+        })
+        .unwrap();
+        let ready = pump_until(cx, w, &h, timeout, |wb| {
+            wb.exthost_ready
+                && wb
+                    .extensions
+                    .iter()
+                    .any(|e| e.id == "acme.market" && e.version == "1.0.0")
+        });
+        assert!(ready, "preinstalled v1 extension did not load");
+        let activity = cx.element_bounds(w, "activity-Extensions").expect("extensions activity");
+        cx.simulate_click(w, activity.origin.x + 20.0, activity.origin.y + 20.0);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).focus, bucode::workbench::FocusArea::ExtensionsSearch);
+        type_str(cx, w, "market");
+        let searched = pump_until(cx, w, &h, timeout, |wb| {
+            !wb.ext_marketplace_loading
+                && wb.ext_marketplace_error.is_none()
+                && wb.ext_marketplace_results.len() == 1
+                && wb.ext_marketplace_results[0].id() == "acme.market"
+                && wb.ext_marketplace_results[0].version == "2.0.0"
+        });
+        cx.draw(w);
+        assert!(
+            searched,
+            "marketplace search failed: results={:?} error={:?} query={:?}",
+            wb(&h, cx).ext_marketplace_results,
+            wb(&h, cx).ext_marketplace_error,
+            wb(&h, cx).ext_search_query
+        );
+        assert!(cx.element_bounds(w, "ext-market-row-0").is_some());
+        assert!(cx.element_bounds(w, "ext-marketplace-header").is_some());
+        let update = cx
+            .element_bounds(w, "ext-market-install-0")
+            .expect("install/update button");
+        cx.simulate_click(w, update.origin.x + 12.0, update.origin.y + 8.0);
+        cx.draw(w);
+        let updated = pump_until(cx, w, &h, timeout, |wb| {
+            wb.exthost_ready
+                && wb.ext_pending_installs.is_empty()
+                && wb
+                    .extensions
+                    .iter()
+                    .any(|e| e.id == "acme.market" && e.version == "2.0.0")
+                && wb
+                    .ext_commands
+                    .iter()
+                    .any(|c| c.command == "acme.marketHello")
+                && wb
+                    .lsp_output
+                    .iter()
+                    .any(|l| l.contains("Extension installed: acme.market v2.0.0"))
+        });
+        assert!(
+            updated,
+            "marketplace update failed: extensions={:?} pending={:?} status={:?} output={:?}",
+            wb(&h, cx).extensions,
+            wb(&h, cx).ext_pending_installs,
+            wb(&h, cx).status_message,
+            wb(&h, cx).lsp_output
+        );
+        let extensions_dir = cfg.join("extensions");
+        assert!(extensions_dir.join("acme.market-2.0.0/package.json").is_file());
+        assert!(
+            !extensions_dir.join("acme.market-1.0.0").exists(),
+            "old version folder should be replaced"
+        );
+
+        // Clear the search and uninstall the updated extension via the gear menu.
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        assert!(wb(&h, cx).ext_search_query.is_empty());
+        assert!(wb(&h, cx).ext_marketplace_results.is_empty());
+        let row_index = wb(&h, cx)
+            .extensions
+            .iter()
+            .position(|e| e.id == "acme.market")
+            .expect("updated installed row");
+        assert!(cx
+            .element_bounds(w, &format!("ext-row-{row_index}"))
+            .is_some());
+        let gear = cx
+            .element_bounds(w, &format!("ext-manage-{row_index}"))
+            .expect("updated gear");
+        cx.simulate_click(w, gear.origin.x + 8.0, gear.origin.y + 8.0);
+        cx.draw(w);
+        let uninstall = cx
+            .element_bounds(w, &format!("ext-menu-uninstall-{row_index}"))
+            .expect("uninstall updated extension");
+        cx.simulate_click(w, uninstall.origin.x + 20.0, uninstall.origin.y + 8.0);
+        cx.draw(w);
+        let removed = pump_until(cx, w, &h, timeout, |wb| {
+            wb.exthost_ready
+                && !wb.extensions.iter().any(|e| e.id == "acme.market")
+                && wb
+                    .lsp_output
+                    .iter()
+                    .any(|l| l.contains("Extension uninstalled: acme.market"))
+        });
+        assert!(removed, "marketplace uninstall did not finish");
+        assert!(!extensions_dir.join("acme.market-2.0.0").exists());
+    });
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}

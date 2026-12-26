@@ -66,6 +66,20 @@ function standaloneBridge() {
     getCommands() {
       return [];
     },
+    registerTreeDataProvider() {
+      return true;
+    },
+    unregisterTreeDataProvider() {},
+    createWebviewPanel() {
+      return 'webview-0';
+    },
+    registerWebviewPanel() {},
+    updateWebview() {},
+    postWebviewMessage() {
+      return true;
+    },
+    revealWebview() {},
+    disposeWebview() {},
   };
 }
 
@@ -371,6 +385,25 @@ class MarkdownString {
   appendCodeblock(code, language) {
     this.value += `\n\`\`\`${language || ''}\n${code || ''}\n\`\`\`\n`;
     return this;
+  }
+}
+
+class TreeItem {
+  constructor(label, collapsibleState) {
+    if (label && typeof label === 'object' && typeof label.label === 'string') {
+      this.label = label;
+    } else {
+      this.label = label === undefined || label === null ? '' : String(label);
+    }
+    this.collapsibleState =
+      typeof collapsibleState === 'number' ? collapsibleState : TreeItemCollapsibleState.None;
+    this.id = undefined;
+    this.iconPath = undefined;
+    this.description = undefined;
+    this.resourceUri = undefined;
+    this.tooltip = undefined;
+    this.command = undefined;
+    this.contextValue = undefined;
   }
 }
 
@@ -1087,6 +1120,141 @@ const commands = {
   },
 };
 
+function treeIconToString(iconPath) {
+  if (iconPath === undefined || iconPath === null) return undefined;
+  if (typeof iconPath === 'string') return iconPath;
+  if (typeof iconPath.fsPath === 'string') return iconPath.fsPath;
+  if (typeof iconPath.path === 'string') return iconPath.path;
+  if (iconPath.dark) {
+    const dark = treeIconToString(iconPath.dark);
+    if (dark) return dark;
+  }
+  if (iconPath.light) return treeIconToString(iconPath.light);
+  return undefined;
+}
+
+function registerTreeDataProvider(viewId, provider) {
+  if (!provider || typeof provider !== 'object') {
+    throw new Error('registerTreeDataProvider requires a provider object');
+  }
+  const token = {};
+  const id = String(viewId);
+  bridge.registerTreeDataProvider(id, provider, token);
+  return new Disposable(() => bridge.unregisterTreeDataProvider(id, token));
+}
+
+function createTreeView(viewId, options) {
+  const provider = options && options.treeDataProvider ? options.treeDataProvider : options;
+  if (!provider || typeof provider !== 'object') {
+    throw new Error('createTreeView requires a treeDataProvider');
+  }
+  const token = {};
+  const id = String(viewId);
+  bridge.registerTreeDataProvider(id, provider, token);
+  const selectionEmitter = new EventEmitter();
+  const expandEmitter = new EventEmitter();
+  const collapseEmitter = new EventEmitter();
+  const visibilityEmitter = new EventEmitter();
+  return {
+    get visible() {
+      return true;
+    },
+    get selection() {
+      return [];
+    },
+    set selection(_value) {},
+    onDidChangeSelection: selectionEmitter.event,
+    onDidExpandElement: expandEmitter.event,
+    onDidCollapseElement: collapseEmitter.event,
+    onDidChangeVisibility: visibilityEmitter.event,
+    reveal(_element, _options) {
+      return Promise.resolve();
+    },
+    dispose() {
+      selectionEmitter.dispose();
+      expandEmitter.dispose();
+      collapseEmitter.dispose();
+      visibilityEmitter.dispose();
+      bridge.unregisterTreeDataProvider(id, token);
+    },
+  };
+}
+
+function createWebviewPanelApi(viewType, title, showOptions, options) {
+  const panelId = String(bridge.createWebviewPanel(String(viewType), String(title), showOptions || {}));
+  const receiveEmitter = new EventEmitter();
+  const disposeEmitter = new EventEmitter();
+  const viewStateEmitter = new EventEmitter();
+  let html = '';
+  let disposed = false;
+  const webview = {
+    options: options || {},
+    cspSource: 'bucode-webview:',
+    get html() {
+      return html;
+    },
+    set html(value) {
+      html = value === undefined || value === null ? '' : String(value);
+      if (!disposed) bridge.updateWebview(panelId, html);
+    },
+    postMessage(message) {
+      if (disposed) return Promise.resolve(false);
+      return Promise.resolve(bridge.postWebviewMessage(panelId, message));
+    },
+    asWebviewUri(uri) {
+      return uri;
+    },
+    onDidReceiveMessage: receiveEmitter.event,
+  };
+  const panel = {
+    viewType: String(viewType),
+    title: String(title),
+    viewColumn:
+      showOptions && typeof showOptions.viewColumn === 'number' ? showOptions.viewColumn : ViewColumn.One,
+    active: true,
+    visible: true,
+    webview,
+    onDidDispose: disposeEmitter.event,
+    onDidChangeViewState: viewStateEmitter.event,
+    reveal() {
+      if (!disposed) bridge.revealWebview(panelId);
+    },
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      try {
+        disposeEmitter.fire();
+      } catch (_err) {
+        // ignore listener failures during disposal
+      }
+      bridge.disposeWebview(panelId);
+    },
+  };
+  bridge.registerWebviewPanel(panelId, {
+    fireMessage(message) {
+      try {
+        receiveEmitter.fire(message);
+      } catch (err) {
+        bridge.log(`webview message listener failed: ${err && err.stack ? err.stack : err}`);
+      }
+    },
+    fireDispose() {
+      if (disposed) return;
+      disposed = true;
+      try {
+        disposeEmitter.fire();
+      } catch (_err) {
+        // ignore
+      }
+    },
+  });
+  disposeEmitter.event(() => {
+    receiveEmitter.dispose();
+    viewStateEmitter.dispose();
+  });
+  return panel;
+}
+
 const window = {
   get activeTextEditor() {
     return activeEditor();
@@ -1163,20 +1331,14 @@ const window = {
   registerCustomEditorProvider(_viewType, _provider, _options) {
     return noopDisposable();
   },
-  registerTreeDataProvider(_viewId, _provider) {
-    return noopDisposable();
+  registerTreeDataProvider(viewId, provider) {
+    return registerTreeDataProvider(viewId, provider);
   },
-  createTreeView(_viewId, _options) {
-    return {
-      visible: true,
-      selection: undefined,
-      onDidChangeSelection: new EventEmitter().event,
-      onDidExpandElement: new EventEmitter().event,
-      onDidCollapseElement: new EventEmitter().event,
-      onDidChangeVisibility: new EventEmitter().event,
-      reveal() {},
-      dispose() {},
-    };
+  createTreeView(viewId, options) {
+    return createTreeView(viewId, options);
+  },
+  createWebviewPanel(viewType, title, showOptions, options) {
+    return createWebviewPanelApi(viewType, title, showOptions, options);
   },
   createTerminal(_options) {
     return {
@@ -1653,6 +1815,7 @@ const TextDocumentSaveReason = { Manual: 1, AfterDelay: 2, FocusOut: 3 };
 const UIKind = { Desktop: 1, Web: 2 };
 const ColorThemeKind = { Light: 1, Dark: 2, HighContrast: 3 };
 const QuickPickItemKind = { Separator: -1, Default: 0 };
+const TreeItemCollapsibleState = { None: 0, Collapsed: 1, Expanded: 2 };
 
 // ---------------------------------------------------------------------------
 // Module exports
@@ -1680,6 +1843,8 @@ const api = {
   TextEditor,
   TextEditorEdit,
   MarkdownString,
+  TreeItem,
+  TreeItemCollapsibleState,
   Diagnostic,
   CancellationError,
   CancellationTokenSource,

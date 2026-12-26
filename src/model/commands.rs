@@ -8,7 +8,9 @@ pub enum CommandGroup {
     Selection,
     View,
     Go,
+    Run,
     Terminal,
+    Extensions,
     Preferences,
     Help,
 }
@@ -30,7 +32,9 @@ impl Command {
             CommandGroup::Selection => "Selection",
             CommandGroup::View => "View",
             CommandGroup::Go => "Go",
+            CommandGroup::Run => "Run",
             CommandGroup::Terminal => "Terminal",
+            CommandGroup::Extensions => "Extensions",
             CommandGroup::Preferences => "Preferences",
             CommandGroup::Help => "Help",
         };
@@ -86,6 +90,18 @@ pub const COMMANDS: &[Command] = &[
         title: "Previous Editor",
         group: CommandGroup::View,
         keybinding: Some("Ctrl+Shift+Tab"),
+    },
+    Command {
+        id: "view.split_editor",
+        title: "Split Editor Right",
+        group: CommandGroup::View,
+        keybinding: Some("Ctrl+\\"),
+    },
+    Command {
+        id: "view.close_editor_group",
+        title: "Close Editor Group",
+        group: CommandGroup::View,
+        keybinding: Some("Ctrl+K W"),
     },
     Command {
         id: "edit.undo",
@@ -268,6 +284,66 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("End"),
     },
     Command {
+        id: "run.start",
+        title: "Start Debugging",
+        group: CommandGroup::Run,
+        keybinding: Some("F5"),
+    },
+    Command {
+        id: "run.run_without_debugging",
+        title: "Run Without Debugging",
+        group: CommandGroup::Run,
+        keybinding: Some("Ctrl+F5"),
+    },
+    Command {
+        id: "run.stop",
+        title: "Stop",
+        group: CommandGroup::Run,
+        keybinding: Some("Shift+F5"),
+    },
+    Command {
+        id: "run.restart",
+        title: "Restart Debugging",
+        group: CommandGroup::Run,
+        keybinding: Some("Ctrl+Shift+F5"),
+    },
+    Command {
+        id: "debug.toggle_breakpoint",
+        title: "Toggle Breakpoint",
+        group: CommandGroup::Run,
+        keybinding: Some("F9"),
+    },
+    Command {
+        id: "debug.step_over",
+        title: "Step Over",
+        group: CommandGroup::Run,
+        keybinding: Some("F10"),
+    },
+    Command {
+        id: "debug.step_into",
+        title: "Step Into",
+        group: CommandGroup::Run,
+        keybinding: Some("F11"),
+    },
+    Command {
+        id: "debug.step_out",
+        title: "Step Out",
+        group: CommandGroup::Run,
+        keybinding: Some("Shift+F11"),
+    },
+    Command {
+        id: "debug.pause",
+        title: "Pause",
+        group: CommandGroup::Run,
+        keybinding: Some("F6"),
+    },
+    Command {
+        id: "extensions.install_vsix",
+        title: "Install from VSIX...",
+        group: CommandGroup::Extensions,
+        keybinding: None,
+    },
+    Command {
         id: "preferences.open_settings",
         title: "Open Settings (JSON)",
         group: CommandGroup::Preferences,
@@ -318,6 +394,12 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "view.output",
         title: "Show Output",
+        group: CommandGroup::View,
+        keybinding: None,
+    },
+    Command {
+        id: "view.debug_console",
+        title: "Show Debug Console",
         group: CommandGroup::View,
         keybinding: None,
     },

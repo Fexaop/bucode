@@ -186,6 +186,14 @@ pub fn slugify(label: &str) -> String {
 const BASE_DARK: &[(&str, &str)] = &[
     ("bg", "#1f1f1f"),
     ("bg-alt", "#181818"),
+    ("titlebar-bg", "#181818"),
+    ("activity-bg", "#181818"),
+    ("sidebar-bg", "#181818"),
+    ("statusbar-bg", "#181818"),
+    ("tabbar-bg", "#181818"),
+    ("tab-active-bg", "#1f1f1f"),
+    ("panel-bg", "#1f1f1f"),
+    ("panel-header-bg", "#181818"),
     ("border", "#2b2b2b"),
     ("fg", "#cccccc"),
     ("fg-dim", "#9d9d9d"),
@@ -247,6 +255,14 @@ const BASE_DARK: &[(&str, &str)] = &[
 const BASE_LIGHT: &[(&str, &str)] = &[
     ("bg", "#ffffff"),
     ("bg-alt", "#f3f3f3"),
+    ("titlebar-bg", "#f3f3f3"),
+    ("activity-bg", "#f3f3f3"),
+    ("sidebar-bg", "#f3f3f3"),
+    ("statusbar-bg", "#f3f3f3"),
+    ("tabbar-bg", "#f3f3f3"),
+    ("tab-active-bg", "#ffffff"),
+    ("panel-bg", "#ffffff"),
+    ("panel-header-bg", "#f3f3f3"),
     ("border", "#e5e5e5"),
     ("fg", "#3b3b3b"),
     ("fg-dim", "#6f6f6f"),
@@ -308,6 +324,14 @@ const BASE_LIGHT: &[(&str, &str)] = &[
 const BASE_HC: &[(&str, &str)] = &[
     ("bg", "#000000"),
     ("bg-alt", "#000000"),
+    ("titlebar-bg", "#000000"),
+    ("activity-bg", "#000000"),
+    ("sidebar-bg", "#000000"),
+    ("statusbar-bg", "#000000"),
+    ("tabbar-bg", "#000000"),
+    ("tab-active-bg", "#000000"),
+    ("panel-bg", "#000000"),
+    ("panel-header-bg", "#000000"),
     ("border", "#6fc3df"),
     ("fg", "#ffffff"),
     ("fg-dim", "#d4d4d4"),
@@ -378,6 +402,23 @@ fn theme_with_overrides(
     let mut vars = base_vars(kind);
     for (k, v) in overrides {
         vars.insert((*k).to_string(), (*v).to_string());
+    }
+    let explicit = |key: &str| overrides.iter().any(|(k, _)| *k == key);
+    let bg = vars.get("bg").cloned().unwrap_or_else(|| "#1f1f1f".into());
+    let alt = vars.get("bg-alt").cloned().unwrap_or_else(|| "#181818".into());
+    for key in ["titlebar-bg", "activity-bg", "sidebar-bg", "statusbar-bg", "tabbar-bg"] {
+        if !explicit(key) {
+            vars.insert(key.to_string(), alt.clone());
+        }
+    }
+    if !explicit("tab-active-bg") {
+        vars.insert("tab-active-bg".to_string(), bg.clone());
+    }
+    if !explicit("panel-bg") {
+        vars.insert("panel-bg".to_string(), bg);
+    }
+    if !explicit("panel-header-bg") {
+        vars.insert("panel-header-bg".to_string(), alt);
     }
     ColorTheme {
         id: id.to_string(),
@@ -518,6 +559,14 @@ const NORD: &[(&str, &str)] = &[
 const ONE_DARK: &[(&str, &str)] = &[
     ("bg", "#282c34"),
     ("bg-alt", "#21252b"),
+    ("titlebar-bg", "#282c34"),
+    ("activity-bg", "#282c34"),
+    ("sidebar-bg", "#21252b"),
+    ("statusbar-bg", "#21252b"),
+    ("tabbar-bg", "#21252b"),
+    ("tab-active-bg", "#282c34"),
+    ("panel-bg", "#282c34"),
+    ("panel-header-bg", "#282c34"),
     ("border", "#3e4451"),
     ("fg", "#abb2bf"),
     ("fg-dim", "#5c6370"),
@@ -713,12 +762,14 @@ fn luminance(value: &str) -> Option<f32> {
 
 fn vscode_color_var(key: &str) -> Option<&'static str> {
     Some(match key {
-        "editor.background" | "panel.background" | "terminal.background" => "bg",
-        "sideBar.background"
-        | "activityBar.background"
-        | "titleBar.activeBackground"
-        | "statusBar.background"
-        | "tab.activeBackground" => "bg-alt",
+        "editor.background" => "bg",
+        "panel.background" | "terminal.background" => "panel-bg",
+        "sideBar.background" => "sidebar-bg",
+        "activityBar.background" => "activity-bg",
+        "titleBar.activeBackground" => "titlebar-bg",
+        "statusBar.background" => "statusbar-bg",
+        "tab.activeBackground" => "tab-active-bg",
+        "tab.inactiveBackground" | "editorGroupHeader.tabsBackground" => "tabbar-bg",
         "editor.foreground" | "sideBar.foreground" | "foreground" => "fg",
         "descriptionForeground" | "editorLineNumber.foreground" => "line-number",
         "editorLineNumber.activeForeground" => "fg",
@@ -954,13 +1005,22 @@ pub fn parse_color_theme_json(
         }
     }
     let mut vars = base_vars(kind);
+    let mut seen = std::collections::BTreeSet::new();
     if let Some(colors) = value.get("colors").and_then(Value::as_object) {
         for (key, raw) in colors {
             let Some(color) = raw.as_str() else {
                 continue;
             };
+            seen.insert(key.as_str());
             if let Some(var) = vscode_color_var(key) {
                 vars.insert(var.to_string(), color.to_string());
+            }
+            if key == "sideBar.background" {
+                vars.insert("sidebar-bg".to_string(), color.to_string());
+                vars.insert("bg-alt".to_string(), color.to_string());
+            }
+            if key == "activityBar.background" {
+                vars.insert("activity-bg".to_string(), color.to_string());
             }
             if key == "editor.foreground" {
                 vars.insert("tk-plain".to_string(), color.to_string());
@@ -968,6 +1028,26 @@ pub fn parse_color_theme_json(
             if key == "button.background" {
                 vars.insert("accent".to_string(), color.to_string());
             }
+            if key == "editor.background" && !colors.contains_key("panel.background") {
+                vars.insert("panel-bg".to_string(), color.to_string());
+            }
+        }
+        let editor_bg = vars.get("bg").cloned().unwrap_or_else(|| "#1f1f1f".into());
+        let side_bg = vars.get("sidebar-bg").cloned().unwrap_or_else(|| editor_bg.clone());
+        if !seen.contains("titleBar.activeBackground") {
+            vars.insert("titlebar-bg".to_string(), side_bg.clone());
+        }
+        if !seen.contains("activityBar.background") {
+            vars.insert("activity-bg".to_string(), side_bg.clone());
+        }
+        if !seen.contains("statusBar.background") {
+            vars.insert("statusbar-bg".to_string(), side_bg.clone());
+        }
+        if !seen.contains("tab.inactiveBackground") && !seen.contains("editorGroupHeader.tabsBackground") {
+            vars.insert("tabbar-bg".to_string(), side_bg);
+        }
+        if !seen.contains("tab.activeBackground") {
+            vars.insert("tab-active-bg".to_string(), editor_bg);
         }
     }
     // Color theme tokenColors may be an inline array or a path to a JSON file.

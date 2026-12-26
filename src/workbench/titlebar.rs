@@ -9,14 +9,14 @@ use crate::model::commands::{COMMANDS, CommandGroup};
 use super::{PaletteMode, Workbench};
 
 const MENUS: &[(CommandGroup, &str, f32)] = &[
-    (CommandGroup::File, "File", 35.0),
-    (CommandGroup::Edit, "Edit", 74.0),
-    (CommandGroup::Selection, "Selection", 110.0),
-    (CommandGroup::View, "View", 179.0),
-    (CommandGroup::Go, "Go", 219.0),
-    (CommandGroup::Preferences, "Preferences", 249.0),
-    (CommandGroup::Terminal, "Terminal", 355.0),
-    (CommandGroup::Help, "Help", 420.0),
+    (CommandGroup::File, "File", 38.0),
+    (CommandGroup::Edit, "Edit", 78.0),
+    (CommandGroup::Selection, "Selection", 116.0),
+    (CommandGroup::View, "View", 188.0),
+    (CommandGroup::Go, "Go", 229.0),
+    (CommandGroup::Run, "Run", 263.0),
+    (CommandGroup::Terminal, "Terminal", 302.0),
+    (CommandGroup::Help, "Help", 368.0),
 ];
 
 impl Workbench {
@@ -50,7 +50,13 @@ impl Workbench {
             );
         }
 
-        let title = self.title_text();
+        let center_text = if !self.workspace.root_name.is_empty() {
+            self.workspace.root_name.clone()
+        } else if let Some(idx) = self.active {
+            self.doc_display_name(idx)
+        } else {
+            "bucode".to_string()
+        };
         let center = div()
             .id("title-center")
             .class("title-center")
@@ -61,10 +67,43 @@ impl Workbench {
                     cx.notify();
                 }),
             )
-            .child(title);
+            .child(
+                div()
+                    .id("title-back")
+                    .class("title-nav-btn")
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child("←"),
+            )
+            .child(
+                div()
+                    .id("title-forward")
+                    .class("title-nav-btn")
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child("→"),
+            )
+            .child(div().class("title-search").child("⌕"))
+            .child(span().class("title-center-text").child(center_text));
 
         let controls = div()
             .class("window-controls")
+            .child(
+                div()
+                    .id("title-update")
+                    .class("title-update-btn")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.status_message = Some("bucode is up to date".to_string());
+                        cx.notify();
+                    }))
+                    .child("Update"),
+            )
+            .child(
+                div()
+                    .class("title-layout-actions")
+                    .child(div().class("title-layout-btn").child("◫"))
+                    .child(div().class("title-layout-btn").child("▯"))
+                    .child(div().class("title-layout-btn").child("▤")),
+            )
             .child(
                 div()
                     .id("win-min")
@@ -93,7 +132,12 @@ impl Workbench {
             .child(
                 div()
                     .class("app-icon")
-                    .child(div().class("logo").child("b")),
+                    .child(
+                        img()
+                            .src("assets/icons/logo.svg")
+                            .css("width", "20px")
+                            .css("height", "20px"),
+                    ),
             )
             .child(menubar)
             .child(center)
@@ -123,7 +167,7 @@ impl Workbench {
             .iter()
             .find(|(g, _, _)| *g == group)
             .map(|(_, _, x)| *x)
-            .unwrap_or(35.0);
+            .unwrap_or(38.0);
         let scrim = div().class("menu-scrim").on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, _, _, cx| {

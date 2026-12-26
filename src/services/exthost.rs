@@ -155,6 +155,12 @@ pub struct ExtensionInfo {
     /// `contributes.iconThemes` entries (resolved to absolute file paths).
     #[serde(default)]
     pub icon_themes: Vec<IconThemeContribution>,
+    /// `contributes.viewsContainers.activitybar` entries.
+    #[serde(default)]
+    pub view_containers: Vec<ViewContainerContribution>,
+    /// `contributes.views` entries (tree/webview views in any container).
+    #[serde(default)]
+    pub views: Vec<ViewContribution>,
     /// Whether the extension is enabled (false when disabled globally or in
     /// this workspace). Disabled extensions are listed but never activated.
     #[serde(default = "default_enabled")]
@@ -194,6 +200,48 @@ pub struct IconThemeContribution {
     pub path: PathBuf,
     #[serde(default)]
     pub extension: Option<String>,
+}
+
+/// One activity-bar view container declared in
+/// `contributes.viewsContainers.activitybar`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewContainerContribution {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub icon: Option<PathBuf>,
+    #[serde(default)]
+    pub when: Option<String>,
+    #[serde(default)]
+    pub extension: Option<String>,
+}
+
+/// One contributed view (`contributes.views.<container>`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewContribution {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub container: String,
+    /// View kind (`tree` or `webview`). `type` is the manifest key.
+    #[serde(rename = "type", default = "default_view_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub icon: Option<PathBuf>,
+    #[serde(default)]
+    pub when: Option<String>,
+    #[serde(default)]
+    pub extension: Option<String>,
+}
+
+fn default_view_kind() -> String {
+    "tree".to_string()
 }
 
 /// One command declared in an extension's `contributes.commands`.
@@ -294,6 +342,44 @@ pub struct ExtDiagnostic {
     pub code: Option<String>,
 }
 
+/// One serialized node returned by a `TreeDataProvider`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtTreeItem {
+    #[serde(default)]
+    pub handle: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub tooltip: Option<String>,
+    #[serde(default)]
+    pub icon: Option<String>,
+    /// 0 = none, 1 = collapsed, 2 = expanded.
+    #[serde(default)]
+    pub collapsible_state: u8,
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub context_value: Option<String>,
+    #[serde(default)]
+    pub command: Option<ExtTreeCommand>,
+    #[serde(default)]
+    pub resource_uri: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtTreeCommand {
+    #[serde(default)]
+    pub command: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub arguments: Vec<Value>,
+}
+
 /// Messages sent from Rust to the Bun extension host.
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "type")]
@@ -329,6 +415,25 @@ pub enum ExtHostMessage {
     UpdateSettings { settings: Value },
     #[serde(rename = "ackEdit")]
     AckEdit { id: i64, ok: bool },
+    #[serde(rename = "getTreeChildren")]
+    GetTreeChildren {
+        id: i64,
+        #[serde(rename = "viewId")]
+        view_id: String,
+        #[serde(default)]
+        parent: Option<String>,
+    },
+    #[serde(rename = "webviewMessage")]
+    WebviewMessage {
+        #[serde(rename = "panelId")]
+        panel_id: String,
+        message: Value,
+    },
+    #[serde(rename = "disposeWebview")]
+    DisposeWebview {
+        #[serde(rename = "panelId")]
+        panel_id: String,
+    },
     #[serde(rename = "shutdown")]
     Shutdown,
 }
@@ -386,6 +491,32 @@ pub enum ExtHostEvent {
     },
     /// The extension asked to open a document (`vscode.open`, `vscode.openWith`).
     OpenDocument { path: PathBuf },
+    /// A `TreeDataProvider` registered for a contributed view.
+    TreeProvider { view_id: String },
+    /// Tree data changed and the view should reload its roots.
+    TreeRefresh { view_id: String },
+    /// Reply to `GetTreeChildren`.
+    TreeChildren {
+        request_id: i64,
+        view_id: String,
+        parent: Option<String>,
+        items: Vec<ExtTreeItem>,
+        error: Option<String>,
+    },
+    /// A `window.createWebviewPanel` call.
+    WebviewCreated {
+        panel_id: String,
+        view_type: String,
+        title: String,
+    },
+    /// `webview.html = ...` update.
+    WebviewUpdate { panel_id: String, html: String },
+    /// `webview.postMessage(...)` delivered to the workbench.
+    WebviewPostMessage { panel_id: String, message: Value },
+    /// `panel.reveal(...)`.
+    WebviewReveal { panel_id: String },
+    /// Extension disposed its panel via `panel.dispose()`.
+    WebviewDispose { panel_id: String },
     /// The Bun process exited (stdout closed and the child was reaped).
     Exited { code: Option<i32> },
 }
@@ -737,6 +868,35 @@ impl ExtensionHost {
         })
     }
 
+    /// Ask a contributed `TreeDataProvider` for its root or child items.
+    pub fn request_tree_children(
+        &self,
+        view_id: &str,
+        parent: Option<&str>,
+        request_id: i64,
+    ) -> bool {
+        self.send(ExtHostMessage::GetTreeChildren {
+            id: request_id,
+            view_id: view_id.to_string(),
+            parent: parent.map(str::to_string),
+        })
+    }
+
+    /// Deliver a webview UI message to the extension's `onDidReceiveMessage`.
+    pub fn webview_message(&self, panel_id: &str, message: Value) -> bool {
+        self.send(ExtHostMessage::WebviewMessage {
+            panel_id: panel_id.to_string(),
+            message,
+        })
+    }
+
+    /// Tell the extension that the user closed a webview panel.
+    pub fn dispose_webview(&self, panel_id: &str) -> bool {
+        self.send(ExtHostMessage::DisposeWebview {
+            panel_id: panel_id.to_string(),
+        })
+    }
+
     /// OS process id of the Bun host, if it was spawned.
     pub fn pid(&self) -> Option<u32> {
         self.inner.pid
@@ -1069,6 +1229,75 @@ struct RawOpenDocument {
     path: PathBuf,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawViewEvent {
+    #[serde(default)]
+    view_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawTreeChildren {
+    #[serde(default)]
+    request_id: i64,
+    #[serde(default)]
+    view_id: String,
+    #[serde(default)]
+    parent: Option<String>,
+    #[serde(default)]
+    items: Vec<ExtTreeItem>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawTreeError {
+    #[serde(default)]
+    request_id: i64,
+    #[serde(default)]
+    view_id: String,
+    #[serde(default)]
+    error: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawWebviewCreated {
+    #[serde(default)]
+    panel_id: String,
+    #[serde(default)]
+    view_type: String,
+    #[serde(default)]
+    title: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawWebviewUpdate {
+    #[serde(default)]
+    panel_id: String,
+    #[serde(default)]
+    html: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawWebviewPostMessage {
+    #[serde(default)]
+    panel_id: String,
+    #[serde(default)]
+    message: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawWebviewPanel {
+    #[serde(default)]
+    panel_id: String,
+}
+
 fn default_output_channel() -> String {
     "Extension Host".to_string()
 }
@@ -1160,6 +1389,81 @@ fn parse_event(value: Value) -> Result<Option<ExtHostEvent>, String> {
             let raw: RawOpenDocument =
                 serde_json::from_value(value).map_err(|e| format!("bad openDocument event: {e}"))?;
             ExtHostEvent::OpenDocument { path: raw.path }
+        }
+        "treeProvider" => {
+            let raw: RawViewEvent =
+                serde_json::from_value(value).map_err(|e| format!("bad treeProvider event: {e}"))?;
+            ExtHostEvent::TreeProvider {
+                view_id: raw.view_id,
+            }
+        }
+        "treeRefresh" => {
+            let raw: RawViewEvent =
+                serde_json::from_value(value).map_err(|e| format!("bad treeRefresh event: {e}"))?;
+            ExtHostEvent::TreeRefresh {
+                view_id: raw.view_id,
+            }
+        }
+        "treeChildren" => {
+            let raw: RawTreeChildren =
+                serde_json::from_value(value).map_err(|e| format!("bad treeChildren event: {e}"))?;
+            ExtHostEvent::TreeChildren {
+                request_id: raw.request_id,
+                view_id: raw.view_id,
+                parent: raw.parent,
+                items: raw.items,
+                error: raw.error,
+            }
+        }
+        "treeError" => {
+            let raw: RawTreeError =
+                serde_json::from_value(value).map_err(|e| format!("bad treeError event: {e}"))?;
+            ExtHostEvent::TreeChildren {
+                request_id: raw.request_id,
+                view_id: raw.view_id,
+                parent: None,
+                items: Vec::new(),
+                error: Some(raw.error),
+            }
+        }
+        "webviewCreated" => {
+            let raw: RawWebviewCreated = serde_json::from_value(value)
+                .map_err(|e| format!("bad webviewCreated event: {e}"))?;
+            ExtHostEvent::WebviewCreated {
+                panel_id: raw.panel_id,
+                view_type: raw.view_type,
+                title: raw.title,
+            }
+        }
+        "webviewUpdate" => {
+            let raw: RawWebviewUpdate = serde_json::from_value(value)
+                .map_err(|e| format!("bad webviewUpdate event: {e}"))?;
+            ExtHostEvent::WebviewUpdate {
+                panel_id: raw.panel_id,
+                html: raw.html,
+            }
+        }
+        "webviewPostMessage" => {
+            let raw: RawWebviewPostMessage = serde_json::from_value(value)
+                .map_err(|e| format!("bad webviewPostMessage event: {e}"))?;
+            ExtHostEvent::WebviewPostMessage {
+                panel_id: raw.panel_id,
+                message: raw.message,
+            }
+        }
+        "webviewReveal" => {
+            let raw: RawWebviewPanel = serde_json::from_value(value)
+                .map_err(|e| format!("bad webviewReveal event: {e}"))?;
+            ExtHostEvent::WebviewReveal {
+                panel_id: raw.panel_id,
+            }
+        }
+        "webviewDispose" => {
+            let raw: RawWebviewPanel = serde_json::from_value(value)
+                .map_err(|e| format!("bad webviewDispose event: {e}"))?;
+            ExtHostEvent::WebviewDispose {
+                panel_id: raw.panel_id,
+            }
         }
         _ => return Ok(None),
     };

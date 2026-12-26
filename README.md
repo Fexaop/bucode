@@ -38,6 +38,51 @@ marketplace. See [Roadmap and gaps](#roadmap-and-gaps).
   descriptions, publisher/version and a per-row gear menu for Enable/Disable
   globally or per workspace), and a Settings gear pinned to the bottom of the
   activity bar.
+- **VS Code chrome parity**: VS Code logo and menu order (File, Edit,
+  Selection, View, Go, Run, Terminal, Help); command-centre arrows, search
+  and workspace name; Update/layout/window actions; activity-bar views of
+  Explorer, Search, Source Control, Run and Debug, Extensions plus bottom
+  Remote, Accounts and Manage gear; title-case sidebar headers with `...`
+  action, Open Editors, Outline and Timeline sections; status-bar remote
+  indicator, live problem counters, git/sync items; separate semantic surface
+  variables matching VS Code themes (One Dark titlebar/activity/editor
+  `#282c34`, sidebar/tabbar/statusbar `#21252b`, etc.). Editor breadcrumbs
+  show file segments plus the enclosing function/class symbol, the minimap is
+  painted with per-token syntax colors and a viewport slider, and the terminal
+  panel tab uses the shell name with split/clear/kill/restart/maximize/close
+  actions. Each editor group owns its tab list, has split/more-actions buttons
+  in its tab bar, and can be resized, collapsed or closed independently.
+- **Debugger / DAP**: JSONC launch configurations from `.vscode/launch.json`
+  and `.bucode/launch.json` (explicit `debugAdapterCommand` or inferred
+  `gdb -i=dap` / `debugpy.adapter` / `lldb-dap` / `dlv dap`), stdio Debug
+  Adapter Protocol client, F9/gutter breakpoints, Run and Debug sidebar with
+  configurations, session card, variables/scopes, watch, call stack and
+  breakpoint list, floating continue/pause/step/restart/stop toolbar, current
+  execution line and gutter arrow, `Ctrl+F5` noDebug launch, `Shift+F5` stop,
+  `Ctrl+Shift+F5` restart, `F6` pause, `F10`/`F11`/`Shift+F11` stepping, and a
+  Debug Console panel tab showing adapter output and evaluated expressions.
+- **Extension tree views & webviews**: extensions can contribute
+  `viewsContainers.activitybar` and tree views in the Explorer or custom
+  activity-bar containers through `window.registerTreeDataProvider` /
+  `window.createTreeView`. Views activate lazily (`onView:<id>`), serialize
+  `TreeItem` label/description/tooltip/icon/id/collapsible state/command and
+  arguments, expand/collapse with lazy `getChildren`, run item commands with
+  arguments, and respond to `onDidChangeTreeData` refreshes; basic `when`
+  clauses hide context-gated views. `window.createWebviewPanel` opens a
+  native editor tab with a rendered HTML subset (headings, paragraphs, lists,
+  code, inputs, buttons, inline strong/em), `reveal`/`dispose`, HTML updates
+  from `webview.html`, `webview.postMessage` replies shown in a message strip,
+  and button clicks relayed to `webview.onDidReceiveMessage`.
+- **Marketplace & VSIX installs**: the Extensions view has a live search box
+  backed by Open VSX (`/api/-/search`), result cards with publisher, version,
+  downloads and Install / Update / Installed buttons, and an
+  `Install from VSIX...` action (also the `Extensions: Install from VSIX...`
+  palette command) for local `.vsix` files. Installs download/extract VSIX
+  archives into `<config>/extensions/<publisher>.<name>-<version>`, replace
+  older versions of the same extension id, reload the extension host, and
+  show the extension's commands/views after activation. The per-extension
+  gear menu gains Uninstall for writable extension folders. Set
+  `BUCODE_OPENVSX_URL` to use another registry.
 - **Graphical Settings**: clicking the bottom gear or `Ctrl+Alt+,` opens a
   VS Code-style Settings editor tab with search, User/Workspace scope tabs,
   category sections, switches and dropdown-like controls; changes write
@@ -189,7 +234,8 @@ bucode --screenshot FILE [--state STATE] [PATH]
                               render headlessly to a PNG
                               states: editor, palette, quickopen, find, select,
                                       search, welcome, light, settings,
-                                      extensions, scm, terminal
+                                      extensions, scm, terminal, split, debug, extviews,
+                                      marketplace
 bucode --version
 bucode --help
 ```
@@ -222,6 +268,11 @@ bucode --help
 | `Ctrl+G` | Go to Line/Column (`line` or `line:column`) |
 | `Ctrl+Shift+O` | Go to Symbol in Editor |
 | `F12` | Go to Definition |
+| `F5` / `Ctrl+F5` | Start Debugging / Run Without Debugging (continues when paused) |
+| `Shift+F5` / `Ctrl+Shift+F5` | Stop / Restart Debugging |
+| `F9` | Toggle Breakpoint (also click the gutter) |
+| `F6` | Pause |
+| `F10` / `F11` / `Shift+F11` | Step Over / Step Into / Step Out |
 | `Ctrl+Space` | Trigger Suggest (completion) |
 | `Ctrl+K Ctrl+I` | Show Hover |
 | `Shift+Alt+F` | Format Document |
@@ -440,8 +491,8 @@ More detail, invariants and trade-offs: [ARCHITECTURE.md](ARCHITECTURE.md).
 cargo test
 ```
 
-Covers 111 model/service unit tests, 9 extension-host integration tests
-(`tests/exthost.rs`, real Bun host + shim) and 34 headless end-to-end tests
+Covers 116 model/service unit tests, 10 extension-host integration tests
+(`tests/exthost.rs`, real Bun host + shim) and 43 headless end-to-end tests
 (`tests/workbench.rs`) that drive the real window, layout, keys and mouse
 events: editing, undo/redo, save, tabs and confirmation, explorer, search,
 palette, quick open, find/replace, go to line, diagnostics/completion/hover/
@@ -450,9 +501,14 @@ fish shell auto-start, queries/UTF-8 prompts, selection/copy/paste/context
 menu, control keys), extended git actions, graphical Settings UI and .bucode
 workspace settings, extension enable/disable menus, live search options,
 built-in and extension color/icon theme hover previews, resizable
-sidebar/panel splitters, session restore, word wrap, folding, multi-cursor,
-auto-save, tab cycling, and extension host commands/edits/status/diagnostics/
-workspace APIs.
+sidebar/panel splitters, split editor groups with per-group tabs, session
+restore, word wrap, folding, multi-cursor, debugger launch configs and DAP
+sessions against `tests/support/mock_dap.py` (breakpoints, stack/variables,
+stepping, frame selection, evaluate, continue/stop/noDebug), auto-save, tab
+cycling, extension tree views/custom containers, webview panels with
+bidirectional message passing, local VSIX install/uninstall, Open VSX
+marketplace search/update/uninstall against a local mock server, and extension
+host commands/edits/status/diagnostics/workspace APIs.
 
 Visual checks can be regenerated with:
 
@@ -467,19 +523,36 @@ cargo run --release -- --screenshot docs/screenshots/light.png --state light src
 Implemented since 0.1: rope storage, TextMate highlighting, settings/
 keybindings/themes/session, LSP, PTY terminal, git SCM, file watcher, async
 search, bottom panel, Bun extension host, replace, brackets, minimap,
-auto-save, go-to-symbol, word wrap, folding, multi-cursor.
+auto-save, go-to-symbol, word wrap, folding, multi-cursor, split editor
+groups and a stdio DAP debugger.
 
 Still missing or approximate:
 
-- **Debugger / DAP**: not implemented.
-- **Extensions**: no marketplace/installer; VS Code extension folders,
-  color themes, icon themes and contributed commands can be used directly
-  from the scanned extension directories. The `vscode` shim covers a focused
-  subset (no debug API, no full event set, no webviews, no language feature
-  providers, no task/terminal API, custom icon-font `.woff` themes fall back
-  to built-in badges); extension activation latency is not tuned.
-- **Editor**: no split editor groups, tab reordering or overflow scrolling, no
-  code actions/rename/references, no snippet engine, no IME in custom prompt
+- **Debugger / DAP**: one active stdio debug session with launch/attach
+  configurations; no debug adapter marketplace/auto-install, no inline
+  breakpoint conditions/logpoints/hit counts, no data breakpoints or
+  exception filters, limited variable expansion/watch expressions, no
+  multi-session/multi-target debugging, no debug extension API (`vscode.debug`),
+  and breakpoints are not yet persisted across restarts.
+- **Extensions**: marketplace uses Open VSX search/download via `curl`;
+  VSIX extraction requires `unzip` (with a `python3` fallback); no extension
+  signature validation, dependency/engine compatibility resolution,
+  ratings/review browser, auto-update checks or download progress
+  cancelation. VS Code extension folders, color themes, icon themes and
+  contributed commands can be used directly from the scanned extension
+  directories. The `vscode` shim covers a focused
+  subset (no debug API, no full event set, no language feature providers, no
+  task/terminal API, custom icon-font `.woff` themes fall back to built-in
+  badges, context keys/`setContext` are not tracked so `when` clauses with
+  unknown keys default false). Tree views cover `registerTreeDataProvider`/
+  `createTreeView` with provider refresh, lazy children and item commands;
+  webviews render a native HTML subset and do not execute extension-shipped
+  JavaScript (`enableScripts`, webview view providers, asWebviewUri resource
+  rewriting and CSP are approximate); extension activation latency is not
+  tuned.
+- **Editor**: up to two editor groups (no nested grids), no tab reordering or
+  overflow scrolling, no code actions/rename/references, no snippet engine,
+  no IME in custom prompt
   fields; find is single-line and capped at 2,000 matches; folds are heuristic
   (brace/indent) and wrap/fold are disabled above 50,000 lines; syntax
   resync across far jumps may mis-colour multi-line constructs.

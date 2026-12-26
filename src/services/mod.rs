@@ -3,10 +3,13 @@
 //! extension host. Everything here is UI-free and communicates back through
 //! callbacks or `blenderui`'s `UiSender`.
 
+pub mod dap;
 pub mod exthost;
 pub mod lsp;
+pub mod marketplace;
 pub mod persist;
 pub mod pty;
+pub mod vsix;
 
 pub use persist::DebouncedWriter;
 pub mod watcher;

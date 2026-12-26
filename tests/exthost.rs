@@ -884,3 +884,269 @@ fn disabled_extensions_are_listed_without_commands_or_activation() {
     assert_eq!(code, Some(0));
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn tree_views_and_webview_panels_message_both_ways() {
+    let root = temp_root("views-webview");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    let source = r#"
+const vscode = require('vscode');
+
+exports.activate = function (context) {
+  const icon = context.asAbsolutePath('icon.svg');
+  const rootItem = new vscode.TreeItem('Root Folder', vscode.TreeItemCollapsibleState.Collapsed);
+  rootItem.id = 'root-folder';
+  rootItem.description = 'folder';
+  rootItem.tooltip = 'Root tooltip';
+  rootItem.iconPath = icon;
+  const leaf = new vscode.TreeItem('Leaf Command', vscode.TreeItemCollapsibleState.None);
+  leaf.description = 'run';
+  leaf.command = { command: 'demo.treePing', title: 'Tree Ping', arguments: ['leaf-arg'] };
+  const childA = new vscode.TreeItem('Child A', vscode.TreeItemCollapsibleState.None);
+  childA.description = 'from root';
+  const childB = new vscode.TreeItem('Child B', vscode.TreeItemCollapsibleState.None);
+  context.subscriptions.push(vscode.window.registerTreeDataProvider('demo.explorer', {
+    onDidChangeTreeData: new vscode.EventEmitter().event,
+    getTreeItem: (element) => element,
+    getChildren: (element) => {
+      if (!element) return [rootItem, leaf];
+      if (element === rootItem) return [childA, childB];
+      return [];
+    },
+  }));
+  context.subscriptions.push(vscode.window.createTreeView('demo.main', {
+    treeDataProvider: {
+      getTreeItem: (element) => element,
+      getChildren: (element) => element ? [] : [new vscode.TreeItem('Main Root', vscode.TreeItemCollapsibleState.None)],
+    },
+  }));
+  context.subscriptions.push(vscode.commands.registerCommand('demo.treePing', (arg) => {
+    vscode.window.showInformationMessage('tree-ping:' + arg);
+  }));
+  let currentPanel;
+  context.subscriptions.push(vscode.commands.registerCommand('demo.openWebview', () => {
+    const panel = vscode.window.createWebviewPanel('demo.panel', 'Demo Webview', vscode.ViewColumn.One, { enableScripts: true });
+    currentPanel = panel;
+    panel.webview.html = '<html><body><h1>Hello Webview</h1><p id="status">Waiting for click</p><button id="ping-btn" data-message="ping">Ping Extension</button></body></html>';
+    panel.webview.onDidReceiveMessage((msg) => {
+      vscode.window.showInformationMessage('webview-click:' + msg.type + ':' + msg.data);
+      panel.webview.html = '<h1>Hello Webview</h1><p>Received: ' + msg.data + '</p>';
+      panel.webview.postMessage({ type: 'pong', data: msg.data });
+    });
+  }));
+  context.subscriptions.push(vscode.commands.registerCommand('demo.disposeWebview', () => {
+    if (currentPanel) currentPanel.dispose();
+  }));
+};
+"#;
+    let ext_dir = write_extension(
+        &extensions_dir,
+        "views-demo",
+        &json!({
+            "name": "views-demo",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "./extension.js",
+            "activationEvents": ["onView:demo.explorer", "onCommand:demo.openWebview"],
+            "contributes": {
+                "commands": [
+                    { "command": "demo.treePing", "title": "Tree Ping" },
+                    { "command": "demo.openWebview", "title": "Open Demo Webview" },
+                    { "command": "demo.disposeWebview", "title": "Dispose Demo Webview" }
+                ],
+                "viewsContainers": {
+                    "activitybar": [
+                        { "id": "demo", "title": "Demo", "icon": "icon.svg" }
+                    ]
+                },
+                "views": {
+                    "explorer": [
+                        { "id": "demo.explorer", "name": "Demo Explorer" }
+                    ],
+                    "demo": [
+                        { "id": "demo.main", "name": "Demo Main" }
+                    ]
+                }
+            }
+        }),
+        "extension.js",
+        source,
+    );
+    fs::write(
+        ext_dir.join("icon.svg"),
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 16 16\"><circle cx=\"8\" cy=\"8\" r=\"6\" fill=\"#4fc1ff\"/></svg>",
+    )
+    .unwrap();
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    let (extensions, _commands) = h.wait_ready(timeout);
+    let ext = &extensions[0];
+    assert_eq!(ext.id, "acme.views-demo");
+    assert_eq!(ext.view_containers.len(), 1);
+    assert_eq!(ext.view_containers[0].id, "demo");
+    assert_eq!(ext.view_containers[0].title, "Demo");
+    assert!(ext.view_containers[0].icon.as_ref().unwrap().ends_with("icon.svg"));
+    assert_eq!(ext.views.len(), 2);
+    let explorer_view = ext
+        .views
+        .iter()
+        .find(|v| v.id == "demo.explorer")
+        .expect("explorer view");
+    assert_eq!(explorer_view.container, "explorer");
+    assert_eq!(explorer_view.name, "Demo Explorer");
+    assert_eq!(explorer_view.kind, "tree");
+    let custom_view = ext
+        .views
+        .iter()
+        .find(|v| v.id == "demo.main")
+        .expect("custom view");
+    assert_eq!(custom_view.container, "demo");
+
+    // Requesting tree children lazily activates the extension via onView and
+    // serializes TreeItem fields.
+    assert!(h.host.request_tree_children("demo.explorer", None, 41));
+    let children = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::TreeChildren { request_id: 41, .. })
+        })
+        .expect("tree children response");
+    let root_handle = match children {
+        ExtHostEvent::TreeChildren {
+            view_id,
+            parent,
+            items,
+            error,
+            ..
+        } => {
+            assert_eq!(view_id, "demo.explorer");
+            assert_eq!(parent, None);
+            assert!(error.is_none());
+            assert_eq!(items.len(), 2);
+            assert_eq!(items[0].label, "Root Folder");
+            assert_eq!(items[0].description.as_deref(), Some("folder"));
+            assert_eq!(items[0].tooltip.as_deref(), Some("Root tooltip"));
+            assert_eq!(items[0].collapsible_state, 1);
+            assert_eq!(items[0].id.as_deref(), Some("root-folder"));
+            assert!(items[0].icon.as_deref().unwrap().ends_with("icon.svg"));
+            assert_eq!(items[1].label, "Leaf Command");
+            let cmd = items[1].command.as_ref().expect("tree command");
+            assert_eq!(cmd.command, "demo.treePing");
+            assert_eq!(cmd.title, "Tree Ping");
+            assert_eq!(cmd.arguments, vec![json!("leaf-arg")]);
+            items[0].handle.clone()
+        }
+        other => unreachable!("{other:?}"),
+    };
+
+    // Ask for children of the expanded root element.
+    assert!(h
+        .host
+        .request_tree_children("demo.explorer", Some(&root_handle), 42));
+    let nested = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::TreeChildren { request_id: 42, .. })
+        })
+        .expect("nested tree children");
+    match nested {
+        ExtHostEvent::TreeChildren { parent, items, .. } => {
+            assert_eq!(parent.as_deref(), Some(root_handle.as_str()));
+            assert_eq!(items.len(), 2);
+            assert_eq!(items[0].label, "Child A");
+            assert_eq!(items[0].description.as_deref(), Some("from root"));
+            assert_eq!(items[1].label, "Child B");
+        }
+        other => unreachable!("{other:?}"),
+    }
+
+    // Command arguments forwarded from a TreeItem.command work too.
+    assert!(h.host.execute_command_with_args(
+        "demo.treePing",
+        vec![json!("leaf-arg")],
+        43
+    ));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "tree-ping:leaf-arg")
+    })
+    .expect("tree command should receive its argument");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::CommandResult { request_id: 43, .. })
+    });
+
+    // Create a webview panel from an extension command.
+    assert!(h.host.execute_command("demo.openWebview", 44));
+    let created = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::WebviewCreated { .. }))
+        .expect("webviewCreated event");
+    let panel_id = match created {
+        ExtHostEvent::WebviewCreated {
+            panel_id,
+            view_type,
+            title,
+        } => {
+            assert_eq!(view_type, "demo.panel");
+            assert_eq!(title, "Demo Webview");
+            panel_id
+        }
+        other => unreachable!("{other:?}"),
+    };
+    let initial_html = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::WebviewUpdate { panel_id: id, html } if id == &panel_id && html.contains("Hello Webview"))
+        })
+        .expect("initial webview html");
+    match initial_html {
+        ExtHostEvent::WebviewUpdate { html, .. } => {
+            assert!(html.contains("data-message=\"ping\""));
+        }
+        other => unreachable!("{other:?}"),
+    }
+
+    // Workbench -> extension message; extension replies with postMessage and
+    // updates the HTML.
+    assert!(h
+        .host
+        .webview_message(&panel_id, json!({"type": "click", "id": "ping-btn", "data": "ping"})));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "webview-click:click:ping")
+    })
+    .expect("extension should receive webview message");
+    let pong = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::WebviewPostMessage { panel_id: id, .. } if id == &panel_id)
+        })
+        .expect("extension postMessage event");
+    match pong {
+        ExtHostEvent::WebviewPostMessage { message, .. } => {
+            assert_eq!(message, json!({"type": "pong", "data": "ping"}));
+        }
+        other => unreachable!("{other:?}"),
+    }
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::WebviewUpdate { panel_id: id, html } if id == &panel_id && html.contains("Received: ping"))
+    })
+    .expect("extension should update webview html");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::CommandResult { request_id: 44, .. })
+    });
+
+    // Extension can dispose its panel.
+    assert!(h.host.execute_command("demo.disposeWebview", 45));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::WebviewDispose { panel_id: id } if id == &panel_id)
+    })
+    .expect("dispose should notify workbench");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::CommandResult { request_id: 45, .. })
+    });
+
+    let code = h.shutdown_and_wait(timeout);
+    assert_eq!(code, Some(0));
+    let _ = fs::remove_dir_all(&root);
+}

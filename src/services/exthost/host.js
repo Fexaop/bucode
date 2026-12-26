@@ -82,6 +82,9 @@ const state = {
   extensions: [],
   commands: new Map(), // id -> { handler, token }
   pendingEdits: new Map(), // requestId -> resolve(ok)
+  treeProviders: new Map(), // viewId -> { provider, token, elements, nextHandle }
+  webviews: new Map(), // panelId -> { fireMessage, fireDispose }
+  nextWebviewId: 1,
   nextId: 1,
 };
 
@@ -117,6 +120,223 @@ function putDocument(pathValue, languageId, text, version) {
   };
   state.documents.set(key, doc);
   return doc;
+}
+
+// ---------------------------------------------------------------------------
+// Tree views and webview panels
+// ---------------------------------------------------------------------------
+
+function treeIconToString(iconPath) {
+  if (iconPath === undefined || iconPath === null) return undefined;
+  if (typeof iconPath === 'string') return iconPath;
+  if (typeof iconPath.fsPath === 'string') return iconPath.fsPath;
+  if (typeof iconPath.path === 'string') return iconPath.path;
+  if (iconPath.dark) {
+    const dark = treeIconToString(iconPath.dark);
+    if (dark) return dark;
+  }
+  if (iconPath.light) return treeIconToString(iconPath.light);
+  return undefined;
+}
+
+function safeJson(value) {
+  try {
+    return JSON.parse(JSON.stringify(value));
+  } catch (_err) {
+    return undefined;
+  }
+}
+
+function treeItemLabel(item) {
+  const label = item && item.label;
+  if (label && typeof label === 'object') return String(label.label === undefined ? '' : label.label);
+  return label === undefined || label === null ? '' : String(label);
+}
+
+function registerTreeProvider(viewId, provider, token) {
+  const id = String(viewId);
+  const old = state.treeProviders.get(id);
+  if (old && typeof old.disposeChange === 'function') {
+    try {
+      old.disposeChange();
+    } catch (_err) {
+      // ignore
+    }
+  }
+  const entry = {
+    provider,
+    token,
+    elements: new Map(),
+    nextHandle: 1,
+    disposeChange: null,
+  };
+  if (provider && typeof provider.onDidChangeTreeData === 'function') {
+    try {
+      const disposable = provider.onDidChangeTreeData(() => {
+        send({ type: 'treeRefresh', viewId: id });
+      });
+      if (disposable && typeof disposable.dispose === 'function') {
+        entry.disposeChange = () => disposable.dispose();
+      }
+    } catch (_err) {
+      // A provider without an event is still valid.
+    }
+  }
+  state.treeProviders.set(id, entry);
+  send({ type: 'treeProvider', viewId: id });
+}
+
+function unregisterTreeProvider(viewId, token) {
+  const id = String(viewId);
+  const entry = state.treeProviders.get(id);
+  if (!entry) return;
+  if (token && entry.token && entry.token !== token) return;
+  if (typeof entry.disposeChange === 'function') {
+    try {
+      entry.disposeChange();
+    } catch (_err) {
+      // ignore
+    }
+  }
+  state.treeProviders.delete(id);
+  send({ type: 'treeRefresh', viewId: id });
+}
+
+async function handleGetTreeChildren(msg) {
+  const requestId = typeof msg.id === 'number' ? msg.id : 0;
+  const viewId = String(msg.viewId === undefined || msg.viewId === null ? '' : msg.viewId);
+  const parentHandle =
+    msg.parent === undefined || msg.parent === null ? null : String(msg.parent);
+  let entry = state.treeProviders.get(viewId);
+  if (!entry) {
+    const candidates = state.extensions.filter(
+      (ext) =>
+        !ext.disabled &&
+        !ext.activated &&
+        !ext.failed &&
+        (ext.activationEvents.includes(`onView:${viewId}`) ||
+          (Array.isArray(ext.views) && ext.views.some((view) => view.id === viewId)))
+    );
+    for (const ext of candidates) {
+      await activateExtension(ext);
+      entry = state.treeProviders.get(viewId);
+      if (entry) break;
+    }
+  }
+  if (!entry) {
+    send({
+      type: 'treeChildren',
+      requestId,
+      viewId,
+      parent: parentHandle,
+      items: [],
+      error: `No tree data provider registered for view '${viewId}'`,
+    });
+    return;
+  }
+  try {
+    const provider = entry.provider || {};
+    const parentElement = parentHandle === null ? undefined : entry.elements.get(parentHandle);
+    let children = [];
+    if (typeof provider.getChildren === 'function') {
+      children = await provider.getChildren(parentElement);
+    }
+    if (!Array.isArray(children)) children = [];
+    const items = [];
+    for (const child of children) {
+      let item = child;
+      if (typeof provider.getTreeItem === 'function') {
+        item = await provider.getTreeItem(child);
+      }
+      if (!item) continue;
+      const handle = String(entry.nextHandle++);
+      entry.elements.set(handle, child);
+      const out = {
+        handle,
+        label: treeItemLabel(item),
+        collapsibleState:
+          typeof item.collapsibleState === 'number' ? item.collapsibleState : 0,
+      };
+      if (item.description !== undefined && item.description !== null) {
+        out.description = String(item.description);
+      }
+      if (item.tooltip !== undefined && item.tooltip !== null) {
+        out.tooltip =
+          typeof item.tooltip === 'string'
+            ? item.tooltip
+            : item.tooltip.value !== undefined
+              ? String(item.tooltip.value)
+              : String(item.tooltip);
+      }
+      const icon = treeIconToString(item.iconPath);
+      if (icon) out.icon = icon;
+      if (item.id !== undefined && item.id !== null) out.id = String(item.id);
+      if (item.contextValue !== undefined && item.contextValue !== null) {
+        out.contextValue = String(item.contextValue);
+      }
+      if (item.command && typeof item.command === 'object' && typeof item.command.command === 'string') {
+        const command = {
+          command: item.command.command,
+          title:
+            typeof item.command.title === 'string' && item.command.title
+              ? item.command.title
+              : item.command.command,
+          arguments: Array.isArray(item.command.arguments)
+            ? safeJson(item.command.arguments) || []
+            : [],
+        };
+        out.command = command;
+      }
+      if (item.resourceUri) {
+        const p = item.resourceUri.fsPath || item.resourceUri.path;
+        if (p) out.resourceUri = String(p);
+      }
+      items.push(out);
+    }
+    send({ type: 'treeChildren', requestId, viewId, parent: parentHandle, items });
+  } catch (err) {
+    send({
+      type: 'treeError',
+      requestId,
+      viewId,
+      error: err && err.message ? err.message : String(err),
+    });
+  }
+}
+
+function disposeWebviewInternal(panelId, notifyParent) {
+  const id = String(panelId);
+  const entry = state.webviews.get(id);
+  if (entry) {
+    state.webviews.delete(id);
+    if (typeof entry.fireDispose === 'function') {
+      try {
+        entry.fireDispose();
+      } catch (err) {
+        log(`webview dispose listener failed: ${err && err.stack ? err.stack : err}`);
+      }
+    }
+  }
+  if (notifyParent) {
+    send({ type: 'webviewDispose', panelId: id });
+  }
+}
+
+function handleWebviewMessage(msg) {
+  const panelId = String(msg.panelId === undefined || msg.panelId === null ? '' : msg.panelId);
+  const entry = state.webviews.get(panelId);
+  if (!entry) return;
+  if (typeof entry.fireMessage === 'function') {
+    try {
+      entry.fireMessage(msg.message);
+    } catch (err) {
+      log(`webview message listener failed: ${err && err.stack ? err.stack : err}`);
+    }
+  }
+}
+
+function handleDisposeWebview(msg) {
+  disposeWebviewInternal(String(msg.panelId === undefined || msg.panelId === null ? '' : msg.panelId), false);
 }
 
 // ---------------------------------------------------------------------------
@@ -208,6 +428,43 @@ const bridge = {
         resolve(Boolean(ok));
       });
     });
+  },
+  registerTreeDataProvider(viewId, provider, token) {
+    registerTreeProvider(String(viewId), provider, token);
+    return true;
+  },
+  unregisterTreeDataProvider(viewId, token) {
+    unregisterTreeProvider(String(viewId), token);
+  },
+  createWebviewPanel(viewType, title, showOptions) {
+    const panelId = `webview-${state.nextWebviewId++}`;
+    send({
+      type: 'webviewCreated',
+      panelId,
+      viewType: String(viewType === undefined || viewType === null ? '' : viewType),
+      title: String(title === undefined || title === null ? '' : title),
+    });
+    return panelId;
+  },
+  registerWebviewPanel(panelId, controller) {
+    state.webviews.set(String(panelId), controller || {});
+  },
+  updateWebview(panelId, html) {
+    send({
+      type: 'webviewUpdate',
+      panelId: String(panelId),
+      html: html === undefined || html === null ? '' : String(html),
+    });
+  },
+  postWebviewMessage(panelId, message) {
+    send({ type: 'webviewPostMessage', panelId: String(panelId), message });
+    return true;
+  },
+  revealWebview(panelId) {
+    send({ type: 'webviewReveal', panelId: String(panelId) });
+  },
+  disposeWebview(panelId) {
+    disposeWebviewInternal(String(panelId), true);
   },
   dispatch: {
     activeEditorChanged() {},
@@ -387,6 +644,58 @@ function discoverExtensions() {
           extension: id,
         });
       }
+      const viewContainers = [];
+      const views = [];
+      if (enabled && manifest.contributes && typeof manifest.contributes === 'object') {
+        const rawContainers =
+          manifest.contributes.viewsContainers &&
+          Array.isArray(manifest.contributes.viewsContainers.activitybar)
+            ? manifest.contributes.viewsContainers.activitybar
+            : [];
+        for (const item of rawContainers) {
+          if (!item || typeof item.id !== 'string' || !item.id.trim()) continue;
+          const container = {
+            id: item.id.trim(),
+            title:
+              typeof item.title === 'string' && item.title.trim() ? item.title.trim() : item.id.trim(),
+            extension: id,
+          };
+          if (typeof item.icon === 'string' && item.icon.trim()) {
+            container.icon = nodePath.resolve(extensionDir, item.icon);
+          }
+          if (typeof item.when === 'string' && item.when.trim()) {
+            container.when = item.when.trim();
+          }
+          viewContainers.push(container);
+        }
+        const rawViews =
+          manifest.contributes.views &&
+          typeof manifest.contributes.views === 'object' &&
+          !Array.isArray(manifest.contributes.views)
+            ? manifest.contributes.views
+            : {};
+        for (const [container, list] of Object.entries(rawViews)) {
+          if (!Array.isArray(list)) continue;
+          for (const item of list) {
+            if (!item || typeof item.id !== 'string' || !item.id.trim()) continue;
+            const view = {
+              id: item.id.trim(),
+              name:
+                typeof item.name === 'string' && item.name.trim() ? item.name.trim() : item.id.trim(),
+              container: String(container),
+              type: typeof item.type === 'string' && item.type ? item.type : 'tree',
+              extension: id,
+            };
+            if (typeof item.icon === 'string' && item.icon.trim()) {
+              view.icon = nodePath.resolve(extensionDir, item.icon);
+            }
+            if (typeof item.when === 'string' && item.when.trim()) {
+              view.when = item.when.trim();
+            }
+            views.push(view);
+          }
+        }
+      }
       state.extensions.push({
         id,
         name,
@@ -405,6 +714,8 @@ function discoverExtensions() {
         contributions,
         themes,
         iconThemes,
+        viewContainers,
+        views,
         enabled,
         disabled: !enabled,
         activated: false,
@@ -612,6 +923,8 @@ function handleInit(msg) {
     main: ext.mainRel,
     themes: ext.themes,
     iconThemes: ext.iconThemes,
+    viewContainers: ext.viewContainers,
+    views: ext.views,
     enabled: ext.enabled,
   }));
   const commands = [];
@@ -759,6 +1072,15 @@ function handleLine(line) {
         break;
       case 'ackEdit':
         handleAckEdit(msg);
+        break;
+      case 'getTreeChildren':
+        handleGetTreeChildren(msg);
+        break;
+      case 'webviewMessage':
+        handleWebviewMessage(msg);
+        break;
+      case 'disposeWebview':
+        handleDisposeWebview(msg);
         break;
       case 'shutdown':
         shutdown(0);

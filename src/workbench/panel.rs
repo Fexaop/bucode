@@ -449,6 +449,26 @@ impl Workbench {
         cx.notify();
     }
 
+    fn terminal_shell_label(&self) -> String {
+        let raw = self
+            .settings
+            .terminal_shell
+            .clone()
+            .or_else(|| std::env::var("SHELL").ok().filter(|s| !s.trim().is_empty()))
+            .unwrap_or_else(|| {
+                if cfg!(windows) {
+                    "cmd.exe".to_string()
+                } else {
+                    "/bin/sh".to_string()
+                }
+            });
+        let first = raw.split_whitespace().next().unwrap_or("sh");
+        std::path::Path::new(first)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| first.to_string())
+    }
+
     // ---- panel rendering ----------------------------------------------------
 
     pub(super) fn render_panel(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -498,14 +518,40 @@ impl Workbench {
                 PanelTab::Output,
                 "Output".to_string(),
                 cx,
-            ))
+            ));
+        if self.debug.has_console() {
+            header = header.child(tab_btn(
+                "panel-tab-debug",
+                PanelTab::DebugConsole,
+                "Debug Console".to_string(),
+                cx,
+            ));
+        }
+        header = header
             .child(tab_btn(
                 "panel-tab-terminal",
                 PanelTab::Terminal,
-                "Terminal".to_string(),
+                format!(">_ {}", self.terminal_shell_label()),
                 cx,
             ))
             .child(div().class("panel-spacer"));
+        if self.panel_tab == PanelTab::DebugConsole {
+            header = header.child(
+                div()
+                    .id("panel-debug-clear")
+                    .class("panel-action")
+                    .title("Clear Console")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.debug.output.clear();
+                            cx.notify();
+                        }),
+                    )
+                    .child("⌫"),
+            );
+        }
         if self.panel_tab == PanelTab::Terminal {
             header = header.child(
                 div()
@@ -522,6 +568,22 @@ impl Workbench {
                         }),
                     )
                     .child("+"),
+            );
+            header = header.child(
+                div()
+                    .id("panel-terminal-split")
+                    .class("panel-action")
+                    .title("Split Terminal")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.status_message =
+                                Some("Split terminals are not available yet".to_string());
+                            cx.notify();
+                        }),
+                    )
+                    .child("◫"),
             );
             header = header.child(
                 div()
@@ -571,6 +633,34 @@ impl Workbench {
                     )
                     .child("↻"),
             );
+            let maximized = self.panel_h >= self.geom.win_h * 0.45;
+            header = header.child(
+                div()
+                    .id("panel-maximize")
+                    .class("panel-action")
+                    .title(if maximized {
+                        "Restore Panel Size"
+                    } else {
+                        "Maximize Panel Size"
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if this.panel_h >= this.geom.win_h * 0.45 {
+                                this.panel_h = this
+                                    .panel_h_restore
+                                    .clamp(100.0, this.geom.win_h - 180.0);
+                            } else {
+                                this.panel_h_restore = this.panel_h;
+                                this.panel_h = (this.geom.win_h - 140.0).max(220.0);
+                            }
+                            this.schedule_session_save();
+                            cx.notify();
+                        }),
+                    )
+                    .child(if maximized { "⌄" } else { "⌃" }),
+            );
         }
         header = header.child(
             div()
@@ -593,6 +683,7 @@ impl Workbench {
         let body = match self.panel_tab {
             PanelTab::Problems => self.render_problems_body(cx),
             PanelTab::Output => self.render_output_body(cx),
+            PanelTab::DebugConsole => self.render_debug_console_body(cx),
             PanelTab::Terminal => self.render_terminal_body(cx),
         };
         div()
@@ -666,6 +757,28 @@ impl Workbench {
                         rel,
                         line + 1
                     ))),
+            );
+        }
+        body
+    }
+
+    fn render_debug_console_body(&self, _cx: &mut Context<Self>) -> Div {
+        let mut body = div()
+            .id("panel-body")
+            .class("panel-body panel-output panel-debug-console");
+        if self.debug.output.is_empty() {
+            return body.child(
+                div()
+                    .class("panel-empty")
+                    .child("Debug Console output will appear here."),
+            );
+        }
+        let skip = self.debug.output.len().saturating_sub(400);
+        for line in &self.debug.output[skip..] {
+            body = body.child(
+                div()
+                    .class("output-line debug-output-line")
+                    .child(line.clone()),
             );
         }
         body
