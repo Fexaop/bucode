@@ -57,6 +57,10 @@ function standaloneBridge() {
     },
     registerCommand() {},
     unregisterCommand() {},
+    registerProvider() {
+      return 0;
+    },
+    unregisterProvider() {},
     executeCommand() {
       return Promise.reject(new Error('extension host bridge is not installed'));
     },
@@ -421,11 +425,153 @@ class WorkspaceEdit {
     const r = asRange(range);
     this._edits.push({ uri, start: r.start, end: r.end, text: '' });
   }
+  set(uri, edits) {
+    const key = uri && typeof uri.toString === 'function' ? uri.toString() : String(uri);
+    this._edits = this._edits.filter((entry) => {
+      const entryKey = entry.uri && typeof entry.uri.toString === 'function' ? entry.uri.toString() : String(entry.uri);
+      return entryKey !== key;
+    });
+    for (const edit of Array.isArray(edits) ? edits : []) {
+      const r = asRange(edit.range);
+      this._edits.push({ uri, start: r.start, end: r.end, text: String(edit.newText) });
+    }
+  }
+  get(uri) {
+    const key = uri && typeof uri.toString === 'function' ? uri.toString() : String(uri);
+    return this._edits
+      .filter((entry) => {
+        const entryKey = entry.uri && typeof entry.uri.toString === 'function' ? entry.uri.toString() : String(entry.uri);
+        return entryKey === key;
+      })
+      .map((entry) => new TextEdit(new Range(entry.start, entry.end), entry.text));
+  }
   entries() {
     return this._edits.slice();
   }
   get size() {
     return this._edits.length;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Language feature value types
+// ---------------------------------------------------------------------------
+
+const CompletionItemKind = {
+  Text: 0, Method: 1, Function: 2, Constructor: 3, Field: 4, Variable: 5, Class: 6,
+  Interface: 7, Module: 8, Property: 9, Unit: 10, Value: 11, Enum: 12, Keyword: 13,
+  Snippet: 14, Color: 15, File: 16, Reference: 17, Folder: 18, EnumMember: 19,
+  Constant: 20, Struct: 21, Event: 22, Operator: 23, TypeParameter: 24,
+};
+
+class CompletionItem {
+  constructor(label, kind) {
+    this.label = String(label === undefined || label === null ? '' : label);
+    this.kind = kind;
+    this.detail = undefined;
+    this.documentation = undefined;
+    this.sortText = undefined;
+    this.filterText = undefined;
+    this.insertText = undefined;
+    this.range = undefined;
+    this.textEdit = undefined;
+    this.additionalTextEdits = undefined;
+    this.command = undefined;
+    this.preselect = undefined;
+    this.commitCharacters = undefined;
+    this.keepWhitespace = undefined;
+  }
+}
+
+class CompletionList {
+  constructor(items, isIncomplete) {
+    this.items = Array.isArray(items) ? items : [];
+    this.isIncomplete = Boolean(isIncomplete);
+  }
+}
+
+class Hover {
+  constructor(contents, range) {
+    this.contents = Array.isArray(contents) ? contents : [contents];
+    this.range = range;
+  }
+}
+
+class LocationLink {
+  constructor(targetUri, targetRange, targetSelectionRange, originSelectionRange) {
+    this.targetUri = targetUri;
+    this.targetRange = targetRange;
+    this.targetSelectionRange = targetSelectionRange;
+    this.originSelectionRange = originSelectionRange;
+  }
+}
+
+const SymbolKind = {
+  File: 0, Module: 1, Namespace: 2, Package: 3, Class: 4, Method: 5, Property: 6,
+  Field: 7, Constructor: 8, Enum: 9, Interface: 10, Function: 11, Variable: 12,
+  Constant: 13, String: 14, Number: 15, Boolean: 16, Array: 17, Object: 18,
+  Key: 19, Null: 20, EnumMember: 21, Struct: 22, Event: 23, Operator: 24,
+  TypeParameter: 25,
+};
+
+class DocumentSymbol {
+  constructor(name, detail, kind, range, selectionRange) {
+    this.name = String(name === undefined || name === null ? '' : name);
+    this.detail = detail;
+    this.kind = kind;
+    this.range = asRange(range);
+    this.selectionRange = asRange(selectionRange);
+    this.children = [];
+    this.tags = undefined;
+  }
+}
+
+class SymbolInformation {
+  constructor(name, kind, rangeOrContainer, containerName) {
+    this.name = String(name === undefined || name === null ? '' : name);
+    this.kind = kind;
+    if (typeof rangeOrContainer === 'string') {
+      this.containerName = rangeOrContainer;
+      this.location = undefined;
+    } else {
+      const range = asRange(rangeOrContainer);
+      this.location = new Location(undefined, range);
+      this.containerName = containerName;
+    }
+    this.tags = undefined;
+  }
+}
+
+const CodeActionKind = {
+  Empty: '',
+  QuickFix: 'quickfix',
+  Refactor: 'refactor',
+  RefactorExtract: 'refactor.extract',
+  RefactorInline: 'refactor.inline',
+  RefactorRewrite: 'refactor.rewrite',
+  Source: 'source',
+  SourceOrganizeImports: 'source.organizeImports',
+  SourceFixAll: 'source.fixAll',
+};
+
+class CodeAction {
+  constructor(title, kind) {
+    this.title = String(title === undefined || title === null ? '' : title);
+    this.kind = kind;
+    this.diagnostics = undefined;
+    this.edit = undefined;
+    this.command = undefined;
+    this.isPreferred = undefined;
+    this.disabled = undefined;
+  }
+}
+
+class Command {
+  constructor(title, command, ...args) {
+    this.title = String(title === undefined || title === null ? '' : title);
+    this.command = String(command === undefined || command === null ? '' : command);
+    this.arguments = args.length > 0 ? args : undefined;
+    this.tooltip = undefined;
   }
 }
 
@@ -1537,20 +1683,46 @@ function diagnosticCollection(name) {
   };
 }
 
+function registerLanguageProvider(kind, selector, provider, extra) {
+  if (!provider || typeof provider !== 'object') {
+    throw new Error(`${kind} provider must be an object`);
+  }
+  const token = bridge.registerProvider ? bridge.registerProvider(kind, selector, provider, extra || {}) : 0;
+  return new Disposable(() => {
+    if (bridge.unregisterProvider) bridge.unregisterProvider(kind, token);
+  });
+}
+
 const languages = {
-  registerCompletionItemProvider: () => noopDisposable(),
-  registerHoverProvider: () => noopDisposable(),
-  registerDefinitionProvider: () => noopDisposable(),
+  registerCompletionItemProvider(selector, provider, ...triggerCharacters) {
+    return registerLanguageProvider('completion', selector, provider, { triggerCharacters });
+  },
+  registerHoverProvider(selector, provider) {
+    return registerLanguageProvider('hover', selector, provider, {});
+  },
+  registerDefinitionProvider(selector, provider) {
+    return registerLanguageProvider('definition', selector, provider, {});
+  },
   registerDeclarationProvider: () => noopDisposable(),
   registerTypeDefinitionProvider: () => noopDisposable(),
   registerImplementationProvider: () => noopDisposable(),
-  registerReferenceProvider: () => noopDisposable(),
-  registerDocumentSymbolProvider: () => noopDisposable(),
-  registerWorkspaceSymbolProvider: () => noopDisposable(),
+  registerReferenceProvider(selector, provider) {
+    return registerLanguageProvider('references', selector, provider, {});
+  },
+  registerDocumentSymbolProvider(selector, provider) {
+    return registerLanguageProvider('documentSymbol', selector, provider, {});
+  },
+  registerWorkspaceSymbolProvider(provider) {
+    return registerLanguageProvider('workspaceSymbol', '*', provider, {});
+  },
   registerDocumentHighlightProvider: () => noopDisposable(),
-  registerCodeActionsProvider: () => noopDisposable(),
+  registerCodeActionsProvider(selector, provider, metadata) {
+    return registerLanguageProvider('codeAction', selector, provider, { metadata });
+  },
   registerCodeLensProvider: () => noopDisposable(),
-  registerDocumentFormattingEditProvider: () => noopDisposable(),
+  registerDocumentFormattingEditProvider(selector, provider) {
+    return registerLanguageProvider('formatting', selector, provider, {});
+  },
   registerDocumentRangeFormattingEditProvider: () => noopDisposable(),
   registerOnTypeFormattingEditProvider: () => noopDisposable(),
   registerDocumentLinkProvider: () => noopDisposable(),
@@ -1561,6 +1733,9 @@ const languages = {
   registerSignatureHelpProvider: () => noopDisposable(),
   registerDocumentSemanticTokensProvider: () => noopDisposable(),
   registerDocumentRangeSemanticTokensProvider: () => noopDisposable(),
+  registerRenameProvider(selector, provider) {
+    return registerLanguageProvider('rename', selector, provider, {});
+  },
   createDiagnosticCollection: diagnosticCollection,
   setLanguageConfiguration: () => noopDisposable(),
   setTextDocumentLanguage(document, languageId) {
@@ -1681,6 +1856,17 @@ const api = {
   TextEditorEdit,
   MarkdownString,
   Diagnostic,
+  CompletionItem,
+  CompletionList,
+  CompletionItemKind,
+  Hover,
+  LocationLink,
+  DocumentSymbol,
+  SymbolInformation,
+  SymbolKind,
+  CodeAction,
+  CodeActionKind,
+  Command,
   CancellationError,
   CancellationTokenSource,
   StatusBarAlignment,

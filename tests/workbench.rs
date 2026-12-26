@@ -1223,6 +1223,445 @@ exports.deactivate = function () {};
 }
 
 #[test]
+fn extension_language_providers_work_without_lsp() {
+    let dir = temp_dir("ext-lang");
+    let file = dir.join("sample.py");
+    std::fs::write(&file, "def greet():\n    return greet()\nx = 1\n").unwrap();
+    std::fs::write(dir.join("defs.py"), "line one\nline two\n    target = 42\n").unwrap();
+    let cfg = temp_config("ext-lang");
+    let ext_dir = cfg.join("extensions").join("lang-ext");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("package.json"),
+        r#"{
+            "name": "lang-ext",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "./extension.js",
+            "activationEvents": ["onLanguage:python"]
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("extension.js"),
+        r#"
+const vscode = require('vscode');
+const path = require('path');
+
+exports.activate = function (context) {
+  const selector = { language: 'python', scheme: 'file' };
+  const folders = vscode.workspace.workspaceFolders;
+  const root = folders && folders.length > 0 ? folders[0].uri.fsPath : '';
+  const sampleUri = vscode.Uri.file(path.join(root, 'sample.py'));
+
+  context.subscriptions.push(vscode.languages.registerCompletionItemProvider(selector, {
+    provideCompletionItems() {
+      const item = new vscode.CompletionItem('print', vscode.CompletionItemKind.Function);
+      item.detail = 'builtin';
+      item.documentation = new vscode.MarkdownString('Prints output');
+      return [item, { label: 'extValue', insertText: 'extValue', detail: 'ext' }];
+    },
+  }));
+  context.subscriptions.push(vscode.languages.registerHoverProvider(selector, {
+    provideHover(document, position) {
+      return new vscode.Hover(
+        new vscode.MarkdownString('**ext hover** at ' + position.line + ':' + position.character)
+      );
+    },
+  }));
+  context.subscriptions.push(vscode.languages.registerDefinitionProvider(selector, {
+    provideDefinition() {
+      return new vscode.Location(
+        vscode.Uri.file(path.join(root, 'defs.py')),
+        new vscode.Range(2, 4, 2, 10)
+      );
+    },
+  }));
+  context.subscriptions.push(vscode.languages.registerDocumentSymbolProvider(selector, {
+    provideDocumentSymbols() {
+      return [new vscode.DocumentSymbol(
+        'greet', 'function', vscode.SymbolKind.Function,
+        new vscode.Range(0, 0, 1, 17), new vscode.Range(0, 4, 0, 9)
+      )];
+    },
+  }));
+  context.subscriptions.push(vscode.languages.registerWorkspaceSymbolProvider({
+    provideWorkspaceSymbols(query) {
+      return [{
+        name: (query || '') + 'greet',
+        kind: vscode.SymbolKind.Function,
+        containerName: 'sample.py',
+        location: { uri: sampleUri, range: new vscode.Range(0, 4, 0, 9) },
+      }];
+    },
+  }));
+  context.subscriptions.push(vscode.languages.registerReferenceProvider(selector, {
+    provideReferences() {
+      return [
+        new vscode.Location(sampleUri, new vscode.Range(0, 4, 0, 9)),
+        new vscode.Location(sampleUri, new vscode.Range(1, 11, 1, 16)),
+      ];
+    },
+  }));
+  context.subscriptions.push(vscode.languages.registerRenameProvider(selector, {
+    prepareRename() {
+      return {
+        range: new vscode.Range(0, 4, 0, 9),
+        placeholder: 'greet',
+      };
+    },
+    provideRenameEdits(document, position, newName) {
+      const edit = new vscode.WorkspaceEdit();
+      edit.replace(sampleUri, new vscode.Range(0, 4, 0, 9), newName);
+      edit.replace(sampleUri, new vscode.Range(1, 11, 1, 16), newName);
+      return edit;
+    },
+  }));
+  context.subscriptions.push(vscode.languages.registerCodeActionsProvider(selector, {
+    provideCodeActions(document) {
+      const fix = new vscode.CodeAction('Ext quickfix', vscode.CodeActionKind.QuickFix);
+      fix.isPreferred = true;
+      const edit = new vscode.WorkspaceEdit();
+      edit.replace(document.uri, new vscode.Range(2, 4, 2, 5), '2');
+      fix.edit = edit;
+      const cmd = new vscode.CodeAction('Ext command', vscode.CodeActionKind.Refactor);
+      cmd.command = new vscode.Command('Run ext command', 'lang.fix', { prefix: 'CMDRUN:' });
+      return [fix, cmd];
+    },
+  }));
+  context.subscriptions.push(vscode.languages.registerDocumentFormattingEditProvider(selector, {
+    provideDocumentFormattingEdits(document) {
+      const line = document.lineAt(0);
+      return [new vscode.TextEdit(
+        new vscode.Range(0, 0, 0, line.text.length),
+        line.text + '  # formatted'
+      )];
+    },
+  }));
+  context.subscriptions.push(vscode.commands.registerCommand('lang.fix', async (arg) => {
+    const editor = vscode.window.activeTextEditor;
+    if (editor) {
+      await editor.edit((edit) => {
+        edit.insert(new vscode.Position(0, 0), arg && arg.prefix ? arg.prefix : 'FIX');
+      });
+    }
+  }));
+};
+"#,
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        assert_eq!(
+            wb(&h, cx).docs[0].doc.language,
+            bucode::model::syntax::Language::Python
+        );
+        let ready = pump_until(cx, w, &h, timeout, |wb| wb.exthost_ready);
+        assert!(
+            ready,
+            "extension host did not become ready; status: {:?}",
+            wb(&h, cx).status_message
+        );
+        for _ in 0..3 {
+            cx.draw(w);
+            cx.run_pending();
+        }
+
+        // Completion fallback: Ctrl+Space asks the extension provider.
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 3), false);
+        })
+        .unwrap();
+        cx.draw(w);
+        cx.simulate_key_with(w, " ", "space", true, false);
+        cx.draw(w);
+        let got_completion = pump_until(cx, w, &h, timeout, |wb| wb.completion.is_some());
+        assert!(
+            got_completion,
+            "completion did not arrive; status: {:?}",
+            wb(&h, cx).status_message
+        );
+        {
+            let wb = wb(&h, cx);
+            let c = wb.completion.as_ref().unwrap();
+            let labels: Vec<&str> = c.items.iter().map(|i| i.label.as_str()).collect();
+            assert_eq!(labels, vec!["print", "extValue"], "items: {labels:?}");
+            assert_eq!(c.items[0].detail, "builtin");
+            assert_eq!(c.items[0].documentation, "Prints output");
+        }
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "completion-popup").is_some());
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        assert!(wb(&h, cx).completion.is_none());
+
+        // Hover fallback: Ctrl+K Ctrl+I.
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 5), false);
+        })
+        .unwrap();
+        cx.draw(w);
+        cx.simulate_key_with(w, "", "k", true, false);
+        cx.draw(w);
+        cx.simulate_key_with(w, "", "i", true, false);
+        cx.draw(w);
+        let got_hover = pump_until(cx, w, &h, timeout, |wb| wb.hover.is_some());
+        assert!(
+            got_hover,
+            "hover did not arrive; status: {:?}",
+            wb(&h, cx).status_message
+        );
+        {
+            let wb = wb(&h, cx);
+            let hover = wb.hover.as_ref().unwrap();
+            assert!(hover.text.contains("ext hover"), "hover: {}", hover.text);
+        }
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "hover-popup").is_some());
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        assert!(wb(&h, cx).hover.is_none());
+
+        // Go to symbol (Ctrl+Shift+O) via extension document symbols.
+        cx.simulate_key_with(w, "", "o", true, true);
+        cx.draw(w);
+        let got_symbols = pump_until(cx, w, &h, timeout, |wb| {
+            matches!(&wb.overlay, Overlay::Palette(s) if s.mode == PaletteMode::Symbols && !s.items.is_empty())
+        });
+        assert!(
+            got_symbols,
+            "symbol palette did not open; status: {:?}",
+            wb(&h, cx).status_message
+        );
+        {
+            let wb = wb(&h, cx);
+            if let Overlay::Palette(s) = &wb.overlay {
+                assert_eq!(s.items[0].label, "greet function");
+                assert_eq!(s.items[0].detail, "function");
+            }
+        }
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.cursor(), Position::new(0, 4));
+
+        // Workspace symbols (Ctrl+T) via extension provider.
+        cx.simulate_key_with(w, "", "t", true, false);
+        cx.draw(w);
+        let got_ws_symbols = pump_until(cx, w, &h, timeout, |wb| {
+            matches!(
+                &wb.overlay,
+                Overlay::Palette(s) if s.mode == PaletteMode::WorkspaceSymbols
+                    && s.items.iter().any(|i| i.label == "greet")
+            )
+        });
+        assert!(
+            got_ws_symbols,
+            "workspace symbol palette did not populate; status: {:?}",
+            wb(&h, cx).status_message
+        );
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        assert!(matches!(wb(&h, cx).overlay, Overlay::None));
+        assert_eq!(wb(&h, cx).docs[0].doc.cursor(), Position::new(0, 4));
+
+        // References (Shift+F12) via extension provider.
+        cx.simulate_key_with(w, "", "F12", false, true);
+        cx.draw(w);
+        let refs_open = pump_until(cx, w, &h, timeout, |wb| {
+            matches!(
+                &wb.overlay,
+                Overlay::Palette(s) if s.mode == PaletteMode::References && s.items.len() == 2
+            )
+        });
+        assert!(
+            refs_open,
+            "references palette did not open; status: {:?}",
+            wb(&h, cx).status_message
+        );
+        {
+            let wb = wb(&h, cx);
+            if let Overlay::Palette(s) = &wb.overlay {
+                assert_eq!(s.items[0].label, "sample.py:1:5");
+                assert_eq!(s.items[1].label, "sample.py:2:12");
+            }
+        }
+        cx.simulate_key(w, "", "Down");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(matches!(wb.overlay, Overlay::None));
+            assert_eq!(wb.docs[0].doc.cursor(), Position::new(1, 11));
+        }
+
+        // Rename (F2) via extension prepareRename + provideRenameEdits.
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 5), false);
+        })
+        .unwrap();
+        cx.draw(w);
+        cx.simulate_key(w, "", "F2");
+        cx.draw(w);
+        let rename_open = pump_until(cx, w, &h, timeout, |wb| wb.rename.is_some());
+        assert!(
+            rename_open,
+            "rename widget did not open; status: {:?}",
+            wb(&h, cx).status_message
+        );
+        {
+            let wb = wb(&h, cx);
+            let r = wb.rename.as_ref().unwrap();
+            assert_eq!(r.value, "greet");
+            assert!(r.select_all);
+            assert_eq!(r.start_col, 4);
+            assert_eq!(r.end_col, 9);
+        }
+        type_str(cx, w, "hello");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let renamed = pump_until(cx, w, &h, timeout, |wb| {
+            wb.docs[0].doc.text() == "def hello():\n    return hello()\nx = 1\n"
+        });
+        assert!(
+            renamed,
+            "rename did not apply; text={:?} status={:?}",
+            wb(&h, cx).docs[0].doc.text(),
+            wb(&h, cx).status_message
+        );
+        assert!(
+            wb(&h, cx)
+                .status_message
+                .as_deref()
+                .is_some_and(|s| s.contains("Renamed 2 occurrences to hello")),
+            "status: {:?}",
+            wb(&h, cx).status_message
+        );
+
+        // Definition (F12) jumps into another file via the extension.
+        cx.simulate_key(w, "", "F12");
+        cx.draw(w);
+        let jumped = pump_until(cx, w, &h, timeout, |wb| {
+            wb.active_doc()
+                .and_then(|o| o.doc.path.as_ref())
+                .is_some_and(|p| p.ends_with("defs.py"))
+                && wb.active_doc().is_some_and(|o| o.doc.cursor() == Position::new(2, 4))
+        });
+        assert!(
+            jumped,
+            "definition did not jump; status: {:?} path={:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).active_doc().and_then(|o| o.doc.path.clone())
+        );
+
+        // Switch back to sample.py for code actions and formatting.
+        h.update(cx, |wb, _, _| {
+            let idx = wb
+                .docs
+                .iter()
+                .position(|o| o.doc.path.as_ref().is_some_and(|p| p.ends_with("sample.py")))
+                .unwrap();
+            wb.activate_doc(idx);
+            wb.docs[idx].doc.set_cursor(Position::new(2, 4), false);
+        })
+        .unwrap();
+        cx.draw(w);
+        // Code actions (Ctrl+.): edit action applies WorkspaceEdit.
+        cx.simulate_key_with(w, ".", "period", true, false);
+        cx.draw(w);
+        let actions_open = pump_until(cx, w, &h, timeout, |wb| {
+            matches!(
+                &wb.overlay,
+                Overlay::Palette(s) if s.mode == PaletteMode::CodeActions && s.items.len() == 2
+            )
+        });
+        assert!(
+            actions_open,
+            "code action palette did not open; status: {:?}",
+            wb(&h, cx).status_message
+        );
+        {
+            let wb = wb(&h, cx);
+            if let Overlay::Palette(s) = &wb.overlay {
+                assert_eq!(s.items[0].label, "Ext quickfix");
+                assert!(s.items[0].detail.contains("preferred"));
+                assert_eq!(s.items[1].label, "Ext command");
+            }
+        }
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let fixed = pump_until(cx, w, &h, timeout, |wb| {
+            wb.docs.iter().any(|o| {
+                o.doc
+                    .path
+                    .as_ref()
+                    .is_some_and(|p| p.ends_with("sample.py"))
+                    && o.doc.text().contains("x = 2")
+            })
+        });
+        assert!(
+            fixed,
+            "quickfix edit did not apply; text={:?} status={:?}",
+            wb(&h, cx).active_doc().map(|o| o.doc.text()),
+            wb(&h, cx).status_message
+        );
+        // Command action executes the extension command with its arguments.
+        cx.draw(w);
+        cx.simulate_key_with(w, ".", "period", true, false);
+        cx.draw(w);
+        assert!(pump_until(cx, w, &h, timeout, |wb| {
+            matches!(
+                &wb.overlay,
+                Overlay::Palette(s) if s.mode == PaletteMode::CodeActions && s.items.len() == 2
+            )
+        }));
+        cx.simulate_key(w, "", "Down");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let commanded = pump_until(cx, w, &h, timeout, |wb| {
+            wb.docs.iter().any(|o| {
+                o.doc
+                    .path
+                    .as_ref()
+                    .is_some_and(|p| p.ends_with("sample.py"))
+                    && o.doc.text().starts_with("CMDRUN:")
+            })
+        });
+        assert!(
+            commanded,
+            "extension command did not run with args; text={:?} status={:?} output={:?}",
+            wb(&h, cx).active_doc().map(|o| o.doc.text()),
+            wb(&h, cx).status_message,
+            wb(&h, cx).lsp_output
+        );
+
+        // Formatting through the command palette uses the extension provider.
+        cx.draw(w);
+        cx.simulate_key_with(w, "", "p", true, true);
+        cx.draw(w);
+        type_str(cx, w, "format document");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let formatted = pump_until(cx, w, &h, timeout, |wb| {
+            wb.active_doc().is_some_and(|o| o.doc.text().contains("# formatted"))
+        });
+        assert!(
+            formatted,
+            "formatting did not apply; text={:?} status={:?}",
+            wb(&h, cx).active_doc().map(|o| o.doc.text()),
+            wb(&h, cx).status_message
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn replace_in_find_bracket_match_and_minimap() {
     let dir = temp_dir("editor-depth");
     let file = dir.join("sample.txt");

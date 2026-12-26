@@ -291,9 +291,15 @@ render through the same row mapping as the primary.
   newline-delimited JSON (`ExtHostMessage` parent→host, `ExtHostEvent`
   host→parent). The host activates `*`/`onStartupFinished` extensions after
   `ready`, activates others on `onCommand:<id>` when a contributed command
-  runs, and returns `ApplyEdits` for `TextEditor.edit`, resolved after the
-  parent acknowledges. Document open/change/save/close and active editor
-  snapshots are synced on render/config changes. Shutdown closes stdin and
+  runs or on `onLanguage:<id>` when a matching document opens, and returns
+  `ApplyEdits` for `TextEditor.edit`, resolved after the parent
+  acknowledges. Document open/change/save/close and active editor snapshots
+  are synced on render/config changes. Language feature providers registered
+  through the shim are stored in the host; parent `Provide` requests carry
+  the document snapshot plus feature parameters and receive `ProviderResult`
+  with a `handled` flag and LSP-normalized JSON, which the workbench reuses
+  with `services/lsp.rs` parsers. LSP clients stay primary; provider fallback
+  runs when no LSP client exists for the language. Shutdown closes stdin and
   waits/kills the child.
 - **Autosave**: `afterDelay` spawns a short-lived timer thread per dirty
   version; on wake it verifies settings and that the version is still the
@@ -364,11 +370,12 @@ render through the same row mapping as the primary.
   watch expressions, inline values, exception UI, data breakpoints or
   `vscode.debug` API; adapters must be configured in `bucode.debugAdapters`.
 - Extension shim is a focused subset; no marketplace, debugger API, webviews,
-  language providers or task/terminal API. It scans standard VS Code
-  extension directories so installed theme/icon/extension folders load
-  directly; custom `.woff` icon-font glyphs are not loaded (SVG/PNG icon paths
-  and built-in glyph/badge themes are used instead). Requires `bun` for
-  extensions.
+  task/terminal API, or interactive quick pick/input box; some provider
+  registrations (semantic tokens, code lens, inlay hints, signature help,
+  folding) are no-ops. It scans standard VS Code extension directories so
+  installed theme/icon/extension folders load directly; custom `.woff`
+  icon-font glyphs are not loaded (SVG/PNG icon paths and built-in
+  glyph/badge themes are used instead). Requires `bun` for extensions.
 - Native window close does not prompt for dirty buffers.
 - Developed on Linux/X11 (and Xvfb); macOS experimental, Windows unverified.
 

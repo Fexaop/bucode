@@ -837,6 +837,353 @@ exports.activate = function (context) {
 }
 
 #[test]
+fn language_providers_activate_on_language_and_normalize_results() {
+    let root = temp_root("providers");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    let source = r#"
+const vscode = require('vscode');
+
+exports.activate = function (context) {
+  const selector = { language: 'python', scheme: 'file' };
+  context.subscriptions.push(vscode.languages.registerCompletionItemProvider(selector, {
+    provideCompletionItems(document, position) {
+      const before = document.getText(new vscode.Range(new vscode.Position(position.line, 0), position));
+      return new vscode.CompletionList([
+        new vscode.CompletionItem('print', vscode.CompletionItemKind.Function),
+        {
+          label: 'provider:' + document.languageId + ':' + document.version + ':' + before,
+          insertText: 'provider',
+          documentation: new vscode.MarkdownString('docs for provider'),
+        },
+      ], false);
+    },
+  }));
+  context.subscriptions.push(vscode.languages.registerHoverProvider(selector, {
+    async provideHover(document, position) {
+      return new vscode.Hover(
+        new vscode.MarkdownString('**hover** at ' + position.line + ':' + position.character),
+        new vscode.Range(position, position)
+      );
+    },
+  }));
+  context.subscriptions.push(vscode.languages.registerDefinitionProvider(selector, {
+    provideDefinition(document) {
+      return new vscode.Location(
+        vscode.Uri.file(document.fileName + '.def'),
+        new vscode.Range(1, 2, 1, 5)
+      );
+    },
+  }));
+  context.subscriptions.push(vscode.languages.registerReferenceProvider(selector, {
+    provideReferences() {
+      return [
+        new vscode.Location(vscode.Uri.file('/tmp/a.py'), new vscode.Range(0, 0, 0, 3)),
+        new vscode.Location(vscode.Uri.file('/tmp/b.py'), new vscode.Range(2, 1, 2, 4)),
+      ];
+    },
+  }));
+  context.subscriptions.push(vscode.languages.registerDocumentSymbolProvider(selector, {
+    provideDocumentSymbols() {
+      const rootSymbol = new vscode.DocumentSymbol(
+        'func', 'detail', vscode.SymbolKind.Function,
+        new vscode.Range(0, 0, 1, 0), new vscode.Range(0, 4, 0, 8)
+      );
+      rootSymbol.children.push(new vscode.DocumentSymbol(
+        'nested', '', vscode.SymbolKind.Variable,
+        new vscode.Range(1, 0, 1, 5), new vscode.Range(1, 1, 1, 3)
+      ));
+      return [rootSymbol];
+    },
+  }));
+  context.subscriptions.push(vscode.languages.registerWorkspaceSymbolProvider({
+    provideWorkspaceSymbols(query) {
+      return [new vscode.SymbolInformation(
+        query + 'Sym', vscode.SymbolKind.Class,
+        new vscode.Range(0, 0, 0, 1), 'pkg'
+      )];
+    },
+  }));
+  context.subscriptions.push(vscode.languages.registerCodeActionsProvider(selector, {
+    provideCodeActions(document) {
+      const action = new vscode.CodeAction('Ext fix', vscode.CodeActionKind.QuickFix);
+      const edit = new vscode.WorkspaceEdit();
+      edit.replace(document.uri, new vscode.Range(0, 0, 0, 1), 'F');
+      action.edit = edit;
+      action.isPreferred = true;
+      action.command = new vscode.Command('Run fix', 'ext.runFix', { from: 'action' });
+      return [action];
+    },
+  }));
+  context.subscriptions.push(vscode.languages.registerDocumentFormattingEditProvider(selector, {
+    provideDocumentFormattingEdits() {
+      return [new vscode.TextEdit(new vscode.Range(0, 0, 0, 3), 'fmt')];
+    },
+  }));
+  context.subscriptions.push(vscode.languages.registerRenameProvider(selector, {
+    prepareRename(document, position) {
+      return {
+        range: new vscode.Range(position.line, position.character, position.line, position.character + 3),
+        placeholder: 'old',
+      };
+    },
+    provideRenameEdits(document, position, newName) {
+      const edit = new vscode.WorkspaceEdit();
+      edit.replace(
+        document.uri,
+        new vscode.Range(position.line, position.character, position.line, position.character + 3),
+        newName
+      );
+      return edit;
+    },
+  }));
+  context.subscriptions.push(vscode.languages.registerHoverProvider({ language: 'ruby' }, {
+    provideHover() {
+      throw new Error('provider exploded');
+    },
+  }));
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "features",
+        &json!({
+            "name": "feature-ext",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "extension.js",
+            "activationEvents": ["onLanguage:python"]
+        }),
+        "extension.js",
+        source,
+    );
+
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace.clone()),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    h.wait_ready(timeout);
+
+    let file = workspace.join("sample.py");
+    let doc_params = |extra: Value| {
+        let mut obj = serde_json::Map::new();
+        obj.insert("path".into(), json!(file.to_string_lossy()));
+        obj.insert("languageId".into(), json!("python"));
+        obj.insert("text".into(), json!("def foo():\n    return foo\n"));
+        obj.insert("version".into(), json!(3));
+        if let Some(extra) = extra.as_object() {
+            for (k, v) in extra {
+                obj.insert(k.clone(), v.clone());
+            }
+        }
+        Value::Object(obj)
+    };
+    let wait_provider = |h: &mut HostHarness, id: i64| match h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::ProviderResult { request_id, .. } if *request_id == id)
+        })
+        .unwrap_or_else(|| panic!("provider result {id} missing; events: {:?}", h.events))
+    {
+        ExtHostEvent::ProviderResult {
+            request_id,
+            kind,
+            handled,
+            result,
+        } => {
+            assert_eq!(request_id, id);
+            (kind, handled, result)
+        }
+        other => unreachable!("unexpected event: {other:?}"),
+    };
+
+    // Calling `provide` triggers `onLanguage:python` activation.
+    assert!(h.host.provide(
+        "completion",
+        doc_params(json!({ "position": { "line": 0, "character": 3 } })),
+        40
+    ));
+    let (kind, handled, result) = wait_provider(&mut h, 40);
+    assert_eq!(kind, "completion");
+    assert!(handled);
+    let value = result.unwrap();
+    assert_eq!(value["isIncomplete"], false);
+    let items = value["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "items: {items:?}");
+    assert_eq!(items[0]["label"], "print");
+    assert_eq!(items[0]["kind"], 3); // LSP Function
+    assert_eq!(items[1]["label"], "provider:python:3:def");
+    assert_eq!(items[1]["insertText"], "provider");
+    assert_eq!(items[1]["documentation"], "docs for provider");
+
+    assert!(h.host.provide(
+        "hover",
+        doc_params(json!({ "position": { "line": 0, "character": 3 } })),
+        41
+    ));
+    let (kind, handled, result) = wait_provider(&mut h, 41);
+    assert_eq!(kind, "hover");
+    assert!(handled);
+    let value = result.unwrap();
+    assert_eq!(value["contents"]["value"], "**hover** at 0:3");
+    assert_eq!(value["range"]["start"]["character"], 3);
+
+    assert!(h.host.provide(
+        "definition",
+        doc_params(json!({ "position": { "line": 0, "character": 3 } })),
+        42
+    ));
+    let (_, handled, result) = wait_provider(&mut h, 42);
+    assert!(handled);
+    let value = result.unwrap();
+    let locations = value.as_array().unwrap();
+    assert_eq!(locations.len(), 1);
+    assert_eq!(
+        locations[0]["uri"],
+        format!("file://{}.def", file.to_string_lossy())
+    );
+    assert_eq!(locations[0]["range"]["start"]["line"], 1);
+    assert_eq!(locations[0]["range"]["start"]["character"], 2);
+
+    assert!(h.host.provide(
+        "references",
+        doc_params(json!({ "position": { "line": 0, "character": 3 } })),
+        43
+    ));
+    let (_, handled, result) = wait_provider(&mut h, 43);
+    assert!(handled);
+    let value = result.unwrap();
+    assert_eq!(value.as_array().unwrap().len(), 2);
+    assert_eq!(value[1]["uri"], "file:///tmp/b.py");
+
+    assert!(h.host.provide("documentSymbol", doc_params(json!({})), 44));
+    let (_, handled, result) = wait_provider(&mut h, 44);
+    assert!(handled);
+    let value = result.unwrap();
+    let symbols = value.as_array().unwrap();
+    assert_eq!(symbols.len(), 1);
+    assert_eq!(symbols[0]["name"], "func");
+    assert_eq!(symbols[0]["detail"], "detail");
+    assert_eq!(symbols[0]["children"][0]["name"], "nested");
+    assert_eq!(symbols[0]["children"][0]["selectionRange"]["start"]["character"], 1);
+
+    assert!(h.host.provide(
+        "workspaceSymbol",
+        doc_params(json!({ "query": "my" })),
+        45
+    ));
+    let (_, handled, result) = wait_provider(&mut h, 45);
+    assert!(handled);
+    let value = result.unwrap();
+    let symbols = value.as_array().unwrap();
+    assert_eq!(symbols.len(), 1);
+    assert_eq!(symbols[0]["name"], "mySym");
+    assert_eq!(symbols[0]["kind"], 5); // LSP Class
+    assert_eq!(symbols[0]["containerName"], "pkg");
+
+    assert!(h.host.provide(
+        "codeAction",
+        doc_params(json!({
+            "range": {
+                "start": { "line": 0, "character": 0 },
+                "end": { "line": 0, "character": 3 }
+            },
+            "context": { "diagnostics": [] }
+        })),
+        46
+    ));
+    let (_, handled, result) = wait_provider(&mut h, 46);
+    assert!(handled);
+    let value = result.unwrap();
+    let actions = value.as_array().unwrap();
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0]["title"], "Ext fix");
+    assert_eq!(actions[0]["kind"], "quickfix");
+    assert_eq!(actions[0]["isPreferred"], true);
+    assert_eq!(
+        actions[0]["edit"]["changes"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .next()
+            .unwrap(),
+        &format!("file://{}", file.to_string_lossy())
+    );
+    assert_eq!(actions[0]["command"]["command"], "ext.runFix");
+    assert_eq!(actions[0]["command"]["arguments"][0]["from"], "action");
+
+    assert!(h.host.provide("formatting", doc_params(json!({ "options": {} })), 47));
+    let (_, handled, result) = wait_provider(&mut h, 47);
+    assert!(handled);
+    let value = result.unwrap();
+    assert_eq!(value[0]["range"]["end"]["character"], 3);
+    assert_eq!(value[0]["newText"], "fmt");
+
+    assert!(h.host.provide(
+        "prepareRename",
+        doc_params(json!({ "position": { "line": 0, "character": 4 } })),
+        48
+    ));
+    let (kind, handled, result) = wait_provider(&mut h, 48);
+    assert_eq!(kind, "prepareRename");
+    assert!(handled);
+    let value = result.unwrap();
+    assert_eq!(value["range"]["start"]["character"], 4);
+    assert_eq!(value["range"]["end"]["character"], 7);
+    assert_eq!(value["placeholder"], "old");
+
+    assert!(h.host.provide(
+        "rename",
+        doc_params(json!({
+            "position": { "line": 0, "character": 4 },
+            "newName": "renamed"
+        })),
+        49
+    ));
+    let (_, handled, result) = wait_provider(&mut h, 49);
+    assert!(handled);
+    let value = result.unwrap();
+    let changes = value["changes"].as_object().unwrap();
+    let edits = changes
+        .get(&format!("file://{}", file.to_string_lossy()))
+        .unwrap()
+        .as_array()
+        .unwrap();
+    assert_eq!(edits.len(), 1);
+    assert_eq!(edits[0]["newText"], "renamed");
+    assert_eq!(edits[0]["range"]["start"]["character"], 4);
+
+    // No matching provider: unhandled so the caller can show its default
+    // "no language server" message.
+    assert!(h.host.provide(
+        "hover",
+        doc_params(json!({ "languageId": "plaintext", "position": { "line": 0, "character": 0 } })),
+        50
+    ));
+    let (kind, handled, result) = wait_provider(&mut h, 50);
+    assert_eq!(kind, "hover");
+    assert!(!handled);
+    assert!(result.unwrap().is_null());
+
+    // Provider exceptions become handled errors.
+    assert!(h.host.provide(
+        "hover",
+        doc_params(json!({ "path": "/tmp/a.rb", "languageId": "ruby", "position": { "line": 0, "character": 0 } })),
+        51
+    ));
+    let (_, handled, result) = wait_provider(&mut h, 51);
+    assert!(handled);
+    assert_eq!(result.unwrap_err(), "provider exploded");
+
+    let code = h.shutdown_and_wait(timeout);
+    assert_eq!(code, Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn disabled_extensions_are_listed_without_commands_or_activation() {
     let root = temp_root("disabled-ext");
     let extensions_dir = root.join("extensions");

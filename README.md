@@ -194,12 +194,19 @@ debugger surfaces remain approximate. See
   `require('vscode')`; they load from `<config>/extensions/` and
   `<workspace>/.bucode/extensions/`. Contributed commands run from the
   palette; `*` and `onStartupFinished` extensions activate lazily, others on
-  command (`onCommand:<id>`). The shim exposes `commands`, `window`
+  command (`onCommand:<id>`) or when a matching document opens
+  (`onLanguage:<id>`). The shim exposes `commands`, `window`
   (active editor, edits, messages, status bar items), `workspace`
   (configuration, text documents), `languages`, `extensions`, `env`, and
   common value types (`Uri`, `Position`, `Range`, `Selection`, `TextEdit`,
-  `WorkspaceEdit`, `EventEmitter`, `Disposable`, diagnostics types). Edits
-  flow back to open buffers and are acknowledged. No `vscode.debug` API.
+  `WorkspaceEdit`, `EventEmitter`, `Disposable`, diagnostics types).
+  Language feature providers can be registered and are normalized to
+  LSP-shaped results: completion, hover, definition, references, document
+  and workspace symbols, code actions (including extension commands),
+  formatting (used for format document and format-on-save), prepare/rename.
+  LSP servers remain the primary source; extension providers fill in when
+  no client is running for the language. Edits flow back to open buffers and
+  are acknowledged. No `vscode.debug` API.
 
 ## Install and run
 
@@ -486,8 +493,8 @@ More detail, invariants and trade-offs: [ARCHITECTURE.md](ARCHITECTURE.md).
 cargo test
 ```
 
-Covers 118 model/service unit tests, 9 extension-host integration tests
-(`tests/exthost.rs`, real Bun host + shim) and 37 headless end-to-end tests
+Covers 119 model/service unit tests, 10 extension-host integration tests
+(`tests/exthost.rs`, real Bun host + shim) and 38 headless end-to-end tests
 (`tests/workbench.rs`) that drive the real window, layout, keys and mouse
 events: editing, undo/redo, save, tabs and confirmation, explorer, search,
 palette, quick open, find/replace, go to line, diagnostics/completion/hover/
@@ -501,7 +508,7 @@ and .bucode workspace settings, extension enable/disable menus, live search
 options, built-in and extension color/icon theme hover previews, resizable
 sidebar/panel splitters, session restore, word wrap, folding, multi-cursor,
 auto-save, tab cycling, and extension host commands/edits/status/diagnostics/
-workspace APIs.
+workspace APIs and language feature providers without LSP.
 
 Visual checks can be regenerated with:
 
@@ -516,7 +523,8 @@ cargo run --release -- --screenshot docs/screenshots/light.png --state light src
 Implemented since 0.1: rope storage, TextMate highlighting, settings/
 keybindings/themes/session, LSP (including rename, references, code actions
 and workspace symbols), DAP debugger, PTY terminal, git SCM, file watcher,
-async search, bottom panel, Bun extension host, replace, brackets, minimap,
+async search, bottom panel, Bun extension host (commands, diagnostics,
+workspace APIs and language feature providers), replace, brackets, minimap,
 auto-save, go-to-symbol, word wrap, folding, multi-cursor, duplicate/move
 line, go to bracket and next/previous problem.
 
@@ -531,9 +539,10 @@ Still missing or approximate:
 - **Extensions**: no marketplace/installer; VS Code extension folders,
   color themes, icon themes and contributed commands can be used directly
   from the scanned extension directories. The `vscode` shim covers a focused
-  subset (no debug API, no full event set, no webviews, no language feature
-  providers, no task/terminal API, custom icon-font `.woff` themes fall back
-  to built-in badges); extension activation latency is not tuned.
+  subset (no debug API, no webviews, no full event set, quick pick/input box
+  and several registration APIs are still stubs, no task/terminal API, custom
+  icon-font `.woff` themes fall back to built-in badges); extension
+  activation latency is not tuned.
 - **Editor**: no split editor groups, tab reordering or overflow scrolling, no
   snippet engine, no IME in custom prompt fields; find is single-line and
   capped at 2,000 matches; folds are heuristic (brace/indent) and wrap/fold are

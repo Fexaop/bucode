@@ -29,6 +29,7 @@ impl Workbench {
         self.ext_status_items.clear();
         self.ext_open_docs.clear();
         self.ext_active = None;
+        self.ext_provider_pending.clear();
         self.extension_color_themes.clear();
         self.extension_icon_themes.clear();
         self.preview_color_theme = None;
@@ -60,6 +61,7 @@ impl Workbench {
         self.ext_status_items.clear();
         self.ext_open_docs.clear();
         self.ext_active = None;
+        self.ext_provider_pending.clear();
         self.extension_color_themes.clear();
         self.extension_icon_themes.clear();
         self.apply_theme_state();
@@ -287,6 +289,14 @@ impl Workbench {
                         Some(format!("Cannot open {}: file not found", target.display()));
                 }
             }
+            ExtHostEvent::ProviderResult {
+                request_id,
+                kind: _,
+                handled,
+                result,
+            } => {
+                self.on_ext_provider_result(request_id, handled, result);
+            }
             ExtHostEvent::Exited { code } => {
                 self.exthost = None;
                 self.exthost_ready = false;
@@ -295,6 +305,7 @@ impl Workbench {
                 self.ext_status_items.clear();
                 self.ext_open_docs.clear();
                 self.ext_active = None;
+                self.ext_provider_pending.clear();
                 self.extension_color_themes.clear();
                 self.extension_icon_themes.clear();
                 self.apply_theme_state();
@@ -377,13 +388,22 @@ impl Workbench {
     }
 
     pub(super) fn run_extension_command(&mut self, command: &str, cx: &mut Context<Self>) {
+        self.run_extension_command_with_args(command, Vec::new(), cx);
+    }
+
+    pub(super) fn run_extension_command_with_args(
+        &mut self,
+        command: &str,
+        args: Vec<serde_json::Value>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(host) = self.exthost.clone() else {
             self.status_message = Some("Extension host is not running".into());
             return;
         };
         self.ext_request_counter += 1;
         let request_id = self.ext_request_counter;
-        if host.execute_command(command, request_id) {
+        if host.execute_command_with_args(command, args, request_id) {
             self.status_message = Some(format!("Running extension command: {command}"));
         } else {
             self.status_message = Some("Extension host is not running".into());

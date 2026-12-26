@@ -40,7 +40,7 @@ use crate::model::workspace::{SearchHit, Workspace};
 use crate::services::DebouncedWriter;
 use crate::services::dap::DapClient;
 use crate::services::lsp::{
-    CodeActionItem, CompletionItem, Diagnostic, LspClient, LspLocation, SymbolItem,
+    CodeActionItem, CompletionItem, Diagnostic, LspClient, LspLocation, LspRequestTag, SymbolItem,
 };
 use crate::services::pty::TerminalSession;
 use crate::services::exthost::{CommandContribution, ExtensionHost, ExtensionInfo};
@@ -448,6 +448,9 @@ pub struct Workbench {
     ext_open_docs: HashMap<PathBuf, u64>,
     ext_active: Option<(PathBuf, u64)>,
     ext_request_counter: i64,
+    /// Pending extension language-provider requests keyed by request id, with
+    /// the target language used for "no language server" fallback messages.
+    ext_provider_pending: HashMap<i64, (LspRequestTag, Option<Language>)>,
 
     /// Built-in and extension-contributed themes.
     pub builtin_color_themes: Vec<ColorTheme>,
@@ -563,6 +566,7 @@ impl Workbench {
             ext_open_docs: HashMap::new(),
             ext_active: None,
             ext_request_counter: 0,
+            ext_provider_pending: HashMap::new(),
             builtin_color_themes: crate::model::theme::builtin_color_themes(),
             extension_color_themes: Vec::new(),
             builtin_icon_themes: crate::model::theme::builtin_icon_themes(),
@@ -843,14 +847,16 @@ impl Workbench {
         };
         if self.settings.format_on_save && !self.formatting_before_save {
             let lang = self.docs[idx].doc.language;
-            if self
+            let lsp_ready = self
                 .lsp_clients
                 .get(&lang)
-                .is_some_and(|c| c.is_initialized())
-            {
+                .is_some_and(|c| c.is_initialized());
+            if lsp_ready || (self.exthost_ready && !self.lsp_clients.contains_key(&lang)) {
                 self.formatting_before_save = true;
-                self.lsp_request_formatting_for(idx, path, true);
-                return;
+                if self.lsp_request_formatting_for(idx, path, true) {
+                    return;
+                }
+                self.formatting_before_save = false;
             }
         }
         match self.docs[idx].doc.save() {

@@ -188,6 +188,7 @@ pub struct CodeActionItem {
     pub is_preferred: bool,
     pub edit: Vec<WorkspaceEditFile>,
     pub command: Option<String>,
+    pub command_args: Vec<Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -633,13 +634,18 @@ pub fn parse_code_actions(result: &Value) -> Vec<CodeActionItem> {
             .get("edit")
             .map(parse_workspace_edit)
             .unwrap_or_default();
-        let command = match item.get("command") {
-            Some(Value::String(s)) => Some(s.clone()),
-            Some(Value::Object(o)) => o
-                .get("command")
-                .and_then(|v| v.as_str())
-                .map(str::to_string),
-            _ => None,
+        let (command, command_args) = match item.get("command") {
+            Some(Value::String(s)) => (Some(s.clone()), Vec::new()),
+            Some(Value::Object(o)) => (
+                o.get("command")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                o.get("arguments")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default(),
+            ),
+            _ => (None, Vec::new()),
         };
         out.push(CodeActionItem {
             title: title.to_string(),
@@ -647,6 +653,7 @@ pub fn parse_code_actions(result: &Value) -> Vec<CodeActionItem> {
             is_preferred,
             edit,
             command,
+            command_args,
         });
     }
     out
@@ -1309,6 +1316,13 @@ mod tests {
         assert_eq!(actions[0].edit[0].edits[0].new_text, "ok");
         assert_eq!(actions[1].command.as_deref(), Some("mock.run"));
         assert_eq!(actions[2].command.as_deref(), Some("mock.bare"));
+
+        let args_actions = parse_code_actions(&json!([
+            {"title": "Apply fix", "command": {"title": "Apply fix", "command": "mock.fix", "arguments": [{"uri": "file:///tmp/a.rs"}, 2]}}
+        ]));
+        assert_eq!(args_actions[0].command.as_deref(), Some("mock.fix"));
+        assert_eq!(args_actions[0].command_args.len(), 2);
+        assert_eq!(args_actions[0].command_args[1], json!(2));
         assert!(actions[1].edit.is_empty());
     }
 

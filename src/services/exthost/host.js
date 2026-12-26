@@ -81,6 +81,8 @@ const state = {
   activeKey: null,
   extensions: [],
   commands: new Map(), // id -> { handler, token }
+  providers: [], // { kind, selector, provider, extra, token }
+  nextProviderToken: 1,
   pendingEdits: new Map(), // requestId -> resolve(ok)
   nextId: 1,
 };
@@ -194,6 +196,22 @@ const bridge = {
   },
   getCommands() {
     return Array.from(state.commands.keys());
+  },
+  registerProvider(kind, selector, provider, extra) {
+    const token = state.nextProviderToken++;
+    state.providers.push({
+      kind: String(kind),
+      selector,
+      provider,
+      extra: extra && typeof extra === 'object' ? extra : {},
+      token,
+    });
+    return token;
+  },
+  unregisterProvider(kind, token) {
+    state.providers = state.providers.filter(
+      (entry) => !(entry.kind === String(kind) && entry.token === token)
+    );
   },
   requestEdit(requestId, pathValue, edits) {
     send({ type: 'applyEdits', requestId, path: String(pathValue), edits });
@@ -578,6 +596,21 @@ function activateStartupExtensions() {
   }
 }
 
+async function activateLanguageExtensions(languageId) {
+  if (!languageId) return;
+  const event = `onLanguage:${languageId}`;
+  const candidates = state.extensions.filter(
+    (ext) =>
+      !ext.disabled &&
+      !ext.activated &&
+      !ext.failed &&
+      ext.activationEvents.includes(event)
+  );
+  for (const ext of candidates) {
+    await activateExtension(ext);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Parent -> host messages
 // ---------------------------------------------------------------------------
@@ -660,6 +693,9 @@ function handleDidOpen(msg) {
   if (state.activeKey === key) {
     bridge.dispatch.activeEditorChanged(snapshotOf(doc));
   }
+  activateLanguageExtensions(doc.languageId).catch((err) =>
+    log(`onLanguage activation error: ${err && err.stack ? err.stack : err}`)
+  );
 }
 
 function handleDidChange(msg) {
@@ -694,6 +730,9 @@ function handleSetActiveEditor(msg) {
   }
   state.activeKey = keyFor(editor.path);
   bridge.dispatch.activeEditorChanged(snapshotOf(doc));
+  activateLanguageExtensions(doc.languageId).catch((err) =>
+    log(`onLanguage activation error: ${err && err.stack ? err.stack : err}`)
+  );
 }
 
 function handleUpdateSettings(msg) {
@@ -704,6 +743,436 @@ function handleUpdateSettings(msg) {
 function handleAckEdit(msg) {
   const resolve = state.pendingEdits.get(msg.id);
   if (resolve) resolve(msg.ok !== false);
+}
+
+// ---------------------------------------------------------------------------
+// Language feature providers
+// ---------------------------------------------------------------------------
+
+function selectorMatches(selector, languageId, path) {
+  if (!selector || selector === '*') return true;
+  if (typeof selector === 'string') return selector === '*' || selector === languageId;
+  if (Array.isArray(selector)) {
+    return selector.some((item) => selectorMatches(item, languageId, path));
+  }
+  if (typeof selector === 'object') {
+    if (selector.language && selector.language !== '*' && selector.language !== languageId) {
+      return false;
+    }
+    if (selector.scheme && selector.scheme !== 'file') return false;
+    if (selector.pattern && path) {
+      const pattern = String(selector.pattern).replace(/\\/g, '/');
+      const target = String(path).replace(/\\/g, '/');
+      let regex = '^';
+      for (let i = 0; i < pattern.length; i++) {
+        const ch = pattern[i];
+        if (ch === '*') {
+          if (pattern[i + 1] === '*') {
+            i++;
+            if (pattern[i + 1] === '/') {
+              i++;
+              regex += '(?:.*/)?';
+            } else {
+              regex += '.*';
+            }
+          } else {
+            regex += '[^/]*';
+          }
+        } else if (ch === '?') {
+          regex += '[^/]';
+        } else if ('+.^$()|[]{}'.includes(ch)) {
+          regex += `\\${ch}`;
+        } else {
+          regex += ch;
+        }
+      }
+      regex += '$';
+      try {
+        if (!new RegExp(regex).test(target)) return false;
+      } catch (_err) {
+        // Ignore malformed patterns.
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
+function normalizePosition(value) {
+  if (!value) return { line: 0, character: 0 };
+  return {
+    line: Number(value.line) || 0,
+    character: Number(value.character) || 0,
+  };
+}
+
+function normalizeRange(value) {
+  if (!value) {
+    return { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } };
+  }
+  const start = normalizePosition(value.start || value);
+  const end = normalizePosition(value.end || value);
+  return { start, end };
+}
+
+function uriString(uri) {
+  if (!uri) return undefined;
+  if (typeof uri === 'string') return uri;
+  if (typeof uri.toString === 'function') return uri.toString();
+  return String(uri);
+}
+
+function normalizeMarkdown(value) {
+  if (value === undefined || value === null) return '';
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value)) {
+    return value
+      .map((item) => normalizeMarkdown(item))
+      .filter((text) => text.length > 0)
+      .join('\n\n');
+  }
+  if (typeof value === 'object' && typeof value.value === 'string') return value.value;
+  return String(value);
+}
+
+function normalizeTextEdit(edit) {
+  if (!edit) return undefined;
+  const rangeValue = edit.range || edit.insert || edit.replace;
+  if (!rangeValue) return undefined;
+  return {
+    range: normalizeRange(rangeValue),
+    newText: String(edit.newText === undefined || edit.newText === null ? '' : edit.newText),
+  };
+}
+
+function normalizeCommand(command) {
+  if (!command) return undefined;
+  if (typeof command === 'string') return { title: command, command };
+  const id = command.command === undefined || command.command === null ? '' : String(command.command);
+  if (!id) return undefined;
+  const out = {
+    title: command.title === undefined || command.title === null ? id : String(command.title),
+    command: id,
+  };
+  if (Array.isArray(command.arguments)) out.arguments = command.arguments;
+  return out;
+}
+
+function normalizeLocation(location) {
+  if (!location) return undefined;
+  const uri = uriString(location.uri || location.targetUri);
+  const range = location.range || location.targetSelectionRange || location.targetRange;
+  if (!uri || !range) return undefined;
+  return { uri, range: normalizeRange(range) };
+}
+
+function normalizeWorkspaceEdit(edit) {
+  if (!edit) return undefined;
+  const changes = {};
+  const add = (uri, range, newText) => {
+    const key = uriString(uri);
+    if (!key) return;
+    if (!changes[key]) changes[key] = [];
+    changes[key].push({
+      range: normalizeRange(range),
+      newText: String(newText === undefined || newText === null ? '' : newText),
+    });
+  };
+  if (typeof edit.entries === 'function') {
+    for (const entry of edit.entries()) {
+      if (!entry) continue;
+      add(entry.uri, { start: entry.start, end: entry.end }, entry.text);
+    }
+  } else if (edit.changes && typeof edit.changes === 'object') {
+    for (const [uri, edits] of Object.entries(edit.changes)) {
+      for (const item of Array.isArray(edits) ? edits : []) {
+        if (item) add(uri, item.range, item.newText);
+      }
+    }
+  }
+  return { changes };
+}
+
+function normalizeCompletionItem(item) {
+  if (!item) return undefined;
+  if (typeof item === 'string') return { label: item };
+  const label = item.label === undefined || item.label === null ? '' : String(item.label);
+  if (!label) return undefined;
+  const out = { label };
+  // Extension APIs use VS Code enum values (0-based); LSP kinds are 1-based.
+  if (typeof item.kind === 'number') out.kind = item.kind + 1;
+  if (item.detail !== undefined && item.detail !== null) out.detail = String(item.detail);
+  if (item.documentation !== undefined && item.documentation !== null) {
+    out.documentation = normalizeMarkdown(item.documentation);
+  }
+  if (item.insertText !== undefined && item.insertText !== null) {
+    out.insertText =
+      typeof item.insertText === 'string'
+        ? item.insertText
+        : item.insertText.value !== undefined
+          ? String(item.insertText.value)
+          : String(item.insertText);
+  }
+  if (item.filterText !== undefined && item.filterText !== null) {
+    out.filterText = String(item.filterText);
+  }
+  if (item.sortText !== undefined && item.sortText !== null) out.sortText = String(item.sortText);
+  if (item.preselect !== undefined) out.preselect = Boolean(item.preselect);
+  if (item.textEdit) {
+    const textEdit = normalizeTextEdit(item.textEdit);
+    if (textEdit) out.textEdit = textEdit;
+  } else if (item.range) {
+    out.textEdit = {
+      range: normalizeRange(item.range),
+      newText: out.insertText !== undefined ? out.insertText : label,
+    };
+  }
+  if (item.command) {
+    const command = normalizeCommand(item.command);
+    if (command) out.command = command;
+  }
+  return out;
+}
+
+function normalizeDocumentSymbol(item, uri, container) {
+  if (!item) return undefined;
+  const name = item.name === undefined || item.name === null ? '' : String(item.name);
+  if (!name) return undefined;
+  // Extension APIs use VS Code enum values (0-based); LSP kind is 1-based.
+  const kind = typeof item.kind === 'number' ? item.kind + 1 : 0;
+  const location = item.location;
+  if (location) {
+    const locUri = uriString(location.uri) || uri;
+    const range = location.range || item.range || item.selectionRange;
+    if (!locUri || !range) return undefined;
+    const out = {
+      name,
+      kind,
+      location: { uri: locUri, range: normalizeRange(range) },
+    };
+    const containerName = item.containerName || container;
+    if (containerName) out.containerName = String(containerName);
+    return out;
+  }
+  const range = item.range || item.selectionRange;
+  const selectionRange = item.selectionRange || item.range;
+  if (!range || !selectionRange) return undefined;
+  const out = {
+    name,
+    kind,
+    range: normalizeRange(range),
+    selectionRange: normalizeRange(selectionRange),
+  };
+  if (item.detail !== undefined && item.detail !== null) out.detail = String(item.detail);
+  if (Array.isArray(item.children) && item.children.length > 0) {
+    out.children = item.children
+      .map((child) => normalizeDocumentSymbol(child, uri, name))
+      .filter(Boolean);
+  }
+  return out;
+}
+
+function normalizeCodeAction(item) {
+  if (!item) return undefined;
+  const title = item.title === undefined || item.title === null ? '' : String(item.title);
+  if (!title) return undefined;
+  const out = { title };
+  if (item.kind !== undefined && item.kind !== null) out.kind = String(item.kind);
+  if (item.isPreferred !== undefined) out.isPreferred = Boolean(item.isPreferred);
+  if (item.edit) {
+    const edit = normalizeWorkspaceEdit(item.edit);
+    if (edit) out.edit = edit;
+  }
+  if (item.command) {
+    const command = normalizeCommand(item.command);
+    if (command) out.command = command;
+  }
+  return out;
+}
+
+async function handleProvide(msg) {
+  const id = msg.id;
+  const kind = String(msg.kind || '');
+  const params = msg.params && typeof msg.params === 'object' ? msg.params : {};
+  try {
+    const languageId = params.languageId || 'plaintext';
+    await activateLanguageExtensions(languageId);
+    const path = params.path;
+    const snapshot = {
+      path,
+      languageId,
+      text: params.text === undefined || params.text === null ? '' : String(params.text),
+      version: typeof params.version === 'number' ? params.version : 1,
+    };
+    const doc = new vscode.TextDocument(snapshot);
+    const uri = uriString(doc.uri) || (path ? `file://${path}` : undefined);
+    const token = new vscode.CancellationTokenSource().token;
+    const providerKind = kind === 'prepareRename' ? 'rename' : kind;
+    const providers = state.providers.filter(
+      (entry) =>
+        entry.kind === providerKind && selectorMatches(entry.selector, languageId, path)
+    );
+    const handled = providers.length > 0;
+    let result = null;
+    if (kind === 'completion') {
+      const position = normalizePosition(params.position);
+      const context = params.context && typeof params.context === 'object' ? params.context : {};
+      const items = [];
+      let isIncomplete = false;
+      for (const entry of providers) {
+        if (typeof entry.provider.provideCompletionItems !== 'function') continue;
+        const value = await entry.provider.provideCompletionItems(doc, position, token, context);
+        if (!value) continue;
+        const list = Array.isArray(value) ? value : Array.isArray(value.items) ? value.items : [];
+        if (value && value.isIncomplete) isIncomplete = true;
+        for (const item of list) {
+          const normalized = normalizeCompletionItem(item);
+          if (normalized) items.push(normalized);
+        }
+      }
+      result = { items, isIncomplete };
+    } else if (kind === 'hover') {
+      const position = normalizePosition(params.position);
+      const parts = [];
+      let range;
+      for (const entry of providers) {
+        if (typeof entry.provider.provideHover !== 'function') continue;
+        const value = await entry.provider.provideHover(doc, position, token);
+        if (!value) continue;
+        const text = normalizeMarkdown(value.contents !== undefined ? value.contents : value);
+        if (text.trim()) parts.push(text);
+        if (!range && value.range) range = normalizeRange(value.range);
+      }
+      if (parts.length > 0) {
+        result = { contents: { kind: 'markdown', value: parts.join('\n\n') } };
+        if (range) result.range = range;
+      }
+    } else if (kind === 'definition') {
+      const position = normalizePosition(params.position);
+      const locations = [];
+      for (const entry of providers) {
+        if (typeof entry.provider.provideDefinition !== 'function') continue;
+        const value = await entry.provider.provideDefinition(doc, position, token);
+        if (!value) continue;
+        const list = Array.isArray(value) ? value : [value];
+        for (const item of list) {
+          const location = normalizeLocation(item);
+          if (location) locations.push(location);
+        }
+      }
+      result = locations;
+    } else if (kind === 'references') {
+      const position = normalizePosition(params.position);
+      const context = params.context && typeof params.context === 'object' ? params.context : {};
+      const locations = [];
+      for (const entry of providers) {
+        if (typeof entry.provider.provideReferences !== 'function') continue;
+        const value = await entry.provider.provideReferences(doc, position, context, token);
+        if (!value) continue;
+        for (const item of Array.isArray(value) ? value : [value]) {
+          const location = normalizeLocation(item);
+          if (location) locations.push(location);
+        }
+      }
+      result = locations;
+    } else if (kind === 'documentSymbol') {
+      const symbols = [];
+      for (const entry of providers) {
+        if (typeof entry.provider.provideDocumentSymbols !== 'function') continue;
+        const value = await entry.provider.provideDocumentSymbols(doc, token);
+        if (!value) continue;
+        for (const item of Array.isArray(value) ? value : [value]) {
+          const normalized = normalizeDocumentSymbol(item, uri);
+          if (normalized) symbols.push(normalized);
+        }
+      }
+      result = symbols;
+    } else if (kind === 'workspaceSymbol') {
+      const query = params.query === undefined || params.query === null ? '' : String(params.query);
+      const symbols = [];
+      for (const entry of providers) {
+        if (typeof entry.provider.provideWorkspaceSymbols !== 'function') continue;
+        const value = await entry.provider.provideWorkspaceSymbols(query, token);
+        if (!value) continue;
+        for (const item of Array.isArray(value) ? value : [value]) {
+          const normalized = normalizeDocumentSymbol(item, uri);
+          if (normalized) symbols.push(normalized);
+        }
+      }
+      result = symbols;
+    } else if (kind === 'codeAction') {
+      const range = normalizeRange(params.range);
+      const context = params.context && typeof params.context === 'object' ? params.context : {};
+      const actions = [];
+      for (const entry of providers) {
+        if (typeof entry.provider.provideCodeActions !== 'function') continue;
+        const value = await entry.provider.provideCodeActions(doc, range, context, token);
+        if (!value) continue;
+        for (const item of Array.isArray(value) ? value : [value]) {
+          const normalized = normalizeCodeAction(item);
+          if (normalized) actions.push(normalized);
+        }
+      }
+      result = actions;
+    } else if (kind === 'formatting') {
+      const options = params.options && typeof params.options === 'object' ? params.options : {};
+      const edits = [];
+      for (const entry of providers) {
+        if (typeof entry.provider.provideDocumentFormattingEdits !== 'function') continue;
+        const value = await entry.provider.provideDocumentFormattingEdits(doc, options, token);
+        if (!value) continue;
+        for (const item of Array.isArray(value) ? value : [value]) {
+          const normalized = normalizeTextEdit(item);
+          if (normalized) edits.push(normalized);
+        }
+      }
+      result = edits;
+    } else if (kind === 'prepareRename') {
+      const position = normalizePosition(params.position);
+      let prepared = null;
+      for (const entry of providers) {
+        if (typeof entry.provider.prepareRename !== 'function') continue;
+        const value = await entry.provider.prepareRename(doc, position, token);
+        if (!value) continue;
+        if (value.range) {
+          prepared = {
+            range: normalizeRange(value.range),
+            placeholder:
+              value.placeholder !== undefined && value.placeholder !== null
+                ? String(value.placeholder)
+                : undefined,
+          };
+        } else if (value.start && value.end) {
+          prepared = { range: normalizeRange(value) };
+        }
+        if (prepared) break;
+      }
+      result = prepared;
+    } else if (kind === 'rename') {
+      const position = normalizePosition(params.position);
+      const newName = params.newName === undefined || params.newName === null ? '' : String(params.newName);
+      let edit;
+      for (const entry of providers) {
+        if (typeof entry.provider.provideRenameEdits !== 'function') continue;
+        const value = await entry.provider.provideRenameEdits(doc, position, newName, token);
+        if (value) {
+          edit = normalizeWorkspaceEdit(value);
+          if (edit) break;
+        }
+      }
+      result = edit || { changes: {} };
+    }
+    send({ type: 'provideResult', id, kind, ok: true, handled, result });
+  } catch (err) {
+    send({
+      type: 'provideResult',
+      id,
+      kind,
+      ok: false,
+      handled: true,
+      error: err && err.message ? err.message : String(err),
+    });
+  }
 }
 
 function shutdown(code) {
@@ -759,6 +1228,9 @@ function handleLine(line) {
         break;
       case 'ackEdit':
         handleAckEdit(msg);
+        break;
+      case 'provide':
+        handleProvide(msg);
         break;
       case 'shutdown':
         shutdown(0);

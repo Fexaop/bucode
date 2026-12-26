@@ -329,6 +329,17 @@ pub enum ExtHostMessage {
     UpdateSettings { settings: Value },
     #[serde(rename = "ackEdit")]
     AckEdit { id: i64, ok: bool },
+    /// Ask registered extension language providers for a feature. `kind` is
+    /// one of `completion`, `hover`, `definition`, `references`,
+    /// `documentSymbol`, `workspaceSymbol`, `codeAction`, `formatting`,
+    /// `prepareRename` or `rename`; `params` carries a full document snapshot
+    /// plus feature-specific fields.
+    #[serde(rename = "provide")]
+    Provide {
+        id: i64,
+        kind: String,
+        params: Value,
+    },
     #[serde(rename = "shutdown")]
     Shutdown,
 }
@@ -386,6 +397,17 @@ pub enum ExtHostEvent {
     },
     /// The extension asked to open a document (`vscode.open`, `vscode.openWith`).
     OpenDocument { path: PathBuf },
+    /// Result of a [`ExtHostMessage::Provide`] request. `handled` is false
+    /// when no registered provider matched the requested feature and
+    /// document selector, which lets callers fall back to their default
+    /// "no language server" behavior. `result` is already normalized to
+    /// LSP-like JSON shapes.
+    ProviderResult {
+        request_id: i64,
+        kind: String,
+        handled: bool,
+        result: Result<Value, String>,
+    },
     /// The Bun process exited (stdout closed and the child was reaped).
     Exited { code: Option<i32> },
 }
@@ -737,6 +759,16 @@ impl ExtensionHost {
         })
     }
 
+    /// Ask extension language feature providers for `kind`. `request_id` is
+    /// echoed in [`ExtHostEvent::ProviderResult`].
+    pub fn provide(&self, kind: &str, params: Value, request_id: i64) -> bool {
+        self.send(ExtHostMessage::Provide {
+            id: request_id,
+            kind: kind.to_string(),
+            params,
+        })
+    }
+
     /// OS process id of the Bun host, if it was spawned.
     pub fn pid(&self) -> Option<u32> {
         self.inner.pid
@@ -1069,6 +1101,22 @@ struct RawOpenDocument {
     path: PathBuf,
 }
 
+#[derive(Deserialize)]
+struct RawProvideResult {
+    #[serde(default)]
+    id: i64,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    ok: bool,
+    #[serde(default)]
+    handled: bool,
+    #[serde(default)]
+    result: Value,
+    #[serde(default)]
+    error: Option<String>,
+}
+
 fn default_output_channel() -> String {
     "Extension Host".to_string()
 }
@@ -1161,6 +1209,22 @@ fn parse_event(value: Value) -> Result<Option<ExtHostEvent>, String> {
                 serde_json::from_value(value).map_err(|e| format!("bad openDocument event: {e}"))?;
             ExtHostEvent::OpenDocument { path: raw.path }
         }
+        "provideResult" => {
+            let raw: RawProvideResult = serde_json::from_value(value)
+                .map_err(|e| format!("bad provideResult event: {e}"))?;
+            ExtHostEvent::ProviderResult {
+                request_id: raw.id,
+                kind: raw.kind,
+                handled: raw.handled,
+                result: if raw.ok {
+                    Ok(raw.result)
+                } else {
+                    Err(raw
+                        .error
+                        .unwrap_or_else(|| "extension provider failed".into()))
+                },
+            }
+        }
         _ => return Ok(None),
     };
     Ok(Some(event))
@@ -1237,6 +1301,82 @@ mod tests {
                 assert_eq!(extensions[0].path, PathBuf::from("/tmp/ext"));
                 assert_eq!(commands[0].command, "sample.hello");
                 assert_eq!(commands[0].title, "Hello");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn provide_message_and_result_round_trip_shapes() {
+        let msg = ExtHostMessage::Provide {
+            id: 3,
+            kind: "completion".into(),
+            params: json!({ "path": "/tmp/a.py", "languageId": "python", "text": "pr", "version": 1 }),
+        };
+        let value = serde_json::to_value(&msg).unwrap();
+        assert_eq!(value["type"], "provide");
+        assert_eq!(value["id"], 3);
+        assert_eq!(value["kind"], "completion");
+        assert_eq!(value["params"]["languageId"], "python");
+
+        let ok = parse_event(json!({
+            "type": "provideResult",
+            "id": 3,
+            "kind": "completion",
+            "ok": true,
+            "handled": true,
+            "result": { "items": [{ "label": "print" }], "isIncomplete": false }
+        }))
+        .unwrap()
+        .unwrap();
+        match ok {
+            ExtHostEvent::ProviderResult {
+                request_id,
+                kind,
+                handled,
+                result,
+            } => {
+                assert_eq!(request_id, 3);
+                assert_eq!(kind, "completion");
+                assert!(handled);
+                assert_eq!(result.unwrap()["items"][0]["label"], "print");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let unhandled = parse_event(json!({
+            "type": "provideResult",
+            "id": 4,
+            "kind": "hover",
+            "ok": true,
+            "handled": false,
+            "result": null
+        }))
+        .unwrap()
+        .unwrap();
+        match unhandled {
+            ExtHostEvent::ProviderResult {
+                handled, result, ..
+            } => {
+                assert!(!handled);
+                assert!(result.unwrap().is_null());
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let err = parse_event(json!({
+            "type": "provideResult",
+            "id": 5,
+            "kind": "rename",
+            "ok": false,
+            "handled": true,
+            "error": "boom"
+        }))
+        .unwrap()
+        .unwrap();
+        match err {
+            ExtHostEvent::ProviderResult { result, .. } => {
+                assert_eq!(result.unwrap_err(), "boom");
             }
             other => panic!("unexpected event: {other:?}"),
         }
