@@ -248,6 +248,7 @@ impl Workbench {
             FocusArea::Search => self.search_key(e, window, cx),
             FocusArea::Explorer => self.explorer_key(e, window, cx),
             FocusArea::Terminal => self.terminal_key(e, window, cx),
+            FocusArea::DebugConsole => self.debug_console_key(e, window, cx),
             FocusArea::ScmInput => self.scm_key(e, window, cx),
             FocusArea::Settings => self.settings_key(e, cx),
             FocusArea::Editor => self.editor_key(e, window, cx),
@@ -270,8 +271,7 @@ impl Workbench {
         let chord = Chord {
             key: normalize_key(&e.keystroke.key),
             ctrl: mods.control,
-            shift: mods.shift
-                || matches!(e.keystroke.key.as_str(), "ISO_Left_Tab" | "BackTab"),
+            shift: mods.shift || matches!(e.keystroke.key.as_str(), "ISO_Left_Tab" | "BackTab"),
             alt: mods.alt,
         };
         let is_fn_key = chord.key.len() >= 2
@@ -311,8 +311,7 @@ impl Workbench {
                         }
                         Lookup::Prefix => {
                             self.pending_chords = single;
-                            self.status_message =
-                                Some("Waiting for second key chord...".into());
+                            self.status_message = Some("Waiting for second key chord...".into());
                             cx.notify();
                             return true;
                         }
@@ -338,7 +337,9 @@ impl Workbench {
     }
 
     fn multi_insert_text(&mut self, text: &str) {
-        let Some(open) = self.active_doc_mut() else { return };
+        let Some(open) = self.active_doc_mut() else {
+            return;
+        };
         if open.extra_cursors.is_empty() {
             if text.chars().count() == 1 {
                 open.doc.type_char(text.chars().next().unwrap());
@@ -370,7 +371,9 @@ impl Workbench {
     }
 
     fn multi_delete_backward(&mut self) {
-        let Some(open) = self.active_doc_mut() else { return };
+        let Some(open) = self.active_doc_mut() else {
+            return;
+        };
         if open.extra_cursors.is_empty() {
             open.doc.delete_backward();
             return;
@@ -400,7 +403,9 @@ impl Workbench {
     }
 
     fn multi_delete_forward(&mut self) {
-        let Some(open) = self.active_doc_mut() else { return };
+        let Some(open) = self.active_doc_mut() else {
+            return;
+        };
         if open.extra_cursors.is_empty() {
             open.doc.delete_forward();
             return;
@@ -441,7 +446,9 @@ impl Workbench {
     /// Move all cursors for plain arrow/Home/End keys when extra cursors exist.
     /// Returns false when there are no extra cursors or the key is not handled.
     fn multi_move_key(&mut self, key: &str) -> bool {
-        let Some(open) = self.active_doc_mut() else { return false };
+        let Some(open) = self.active_doc_mut() else {
+            return false;
+        };
         if open.extra_cursors.is_empty() {
             return false;
         }
@@ -935,11 +942,7 @@ impl Workbench {
 
     // ---- tabs / breadcrumbs -----------------------------------------------
 
-    pub(crate) fn render_editor_col(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    pub(crate) fn render_editor_col(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let mut col = div().class("editor-col");
         col = col.child(self.render_tabs(cx));
         if self.settings_open {
@@ -957,6 +960,9 @@ impl Workbench {
             col = col.child(self.render_viewport(cx));
         } else {
             col = col.child(self.render_welcome(cx));
+        }
+        if self.debug.is_active() {
+            col = col.child(self.render_debug_toolbar(cx));
         }
         if self.panel_visible {
             col = col.child(self.render_panel_resizer(cx));
@@ -1031,12 +1037,7 @@ impl Workbench {
                             cx.notify();
                         }),
                     )
-                    .child(
-                        img()
-                            .src("assets/icons/close.svg")
-                            .w(px(11.0))
-                            .h(px(11.0)),
-                    ),
+                    .child(img().src("assets/icons/close.svg").w(px(11.0)).h(px(11.0))),
             );
             bar = bar.child(tab);
         }
@@ -1053,7 +1054,11 @@ impl Workbench {
                         }),
                     )
                     .child(div().class("tab-top"))
-                    .child(div().class("icon").child(img().src("assets/icons/settings.svg")))
+                    .child(
+                        div()
+                            .class("icon")
+                            .child(img().src("assets/icons/settings.svg")),
+                    )
                     .child(span().class("tab-name").child("Settings"))
                     .child(
                         div()
@@ -1068,12 +1073,7 @@ impl Workbench {
                                     cx.notify();
                                 }),
                             )
-                            .child(
-                                img()
-                                    .src("assets/icons/close.svg")
-                                    .w(px(11.0))
-                                    .h(px(11.0)),
-                            ),
+                            .child(img().src("assets/icons/close.svg").w(px(11.0)).h(px(11.0))),
                     ),
             );
         }
@@ -1167,6 +1167,10 @@ impl Workbench {
         let vp_h = self.geom.vp_h;
         let show_cursor = matches!(self.focus, FocusArea::Editor | FocusArea::Find);
         let line_numbers = self.settings.line_numbers;
+        let breakpoint_path = self.docs[idx].doc.path.clone();
+        let paused_line = self.debug.paused_location().and_then(|(path, line)| {
+            (breakpoint_path.as_deref() == Some(path.as_path())).then_some(line)
+        });
 
         let find_open = self.find.open;
         let find_focus = self.focus == FocusArea::Find;
@@ -1228,7 +1232,11 @@ impl Workbench {
                 cached_text.clone()
             };
             let line_len = self.docs[idx].doc.line_len(line);
-            let end_col = if end_col == usize::MAX { line_len } else { end_col };
+            let end_col = if end_col == usize::MAX {
+                line_len
+            } else {
+                end_col
+            };
             rows.push(RowView {
                 row: r,
                 line,
@@ -1299,6 +1307,23 @@ impl Workbench {
             }
         }
 
+        // paused stack-frame line (VS Code's yellow debug line)
+        if let Some(pl) = paused_line {
+            for rv in &rows {
+                if rv.line == pl {
+                    let y = rv.row as f32 * LINE_H - scroll_y;
+                    layers.push(
+                        div()
+                            .class("debug-line")
+                            .left(px(gutter_w))
+                            .top(px(y))
+                            .w(px((vp_w - gutter_w - 14.0).max(10.0)))
+                            .h(px(LINE_H)),
+                    );
+                }
+            }
+        }
+
         // selection and find highlight rectangles (under the text)
         let mut rects: Vec<Div> = Vec::new();
         for rv in &rows {
@@ -1357,8 +1382,7 @@ impl Workbench {
                 }
             }
         }
-        let diag_list = self
-            .docs[idx]
+        let diag_list = self.docs[idx]
             .doc
             .path
             .clone()
@@ -1393,11 +1417,7 @@ impl Workbench {
                     continue;
                 }
                 let sc = sc_raw.max(rv.start_col);
-                let ec = if is_point {
-                    sc
-                } else {
-                    ec_raw.min(rv.end_col)
-                };
+                let ec = if is_point { sc } else { ec_raw.min(rv.end_col) };
                 let d0 = segment_disp(rv, sc);
                 let d1 = if is_point {
                     d0 + 1
@@ -1533,10 +1553,7 @@ impl Workbench {
                     .top(px(y))
                     .left(px(text_left))
             } else {
-                div()
-                    .class("code-line code")
-                    .top(px(y))
-                    .left(px(text_left))
+                div().class("code-line code").top(px(y)).left(px(text_left))
             };
             line_el = line_el.children(spans);
             if rv.folded {
@@ -1555,6 +1572,32 @@ impl Workbench {
                         .top(px(y))
                         .child(if rv.folded { "▸" } else { "▾" }),
                 );
+            }
+
+            if rv.first_seg {
+                if let Some(path) = &breakpoint_path {
+                    if let Some(enabled) = self.debug.breakpoints.state_for(path, rv.line) {
+                        numbers.push(
+                            div()
+                                .id(format!("breakpoint-{}", rv.line))
+                                .class(if enabled {
+                                    "breakpoint-dot"
+                                } else {
+                                    "breakpoint-dot disabled"
+                                })
+                                .top(px(y + 4.5)),
+                        );
+                    }
+                }
+                if paused_line == Some(rv.line) {
+                    numbers.push(
+                        div()
+                            .id("debug-paused-arrow")
+                            .class("debug-arrow")
+                            .top(px(y + 1.0))
+                            .child("▶"),
+                    );
+                }
             }
 
             if line_numbers && rv.first_seg {
@@ -1621,34 +1664,41 @@ impl Workbench {
         }
 
         // gutter (fixed horizontally, scrolls vertically with the text)
-        let mut gutter = div()
-            .class("gutter")
-            .w(px(gutter_w))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, e: &MouseDownEvent, _, cx| {
-                    this.refresh_active_wrap();
-                    let rel_y = e.position.y.0 - this.geom.vp_y;
-                    let scroll_y = this.active_doc().map(|o| o.scroll_y).unwrap_or(0.0);
-                    let row_count = this.active_row_count().max(1);
-                    let row = ((rel_y + scroll_y) / LINE_H).floor().max(0.0) as usize;
-                    let row = row.min(row_count.saturating_sub(1));
-                    let line = this.line_for_row(row);
-                    let rel_x = e.position.x.0 - this.geom.vp_x;
-                    if rel_x < 18.0 && this.foldable_at_line(line) {
-                        this.toggle_fold_at(line);
-                        cx.stop_propagation();
-                        cx.notify();
-                        return;
-                    }
-                    if let Some(open) = this.active_doc_mut() {
-                        open.doc.select_line_at(line);
-                    }
-                    this.focus = FocusArea::Editor;
+        let mut gutter = div().class("gutter").w(px(gutter_w)).on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                this.refresh_active_wrap();
+                let rel_y = e.position.y.0 - this.geom.vp_y;
+                let scroll_y = this.active_doc().map(|o| o.scroll_y).unwrap_or(0.0);
+                let row_count = this.active_row_count().max(1);
+                let row = ((rel_y + scroll_y) / LINE_H).floor().max(0.0) as usize;
+                let row = row.min(row_count.saturating_sub(1));
+                let line = this.line_for_row(row);
+                let rel_x = e.position.x.0 - this.geom.vp_x;
+                if rel_x < 16.0 && this.foldable_at_line(line) {
+                    this.toggle_fold_at(line);
                     cx.stop_propagation();
                     cx.notify();
-                }),
-            );
+                    return;
+                }
+                if (16.0..34.0).contains(&rel_x)
+                    && this
+                        .active_doc()
+                        .is_some_and(|open| open.doc.path.is_some())
+                {
+                    this.debug_toggle_breakpoint_on_line(line, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                if let Some(open) = this.active_doc_mut() {
+                    open.doc.select_line_at(line);
+                }
+                this.focus = FocusArea::Editor;
+                cx.stop_propagation();
+                cx.notify();
+            }),
+        );
         for n in numbers {
             gutter = gutter.child(n);
         }
@@ -1918,12 +1968,7 @@ impl Workbench {
                                         cx.notify();
                                     }),
                                 )
-                                .child(
-                                    img()
-                                        .src("assets/icons/close.svg")
-                                        .w(px(12.0))
-                                        .h(px(12.0)),
-                                ),
+                                .child(img().src("assets/icons/close.svg").w(px(12.0)).h(px(12.0))),
                         ),
                 );
             if find_replace_open {
@@ -2021,9 +2066,12 @@ impl Workbench {
                     let width = ((text.chars().count().min(90) as f32) * 0.72).clamp(2.0, 60.0);
                     let is_comment = trimmed.starts_with("//") || trimmed.starts_with('#');
                     let is_keyword = !is_comment
-                        && ["fn ", "pub ", "let ", "const ", "struct ", "enum ", "impl ", "use ", "return ", "if ", "class ", "def "]
-                            .iter()
-                            .any(|kw| trimmed.starts_with(kw));
+                        && [
+                            "fn ", "pub ", "let ", "const ", "struct ", "enum ", "impl ", "use ",
+                            "return ", "if ", "class ", "def ",
+                        ]
+                        .iter()
+                        .any(|kw| trimmed.starts_with(kw));
                     let kind = if is_comment {
                         1
                     } else if is_keyword {
@@ -2031,7 +2079,11 @@ impl Workbench {
                     } else {
                         0
                     };
-                    bars.push(super::MinimapBar { row: r, width, kind });
+                    bars.push(super::MinimapBar {
+                        row: r,
+                        width,
+                        kind,
+                    });
                 }
             }
             let bars = Rc::new(bars);
@@ -2049,7 +2101,8 @@ impl Workbench {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, e: &MouseDownEvent, _, cx| {
-                    let rel_y = (e.position.y.0 - this.geom.vp_y).clamp(0.0, this.geom.vp_h.max(1.0));
+                    let rel_y =
+                        (e.position.y.0 - this.geom.vp_y).clamp(0.0, this.geom.vp_h.max(1.0));
                     let frac = rel_y / this.geom.vp_h.max(1.0);
                     this.refresh_active_wrap();
                     let line_count = this.active_doc().map(|o| o.doc.line_count()).unwrap_or(0);
@@ -2070,24 +2123,27 @@ impl Workbench {
             )
             // Paint every bar on one canvas instead of building hundreds of
             // absolutely-positioned divs every frame.
-            .child(canvas(move |bounds, painter| {
-                let x = bounds.origin.x + 4.0;
-                let oy = bounds.origin.y;
-                for bar in bars.iter() {
-                    let color = match bar.kind {
-                        1 => comment,
-                        2 => keyword,
-                        _ => base,
-                    };
-                    painter.fill(
-                        Bounds {
-                            origin: point(x, oy + bar.row as f32 * 3.0),
-                            size: size(bar.width, 2.0),
-                        },
-                        color,
-                    );
-                }
-            }).class("minimap-canvas"));
+            .child(
+                canvas(move |bounds, painter| {
+                    let x = bounds.origin.x + 4.0;
+                    let oy = bounds.origin.y;
+                    for bar in bars.iter() {
+                        let color = match bar.kind {
+                            1 => comment,
+                            2 => keyword,
+                            _ => base,
+                        };
+                        painter.fill(
+                            Bounds {
+                                origin: point(x, oy + bar.row as f32 * 3.0),
+                                size: size(bar.width, 2.0),
+                            },
+                            color,
+                        );
+                    }
+                })
+                .class("minimap-canvas"),
+            );
         let _ = &mut minimap;
         minimap
     }

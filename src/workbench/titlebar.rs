@@ -8,22 +8,24 @@ use crate::model::commands::{COMMANDS, CommandGroup};
 
 use super::{PaletteMode, Workbench};
 
-const MENUS: &[(CommandGroup, &str, f32)] = &[
-    (CommandGroup::File, "File", 35.0),
-    (CommandGroup::Edit, "Edit", 74.0),
-    (CommandGroup::Selection, "Selection", 110.0),
-    (CommandGroup::View, "View", 179.0),
-    (CommandGroup::Go, "Go", 219.0),
-    (CommandGroup::Preferences, "Preferences", 249.0),
-    (CommandGroup::Terminal, "Terminal", 355.0),
-    (CommandGroup::Help, "Help", 420.0),
+const MENUS: &[(CommandGroup, &str)] = &[
+    (CommandGroup::File, "File"),
+    (CommandGroup::Edit, "Edit"),
+    (CommandGroup::Selection, "Selection"),
+    (CommandGroup::View, "View"),
+    (CommandGroup::Go, "Go"),
+    (CommandGroup::Debug, "Run"),
+    (CommandGroup::Preferences, "Preferences"),
+    (CommandGroup::Terminal, "Terminal"),
+    (CommandGroup::Help, "Help"),
 ];
 
 impl Workbench {
     pub(crate) fn render_titlebar(&mut self, cx: &mut Context<Self>) -> Div {
         let mut menubar = div().class("menubar");
-        for (group, label, _) in MENUS {
+        for (group, label) in MENUS {
             let group = *group;
+            let label = *label;
             let open = self.menu == Some(group);
             let classes = if open {
                 "menu-title open"
@@ -31,22 +33,26 @@ impl Workbench {
                 "menu-title"
             };
             let id = format!("menu-{label}");
+            let bounds_id = id.clone();
             menubar = menubar.child(
                 div()
                     .id(id)
                     .class(classes)
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            this.menu = if this.menu == Some(group) {
-                                None
+                        cx.listener(move |this, _, window, cx| {
+                            if this.menu == Some(group) {
+                                this.menu = None;
                             } else {
-                                Some(group)
-                            };
+                                if let Some(b) = window.bounds_of(&bounds_id) {
+                                    this.menu_x = b.origin.x;
+                                }
+                                this.menu = Some(group);
+                            }
                             cx.notify();
                         }),
                     )
-                    .child(*label),
+                    .child(label),
             );
         }
 
@@ -119,11 +125,7 @@ impl Workbench {
             rows.push(row);
         }
 
-        let x = MENUS
-            .iter()
-            .find(|(g, _, _)| *g == group)
-            .map(|(_, _, x)| *x)
-            .unwrap_or(35.0);
+        let x = self.menu_x;
         let scrim = div().class("menu-scrim").on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, _, _, cx| {

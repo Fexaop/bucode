@@ -13,13 +13,14 @@ one native process, real widgets, no webview.
 ## Status
 
 **bucode 0.2.0** is a heavy native workbench: rope-backed documents with
-TextMate highlighting, an LSP client, a PTY terminal, git source control, a
-file watcher, async workspace search, a bottom panel, and a Bun extension host
-that runs folders of VS Code-style extensions.
+TextMate highlighting, an LSP client, a DAP debugger with breakpoints, call
+stack, variables, watch and Debug Console, a PTY terminal, git source control,
+a file watcher, async workspace search, a bottom panel, and a Bun extension
+host that runs folders of VS Code-style extensions.
 
-It is still not a 1:1 VS Code port — there is no debugger/DAP, the extension
-host implements a focused subset of the `vscode` API, and there is no
-marketplace. See [Roadmap and gaps](#roadmap-and-gaps).
+It is still not a 1:1 VS Code port — there is no marketplace, no split editor
+groups, and the extension host implements a focused subset of the `vscode`
+API. See [Roadmap and gaps](#roadmap-and-gaps).
 
 ## What works
 
@@ -34,7 +35,9 @@ marketplace. See [Roadmap and gaps](#roadmap-and-gaps).
   line, click-through), Source Control (branch switcher, sync/fetch/pull/push
   menu, commit/amend, staged/unstaged/merge groups, per-file and bulk
   stage/unstage/discard, stash/pop, create branch, file icons and status
-  letters like VS Code), Extensions (VS Code-style cards with icons,
+  letters like VS Code), Run and Debug (launch configuration picker, Start
+  button, breakpoints with enable/disable/remove, call stack, variables, watch
+  expressions, debug toolbar), Extensions (VS Code-style cards with icons,
   descriptions, publisher/version and a per-row gear menu for Enable/Disable
   globally or per workspace), and a Settings gear pinned to the bottom of the
   activity bar.
@@ -62,10 +65,22 @@ marketplace. See [Roadmap and gaps](#roadmap-and-gaps).
 - **Session restore**: open tabs, active tab, cursor and scroll positions are
   saved per workspace root and restored on the next launch.
 - **Bottom panel** (`Ctrl+J`): Problems (diagnostics from every open document),
-  Output (LSP/extension log), and Terminal.
+  Output (LSP/extension log), Debug Console (REPL evaluation with `>` prompt)
+  and Terminal.
 - **Command palette** (`Ctrl+Shift+P`), **Quick Open** (`Ctrl+P`), **Go to
   Line/Column** (`Ctrl+G`), **Go to Symbol in Editor** (`Ctrl+Shift+O`), input
   prompts and confirmation dialogs.
+- **Run and Debug** (`Ctrl+Shift+D`): VS Code `launch.json` configurations
+  (JSONC), a configuration picker, Debug Adapter Protocol over stdio, floating
+  debug toolbar (continue/pause, step over/into/out, restart, stop), breakpoints
+  from the gutter or `F9` with verified/hollow markers, paused-line highlight
+  and gutter arrow, call stack, scopes/variables, watch expressions and a Debug
+  Console (`Ctrl+Shift+Y`). The status bar turns blue while debugging.
+  `F5` starts or continues, `Shift+F5` stops, `Ctrl+Shift+F5` restarts, `F6`
+  pauses, `F10` steps over, `F11` steps into and `Shift+F11` steps out.
+  Launch variables `${workspaceFolder}`, `${file}`, `${relativeFile}`,
+  `${fileBasename}`, `${fileBasenameNoExtension}`, `${fileDirname}`,
+  `${fileExtname}` and `${env:NAME}` are resolved when a session starts.
 - **Status bar**: git branch, status messages, cursor line/column, indentation,
   encoding, EOL, language, and extension-contributed items.
 - **Welcome page** when nothing is open.
@@ -205,6 +220,14 @@ bucode --help
 | `Ctrl+Shift+F` | Show Search |
 | `Ctrl+Shift+G` | Show Source Control |
 | `Ctrl+Shift+X` | Show Extensions |
+| `Ctrl+Shift+D` | Show Run and Debug |
+| `F5` | Start Debugging / Continue |
+| `Shift+F5` | Stop Debugging |
+| `Ctrl+Shift+F5` | Restart Debugging |
+| `F6` | Pause Debugging |
+| `F9` | Toggle Breakpoint |
+| `F10` / `F11` / `Shift+F11` | Step Over / Step Into / Step Out |
+| `Ctrl+Shift+Y` | Debug Console |
 | `Ctrl+J` | Toggle Panel |
 | `Ctrl+Shift+M` | Problems |
 | ``Ctrl+` `` | Toggle Terminal (auto-starts shell) |
@@ -272,6 +295,53 @@ the selected User or Workspace scope (`.bucode/settings.json`).
 | `bucode.searchExclude` / `search.exclude` | `[]` / `{}` | Extra names ignored by workspace search |
 | `bucode.terminalShell` / `terminal.integrated.shell` | `$SHELL` | Shell for the integrated terminal |
 | `bucode.lspServers` | `{}` | Map language id → argv array, e.g. `{"python": ["python3", "-m", "pyright"]}`; empty = auto-detect |
+| `bucode.debugAdapters` | `{}` | Map debugger `type` → DAP adapter argv, e.g. `{"lldb": ["lldb-dap"]}`; falls back to a configuration's `debugAdapterCommand`, then PATH auto-detection |
+
+### Debugging
+
+Create `.vscode/launch.json` with any debugger `type` and point bucode at a
+stdio Debug Adapter Protocol server, either per configuration or in settings:
+
+```jsonc
+// .vscode/launch.json (comments and trailing commas are allowed)
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Debug Rust",
+      "type": "lldb",
+      "request": "launch",
+      "program": "${workspaceFolder}/target/debug/app",
+      "args": [],
+      "cwd": "${workspaceFolder}",
+      "debugAdapterCommand": ["lldb-dap", "--stdio"]
+    }
+  ]
+}
+```
+
+```jsonc
+// settings.json — adapter per debugger type instead of per configuration
+{ "bucode.debugAdapters": { "lldb": ["lldb-dap", "--stdio"] } }
+```
+
+Adapter lookup order: `debugAdapterCommand` in the configuration, then
+`bucode.debugAdapters[type]`, then PATH auto-detection for `lldb`/`cppdbg`
+(`lldb-dap`), `go` (`dlv dap`) and `python`/`debugpy`
+(`python3 -m debugpy.adapter`). Both `launch` and `attach` requests work; the
+resolved configuration is sent as the request arguments, with `cwd` defaulting
+to the workspace folder. The protocol client supports initialize /
+configurationDone, setBreakpoints, setExceptionBreakpoints, threads,
+stackTrace, scopes, variables, continue, next, stepIn, stepOut, pause,
+evaluate and disconnect, plus output/stopped/continued/exited/terminated/
+breakpoint events. Reverse adapter requests (runInTerminal, startDebugging)
+are declined cleanly.
+
+Run and Debug reads launch configurations and adapter settings from the
+workspace and user layers, refreshes when `launch.json` changes on disk, and
+cancels an active session when the folder changes (breakpoints and watches are
+kept). One debug session runs at a time with one selected stack frame; the
+first frame's scopes and variables are loaded automatically on stop.
 
 ### Extensions
 
@@ -331,7 +401,7 @@ Timestamp** commands.
 | ![Command palette](docs/screenshots/palette.png) | ![Find widget](docs/screenshots/find.png) |
 | ![Search panel](docs/screenshots/search.png) | ![Quick open](docs/screenshots/quickopen.png) |
 | ![Select all](docs/screenshots/select.png) | ![Light theme](docs/screenshots/light.png) |
-| ![Welcome](docs/screenshots/welcome.png) | |
+| ![Welcome](docs/screenshots/welcome.png) | ![Run and Debug](docs/screenshots/debug.png) |
 
 </details>
 
@@ -408,9 +478,11 @@ src/
     git.rs                git status parsing
     terminal.rs           VT100 terminal model
     fuzzy.rs              fuzzy matching and ranking
+    debug.rs              breakpoints, launch.json configs, DAP payload parsers, debug state
     commands.rs           command registry
   services/               background workers and integrations
     lsp.rs                stdio JSON-RPC LSP client
+    dap.rs                stdio Debug Adapter Protocol client
     pty.rs                portable-pty terminal sessions
     watcher.rs            recursive notify file watcher
     persist.rs            debounced file writer
@@ -424,7 +496,8 @@ src/
     git.rs                Source Control panel
     editor.rs             tabs, breadcrumbs, row-based viewport, keys/mouse
     lsp.rs                diagnostics, completion, hover, symbols, formatting
-    panel.rs              Problems / Output / Terminal panel
+    debug.rs              Run and Debug view, DAP session state machine, debug toolbar, Debug Console
+    panel.rs              Problems / Output / Debug Console / Terminal panel
     extensions.rs         extension host bridge
     themes.rs             active theme/icon state, extension theme loading
     overlay.rs            command palette, quick open, input, confirm
@@ -440,8 +513,8 @@ More detail, invariants and trade-offs: [ARCHITECTURE.md](ARCHITECTURE.md).
 cargo test
 ```
 
-Covers 111 model/service unit tests, 9 extension-host integration tests
-(`tests/exthost.rs`, real Bun host + shim) and 34 headless end-to-end tests
+Covers 119 model/service unit tests, 9 extension-host integration tests
+(`tests/exthost.rs`, real Bun host + shim) and 35 headless end-to-end tests
 (`tests/workbench.rs`) that drive the real window, layout, keys and mouse
 events: editing, undo/redo, save, tabs and confirmation, explorer, search,
 palette, quick open, find/replace, go to line, diagnostics/completion/hover/
@@ -452,7 +525,11 @@ workspace settings, extension enable/disable menus, live search options,
 built-in and extension color/icon theme hover previews, resizable
 sidebar/panel splitters, session restore, word wrap, folding, multi-cursor,
 auto-save, tab cycling, and extension host commands/edits/status/diagnostics/
-workspace APIs.
+workspace APIs, plus a full DAP debug session against
+`tests/support/mock_dap.py` (configuration picker, F9 breakpoints, stop on
+entry, stack/scopes/variables, watch expressions, Debug Console evaluation,
+step over, frame selection, continue to breakpoint, disconnect and the
+missing-adapter error path).
 
 Visual checks can be regenerated with:
 
@@ -465,13 +542,18 @@ cargo run --release -- --screenshot docs/screenshots/light.png --state light src
 ## Roadmap and gaps
 
 Implemented since 0.1: rope storage, TextMate highlighting, settings/
-keybindings/themes/session, LSP, PTY terminal, git SCM, file watcher, async
-search, bottom panel, Bun extension host, replace, brackets, minimap,
-auto-save, go-to-symbol, word wrap, folding, multi-cursor.
+keybindings/themes/session, LSP, DAP debugger, PTY terminal, git SCM, file
+watcher, async search, bottom panel, Bun extension host, replace, brackets,
+minimap, auto-save, go-to-symbol, word wrap, folding, multi-cursor.
 
 Still missing or approximate:
 
-- **Debugger / DAP**: not implemented.
+- **Debugger**: one stdio debug session at a time; no launch compounds or
+  `${input:...}` prompts, no conditional/log breakpoints, function breakpoints
+  or exception-filter UI, no variable expansion/paging or set-variable, no
+  watch editing or Debug Console completion/history, and reverse requests
+  (`runInTerminal`, `startDebugging`) are declined. `launch.json` variables are
+  resolved when a session starts.
 - **Extensions**: no marketplace/installer; VS Code extension folders,
   color themes, icon themes and contributed commands can be used directly
   from the scanned extension directories. The `vscode` shim covers a focused

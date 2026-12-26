@@ -68,6 +68,11 @@ SHORTCUTS:
     Ctrl+B          Toggle Side Bar
     Ctrl+Shift+E    Explorer
     Ctrl+Shift+F    Search
+    Ctrl+Shift+D    Run and Debug
+    F5              Start / Continue Debugging
+    Shift+F5        Stop Debugging
+    F9              Toggle Breakpoint
+    Ctrl+Shift+Y    Debug Console
     Ctrl+S          Save
     Ctrl+F          Find
     Ctrl+G          Go to Line

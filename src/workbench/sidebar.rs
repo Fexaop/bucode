@@ -54,7 +54,7 @@ pub(super) fn classic_file_icon(lang: Language) -> Div {
 
 impl Workbench {
     pub(crate) fn render_activity(&mut self, cx: &mut Context<Self>) -> Div {
-        let items: [(SidebarView, &str, &str); 4] = [
+        let items: [(SidebarView, &str, &str); 5] = [
             (
                 SidebarView::Explorer,
                 "Explorer",
@@ -65,6 +65,11 @@ impl Workbench {
                 SidebarView::SourceControl,
                 "Source Control",
                 "assets/icons/git.svg",
+            ),
+            (
+                SidebarView::Debug,
+                "Run and Debug",
+                "assets/icons/debug.svg",
             ),
             (
                 SidebarView::Extensions,
@@ -96,6 +101,9 @@ impl Workbench {
                         if view == SidebarView::SourceControl {
                             this.refresh_git(cx);
                         }
+                        if view == SidebarView::Debug {
+                            this.reload_debug_configs();
+                        }
                     }
                     cx.notify();
                 }))
@@ -112,22 +120,20 @@ impl Workbench {
         // VS Code places the Manage / Settings gear at the bottom of the
         // activity bar, separated from the views.
         let settings_active = self.settings_open;
-        bar = bar
-            .child(div().class("activity-spacer"))
-            .child(
-                div()
-                    .id("activity-Settings")
-                    .class(if settings_active {
-                        "activity-item active"
-                    } else {
-                        "activity-item"
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.open_settings_view(cx);
-                    }))
-                    .child(div().class("activity-indicator"))
-                    .child(img().src("assets/icons/settings.svg")),
-            );
+        bar = bar.child(div().class("activity-spacer")).child(
+            div()
+                .id("activity-Settings")
+                .class(if settings_active {
+                    "activity-item active"
+                } else {
+                    "activity-item"
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.open_settings_view(cx);
+                }))
+                .child(div().class("activity-indicator"))
+                .child(img().src("assets/icons/settings.svg")),
+        );
         bar
     }
 
@@ -136,6 +142,7 @@ impl Workbench {
             SidebarView::Explorer => "Explorer",
             SidebarView::Search => "Search",
             SidebarView::SourceControl => "Source Control",
+            SidebarView::Debug => "Run and Debug",
             SidebarView::Extensions => "Extensions",
             SidebarView::Settings => "Settings",
         };
@@ -143,6 +150,7 @@ impl Workbench {
             SidebarView::Explorer => self.render_explorer_body(cx),
             SidebarView::Search => self.render_search_body(cx),
             SidebarView::SourceControl => self.render_scm_body(cx),
+            SidebarView::Debug => self.render_debug_body(cx),
             SidebarView::Extensions => self.render_extensions_body(cx),
             SidebarView::Settings => self.render_settings_body(cx),
         };
@@ -399,10 +407,8 @@ impl Workbench {
     /// Cancel any in-flight search and clear its results.
     pub(crate) fn invalidate_search(&mut self) {
         self.search_generation = self.search_generation.wrapping_add(1);
-        self.search_token.fetch_add(
-            1,
-            std::sync::atomic::Ordering::SeqCst,
-        );
+        self.search_token
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.search_searched = false;
         self.search_running = false;
         self.search_results.clear();
@@ -445,14 +451,8 @@ impl Workbench {
                 if shared_token.load(std::sync::atomic::Ordering::SeqCst) != token {
                     return;
                 }
-                let hits = search_text_options(
-                    &root,
-                    &query,
-                    300,
-                    &excludes,
-                    case_sensitive,
-                    whole_word,
-                );
+                let hits =
+                    search_text_options(&root, &query, 300, &excludes, case_sensitive, whole_word);
                 if shared_token.load(std::sync::atomic::Ordering::SeqCst) != token {
                     return;
                 }

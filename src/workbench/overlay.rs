@@ -234,6 +234,38 @@ impl Workbench {
                     }
                 }
             }
+            PaletteMode::DebugConfigs => {
+                for (idx, cfg) in self.debug.configs.iter().enumerate() {
+                    let label = cfg.name.clone();
+                    let detail = if idx == self.debug.selected_config {
+                        format!("{} · Current", cfg.debug_type)
+                    } else {
+                        format!("{} · {}", cfg.debug_type, cfg.request)
+                    };
+                    let payload = PalettePayload::DebugConfig(idx);
+                    if query.is_empty() {
+                        scored.push((
+                            0,
+                            PaletteItem {
+                                label,
+                                detail,
+                                positions: Vec::new(),
+                                payload,
+                            },
+                        ));
+                    } else if let Some(m) = fuzzy_match(query, &label) {
+                        scored.push((
+                            m.score,
+                            PaletteItem {
+                                label,
+                                detail,
+                                positions: m.positions,
+                                payload,
+                            },
+                        ));
+                    }
+                }
+            }
             PaletteMode::QuickOpen => {
                 let root = self.workspace.root.clone();
                 for path in &self.workspace.file_index {
@@ -323,6 +355,15 @@ impl Workbench {
                     self.run_extension_command(&command, cx);
                     return;
                 }
+                PalettePayload::DebugConfig(idx) => {
+                    if idx < self.debug.configs.len() {
+                        self.debug.selected_config = idx;
+                        self.status_message = Some(format!(
+                            "Debug configuration: {}",
+                            self.debug.configs[idx].name
+                        ));
+                    }
+                }
                 PalettePayload::Location {
                     path,
                     line,
@@ -333,12 +374,12 @@ impl Workbench {
                         let line_count = self.docs[idx].doc.line_count();
                         let line = line.min(line_count.saturating_sub(1));
                         let line_text = self.docs[idx].doc.line(line).into_owned();
-                        let col = crate::model::document::char_col_from_utf16(&line_text, utf16_col);
+                        let col =
+                            crate::model::document::char_col_from_utf16(&line_text, utf16_col);
                         self.docs[idx]
                             .doc
                             .set_cursor(crate::model::document::Position::new(line, col), false);
-                        self.docs[idx].scroll_y =
-                            (line as f32 * super::LINE_H - 80.0).max(0.0);
+                        self.docs[idx].scroll_y = (line as f32 * super::LINE_H - 80.0).max(0.0);
                         self.clamp_scroll();
                         self.ensure_cursor_visible();
                         self.focus = FocusArea::Editor;
@@ -607,6 +648,7 @@ impl Workbench {
             PaletteMode::ColorTheme => "Select color theme",
             PaletteMode::IconTheme => "Select file icon theme",
             PaletteMode::Symbols => "Go to symbol in editor",
+            PaletteMode::DebugConfigs => "Select debug configuration",
         };
         let input = if state.query.is_empty() {
             span().class("palette-input placeholder").child(placeholder)
@@ -718,14 +760,15 @@ impl Workbench {
                     );
             }
             ConfirmAction::DiscardFile { .. } => {
-                buttons = buttons.child(
-                    div()
-                        .class("btn danger")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.confirm_choice(true, window, cx)
-                        }))
-                        .child("Discard"),
-                );
+                buttons =
+                    buttons.child(
+                        div()
+                            .class("btn danger")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.confirm_choice(true, window, cx)
+                            }))
+                            .child("Discard"),
+                    );
             }
         }
         div()

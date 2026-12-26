@@ -38,7 +38,11 @@ fn open(cx: &mut App, initial: Option<&Path>) -> WindowHandle<Workbench> {
     open_with_config(cx, initial, &config)
 }
 
-fn open_with_config(cx: &mut App, initial: Option<&Path>, config: &Path) -> WindowHandle<Workbench> {
+fn open_with_config(
+    cx: &mut App,
+    initial: Option<&Path>,
+    config: &Path,
+) -> WindowHandle<Workbench> {
     let opts = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds {
             origin: point(px(0.0), px(0.0)),
@@ -1011,7 +1015,10 @@ fn watcher_reloads_tree_and_external_file() {
         std::fs::write(&file, "three\n").unwrap();
         cx.draw(w);
         pump_until(cx, w, &h, std::time::Duration::from_secs(2), |wb| {
-            wb.status_message.as_deref().unwrap_or("").contains("unsaved")
+            wb.status_message
+                .as_deref()
+                .unwrap_or("")
+                .contains("unsaved")
         });
         assert_eq!(wb(&h, cx).docs[0].doc.text(), "Xtwo\n");
     });
@@ -1036,7 +1043,11 @@ fn git_panel_stage_commit_and_discard() {
             .current_dir(&dir)
             .output()
             .unwrap();
-        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
     run(&["init", "-q"]);
@@ -1055,7 +1066,11 @@ fn git_panel_stage_commit_and_discard() {
         let loaded = pump_until(cx, w, &h, timeout, |wb| {
             wb.git_status.is_repo && wb.git_status.change_count() == 2
         });
-        assert!(loaded, "git status did not load; {:?}", wb(&h, cx).git_status);
+        assert!(
+            loaded,
+            "git status did not load; {:?}",
+            wb(&h, cx).git_status
+        );
 
         // Ctrl+Shift+G opens Source Control with the commit box and rows.
         cx.simulate_key_with(w, "", "g", true, true);
@@ -1068,16 +1083,24 @@ fn git_panel_stage_commit_and_discard() {
         assert!(cx.element_bounds(w, "scm-input-box").is_some());
         assert!(cx.element_bounds(w, "status-git").is_some());
         // Changes sorted: a.txt (0, modified), new.txt (1, untracked).
-        let b = cx.element_bounds(w, "scm-stage-1").expect("stage button for new.txt");
+        let b = cx
+            .element_bounds(w, "scm-stage-1")
+            .expect("stage button for new.txt");
         cx.simulate_click(w, b.origin.x + 8.0, b.origin.y + 8.0);
         cx.draw(w);
         let staged = pump_until(cx, w, &h, timeout, |wb| {
             wb.git_status.staged.len() == 1 && wb.git_status.unstaged.len() == 1
         });
-        assert!(staged, "new.txt was not staged: {:?}", wb(&h, cx).git_status);
+        assert!(
+            staged,
+            "new.txt was not staged: {:?}",
+            wb(&h, cx).git_status
+        );
 
         // Discard a.txt through the confirmation dialog.
-        let b = cx.element_bounds(w, "scm-discard-0").expect("discard button for a.txt");
+        let b = cx
+            .element_bounds(w, "scm-discard-0")
+            .expect("discard button for a.txt");
         cx.simulate_click(w, b.origin.x + 8.0, b.origin.y + 8.0);
         cx.draw(w);
         assert!(matches!(wb(&h, cx).overlay, Overlay::Confirm(_)));
@@ -1103,7 +1126,11 @@ fn git_panel_stage_commit_and_discard() {
         let committed = pump_until(cx, w, &h, timeout, |wb| {
             wb.git_status.change_count() == 0 && wb.git_status.staged.is_empty()
         });
-        assert!(committed, "commit did not complete; status: {:?}", wb(&h, cx).status_message);
+        assert!(
+            committed,
+            "commit did not complete; status: {:?}",
+            wb(&h, cx).status_message
+        );
         assert!(wb(&h, cx).scm_message.is_empty());
         let log = run(&["log", "--format=%s", "-1"]);
         assert_eq!(log.trim(), "add new file");
@@ -1188,10 +1215,7 @@ exports.deactivate = function () {};
         cx.draw(w);
         let worked = pump_until(cx, w, &h, timeout, |wb| {
             wb.docs[0].doc.text() == "Xhello"
-                && wb
-                    .lsp_output
-                    .iter()
-                    .any(|l| l.contains("hello hello"))
+                && wb.lsp_output.iter().any(|l| l.contains("hello hello"))
         });
         assert!(
             worked,
@@ -1208,11 +1232,14 @@ exports.deactivate = function () {};
             .map(|(id, _)| id.clone())
             .expect("extension status bar item");
         assert!(
-            cx.element_bounds(w, &format!("status-ext-{status_item}")).is_some(),
+            cx.element_bounds(w, &format!("status-ext-{status_item}"))
+                .is_some(),
             "extension status bar item not rendered"
         );
         // Extensions view lists the installed extension.
-        let b = cx.element_bounds(w, "activity-Extensions").expect("extensions activity item");
+        let b = cx
+            .element_bounds(w, "activity-Extensions")
+            .expect("extensions activity item");
         cx.simulate_click(w, b.origin.x + 20.0, b.origin.y + 20.0);
         cx.draw(w);
         assert_eq!(wb(&h, cx).sidebar, SidebarView::Extensions);
@@ -1257,7 +1284,10 @@ fn replace_in_find_bracket_match_and_minimap() {
         // Enter replaces the first match and advances to the next one.
         cx.simulate_key(w, "", "Return");
         cx.draw(w);
-        assert_eq!(wb(&h, cx).docs[0].doc.text(), "alpha B\nbeta gamma\nbeta beta\n");
+        assert_eq!(
+            wb(&h, cx).docs[0].doc.text(),
+            "alpha B\nbeta gamma\nbeta beta\n"
+        );
         assert!(
             wb(&h, cx)
                 .status_message
@@ -1266,7 +1296,9 @@ fn replace_in_find_bracket_match_and_minimap() {
                 .contains("Replaced 1")
         );
         // Replace All via the button replaces the remaining three.
-        let b = cx.element_bounds(w, "find-replace-all").expect("replace all button");
+        let b = cx
+            .element_bounds(w, "find-replace-all")
+            .expect("replace all button");
         cx.simulate_click(w, b.origin.x + 8.0, b.origin.y + 8.0);
         cx.draw(w);
         assert_eq!(wb(&h, cx).docs[0].doc.text(), "alpha B\nB gamma\nB B\n");
@@ -1335,10 +1367,13 @@ fn autosave_after_delay_and_on_focus_change() {
         type_str(cx, w, "X");
         cx.draw(w);
         let saved = pump_until(cx, w, &h, std::time::Duration::from_secs(5), |wb| {
-            !wb.docs[0].doc.dirty
-                && std::fs::read_to_string(&file).ok().as_deref() == Some("baseX")
+            !wb.docs[0].doc.dirty && std::fs::read_to_string(&file).ok().as_deref() == Some("baseX")
         });
-        assert!(saved, "afterDelay autosave did not write; status: {:?}", wb(&h, cx).status_message);
+        assert!(
+            saved,
+            "afterDelay autosave did not write; status: {:?}",
+            wb(&h, cx).status_message
+        );
     });
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
@@ -1375,7 +1410,9 @@ fn autosave_after_delay_and_on_focus_change() {
 #[test]
 fn word_wrap_renders_segments_and_maps_clicks() {
     let dir = temp_dir("wrap");
-    let long: String = (0..220).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
+    let long: String = (0..220)
+        .map(|i| char::from(b'a' + (i % 26) as u8))
+        .collect();
     let file = dir.join("wrap.txt");
     std::fs::write(&file, format!("{long}\nsecond\n")).unwrap();
     let cfg = temp_config("wrap");
@@ -1404,9 +1441,16 @@ fn word_wrap_renders_segments_and_maps_clicks() {
             .unwrap()
             .rows_for_line(0)
             .len();
-        let b0 = cx.element_bounds(w, "code-row-0").expect("first wrapped row");
-        let b1 = cx.element_bounds(w, "code-row-1").expect("second wrapped row");
-        assert!(b1.origin.y > b0.origin.y, "second segment is below the first");
+        let b0 = cx
+            .element_bounds(w, "code-row-0")
+            .expect("first wrapped row");
+        let b1 = cx
+            .element_bounds(w, "code-row-1")
+            .expect("second wrapped row");
+        assert!(
+            b1.origin.y > b0.origin.y,
+            "second segment is below the first"
+        );
         let b_line1 = cx
             .element_bounds(w, &format!("code-row-{rows0}"))
             .expect("logical line 1 row");
@@ -1477,11 +1521,17 @@ fn folding_hides_ranges_toggles_from_gutter_and_unfolds_on_navigation() {
         let h = open_with_config(cx, Some(&file), &cfg);
         let w = h.id;
         cx.draw(w);
-        let chevron = cx.element_bounds(w, "fold-toggle-0").expect("fold chevron on fn a");
+        let chevron = cx
+            .element_bounds(w, "fold-toggle-0")
+            .expect("fold chevron on fn a");
         assert!(wb(&h, cx).foldable_at_line(0));
         assert_eq!(wb(&h, cx).active_row_count(), 6);
         // Click the chevron (left gutter of row 0) to fold lines 1..=3.
-        cx.simulate_click(w, chevron.origin.x + chevron.size.width * 0.5, chevron.origin.y + 8.0);
+        cx.simulate_click(
+            w,
+            chevron.origin.x + chevron.size.width * 0.5,
+            chevron.origin.y + 8.0,
+        );
         cx.draw(w);
         {
             let wb = wb(&h, cx);
@@ -1500,7 +1550,11 @@ fn folding_hides_ranges_toggles_from_gutter_and_unfolds_on_navigation() {
         assert_eq!(wb(&h, cx).docs[0].doc.cursor().line, 4);
         // Unfold by clicking the chevron again.
         let chevron = cx.element_bounds(w, "fold-toggle-0").expect("fold chevron");
-        cx.simulate_click(w, chevron.origin.x + chevron.size.width * 0.5, chevron.origin.y + 8.0);
+        cx.simulate_click(
+            w,
+            chevron.origin.x + chevron.size.width * 0.5,
+            chevron.origin.y + 8.0,
+        );
         cx.draw(w);
         assert!(!wb(&h, cx).docs[0].folds.contains(&0));
         assert_eq!(wb(&h, cx).active_row_count(), 6);
@@ -1515,7 +1569,10 @@ fn folding_hides_ranges_toggles_from_gutter_and_unfolds_on_navigation() {
         cx.draw(w);
         cx.simulate_key(w, "", "Return");
         cx.draw(w);
-        assert!(wb(&h, cx).docs[0].folds.contains(&0), "Fold All via palette");
+        assert!(
+            wb(&h, cx).docs[0].folds.contains(&0),
+            "Fold All via palette"
+        );
         assert_eq!(wb(&h, cx).active_row_count(), 3);
         cx.simulate_key_with(w, "", "p", true, true);
         cx.draw(w);
@@ -1523,7 +1580,10 @@ fn folding_hides_ranges_toggles_from_gutter_and_unfolds_on_navigation() {
         cx.draw(w);
         cx.simulate_key(w, "", "Return");
         cx.draw(w);
-        assert!(wb(&h, cx).docs[0].folds.is_empty(), "Unfold All via palette");
+        assert!(
+            wb(&h, cx).docs[0].folds.is_empty(),
+            "Unfold All via palette"
+        );
         assert_eq!(wb(&h, cx).active_row_count(), 6);
         // Fold line 0 with cursor on line 0 via palette, then jump into hidden
         // line 2 with Go to Line (Ctrl+G "3").
@@ -1535,7 +1595,10 @@ fn folding_hides_ranges_toggles_from_gutter_and_unfolds_on_navigation() {
         cx.draw(w);
         cx.simulate_key(w, "", "Return");
         cx.draw(w);
-        assert!(wb(&h, cx).docs[0].folds.contains(&0), "Toggle Fold via palette");
+        assert!(
+            wb(&h, cx).docs[0].folds.contains(&0),
+            "Toggle Fold via palette"
+        );
         cx.simulate_key_with(w, "", "g", true, false);
         cx.draw(w);
         type_str(cx, w, "3");
@@ -1545,7 +1608,10 @@ fn folding_hides_ranges_toggles_from_gutter_and_unfolds_on_navigation() {
         {
             let wb = wb(&h, cx);
             assert_eq!(wb.docs[0].doc.cursor().line, 2);
-            assert!(wb.docs[0].folds.is_empty(), "navigating into a fold unfolds it");
+            assert!(
+                wb.docs[0].folds.is_empty(),
+                "navigating into a fold unfolds it"
+            );
             assert_eq!(wb.active_row_count(), 6);
         }
     });
@@ -1731,7 +1797,10 @@ fn builtin_color_and_icon_themes_are_selectable_and_persisted() {
             assert_eq!(wb.settings.color_theme, "Monokai");
             assert_eq!(wb.active_color_theme.id, "monokai");
             assert_eq!(
-                wb.active_color_theme.vars.get("tk-keyword").map(String::as_str),
+                wb.active_color_theme
+                    .vars
+                    .get("tk-keyword")
+                    .map(String::as_str),
                 Some("#f92672")
             );
             assert!(wb.theme_css.contains("--bg: #272822;"));
@@ -1807,7 +1876,8 @@ fn vscode_extension_contributed_themes_and_icons_load_without_activation() {
             wb.extension_color_themes
                 .iter()
                 .any(|t| t.label == "Aurora Light")
-                && wb.extension_icon_themes
+                && wb
+                    .extension_icon_themes
                     .iter()
                     .any(|t| t.label == "Aurora Icons")
         });
@@ -1827,7 +1897,10 @@ fn vscode_extension_contributed_themes_and_icons_load_without_activation() {
                 Some("#f7f8fc")
             );
             assert_eq!(
-                wb.active_color_theme.vars.get("tk-keyword").map(String::as_str),
+                wb.active_color_theme
+                    .vars
+                    .get("tk-keyword")
+                    .map(String::as_str),
                 Some("#7a3ec8")
             );
             assert_eq!(wb.active_icon_theme.label, "Aurora Icons");
@@ -1859,7 +1932,10 @@ fn vscode_extension_contributed_themes_and_icons_load_without_activation() {
                 Some("#171a26")
             );
             assert_eq!(
-                wb.active_color_theme.vars.get("tk-control").map(String::as_str),
+                wb.active_color_theme
+                    .vars
+                    .get("tk-control")
+                    .map(String::as_str),
                 Some("#f7768e")
             );
         }
@@ -1885,7 +1961,9 @@ fn sidebar_and_panel_splitters_resize_the_workbench() {
             assert_eq!(wb.sidebar_w, bucode::workbench::SIDEBAR_W);
             assert_eq!(wb.panel_h, bucode::workbench::PANEL_H);
         }
-        let sb = cx.element_bounds(w, "sidebar-resizer").expect("sidebar resizer");
+        let sb = cx
+            .element_bounds(w, "sidebar-resizer")
+            .expect("sidebar resizer");
         assert!(sb.size.width > 0.0);
         let from = (sb.origin.x + 2.0, sb.origin.y + 200.0);
         cx.simulate_drag(w, from, (from.0 + 96.0, from.1));
@@ -1908,7 +1986,9 @@ fn sidebar_and_panel_splitters_resize_the_workbench() {
         cx.simulate_key_with(w, "", "j", true, false);
         cx.draw(w);
         assert!(wb(&h, cx).panel_visible);
-        let pr = cx.element_bounds(w, "panel-resizer").expect("panel resizer");
+        let pr = cx
+            .element_bounds(w, "panel-resizer")
+            .expect("panel resizer");
         assert!(pr.size.height > 0.0);
         assert!(cx.element_bounds(w, "panel-tab-output").is_some());
         let from = (pr.origin.x + 200.0, pr.origin.y + 2.0);
@@ -1965,9 +2045,10 @@ fn terminal_control_keys_do_not_trigger_global_bindings() {
         cx.simulate_key(w, "", "Return");
         cx.draw(w);
         let got = pump_until(cx, w, &h, timeout, |wb| {
-            wb.terminal
-                .as_ref()
-                .is_some_and(|t| t.model.screen_text().contains("GOT:foo") && !t.model.screen_text().contains("GOT:foo bar"))
+            wb.terminal.as_ref().is_some_and(|t| {
+                t.model.screen_text().contains("GOT:foo")
+                    && !t.model.screen_text().contains("GOT:foo bar")
+            })
         });
         assert!(
             got,
@@ -2055,7 +2136,8 @@ fn installed_vscode_theme_and_icon_extension_folders_work_directly() {
             wb.extension_color_themes
                 .iter()
                 .any(|t| t.label == theme_label)
-                && wb.extension_icon_themes
+                && wb
+                    .extension_icon_themes
                     .iter()
                     .any(|t| t.label == icon_label)
         });
@@ -2164,7 +2246,10 @@ fn workspace_bucode_settings_override_vscode_and_user_settings() {
         cx.draw(w);
         {
             let wb = wb(&h, cx);
-            assert!(wb.settings.word_wrap, ".bucode should override .vscode/user");
+            assert!(
+                wb.settings.word_wrap,
+                ".bucode should override .vscode/user"
+            );
             assert!(!wb.settings.breadcrumbs);
             assert!(!wb.settings.minimap, ".vscode should override user");
             assert_eq!(wb.settings.color_theme, "Dracula");
@@ -2279,9 +2364,7 @@ fn palette_theme_hover_preview_and_ctrl_backspace() {
         cx.simulate_key_with(w, "", "t", true, false);
         cx.draw(w);
         // Monokai is row 3 in the built-in list.
-        let row = cx
-            .element_bounds(w, "palette-item-3")
-            .expect("monokai row");
+        let row = cx.element_bounds(w, "palette-item-3").expect("monokai row");
         cx.simulate_mouse_move(w, row.origin.x + 80.0, row.origin.y + row.size.height / 2.0);
         cx.draw(w);
         {
@@ -2388,7 +2471,11 @@ fn search_is_live_with_case_whole_word_and_multiple_hits_per_line() {
         let got = pump_until(cx, w, &h, timeout, |wb| {
             wb.search_searched && !wb.search_running && wb.search_results.len() == 3
         });
-        assert!(got, "case sensitive search failed: {:?}", wb(&h, cx).search_results);
+        assert!(
+            got,
+            "case sensitive search failed: {:?}",
+            wb(&h, cx).search_results
+        );
 
         // Whole word: only the two standalone beta words remain.
         let word = cx.element_bounds(w, "search-word").unwrap();
@@ -2397,7 +2484,11 @@ fn search_is_live_with_case_whole_word_and_multiple_hits_per_line() {
         let got = pump_until(cx, w, &h, timeout, |wb| {
             wb.search_searched && !wb.search_running && wb.search_results.len() == 2
         });
-        assert!(got, "whole word search failed: {:?}", wb(&h, cx).search_results);
+        assert!(
+            got,
+            "whole word search failed: {:?}",
+            wb(&h, cx).search_results
+        );
     });
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
@@ -2435,8 +2526,7 @@ fn extensions_can_be_disabled_globally_and_per_workspace() {
         let h = open_with_config(cx, Some(&file), &cfg);
         let w = h.id;
         let ready = pump_until(cx, w, &h, timeout, |wb| {
-            wb.exthost_ready
-                && wb.ext_commands.iter().any(|c| c.command == "sample.hello")
+            wb.exthost_ready && wb.ext_commands.iter().any(|c| c.command == "sample.hello")
         });
         assert!(ready, "extension host not ready");
         let b = cx.element_bounds(w, "activity-Extensions").unwrap();
@@ -2448,7 +2538,9 @@ fn extensions_can_be_disabled_globally_and_per_workspace() {
         let gear = cx.element_bounds(w, "ext-manage-0").expect("ext gear");
         cx.simulate_click(w, gear.origin.x + 8.0, gear.origin.y + 8.0);
         cx.draw(w);
-        let disable = cx.element_bounds(w, "ext-menu-global-0").expect("disable item");
+        let disable = cx
+            .element_bounds(w, "ext-menu-global-0")
+            .expect("disable item");
         cx.simulate_click(w, disable.origin.x + 20.0, disable.origin.y + 8.0);
         cx.draw(w);
         let disabled = pump_until(cx, w, &h, timeout, |wb| {
@@ -2475,7 +2567,9 @@ fn extensions_can_be_disabled_globally_and_per_workspace() {
         let gear = cx.element_bounds(w, "ext-manage-0").expect("ext gear");
         cx.simulate_click(w, gear.origin.x + 8.0, gear.origin.y + 8.0);
         cx.draw(w);
-        let enable = cx.element_bounds(w, "ext-menu-global-0").expect("enable item");
+        let enable = cx
+            .element_bounds(w, "ext-menu-global-0")
+            .expect("enable item");
         cx.simulate_click(w, enable.origin.x + 20.0, enable.origin.y + 8.0);
         cx.draw(w);
         let enabled_again = pump_until(cx, w, &h, timeout, |wb| {
@@ -2502,8 +2596,7 @@ fn extensions_can_be_disabled_globally_and_per_workspace() {
                 && wb.extension_state.is_disabled("acme.sample-ext")
         });
         assert!(ws_disabled, "workspace disable failed");
-        let ws_state =
-            std::fs::read_to_string(dir.join(".bucode/extensions.json")).unwrap();
+        let ws_state = std::fs::read_to_string(dir.join(".bucode/extensions.json")).unwrap();
         assert!(ws_state.contains("acme.sample-ext"), "{ws_state}");
         for _ in 0..3 {
             cx.run_pending();
@@ -2544,7 +2637,11 @@ fn source_control_more_menu_branch_stash_and_amend() {
             .current_dir(&dir)
             .output()
             .unwrap();
-        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
     run(&["init", "-q"]);
@@ -2666,10 +2763,15 @@ fn terminal_ui_auto_starts_selection_copy_paste_and_context_menu() {
         cx.draw(w);
         assert!(wb(&h, cx).panel_visible);
         assert!(wb(&h, cx).terminal.is_none());
-        let tab = cx.element_bounds(w, "panel-tab-terminal").expect("terminal tab");
+        let tab = cx
+            .element_bounds(w, "panel-tab-terminal")
+            .expect("terminal tab");
         cx.simulate_click(w, tab.origin.x + 20.0, tab.origin.y + 12.0);
         cx.draw(w);
-        assert!(wb(&h, cx).terminal.is_some(), "terminal should auto-start on focus");
+        assert!(
+            wb(&h, cx).terminal.is_some(),
+            "terminal should auto-start on focus"
+        );
         assert!(
             cx.element_bounds(w, "terminal-start").is_none(),
             "Start Terminal button must be gone"
@@ -2714,10 +2816,17 @@ fn terminal_ui_auto_starts_selection_copy_paste_and_context_menu() {
         assert_eq!(selected.as_deref(), Some("HELLO_WORLD"));
 
         // Right-click context menu has VS Code-style actions.
-        cx.simulate_button(w, bounds.origin.x + 80.0, bounds.origin.y + 30.0, MouseButton::Right);
+        cx.simulate_button(
+            w,
+            bounds.origin.x + 80.0,
+            bounds.origin.y + 30.0,
+            MouseButton::Right,
+        );
         cx.draw(w);
         assert!(cx.element_bounds(w, "terminal-menu").is_some());
-        let copy_item = cx.element_bounds(w, "terminal-menu-copy").expect("copy item");
+        let copy_item = cx
+            .element_bounds(w, "terminal-menu-copy")
+            .expect("copy item");
         cx.simulate_click(w, copy_item.origin.x + 20.0, copy_item.origin.y + 8.0);
         cx.draw(w);
 
@@ -2744,6 +2853,421 @@ fn terminal_ui_auto_starts_selection_copy_paste_and_context_menu() {
             "Ctrl+V paste failed; screen: {:?}",
             wb(&h, cx).terminal.as_ref().map(|t| t.model.all_text())
         );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn debugger_dap_launch_breakpoint_step_variables_console_and_stop() {
+    use bucode::model::debug::DebugPhase;
+
+    let dir = temp_dir("debug");
+    let file = dir.join("main.rs");
+    let source: String = (1..=12)
+        .map(|i| format!("fn line_{i}() {{ let x = {i}; }}\n"))
+        .collect();
+    std::fs::write(&file, source).unwrap();
+    let log_path = dir.join("dap.log");
+    let cfg = temp_config("debug");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_dap.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.debugAdapters": {{ "mock": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join(".vscode")).unwrap();
+    let log_json = serde_json::to_string(&log_path.to_string_lossy()).unwrap();
+    std::fs::write(
+        dir.join(".vscode/launch.json"),
+        format!(
+            r#"{{
+                // Mock adapter configuration
+                "version": "0.2.0",
+                "configurations": [
+                    {{
+                        "name": "Mock Debug",
+                        "type": "mock",
+                        "request": "launch",
+                        "program": "${{file}}",
+                        "args": ["--flag"],
+                        "cwd": "${{workspaceFolder}}",
+                        "env": {{ "MOCK_DAP_LOG": {log_json} }}
+                    }}
+                ]
+            }}"#
+        ),
+    )
+    .unwrap();
+    let file_canon = file.canonicalize().unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.debug.configs.len(), 1, "launch.json loaded on startup");
+            assert_eq!(wb.debug.configs[0].name, "Mock Debug");
+            assert!(wb.debug.configs_error.is_none());
+            assert_eq!(wb.debug.phase, DebugPhase::Idle);
+        }
+
+        // Open Run and Debug from the activity bar shortcut.
+        cx.simulate_key_with(w, "", "d", true, true);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.sidebar, SidebarView::Debug);
+            assert!(wb.sidebar_visible);
+        }
+        assert!(cx.element_bounds(w, "debug-start").is_some());
+        assert!(cx.element_bounds(w, "debug-config-select").is_some());
+        assert!(cx.element_bounds(w, "debug-breakpoints-header").is_some());
+
+        // The configuration picker lists launch.json configurations.
+        let b = cx.element_bounds(w, "debug-config-select").unwrap();
+        cx.simulate_click(w, b.origin.x + 30.0, b.origin.y + 10.0);
+        cx.draw(w);
+        assert!(matches!(
+            &wb(&h, cx).overlay,
+            Overlay::Palette(state) if state.mode == PaletteMode::DebugConfigs && state.items.len() == 1
+        ));
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+
+        // Set a breakpoint on line 4 (zero-based 3) with F9.
+        let (x, y) = point_for(&h, cx, 3, 2);
+        cx.simulate_click(w, x, y);
+        cx.draw(w);
+        cx.simulate_key(w, "", "F9");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.debug.breakpoints.len(), 1);
+            assert_eq!(
+                wb.debug.breakpoints.state_for(&file_canon, 3),
+                Some(true),
+                "F9 toggles a breakpoint on the cursor line"
+            );
+            assert!(wb.status_message.as_deref().unwrap_or("").contains("Breakpoint added"));
+        }
+        assert!(cx.element_bounds(w, "breakpoint-3").is_some());
+        assert!(cx.element_bounds(w, "bp-row-0").is_some());
+
+        // F5 starts the mock DAP session. It stops on entry with frames,
+        // scopes, variables, a verified breakpoint and a paused-line marker.
+        cx.simulate_key(w, "", "F5");
+        cx.draw(w);
+        let stopped = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.is_stopped()
+                && wb.debug.frames.len() == 2
+                && wb
+                    .debug
+                    .scopes
+                    .iter()
+                    .any(|scope| scope.name == "Locals" && scope.variables.len() == 2)
+        });
+        assert!(
+            stopped,
+            "debug session did not stop with variables; status={:?} output={:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).debug.output
+        );
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.debug.phase, DebugPhase::Stopped);
+            assert_eq!(wb.debug.threads.len(), 1);
+            assert_eq!(wb.debug.threads[0].name, "Main Thread");
+            assert_eq!(wb.debug.frames[0].name, "main");
+            assert_eq!(wb.debug.frames[0].line, 1);
+            assert_eq!(wb.debug.frames[1].name, "helper");
+            assert_eq!(wb.debug.selected_frame, 0);
+            assert_eq!(wb.debug.stop_reason.as_deref(), Some("entry"));
+            assert_eq!(
+                wb.debug.paused_location(),
+                Some((file_canon.clone(), 1))
+            );
+            assert_eq!(wb.debug.frames[0].source.as_deref(), Some(file_canon.as_path()));
+            let locals = &wb.debug.scopes[0];
+            assert_eq!(locals.name, "Locals");
+            assert_eq!(locals.variables[0].name, "x");
+            assert_eq!(locals.variables[0].value, "42");
+            assert_eq!(locals.variables[0].type_name.as_deref(), Some("int"));
+            assert_eq!(wb.debug.scopes[1].name, "Globals");
+            assert_eq!(wb.debug.scopes[1].variables[0].name, "GLOBAL");
+            let bp = &wb.debug.breakpoints.for_path(&file_canon)[0];
+            assert!(bp.verified, "setBreakpoints response marks the breakpoint verified");
+            assert_eq!(wb.debug.status_text(), "Debug: Paused on entry");
+            assert!(
+                wb.debug.output.iter().any(|line| line.contains("hello from mock")),
+                "adapter output reaches the Debug Console: {:?}",
+                wb.debug.output
+            );
+            assert_eq!(wb.active_doc().unwrap().doc.cursor().line, 1);
+        }
+        // Paused debug UI is on screen.
+        assert!(cx.element_bounds(w, "debug-toolbar").is_some());
+        assert!(cx.element_bounds(w, "debug-continue").is_some());
+        assert!(cx.element_bounds(w, "debug-step-over").is_some());
+        assert!(cx.element_bounds(w, "debug-step-into").is_some());
+        assert!(cx.element_bounds(w, "debug-step-out").is_some());
+        assert!(cx.element_bounds(w, "debug-restart").is_some());
+        assert!(cx.element_bounds(w, "debug-stop").is_some());
+        assert!(cx.element_bounds(w, "debug-paused-arrow").is_some());
+        assert!(cx.element_bounds(w, "debug-frame-0").is_some());
+        assert!(cx.element_bounds(w, "debug-frame-1").is_some());
+        assert!(cx.element_bounds(w, "debug-scope-0").is_some());
+        assert!(cx.element_bounds(w, "var-0-0").is_some());
+        assert!(cx.element_bounds(w, "var-0-1").is_some());
+        assert!(cx.element_bounds(w, "status-debug").is_some());
+
+        // The adapter received the resolved launch arguments and breakpoints.
+        let read_log = || -> Vec<serde_json::Value> {
+            std::fs::read_to_string(&log_path)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .collect()
+        };
+        let records = read_log();
+        let launch = records
+            .iter()
+            .find(|r| r["event"] == "launch")
+            .expect("launch request reached the adapter");
+        assert_eq!(launch["data"]["name"], "Mock Debug");
+        assert_eq!(launch["data"]["type"], "mock");
+        assert_eq!(
+            launch["data"]["program"],
+            file_canon.to_string_lossy().as_ref(),
+            "${{file}} resolved to the active file"
+        );
+        assert_eq!(launch["data"]["args"][0], "--flag");
+        assert_eq!(
+            launch["data"]["cwd"],
+            dir.canonicalize().unwrap().to_string_lossy().as_ref(),
+            "${{workspaceFolder}} resolved to the workspace root"
+        );
+        let set_bp = records
+            .iter()
+            .find(|r| r["event"] == "setBreakpoints")
+            .expect("breakpoints configured after initialized");
+        assert_eq!(set_bp["data"]["lines"][0], 4);
+        assert_eq!(
+            set_bp["data"]["path"],
+            file_canon.to_string_lossy().as_ref()
+        );
+        assert!(records.iter().any(|r| r["event"] == "configurationDone"));
+        assert!(records.iter().any(|r| r["event"] == "scopes"));
+        assert!(records.iter().any(|r| r["event"] == "variables"));
+
+        // Debug Console (Ctrl+Shift+Y) evaluates REPL expressions.
+        cx.simulate_key_with(w, "", "y", true, true);
+        cx.draw(w);
+        assert!(wb(&h, cx).panel_visible);
+        assert_eq!(wb(&h, cx).panel_tab, bucode::workbench::PanelTab::DebugConsole);
+        assert!(cx.element_bounds(w, "panel-tab-debug-console").is_some());
+        assert!(cx.element_bounds(w, "debug-output-0").is_some());
+        type_str(cx, w, "x * 2");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).debug.console_input, "x * 2");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let evaluated = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.output.iter().any(|line| line == "84")
+        });
+        assert!(
+            evaluated,
+            "REPL evaluate result missing: {:?}",
+            wb(&h, cx).debug.output
+        );
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.debug.output.iter().any(|line| line == "> x * 2"));
+            assert!(wb.debug.console_input.is_empty());
+        }
+
+        // Watch expressions evaluate when paused and re-evaluate after stepping.
+        let b = cx.element_bounds(w, "debug-watch-add").expect("watch + button");
+        cx.simulate_click(w, b.origin.x + 8.0, b.origin.y + 8.0);
+        cx.draw(w);
+        assert!(matches!(wb(&h, cx).overlay, Overlay::Input(_)));
+        type_str(cx, w, "x + 1");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let watched = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug
+                .watch
+                .first()
+                .and_then(|entry| entry.value.as_deref())
+                == Some("43")
+        });
+        assert!(
+            watched,
+            "watch expression did not evaluate: {:?}",
+            wb(&h, cx).debug.watch
+        );
+        assert!(cx.element_bounds(w, "watch-row-0").is_some());
+
+        // F10 steps over: mock adapter stops at line 3 (zero-based 2).
+        cx.simulate_key(w, "", "F10");
+        cx.draw(w);
+        let stepped = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.is_stopped()
+                && wb.debug.frames.first().map(|f| f.line) == Some(2)
+                && wb
+                    .debug
+                    .scopes
+                    .first()
+                    .is_some_and(|scope| !scope.variables.is_empty())
+        });
+        assert!(
+            stepped,
+            "step over did not stop at the next line; status={:?}",
+            wb(&h, cx).status_message
+        );
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.debug.status_text(), "Debug: Paused on step");
+            assert_eq!(wb.debug.watch[0].value.as_deref(), Some("43"));
+            assert_eq!(wb.active_doc().unwrap().doc.cursor().line, 2);
+        }
+
+        // Selecting another stack frame reveals its source line.
+        let b = cx.element_bounds(w, "debug-frame-1").expect("second frame");
+        cx.simulate_click(w, b.origin.x + 20.0, b.origin.y + 10.0);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.debug.selected_frame, 1);
+            assert_eq!(wb.active_doc().unwrap().doc.cursor().line, 4);
+        }
+        let b = cx.element_bounds(w, "debug-frame-0").expect("first frame");
+        cx.simulate_click(w, b.origin.x + 20.0, b.origin.y + 10.0);
+        cx.draw(w);
+
+        // F5 continues to the breakpoint on line 4 (zero-based 3).
+        cx.simulate_key(w, "", "F5");
+        cx.draw(w);
+        let continued = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.is_stopped()
+                && wb.debug.frames.first().map(|f| f.line) == Some(3)
+                && wb
+                    .debug
+                    .scopes
+                    .first()
+                    .is_some_and(|scope| !scope.variables.is_empty())
+        });
+        assert!(
+            continued,
+            "continue did not stop at the breakpoint; status={:?}",
+            wb(&h, cx).status_message
+        );
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.debug.stop_reason.as_deref(), Some("breakpoint"));
+            assert_eq!(wb.debug.status_text(), "Debug: Paused on breakpoint");
+        }
+        let records = read_log();
+        assert!(
+            records
+                .iter()
+                .any(|r| r["event"] == "evaluate" && r["data"]["expression"] == "x + 1"),
+            "watch expression was sent to the adapter"
+        );
+        assert!(
+            records.iter().any(|r| r["event"] == "next" && r["data"]["threadId"] == 1),
+            "step over sent a next request"
+        );
+        assert!(
+            records.iter().any(|r| r["event"] == "continue" && r["data"]["threadId"] == 1),
+            "F5 while paused sent a continue request"
+        );
+        assert!(
+            records
+                .iter()
+                .any(|r| r["event"] == "evaluate" && r["data"]["context"] == "repl" && r["data"]["expression"] == "x * 2"),
+            "Debug Console sent a repl evaluate request"
+        );
+
+        // Shift+F5 stops debugging; the adapter receives disconnect, the
+        // toolbar and paused marker disappear, and breakpoints remain.
+        cx.simulate_key_with(w, "", "F5", false, true);
+        cx.draw(w);
+        let stopped_session = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.phase == DebugPhase::Idle
+                && read_log().iter().any(|r| r["event"] == "disconnect")
+        });
+        assert!(
+            stopped_session,
+            "Shift+F5 did not disconnect; phase={:?} log={:?}",
+            wb(&h, cx).debug.phase,
+            read_log()
+        );
+        {
+            let wb = wb(&h, cx);
+            assert!(!wb.debug.is_active());
+            assert!(wb.debug.frames.is_empty());
+            assert!(wb.debug.paused_location().is_none());
+            assert!(wb.debug.breakpoints.state_for(&file_canon, 3).is_some());
+            assert!(wb.status_message.as_deref().unwrap_or("").contains("stopped"));
+        }
+        assert!(cx.element_bounds(w, "debug-toolbar").is_none());
+        assert!(cx.element_bounds(w, "debug-paused-arrow").is_none());
+        assert!(cx.element_bounds(w, "breakpoint-3").is_some());
+
+        // Remove the breakpoint from the side bar; the gutter marker follows.
+        let b = cx.element_bounds(w, "bp-remove-0").expect("breakpoint remove button");
+        cx.simulate_click(w, b.origin.x + 8.0, b.origin.y + 8.0);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.debug.breakpoints.is_empty());
+            assert!(wb.status_message.as_deref().unwrap_or("").contains("Breakpoint removed"));
+        }
+        assert!(cx.element_bounds(w, "breakpoint-3").is_none());
+
+        // A configuration whose type has no adapter fails with a clear
+        // message instead of leaving a half-started session behind.
+        std::fs::write(
+            dir.join(".vscode/launch.json"),
+            r#"{
+                "version": "0.2.0",
+                "configurations": [
+                    { "name": "No Adapter", "type": "missing-debugger", "request": "launch" }
+                ]
+            }"#,
+        )
+        .unwrap();
+        h.update(cx, |wb, _, _| {
+            wb.reload_debug_configs();
+            wb.debug.selected_config = 0;
+        })
+        .unwrap();
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).debug.configs[0].name, "No Adapter");
+        cx.simulate_key(w, "", "F5");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.debug.phase, DebugPhase::Idle);
+            assert!(!wb.debug.is_active());
+            assert!(wb.debug.frames.is_empty());
+            assert!(
+                wb.status_message
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("No debug adapter for type 'missing-debugger'"),
+                "status: {:?}",
+                wb.status_message
+            );
+        }
+        assert!(cx.element_bounds(w, "debug-toolbar").is_none());
     });
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);

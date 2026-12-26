@@ -1,6 +1,7 @@
 //! bucode's models: plain data with no UI dependency.
 
 pub mod commands;
+pub mod debug;
 pub mod document;
 pub mod extension_state;
 pub mod fuzzy;
@@ -9,8 +10,8 @@ pub mod keymap;
 pub mod rope;
 pub mod session;
 pub mod settings;
-pub mod theme;
 pub mod syntax;
 pub mod terminal;
+pub mod theme;
 pub mod viewmap;
 pub mod workspace;

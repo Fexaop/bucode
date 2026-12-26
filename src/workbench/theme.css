@@ -46,6 +46,10 @@ html, body {
   --error: #f14c4c;
   --warning: #cca700;
   --info: #3794ff;
+  --debug-line: rgba(255, 203, 107, 0.16);
+  --debug-accent: #ffcc66;
+  --debug-breakpoint: #e51400;
+  --debug-status-bg: #007acc;
   --badge-fg: #1f1f1f;
   --tk-comment: #6a9955;
   --tk-keyword: #569cd6;
@@ -600,6 +604,7 @@ html, body {
   min-width: 0;
   min-height: 0;
   background: var(--bg);
+  position: relative;
 }
 
 .tabs-bar {
@@ -807,7 +812,7 @@ html, body {
   line-height: 19px;
   height: 19px;
   color: var(--line-number);
-  padding-right: 14px;
+  padding-right: 12px;
 }
 
 .line-number.current {
@@ -1065,6 +1070,23 @@ html, body {
   color: var(--fg);
   font-size: 12px;
   padding: 0 4px;
+}
+
+.statusbar.debugging {
+  background: var(--debug-status-bg);
+  color: #ffffff;
+}
+
+.statusbar.debugging .status-item:hover {
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.statusbar.debugging .status-item img {
+  filter: brightness(4);
+}
+
+.status-debug.paused {
+  background: rgba(255, 255, 255, 0.12);
 }
 
 .status-left, .status-right {
@@ -1363,6 +1385,10 @@ html, body {
   --error: #e51400;
   --warning: #bf8803;
   --info: #1a85ff;
+  --debug-line: rgba(255, 203, 107, 0.3);
+  --debug-accent: #b8860b;
+  --debug-breakpoint: #e51400;
+  --debug-status-bg: #007acc;
   --tk-comment: #008000;
   --tk-keyword: #0000ff;
   --tk-control: #af00db;
@@ -1414,6 +1440,10 @@ html, body {
   --error: #f48771;
   --warning: #cca700;
   --info: #3794ff;
+  --debug-line: rgba(243, 133, 24, 0.3);
+  --debug-accent: #f38518;
+  --debug-breakpoint: #f48771;
+  --debug-status-bg: #000000;
   --tk-comment: #7ca668;
   --tk-keyword: #569cd6;
   --tk-control: #d670d6;
@@ -2712,4 +2742,593 @@ html, body {
 .minimap-line.keyword {
   background: var(--tk-keyword);
   opacity: 0.55;
+}
+
+/* ---- debugger: editor decorations, toolbar, Run and Debug view ---------- */
+
+.debug-line {
+  position: absolute;
+  background: var(--debug-line);
+  pointer-events: none;
+}
+
+.debug-arrow {
+  position: absolute;
+  left: 16px;
+  width: 14px;
+  height: 19px;
+  line-height: 19px;
+  text-align: center;
+  font-size: 11px;
+  color: var(--debug-accent);
+  z-index: 7;
+  pointer-events: none;
+}
+
+.breakpoint-dot {
+  position: absolute;
+  left: 17px;
+  width: 11px;
+  height: 11px;
+  border-radius: 6px;
+  background: var(--debug-breakpoint);
+  z-index: 6;
+}
+
+.breakpoint-dot.disabled,
+.breakpoint-dot.unverified {
+  background: transparent;
+  border: 2px solid var(--debug-breakpoint);
+}
+
+.breakpoint-dot.muted {
+  background: var(--fg-dim);
+  opacity: 0.5;
+}
+
+.debug-toolbar {
+  position: absolute;
+  top: 42px;
+  left: 50%;
+  margin-left: -107px;
+  height: 32px;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 2px;
+  padding: 0 5px;
+  background: var(--popup-bg);
+  border: 1px solid var(--popup-border);
+  border-radius: 5px;
+  box-shadow: 0 2px 8px var(--shadow);
+  z-index: 30;
+}
+
+.debug-drag-handle {
+  padding: 0 5px;
+  color: var(--fg);
+  font-size: 12px;
+  letter-spacing: -2px;
+  cursor: move;
+  opacity: 0.65;
+}
+
+.debug-tool-btn {
+  width: 28px;
+  height: 26px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 3px;
+  cursor: pointer;
+}
+
+.debug-tool-btn:hover {
+  background: var(--hover);
+}
+
+.debug-tool-btn.disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.debug-tool-btn.disabled:hover {
+  background: transparent;
+}
+
+.debug-tool-btn img {
+  width: 19px;
+  height: 19px;
+}
+
+.debug-sidebar {
+  padding-bottom: 12px;
+}
+
+.debug-config-row {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 10px 8px 12px;
+}
+
+.debug-config-select {
+  flex: 1;
+  height: 26px;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 8px;
+  background: var(--input-bg);
+  border: 1px solid var(--input-border);
+  border-radius: 2px;
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--fg);
+  overflow: hidden;
+}
+
+.debug-config-select:hover {
+  border-color: var(--accent);
+}
+
+.debug-config-select.empty {
+  color: var(--fg-dim);
+}
+
+.debug-config-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.debug-config-caret {
+  color: var(--fg-dim);
+  margin-left: 6px;
+  font-size: 10px;
+}
+
+.debug-icon-btn,
+.debug-play-btn {
+  width: 24px;
+  height: 24px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 3px;
+  cursor: pointer;
+}
+
+.debug-icon-btn:hover,
+.debug-play-btn:hover {
+  background: var(--hover);
+}
+
+.debug-play-btn {
+  background: rgba(78, 201, 176, 0.14);
+}
+
+.debug-icon-btn.disabled,
+.debug-play-btn.disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.debug-play-btn.disabled:hover {
+  background: rgba(78, 201, 176, 0.14);
+}
+
+.debug-error {
+  padding: 0 12px 8px 12px;
+  color: var(--error);
+  font-size: 11.5px;
+  line-height: 1.5;
+  white-space: normal;
+}
+
+.debug-hint {
+  padding: 2px 12px 9px 12px;
+  font-size: 12px;
+  color: var(--fg-dim);
+  line-height: 1.5;
+}
+
+.debug-hint-sub {
+  margin-top: 2px;
+  color: var(--fg);
+}
+
+.debug-link {
+  color: var(--info);
+  cursor: pointer;
+}
+
+.debug-link:hover {
+  text-decoration: underline;
+}
+
+.debug-section {
+  flex: none;
+}
+
+.debug-section-top {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+}
+
+.debug-section-top .debug-section-header {
+  flex: 1;
+}
+
+.debug-section-header {
+  height: 22px;
+  flex: none;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  padding: 0 8px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.4px;
+  color: var(--fg);
+  text-transform: uppercase;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.debug-section-header:hover {
+  background: var(--hover);
+}
+
+.debug-section-header .chevron {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.debug-section-header .chevron img {
+  width: 12px;
+  height: 12px;
+}
+
+.debug-section-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.debug-empty {
+  padding: 3px 12px 8px 28px;
+  font-size: 12px;
+  color: var(--fg-dim);
+  line-height: 1.45;
+  white-space: normal;
+}
+
+.debug-indent {
+  padding-left: 36px;
+}
+
+.debug-bp-row {
+  display: flex;
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 6px;
+  min-height: 36px;
+  padding: 3px 6px 3px 14px;
+  cursor: pointer;
+}
+
+.debug-bp-row:hover {
+  background: var(--hover);
+}
+
+.debug-checkbox {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  margin-top: 2px;
+  border: 1px solid var(--input-border);
+  border-radius: 2px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  line-height: 14px;
+  color: #ffffff;
+  background: transparent;
+  cursor: pointer;
+}
+
+.debug-checkbox.checked {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.debug-bp-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.debug-bp-top {
+  height: 19px;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.debug-bp-top .breakpoint-dot {
+  position: static;
+  width: 9px;
+  height: 9px;
+  flex: none;
+  border-radius: 5px;
+}
+
+.debug-bp-top .breakpoint-dot.unverified {
+  background: transparent;
+  border: 1.5px solid var(--debug-breakpoint);
+}
+
+.debug-bp-top .breakpoint-dot.muted {
+  background: var(--fg-dim);
+  border: none;
+}
+
+.debug-bp-file {
+  font-size: 12.5px;
+  color: var(--fg-title);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.debug-bp-line {
+  font-size: 11.5px;
+  color: var(--fg-dim);
+  flex: none;
+}
+
+.debug-bp-path {
+  padding-left: 14px;
+  font-size: 10.5px;
+  color: var(--fg-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.debug-row-action {
+  width: 20px;
+  height: 20px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 3px;
+  font-size: 14px;
+  color: var(--fg-dim);
+  cursor: pointer;
+  opacity: 0;
+}
+
+.debug-bp-row:hover .debug-row-action,
+.debug-watch-row:hover .debug-row-action {
+  opacity: 1;
+}
+
+.debug-row-action:hover {
+  background: var(--hover);
+  color: var(--fg);
+}
+
+.debug-watch-add {
+  opacity: 1;
+  font-size: 16px;
+  margin-right: 4px;
+}
+
+.debug-thread-row {
+  height: 22px;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 4px;
+  padding: 0 12px 0 28px;
+  font-size: 12px;
+  color: var(--fg);
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.debug-thread-icon {
+  font-size: 9px;
+  color: var(--fg-dim);
+}
+
+.debug-frame {
+  display: flex;
+  flex-direction: column;
+  padding: 3px 12px 3px 28px;
+  cursor: pointer;
+}
+
+.debug-frame:hover {
+  background: var(--hover);
+}
+
+.debug-frame.selected {
+  background: var(--selected);
+}
+
+.debug-frame-name {
+  font-size: 12px;
+  color: var(--fg-title);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.debug-frame-location {
+  font-size: 10.5px;
+  color: var(--fg-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.debug-scope-name {
+  height: 22px;
+  display: flex;
+  align-items: center;
+  padding: 0 12px 0 24px;
+  font-size: 12px;
+  color: var(--fg);
+  white-space: nowrap;
+}
+
+.debug-var-row {
+  min-height: 20px;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 4px;
+  padding: 0 12px 0 36px;
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.debug-var-name {
+  color: var(--tk-property);
+  flex: none;
+}
+
+.debug-var-eq {
+  color: var(--fg-dim);
+  flex: none;
+}
+
+.debug-var-value {
+  color: var(--fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.debug-var-type {
+  color: var(--fg-dim);
+  font-size: 10.5px;
+}
+
+.debug-watch-row {
+  min-height: 22px;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 5px;
+  padding: 0 6px 0 28px;
+  font-size: 12px;
+}
+
+.debug-watch-row:hover {
+  background: var(--hover);
+}
+
+.debug-watch-expr {
+  color: var(--tk-property);
+  flex: none;
+}
+
+.debug-watch-eq {
+  color: var(--fg-dim);
+  flex: none;
+}
+
+.debug-watch-value {
+  flex: 1;
+  color: var(--fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.debug-watch-value.error {
+  color: var(--error);
+}
+
+.debug-watch-value.dim {
+  color: var(--fg-dim);
+}
+
+.debug-console {
+  padding: 0;
+  overflow: hidden;
+}
+
+.debug-console-lines {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 4px 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.debug-console-line {
+  flex: none;
+  padding: 0 12px;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 12px;
+  line-height: 17px;
+  color: var(--fg);
+  white-space: pre;
+  overflow: hidden;
+}
+
+.debug-console-input-row {
+  height: 25px;
+  flex: none;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px;
+  border-top: 1px solid var(--border);
+  background: var(--bg);
+  cursor: text;
+}
+
+.debug-console-input-row.focus {
+  border-top-color: var(--accent);
+}
+
+.debug-console-prompt {
+  flex: none;
+  color: var(--info);
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 12px;
+}
+
+.debug-console-input {
+  flex: 1;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 12px;
+  color: var(--fg);
+  white-space: pre;
+  overflow: hidden;
+}
+
+.debug-console-input .placeholder {
+  color: var(--placeholder);
 }

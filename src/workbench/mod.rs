@@ -5,6 +5,7 @@
 //! Views live in submodules as `impl Workbench` blocks. The data models stay
 //! UI-free under `crate::model`.
 
+mod debug;
 mod editor;
 mod extensions;
 mod git;
@@ -24,24 +25,28 @@ use std::rc::Rc;
 use blenderui::prelude::*;
 
 use crate::model::commands::CommandGroup;
+use crate::model::debug::DebugState;
 use crate::model::document::{Position, TextDocument, display_col, raw_col_for_display};
 use crate::model::extension_state::ExtensionState;
 use crate::model::git::GitStatus;
 use crate::model::keymap::{Chord, KeyContext, Keymap};
-use crate::model::session::{SessionFile, SessionState, encode_session, load_session, session_path};
+use crate::model::session::{
+    SessionFile, SessionState, encode_session, load_session, session_path,
+};
 use crate::model::settings::{
     Settings, Theme, config_dir, user_keybindings_path, user_settings_path,
 };
 use crate::model::syntax::Language;
+use crate::model::terminal::TerminalModel;
 use crate::model::theme::{ColorTheme, IconTheme};
 use crate::model::workspace::{SearchHit, Workspace};
 use crate::services::DebouncedWriter;
+use crate::services::dap::DapClient;
+use crate::services::exthost::{CommandContribution, ExtensionHost, ExtensionInfo};
 use crate::services::lsp::{CompletionItem, Diagnostic, LspClient};
 use crate::services::pty::TerminalSession;
-use crate::services::exthost::{CommandContribution, ExtensionHost, ExtensionInfo};
 use crate::services::watcher::{FileWatcher, WatchCallback};
 use std::sync::Arc;
-use crate::model::terminal::TerminalModel;
 
 const CSS: &str = include_str!("theme.css");
 
@@ -64,6 +69,7 @@ pub enum SidebarView {
     Explorer,
     Search,
     SourceControl,
+    Debug,
     Extensions,
     Settings,
 }
@@ -78,8 +84,10 @@ pub enum FocusArea {
     Input,
     Title,
     Terminal,
+    DebugConsole,
     ScmInput,
     Settings,
+    Debug,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,6 +159,7 @@ pub enum PaletteMode {
     ColorTheme,
     IconTheme,
     Symbols,
+    DebugConfigs,
 }
 
 #[derive(Clone, Debug)]
@@ -162,6 +171,7 @@ pub enum PalettePayload {
     NamedColorTheme(String),
     IconTheme(String),
     ExtensionCommand(String),
+    DebugConfig(usize),
     Location {
         path: PathBuf,
         line: usize,
@@ -198,6 +208,7 @@ pub enum InputPurpose {
     GoToLine,
     TerminalShell,
     NewBranch,
+    DebugWatch,
 }
 
 #[derive(Debug)]
@@ -231,6 +242,7 @@ pub enum Overlay {
 pub enum PanelTab {
     Problems,
     Output,
+    DebugConsole,
     Terminal,
 }
 
@@ -239,6 +251,7 @@ impl PanelTab {
         match self {
             PanelTab::Problems => "Problems",
             PanelTab::Output => "Output",
+            PanelTab::DebugConsole => "Debug Console",
             PanelTab::Terminal => "Terminal",
         }
     }
@@ -246,6 +259,7 @@ impl PanelTab {
     pub fn from_name(name: &str) -> PanelTab {
         match name {
             "Problems" => PanelTab::Problems,
+            "Debug Console" => PanelTab::DebugConsole,
             "Terminal" => PanelTab::Terminal,
             _ => PanelTab::Output,
         }
@@ -425,6 +439,20 @@ pub struct Workbench {
     pub settings_query: String,
     pub settings_scope: SettingsScope,
 
+    /// Debugger state, breakpoints, launch configurations and Debug Console.
+    pub debug: DebugState,
+    debug_client: Option<DapClient>,
+    /// Resolved configuration for the running session, sent on `launch`.
+    debug_launch_config: Option<crate::model::debug::LaunchConfig>,
+    debug_generation: u64,
+    debug_configs_root: Option<PathBuf>,
+    debug_pending_pause: bool,
+    /// True once the adapter emitted `initialized` and was configured.
+    debug_adapter_ready: bool,
+
+    /// Left offset of the open menu dropdown, measured from its title.
+    pub menu_x: f32,
+
     pub geom: Geom,
     pub char_w: f32,
     pub char_measured: bool,
@@ -528,6 +556,14 @@ impl Workbench {
             settings_open: false,
             settings_query: String::new(),
             settings_scope: SettingsScope::User,
+            debug: DebugState::default(),
+            debug_client: None,
+            debug_launch_config: None,
+            debug_generation: 0,
+            debug_configs_root: None,
+            debug_pending_pause: false,
+            debug_adapter_ready: false,
+            menu_x: 35.0,
             geom: Geom::default(),
             char_w: DEFAULT_CHAR_W,
             char_measured: false,
@@ -559,9 +595,9 @@ impl Workbench {
         let (settings, ws_warnings) = Settings::load(&config_dir, wb.workspace.root.as_deref());
         warnings.extend(ws_warnings);
         wb.settings = settings;
-        wb.extension_state =
-            ExtensionState::load(&config_dir, wb.workspace.root.as_deref());
+        wb.extension_state = ExtensionState::load(&config_dir, wb.workspace.root.as_deref());
         wb.apply_theme_state();
+        wb.reload_debug_configs();
         if wb.workspace.set_excludes(&wb.settings.files_exclude) {
             wb.workspace.reload();
         }
@@ -730,7 +766,10 @@ impl Workbench {
             .selected_range()
             .unwrap_or((open.doc.cursor(), open.doc.cursor()));
         let first = a.line.min(b.line);
-        let last = a.line.max(b.line).min(open.doc.line_count().saturating_sub(1));
+        let last = a
+            .line
+            .max(b.line)
+            .min(open.doc.line_count().saturating_sub(1));
         let line_count = open.doc.line_count();
         if first == 0 && last + 1 >= line_count {
             let end = Position::new(last, open.doc.line_len(last));
@@ -740,9 +779,15 @@ impl Workbench {
             let start = Position::new(first, 0);
             let end = Position::new(last + 1, 0);
             open.doc.apply_edit(start, end, "");
-            open.doc.set_cursor(Position::new(first.min(open.doc.line_count().saturating_sub(1)), 0), false);
+            open.doc.set_cursor(
+                Position::new(first.min(open.doc.line_count().saturating_sub(1)), 0),
+                false,
+            );
         } else {
-            let start = Position::new(first.saturating_sub(1), open.doc.line_len(first.saturating_sub(1)));
+            let start = Position::new(
+                first.saturating_sub(1),
+                open.doc.line_len(first.saturating_sub(1)),
+            );
             let end = Position::new(last, open.doc.line_len(last));
             open.doc.apply_edit(start, end, "");
             open.doc.set_cursor(start, false);
@@ -934,7 +979,7 @@ impl Workbench {
             "view.toggle_panel" => {
                 if self.panel_visible {
                     self.panel_visible = false;
-                    if self.focus == FocusArea::Terminal {
+                    if matches!(self.focus, FocusArea::Terminal | FocusArea::DebugConsole) {
                         self.focus = FocusArea::Editor;
                     }
                 } else {
@@ -944,17 +989,41 @@ impl Workbench {
             "view.problems" => {
                 self.panel_visible = true;
                 self.panel_tab = PanelTab::Problems;
-                if self.focus == FocusArea::Terminal {
+                if matches!(self.focus, FocusArea::Terminal | FocusArea::DebugConsole) {
                     self.focus = FocusArea::Editor;
                 }
             }
             "view.output" => {
                 self.panel_visible = true;
                 self.panel_tab = PanelTab::Output;
-                if self.focus == FocusArea::Terminal {
+                if matches!(self.focus, FocusArea::Terminal | FocusArea::DebugConsole) {
                     self.focus = FocusArea::Editor;
                 }
             }
+            "view.debug_console" => {
+                self.panel_visible = true;
+                self.panel_tab = PanelTab::DebugConsole;
+                self.focus = FocusArea::DebugConsole;
+            }
+            "debug.open" => {
+                self.sidebar = SidebarView::Debug;
+                self.sidebar_visible = true;
+                self.focus = FocusArea::Debug;
+                self.reload_debug_configs();
+            }
+            "debug.start" => self.debug_start(cx),
+            "debug.stop" => self.debug_stop(cx),
+            "debug.restart" => self.debug_restart(cx),
+            "debug.pause" => self.debug_pause(cx),
+            "debug.step_over" => self.debug_step_over(cx),
+            "debug.step_into" => self.debug_step_into(cx),
+            "debug.step_out" => self.debug_step_out(cx),
+            "debug.toggle_breakpoint" => self.debug_toggle_breakpoint(cx),
+            "debug.select_configuration" => self.debug_open_config_palette(),
+            "debug.add_watch" => self.debug_prompt_add_watch(),
+            "debug.open_launch" => self.debug_open_launch_json(cx),
+            "debug.create_launch" => self.debug_create_launch_json(cx),
+            "debug.remove_all_breakpoints" => self.debug_remove_all_breakpoints(cx),
             "terminal.toggle" => {
                 if self.panel_visible && self.panel_tab == PanelTab::Terminal {
                     self.panel_visible = false;
@@ -1013,7 +1082,10 @@ impl Workbench {
                     if let Some(parent) = path.parent() {
                         let _ = std::fs::create_dir_all(parent);
                     }
-                    let _ = std::fs::write(&path, "{\n    \"workbench.colorTheme\": \"Dark Modern\"\n}\n");
+                    let _ = std::fs::write(
+                        &path,
+                        "{\n    \"workbench.colorTheme\": \"Dark Modern\"\n}\n",
+                    );
                 }
                 self.load_file(&path);
             }
@@ -1101,6 +1173,7 @@ impl Workbench {
                         self.scm_more_open = false;
                         self.scm_message.clear();
                         self.reset_exthost_for_workspace();
+                        self.debug_reset_workspace(cx);
                         self.reload_config();
                         self.schedule_session_save();
                     }
@@ -1152,10 +1225,12 @@ impl Workbench {
             }
             InputPurpose::NewBranch => {
                 if !value.trim().is_empty() {
-                    self.run_git_action(
-                        git::GitAction::CreateBranch(value.trim().to_string()),
-                        cx,
-                    );
+                    self.run_git_action(git::GitAction::CreateBranch(value.trim().to_string()), cx);
+                }
+            }
+            InputPurpose::DebugWatch => {
+                if !value.trim().is_empty() {
+                    self.debug_add_watch(&value, cx);
                 }
             }
             InputPurpose::GoToLine => {
@@ -1308,10 +1383,7 @@ impl Workbench {
     }
 
     pub fn toggle_fold_at_cursor(&mut self) {
-        let line = self
-            .active_doc()
-            .map(|o| o.doc.cursor().line)
-            .unwrap_or(0);
+        let line = self.active_doc().map(|o| o.doc.cursor().line).unwrap_or(0);
         self.toggle_fold_at(line);
     }
 
@@ -1351,7 +1423,9 @@ impl Workbench {
     /// Add an extra cursor at `pos` (Alt+Click). The primary cursor stays put;
     /// any primary selection is collapsed so all cursors are insertion points.
     pub fn add_extra_cursor_at(&mut self, pos: Position) {
-        let Some(open) = self.active_doc_mut() else { return };
+        let Some(open) = self.active_doc_mut() else {
+            return;
+        };
         let primary = open.doc.cursor();
         open.doc.set_cursor(primary, false);
         if pos != primary && !open.extra_cursors.contains(&pos) {
@@ -1363,7 +1437,9 @@ impl Workbench {
     /// Add a cursor one line above (`delta < 0`) or below (`delta > 0`) the
     /// outermost existing cursor, matching its column where possible.
     pub fn add_cursor_vertical(&mut self, delta: isize) {
-        let Some(open) = self.active_doc_mut() else { return };
+        let Some(open) = self.active_doc_mut() else {
+            return;
+        };
         let primary = open.doc.cursor();
         open.doc.set_cursor(primary, false);
         let line_count = open.doc.line_count();
@@ -1442,7 +1518,8 @@ impl Workbench {
         let text_x = rel_x - (self.gutter_w + TEXT_PAD) + open.scroll_x;
         let target_disp = (text_x / self.char_w).floor().max(0.0) as usize;
         if let Some(wrap) = &open.wrap {
-            if open.wrap_key.as_ref().map(|k| k.0) == Some(open.doc.version) && wrap.row_count() > 0 {
+            if open.wrap_key.as_ref().map(|k| k.0) == Some(open.doc.version) && wrap.row_count() > 0
+            {
                 let row = raw_row.clamp(0.0, (wrap.row_count() - 1) as f32) as usize;
                 if let Some(pos) = wrap.position_at(&open.doc, row, target_disp) {
                     return Some(pos);
@@ -1611,6 +1688,11 @@ impl Workbench {
     pub fn on_saved_path(&mut self, path: &Path) {
         let user_settings = user_settings_path(&self.config_dir);
         let user_keys = user_keybindings_path(&self.config_dir);
+        let debug_launch_json = self
+            .workspace
+            .root
+            .as_ref()
+            .map(|root| crate::model::debug::launch_json_path(root));
         let ws_settings = self
             .workspace
             .root
@@ -1628,6 +1710,9 @@ impl Workbench {
         {
             self.reload_config();
         }
+        if Some(path.to_path_buf()) == debug_launch_json {
+            self.reload_debug_configs();
+        }
     }
 
     // ---- session -----------------------------------------------------------
@@ -1637,6 +1722,7 @@ impl Workbench {
             SidebarView::Explorer => "Explorer",
             SidebarView::Search => "Search",
             SidebarView::SourceControl => "SourceControl",
+            SidebarView::Debug => "Debug",
             SidebarView::Extensions => "Extensions",
             SidebarView::Settings => "Settings",
         }
@@ -1646,6 +1732,7 @@ impl Workbench {
         match name {
             "Search" => SidebarView::Search,
             "SourceControl" => SidebarView::SourceControl,
+            "Debug" => SidebarView::Debug,
             "Extensions" => SidebarView::Extensions,
             "Settings" => SidebarView::Settings,
             _ => SidebarView::Explorer,
@@ -1918,6 +2005,7 @@ impl Workbench {
         let mut touched_tree = false;
         let mut settings_touched = false;
         let mut extension_state_touched = false;
+        let mut launch_json_touched = false;
         for path in &paths {
             let rel = path.strip_prefix(&root).ok();
             let inside_git = rel
@@ -1935,6 +2023,9 @@ impl Workbench {
                 if rel == Path::new(".bucode/extensions.json") {
                     extension_state_touched = true;
                 }
+                if rel == Path::new(".vscode/launch.json") {
+                    launch_json_touched = true;
+                }
             }
         }
         if touched_tree {
@@ -1942,6 +2033,9 @@ impl Workbench {
         }
         if extension_state_touched {
             self.reset_exthost_for_workspace();
+        }
+        if launch_json_touched {
+            self.reload_debug_configs();
         }
         if settings_touched {
             let (fresh, _) = Settings::load(&self.config_dir, Some(&root));
@@ -1955,9 +2049,7 @@ impl Workbench {
                 continue;
             };
             let key = Self::diag_key(&path);
-            let changed = paths
-                .iter()
-                .any(|p| p == &path || Self::diag_key(p) == key);
+            let changed = paths.iter().any(|p| p == &path || Self::diag_key(p) == key);
             if !changed {
                 continue;
             }
@@ -2107,10 +2199,15 @@ impl Render for Workbench {
         self.ensure_lsp_services(cx);
         self.ensure_watcher(cx);
         self.ensure_git_status(cx);
+        self.ensure_debug_configs();
         self.ensure_exthost(cx);
         self.sync_exthost_documents();
         self.autosave_after_render(cx);
-        let sidebar_w = if self.sidebar_visible { self.sidebar_w } else { 0.0 };
+        let sidebar_w = if self.sidebar_visible {
+            self.sidebar_w
+        } else {
+            0.0
+        };
         let resizer_w = if self.sidebar_visible { 4.0 } else { 0.0 };
         let vp_x = ACTIVITY_W + sidebar_w + resizer_w;
         let breadcrumb_h = if self.settings.breadcrumbs {
@@ -2119,7 +2216,11 @@ impl Render for Workbench {
             0.0
         };
         let vp_y = TITLE_H + TAB_H + breadcrumb_h;
-        let panel_h = if self.panel_visible { self.panel_h } else { 0.0 };
+        let panel_h = if self.panel_visible {
+            self.panel_h
+        } else {
+            0.0
+        };
         let panel_resizer_h = if self.panel_visible { 4.0 } else { 0.0 };
         self.geom = Geom {
             vp_x,
@@ -2167,7 +2268,8 @@ impl Render for Workbench {
             .unwrap_or(2)
             .max(2);
         self.gutter_w = if self.settings.line_numbers {
-            (digits as f32 * self.char_w + 26.0).max(52.0)
+            // Breakpoint column (18px) + fold chevron + line number digits.
+            (digits as f32 * self.char_w + 38.0).max(64.0)
         } else {
             12.0
         };
@@ -2226,6 +2328,9 @@ impl Render for Workbench {
 
 impl Drop for Workbench {
     fn drop(&mut self) {
+        if let Some(client) = self.debug_client.take() {
+            client.shutdown();
+        }
         if let Some(host) = &self.exthost {
             host.shutdown();
         }

@@ -21,7 +21,9 @@ impl Theme {
     pub fn from_name(name: &str) -> Theme {
         match name.trim().to_ascii_lowercase().as_str() {
             "light" | "light modern" | "light+" | "default light+" => Theme::Light,
-            "hc" | "high contrast" | "highcontrast" | "default high contrast" => Theme::HighContrast,
+            "hc" | "high contrast" | "highcontrast" | "default high contrast" => {
+                Theme::HighContrast
+            }
             _ => Theme::Dark,
         }
     }
@@ -78,6 +80,10 @@ pub struct Settings {
     /// Language id -> server command (`bucode.lspServers`), e.g.
     /// `{"rust": ["rust-analyzer"]}`. Empty means auto-detect.
     pub lsp_servers: BTreeMap<String, Vec<String>>,
+    /// Debugger type -> adapter command (`bucode.debugAdapters`), e.g.
+    /// `{"lldb": ["lldb-dap"]}`. Empty uses `debugAdapterCommand` in
+    /// launch.json, then PATH auto-detection.
+    pub debug_adapters: BTreeMap<String, Vec<String>>,
 }
 
 impl Default for Settings {
@@ -97,6 +103,7 @@ impl Default for Settings {
             search_exclude: Vec::new(),
             terminal_shell: None,
             lsp_servers: BTreeMap::new(),
+            debug_adapters: BTreeMap::new(),
         }
     }
 }
@@ -384,6 +391,23 @@ impl Settings {
                 }
             }
         }
+        if let Some(val) = Self::lookup(v, &["bucode.debugAdapters", "debugAdapters"]) {
+            if let Some(obj) = val.as_object() {
+                for (debug_type, cmd) in obj {
+                    let parts: Vec<String> = match cmd {
+                        Value::String(s) => vec![s.clone()],
+                        Value::Array(items) => items
+                            .iter()
+                            .filter_map(|x| x.as_str().map(str::to_string))
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    if !parts.is_empty() {
+                        s.debug_adapters.insert(debug_type.clone(), parts);
+                    }
+                }
+            }
+        }
         s
     }
 }
@@ -487,6 +511,7 @@ mod tests {
                 "files.exclude": { "*.log": true, "keep": false },
                 "bucode.lspServers": { "rust": ["rust-analyzer"] },
                 "bucode.terminalShell": "/bin/bash",
+                "bucode.debugAdapters": { "mock": ["python3", "adapter.py"] },
             }"#,
         )
         .unwrap();
@@ -507,6 +532,10 @@ mod tests {
         assert_eq!(s.search_exclude, vec!["*.lock".to_string()]);
         assert_eq!(s.lsp_servers["rust"], vec!["rust-analyzer".to_string()]);
         assert_eq!(s.terminal_shell.as_deref(), Some("/bin/bash"));
+        assert_eq!(
+            s.debug_adapters["mock"],
+            vec!["python3".to_string(), "adapter.py".to_string()]
+        );
         let _ = std::fs::remove_dir_all(&cfg);
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -520,8 +549,12 @@ mod tests {
             "{\n  // keep me\n  \"editor.wordWrap\": \"on\",\n}\n",
         )
         .unwrap();
-        write_user_setting(&cfg, "workbench.colorTheme", Value::String("Light Modern".into()))
-            .unwrap();
+        write_user_setting(
+            &cfg,
+            "workbench.colorTheme",
+            Value::String("Light Modern".into()),
+        )
+        .unwrap();
         let (s, w) = Settings::load(&cfg, None);
         assert!(w.is_empty(), "{w:?}");
         assert!(s.word_wrap);

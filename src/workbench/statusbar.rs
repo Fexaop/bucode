@@ -42,6 +42,24 @@ impl Workbench {
                     .child("0"),
             );
         }
+        if self.debug.is_active() {
+            let text = self.debug.status_text();
+            let class = if self.debug.is_stopped() {
+                "status-item status-debug paused"
+            } else {
+                "status-item status-debug"
+            };
+            left = left.child(
+                div()
+                    .id("status-debug")
+                    .class(class)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.execute_command("debug.open", window, cx);
+                    }))
+                    .child(img().src("assets/icons/debug.svg"))
+                    .child(text),
+            );
+        }
         if let Some(msg) = self.status_message.clone() {
             left = left.child(div().class("status-item").child(msg));
         }
@@ -107,6 +125,11 @@ impl Workbench {
             right = right.child(div().class("status-item").child("LF"));
         }
 
-        div().class("statusbar").child(left).child(right)
+        let class = if self.debug.is_active() {
+            "statusbar debugging"
+        } else {
+            "statusbar"
+        };
+        div().class(class).child(left).child(right)
     }
 }

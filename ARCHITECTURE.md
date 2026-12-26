@@ -14,10 +14,11 @@ runtime. Heavy work runs on Rust worker threads, native CLIs (`git`,
 language servers, portable-pty shells), and an optional Bun subprocess for
 extensions.
 
-Version 0.2 is a heavy workbench: rope documents, TextMate syntax, LSP,
-terminal, git, watcher, async search, bottom panel, extension host, wrap,
-folding and multi-cursor. It is not yet a 1:1 VS Code port (no debugger/DAP,
-focused `vscode` shim).
+Version 0.2 is a heavy workbench: rope documents, TextMate syntax, LSP, a DAP
+debugger (breakpoints, call stack, variables, watch, Debug Console), terminal,
+git, watcher, async search, bottom panel, extension host, wrap, folding and
+multi-cursor. It is not yet a 1:1 VS Code port (focused `vscode` shim, no
+split editor groups or marketplace).
 
 ## Crate layout
 
@@ -36,11 +37,13 @@ One crate, three layers, plus process glue:
 | `src/model/session.rs` | Per-workspace session file (open files, active index, cursor, scroll). |
 | `src/model/git.rs` | `git status --porcelain` parsing, staged/unstaged groups. |
 | `src/model/terminal.rs` | VT100 screen/cursor/colour model with scrollback. |
+| `src/model/debug.rs` | Breakpoint store, `launch.json` parsing and variable resolution, DAP payload parsers, `DebugState` (`DebugPhase`, frames, scopes, watch, console). |
 | `src/model/theme.rs` | Built-in color/icon themes, VS Code theme JSON and icon-theme JSON parsers. |
 | `src/model/fuzzy.rs` | Subsequence fuzzy match, scoring, highlight runs, ranking. |
 | `src/model/commands.rs` | `COMMANDS` table: id, title, group, keybinding. |
 | `src/services/` | Background work and external integrations; talk to the UI through `UiSender`/`WeakEntity`. |
 | `src/services/lsp.rs` | LSP transport and client: Content-Length framing, JSON-RPC ids, initialize, incremental sync, diagnostics/completion/hover/definition/documentSymbol/formatting, server shutdown. |
+| `src/services/dap.rs` | DAP transport and client: stdio adapter spawn, Content-Length framing, typed request tags and responses, events, reverse-request refusal, shutdown. |
 | `src/services/pty.rs` | portable-pty sessions: spawn shell, reader thread, resize, write, close. |
 | `src/services/watcher.rs` | Recursive `notify` watcher with debounce/generation guard, callback with changed paths. |
 | `src/services/persist.rs` | Debounced session writer. |
@@ -51,7 +54,8 @@ One crate, three layers, plus process glue:
 | `src/workbench/mod.rs` | `Workbench` state, `OpenDoc`, document/tab operations, `execute_command`, config reload, autosave, session, watcher/git/exthost lifecycle, geometry/scroll, root render. |
 | `src/workbench/editor.rs` | Key dispatch, tabs, breadcrumbs, row-based viewport rendering, wrap/fold rendering, multi-cursor editing, find/replace widget, pointer/wheel handlers. |
 | `src/workbench/lsp.rs` | LSP server selection (`bucode.lspServers` or PATH auto-detect), lifecycle per language, request/response handling, diagnostics store, formatting, completion/hover/symbol flows. |
-| `src/workbench/panel.rs` | Bottom panel tabs: Problems, Output, Terminal rendering and input. |
+| `src/workbench/debug.rs` | Run and Debug view, launch-config selection, adapter resolution (`debugAdapterCommand`, `bucode.debugAdapters`, PATH), DAP session state machine, breakpoint/watches/frame UI, floating toolbar, Debug Console. |
+| `src/workbench/panel.rs` | Bottom panel tabs: Problems, Output, Debug Console, Terminal rendering and input. |
 | `src/workbench/git.rs` | Source Control panel: changed files, stage/unstage, commit, discard confirm, refresh. |
 | `src/workbench/extensions.rs` | Extension host bridge: document sync, command dispatch, status bar items, settings updates. |
 | `src/workbench/sidebar.rs` | Activity bar, Explorer, Search, Extensions views. |
@@ -65,6 +69,7 @@ One crate, three layers, plus process glue:
 | `tests/workbench.rs` | Headless end-to-end tests driving the real window and events. |
 | `tests/exthost.rs` | Integration tests against the real Bun host and embedded shim. |
 | `tests/support/mock_lsp.py` | Minimal stdio LSP server for the headless LSP tests. |
+| `tests/support/mock_dap.py` | Deterministic stdio DAP adapter (stop on entry, breakpoint on continue, steps, stack/scopes/variables, evaluate, JSONL request log) for debugger tests. |
 | `bench/` | Whole-app benchmark vs rscode and VS Code (`bench.py`, `sampler.py`, `window.py`), large-file scripts, `RESULTS*.md` and raw `results/*.tsv`. |
 
 ## Invariants
@@ -140,10 +145,12 @@ One crate, three layers, plus process glue:
   and emitted as one `span` per run; tabs expand from the segment's start
   column. Folded head rows append a `.fold-ellipsis` span.
 - Layers beneath the text: current-line highlight (all visible rows of the
-  cursor line), selection rectangles, find highlights, diagnostic squiggles,
-  bracket match boxes. Above/beside: primary and extra cursors, gutter with
-  line numbers and fold chevrons (`fold-toggle-{line}`), scrollbar,
-  minimap, find widget, popups.
+  cursor line), paused debug line (`debug-line`), selection rectangles, find
+  highlights, diagnostic squiggles, bracket match boxes. Above/beside: primary
+  and extra cursors, gutter with breakpoint dots (`breakpoint-{line}`), paused
+  arrow (`debug-paused-arrow`), line numbers and fold chevrons
+  (`fold-toggle-{line}`), scrollbar, minimap, find widget, debug toolbar,
+  popups.
 - Cost per frame depends on the viewport, not the file length. Scroll-frame
   performance is benchmarked by `src/bin/scroll-bench.rs`; fixes that made
   large-file scrolling cheap: cached `max_line_cols`, per-version minimap
@@ -154,8 +161,9 @@ layout is active it maps the pixel row to a `WrapRow` and uses
 `WrapLayout::position_at`; otherwise it maps directly to a logical line.
 Press sets the cursor (Alt adds a cursor, Shift extends, double-click selects
 a word), drag updates selection, wheel scrolls (Shift for horizontal),
-gutter left-edge click toggles a fold or selects the line, scrollbar track
-jumps, minimap click maps the logical line to its first row.
+gutter clicks toggle a fold (x < 16), toggle a breakpoint (16..34) or select
+the line, scrollbar track jumps, minimap click maps the logical line to its
+first row.
 
 **Keys** (`handle_key`): overlays consume keys first (palette, input, confirm),
 then menus/hover/completion popups, then the keymap (`try_keymap`: default +
@@ -171,8 +179,10 @@ user bindings, chords, `when`), then the focused area:
   overtypes a matching closer), Escape collapses extra cursors/selection.
 - `Find`: query editing jumps to the first match; Enter/Shift+Enter step
   cyclically; replace current/all; Escape closes and returns focus to editor.
-- `Search`, `Explorer`, `Terminal`, `Panel`, `ScmInput`: area-specific key
-  handling in their modules.
+- `Search`, `Explorer`, `Terminal`, `DebugConsole`, `Panel`, `ScmInput`:
+  area-specific key handling in their modules. `DebugConsole` edits
+  `DebugState::console_input`; Enter sends DAP `evaluate` with
+  `context: "repl"` and appends the result to the Debug Console.
 
 ## Multi-cursor
 
@@ -202,8 +212,61 @@ render through the same row mapping as the primary.
   Go to Line / find / navigation into a fold reveals it. Fold commands:
   `editor.toggle_fold` (cursor line), `editor.fold_all`, `editor.unfold_all`.
 
+## Debugger
+
+- **Run and Debug state**: `Workbench::debug` is a `model::debug::DebugState`
+  (phase, breakpoint store, launch configurations, threads, frames, selected
+  frame, scopes, watches, Debug Console output, section flags). The adapter
+  handle lives beside it in `Workbench::debug_client`, the resolved active
+  configuration in `debug_launch_config`, and every callback carries a
+  `debug_generation` fence so events from a closed session are dropped.
+- **Configuration**: `reload_debug_configs` parses
+  `<workspace>/.vscode/launch.json` as JSONC via
+  `model::debug::load_launch_configs`; it runs on startup, on folder change,
+  on `launch.json` saves, and on watcher events. Variables are resolved at
+  start time (`resolve_launch_config`) against the workspace root and active
+  file. Adapter lookup is `debugAdapterCommand` → `bucode.debugAdapters[type]`
+  → PATH auto-detection (`lldb-dap`, `dlv dap`, `debugpy.adapter`).
+- **Session flow**: `debug_start` continues when paused and launches when
+  idle/terminated. `services::dap::DapClient` spawns the stdio adapter with
+  Content-Length framed JSON, correlates responses by `request_seq` and
+  forwards events through `UiSender`. The workbench sends `initialize`; on its
+  response it sends `launch`/`attach`; the adapter's `initialized` event
+  triggers `setBreakpoints` for every path with breakpoints,
+  `setExceptionBreakpoints` and `configurationDone`. `stopped` requests
+  `stackTrace`, then `scopes`, `variables` for non-expensive scopes, and
+  `evaluate` (`context: "watch"`) for every watch entry. Continue/step
+  requests switch to Running immediately; the next `stopped` refreshes the
+  paused UI. `output` appends to the Debug Console (ANSI-stripped, capped at
+  2,000 lines), `exited` logs the exit code and `terminated`/adapter EOF ends
+  the session.
+- **Stop and cleanup**: `debug_stop` sends `disconnect`, bumps the generation
+  and hands the adapter to a short-lived reaper thread (80 ms grace) so the
+  request is flushed before shutdown; restart does the same and immediately
+  launches the active configuration again. `Drop for Workbench` shuts down any
+  remaining adapter.
+- **Breakpoints and editor**: F9 and gutter clicks toggle breakpoints in the
+  canonical-path `BreakpointStore`. While a configured session is active,
+  each change sends a fresh `setBreakpoints` for that path (enabled lines
+  only, 1-based DAP lines); responses and `breakpoint` events update verified
+  flags. `render_viewport` draws a breakpoint dot per visible line and, for
+  the selected frame's path/line, a full-width `debug-line` plus the gutter
+  arrow. The gutter is widened by 18 px to reserve the breakpoint column.
+- **UI surfaces**: Run and Debug side bar (`render_debug_body` and section
+  renderers), floating `debug-toolbar` inside `editor-col` (absolute, top
+  centre), Debug Console bottom-panel tab (`PanelTab::DebugConsole`,
+  `Ctrl+Shift+Y`) and blue `statusbar.debugging` with `status-debug`.
+  Clicking a stack frame calls `debug_select_frame`, which reveals the source
+  line, requests that frame's scopes, and re-evaluates watches. Toolbar and
+  sidebar actions call the same commands/methods as the F5/F6/F9/F10/F11/
+  Shift+F11/Shift+F5 and Ctrl+Shift+F5 shortcuts.
+
 ## Threads and services
 
+- **Debugger / DAP**: `services/dap.rs` reader/writer/stderr threads handle
+  framing, typed responses, events and reverse-request refusal; the workbench
+  callback posts `DapEvent`s through `UiSender` and processes them in
+  `on_dap_response`/`on_dap_notification`. One stdio adapter runs at a time.
 - **LSP**: `workbench/lsp.rs` picks a server per language (explicit
   `bucode.lspServers` or PATH auto-detect), spawns it via `services/lsp.rs`,
   and a reader thread delivers responses/notifications through `UiSender`.
@@ -300,6 +363,12 @@ render through the same row mapping as the primary.
 
 ## Known trade-offs and gaps
 
+- Debugger limits: one stdio session; no launch compounds or `${input:...}`
+  prompts, no conditional/log/function breakpoints, exception-filter UI,
+  nested variable expansion/paging, set-variable, watch editing or Debug
+  Console history/completion; reverse DAP requests (`runInTerminal`,
+  `startDebugging`) are declined cleanly. `launch.json` variables resolve at
+  session start.
 - Opening and saving files remain synchronous; opening a 25 MiB file takes
   ~100 ms. Search, git, LSP, PTY, watcher, extension host and autosave are
   asynchronous.
@@ -318,7 +387,7 @@ render through the same row mapping as the primary.
   scrollbar thumb dragging.
 - Find is single-line, capped at 2,000 matches; workspace search skips files
   over 512 KiB / >20,000 files and returns limited hits per file.
-- Extension shim is a focused subset; no marketplace, debugger, webviews,
+- Extension shim is a focused subset; no marketplace, debug API, webviews,
   language providers or task/terminal API. It scans standard VS Code
   extension directories so installed theme/icon/extension folders load
   directly; custom `.woff` icon-font glyphs are not loaded (SVG/PNG icon paths
