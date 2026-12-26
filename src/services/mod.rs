@@ -6,8 +6,10 @@
 pub mod dap;
 pub mod exthost;
 pub mod lsp;
+pub mod marketplace;
 pub mod persist;
 pub mod pty;
+pub mod vsix;
 
 pub use persist::DebouncedWriter;
 pub mod watcher;

@@ -13,8 +13,9 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 use bucode::services::exthost::{
-    ActiveEditorSnapshot, CommandContribution, ExtEdit, ExtHostEvent, ExtHostMessage, ExtPosition,
-    ExtensionHost, ExtensionHostOptions, ExtensionInfo,
+    ActiveEditorSnapshot, CommandContribution, ExtDebugBreakpoint, ExtDebugSession, ExtEdit,
+    ExtHostEvent, ExtHostMessage, ExtPosition, ExtensionHost, ExtensionHostOptions,
+    ExtensionInfo,
 };
 use serde_json::{Value, json};
 
@@ -880,6 +881,533 @@ fn disabled_extensions_are_listed_without_commands_or_activation() {
         _ => false,
     });
     assert!(activated.is_none(), "disabled extension must not activate");
+    let code = h.shutdown_and_wait(timeout);
+    assert_eq!(code, Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn tree_views_and_webview_panels_message_both_ways() {
+    let root = temp_root("views-webview");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    let source = r#"
+const vscode = require('vscode');
+
+exports.activate = function (context) {
+  const icon = context.asAbsolutePath('icon.svg');
+  const rootItem = new vscode.TreeItem('Root Folder', vscode.TreeItemCollapsibleState.Collapsed);
+  rootItem.id = 'root-folder';
+  rootItem.description = 'folder';
+  rootItem.tooltip = 'Root tooltip';
+  rootItem.iconPath = icon;
+  const leaf = new vscode.TreeItem('Leaf Command', vscode.TreeItemCollapsibleState.None);
+  leaf.description = 'run';
+  leaf.command = { command: 'demo.treePing', title: 'Tree Ping', arguments: ['leaf-arg'] };
+  const childA = new vscode.TreeItem('Child A', vscode.TreeItemCollapsibleState.None);
+  childA.description = 'from root';
+  const childB = new vscode.TreeItem('Child B', vscode.TreeItemCollapsibleState.None);
+  context.subscriptions.push(vscode.window.registerTreeDataProvider('demo.explorer', {
+    onDidChangeTreeData: new vscode.EventEmitter().event,
+    getTreeItem: (element) => element,
+    getChildren: (element) => {
+      if (!element) return [rootItem, leaf];
+      if (element === rootItem) return [childA, childB];
+      return [];
+    },
+  }));
+  context.subscriptions.push(vscode.window.createTreeView('demo.main', {
+    treeDataProvider: {
+      getTreeItem: (element) => element,
+      getChildren: (element) => element ? [] : [new vscode.TreeItem('Main Root', vscode.TreeItemCollapsibleState.None)],
+    },
+  }));
+  context.subscriptions.push(vscode.commands.registerCommand('demo.treePing', (arg) => {
+    vscode.window.showInformationMessage('tree-ping:' + arg);
+  }));
+  let currentPanel;
+  context.subscriptions.push(vscode.commands.registerCommand('demo.openWebview', () => {
+    const panel = vscode.window.createWebviewPanel('demo.panel', 'Demo Webview', vscode.ViewColumn.One, { enableScripts: true });
+    currentPanel = panel;
+    panel.webview.html = '<html><body><h1>Hello Webview</h1><p id="status">Waiting for click</p><button id="ping-btn" data-message="ping">Ping Extension</button></body></html>';
+    panel.webview.onDidReceiveMessage((msg) => {
+      vscode.window.showInformationMessage('webview-click:' + msg.type + ':' + msg.data);
+      panel.webview.html = '<h1>Hello Webview</h1><p>Received: ' + msg.data + '</p>';
+      panel.webview.postMessage({ type: 'pong', data: msg.data });
+    });
+  }));
+  context.subscriptions.push(vscode.commands.registerCommand('demo.disposeWebview', () => {
+    if (currentPanel) currentPanel.dispose();
+  }));
+};
+"#;
+    let ext_dir = write_extension(
+        &extensions_dir,
+        "views-demo",
+        &json!({
+            "name": "views-demo",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "./extension.js",
+            "activationEvents": ["onView:demo.explorer", "onCommand:demo.openWebview"],
+            "contributes": {
+                "commands": [
+                    { "command": "demo.treePing", "title": "Tree Ping" },
+                    { "command": "demo.openWebview", "title": "Open Demo Webview" },
+                    { "command": "demo.disposeWebview", "title": "Dispose Demo Webview" }
+                ],
+                "viewsContainers": {
+                    "activitybar": [
+                        { "id": "demo", "title": "Demo", "icon": "icon.svg" }
+                    ]
+                },
+                "views": {
+                    "explorer": [
+                        { "id": "demo.explorer", "name": "Demo Explorer" }
+                    ],
+                    "demo": [
+                        { "id": "demo.main", "name": "Demo Main" }
+                    ]
+                }
+            }
+        }),
+        "extension.js",
+        source,
+    );
+    fs::write(
+        ext_dir.join("icon.svg"),
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 16 16\"><circle cx=\"8\" cy=\"8\" r=\"6\" fill=\"#4fc1ff\"/></svg>",
+    )
+    .unwrap();
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    let (extensions, _commands) = h.wait_ready(timeout);
+    let ext = &extensions[0];
+    assert_eq!(ext.id, "acme.views-demo");
+    assert_eq!(ext.view_containers.len(), 1);
+    assert_eq!(ext.view_containers[0].id, "demo");
+    assert_eq!(ext.view_containers[0].title, "Demo");
+    assert!(ext.view_containers[0].icon.as_ref().unwrap().ends_with("icon.svg"));
+    assert_eq!(ext.views.len(), 2);
+    let explorer_view = ext
+        .views
+        .iter()
+        .find(|v| v.id == "demo.explorer")
+        .expect("explorer view");
+    assert_eq!(explorer_view.container, "explorer");
+    assert_eq!(explorer_view.name, "Demo Explorer");
+    assert_eq!(explorer_view.kind, "tree");
+    let custom_view = ext
+        .views
+        .iter()
+        .find(|v| v.id == "demo.main")
+        .expect("custom view");
+    assert_eq!(custom_view.container, "demo");
+
+    // Requesting tree children lazily activates the extension via onView and
+    // serializes TreeItem fields.
+    assert!(h.host.request_tree_children("demo.explorer", None, 41));
+    let children = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::TreeChildren { request_id: 41, .. })
+        })
+        .expect("tree children response");
+    let root_handle = match children {
+        ExtHostEvent::TreeChildren {
+            view_id,
+            parent,
+            items,
+            error,
+            ..
+        } => {
+            assert_eq!(view_id, "demo.explorer");
+            assert_eq!(parent, None);
+            assert!(error.is_none());
+            assert_eq!(items.len(), 2);
+            assert_eq!(items[0].label, "Root Folder");
+            assert_eq!(items[0].description.as_deref(), Some("folder"));
+            assert_eq!(items[0].tooltip.as_deref(), Some("Root tooltip"));
+            assert_eq!(items[0].collapsible_state, 1);
+            assert_eq!(items[0].id.as_deref(), Some("root-folder"));
+            assert!(items[0].icon.as_deref().unwrap().ends_with("icon.svg"));
+            assert_eq!(items[1].label, "Leaf Command");
+            let cmd = items[1].command.as_ref().expect("tree command");
+            assert_eq!(cmd.command, "demo.treePing");
+            assert_eq!(cmd.title, "Tree Ping");
+            assert_eq!(cmd.arguments, vec![json!("leaf-arg")]);
+            items[0].handle.clone()
+        }
+        other => unreachable!("{other:?}"),
+    };
+
+    // Ask for children of the expanded root element.
+    assert!(h
+        .host
+        .request_tree_children("demo.explorer", Some(&root_handle), 42));
+    let nested = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::TreeChildren { request_id: 42, .. })
+        })
+        .expect("nested tree children");
+    match nested {
+        ExtHostEvent::TreeChildren { parent, items, .. } => {
+            assert_eq!(parent.as_deref(), Some(root_handle.as_str()));
+            assert_eq!(items.len(), 2);
+            assert_eq!(items[0].label, "Child A");
+            assert_eq!(items[0].description.as_deref(), Some("from root"));
+            assert_eq!(items[1].label, "Child B");
+        }
+        other => unreachable!("{other:?}"),
+    }
+
+    // Command arguments forwarded from a TreeItem.command work too.
+    assert!(h.host.execute_command_with_args(
+        "demo.treePing",
+        vec![json!("leaf-arg")],
+        43
+    ));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "tree-ping:leaf-arg")
+    })
+    .expect("tree command should receive its argument");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::CommandResult { request_id: 43, .. })
+    });
+
+    // Create a webview panel from an extension command.
+    assert!(h.host.execute_command("demo.openWebview", 44));
+    let created = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::WebviewCreated { .. }))
+        .expect("webviewCreated event");
+    let panel_id = match created {
+        ExtHostEvent::WebviewCreated {
+            panel_id,
+            view_type,
+            title,
+        } => {
+            assert_eq!(view_type, "demo.panel");
+            assert_eq!(title, "Demo Webview");
+            panel_id
+        }
+        other => unreachable!("{other:?}"),
+    };
+    let initial_html = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::WebviewUpdate { panel_id: id, html } if id == &panel_id && html.contains("Hello Webview"))
+        })
+        .expect("initial webview html");
+    match initial_html {
+        ExtHostEvent::WebviewUpdate { html, .. } => {
+            assert!(html.contains("data-message=\"ping\""));
+        }
+        other => unreachable!("{other:?}"),
+    }
+
+    // Workbench -> extension message; extension replies with postMessage and
+    // updates the HTML.
+    assert!(h
+        .host
+        .webview_message(&panel_id, json!({"type": "click", "id": "ping-btn", "data": "ping"})));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "webview-click:click:ping")
+    })
+    .expect("extension should receive webview message");
+    let pong = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::WebviewPostMessage { panel_id: id, .. } if id == &panel_id)
+        })
+        .expect("extension postMessage event");
+    match pong {
+        ExtHostEvent::WebviewPostMessage { message, .. } => {
+            assert_eq!(message, json!({"type": "pong", "data": "ping"}));
+        }
+        other => unreachable!("{other:?}"),
+    }
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::WebviewUpdate { panel_id: id, html } if id == &panel_id && html.contains("Received: ping"))
+    })
+    .expect("extension should update webview html");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::CommandResult { request_id: 44, .. })
+    });
+
+    // Extension can dispose its panel.
+    assert!(h.host.execute_command("demo.disposeWebview", 45));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::WebviewDispose { panel_id: id } if id == &panel_id)
+    })
+    .expect("dispose should notify workbench");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::CommandResult { request_id: 45, .. })
+    });
+
+    let code = h.shutdown_and_wait(timeout);
+    assert_eq!(code, Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn debug_shim_breakpoints_sessions_and_promises() {
+    let root = temp_root("debug-shim");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    fs::write(workspace.join("main.rs"), "fn main() {}\n").unwrap();
+
+    let source = r#"
+const vscode = require('vscode');
+
+exports.activate = function () {
+  const started = [];
+  const terminated = [];
+  const changes = [];
+  vscode.debug.onDidStartDebugSession(function (session) {
+    started.push(
+      session.name + ':' + session.type + ':' + session.id + ':' +
+      session.configuration.name + ':' +
+      (session.workspaceFolder ? session.workspaceFolder.uri.fsPath : 'no-folder')
+    );
+  });
+  vscode.debug.onDidTerminateDebugSession(function (session) {
+    terminated.push(session.name + ':' + session.id);
+  });
+  vscode.debug.onDidChangeBreakpoints(function (event) {
+    changes.push(event.added.length + '/' + event.removed.length + '/' + event.changed.length);
+  });
+
+  vscode.commands.registerCommand('sample.debug', async function () {
+    const root = vscode.workspace.rootPath;
+    const bp = new vscode.SourceBreakpoint(
+      new vscode.Location(vscode.Uri.file(root + '/main.rs'), new vscode.Range(2, 0, 2, 0)),
+      true,
+      'x > 1',
+      '2',
+      'log {x}'
+    );
+    vscode.window.showInformationMessage(
+      'bp:' + bp.id + ':' + bp.location.range.start.line + ':' + bp.enabled + ':' +
+      bp.condition + ':' + bp.hitCondition + ':' + bp.logMessage + ':' +
+      (bp.location.uri.fsPath === root + '/main.rs')
+    );
+    vscode.debug.addBreakpoints([bp]);
+    await new Promise(function (resolve) { setTimeout(resolve, 50); });
+    const before = vscode.debug.activeDebugSession;
+    const ok = await vscode.debug.startDebugging(undefined, 'Mock Debug');
+    vscode.window.showInformationMessage(
+      'start:' + ok + ':' + (before ? 'early' : 'none') + ':' +
+      (vscode.debug.activeDebugSession ? vscode.debug.activeDebugSession.name : 'none')
+    );
+    await new Promise(function (resolve) { setTimeout(resolve, 20); });
+    await vscode.debug.stopDebugging(vscode.debug.activeDebugSession);
+    await new Promise(function (resolve) { setTimeout(resolve, 20); });
+    vscode.window.showInformationMessage(
+      'state:' + started.join('|') + ';' + terminated.join('|') + ';' +
+      changes.join(',') + ';' + vscode.debug.breakpoints.length + ';' +
+      (vscode.debug.activeDebugSession ? 'active' : 'inactive')
+    );
+    vscode.debug.removeBreakpoints([bp]);
+    await new Promise(function (resolve) { setTimeout(resolve, 20); });
+    vscode.window.showInformationMessage(
+      'state2:' + changes.join(',') + ';' + vscode.debug.breakpoints.length
+    );
+    return 'done';
+  });
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "debug",
+        &json!({
+            "name": "debug-ext",
+            "publisher": "acme",
+            "version": "1.0.0",
+            "main": "index.js",
+            "activationEvents": ["onCommand:sample.debug"],
+            "contributes": { "commands": [{ "command": "sample.debug", "title": "Debug" }] }
+        }),
+        "index.js",
+        source,
+    );
+
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace.clone()),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    h.wait_ready(timeout);
+    assert!(h.host.execute_command("sample.debug", 77));
+
+    let ws_norm = workspace.canonicalize().unwrap_or_else(|_| workspace.clone());
+    let bp_path = ws_norm.join("main.rs");
+    let bp_id = format!("{}:2", bp_path.to_string_lossy());
+    let mut current_bps: Vec<ExtDebugBreakpoint> = Vec::new();
+    let mut messages: Vec<String> = Vec::new();
+    let mut saw_add = false;
+    let mut saw_start = false;
+    let mut saw_stop = false;
+    let mut saw_remove = false;
+    let mut command_ok: Option<bool> = None;
+    let mut state2_seen = false;
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if state2_seen && command_ok.is_some() {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let event = match h.rx.recv_timeout(remaining) {
+            Ok(event) => event,
+            Err(_) => break,
+        };
+        match event {
+            ExtHostEvent::Message { text, .. } => {
+                if text.starts_with("state2:") {
+                    state2_seen = true;
+                }
+                messages.push(text);
+            }
+            ExtHostEvent::DebugAddBreakpoints {
+                request_id,
+                breakpoints,
+            } => {
+                saw_add = true;
+                assert_eq!(breakpoints.len(), 1, "breakpoints: {breakpoints:?}");
+                let bp = &breakpoints[0];
+                assert_eq!(bp.path, bp_path);
+                assert_eq!(bp.line, 2);
+                assert!(bp.enabled);
+                assert_eq!(bp.condition.as_deref(), Some("x > 1"));
+                assert_eq!(bp.hit_condition.as_deref(), Some("2"));
+                assert_eq!(bp.log_message.as_deref(), Some("log {x}"));
+                assert_eq!(bp.id, bp_id);
+                current_bps = breakpoints.clone();
+                current_bps[0].verified = true;
+                h.host.send(ExtHostMessage::AckDebug {
+                    id: request_id,
+                    ok: true,
+                    error: None,
+                    breakpoints: Some(current_bps.clone()),
+                });
+            }
+            ExtHostEvent::DebugStart {
+                request_id,
+                name,
+                configuration,
+                folder,
+            } => {
+                saw_start = true;
+                assert_eq!(name.as_deref(), Some("Mock Debug"));
+                assert!(configuration.is_none());
+                assert!(folder.is_none());
+                h.host.send(ExtHostMessage::DebugState {
+                    active_session: Some(ExtDebugSession {
+                        id: "debug-42".into(),
+                        debug_type: "mock".into(),
+                        name: "Mock Debug".into(),
+                        configuration: json!({ "name": "Mock Debug", "type": "mock" }),
+                        workspace_folder: Some(ws_norm.clone()),
+                    }),
+                    breakpoints: current_bps.clone(),
+                });
+                h.host.send(ExtHostMessage::AckDebug {
+                    id: request_id,
+                    ok: true,
+                    error: None,
+                    breakpoints: None,
+                });
+            }
+            ExtHostEvent::DebugStop {
+                request_id,
+                session_id,
+            } => {
+                saw_stop = true;
+                assert_eq!(session_id.as_deref(), Some("debug-42"));
+                h.host.send(ExtHostMessage::DebugState {
+                    active_session: None,
+                    breakpoints: current_bps.clone(),
+                });
+                h.host.send(ExtHostMessage::AckDebug {
+                    id: request_id,
+                    ok: true,
+                    error: None,
+                    breakpoints: None,
+                });
+            }
+            ExtHostEvent::DebugRemoveBreakpoints {
+                request_id,
+                breakpoints,
+            } => {
+                saw_remove = true;
+                assert_eq!(breakpoints.len(), 1);
+                assert_eq!(breakpoints[0].path, bp_path);
+                assert_eq!(breakpoints[0].line, 2);
+                current_bps.clear();
+                h.host.send(ExtHostMessage::AckDebug {
+                    id: request_id,
+                    ok: true,
+                    error: None,
+                    breakpoints: Some(Vec::new()),
+                });
+            }
+            ExtHostEvent::CommandResult {
+                request_id,
+                ok,
+                error,
+            } => {
+                assert_eq!(request_id, 77);
+                assert!(ok, "debug command failed: {error:?}");
+                command_ok = Some(ok);
+            }
+            other => h.events.push(other),
+        }
+    }
+
+    assert!(saw_add, "addBreakpoints request missing");
+    assert!(saw_start, "startDebugging request missing");
+    assert!(saw_stop, "stopDebugging request missing");
+    assert!(saw_remove, "removeBreakpoints request missing");
+    assert_eq!(command_ok, Some(true), "messages: {messages:?}");
+    let find = |prefix: &str| -> String {
+        messages
+            .iter()
+            .find(|text| text.starts_with(prefix))
+            .unwrap_or_else(|| panic!("missing '{prefix}' in {messages:?}"))
+            .clone()
+    };
+    let bp_msg = find("bp:");
+    assert!(
+        bp_msg.starts_with(&format!("bp:{bp_id}:2:true:x > 1:2:log {{x}}:true")),
+        "bp message: {bp_msg}"
+    );
+    assert_eq!(find("start:"), "start:true:none:Mock Debug");
+    let state_msg = find("state:");
+    assert!(
+        state_msg.contains(&format!(
+            "Mock Debug:mock:debug-42:Mock Debug:{}",
+            ws_norm.display()
+        )),
+        "started session missing: {state_msg}"
+    );
+    assert!(
+        state_msg.contains("Mock Debug:debug-42"),
+        "terminated session missing: {state_msg}"
+    );
+    assert!(
+        state_msg.contains("1/0/0") && state_msg.contains("0/0/1"),
+        "breakpoint add/change events missing: {state_msg}"
+    );
+    assert!(state_msg.ends_with(";1;inactive"), "state tail: {state_msg}");
+    let state2 = find("state2:");
+    assert!(state2.contains("0/1/0"), "removed event missing: {state2}");
+    assert!(state2.ends_with(";0"), "state2 tail: {state2}");
+
     let code = h.shutdown_and_wait(timeout);
     assert_eq!(code, Some(0));
     let _ = fs::remove_dir_all(&root);

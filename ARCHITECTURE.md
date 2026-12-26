@@ -16,9 +16,10 @@ extensions.
 
 Version 0.2 is a heavy workbench: rope documents, TextMate syntax, LSP, a DAP
 debugger (breakpoints, call stack, variables, watch, Debug Console), terminal,
-git, watcher, async search, bottom panel, extension host, wrap, folding and
-multi-cursor. It is not yet a 1:1 VS Code port (focused `vscode` shim, no
-split editor groups or marketplace).
+git, watcher, async search, bottom panel, Bun extension host, split editor
+groups, extension tree views/webviews, Open VSX marketplace/VSIX installs,
+wrap, folding and multi-cursor. It is not yet a 1:1 VS Code port (focused
+`vscode` shim, approximate workbench affordances).
 
 ## Crate layout
 
@@ -37,13 +38,17 @@ One crate, three layers, plus process glue:
 | `src/model/session.rs` | Per-workspace session file (open files, active index, cursor, scroll). |
 | `src/model/git.rs` | `git status --porcelain` parsing, staged/unstaged groups. |
 | `src/model/terminal.rs` | VT100 screen/cursor/colour model with scrollback. |
-| `src/model/debug.rs` | Breakpoint store, `launch.json` parsing and variable resolution, DAP payload parsers, `DebugState` (`DebugPhase`, frames, scopes, watch, console). |
+| `src/model/debug.rs` | Breakpoint store, watch entries, ANSI stripping, evaluate result parsing, and legacy debug model types/tests. |
+| `src/model/launch.rs` | JSONC `launch.json` parsing (`.vscode` then `.bucode`), launch variable substitution, launch/attach argument building, adapter inference. |
+| `src/model/extension_state.rs` | Global and workspace extension enable/disable state. |
 | `src/model/theme.rs` | Built-in color/icon themes, VS Code theme JSON and icon-theme JSON parsers. |
 | `src/model/fuzzy.rs` | Subsequence fuzzy match, scoring, highlight runs, ranking. |
 | `src/model/commands.rs` | `COMMANDS` table: id, title, group, keybinding. |
 | `src/services/` | Background work and external integrations; talk to the UI through `UiSender`/`WeakEntity`. |
 | `src/services/lsp.rs` | LSP transport and client: Content-Length framing, JSON-RPC ids, initialize, incremental sync, diagnostics/completion/hover/definition/documentSymbol/formatting, server shutdown. |
-| `src/services/dap.rs` | DAP transport and client: stdio adapter spawn, Content-Length framing, typed request tags and responses, events, reverse-request refusal, shutdown. |
+| `src/services/dap.rs` | DAP transport and client: stdio adapter spawn, Content-Length framing, typed request ids and responses, events, reverse-request refusal, shutdown. |
+| `src/services/marketplace.rs` | Open VSX search and VSIX download helpers (`curl` transport). |
+| `src/services/vsix.rs` | VSIX extraction, install, update and removal under `<config>/extensions`. |
 | `src/services/pty.rs` | portable-pty sessions: spawn shell, reader thread, resize, write, close. |
 | `src/services/watcher.rs` | Recursive `notify` watcher with debounce/generation guard, callback with changed paths. |
 | `src/services/persist.rs` | Debounced session writer. |
@@ -54,11 +59,13 @@ One crate, three layers, plus process glue:
 | `src/workbench/mod.rs` | `Workbench` state, `OpenDoc`, document/tab operations, `execute_command`, config reload, autosave, session, watcher/git/exthost lifecycle, geometry/scroll, root render. |
 | `src/workbench/editor.rs` | Key dispatch, tabs, breadcrumbs, row-based viewport rendering, wrap/fold rendering, multi-cursor editing, find/replace widget, pointer/wheel handlers. |
 | `src/workbench/lsp.rs` | LSP server selection (`bucode.lspServers` or PATH auto-detect), lifecycle per language, request/response handling, diagnostics store, formatting, completion/hover/symbol flows. |
-| `src/workbench/debug.rs` | Run and Debug view, launch-config selection, adapter resolution (`debugAdapterCommand`, `bucode.debugAdapters`, PATH), DAP session state machine, breakpoint/watches/frame UI, floating toolbar, Debug Console. |
+| `src/workbench/debug.rs` | Run and Debug view, launch-config selection, adapter resolution (`debugAdapterCommand`, `bucode.debugAdapters`, PATH), DAP session state machine, breakpoint/watch/frame UI, floating toolbar, Debug Console input. |
 | `src/workbench/panel.rs` | Bottom panel tabs: Problems, Output, Debug Console, Terminal rendering and input. |
+| `src/workbench/settings.rs` | Graphical Settings editor (search, User/Workspace scopes, switches/selects). |
 | `src/workbench/git.rs` | Source Control panel: changed files, stage/unstage, commit, discard confirm, refresh. |
-| `src/workbench/extensions.rs` | Extension host bridge: document sync, command dispatch, status bar items, settings updates. |
-| `src/workbench/sidebar.rs` | Activity bar, Explorer, Search, Extensions views. |
+| `src/workbench/extensions.rs` | Extension host bridge: document sync, command dispatch, tree views, webviews, marketplace/VSIX installs, status bar items, settings updates, debug bridge. |
+| `src/workbench/sidebar.rs` | Activity bar, Explorer, Search, Run and Debug, Extensions views. |
+| `src/workbench/webview.rs` | Native webview panel HTML subset and message relay. |
 | `src/workbench/overlay.rs` | Command palette, quick open, input prompts, confirmation dialog. |
 | `src/workbench/titlebar.rs` | Client-side title bar, menus (title + dropdown layer), window controls. |
 | `src/workbench/statusbar.rs` | Status bar (git branch, messages, cursor, language, extension items). |
@@ -69,7 +76,9 @@ One crate, three layers, plus process glue:
 | `tests/workbench.rs` | Headless end-to-end tests driving the real window and events. |
 | `tests/exthost.rs` | Integration tests against the real Bun host and embedded shim. |
 | `tests/support/mock_lsp.py` | Minimal stdio LSP server for the headless LSP tests. |
-| `tests/support/mock_dap.py` | Deterministic stdio DAP adapter (stop on entry, breakpoint on continue, steps, stack/scopes/variables, evaluate, JSONL request log) for debugger tests. |
+| `tests/support/mock_dap.py` | Deterministic stdio DAP adapter for debugger tests (`mock` and `bucode-mock` families, JSONL request log). |
+| `tests/support/mock_openvsx.py` | Local Open VSX registry mock used by marketplace tests. |
+| `tests/support/make_vsix.py` | Helper that builds test `.vsix` archives. |
 | `bench/` | Whole-app benchmark vs rscode and VS Code (`bench.py`, `sampler.py`, `window.py`), large-file scripts, `RESULTS*.md` and raw `results/*.tsv`. |
 
 ## Invariants
@@ -214,59 +223,62 @@ render through the same row mapping as the primary.
 
 ## Debugger
 
-- **Run and Debug state**: `Workbench::debug` is a `model::debug::DebugState`
-  (phase, breakpoint store, launch configurations, threads, frames, selected
-  frame, scopes, watches, Debug Console output, section flags). The adapter
-  handle lives beside it in `Workbench::debug_client`, the resolved active
-  configuration in `debug_launch_config`, and every callback carries a
-  `debug_generation` fence so events from a closed session are dropped.
-- **Configuration**: `reload_debug_configs` parses
-  `<workspace>/.vscode/launch.json` as JSONC via
-  `model::debug::load_launch_configs`; it runs on startup, on folder change,
-  on `launch.json` saves, and on watcher events. Variables are resolved at
-  start time (`resolve_launch_config`) against the workspace root and active
-  file. Adapter lookup is `debugAdapterCommand` → `bucode.debugAdapters[type]`
-  → PATH auto-detection (`lldb-dap`, `dlv dap`, `debugpy.adapter`).
-- **Session flow**: `debug_start` continues when paused and launches when
-  idle/terminated. `services::dap::DapClient` spawns the stdio adapter with
-  Content-Length framed JSON, correlates responses by `request_seq` and
-  forwards events through `UiSender`. The workbench sends `initialize`; on its
-  response it sends `launch`/`attach`; the adapter's `initialized` event
-  triggers `setBreakpoints` for every path with breakpoints,
-  `setExceptionBreakpoints` and `configurationDone`. `stopped` requests
-  `stackTrace`, then `scopes`, `variables` for non-expensive scopes, and
-  `evaluate` (`context: "watch"`) for every watch entry. Continue/step
-  requests switch to Running immediately; the next `stopped` refreshes the
-  paused UI. `output` appends to the Debug Console (ANSI-stripped, capped at
-  2,000 lines), `exited` logs the exit code and `terminated`/adapter EOF ends
-  the session.
-- **Stop and cleanup**: `debug_stop` sends `disconnect`, bumps the generation
-  and hands the adapter to a short-lived reaper thread (80 ms grace) so the
-  request is flushed before shutdown; restart does the same and immediately
-  launches the active configuration again. `Drop for Workbench` shuts down any
-  remaining adapter.
+- **Run and Debug state**: `Workbench::debug` is a `workbench::debug::DebugState`
+  (session status, launch configurations, breakpoints, threads, frames,
+  selected frame, scopes/variables, watch entries, Debug Console output/input,
+  and the DAP client handle). Every callback carries a `debug.generation` fence
+  so events from a closed session are dropped; pending requests are correlated
+  by request sequence in `DebugState::pending`.
+- **Configuration**: `refresh_launch_configs` / `reload_debug_configs` parse
+  `<workspace>/.vscode/launch.json` and `<workspace>/.bucode/launch.json` as
+  JSONC via `model::launch::load_launch_configs` (`.bucode` entries win by
+  name). It runs on startup, folder change, `launch.json` saves and watcher
+  events; adapter settings reload with workspace settings. `launch_arguments`
+  resolves `${workspaceFolder}`, `${file}`, `${relativeFile}`, `${env:NAME}`,
+  etc. at session start; adapter lookup is `debugAdapterCommand` →
+  `bucode.debugAdapters[type]` → `infer_adapter_command` (`gdb -i=dap`,
+  `debugpy.adapter`, `lldb-dap`, `dlv dap`).
+- **Session flow**: `start_debugging` refreshes configs and starts the selected
+  configuration (continuing when paused); `Ctrl+F5` runs without debugging.
+  `services::dap::DapClient` spawns the stdio adapter with Content-Length
+  framed JSON and posts `DapEvent`s through `UiSender` to `on_dap_event`. The
+  workbench sends `initialize`; on its response it sends `launch` (or `attach`
+  for `"request": "attach"`); the adapter's `initialized` event triggers
+  `setBreakpoints` for every path with breakpoints, `setExceptionBreakpoints`
+  and `configurationDone` (when supported). `stopped` requests `stackTrace`,
+  then scopes/variables and evaluates watches; continue/step requests switch
+  to Running immediately and the next `stopped` refreshes the paused UI.
+  `output` appends to the Debug Console (ANSI-stripped, capped at 2,000
+  lines), `exited` records the exit code and `terminated`/EOF ends the session.
+  `evaluate` with `context: "repl"` backs Debug Console input.
+- **Stop and cleanup**: `debug_stop` bumps the generation, sends `disconnect`
+  when active and hands the adapter to an 80 ms reaper thread so the request is
+  flushed before shutdown; `debug_restart` does the same and relaunches the
+  configuration. `Drop for Workbench` shuts down any remaining adapter.
 - **Breakpoints and editor**: F9 and gutter clicks toggle breakpoints in the
-  canonical-path `BreakpointStore`. While a configured session is active,
-  each change sends a fresh `setBreakpoints` for that path (enabled lines
-  only, 1-based DAP lines); responses and `breakpoint` events update verified
-  flags. `render_viewport` draws a breakpoint dot per visible line and, for
-  the selected frame's path/line, a full-width `debug-line` plus the gutter
-  arrow. The gutter is widened by 18 px to reserve the breakpoint column.
-- **UI surfaces**: Run and Debug side bar (`render_debug_body` and section
-  renderers), floating `debug-toolbar` inside `editor-col` (absolute, top
-  centre), Debug Console bottom-panel tab (`PanelTab::DebugConsole`,
-  `Ctrl+Shift+Y`) and blue `statusbar.debugging` with `status-debug`.
-  Clicking a stack frame calls `debug_select_frame`, which reveals the source
-  line, requests that frame's scopes, and re-evaluates watches. Toolbar and
-  sidebar actions call the same commands/methods as the F5/F6/F9/F10/F11/
-  Shift+F11/Shift+F5 and Ctrl+Shift+F5 shortcuts.
+  canonical-path `BreakpointStore`; sidebar rows can enable/disable or remove
+  them. While a configured session is active, each change sends a fresh
+  `setBreakpoints` for that path (enabled lines only, 1-based DAP lines);
+  responses and `breakpoint` events update verified flags. `render_viewport`
+  draws breakpoint markers (verified/unverified/disabled) and, for the selected
+  frame's path/line, a full-width debug line plus the gutter arrow.
+- **UI surfaces**: Run and Debug sidebar (`render_run_body` and section
+  renderers with configurations, session card, scopes/variables, watch, call
+  stack, breakpoints), floating `debug-toolbar` inside the editor column,
+  Debug Console bottom-panel tab (`PanelTab::DebugConsole`, `Ctrl+Shift+Y`) and
+  blue `statusbar.debugging` with `status-debug`. Clicking a stack frame calls
+  `debug_select_frame`, reveals the source line, requests that frame's scopes
+  and re-evaluates watches. Toolbar and sidebar actions call the same
+  commands/methods as F5/F6/F9/F10/F11/Shift+F11/Shift+F5 and Ctrl+Shift+F5;
+  `Ctrl+Shift+D` opens Run and Debug.
 
 ## Threads and services
 
 - **Debugger / DAP**: `services/dap.rs` reader/writer/stderr threads handle
   framing, typed responses, events and reverse-request refusal; the workbench
-  callback posts `DapEvent`s through `UiSender` and processes them in
-  `on_dap_response`/`on_dap_notification`. One stdio adapter runs at a time.
+  callback posts `DapEvent`s through `UiSender` to
+  `on_dap_event(generation, event)`, which updates pending requests and
+  refreshes stacks/scopes/breakpoints. One stdio adapter runs at a time.
 - **LSP**: `workbench/lsp.rs` picks a server per language (explicit
   `bucode.lspServers` or PATH auto-detect), spawns it via `services/lsp.rs`,
   and a reader thread delivers responses/notifications through `UiSender`.
@@ -309,7 +321,9 @@ render through the same row mapping as the primary.
   back; generation guards prevent stale updates after folder changes.
 - **Watcher**: `notify` recursive watcher posts changed paths; handler
   reloads the workspace tree, reloads clean open buffers, warns for dirty
-  ones, and reloads settings when `.vscode/settings.json` changes.
+  ones, and refreshes settings/extension state/launch configurations when
+  `.vscode/settings.json`, `.bucode/settings.json`, `.bucode/extensions.json`
+  or `.vscode/launch.json` / `.bucode/launch.json` changes.
 - **Search**: worker threads scan the workspace with excludes; results are
   generation-guarded.
 - **Extension host**: `ExtensionHost::start` extracts embedded JS into a
@@ -363,12 +377,15 @@ render through the same row mapping as the primary.
 
 ## Known trade-offs and gaps
 
-- Debugger limits: one stdio session; no launch compounds or `${input:...}`
-  prompts, no conditional/log/function breakpoints, exception-filter UI,
+- Debugger limits: one active stdio session with launch/attach; no launch
+  compounds or `${input:...}` prompts, no inline conditional/logpoint/hit-count
+  breakpoints (conditions, hit counts and log messages are preserved on
+  `vscode.debug` objects but not evaluated), no function/data breakpoints or
+  exception-filter UI (`FunctionBreakpoint` is a compatibility stub), no
   nested variable expansion/paging, set-variable, watch editing or Debug
   Console history/completion; reverse DAP requests (`runInTerminal`,
-  `startDebugging`) are declined cleanly. `launch.json` variables resolve at
-  session start.
+  `startDebugging`) are declined cleanly; breakpoints are not persisted across
+  restarts. `launch.json` variables resolve at session start.
 - Opening and saving files remain synchronous; opening a 25 MiB file takes
   ~100 ms. Search, git, LSP, PTY, watcher, extension host and autosave are
   asynchronous.
@@ -383,16 +400,19 @@ render through the same row mapping as the primary.
 - Multi-cursor supports point cursors (no per-cursor selections, no
   multi-cursor paste/indent/word-delete); undo of a multi-cursor edit relies
   on document coalescing.
-- No split editor groups, tab drag/reorder/overflow scroll, horizontal
-  scrollbar thumb dragging.
+- Up to two editor groups (no nested grids), no tab drag/reorder/overflow
+  scrolling or horizontal scrollbar thumb dragging.
 - Find is single-line, capped at 2,000 matches; workspace search skips files
   over 512 KiB / >20,000 files and returns limited hits per file.
-- Extension shim is a focused subset; no marketplace, debug API, webviews,
-  language providers or task/terminal API. It scans standard VS Code
-  extension directories so installed theme/icon/extension folders load
-  directly; custom `.woff` icon-font glyphs are not loaded (SVG/PNG icon paths
-  and built-in glyph/badge themes are used instead). Requires `bun` for
-  extensions.
+- Extension shim is a focused subset: `vscode.debug` mirrors the active core
+  session and source breakpoints but exposes no console/tracker APIs, and
+  there are no language providers or task/terminal APIs. Tree views, native
+  webview panels (HTML subset, no extension scripts) and Open VSX marketplace/
+  VSIX installs are implemented with the limits described in README.md. It
+  scans standard VS Code extension directories so installed
+  theme/icon/extension folders load directly; custom `.woff` icon-font glyphs
+  are not loaded (SVG/PNG icon paths and built-in glyph/badge themes are used
+  instead). Requires `bun` for extensions.
 - Native window close does not prompt for dirty buffers.
 - Developed on Linux/X11 (and Xvfb); macOS experimental, Windows unverified.
 

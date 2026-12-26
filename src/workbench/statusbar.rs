@@ -8,17 +8,69 @@ use super::{FocusArea, Workbench};
 impl Workbench {
     pub(crate) fn render_statusbar(&mut self, cx: &mut Context<Self>) -> Div {
         let mut left = div().class("status-left");
+        left = left.child(
+            div()
+                .id("status-remote")
+                .class("status-item status-remote")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.status_message = Some("Remote: not connected".to_string());
+                    cx.notify();
+                }))
+                .child("><"),
+        );
+        if self.debug.is_active() {
+            let text = match self.debug.status {
+                super::DebugStatus::Starting => "Starting debug session".to_string(),
+                super::DebugStatus::Running => format!(
+                    "Running {}",
+                    self.debug.session_name.as_deref().unwrap_or("debug session")
+                ),
+                super::DebugStatus::Paused => match self.debug.stop_reason.as_deref() {
+                    Some("step") => "Paused on step".to_string(),
+                    Some("exception") => "Paused on exception".to_string(),
+                    Some("pause") => "Paused".to_string(),
+                    Some("entry") => "Paused on entry".to_string(),
+                    _ => "Paused on breakpoint".to_string(),
+                },
+                _ => "Debug".to_string(),
+            };
+            left = left.child(
+                div()
+                    .id("status-debug")
+                    .class("status-item status-debug")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.debug_open_console(cx);
+                    }))
+                    .child(format!("▶ {text}")),
+            );
+        }
+        let (errors, warnings) = self.workspace_diagnostic_counts();
+        left = left.child(
+            div()
+                .id("status-diagnostics")
+                .class("status-item")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.panel_visible = true;
+                    this.panel_tab = super::PanelTab::Problems;
+                    cx.notify();
+                }))
+                .child(format!("⊗ {errors}  ⚠ {warnings}")),
+        );
         let branch = self
             .git_status
             .branch
             .clone()
             .or_else(|| self.workspace.git_branch.clone());
-        if let Some(branch) = branch {
-            let count = self.git_status.change_count();
-            let label = if count > 0 {
-                format!("{branch} {count}")
+        if branch.is_some() || self.git_status.is_repo {
+            let label = if let Some(branch) = branch {
+                let count = self.git_status.change_count();
+                if count > 0 {
+                    format!("{branch} {count}")
+                } else {
+                    branch
+                }
             } else {
-                branch
+                "0".to_string()
             };
             left = left.child(
                 div()
@@ -30,34 +82,17 @@ impl Workbench {
                     .child(img().src("assets/icons/git.svg"))
                     .child(label),
             );
-        } else {
+        }
+        if self.git_status.is_repo {
             left = left.child(
                 div()
-                    .id("status-git")
+                    .id("status-sync")
                     .class("status-item")
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.open_scm_panel(cx);
+                        this.refresh_git(cx);
+                        cx.notify();
                     }))
-                    .child(img().src("assets/icons/git.svg"))
-                    .child("0"),
-            );
-        }
-        if self.debug.is_active() {
-            let text = self.debug.status_text();
-            let class = if self.debug.is_stopped() {
-                "status-item status-debug paused"
-            } else {
-                "status-item status-debug"
-            };
-            left = left.child(
-                div()
-                    .id("status-debug")
-                    .class(class)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.execute_command("debug.open", window, cx);
-                    }))
-                    .child(img().src("assets/icons/debug.svg"))
-                    .child(text),
+                    .child("↻"),
             );
         }
         if let Some(msg) = self.status_message.clone() {
@@ -84,15 +119,6 @@ impl Workbench {
                 }));
             }
             right = right.child(el);
-        }
-        let (errors, warnings) = self.workspace_diagnostic_counts();
-        if errors > 0 || warnings > 0 {
-            right = right.child(
-                div()
-                    .id("status-diagnostics")
-                    .class("status-item")
-                    .child(format!("⊗ {errors}  ⚠ {warnings}")),
-            );
         }
         if let Some(open) = self.active_doc() {
             let cursor = open.doc.cursor();
@@ -125,11 +151,6 @@ impl Workbench {
             right = right.child(div().class("status-item").child("LF"));
         }
 
-        let class = if self.debug.is_active() {
-            "statusbar debugging"
-        } else {
-            "statusbar"
-        };
-        div().class(class).child(left).child(right)
+        div().class("statusbar").child(left).child(right)
     }
 }

@@ -21,6 +21,7 @@ fn setting_matches(query: &str, label: &str, desc: &str, key: &str) -> bool {
 impl Workbench {
     pub fn open_settings_view(&mut self, cx: &mut Context<Self>) {
         self.settings_open = true;
+        self.active_webview = None;
         self.focus = FocusArea::Settings;
         cx.notify();
     }

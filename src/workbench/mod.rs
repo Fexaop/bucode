@@ -17,36 +17,39 @@ mod sidebar;
 mod statusbar;
 mod themes;
 mod titlebar;
+mod webview;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use blenderui::prelude::*;
 
 use crate::model::commands::CommandGroup;
-use crate::model::debug::DebugState;
 use crate::model::document::{Position, TextDocument, display_col, raw_col_for_display};
 use crate::model::extension_state::ExtensionState;
 use crate::model::git::GitStatus;
 use crate::model::keymap::{Chord, KeyContext, Keymap};
-use crate::model::session::{
-    SessionFile, SessionState, encode_session, load_session, session_path,
-};
+use crate::model::session::{SessionFile, SessionState, encode_session, load_session, session_path};
 use crate::model::settings::{
     Settings, Theme, config_dir, user_keybindings_path, user_settings_path,
 };
 use crate::model::syntax::Language;
-use crate::model::terminal::TerminalModel;
 use crate::model::theme::{ColorTheme, IconTheme};
 use crate::model::workspace::{SearchHit, Workspace};
 use crate::services::DebouncedWriter;
-use crate::services::dap::DapClient;
-use crate::services::exthost::{CommandContribution, ExtensionHost, ExtensionInfo};
 use crate::services::lsp::{CompletionItem, Diagnostic, LspClient};
+use crate::services::marketplace::MarketplaceExtension;
 use crate::services::pty::TerminalSession;
+use crate::services::exthost::{
+    CommandContribution, ExtTreeItem, ExtensionHost, ExtensionInfo, ViewContainerContribution,
+    ViewContribution,
+};
+pub use debug::{DapScope, DapStackFrame, DapThread, DapVariable, DebugState, DebugStatus};
 use crate::services::watcher::{FileWatcher, WatchCallback};
 use std::sync::Arc;
+use serde_json::Value;
+use crate::model::terminal::TerminalModel;
 
 const CSS: &str = include_str!("theme.css");
 
@@ -55,7 +58,7 @@ pub const TAB_H: f32 = 35.0;
 pub const BREADCRUMB_H: f32 = 22.0;
 pub const STATUS_H: f32 = 22.0;
 pub const ACTIVITY_W: f32 = 48.0;
-pub const SIDEBAR_W: f32 = 280.0;
+pub const SIDEBAR_W: f32 = 300.0;
 pub const LINE_H: f32 = 19.0;
 pub const FONT_SIZE: f32 = 13.0;
 pub const TEXT_PAD: f32 = 12.0;
@@ -69,8 +72,9 @@ pub enum SidebarView {
     Explorer,
     Search,
     SourceControl,
-    Debug,
+    Run,
     Extensions,
+    ExtensionView,
     Settings,
 }
 
@@ -87,7 +91,7 @@ pub enum FocusArea {
     DebugConsole,
     ScmInput,
     Settings,
-    Debug,
+    ExtensionsSearch,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,8 +103,11 @@ pub enum SettingsScope {
 #[derive(Clone, Debug)]
 pub struct MinimapBar {
     pub row: usize,
+    /// Horizontal offset in minimap pixels from the left edge.
+    pub x: f32,
     pub width: f32,
-    /// 0 = text, 1 = comment, 2 = keyword.
+    /// 0 = text, 1 = comment, 2 = keyword, 3 = string/heading,
+    /// 4 = number/constant, 5 = type/function/property/tag.
     pub kind: u8,
 }
 
@@ -159,6 +166,8 @@ pub enum PaletteMode {
     ColorTheme,
     IconTheme,
     Symbols,
+    References,
+    CodeActions,
     DebugConfigs,
 }
 
@@ -171,6 +180,7 @@ pub enum PalettePayload {
     NamedColorTheme(String),
     IconTheme(String),
     ExtensionCommand(String),
+    CodeAction(usize),
     DebugConfig(usize),
     Location {
         path: PathBuf,
@@ -182,7 +192,31 @@ pub enum PalettePayload {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResizeDrag {
     Sidebar,
+    EditorSplit,
     Panel,
+}
+
+/// Secondary editor group state. `self.active` always points at the focused
+/// group's active document; these fields hold the other group's active tab,
+/// its tab list, and which group owns focus.
+#[derive(Clone, Debug)]
+pub struct EditorSplit {
+    pub primary_active: Option<usize>,
+    pub secondary_active: Option<usize>,
+    pub primary_tabs: Vec<usize>,
+    pub secondary_tabs: Vec<usize>,
+    pub active_group: usize,
+    pub ratio: f32,
+}
+
+impl EditorSplit {
+    pub fn tabs(&self, group: usize) -> &[usize] {
+        if group == 0 {
+            &self.primary_tabs
+        } else {
+            &self.secondary_tabs
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -208,6 +242,8 @@ pub enum InputPurpose {
     GoToLine,
     TerminalShell,
     NewBranch,
+    InstallVsix,
+    RenameSymbol,
     DebugWatch,
 }
 
@@ -220,7 +256,7 @@ pub struct InputState {
 
 #[derive(Clone, Debug)]
 pub enum ConfirmAction {
-    CloseTab(usize),
+    CloseTab(usize, usize),
     DiscardFile { rel_path: String, untracked: bool },
 }
 
@@ -304,6 +340,79 @@ pub struct ExtStatusItem {
 }
 
 #[derive(Clone, Debug)]
+pub struct ExtTreeItemNode {
+    pub handle: String,
+    /// Stable expansion key (`TreeItem.id` when provided, otherwise label).
+    pub key: String,
+    pub label: String,
+    pub description: Option<String>,
+    pub tooltip: Option<String>,
+    pub icon: Option<String>,
+    /// 0 none, 1 collapsed, 2 expanded.
+    pub collapsible_state: u8,
+    pub command: Option<(String, Vec<Value>)>,
+    pub context_value: Option<String>,
+}
+
+impl ExtTreeItemNode {
+    fn from_contribution(item: ExtTreeItem) -> Self {
+        let key = item
+            .id
+            .clone()
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| item.label.clone());
+        let command = item
+            .command
+            .map(|cmd| (cmd.command, cmd.arguments));
+        Self {
+            handle: item.handle,
+            key,
+            label: item.label,
+            description: item.description,
+            tooltip: item.tooltip,
+            icon: item.icon,
+            collapsible_state: item.collapsible_state,
+            command,
+            context_value: item.context_value,
+        }
+    }
+
+    pub fn is_collapsible(&self) -> bool {
+        self.collapsible_state > 0
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ExtTreeViewState {
+    pub view_id: String,
+    pub roots: Vec<ExtTreeItemNode>,
+    /// Children keyed by parent expansion key.
+    pub children: BTreeMap<String, Vec<ExtTreeItemNode>>,
+    pub expanded: HashSet<String>,
+    /// Parent keys whose children are currently requested.
+    pub pending: HashSet<String>,
+    pub requested: bool,
+    pub error: Option<String>,
+    handle_keys: HashMap<String, String>,
+}
+
+impl ExtTreeViewState {
+    pub fn children_of(&self, key: &str) -> Option<&Vec<ExtTreeItemNode>> {
+        self.children.get(key)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ExtWebviewPanel {
+    pub id: String,
+    pub view_type: String,
+    pub title: String,
+    pub html: String,
+    pub received_messages: Vec<Value>,
+    pub sent_messages: Vec<Value>,
+}
+
+#[derive(Clone, Debug)]
 pub struct HoverState {
     pub text: String,
     pub pos: Position,
@@ -359,6 +468,8 @@ pub struct Workbench {
     pub focus: FocusArea,
     pub overlay: Overlay,
     pub menu: Option<CommandGroup>,
+    /// Editor group tab "..." menu: (group, x, y).
+    pub editor_tab_menu: Option<(usize, f32, f32)>,
     pub find: FindState,
     pub dragging: bool,
 
@@ -389,10 +500,14 @@ pub struct Workbench {
     pub lsp_output: Vec<String>,
     formatting_before_save: bool,
     pub symbols: Vec<crate::services::lsp::SymbolItem>,
+    pub references: Vec<crate::services::lsp::LspLocation>,
+    pub code_actions: Vec<crate::services::lsp::CodeAction>,
+    rename_target: Option<(PathBuf, Language, crate::services::lsp::LspPosition)>,
     autosave_seen: HashMap<PathBuf, u64>,
     focus_was_editor: bool,
 
     pub panel_visible: bool,
+    pub panel_h_restore: f32,
     pub panel_tab: PanelTab,
     pub terminal: Option<TerminalView>,
     terminal_generation: u64,
@@ -416,9 +531,24 @@ pub struct Workbench {
     pub ext_commands: Vec<CommandContribution>,
     pub ext_status_items: std::collections::BTreeMap<String, ExtStatusItem>,
     pub ext_menu: Option<String>,
+    pub ext_search_query: String,
+    pub ext_marketplace_results: Vec<MarketplaceExtension>,
+    pub ext_marketplace_loading: bool,
+    pub ext_marketplace_error: Option<String>,
+    pub ext_pending_installs: HashSet<String>,
+    pub marketplace_base_url: String,
+    ext_search_generation: u64,
+    ext_install_counter: u64,
+    pub ext_views: Vec<ViewContribution>,
+    pub ext_view_containers: Vec<ViewContainerContribution>,
+    pub ext_sidebar_container: String,
+    pub ext_tree: BTreeMap<String, ExtTreeViewState>,
+    pub ext_webviews: BTreeMap<String, ExtWebviewPanel>,
+    pub active_webview: Option<String>,
     ext_open_docs: HashMap<PathBuf, u64>,
     ext_active: Option<(PathBuf, u64)>,
     ext_request_counter: i64,
+    ext_tree_request_counter: i64,
 
     /// Built-in and extension-contributed themes.
     pub builtin_color_themes: Vec<ColorTheme>,
@@ -431,6 +561,9 @@ pub struct Workbench {
     /// Temporary theme shown while hovering a palette row (not persisted).
     pub preview_color_theme: Option<ColorTheme>,
     pub preview_icon_theme: Option<IconTheme>,
+    pub split: Option<EditorSplit>,
+    /// Debugger state: launch configs, breakpoints, DAP session and views.
+    pub debug: DebugState,
     /// Global / workspace extension enable-disable state.
     pub extension_state: ExtensionState,
 
@@ -438,20 +571,6 @@ pub struct Workbench {
     pub settings_open: bool,
     pub settings_query: String,
     pub settings_scope: SettingsScope,
-
-    /// Debugger state, breakpoints, launch configurations and Debug Console.
-    pub debug: DebugState,
-    debug_client: Option<DapClient>,
-    /// Resolved configuration for the running session, sent on `launch`.
-    debug_launch_config: Option<crate::model::debug::LaunchConfig>,
-    debug_generation: u64,
-    debug_configs_root: Option<PathBuf>,
-    debug_pending_pause: bool,
-    /// True once the adapter emitted `initialized` and was configured.
-    debug_adapter_ready: bool,
-
-    /// Left offset of the open menu dropdown, measured from its title.
-    pub menu_x: f32,
 
     pub geom: Geom,
     pub char_w: f32,
@@ -485,6 +604,7 @@ impl Workbench {
             focus: FocusArea::Editor,
             overlay: Overlay::None,
             menu: None,
+            editor_tab_menu: None,
             find: FindState::default(),
             dragging: false,
             search_query: String::new(),
@@ -511,9 +631,13 @@ impl Workbench {
             lsp_output: Vec::new(),
             formatting_before_save: false,
             symbols: Vec::new(),
+            references: Vec::new(),
+            code_actions: Vec::new(),
+            rename_target: None,
             autosave_seen: HashMap::new(),
             focus_was_editor: true,
             panel_visible: false,
+            panel_h_restore: PANEL_H,
             panel_tab: PanelTab::Output,
             terminal: None,
             terminal_generation: 0,
@@ -534,9 +658,24 @@ impl Workbench {
             ext_commands: Vec::new(),
             ext_status_items: std::collections::BTreeMap::new(),
             ext_menu: None,
+            ext_search_query: String::new(),
+            ext_marketplace_results: Vec::new(),
+            ext_marketplace_loading: false,
+            ext_marketplace_error: None,
+            ext_pending_installs: HashSet::new(),
+            marketplace_base_url: crate::services::marketplace::default_base_url(),
+            ext_search_generation: 0,
+            ext_install_counter: 0,
+            ext_views: Vec::new(),
+            ext_view_containers: Vec::new(),
+            ext_sidebar_container: String::new(),
+            ext_tree: BTreeMap::new(),
+            ext_webviews: BTreeMap::new(),
+            active_webview: None,
             ext_open_docs: HashMap::new(),
             ext_active: None,
             ext_request_counter: 0,
+            ext_tree_request_counter: 0,
             builtin_color_themes: crate::model::theme::builtin_color_themes(),
             extension_color_themes: Vec::new(),
             builtin_icon_themes: crate::model::theme::builtin_icon_themes(),
@@ -552,18 +691,12 @@ impl Workbench {
             theme_css: String::new(),
             preview_color_theme: None,
             preview_icon_theme: None,
+            split: None,
+            debug: DebugState::default(),
             extension_state: ExtensionState::default(),
             settings_open: false,
             settings_query: String::new(),
             settings_scope: SettingsScope::User,
-            debug: DebugState::default(),
-            debug_client: None,
-            debug_launch_config: None,
-            debug_generation: 0,
-            debug_configs_root: None,
-            debug_pending_pause: false,
-            debug_adapter_ready: false,
-            menu_x: 35.0,
             geom: Geom::default(),
             char_w: DEFAULT_CHAR_W,
             char_measured: false,
@@ -595,9 +728,9 @@ impl Workbench {
         let (settings, ws_warnings) = Settings::load(&config_dir, wb.workspace.root.as_deref());
         warnings.extend(ws_warnings);
         wb.settings = settings;
-        wb.extension_state = ExtensionState::load(&config_dir, wb.workspace.root.as_deref());
+        wb.extension_state =
+            ExtensionState::load(&config_dir, wb.workspace.root.as_deref());
         wb.apply_theme_state();
-        wb.reload_debug_configs();
         if wb.workspace.set_excludes(&wb.settings.files_exclude) {
             wb.workspace.reload();
         }
@@ -607,6 +740,7 @@ impl Workbench {
         if !warnings.is_empty() {
             wb.status_message = Some(format!("Config: {}", warnings.join("; ")));
         }
+        wb.refresh_launch_configs();
         wb
     }
 
@@ -629,8 +763,20 @@ impl Workbench {
             .iter()
             .position(|o| o.doc.path.as_deref() == Some(path.as_path()))
         {
+            if let Some(split) = self.split.as_ref() {
+                let active_group = split.active_group;
+                if !split.tabs(active_group).contains(&i)
+                    && split.tabs(1 - active_group).contains(&i)
+                {
+                    self.focus_editor_group(1 - active_group);
+                }
+            }
             self.active = Some(i);
+            self.active_webview = None;
+            self.settings_open = false;
+            self.note_split_active();
             self.focus = FocusArea::Editor;
+            self.find.index = 0;
             return;
         }
         match TextDocument::open(&path) {
@@ -652,6 +798,9 @@ impl Workbench {
                     extra_cursors: Vec::new(),
                 });
                 self.active = Some(idx);
+                self.active_webview = None;
+                self.settings_open = false;
+                self.note_split_active();
                 self.focus = FocusArea::Editor;
                 self.find.index = 0;
                 self.workspace.reveal(&path);
@@ -686,6 +835,9 @@ impl Workbench {
             extra_cursors: Vec::new(),
         });
         self.active = Some(self.docs.len() - 1);
+        self.active_webview = None;
+        self.settings_open = false;
+        self.note_split_active();
         self.focus = FocusArea::Editor;
         self.schedule_session_save();
     }
@@ -704,22 +856,160 @@ impl Workbench {
     /// Switch to the next (`delta > 0`) or previous editor tab, wrapping
     /// around. Does nothing with fewer than two open documents.
     pub fn cycle_editor(&mut self, delta: isize) {
-        let n = self.docs.len();
+        let tabs: Vec<usize> = match self.split.as_ref() {
+            Some(split) => split
+                .tabs(split.active_group)
+                .iter()
+                .copied()
+                .filter(|&i| i < self.docs.len())
+                .collect(),
+            None => (0..self.docs.len()).collect(),
+        };
+        let n = tabs.len();
         if n < 2 {
             return;
         }
-        let cur = self.active.unwrap_or(0).min(n - 1);
-        let next = if delta >= 0 {
-            (cur + 1) % n
-        } else {
-            (cur + n - 1) % n
-        };
+        let cur = self.active.unwrap_or(tabs[0]);
+        let pos = tabs.iter().position(|&i| i == cur).unwrap_or(0);
+        let next = tabs[((pos as isize + delta).rem_euclid(n as isize)) as usize];
         self.activate_doc(next);
+    }
+
+    pub(crate) fn note_split_active(&mut self) {
+        let active = self.active;
+        if let Some(split) = self.split.as_mut() {
+            if split.active_group == 0 {
+                split.primary_active = active;
+                if let Some(idx) = active {
+                    if !split.primary_tabs.contains(&idx) {
+                        split.primary_tabs.push(idx);
+                    }
+                }
+            } else {
+                split.secondary_active = active;
+                if let Some(idx) = active {
+                    if !split.secondary_tabs.contains(&idx) {
+                        split.secondary_tabs.push(idx);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn split_editor_group(&mut self) {
+        let Some(idx) = self.active else {
+            self.status_message = Some("Open a file before splitting the editor".into());
+            return;
+        };
+        if self.split.is_none() {
+            self.split = Some(EditorSplit {
+                primary_active: Some(idx),
+                secondary_active: Some(idx),
+                primary_tabs: (0..self.docs.len()).collect(),
+                secondary_tabs: vec![idx],
+                active_group: 1,
+                ratio: 0.5,
+            });
+            self.focus = FocusArea::Editor;
+            self.status_message = Some("Split editor right".into());
+        } else {
+            self.status_message = Some("Two editor groups is the current limit".into());
+        }
+    }
+
+    pub(crate) fn close_editor_group(&mut self) {
+        let Some(split) = self.split.take() else {
+            self.status_message = Some("Only one editor group is open".into());
+            return;
+        };
+        let (keep_tabs, keep_active) = if split.active_group == 0 {
+            (split.secondary_tabs, split.secondary_active)
+        } else {
+            (split.primary_tabs, split.primary_active)
+        };
+        self.keep_only_docs_in_tabs(&keep_tabs, keep_active);
+        self.focus = FocusArea::Editor;
+        self.status_message = Some("Closed editor group".into());
+    }
+
+    pub(crate) fn focus_editor_group(&mut self, group: usize) {
+        let Some(split) = self.split.as_mut() else {
+            return;
+        };
+        if group > 1 || split.active_group == group {
+            self.focus = FocusArea::Editor;
+            return;
+        }
+        if split.active_group == 0 {
+            split.primary_active = self.active;
+        } else {
+            split.secondary_active = self.active;
+        }
+        split.active_group = group;
+        let target = if group == 0 {
+            split
+                .primary_active
+                .or_else(|| split.primary_tabs.first().copied())
+        } else {
+            split
+                .secondary_active
+                .or_else(|| split.secondary_tabs.first().copied())
+        };
+        if group == 0 {
+            split.primary_active = target;
+        } else {
+            split.secondary_active = target;
+        }
+        self.active = target;
+        self.focus = FocusArea::Editor;
+        self.find.index = 0;
+    }
+
+    fn keep_only_docs_in_tabs(&mut self, keep_tabs: &[usize], keep_active: Option<usize>) {
+        let mut keep: Vec<usize> = keep_tabs
+            .iter()
+            .copied()
+            .filter(|&i| i < self.docs.len())
+            .collect();
+        keep.sort_unstable();
+        keep.dedup();
+        let mut removed = Vec::new();
+        for i in (0..self.docs.len()).rev() {
+            if keep.contains(&i) {
+                continue;
+            }
+            if let Some(open) = self.docs.get(i) {
+                if let Some(path) = open.doc.path.clone() {
+                    let lang = open.doc.language;
+                    self.lsp_did_close(&path, lang);
+                }
+            }
+            self.docs.remove(i);
+            removed.push(i);
+        }
+        let remap = |old: usize| old - removed.iter().filter(|&&r| r < old).count();
+        self.active = keep_active
+            .map(remap)
+            .filter(|&i| i < self.docs.len())
+            .or_else(|| (!self.docs.is_empty()).then_some(0));
+        self.tab_menu_reset();
+        self.find.index = 0;
+        if self.docs.is_empty() {
+            self.find.open = false;
+        }
+        self.schedule_session_save();
+    }
+
+    fn tab_menu_reset(&mut self) {
+        self.editor_tab_menu = None;
     }
 
     pub fn activate_doc(&mut self, idx: usize) {
         if idx < self.docs.len() {
             self.active = Some(idx);
+            self.active_webview = None;
+            self.settings_open = false;
+            self.note_split_active();
             self.focus = FocusArea::Editor;
             self.find.index = 0;
             self.schedule_session_save();
@@ -754,7 +1044,157 @@ impl Workbench {
         if self.docs.is_empty() {
             self.find.open = false;
         }
+        self.tab_menu_reset();
         self.schedule_session_save();
+    }
+
+    pub(crate) fn request_close_tab_in_group(&mut self, idx: usize, group: usize) {
+        let Some(open) = self.docs.get(idx) else {
+            return;
+        };
+        if open.doc.dirty {
+            self.overlay = Overlay::Confirm(ConfirmState {
+                message: format!(
+                    "Do you want to save the changes you made to {}?",
+                    self.doc_display_name(idx)
+                ),
+                action: ConfirmAction::CloseTab(idx, group),
+            });
+        } else {
+            self.close_tab_in_group_now(idx, group);
+        }
+    }
+
+    /// Close a tab in one editor group. The document stays open when another
+    /// split group still shows it; closing the last tab in a split group
+    /// collapses that group just like VS Code.
+    pub(crate) fn close_tab_in_group_now(&mut self, idx: usize, group: usize) {
+        if idx >= self.docs.len() {
+            return;
+        }
+        if self.split.is_none() {
+            self.close_tab_now(idx);
+            return;
+        }
+        let Some(mut split) = self.split.clone() else {
+            return;
+        };
+        let pos = {
+            let tabs = if group == 0 {
+                &mut split.primary_tabs
+            } else {
+                &mut split.secondary_tabs
+            };
+            let Some(pos) = tabs.iter().position(|&i| i == idx) else {
+                return;
+            };
+            tabs.remove(pos);
+            pos
+        };
+        let fallback = {
+            let tabs = split.tabs(group);
+            (!tabs.is_empty()).then(|| tabs[pos.min(tabs.len() - 1)])
+        };
+        let group_active = if group == 0 {
+            split.primary_active
+        } else {
+            split.secondary_active
+        };
+        let new_group_active = match group_active {
+            Some(a) if a != idx && split.tabs(group).contains(&a) => Some(a),
+            _ => fallback,
+        };
+        if group == 0 {
+            split.primary_active = new_group_active;
+        } else {
+            split.secondary_active = new_group_active;
+        }
+        let group_empty = split.tabs(group).is_empty();
+        let still_in_other = split.tabs(1 - group).contains(&idx);
+
+        if group_empty {
+            // The emptied group collapses; keep only tabs of the surviving
+            // group (the closed document may still live there).
+            let other = 1 - group;
+            let keep_tabs = split.tabs(other).to_vec();
+            let keep_active = if other == 0 {
+                split.primary_active
+            } else {
+                split.secondary_active
+            };
+            self.split = None;
+            self.keep_only_docs_in_tabs(&keep_tabs, keep_active);
+            self.focus = FocusArea::Editor;
+            self.status_message = Some("Closed editor group".into());
+            return;
+        }
+
+        self.split = Some(split);
+        if self.split.as_ref().is_some_and(|s| s.active_group == group) {
+            self.active = new_group_active;
+        }
+        if still_in_other {
+            // Keep the buffer open in the other group.
+            if self.split.as_ref().is_some_and(|s| s.active_group == group) {
+                self.note_split_active();
+            }
+            self.find.index = 0;
+            self.tab_menu_reset();
+            self.schedule_session_save();
+            return;
+        }
+        // No group shows the document anymore: close the buffer and remap
+        // every group's tab indices around the removed slot.
+        if let Some(open) = self.docs.get(idx) {
+            if let Some(path) = open.doc.path.clone() {
+                let lang = open.doc.language;
+                self.lsp_did_close(&path, lang);
+            }
+        }
+        self.docs.remove(idx);
+        if let Some(split) = self.split.as_mut() {
+            for tabs in [&mut split.primary_tabs, &mut split.secondary_tabs] {
+                tabs.retain(|&i| i != idx);
+                for tab in tabs.iter_mut() {
+                    if *tab > idx {
+                        *tab -= 1;
+                    }
+                }
+            }
+            for active in [&mut split.primary_active, &mut split.secondary_active] {
+                *active = match *active {
+                    Some(i) if i > idx => Some(i - 1),
+                    Some(i) if i == idx => None,
+                    other => other,
+                };
+            }
+        }
+        self.active = match self.active {
+            Some(i) if i > idx => Some(i - 1),
+            Some(i) if i == idx => self.split.as_ref().and_then(|s| {
+                if s.active_group == 0 {
+                    s.primary_active
+                } else {
+                    s.secondary_active
+                }
+            }),
+            other => other,
+        };
+        self.find.index = 0;
+        if self.docs.is_empty() {
+            self.find.open = false;
+        }
+        self.tab_menu_reset();
+        self.schedule_session_save();
+    }
+
+    fn request_close_tab(&mut self, idx: usize) {
+        let group = self
+            .split
+            .as_ref()
+            .map(|s| s.active_group)
+            .unwrap_or(0);
+        self.request_close_tab_in_group(idx, group);
     }
 
     fn delete_selected_lines(&mut self) {
@@ -766,10 +1206,7 @@ impl Workbench {
             .selected_range()
             .unwrap_or((open.doc.cursor(), open.doc.cursor()));
         let first = a.line.min(b.line);
-        let last = a
-            .line
-            .max(b.line)
-            .min(open.doc.line_count().saturating_sub(1));
+        let last = a.line.max(b.line).min(open.doc.line_count().saturating_sub(1));
         let line_count = open.doc.line_count();
         if first == 0 && last + 1 >= line_count {
             let end = Position::new(last, open.doc.line_len(last));
@@ -779,15 +1216,9 @@ impl Workbench {
             let start = Position::new(first, 0);
             let end = Position::new(last + 1, 0);
             open.doc.apply_edit(start, end, "");
-            open.doc.set_cursor(
-                Position::new(first.min(open.doc.line_count().saturating_sub(1)), 0),
-                false,
-            );
+            open.doc.set_cursor(Position::new(first.min(open.doc.line_count().saturating_sub(1)), 0), false);
         } else {
-            let start = Position::new(
-                first.saturating_sub(1),
-                open.doc.line_len(first.saturating_sub(1)),
-            );
+            let start = Position::new(first.saturating_sub(1), open.doc.line_len(first.saturating_sub(1)));
             let end = Position::new(last, open.doc.line_len(last));
             open.doc.apply_edit(start, end, "");
             open.doc.set_cursor(start, false);
@@ -795,22 +1226,6 @@ impl Workbench {
         self.ensure_cursor_visible();
     }
 
-    fn request_close_tab(&mut self, idx: usize) {
-        let Some(open) = self.docs.get(idx) else {
-            return;
-        };
-        if open.doc.dirty {
-            self.overlay = Overlay::Confirm(ConfirmState {
-                message: format!(
-                    "Do you want to save the changes you made to {}?",
-                    self.doc_display_name(idx)
-                ),
-                action: ConfirmAction::CloseTab(idx),
-            });
-        } else {
-            self.close_tab_now(idx);
-        }
-    }
 
     fn save_active(&mut self) {
         let Some(idx) = self.active else { return };
@@ -881,6 +1296,7 @@ impl Workbench {
 
     pub fn execute_command(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
+        self.editor_tab_menu = None;
         match id {
             "file.new" => self.new_untitled(),
             "file.open_folder" => {
@@ -914,6 +1330,8 @@ impl Workbench {
                 }
                 self.docs.clear();
                 self.active = None;
+                self.split = None;
+                self.editor_tab_menu = None;
                 self.completion = None;
                 self.hover = None;
                 self.schedule_session_save();
@@ -973,6 +1391,8 @@ impl Workbench {
             "view.quick_open" => self.open_palette(PaletteMode::QuickOpen),
             "view.next_editor" => self.cycle_editor(1),
             "view.prev_editor" => self.cycle_editor(-1),
+            "view.split_editor" => self.split_editor_group(),
+            "view.close_editor_group" => self.close_editor_group(),
             "view.toggle_sidebar" => {
                 self.sidebar_visible = !self.sidebar_visible;
             }
@@ -1000,30 +1420,7 @@ impl Workbench {
                     self.focus = FocusArea::Editor;
                 }
             }
-            "view.debug_console" => {
-                self.panel_visible = true;
-                self.panel_tab = PanelTab::DebugConsole;
-                self.focus = FocusArea::DebugConsole;
-            }
-            "debug.open" => {
-                self.sidebar = SidebarView::Debug;
-                self.sidebar_visible = true;
-                self.focus = FocusArea::Debug;
-                self.reload_debug_configs();
-            }
-            "debug.start" => self.debug_start(cx),
-            "debug.stop" => self.debug_stop(cx),
-            "debug.restart" => self.debug_restart(cx),
-            "debug.pause" => self.debug_pause(cx),
-            "debug.step_over" => self.debug_step_over(cx),
-            "debug.step_into" => self.debug_step_into(cx),
-            "debug.step_out" => self.debug_step_out(cx),
-            "debug.toggle_breakpoint" => self.debug_toggle_breakpoint(cx),
-            "debug.select_configuration" => self.debug_open_config_palette(),
-            "debug.add_watch" => self.debug_prompt_add_watch(),
-            "debug.open_launch" => self.debug_open_launch_json(cx),
-            "debug.create_launch" => self.debug_create_launch_json(cx),
-            "debug.remove_all_breakpoints" => self.debug_remove_all_breakpoints(cx),
+            "view.debug_console" => self.debug_open_console(cx),
             "terminal.toggle" => {
                 if self.panel_visible && self.panel_tab == PanelTab::Terminal {
                     self.panel_visible = false;
@@ -1061,13 +1458,42 @@ impl Workbench {
             "view.extensions" => {
                 self.sidebar = SidebarView::Extensions;
                 self.sidebar_visible = true;
-                self.focus = FocusArea::Explorer;
+                self.focus = FocusArea::ExtensionsSearch;
             }
+            "extensions.install_vsix" => {
+                self.sidebar = SidebarView::Extensions;
+                self.sidebar_visible = true;
+                self.open_input(InputPurpose::InstallVsix, "Install from VSIX...", "");
+            }
+            "debug.open" => {
+                self.sidebar = SidebarView::Run;
+                self.sidebar_visible = true;
+                self.focus = FocusArea::Explorer;
+                self.reload_debug_configs();
+            }
+            "debug.select_configuration" => self.debug_open_config_palette(),
+            "debug.add_watch" => self.debug_prompt_add_watch(),
+            "debug.open_launch" => self.debug_open_launch_json(window, cx),
+            "debug.create_launch" => self.debug_create_launch_json(cx),
+            "debug.remove_all_breakpoints" => self.debug_remove_all_breakpoints(cx),
+            "run.start" => self.debug_run_start(false, cx),
+            "run.run_without_debugging" => self.debug_run_start(true, cx),
+            "run.stop" => self.debug_stop(cx),
+            "run.restart" => self.debug_restart(cx),
+            "debug.toggle_breakpoint" => self.debug_toggle_breakpoint_at_cursor(cx),
+            "debug.continue" => self.debug_continue(cx),
+            "debug.pause" => self.debug_pause(cx),
+            "debug.step_over" => self.debug_step_over(cx),
+            "debug.step_into" => self.debug_step_into(cx),
+            "debug.step_out" => self.debug_step_out(cx),
             "go.definition" => self.lsp_goto_definition(cx),
             "go.symbol" => self.lsp_request_symbols(cx),
             "editor.completion" => self.lsp_trigger_completion(cx),
             "editor.hover" => self.lsp_request_hover(cx),
             "editor.format" => self.lsp_format_document(cx),
+            "editor.rename" => self.lsp_rename_symbol(cx),
+            "editor.references" => self.lsp_find_references(cx),
+            "editor.code_action" => self.lsp_code_actions(cx),
             "editor.toggle_fold" => self.toggle_fold_at_cursor(),
             "editor.fold_all" => self.fold_all(),
             "editor.unfold_all" => self.unfold_all(),
@@ -1082,10 +1508,7 @@ impl Workbench {
                     if let Some(parent) = path.parent() {
                         let _ = std::fs::create_dir_all(parent);
                     }
-                    let _ = std::fs::write(
-                        &path,
-                        "{\n    \"workbench.colorTheme\": \"Dark Modern\"\n}\n",
-                    );
+                    let _ = std::fs::write(&path, "{\n    \"workbench.colorTheme\": \"Dark Modern\"\n}\n");
                 }
                 self.load_file(&path);
             }
@@ -1153,6 +1576,15 @@ impl Workbench {
         let value = state.value.trim().to_string();
         self.focus = FocusArea::Editor;
         match state.purpose {
+            InputPurpose::InstallVsix => {
+                if value.is_empty() {
+                    return;
+                }
+                let path = expand_home(&value);
+                self.sidebar = SidebarView::Extensions;
+                self.sidebar_visible = true;
+                self.install_vsix_path(&path, cx);
+            }
             InputPurpose::OpenFolder => {
                 if value.is_empty() {
                     return;
@@ -1173,8 +1605,9 @@ impl Workbench {
                         self.scm_more_open = false;
                         self.scm_message.clear();
                         self.reset_exthost_for_workspace();
-                        self.debug_reset_workspace(cx);
                         self.reload_config();
+                        self.debug_stop(cx);
+                        self.refresh_launch_configs();
                         self.schedule_session_save();
                     }
                     Err(e) => {
@@ -1225,13 +1658,17 @@ impl Workbench {
             }
             InputPurpose::NewBranch => {
                 if !value.trim().is_empty() {
-                    self.run_git_action(git::GitAction::CreateBranch(value.trim().to_string()), cx);
+                    self.run_git_action(
+                        git::GitAction::CreateBranch(value.trim().to_string()),
+                        cx,
+                    );
                 }
             }
+            InputPurpose::RenameSymbol => {
+                self.lsp_submit_rename(&value);
+            }
             InputPurpose::DebugWatch => {
-                if !value.trim().is_empty() {
-                    self.debug_add_watch(&value, cx);
-                }
+                self.debug_add_watch(&value, cx);
             }
             InputPurpose::GoToLine => {
                 let mut parts = value.split([':', ',']);
@@ -1383,7 +1820,10 @@ impl Workbench {
     }
 
     pub fn toggle_fold_at_cursor(&mut self) {
-        let line = self.active_doc().map(|o| o.doc.cursor().line).unwrap_or(0);
+        let line = self
+            .active_doc()
+            .map(|o| o.doc.cursor().line)
+            .unwrap_or(0);
         self.toggle_fold_at(line);
     }
 
@@ -1423,9 +1863,7 @@ impl Workbench {
     /// Add an extra cursor at `pos` (Alt+Click). The primary cursor stays put;
     /// any primary selection is collapsed so all cursors are insertion points.
     pub fn add_extra_cursor_at(&mut self, pos: Position) {
-        let Some(open) = self.active_doc_mut() else {
-            return;
-        };
+        let Some(open) = self.active_doc_mut() else { return };
         let primary = open.doc.cursor();
         open.doc.set_cursor(primary, false);
         if pos != primary && !open.extra_cursors.contains(&pos) {
@@ -1437,9 +1875,7 @@ impl Workbench {
     /// Add a cursor one line above (`delta < 0`) or below (`delta > 0`) the
     /// outermost existing cursor, matching its column where possible.
     pub fn add_cursor_vertical(&mut self, delta: isize) {
-        let Some(open) = self.active_doc_mut() else {
-            return;
-        };
+        let Some(open) = self.active_doc_mut() else { return };
         let primary = open.doc.cursor();
         open.doc.set_cursor(primary, false);
         let line_count = open.doc.line_count();
@@ -1518,8 +1954,7 @@ impl Workbench {
         let text_x = rel_x - (self.gutter_w + TEXT_PAD) + open.scroll_x;
         let target_disp = (text_x / self.char_w).floor().max(0.0) as usize;
         if let Some(wrap) = &open.wrap {
-            if open.wrap_key.as_ref().map(|k| k.0) == Some(open.doc.version) && wrap.row_count() > 0
-            {
+            if open.wrap_key.as_ref().map(|k| k.0) == Some(open.doc.version) && wrap.row_count() > 0 {
                 let row = raw_row.clamp(0.0, (wrap.row_count() - 1) as f32) as usize;
                 if let Some(pos) = wrap.position_at(&open.doc, row, target_disp) {
                     return Some(pos);
@@ -1633,7 +2068,13 @@ impl Workbench {
 
     pub fn title_text(&self) -> String {
         let mut parts: Vec<String> = Vec::new();
-        if let Some(idx) = self.active {
+        if let Some(panel) = self
+            .active_webview
+            .as_ref()
+            .and_then(|id| self.ext_webviews.get(id))
+        {
+            parts.push(panel.title.clone());
+        } else if let Some(idx) = self.active {
             let name = self.doc_display_name(idx);
             let dirty = if self.docs[idx].doc.dirty { "● " } else { "" };
             parts.push(format!("{dirty}{name}"));
@@ -1688,11 +2129,6 @@ impl Workbench {
     pub fn on_saved_path(&mut self, path: &Path) {
         let user_settings = user_settings_path(&self.config_dir);
         let user_keys = user_keybindings_path(&self.config_dir);
-        let debug_launch_json = self
-            .workspace
-            .root
-            .as_ref()
-            .map(|root| crate::model::debug::launch_json_path(root));
         let ws_settings = self
             .workspace
             .root
@@ -1703,6 +2139,10 @@ impl Workbench {
             .root
             .as_ref()
             .map(|r| crate::model::settings::workspace_settings_path(r));
+        let debug_launch_json = self.workspace.root.as_ref().is_some_and(|root| {
+            path == root.join(".vscode").join("launch.json")
+                || path == root.join(".bucode").join("launch.json")
+        });
         if path == user_settings
             || path == user_keys
             || Some(path.to_path_buf()) == ws_settings
@@ -1710,7 +2150,7 @@ impl Workbench {
         {
             self.reload_config();
         }
-        if Some(path.to_path_buf()) == debug_launch_json {
+        if debug_launch_json {
             self.reload_debug_configs();
         }
     }
@@ -1722,8 +2162,9 @@ impl Workbench {
             SidebarView::Explorer => "Explorer",
             SidebarView::Search => "Search",
             SidebarView::SourceControl => "SourceControl",
-            SidebarView::Debug => "Debug",
+            SidebarView::Run => "Run",
             SidebarView::Extensions => "Extensions",
+            SidebarView::ExtensionView => "ExtensionView",
             SidebarView::Settings => "Settings",
         }
     }
@@ -1732,8 +2173,9 @@ impl Workbench {
         match name {
             "Search" => SidebarView::Search,
             "SourceControl" => SidebarView::SourceControl,
-            "Debug" => SidebarView::Debug,
+            "Run" => SidebarView::Run,
             "Extensions" => SidebarView::Extensions,
+            "ExtensionView" => SidebarView::ExtensionView,
             "Settings" => SidebarView::Settings,
             _ => SidebarView::Explorer,
         }
@@ -2023,7 +2465,9 @@ impl Workbench {
                 if rel == Path::new(".bucode/extensions.json") {
                     extension_state_touched = true;
                 }
-                if rel == Path::new(".vscode/launch.json") {
+                if rel == Path::new(".vscode/launch.json")
+                    || rel == Path::new(".bucode/launch.json")
+                {
                     launch_json_touched = true;
                 }
             }
@@ -2049,7 +2493,9 @@ impl Workbench {
                 continue;
             };
             let key = Self::diag_key(&path);
-            let changed = paths.iter().any(|p| p == &path || Self::diag_key(p) == key);
+            let changed = paths
+                .iter()
+                .any(|p| p == &path || Self::diag_key(p) == key);
             if !changed {
                 continue;
             }
@@ -2150,6 +2596,13 @@ impl Workbench {
                 self.sidebar_w = (x - ACTIVITY_W).clamp(160.0, max);
                 self.schedule_session_save();
             }
+            Some(ResizeDrag::EditorSplit) => {
+                if let Some(split) = self.split.as_mut() {
+                    let rel = (x - self.geom.vp_x) / self.geom.vp_w.max(1.0);
+                    split.ratio = rel.clamp(0.2, 0.8);
+                    self.schedule_session_save();
+                }
+            }
             Some(ResizeDrag::Panel) => {
                 let max = (self.geom.win_h - TITLE_H - TAB_H - STATUS_H - 120.0).max(120.0);
                 let proposed = self.geom.win_h - STATUS_H - y;
@@ -2199,15 +2652,10 @@ impl Render for Workbench {
         self.ensure_lsp_services(cx);
         self.ensure_watcher(cx);
         self.ensure_git_status(cx);
-        self.ensure_debug_configs();
         self.ensure_exthost(cx);
         self.sync_exthost_documents();
         self.autosave_after_render(cx);
-        let sidebar_w = if self.sidebar_visible {
-            self.sidebar_w
-        } else {
-            0.0
-        };
+        let sidebar_w = if self.sidebar_visible { self.sidebar_w } else { 0.0 };
         let resizer_w = if self.sidebar_visible { 4.0 } else { 0.0 };
         let vp_x = ACTIVITY_W + sidebar_w + resizer_w;
         let breadcrumb_h = if self.settings.breadcrumbs {
@@ -2216,11 +2664,7 @@ impl Render for Workbench {
             0.0
         };
         let vp_y = TITLE_H + TAB_H + breadcrumb_h;
-        let panel_h = if self.panel_visible {
-            self.panel_h
-        } else {
-            0.0
-        };
+        let panel_h = if self.panel_visible { self.panel_h } else { 0.0 };
         let panel_resizer_h = if self.panel_visible { 4.0 } else { 0.0 };
         self.geom = Geom {
             vp_x,
@@ -2268,8 +2712,7 @@ impl Render for Workbench {
             .unwrap_or(2)
             .max(2);
         self.gutter_w = if self.settings.line_numbers {
-            // Breakpoint column (18px) + fold chevron + line number digits.
-            (digits as f32 * self.char_w + 38.0).max(64.0)
+            (digits as f32 * self.char_w + 26.0).max(52.0)
         } else {
             12.0
         };
@@ -2316,7 +2759,13 @@ impl Render for Workbench {
             .child(main)
             .child(self.render_statusbar(cx));
 
+        if let Some(layer) = self.render_debug_toolbar(cx) {
+            root = root.child(layer);
+        }
         if let Some(layer) = self.render_menu_layer(cx) {
+            root = root.child(layer);
+        }
+        if let Some(layer) = self.render_editor_tab_menu_layer(cx) {
             root = root.child(layer);
         }
         if let Some(layer) = self.render_overlay(cx) {
@@ -2328,9 +2777,7 @@ impl Render for Workbench {
 
 impl Drop for Workbench {
     fn drop(&mut self) {
-        if let Some(client) = self.debug_client.take() {
-            client.shutdown();
-        }
+        self.debug.shutdown();
         if let Some(host) = &self.exthost {
             host.shutdown();
         }

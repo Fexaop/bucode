@@ -66,6 +66,32 @@ function standaloneBridge() {
     getCommands() {
       return [];
     },
+    startDebugging() {
+      return Promise.reject(new Error('extension host bridge is not installed'));
+    },
+    stopDebugging() {
+      return Promise.reject(new Error('extension host bridge is not installed'));
+    },
+    addBreakpoints() {
+      return Promise.reject(new Error('extension host bridge is not installed'));
+    },
+    removeBreakpoints() {
+      return Promise.reject(new Error('extension host bridge is not installed'));
+    },
+    registerTreeDataProvider() {
+      return true;
+    },
+    unregisterTreeDataProvider() {},
+    createWebviewPanel() {
+      return 'webview-0';
+    },
+    registerWebviewPanel() {},
+    updateWebview() {},
+    postWebviewMessage() {
+      return true;
+    },
+    revealWebview() {},
+    disposeWebview() {},
   };
 }
 
@@ -371,6 +397,25 @@ class MarkdownString {
   appendCodeblock(code, language) {
     this.value += `\n\`\`\`${language || ''}\n${code || ''}\n\`\`\`\n`;
     return this;
+  }
+}
+
+class TreeItem {
+  constructor(label, collapsibleState) {
+    if (label && typeof label === 'object' && typeof label.label === 'string') {
+      this.label = label;
+    } else {
+      this.label = label === undefined || label === null ? '' : String(label);
+    }
+    this.collapsibleState =
+      typeof collapsibleState === 'number' ? collapsibleState : TreeItemCollapsibleState.None;
+    this.id = undefined;
+    this.iconPath = undefined;
+    this.description = undefined;
+    this.resourceUri = undefined;
+    this.tooltip = undefined;
+    this.command = undefined;
+    this.contextValue = undefined;
   }
 }
 
@@ -703,7 +748,408 @@ const onDidChangeTextEditorSelectionEmitter = new EventEmitter();
 const onDidChangeVisibleTextEditorsEmitter = new EventEmitter();
 const onDidChangeExtensionsEmitter = new EventEmitter();
 
+// ---------------------------------------------------------------------------
+// Debugging API (`vscode.debug`)
+// ---------------------------------------------------------------------------
+// Scope: sessions are owned by bucode's core DAP debugger. Source breakpoints
+// are mirrored to the core BreakpointStore and sent to the adapter;
+// `condition`, `hitCondition` and `logMessage` are preserved on the extension
+// object for API compatibility but are not evaluated by the core debugger.
+// `FunctionBreakpoint` is exported as a minimal compatibility class and is
+// not wired to the core debugger (no function-breakpoint support).
+
+const onDidStartDebugSessionEmitter = new EventEmitter();
+const onDidTerminateDebugSessionEmitter = new EventEmitter();
+const onDidChangeBreakpointsEmitter = new EventEmitter();
+
+let activeDebugSession = undefined;
+const debugBreakpoints = new Map(); // stable id -> Breakpoint
+let localBreakpointCounter = 0;
+
+function normalizeDebugPath(pathValue) {
+  const str = pathValue === undefined || pathValue === null ? '' : String(pathValue);
+  if (!str) return '';
+  try {
+    return nodeFs.realpathSync(str);
+  } catch (_err) {
+    return nodePath.normalize(str);
+  }
+}
+
+function debugBreakpointId(pathValue, line) {
+  const normalized = normalizeDebugPath(pathValue);
+  const lineNumber = Number.isFinite(line) ? Math.max(0, Math.trunc(line)) : 0;
+  return `${normalized}:${lineNumber}`;
+}
+
+class DebugSession {
+  constructor(id, type, name, configuration, workspaceFolder) {
+    this.id = String(id === undefined || id === null ? '' : id);
+    this.type = String(type === undefined || type === null ? '' : type);
+    this.name = String(name === undefined || name === null ? '' : name);
+    this.configuration =
+      configuration && typeof configuration === 'object' && !Array.isArray(configuration)
+        ? configuration
+        : {};
+    this.workspaceFolder = workspaceFolder;
+  }
+}
+
+class Breakpoint {
+  constructor(enabled, condition, hitCondition, logMessage) {
+    this.id = `breakpoint-${++localBreakpointCounter}`;
+    this.enabled = enabled === undefined ? true : Boolean(enabled);
+    this.condition =
+      condition === undefined || condition === null ? undefined : String(condition);
+    this.hitCondition =
+      hitCondition === undefined || hitCondition === null ? undefined : String(hitCondition);
+    this.logMessage =
+      logMessage === undefined || logMessage === null ? undefined : String(logMessage);
+    this.verified = false;
+  }
+}
+
+class SourceBreakpoint extends Breakpoint {
+  constructor(location, enabled, condition, hitCondition, logMessage) {
+    super(enabled, condition, hitCondition, logMessage);
+    this.location = location;
+    const source = sourceBreakpointPathAndLine({ location });
+    this.id = debugBreakpointId(source.path, source.line);
+  }
+}
+
+class FunctionBreakpoint extends Breakpoint {
+  constructor(functionName, enabled, condition, hitCondition) {
+    super(enabled, condition, hitCondition, undefined);
+    this.functionName =
+      functionName === undefined || functionName === null ? '' : String(functionName);
+    this.id = `function:${this.functionName}`;
+  }
+}
+
+function sourceBreakpointPathAndLine(candidate) {
+  if (!candidate || typeof candidate !== 'object') return { path: '', line: 0 };
+  const location = candidate.location || candidate;
+  if (location && location.uri) {
+    const path = pathOfUriOrPath(location.uri);
+    const start = location.range && location.range.start;
+    return {
+      path: String(path || ''),
+      line: start && Number.isFinite(start.line) ? start.line : 0,
+    };
+  }
+  const path = pathOfUriOrPath(candidate.path || candidate.uri || '');
+  const line = Number.isFinite(candidate.line) ? candidate.line : 0;
+  return { path: String(path || ''), line };
+}
+
+function breakpointToWire(bp) {
+  const { path, line } = sourceBreakpointPathAndLine(bp);
+  const id =
+    typeof bp.id === 'string' && bp.id ? bp.id : debugBreakpointId(path, line);
+  const wire = {
+    id,
+    path,
+    line,
+    enabled: bp.enabled !== false,
+    verified: Boolean(bp.verified),
+  };
+  if (bp.condition !== undefined && bp.condition !== null) wire.condition = String(bp.condition);
+  if (bp.hitCondition !== undefined && bp.hitCondition !== null) {
+    wire.hitCondition = String(bp.hitCondition);
+  }
+  if (bp.logMessage !== undefined && bp.logMessage !== null) {
+    wire.logMessage = String(bp.logMessage);
+  }
+  return wire;
+}
+
+function breakpointFromWire(wire, id) {
+  const path = pathOfUriOrPath(wire.path || '');
+  const line = Number.isFinite(wire.line) ? Math.max(0, Math.trunc(wire.line)) : 0;
+  const location = new Location(Uri.file(String(path || '')), new Position(line, 0));
+  const bp = new SourceBreakpoint(
+    location,
+    wire.enabled !== false,
+    wire.condition === undefined || wire.condition === null ? undefined : String(wire.condition),
+    wire.hitCondition === undefined || wire.hitCondition === null
+      ? undefined
+      : String(wire.hitCondition),
+    wire.logMessage === undefined || wire.logMessage === null
+      ? undefined
+      : String(wire.logMessage)
+  );
+  bp.id = id;
+  bp.verified = Boolean(wire.verified);
+  return bp;
+}
+
+function enqueueBreakpointsEvent(added, removed, changed) {
+  if (added.length === 0 && removed.length === 0 && changed.length === 0) return;
+  const event = {
+    added: added.slice(),
+    removed: removed.slice(),
+    changed: changed.slice(),
+  };
+  queueMicrotask(() => onDidChangeBreakpointsEmitter.fire(event));
+}
+
+function applyDebugBreakpoints(snapshot) {
+  const list = Array.isArray(snapshot) ? snapshot : [];
+  const seen = new Set();
+  const added = [];
+  const removed = [];
+  const changed = [];
+  for (const wire of list) {
+    if (!wire || typeof wire !== 'object') continue;
+    const source = sourceBreakpointPathAndLine(wire);
+    const id =
+      typeof wire.id === 'string' && wire.id
+        ? wire.id
+        : debugBreakpointId(wire.path !== undefined ? wire.path : source.path, source.line);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const existing = debugBreakpoints.get(id);
+    if (!existing) {
+      const created = breakpointFromWire(wire, id);
+      debugBreakpoints.set(id, created);
+      added.push(created);
+      continue;
+    }
+    let diff = false;
+    const enabled = wire.enabled !== false;
+    if (existing.enabled !== enabled) {
+      existing.enabled = enabled;
+      diff = true;
+    }
+    const verified = Boolean(wire.verified);
+    if (existing.verified !== verified) {
+      existing.verified = verified;
+      diff = true;
+    }
+    if (wire.condition !== undefined && wire.condition !== null && existing.condition !== wire.condition) {
+      existing.condition = wire.condition;
+      diff = true;
+    }
+    if (
+      wire.hitCondition !== undefined &&
+      wire.hitCondition !== null &&
+      existing.hitCondition !== wire.hitCondition
+    ) {
+      existing.hitCondition = wire.hitCondition;
+      diff = true;
+    }
+    if (
+      wire.logMessage !== undefined &&
+      wire.logMessage !== null &&
+      existing.logMessage !== wire.logMessage
+    ) {
+      existing.logMessage = wire.logMessage;
+      diff = true;
+    }
+    if (diff) changed.push(existing);
+  }
+  for (const [id, bp] of Array.from(debugBreakpoints.entries())) {
+    if (seen.has(id)) continue;
+    // Function breakpoints are not backed by the core debugger, so keep them
+    // out of parent snapshots.
+    if (bp instanceof FunctionBreakpoint) continue;
+    debugBreakpoints.delete(id);
+    removed.push(bp);
+  }
+  enqueueBreakpointsEvent(added, removed, changed);
+}
+
+function applyDebugState(sessionWire, breakpointsWire) {
+  let nextSession;
+  if (sessionWire && typeof sessionWire === 'object') {
+    const id = String(sessionWire.id === undefined || sessionWire.id === null ? '' : sessionWire.id);
+    const type =
+      sessionWire.type !== undefined && sessionWire.type !== null
+        ? sessionWire.type
+        : sessionWire.debugType;
+    let workspaceFolder;
+    const root = sessionWire.workspaceFolder;
+    const folders = workspace.workspaceFolders;
+    if (root && Array.isArray(folders) && folders.length > 0) {
+      const rootNorm = normalizeDebugPath(root);
+      workspaceFolder =
+        folders.find((folder) => normalizeDebugPath(folder.uri.fsPath) === rootNorm) || folders[0];
+    }
+    if (!workspaceFolder && root) {
+      workspaceFolder = {
+        uri: Uri.file(String(root)),
+        name: nodePath.basename(String(root)),
+        index: 0,
+      };
+    }
+    nextSession = new DebugSession(
+      id,
+      type,
+      sessionWire.name,
+      sessionWire.configuration,
+      workspaceFolder
+    );
+  }
+  const previous = activeDebugSession;
+  if (previous && (!nextSession || nextSession.id !== previous.id)) {
+    activeDebugSession = undefined;
+    onDidTerminateDebugSessionEmitter.fire(previous);
+  }
+  if (nextSession) {
+    if (!previous || nextSession.id !== previous.id) {
+      activeDebugSession = nextSession;
+      onDidStartDebugSessionEmitter.fire(nextSession);
+    } else {
+      previous.type = nextSession.type;
+      previous.name = nextSession.name;
+      previous.configuration = nextSession.configuration;
+      previous.workspaceFolder = nextSession.workspaceFolder;
+    }
+  }
+  applyDebugBreakpoints(breakpointsWire);
+}
+
+function debugStartDebugging(folder, nameOrConfiguration) {
+  let target;
+  if (typeof nameOrConfiguration === 'string') {
+    target = nameOrConfiguration;
+  } else if (nameOrConfiguration && typeof nameOrConfiguration === 'object') {
+    try {
+      target = JSON.parse(JSON.stringify(nameOrConfiguration));
+    } catch (err) {
+      return Promise.reject(
+        new Error(
+          `startDebugging: configuration is not serializable: ${err && err.message ? err.message : err}`
+        )
+      );
+    }
+  } else {
+    return Promise.reject(new Error('startDebugging requires a configuration name or object'));
+  }
+  if (typeof bridge.startDebugging !== 'function') {
+    return Promise.reject(new Error('extension host bridge is not installed'));
+  }
+  let folderPath;
+  if (folder && typeof folder === 'object' && folder.uri) {
+    folderPath = folder.uri.fsPath;
+  } else if (typeof folder === 'string' && folder) {
+    folderPath = folder;
+  }
+  return bridge.startDebugging(bridge.nextId(), target, folderPath);
+}
+
+function debugStopDebugging(session) {
+  if (typeof bridge.stopDebugging !== 'function') {
+    return Promise.reject(new Error('extension host bridge is not installed'));
+  }
+  const sessionId =
+    session && typeof session === 'object' && typeof session.id === 'string'
+      ? session.id
+      : undefined;
+  return bridge.stopDebugging(bridge.nextId(), sessionId);
+}
+
+function debugAddBreakpoints(breakpoints) {
+  const list = Array.isArray(breakpoints) ? breakpoints : [];
+  const added = [];
+  const wire = [];
+  for (const bp of list) {
+    if (!bp || typeof bp !== 'object') continue;
+    const source = sourceBreakpointPathAndLine(bp);
+    if (!source.path) continue;
+    if (typeof bp.id !== 'string' || !bp.id) {
+      bp.id = debugBreakpointId(source.path, source.line);
+    }
+    if (!debugBreakpoints.has(bp.id)) {
+      debugBreakpoints.set(bp.id, bp);
+      added.push(bp);
+    }
+    wire.push(breakpointToWire(bp));
+  }
+  enqueueBreakpointsEvent(added, [], []);
+  if (wire.length === 0) return;
+  if (typeof bridge.addBreakpoints !== 'function') return;
+  bridge.addBreakpoints(bridge.nextId(), wire).catch((err) => {
+    const removed = [];
+    for (const bp of added) {
+      if (debugBreakpoints.get(bp.id) === bp) {
+        debugBreakpoints.delete(bp.id);
+        removed.push(bp);
+      }
+    }
+    enqueueBreakpointsEvent([], removed, []);
+    bridge.log(`addBreakpoints failed: ${err && err.message ? err.message : err}`);
+  });
+}
+
+function debugRemoveBreakpoints(breakpoints) {
+  const list = Array.isArray(breakpoints) ? breakpoints : [];
+  const removed = [];
+  const wire = [];
+  for (const bp of list) {
+    if (!bp || typeof bp !== 'object') continue;
+    const source = sourceBreakpointPathAndLine(bp);
+    let id = typeof bp.id === 'string' && bp.id ? bp.id : debugBreakpointId(source.path, source.line);
+    let existing = debugBreakpoints.get(id);
+    if (!existing && source.path) {
+      for (const candidate of debugBreakpoints.values()) {
+        const loc = sourceBreakpointPathAndLine(candidate);
+        if (
+          loc.line === source.line &&
+          normalizeDebugPath(loc.path) === normalizeDebugPath(source.path)
+        ) {
+          existing = candidate;
+          id = candidate.id;
+          break;
+        }
+      }
+    }
+    if (existing && !(existing instanceof FunctionBreakpoint)) {
+      debugBreakpoints.delete(id);
+      removed.push(existing);
+    }
+    if (source.path) wire.push(breakpointToWire(existing || bp));
+  }
+  enqueueBreakpointsEvent([], removed, []);
+  if (wire.length === 0) return;
+  if (typeof bridge.removeBreakpoints !== 'function') return;
+  bridge.removeBreakpoints(bridge.nextId(), wire).catch((err) => {
+    bridge.log(`removeBreakpoints failed: ${err && err.message ? err.message : err}`);
+  });
+}
+
+const debug = {
+  get activeDebugSession() {
+    return activeDebugSession;
+  },
+  get breakpoints() {
+    return Array.from(debugBreakpoints.values());
+  },
+  onDidStartDebugSession: onDidStartDebugSessionEmitter.event,
+  onDidTerminateDebugSession: onDidTerminateDebugSessionEmitter.event,
+  onDidChangeBreakpoints: onDidChangeBreakpointsEmitter.event,
+  startDebugging(folder, nameOrConfiguration) {
+    return debugStartDebugging(folder, nameOrConfiguration);
+  },
+  stopDebugging(session) {
+    return debugStopDebugging(session);
+  },
+  addBreakpoints(breakpoints) {
+    debugAddBreakpoints(breakpoints);
+  },
+  removeBreakpoints(breakpoints) {
+    debugRemoveBreakpoints(breakpoints);
+  },
+};
+
 bridge.dispatch = {
+  debugState(activeSession, breakpoints) {
+    applyDebugState(activeSession, breakpoints);
+  },
+  debugBreakpoints(breakpoints) {
+    applyDebugBreakpoints(breakpoints);
+  },
   activeEditorChanged(snapshot) {
     cachedActiveKey = null;
     cachedEditor = null;
@@ -1087,6 +1533,141 @@ const commands = {
   },
 };
 
+function treeIconToString(iconPath) {
+  if (iconPath === undefined || iconPath === null) return undefined;
+  if (typeof iconPath === 'string') return iconPath;
+  if (typeof iconPath.fsPath === 'string') return iconPath.fsPath;
+  if (typeof iconPath.path === 'string') return iconPath.path;
+  if (iconPath.dark) {
+    const dark = treeIconToString(iconPath.dark);
+    if (dark) return dark;
+  }
+  if (iconPath.light) return treeIconToString(iconPath.light);
+  return undefined;
+}
+
+function registerTreeDataProvider(viewId, provider) {
+  if (!provider || typeof provider !== 'object') {
+    throw new Error('registerTreeDataProvider requires a provider object');
+  }
+  const token = {};
+  const id = String(viewId);
+  bridge.registerTreeDataProvider(id, provider, token);
+  return new Disposable(() => bridge.unregisterTreeDataProvider(id, token));
+}
+
+function createTreeView(viewId, options) {
+  const provider = options && options.treeDataProvider ? options.treeDataProvider : options;
+  if (!provider || typeof provider !== 'object') {
+    throw new Error('createTreeView requires a treeDataProvider');
+  }
+  const token = {};
+  const id = String(viewId);
+  bridge.registerTreeDataProvider(id, provider, token);
+  const selectionEmitter = new EventEmitter();
+  const expandEmitter = new EventEmitter();
+  const collapseEmitter = new EventEmitter();
+  const visibilityEmitter = new EventEmitter();
+  return {
+    get visible() {
+      return true;
+    },
+    get selection() {
+      return [];
+    },
+    set selection(_value) {},
+    onDidChangeSelection: selectionEmitter.event,
+    onDidExpandElement: expandEmitter.event,
+    onDidCollapseElement: collapseEmitter.event,
+    onDidChangeVisibility: visibilityEmitter.event,
+    reveal(_element, _options) {
+      return Promise.resolve();
+    },
+    dispose() {
+      selectionEmitter.dispose();
+      expandEmitter.dispose();
+      collapseEmitter.dispose();
+      visibilityEmitter.dispose();
+      bridge.unregisterTreeDataProvider(id, token);
+    },
+  };
+}
+
+function createWebviewPanelApi(viewType, title, showOptions, options) {
+  const panelId = String(bridge.createWebviewPanel(String(viewType), String(title), showOptions || {}));
+  const receiveEmitter = new EventEmitter();
+  const disposeEmitter = new EventEmitter();
+  const viewStateEmitter = new EventEmitter();
+  let html = '';
+  let disposed = false;
+  const webview = {
+    options: options || {},
+    cspSource: 'bucode-webview:',
+    get html() {
+      return html;
+    },
+    set html(value) {
+      html = value === undefined || value === null ? '' : String(value);
+      if (!disposed) bridge.updateWebview(panelId, html);
+    },
+    postMessage(message) {
+      if (disposed) return Promise.resolve(false);
+      return Promise.resolve(bridge.postWebviewMessage(panelId, message));
+    },
+    asWebviewUri(uri) {
+      return uri;
+    },
+    onDidReceiveMessage: receiveEmitter.event,
+  };
+  const panel = {
+    viewType: String(viewType),
+    title: String(title),
+    viewColumn:
+      showOptions && typeof showOptions.viewColumn === 'number' ? showOptions.viewColumn : ViewColumn.One,
+    active: true,
+    visible: true,
+    webview,
+    onDidDispose: disposeEmitter.event,
+    onDidChangeViewState: viewStateEmitter.event,
+    reveal() {
+      if (!disposed) bridge.revealWebview(panelId);
+    },
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      try {
+        disposeEmitter.fire();
+      } catch (_err) {
+        // ignore listener failures during disposal
+      }
+      bridge.disposeWebview(panelId);
+    },
+  };
+  bridge.registerWebviewPanel(panelId, {
+    fireMessage(message) {
+      try {
+        receiveEmitter.fire(message);
+      } catch (err) {
+        bridge.log(`webview message listener failed: ${err && err.stack ? err.stack : err}`);
+      }
+    },
+    fireDispose() {
+      if (disposed) return;
+      disposed = true;
+      try {
+        disposeEmitter.fire();
+      } catch (_err) {
+        // ignore
+      }
+    },
+  });
+  disposeEmitter.event(() => {
+    receiveEmitter.dispose();
+    viewStateEmitter.dispose();
+  });
+  return panel;
+}
+
 const window = {
   get activeTextEditor() {
     return activeEditor();
@@ -1163,20 +1744,14 @@ const window = {
   registerCustomEditorProvider(_viewType, _provider, _options) {
     return noopDisposable();
   },
-  registerTreeDataProvider(_viewId, _provider) {
-    return noopDisposable();
+  registerTreeDataProvider(viewId, provider) {
+    return registerTreeDataProvider(viewId, provider);
   },
-  createTreeView(_viewId, _options) {
-    return {
-      visible: true,
-      selection: undefined,
-      onDidChangeSelection: new EventEmitter().event,
-      onDidExpandElement: new EventEmitter().event,
-      onDidCollapseElement: new EventEmitter().event,
-      onDidChangeVisibility: new EventEmitter().event,
-      reveal() {},
-      dispose() {},
-    };
+  createTreeView(viewId, options) {
+    return createTreeView(viewId, options);
+  },
+  createWebviewPanel(viewType, title, showOptions, options) {
+    return createWebviewPanelApi(viewType, title, showOptions, options);
   },
   createTerminal(_options) {
     return {
@@ -1653,6 +2228,7 @@ const TextDocumentSaveReason = { Manual: 1, AfterDelay: 2, FocusOut: 3 };
 const UIKind = { Desktop: 1, Web: 2 };
 const ColorThemeKind = { Light: 1, Dark: 2, HighContrast: 3 };
 const QuickPickItemKind = { Separator: -1, Default: 0 };
+const TreeItemCollapsibleState = { None: 0, Collapsed: 1, Expanded: 2 };
 
 // ---------------------------------------------------------------------------
 // Module exports
@@ -1666,6 +2242,11 @@ const api = {
   languages,
   extensions,
   env,
+  debug,
+  DebugSession,
+  Breakpoint,
+  SourceBreakpoint,
+  FunctionBreakpoint,
   Disposable,
   EventEmitter,
   Position,
@@ -1680,6 +2261,8 @@ const api = {
   TextEditor,
   TextEditorEdit,
   MarkdownString,
+  TreeItem,
+  TreeItemCollapsibleState,
   Diagnostic,
   CancellationError,
   CancellationTokenSource,

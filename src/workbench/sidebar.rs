@@ -1,9 +1,11 @@
 //! Activity bar and side bar: Explorer tree, Search results, Source Control.
 
+use std::path::PathBuf;
 use std::thread;
 
 use blenderui::prelude::*;
 
+use crate::model::document::Position;
 use crate::model::syntax::Language;
 use crate::model::workspace::search_text_options;
 
@@ -66,11 +68,7 @@ impl Workbench {
                 "Source Control",
                 "assets/icons/git.svg",
             ),
-            (
-                SidebarView::Debug,
-                "Run and Debug",
-                "assets/icons/debug.svg",
-            ),
+            (SidebarView::Run, "Run", "assets/icons/run.svg"),
             (
                 SidebarView::Extensions,
                 "Extensions",
@@ -96,13 +94,11 @@ impl Workbench {
                         this.sidebar_visible = true;
                         this.focus = match view {
                             SidebarView::Search => FocusArea::Search,
+                            SidebarView::Extensions => FocusArea::ExtensionsSearch,
                             _ => FocusArea::Explorer,
                         };
                         if view == SidebarView::SourceControl {
                             this.refresh_git(cx);
-                        }
-                        if view == SidebarView::Debug {
-                            this.reload_debug_configs();
                         }
                     }
                     cx.notify();
@@ -117,47 +113,130 @@ impl Workbench {
             }
             bar = bar.child(item);
         }
-        // VS Code places the Manage / Settings gear at the bottom of the
-        // activity bar, separated from the views.
-        let settings_active = self.settings_open;
-        bar = bar.child(div().class("activity-spacer")).child(
-            div()
-                .id("activity-Settings")
-                .class(if settings_active {
+        // Extension-contributed activity-bar view containers.
+        for container in self.ext_view_containers.clone() {
+            let active = self.sidebar_visible
+                && self.sidebar == SidebarView::ExtensionView
+                && self.ext_sidebar_container == container.id;
+            let id = container.id.clone();
+            let mut item = div()
+                .id(format!("activity-ext-{}", container.id))
+                .class(if active {
                     "activity-item active"
                 } else {
                     "activity-item"
                 })
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.open_settings_view(cx);
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.sidebar == SidebarView::ExtensionView
+                        && this.sidebar_visible
+                        && this.ext_sidebar_container == id
+                    {
+                        this.sidebar_visible = false;
+                    } else {
+                        this.sidebar = SidebarView::ExtensionView;
+                        this.ext_sidebar_container = id.clone();
+                        this.sidebar_visible = true;
+                        this.focus = FocusArea::Explorer;
+                    }
+                    cx.notify();
                 }))
-                .child(div().class("activity-indicator"))
-                .child(img().src("assets/icons/settings.svg")),
-        );
+                .child(div().class("activity-indicator"));
+            if let Some(icon) = container.icon.as_ref().filter(|p| p.exists()) {
+                item = item.child(img().src(icon.to_string_lossy().into_owned()));
+            } else {
+                let letter = container
+                    .title
+                    .chars()
+                    .find(|c| c.is_alphanumeric())
+                    .map(|c| c.to_ascii_uppercase().to_string())
+                    .unwrap_or_else(|| "E".to_string());
+                item = item.child(div().class("ext-activity-glyph").child(letter));
+            }
+            bar = bar.child(item);
+        }
+        // Bottom items match VS Code: Remote, Accounts, Manage (gear).
+        let settings_active = self.settings_open;
+        bar = bar
+            .child(div().class("activity-spacer"))
+            .child(
+                div()
+                    .id("activity-Remote")
+                    .class("activity-item activity-small")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.status_message = Some("Remote: not connected".to_string());
+                        cx.notify();
+                    }))
+                    .child(img().src("assets/icons/remote.svg")),
+            )
+            .child(
+                div()
+                    .id("activity-Accounts")
+                    .class("activity-item activity-small")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.status_message = Some("Accounts: local profile".to_string());
+                        cx.notify();
+                    }))
+                    .child(img().src("assets/icons/accounts.svg")),
+            )
+            .child(
+                div()
+                    .id("activity-Settings")
+                    .class(if settings_active {
+                        "activity-item activity-small active"
+                    } else {
+                        "activity-item activity-small"
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_settings_view(cx);
+                    }))
+                    .child(div().class("activity-indicator"))
+                    .child(img().src("assets/icons/settings.svg")),
+            );
         bar
     }
 
     pub(crate) fn render_sidebar(&mut self, cx: &mut Context<Self>) -> Div {
         let title = match self.sidebar {
-            SidebarView::Explorer => "Explorer",
-            SidebarView::Search => "Search",
-            SidebarView::SourceControl => "Source Control",
-            SidebarView::Debug => "Run and Debug",
-            SidebarView::Extensions => "Extensions",
-            SidebarView::Settings => "Settings",
+            SidebarView::Explorer => "Explorer".to_string(),
+            SidebarView::Search => "Search".to_string(),
+            SidebarView::SourceControl => "Source Control".to_string(),
+            SidebarView::Run => "Run and Debug".to_string(),
+            SidebarView::Extensions => "Extensions".to_string(),
+            SidebarView::ExtensionView => self
+                .ext_view_containers
+                .iter()
+                .find(|c| c.id == self.ext_sidebar_container)
+                .map(|c| c.title.clone())
+                .unwrap_or_else(|| "Extension".to_string()),
+            SidebarView::Settings => "Settings".to_string(),
         };
         let body = match self.sidebar {
             SidebarView::Explorer => self.render_explorer_body(cx),
             SidebarView::Search => self.render_search_body(cx),
             SidebarView::SourceControl => self.render_scm_body(cx),
-            SidebarView::Debug => self.render_debug_body(cx),
+            SidebarView::Run => self.render_run_body(cx),
             SidebarView::Extensions => self.render_extensions_body(cx),
+            SidebarView::ExtensionView => self.render_ext_custom_sidebar_body(cx),
             SidebarView::Settings => self.render_settings_body(cx),
         };
         div()
             .class("sidebar")
             .style(format!("width: {}px;", self.sidebar_w))
-            .child(div().class("sidebar-title").child(title.to_uppercase()))
+            .child(
+                div()
+                    .class("sidebar-title")
+                    .child(title)
+                    .child(
+                        div()
+                            .id("sidebar-more")
+                            .class("sidebar-title-action")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_palette(super::PaletteMode::Command);
+                                cx.notify();
+                            }))
+                            .child("···"),
+                    ),
+            )
             .child(body)
     }
 
@@ -183,8 +262,25 @@ impl Workbench {
         let rows = self.workspace.rows();
         let selected = self.workspace.selected.clone();
         let mut body = div().class("sidebar-body").id("explorer-scroll");
+
+        // Open Editors (like VS Code's Explorer top section).
+        let open_docs: Vec<(usize, String, bool, Language, Option<PathBuf>)> = self
+            .docs
+            .iter()
+            .enumerate()
+            .map(|(i, open)| {
+                (
+                    i,
+                    self.doc_display_name(i),
+                    open.doc.dirty,
+                    open.doc.language,
+                    open.doc.path.clone(),
+                )
+            })
+            .collect();
         body = body.child(
             div()
+                .id("explorer-open-editors")
                 .class("section-header")
                 .on_mouse_down(
                     MouseButton::Left,
@@ -198,7 +294,52 @@ impl Workbench {
                         .class("chevron")
                         .child(img().src("assets/icons/chevron-down.svg")),
                 )
-                .child(root_name.to_uppercase()),
+                .child("Open Editors"),
+        );
+        for (idx, name, dirty, lang, path) in open_docs {
+            let icon = self.file_icon_for(lang, path.as_deref(), &name);
+            let active = !self.settings_open && self.active == Some(idx);
+            body = body.child(
+                div()
+                    .id(format!("open-editor-{idx}"))
+                    .class(if active {
+                        "tree-row open-editor-row selected"
+                    } else {
+                        "tree-row open-editor-row"
+                    })
+                    .css("padding-left", "16px")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.settings_open = false;
+                            this.focus = FocusArea::Explorer;
+                            this.activate_doc(idx);
+                            cx.notify();
+                        }),
+                    )
+                    .child(div().class("chevron"))
+                    .child(icon)
+                    .child(div().class("tree-label").child(name.clone()))
+                    .child(div().class("open-editor-dirty").child(if dirty { "●" } else { "" })),
+            );
+        }
+
+        body = body.child(
+            div()
+                .class("section-header explorer-root-header")
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.focus = FocusArea::Explorer;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .class("chevron")
+                        .child(img().src("assets/icons/chevron-down.svg")),
+                )
+                .child(root_name),
         );
 
         for row in rows {
@@ -250,7 +391,530 @@ impl Workbench {
             }
             body = body.child(row_el);
         }
+        let ext_views = self.render_ext_explorer_views(cx);
+        body = body.child(ext_views);
+        body = body.child(
+            div()
+                .class("sidebar-footer-sections")
+                .child(
+                    div()
+                        .id("explorer-outline")
+                        .class("section-header collapsed")
+                        .child(
+                            div()
+                                .class("chevron")
+                                .child(img().src("assets/icons/chevron-right.svg")),
+                        )
+                        .child("Outline"),
+                )
+                .child(
+                    div()
+                        .id("explorer-timeline")
+                        .class("section-header collapsed")
+                        .child(
+                            div()
+                                .class("chevron")
+                                .child(img().src("assets/icons/chevron-right.svg")),
+                        )
+                        .child("Timeline"),
+                ),
+        );
         body
+    }
+
+    fn render_run_body(&mut self, cx: &mut Context<Self>) -> Div {
+        let mut body = div().id("run-scroll").class("sidebar-body");
+        if self.debug.configs.is_empty() {
+            let mut empty = div()
+                .class("sidebar-empty run-empty")
+                .child(div().class("run-hero-title").child("Run and Debug"));
+            if let Some(err) = &self.debug.config_error {
+                empty = empty.child(div().class("run-error").child(err.clone()));
+            }
+            empty = empty.child(
+                div()
+                    .id("run-start")
+                    .class("run-primary-btn")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.debug_run_start(false, cx);
+                    }))
+                    .child(span().class("run-play").child("▶"))
+                    .child("Run and Debug"),
+            );
+            empty = empty.child(
+                div()
+                    .class("settings-hint")
+                    .child("No launch configurations yet. Add a .vscode/launch.json or .bucode/launch.json configuration to start a debug session."),
+            );
+            empty = empty.child(
+                div()
+                    .id("run-add-config")
+                    .class("btn secondary")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.debug_open_launch_json(window, cx);
+                    }))
+                    .child("Add Configuration..."),
+            );
+            return body.child(empty);
+        }
+
+        let configs = self.debug.configs.clone();
+        let selected = self.debug.selected;
+        body = body.child(
+            div()
+                .class("run-section-label")
+                .child("Run and Debug"),
+        );
+        for (i, config) in configs.iter().enumerate() {
+            let is_selected = i == selected;
+            let play_id = if is_selected {
+                "run-start".to_string()
+            } else {
+                format!("run-config-run-{i}")
+            };
+            let mut row = div()
+                .id(format!("run-config-{i}"))
+                .class(if is_selected {
+                    "run-config-row selected"
+                } else {
+                    "run-config-row"
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.debug.selected = i;
+                    this.refresh_launch_configs();
+                    this.debug.selected = i.min(this.debug.configs.len().saturating_sub(1));
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .id(play_id)
+                        .class("run-config-play")
+                        .title("Start Debugging (F5)")
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.debug.selected = i;
+                                this.start_debugging(false, cx);
+                            }),
+                        )
+                        .child("▶"),
+                )
+                .child(
+                    div()
+                        .class("run-config-name")
+                        .child(config.name.clone()),
+                )
+                .child(
+                    div()
+                        .class("run-config-type")
+                        .child(config.kind.clone()),
+                );
+            if selected == i {
+                row = row.child(div().class("run-config-selected-dot").child("●"));
+            }
+            body = body.child(row);
+        }
+        body = body.child(
+            div()
+                .id("run-add-config")
+                .class("run-side-action")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.debug_open_launch_json(window, cx);
+                }))
+                .child("+ Add Configuration"),
+        );
+
+        if let Some(name) = self.debug.session_name.clone() {
+            if self.debug.is_active() || self.debug.status == super::DebugStatus::Terminated {
+                let status_text = match self.debug.status {
+                    super::DebugStatus::Starting => "Starting debug session...",
+                    super::DebugStatus::Running => "Running",
+                    super::DebugStatus::Paused => match self.debug.stop_reason.as_deref() {
+                        Some("step") => "Paused on step",
+                        Some("exception") => "Paused on exception",
+                        Some("pause") => "Paused",
+                        Some("entry") => "Paused on entry",
+                        Some(reason) if !reason.is_empty() => "Paused on breakpoint",
+                        _ => "Paused",
+                    },
+                    super::DebugStatus::Terminated => "Session ended",
+                    super::DebugStatus::Idle => "Idle",
+                };
+                let dot_class = match self.debug.status {
+                    super::DebugStatus::Paused => "run-session-dot paused",
+                    super::DebugStatus::Running => "run-session-dot running",
+                    super::DebugStatus::Terminated => "run-session-dot ended",
+                    _ => "run-session-dot",
+                };
+                body = body.child(
+                    div()
+                        .id("run-session-status")
+                        .class("run-session")
+                        .child(div().class(dot_class))
+                        .child(
+                            div()
+                                .class("run-session-text")
+                                .child(span().class("run-session-name").child(name))
+                                .child(span().class("run-session-state").child(status_text)),
+                        ),
+                );
+            }
+        }
+
+        if self.debug.is_active() {
+            // VARIABLES
+            body = body.child(
+                div()
+                    .id("run-variables")
+                    .class("section-header run-section")
+                    .child(div().class("chevron").child("▾"))
+                    .child("Variables"),
+            );
+            if self.debug.is_paused() {
+                let scopes = self.debug.scopes.clone();
+                if scopes.is_empty() {
+                    body = body.child(
+                        div()
+                            .class("run-empty-row")
+                            .child("No scopes returned by the debug adapter."),
+                    );
+                }
+                for (si, scope) in scopes.iter().enumerate() {
+                    body = body.child(
+                        div()
+                            .id(format!("run-scope-{si}"))
+                            .class("run-scope")
+                            .child("▾")
+                            .child(
+                                span()
+                                    .id(format!("debug-scope-{si}"))
+                                    .class("run-scope-name")
+                                    .child(scope.name.clone()),
+                            ),
+                    );
+                    let vars = self
+                        .debug
+                        .variables
+                        .get(&scope.variables_reference)
+                        .cloned()
+                        .unwrap_or_default();
+                    if vars.is_empty() {
+                        body = body.child(
+                            div()
+                                .class("run-empty-row")
+                                .child(if scope.expensive {
+                                    "(scope not loaded)"
+                                } else {
+                                    "No variables"
+                                }),
+                        );
+                    }
+                    for (vi, var) in vars.iter().enumerate() {
+                        let mut inner = div()
+                            .id(format!("var-{si}-{vi}"))
+                            .class("debug-var-row")
+                            .child(span().class("run-var-name").child(var.name.clone()))
+                            .child(span().class("run-var-eq").child(" = "))
+                            .child(span().class("run-var-value").child(var.value.clone()));
+                        if let Some(kind) = &var.kind {
+                            inner = inner.child(span().class("run-var-type").child(kind.clone()));
+                        }
+                        body = body.child(
+                            div()
+                                .id(format!("run-var-{si}-{vi}"))
+                                .class("run-variable")
+                                .child(inner),
+                        );
+                    }
+                }
+            } else {
+                body = body.child(
+                    div()
+                        .class("run-empty-row")
+                        .child("Variables are shown when execution pauses."),
+                );
+            }
+
+            // WATCH
+            body = body.child(
+                div()
+                    .id("run-watch")
+                    .class("section-header run-section")
+                    .child(div().class("chevron").child("▾"))
+                    .child("Watch")
+                    .child(
+                        div()
+                            .id("debug-watch-add")
+                            .class("debug-row-action debug-watch-add")
+                            .title("Add Watch Expression")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.debug_prompt_add_watch();
+                                cx.notify();
+                            }))
+                            .child("+"),
+                    ),
+            );
+            if self.debug.watch.is_empty() {
+                body = body.child(div().class("run-empty-row").child("No watch expressions"));
+            } else {
+                let watch = self.debug.watch.clone();
+                let active = self.debug.is_active();
+                let paused = self.debug.is_paused();
+                for (i, entry) in watch.into_iter().enumerate() {
+                    let (value, value_class) = match &entry.value {
+                        Some(value) if entry.error => (value.clone(), "debug-watch-value error"),
+                        Some(value) => (value.clone(), "debug-watch-value"),
+                        None if paused => ("not available".to_string(), "debug-watch-value dim"),
+                        None if active => ("—".to_string(), "debug-watch-value dim"),
+                        None => (String::new(), "debug-watch-value dim"),
+                    };
+                    body = body.child(
+                        div()
+                            .id(format!("watch-row-{i}"))
+                            .class("debug-watch-row")
+                            .child(span().class("debug-watch-expr").child(entry.expression))
+                            .child(span().class("debug-watch-eq").child("="))
+                            .child(span().class(value_class).child(value))
+                            .child(
+                                div()
+                                    .id(format!("watch-remove-{i}"))
+                                    .class("debug-row-action")
+                                    .title("Remove Watch Expression")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.debug_remove_watch(i, cx);
+                                        cx.notify();
+                                    }))
+                                    .child("×"),
+                            ),
+                    );
+                }
+            }
+
+            // CALL STACK
+            body = body.child(
+                div()
+                    .id("run-callstack")
+                    .class("section-header run-section")
+                    .child(div().class("chevron").child("▾"))
+                    .child("Call Stack"),
+            );
+            if self.debug.is_paused() && !self.debug.stack.is_empty() {
+                let frames = self.debug.stack.clone();
+                let selected_frame = self.debug.selected_frame;
+                for (fi, frame) in frames.iter().enumerate() {
+                    let selected = selected_frame == Some(frame.id);
+                    let location = match &frame.source {
+                        Some(path) => format!(
+                            "{}:{}",
+                            path.file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default(),
+                            frame.line + 1
+                        ),
+                        None => format!("line {}", frame.line + 1),
+                    };
+                    let frame_id = frame.id;
+                    body = body.child(
+                        div()
+                            .id(format!("run-frame-{fi}"))
+                            .class(if selected {
+                                "run-frame selected"
+                            } else {
+                                "run-frame"
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.debug_select_frame(frame_id, cx);
+                            }))
+                            .child(
+                                div()
+                                    .id(format!("debug-frame-{fi}"))
+                                    .class("run-frame-inner")
+                                    .child(span().class("run-frame-name").child(frame.name.clone()))
+                                    .child(span().class("run-frame-location").child(location)),
+                            ),
+                    );
+                }
+            } else {
+                body = body.child(div().class("run-empty-row").child("Not paused"));
+            }
+        }
+
+        // BREAKPOINTS (shown whenever configured, even without a session)
+        let bps = self.debug.breakpoints.all();
+        if !bps.is_empty() || self.debug.is_active() {
+            body = body.child(
+                div()
+                    .id("run-breakpoints")
+                    .class("section-header run-section")
+                    .child(div().class("chevron").child("▾"))
+                    .child(format!("Breakpoints {}", bps.len())),
+            );
+            if bps.is_empty() {
+                body = body.child(div().class("run-empty-row").child("No breakpoints"));
+            }
+            let session_live = self.debug.is_active();
+            for (bi, bp) in bps.into_iter().enumerate() {
+                let label = format!(
+                    "{}:{}",
+                    bp.path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| bp.path.display().to_string()),
+                    bp.line + 1
+                );
+                let line = bp.line;
+                let path_row = bp.path.clone();
+                let path_toggle = bp.path.clone();
+                let path_remove = bp.path.clone();
+                let check_class = if bp.enabled {
+                    "debug-checkbox checked"
+                } else {
+                    "debug-checkbox"
+                };
+                let check_mark = if bp.enabled { "✓" } else { "" };
+                let dot_class = if !bp.enabled {
+                    "run-bp-dot muted"
+                } else if session_live && !bp.verified {
+                    "run-bp-dot unverified"
+                } else {
+                    "run-bp-dot"
+                };
+                body = body.child(
+                    div()
+                        .id(format!("run-breakpoint-{bi}"))
+                        .class("run-breakpoint")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.load_file(&path_row);
+                            if let Some(open) = this.active_doc_mut() {
+                                let line = line.min(open.doc.line_count().saturating_sub(1));
+                                open.doc.set_cursor(Position::new(line, 0), false);
+                            }
+                            this.ensure_cursor_visible();
+                            this.focus = FocusArea::Editor;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .id(format!("bp-row-{bi}"))
+                                .class("run-breakpoint-inner")
+                                .child(
+                                    div()
+                                        .id(format!("bp-toggle-{bi}"))
+                                        .class(check_class)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.debug_toggle_breakpoint_enabled(
+                                                &path_toggle,
+                                                line,
+                                                cx,
+                                            );
+                                            cx.notify();
+                                        }))
+                                        .child(check_mark),
+                                )
+                                .child(span().class(dot_class).child("●"))
+                                .child(span().class("run-bp-label").child(label))
+                                .child(
+                                    div()
+                                        .id(format!("bp-remove-{bi}"))
+                                        .class("debug-row-action")
+                                        .title("Remove Breakpoint")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.debug_remove_breakpoint(&path_remove, line, cx);
+                                            cx.notify();
+                                        }))
+                                        .child("×"),
+                                ),
+                        ),
+                );
+            }
+        }
+        body
+    }
+
+    pub(crate) fn render_debug_toolbar(&mut self, cx: &mut Context<Self>) -> Option<Div> {
+        if !self.debug.is_active() {
+            return None;
+        }
+        let paused = self.debug.is_paused();
+        let x = (self.geom.vp_x + self.geom.vp_w / 2.0 - 150.0).max(12.0);
+        let mut bar = div()
+            .id("debug-toolbar")
+            .class("debug-toolbar")
+            .style(format!("left: {x:.1}px;"))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(div().class("debug-drag").child("⠿"));
+        if paused {
+            bar = bar.child(
+                div()
+                    .id("debug-continue")
+                    .class("debug-btn debug-continue")
+                    .title("Continue (F5)")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.debug_continue(cx);
+                    }))
+                    .child("▶"),
+            );
+        } else {
+            bar = bar.child(
+                div()
+                    .id("debug-pause")
+                    .class("debug-btn")
+                    .title("Pause (F6)")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.debug_pause(cx);
+                    }))
+                    .child("⏸"),
+            );
+        }
+        let step = |id: &'static str, glyph: &'static str, title: &'static str, action: u8| {
+            let mut b = div()
+                .id(id)
+                .class(if paused {
+                    "debug-btn"
+                } else {
+                    "debug-btn disabled"
+                })
+                .title(title)
+                .child(glyph);
+            if paused {
+                b = b.on_click(cx.listener(move |this, _, _, cx| match action {
+                    0 => this.debug_step_over(cx),
+                    1 => this.debug_step_into(cx),
+                    _ => this.debug_step_out(cx),
+                }));
+            }
+            b
+        };
+        bar = bar
+            .child(step("debug-step-over", "↷", "Step Over (F10)", 0))
+            .child(step("debug-step-into", "↓", "Step Into (F11)", 1))
+            .child(step("debug-step-out", "↑", "Step Out (Shift+F11)", 2))
+            .child(
+                div()
+                    .id("debug-restart")
+                    .class("debug-btn")
+                    .title("Restart (Ctrl+Shift+F5)")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.debug_restart(cx);
+                    }))
+                    .child("↻"),
+            )
+            .child(
+                div()
+                    .id("debug-stop")
+                    .class("debug-btn debug-stop")
+                    .title("Stop (Shift+F5)")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.debug_stop(cx);
+                    }))
+                    .child("■"),
+            );
+        Some(bar)
     }
 
     fn render_search_body(&mut self, cx: &mut Context<Self>) -> Div {
@@ -407,8 +1071,10 @@ impl Workbench {
     /// Cancel any in-flight search and clear its results.
     pub(crate) fn invalidate_search(&mut self) {
         self.search_generation = self.search_generation.wrapping_add(1);
-        self.search_token
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.search_token.fetch_add(
+            1,
+            std::sync::atomic::Ordering::SeqCst,
+        );
         self.search_searched = false;
         self.search_running = false;
         self.search_results.clear();
@@ -451,8 +1117,14 @@ impl Workbench {
                 if shared_token.load(std::sync::atomic::Ordering::SeqCst) != token {
                     return;
                 }
-                let hits =
-                    search_text_options(&root, &query, 300, &excludes, case_sensitive, whole_word);
+                let hits = search_text_options(
+                    &root,
+                    &query,
+                    300,
+                    &excludes,
+                    case_sensitive,
+                    whole_word,
+                );
                 if shared_token.load(std::sync::atomic::Ordering::SeqCst) != token {
                     return;
                 }

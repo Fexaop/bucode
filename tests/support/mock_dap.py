@@ -1,19 +1,26 @@
 #!/usr/bin/env python3
-"""Deterministic mock Debug Adapter Protocol server for bucode tests.
+"""Hybrid mock Debug Adapter Protocol server for bucode tests.
 
-Speaks DAP over stdin/stdout (Content-Length framing). It models a tiny
-program whose execution stops on entry, at a breakpoint after continue, and
-after step requests. Requests are appended as JSON lines to $MOCK_DAP_LOG so
-tests can assert the exact protocol conversation (launch arguments, resolved
-variables, breakpoints, evaluate, disconnect).
+Two launch families are supported in one script:
 
-Frames reported for stackTrace:
-  frame 100: "main"   at program:stop_line
-  frame 101: "helper" at program:stop_line + 2
-Locals scope (variablesReference 1000) has x = "42" (int) and name = "mock".
-evaluate returns 43 for "x + 1", 84 for "x * 2", "42" for "x" and an error
-for "boom".
+* ``type: "mock"`` — the deterministic mock used by the DAP debugger and
+  extension-host bridge tests.  It models a tiny program with frames 100/101
+  (``main`` / ``helper``), ``Locals`` / ``Globals`` scopes (refs 1000/1001),
+  variables ``x = 42`` and ``name = "mock"``, and expressions ``x + 1 = 43``,
+  ``x * 2 = 84`` and an error for ``boom``.  Requests and lifecycle events are
+  appended as JSON lines to ``$MOCK_DAP_LOG`` when that variable is set.
+  Legacy scripted runs (those with ``$MOCK_DAP_LOG``) stop on entry first and
+  continue to the first breakpoint; runs without the log (such as the
+  extension bridge test) stop on the configured breakpoint immediately.
+
+* ``type: "bucode-mock"`` — the tiny adapter used by the VS Code parity
+  tests: ``mock_main`` / ``<module>`` frames, ``Local`` / ``Module`` scopes
+  with refs 1000/2000, line-dependent ``total`` and the output strings
+  ``Mock debug adapter launched``, ``Set breakpoints: lines=[...]``,
+  ``Paused at mock line ...``, ``Program finished`` and
+  ``Running without debugging``.
 """
+
 import json
 import os
 import sys
@@ -21,19 +28,30 @@ import time
 
 SEQ = 0
 LOG_PATH = os.environ.get("MOCK_DAP_LOG")
-STATE = {
+MODE = None  # selected on launch: "mock" or "bucode-mock"
+
+# Shared / bucode-mock state
+launch_args = {}
+breakpoint_lines = []
+current_line = 3
+program_path = ""
+
+# "mock" adapter state
+MOCK = {
     "program": "",
-    "configured": False,
+    "breakpoints": [],
     "stop_line": 2,
-    "is_attach": False,
+    "no_debug": False,
+    "stop_on_entry": False,
+    "legacy": bool(LOG_PATH),
     "quit": False,
 }
 
 
-def log(event, data=None):
+def log(event_name, data=None):
     if not LOG_PATH:
         return
-    record = {"event": event}
+    record = {"event": event_name}
     if data is not None:
         record["data"] = data
     try:
@@ -43,18 +61,20 @@ def log(event, data=None):
         pass
 
 
-def read_msg():
+def read_message():
     headers = {}
     while True:
         line = sys.stdin.buffer.readline()
         if not line:
             return None
-        text = line.decode("utf-8")
+        text = line.decode("utf-8", "replace")
         if text in ("\r\n", "\n"):
             break
         key, _, value = text.partition(":")
         headers[key.strip().lower()] = value.strip()
     length = int(headers.get("content-length", "0"))
+    if length <= 0:
+        return None
     data = sys.stdin.buffer.read(length)
     if not data:
         return None
@@ -93,7 +113,37 @@ def event(name, body=None):
     send(msg)
 
 
-def emit_stopped(reason):
+# ---------------------------------------------------------------------------
+# type: "mock" — deterministic local debugger / extension bridge adapter
+# ---------------------------------------------------------------------------
+
+
+def mock_source_obj():
+    path = MOCK["program"] or "mock_program.py"
+    return {"name": os.path.basename(path), "path": path}
+
+
+def mock_frames():
+    stop = MOCK["stop_line"]
+    return [
+        {
+            "id": 100,
+            "name": "main",
+            "source": mock_source_obj(),
+            "line": stop,
+            "column": 1,
+        },
+        {
+            "id": 101,
+            "name": "helper",
+            "source": mock_source_obj(),
+            "line": min(stop + 2, 12),
+            "column": 1,
+        },
+    ]
+
+
+def mock_emit_stopped(reason):
     event(
         "stopped",
         {
@@ -106,29 +156,7 @@ def emit_stopped(reason):
     )
 
 
-def stack_frames():
-    program = STATE["program"]
-    stop = STATE["stop_line"]
-    frames = [
-        {
-            "id": 100,
-            "name": "main",
-            "source": {"name": os.path.basename(program) if program else "main", "path": program},
-            "line": stop,
-            "column": 1,
-        },
-        {
-            "id": 101,
-            "name": "helper",
-            "source": {"name": os.path.basename(program) if program else "main", "path": program},
-            "line": min(stop + 2, 12),
-            "column": 1,
-        },
-    ]
-    return frames
-
-
-def evaluate_result(expression):
+def mock_evaluate(expression):
     expression = (expression or "").strip()
     if expression == "boom":
         return None
@@ -147,7 +175,7 @@ def evaluate_result(expression):
     return {"result": "0", "type": "int", "variablesReference": 0}
 
 
-def handle(req):
+def handle_mock(req):
     command = req.get("command", "")
     args = req.get("arguments") or {}
     if command == "initialize":
@@ -161,11 +189,11 @@ def handle(req):
                 "supportsSetVariable": False,
             },
         )
-    elif command == "launch" or command == "attach":
-        STATE["program"] = args.get("program", "")
-        STATE["is_attach"] = command == "attach"
-        STATE["stop_line"] = 2
-        STATE["configured"] = False
+    elif command in ("launch", "attach"):
+        MOCK["program"] = args.get("program", "") or ""
+        MOCK["stop_line"] = 2
+        MOCK["no_debug"] = bool(args.get("noDebug"))
+        MOCK["stop_on_entry"] = bool(args.get("stopOnEntry"))
         log(
             command,
             {
@@ -178,13 +206,14 @@ def handle(req):
                 "env": args.get("env"),
             },
         )
-        event("initialized", {})
         respond(req, {})
+        event("initialized", {})
     elif command == "setBreakpoints":
         source = args.get("source") or {}
         breakpoints = args.get("breakpoints") or []
-        lines = [bp.get("line") for bp in breakpoints]
+        lines = [int(bp.get("line")) for bp in breakpoints if bp.get("line") is not None]
         log("setBreakpoints", {"path": source.get("path"), "lines": lines})
+        MOCK["breakpoints"] = lines
         respond(
             req,
             {
@@ -199,21 +228,32 @@ def handle(req):
                 ]
             },
         )
+        event("output", {"category": "console", "output": f"Set breakpoints: lines={lines}\n"})
     elif command == "setExceptionBreakpoints":
         log("setExceptionBreakpoints", {"filters": args.get("filters") or []})
         respond(req, {"breakpoints": []})
     elif command == "configurationDone":
         log("configurationDone")
         respond(req, {})
-        STATE["configured"] = True
+        if MOCK["no_debug"]:
+            event("output", {"category": "stdout", "output": "Running without debugging\n"})
+            event("exited", {"exitCode": 0})
+            event("terminated", {})
+            return True
         event("output", {"category": "stdout", "output": "hello from mock\n"})
-        emit_stopped("entry")
+        bps = sorted(MOCK["breakpoints"])
+        if MOCK["legacy"] or MOCK["stop_on_entry"] or not bps:
+            MOCK["stop_line"] = 2
+            mock_emit_stopped("entry")
+        else:
+            MOCK["stop_line"] = bps[0]
+            mock_emit_stopped("breakpoint")
     elif command == "threads":
         log("threads")
         respond(req, {"threads": [{"id": 1, "name": "Main Thread"}]})
     elif command == "stackTrace":
         log("stackTrace", {"threadId": args.get("threadId")})
-        frames = stack_frames()
+        frames = mock_frames()
         respond(req, {"stackFrames": frames, "totalFrames": len(frames)})
     elif command == "scopes":
         log("scopes", {"frameId": args.get("frameId")})
@@ -231,28 +271,44 @@ def handle(req):
         log("variables", {"variablesReference": ref})
         if ref == 1000:
             variables = [
-                {"name": "x", "value": "42", "type": "int", "variablesReference": 0, "evaluateName": "x"},
-                {"name": "name", "value": '"mock"', "type": "str", "variablesReference": 0, "evaluateName": "name"},
+                {
+                    "name": "x",
+                    "value": "42",
+                    "type": "int",
+                    "variablesReference": 0,
+                    "evaluateName": "x",
+                },
+                {
+                    "name": "name",
+                    "value": '"mock"',
+                    "type": "str",
+                    "variablesReference": 0,
+                    "evaluateName": "name",
+                },
             ]
         elif ref == 1001:
             variables = [
-                {"name": "GLOBAL", "value": "true", "type": "bool", "variablesReference": 0},
+                {
+                    "name": "GLOBAL",
+                    "value": "true",
+                    "type": "bool",
+                    "variablesReference": 0,
+                }
             ]
         else:
             variables = []
         respond(req, {"variables": variables})
     elif command == "evaluate":
         expression = args.get("expression", "")
-        context = args.get("context")
         log(
             "evaluate",
             {
                 "expression": expression,
                 "frameId": args.get("frameId"),
-                "context": context,
+                "context": args.get("context"),
             },
         )
-        result = evaluate_result(expression)
+        result = mock_evaluate(expression)
         if result is None:
             respond(req, None, success=False, message="NameError: boom")
         else:
@@ -261,45 +317,306 @@ def handle(req):
         log("continue", {"threadId": args.get("threadId")})
         respond(req, {"allThreadsContinued": True})
         event("continued", {"threadId": 1, "allThreadsContinued": True})
-        STATE["stop_line"] = 4
-        emit_stopped("breakpoint")
+        bps = sorted(MOCK["breakpoints"])
+        next_bp = next((line for line in bps if line > MOCK["stop_line"]), None)
+        if next_bp is not None:
+            MOCK["stop_line"] = next_bp
+            mock_emit_stopped("breakpoint")
+        else:
+            event("output", {"category": "stdout", "output": "Program finished\n"})
+            event("exited", {"exitCode": 0})
+            event("terminated", {})
     elif command in ("next", "stepIn", "stepOut"):
         log(command, {"threadId": args.get("threadId")})
         respond(req, {})
         if command == "stepOut":
-            STATE["stop_line"] = max(1, STATE["stop_line"] - 1)
+            MOCK["stop_line"] = max(1, MOCK["stop_line"] - 1)
         else:
-            STATE["stop_line"] = min(11, STATE["stop_line"] + 1)
-        emit_stopped("step")
+            MOCK["stop_line"] = min(12, MOCK["stop_line"] + 1)
+        mock_emit_stopped("step")
     elif command == "pause":
         log("pause", {"threadId": args.get("threadId")})
         respond(req, {})
-        emit_stopped("pause")
-    elif command == "disconnect" or command == "terminate":
-        log(command, {"restart": args.get("restart"), "terminateDebuggee": args.get("terminateDebuggee")})
+        mock_emit_stopped("pause")
+    elif command in ("disconnect", "terminate"):
+        log(
+            command,
+            {
+                "restart": args.get("restart"),
+                "terminateDebuggee": args.get("terminateDebuggee"),
+            },
+        )
         respond(req, {})
         event("terminated", {})
         event("exited", {"exitCode": 0})
-        STATE["quit"] = True
         time.sleep(0.02)
+        return True
     else:
         log("unsupported", {"command": command})
         respond(req, None, success=False, message=f"unsupported request: {command}")
+    return False
+
+
+# ---------------------------------------------------------------------------
+# type: "bucode-mock" — VS Code parity test adapter
+# ---------------------------------------------------------------------------
+
+
+def remote_source_obj():
+    path = program_path or "mock_program.py"
+    return {"name": os.path.basename(path), "path": path}
+
+
+def remote_local_variables():
+    return [
+        {"name": "message", "value": "'hello'", "type": "str", "variablesReference": 0},
+        {
+            "name": "total",
+            "value": str(current_line - 1),
+            "type": "int",
+            "variablesReference": 0,
+        },
+        {
+            "name": "idx",
+            "value": str(max(0, current_line - 3)),
+            "type": "int",
+            "variablesReference": 0,
+        },
+    ]
+
+
+def handle_remote(req):
+    global launch_args, breakpoint_lines, current_line, program_path
+    command = req.get("command", "")
+    args = req.get("arguments") or {}
+    if command == "initialize":
+        respond(
+            req,
+            body={
+                "supportsConfigurationDoneRequest": True,
+                "supportsEvaluateForHovers": True,
+                "supportsSetVariable": False,
+                "supportsTerminateRequest": True,
+            },
+        )
+    elif command == "launch" or command == "attach":
+        launch_args = args
+        program_path = (
+            os.path.realpath(args.get("program", "")) if args.get("program") else ""
+        )
+        respond(req)
+        event("output", {"category": "console", "output": "Mock debug adapter launched\n"})
+        event("initialized", {})
+    elif command == "setBreakpoints":
+        source = args.get("source") or {}
+        lines = [bp.get("line") for bp in args.get("breakpoints", [])]
+        lines = [int(line) for line in lines if line is not None]
+        if lines:
+            breakpoint_lines = lines
+        if not program_path and source.get("path"):
+            program_path = os.path.realpath(source["path"])
+        respond(
+            req,
+            body={
+                "breakpoints": [
+                    {"verified": True, "line": line, "source": source} for line in lines
+                ]
+            },
+        )
+        event("output", {"category": "console", "output": f"Set breakpoints: lines={lines}\n"})
+    elif command == "setExceptionBreakpoints":
+        respond(req, body={"breakpoints": []})
+    elif command == "configurationDone":
+        respond(req)
+        if launch_args.get("noDebug"):
+            event("output", {"category": "stdout", "output": "Running without debugging\n"})
+            event("exited", {"exitCode": 0})
+            event("terminated", {})
+            return True
+        current_line = breakpoint_lines[0] if breakpoint_lines else 2
+        reason = "breakpoint" if breakpoint_lines else "entry"
+        event(
+            "output",
+            {
+                "category": "console",
+                "output": f"Paused at mock line {current_line} ({reason})\n",
+            },
+        )
+        event(
+            "stopped",
+            {
+                "reason": reason,
+                "threadId": 1,
+                "allThreadsStopped": True,
+                "description": "Paused on breakpoint"
+                if reason == "breakpoint"
+                else "Paused on entry",
+            },
+        )
+    elif command == "threads":
+        respond(req, body={"threads": [{"id": 1, "name": "MainThread"}]})
+    elif command == "stackTrace":
+        respond(
+            req,
+            body={
+                "stackFrames": [
+                    {
+                        "id": 1,
+                        "name": "mock_main",
+                        "source": remote_source_obj(),
+                        "line": current_line,
+                        "column": 1,
+                    },
+                    {
+                        "id": 2,
+                        "name": "<module>",
+                        "source": remote_source_obj(),
+                        "line": 1,
+                        "column": 1,
+                    },
+                ],
+                "totalFrames": 2,
+            },
+        )
+    elif command == "scopes":
+        frame_id = args.get("frameId", 1)
+        if frame_id == 2:
+            respond(
+                req,
+                body={
+                    "scopes": [
+                        {"name": "Module", "variablesReference": 2000, "expensive": False},
+                        {"name": "Global", "variablesReference": 2001, "expensive": False},
+                    ]
+                },
+            )
+        else:
+            respond(
+                req,
+                body={
+                    "scopes": [
+                        {"name": "Local", "variablesReference": 1000, "expensive": False},
+                        {"name": "Global", "variablesReference": 1001, "expensive": False},
+                    ]
+                },
+            )
+    elif command == "variables":
+        ref = args.get("variablesReference", 0)
+        if ref == 1000:
+            variables = remote_local_variables()
+        elif ref == 1001:
+            variables = [
+                {"name": "__name__", "value": "'__main__'", "type": "str", "variablesReference": 0}
+            ]
+        elif ref == 2000:
+            variables = [
+                {
+                    "name": "__file__",
+                    "value": repr(program_path or "mock_program.py"),
+                    "type": "str",
+                    "variablesReference": 0,
+                }
+            ]
+        elif ref == 2001:
+            variables = [
+                {"name": "__name__", "value": "'__main__'", "type": "str", "variablesReference": 0}
+            ]
+        else:
+            variables = []
+        respond(req, body={"variables": variables})
+    elif command in ("next", "stepIn", "stepOut"):
+        respond(req)
+        current_line += 1
+        event(
+            "output",
+            {"category": "console", "output": f"Stepped to line {current_line}\n"},
+        )
+        event(
+            "stopped",
+            {
+                "reason": "step",
+                "threadId": 1,
+                "allThreadsStopped": True,
+                "description": "Paused on step",
+            },
+        )
+    elif command == "continue":
+        respond(req, body={"allThreadsContinued": True})
+        event("continued", {"threadId": 1, "allThreadsContinued": True})
+        event("output", {"category": "stdout", "output": "Program finished\n"})
+        event("exited", {"exitCode": 0})
+        event("terminated", {})
+        return True
+    elif command == "pause":
+        respond(req)
+        event(
+            "stopped",
+            {
+                "reason": "pause",
+                "threadId": 1,
+                "allThreadsStopped": True,
+                "description": "Paused",
+            },
+        )
+    elif command == "evaluate":
+        expr = str(args.get("expression", "")).strip()
+        if expr.replace(" ", "") == "1+1":
+            result = "2"
+        elif expr == "message":
+            result = "'hello'"
+        else:
+            result = f"<{expr}>"
+        respond(req, body={"result": result, "variablesReference": 0})
+    elif command == "disconnect":
+        respond(req)
+        return True
+    elif command == "terminate":
+        respond(req)
+        event("exited", {"exitCode": 0})
+        event("terminated", {})
+        return True
+    else:
+        respond(req)
+    return False
 
 
 def main():
+    global MODE
     log("started", {"pid": os.getpid(), "env": os.environ.get("MOCK_DAP_MODE", "")})
-    while not STATE["quit"]:
-        msg = read_msg()
-        if msg is None:
+    while True:
+        req = read_message()
+        if req is None:
             break
-        if msg.get("type") != "request":
+        if req.get("type") != "request":
             continue
+        command = req.get("command", "")
+        args = req.get("arguments") or {}
+        if MODE is None and command in ("launch", "attach"):
+            MODE = "mock" if args.get("type") == "mock" else "bucode-mock"
         try:
-            handle(msg)
+            if MODE == "mock":
+                done = handle_mock(req)
+            elif MODE == "bucode-mock":
+                done = handle_remote(req)
+            else:
+                # Requests before launch (normally initialize).
+                log("initialize", {"adapterID": args.get("adapterID")})
+                respond(
+                    req,
+                    {
+                        "supportsConfigurationDoneRequest": True,
+                        "supportsEvaluateForHovers": True,
+                        "supportsSetVariable": False,
+                        "supportsTerminateRequest": True,
+                    },
+                )
+                done = False
         except Exception as error:  # pragma: no cover - diagnostic aid
             log("adapter-error", {"error": repr(error)})
-            respond(msg, None, success=False, message=str(error))
+            respond(req, None, success=False, message=str(error))
+            done = False
+        if done:
+            break
     log("exit")
 
 

@@ -1,230 +1,751 @@
-//! Run and Debug: launch configurations, Debug Adapter Protocol session state
-//! machine, the Run and Debug side bar, the floating debug toolbar and the
-//! Debug Console panel.
+//! Workbench side of the debugger: launch configuration selection, DAP
+//! session lifecycle, breakpoints, call stack/variables, debug toolbar and
+//! Debug Console output.
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use blenderui::prelude::*;
 use serde_json::{Value, json};
 
 use crate::model::debug::{
-    DebugPhase, DebugState, LaunchConfig, StackFrame, adapter_command_from_raw, adapter_env,
-    config_cwd, launch_json_path, launch_request_arguments, load_launch_configs,
-    normalize_debug_path, parse_evaluate_result, parse_scopes, parse_stack_frames, parse_threads,
-    parse_variables, resolve_launch_config,
+    BreakpointStore, WatchEntry, normalize_debug_path, parse_evaluate_result, strip_ansi,
 };
 use crate::model::document::Position;
-use crate::services::dap::{DapCallback, DapClient, DapEvent, DapRequestTag, DapSpec};
-use crate::services::lsp::command_available;
+use crate::model::launch::{
+    LaunchConfig, infer_adapter_command, launch_arguments, load_launch_configs,
+    substitute_launch_vars,
+};
+use crate::services::dap::{DapCallback, DapClient, DapEvent, DapSpec};
 
-use super::{FocusArea, InputPurpose, PaletteMode, SidebarView, Workbench};
+use super::{FocusArea, InputPurpose, PaletteMode, PanelTab, SidebarView, Workbench};
 
 const MAX_DEBUG_OUTPUT: usize = 2000;
 
-fn toggle_breakpoints_section(debug: &mut DebugState) {
-    debug.show_breakpoints = !debug.show_breakpoints;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DebugStatus {
+    Idle,
+    Starting,
+    Running,
+    Paused,
+    Terminated,
 }
 
-fn toggle_call_stack_section(debug: &mut DebugState) {
-    debug.show_call_stack = !debug.show_call_stack;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DapThread {
+    pub id: i64,
+    pub name: String,
 }
 
-fn toggle_variables_section(debug: &mut DebugState) {
-    debug.show_variables = !debug.show_variables;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DapStackFrame {
+    pub id: i64,
+    pub name: String,
+    pub source: Option<PathBuf>,
+    /// 0-based line.
+    pub line: usize,
+    pub column: usize,
 }
 
-fn toggle_watch_section(debug: &mut DebugState) {
-    debug.show_watch = !debug.show_watch;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DapScope {
+    pub name: String,
+    pub variables_reference: i64,
+    pub expensive: bool,
 }
 
-fn auto_debug_adapter(debug_type: &str) -> Option<Vec<String>> {
-    let command: &[&str] = match debug_type {
-        "lldb" | "cppdbg" | "gdb" => {
-            if command_available("lldb-dap") {
-                &["lldb-dap"]
-            } else {
-                return None;
-            }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DapVariable {
+    pub name: String,
+    pub value: String,
+    pub kind: Option<String>,
+    pub variables_reference: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DapPending {
+    Ignore,
+    Initialize,
+    Launch,
+    ConfigurationDone,
+    StackTrace,
+    Scopes,
+    Variables(i64),
+    Threads,
+    Evaluate,
+    EvaluateConsole,
+    EvaluateWatch(usize),
+    Continue,
+    Next,
+    StepIn,
+    StepOut,
+    Pause,
+}
+
+pub struct DebugState {
+    pub configs: Vec<LaunchConfig>,
+    pub config_error: Option<String>,
+    pub selected: usize,
+    pub status: DebugStatus,
+    pub session_name: Option<String>,
+    pub session_type: Option<String>,
+    pub no_debug: bool,
+    pub stop_reason: Option<String>,
+    pub active_thread: Option<i64>,
+    pub threads: Vec<DapThread>,
+    pub stack: Vec<DapStackFrame>,
+    pub selected_frame: Option<i64>,
+    pub scopes: Vec<DapScope>,
+    pub variables: HashMap<i64, Vec<DapVariable>>,
+    pub output: Vec<String>,
+    /// Breakpoints with enabled/verified state, kept across sessions.
+    pub breakpoints: BreakpointStore,
+    /// Watch expressions and their last evaluated values.
+    pub watch: Vec<WatchEntry>,
+    /// Debug Console REPL input buffer.
+    pub console_input: String,
+    pub show_watch: bool,
+    /// Last active-session snapshot sent to the extension host (sync cache).
+    pub exthost_session_sent: Option<Value>,
+    /// Last breakpoint snapshot sent to the extension host (sync cache).
+    pub exthost_breakpoints_sent: Option<Value>,
+    client: Option<DapClient>,
+    generation: u64,
+    pending: HashMap<i64, DapPending>,
+    pending_breakpoints: HashMap<i64, PathBuf>,
+    initialized_sent: bool,
+    launch_sent: bool,
+    config_done_sent: bool,
+    pub supports_config_done: bool,
+}
+
+impl Default for DebugState {
+    fn default() -> Self {
+        Self {
+            configs: Vec::new(),
+            config_error: None,
+            selected: 0,
+            status: DebugStatus::Idle,
+            session_name: None,
+            session_type: None,
+            no_debug: false,
+            stop_reason: None,
+            active_thread: None,
+            threads: Vec::new(),
+            stack: Vec::new(),
+            selected_frame: None,
+            scopes: Vec::new(),
+            variables: HashMap::new(),
+            output: Vec::new(),
+            breakpoints: BreakpointStore::default(),
+            watch: Vec::new(),
+            console_input: String::new(),
+            show_watch: true,
+            client: None,
+            generation: 0,
+            pending: HashMap::new(),
+            pending_breakpoints: HashMap::new(),
+            initialized_sent: false,
+            launch_sent: false,
+            config_done_sent: false,
+            supports_config_done: false,
+            exthost_session_sent: None,
+            exthost_breakpoints_sent: None,
         }
-        "go" | "delve" | "dlv" => {
-            if command_available("dlv") {
-                &["dlv", "dap"]
-            } else {
-                return None;
-            }
-        }
-        "python" | "debugpy" => {
-            if command_available("python3") {
-                &["python3", "-m", "debugpy.adapter"]
-            } else {
-                return None;
-            }
-        }
-        _ => return None,
-    };
-    Some(command.iter().map(|s| s.to_string()).collect())
-}
-
-fn evaluate_arguments(expression: &str, frame_id: Option<i64>, context: &str) -> Value {
-    let mut args = json!({
-        "expression": expression,
-        "context": context,
-    });
-    if let Some(frame_id) = frame_id {
-        args["frameId"] = json!(frame_id);
     }
-    args
+}
+
+impl DebugState {
+    pub(crate) fn shutdown(&mut self) {
+        if let Some(client) = self.client.take() {
+            client.shutdown();
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        matches!(
+            self.status,
+            DebugStatus::Starting | DebugStatus::Running | DebugStatus::Paused
+        )
+    }
+
+    /// Monotonic counter for the current/last debug session; stable while a
+    /// session is active and used as the extension-host session id.
+    pub(crate) fn session_generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// True once the adapter was configured and accepts live breakpoint
+    /// updates (`setBreakpoints`).
+    pub(crate) fn breakpoints_ready(&self) -> bool {
+        self.config_done_sent
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.status == DebugStatus::Paused
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.status == DebugStatus::Paused
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.status == DebugStatus::Running
+    }
+
+    pub fn has_console(&self) -> bool {
+        self.is_active() || self.session_name.is_some() || !self.output.is_empty()
+    }
+
+    pub fn config(&self) -> Option<&LaunchConfig> {
+        self.configs.get(self.selected)
+    }
+
+    pub fn has_breakpoint(&self, path: &Path, line: usize) -> bool {
+        self.breakpoints.state_for(path, line).is_some()
+    }
+
+    pub fn breakpoint_count(&self) -> usize {
+        self.breakpoints.len()
+    }
+
+    pub fn current_frame(&self) -> Option<&DapStackFrame> {
+        let id = self.selected_frame?;
+        self.stack.iter().find(|f| f.id == id).or_else(|| self.stack.first())
+    }
+
+    pub fn paused_location(&self) -> Option<(PathBuf, usize)> {
+        if self.status != DebugStatus::Paused {
+            return None;
+        }
+        let frame = self.current_frame()?;
+        Some((frame.source.clone()?, frame.line))
+    }
+
+    pub fn status_text(&self) -> String {
+        match self.status {
+            DebugStatus::Idle => "Debug".to_string(),
+            DebugStatus::Starting => "Debug: Starting".to_string(),
+            DebugStatus::Running => "Debug: Running".to_string(),
+            DebugStatus::Paused => match self.stop_reason.as_deref() {
+                Some(reason) if !reason.is_empty() => format!("Debug: Paused on {reason}"),
+                _ => "Debug: Paused".to_string(),
+            },
+            DebugStatus::Terminated => "Debug: Ended".to_string(),
+        }
+    }
+
+    pub fn execution_location(&self, path: &Path) -> Option<usize> {
+        if self.status != DebugStatus::Paused {
+            return None;
+        }
+        let frame = self.current_frame()?;
+        let src = frame.source.as_ref()?;
+        if normalize_debug_path(src) == normalize_debug_path(path) {
+            Some(frame.line)
+        } else {
+            None
+        }
+    }
+
+    pub fn add_watch(&mut self, expression: &str) -> bool {
+        let expression = expression.trim();
+        if expression.is_empty() || self.watch.iter().any(|w| w.expression == expression) {
+            return false;
+        }
+        self.watch.push(WatchEntry {
+            expression: expression.to_string(),
+            value: None,
+            error: false,
+        });
+        true
+    }
+
+    pub fn remove_watch(&mut self, index: usize) -> bool {
+        if index < self.watch.len() {
+            self.watch.remove(index);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn reset_watch_results(&mut self) {
+        for entry in &mut self.watch {
+            entry.value = None;
+            entry.error = false;
+        }
+    }
+
+    fn push_output(&mut self, text: &str) {
+        let clean = strip_ansi(text).replace('\r', "");
+        for line in clean.split('\n') {
+            if line.is_empty() && clean.ends_with('\n') {
+                continue;
+            }
+            self.output.push(line.to_string());
+        }
+        if self.output.len() > MAX_DEBUG_OUTPUT {
+            let drop = self.output.len() - MAX_DEBUG_OUTPUT;
+            self.output.drain(..drop);
+        }
+    }
+
+    fn clear_frames(&mut self) {
+        self.stack.clear();
+        self.selected_frame = None;
+        self.scopes.clear();
+        self.variables.clear();
+        self.reset_watch_results();
+    }
+
+    fn clear_session(&mut self) {
+        self.stack.clear();
+        self.selected_frame = None;
+        self.scopes.clear();
+        self.variables.clear();
+        self.threads.clear();
+        self.pending.clear();
+        self.pending_breakpoints.clear();
+        self.active_thread = None;
+        self.stop_reason = None;
+        self.console_input.clear();
+        self.initialized_sent = false;
+        self.launch_sent = false;
+        self.config_done_sent = false;
+        self.supports_config_done = false;
+        self.reset_watch_results();
+    }
 }
 
 impl Workbench {
-    // ---- configuration loading ---------------------------------------------
-
-    /// Reload `<workspace>/.vscode/launch.json`, preserving the selected
-    /// configuration by name when possible.
-    pub fn reload_debug_configs(&mut self) {
-        let root = self.workspace.root.clone();
-        self.debug_configs_root = root.clone();
-        let Some(root) = root else {
+    pub(crate) fn refresh_launch_configs(&mut self) {
+        let Some(root) = self.workspace.root.clone() else {
             self.debug.configs.clear();
-            self.debug.configs_error = None;
-            self.debug.selected_config = 0;
+            self.debug.config_error = None;
+            if self.debug.selected >= self.debug.configs.len() {
+                self.debug.selected = 0;
+            }
             return;
         };
-        let previous = self.debug.selected_config().map(|c| c.name.clone());
-        match load_launch_configs(&root) {
-            Ok(configs) => {
-                self.debug.configs_error = None;
-                let selected = previous
-                    .and_then(|name| configs.iter().position(|c| c.name == name))
-                    .unwrap_or_else(|| {
-                        self.debug
-                            .selected_config
-                            .min(configs.len().saturating_sub(1))
-                    });
-                self.debug.configs = configs;
-                self.debug.selected_config = selected;
-            }
-            Err(error) => {
-                self.debug.configs.clear();
-                self.debug.configs_error = Some(error);
-                self.debug.selected_config = 0;
+        let previous = self.debug.config().map(|c| c.name.clone());
+        let (configs, error) = load_launch_configs(&root);
+        self.debug.configs = configs;
+        self.debug.config_error = error;
+        if let Some(name) = previous {
+            if let Some(idx) = self.debug.configs.iter().position(|c| c.name == name) {
+                self.debug.selected = idx;
+                return;
             }
         }
-    }
-
-    pub(crate) fn ensure_debug_configs(&mut self) {
-        if self.debug_configs_root != self.workspace.root {
-            self.reload_debug_configs();
+        if self.debug.selected >= self.debug.configs.len() {
+            self.debug.selected = self.debug.configs.len().saturating_sub(1);
         }
     }
 
-    /// A folder change cancels the current session and loads the new folder's
-    /// launch configurations. Breakpoints and watch expressions are kept, just
-    /// like VS Code.
-    pub(crate) fn debug_reset_workspace(&mut self, _cx: &mut Context<Self>) {
-        self.debug_generation = self.debug_generation.wrapping_add(1);
-        if let Some(client) = self.debug_client.take() {
-            client.shutdown();
-        }
-        self.debug_launch_config = None;
-        self.debug_pending_pause = false;
-        self.debug_adapter_ready = false;
-        self.debug.end_session(false, None);
-        self.reload_debug_configs();
+    pub fn reload_debug_configs(&mut self) {
+        self.refresh_launch_configs();
     }
 
-    fn resolve_adapter_command(&self, config: &LaunchConfig) -> Result<Vec<String>, String> {
-        if let Some(command) = adapter_command_from_raw(&config.raw) {
-            return Ok(command);
+    pub fn debug_toggle_breakpoint_at_cursor(&mut self, cx: &mut Context<Self>) {
+        let Some(idx) = self.active else {
+            return;
+        };
+        let line = self.docs[idx].doc.cursor().line;
+        self.debug_toggle_breakpoint_for_line(idx, line, cx);
+    }
+
+    pub(crate) fn debug_toggle_breakpoint_for_line(
+        &mut self,
+        doc_idx: usize,
+        line: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(open) = self.docs.get(doc_idx) else {
+            return;
+        };
+        let Some(path) = open.doc.path.clone().map(|p| p.canonicalize().unwrap_or(p)) else {
+            self.status_message = Some("Cannot set a breakpoint in an untitled buffer".into());
+            cx.notify();
+            return;
+        };
+        self.debug_toggle_breakpoint_at(&path, line, cx);
+    }
+
+    pub(crate) fn debug_toggle_breakpoint_at(
+        &mut self,
+        path: &Path,
+        line: usize,
+        _cx: &mut Context<Self>,
+    ) {
+        let path = normalize_debug_path(path);
+        let added = self.debug.breakpoints.toggle(&path, line);
+        self.status_message = Some(if added {
+            format!("Breakpoint added at line {}", line + 1)
+        } else {
+            format!("Breakpoint removed at line {}", line + 1)
+        });
+        if self.debug.is_active() && self.debug.client.is_some() {
+            self.debug_send_breakpoints_for(&path);
         }
-        if let Some(command) = self
+    }
+
+    pub(crate) fn debug_toggle_breakpoint_enabled(
+        &mut self,
+        path: &Path,
+        line: usize,
+        _cx: &mut Context<Self>,
+    ) {
+        let path = normalize_debug_path(path);
+        let Some(current) = self.debug.breakpoints.state_for(&path, line) else {
+            return;
+        };
+        if self.debug.breakpoints.set_enabled(&path, line, !current) {
+            self.status_message = Some(if current {
+                format!("Breakpoint disabled at line {}", line + 1)
+            } else {
+                format!("Breakpoint enabled at line {}", line + 1)
+            });
+            if self.debug.is_active() && self.debug.client.is_some() {
+                self.debug_send_breakpoints_for(&path);
+            }
+        }
+    }
+
+    pub(crate) fn debug_send_breakpoints_for(&mut self, path: &Path) {
+        let Some(client) = self.debug.client.clone() else {
+            return;
+        };
+        let path = normalize_debug_path(path);
+        let lines = self.debug.breakpoints.enabled_lines(&path);
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let bp: Vec<Value> = lines
+            .iter()
+            .map(|line| json!({ "line": (*line as i64) + 1 }))
+            .collect();
+        let args = json!({
+            "source": {
+                "name": name,
+                "path": path.to_string_lossy(),
+            },
+            "breakpoints": bp,
+            "lines": lines.iter().map(|l| (*l as i64) + 1).collect::<Vec<_>>(),
+            "sourceModified": false,
+        });
+        let seq = client.request("setBreakpoints", args);
+        self.debug.pending.insert(seq, DapPending::Ignore);
+        self.debug.pending_breakpoints.insert(seq, path);
+    }
+
+    fn debug_send_all_breakpoints(&mut self) {
+        for path in self.debug.breakpoints.paths() {
+            self.debug_send_breakpoints_for(&path);
+        }
+    }
+
+    fn debug_apply_breakpoint_response(&mut self, path: &Path, body: &Value) {
+        let enabled = self.debug.breakpoints.enabled_lines(path);
+        let mut updates: Vec<(usize, bool)> = Vec::new();
+        if let Some(items) = body.get("breakpoints").and_then(Value::as_array) {
+            for (i, item) in items.iter().enumerate() {
+                let line = item
+                    .get("line")
+                    .and_then(Value::as_u64)
+                    .map(|line| line.saturating_sub(1) as usize)
+                    .or_else(|| enabled.get(i).copied());
+                if let Some(line) = line {
+                    let verified = item
+                        .get("verified")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    updates.push((line, verified));
+                }
+            }
+        }
+        self.debug.breakpoints.apply_verified(path, &updates);
+    }
+
+    fn debug_send_launch(&mut self, config: &LaunchConfig) {
+        let Some(client) = self.debug.client.clone() else {
+            return;
+        };
+        let active_file = self.active_doc().and_then(|o| o.doc.path.clone());
+        let args = launch_arguments(
+            config,
+            self.workspace.root.as_deref(),
+            active_file_deref(&active_file),
+            self.debug.no_debug,
+        );
+        let command = if config.request == "attach" {
+            "attach"
+        } else {
+            "launch"
+        };
+        let seq = client.request(command, args);
+        self.debug.pending.insert(seq, DapPending::Launch);
+        self.debug.launch_sent = true;
+    }
+
+    fn debug_configure_session(&mut self, config: &LaunchConfig) {
+        if self.debug.config_done_sent {
+            return;
+        }
+        self.debug.config_done_sent = true;
+        if !self.debug.launch_sent {
+            self.debug_send_launch(config);
+        }
+        let Some(client) = self.debug.client.clone() else {
+            return;
+        };
+        if self.debug.supports_config_done {
+            let seq = client.request("setExceptionBreakpoints", json!({ "filters": [] }));
+            self.debug.pending.insert(seq, DapPending::Ignore);
+        }
+        self.debug_send_all_breakpoints();
+        let seq = client.request("configurationDone", Value::Null);
+        self.debug.pending.insert(seq, DapPending::ConfigurationDone);
+        if self.debug.status == DebugStatus::Starting {
+            self.debug.status = DebugStatus::Running;
+        }
+        self.debug_autosave();
+    }
+
+    fn debug_autosave(&mut self) {
+        // Breakpoints are kept in-memory for the session; persist them in the
+        // workspace session state when available.
+        self.schedule_session_save();
+    }
+
+    pub(crate) fn debug_remove_breakpoint(
+        &mut self,
+        path: &Path,
+        line: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let path = normalize_debug_path(path);
+        if self.debug.breakpoints.remove(&path, line) {
+            self.status_message = Some(format!("Breakpoint removed at line {}", line + 1));
+            if self.debug.is_active() && self.debug.client.is_some() {
+                self.debug_send_breakpoints_for(&path);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn debug_remove_all_breakpoints(&mut self, _cx: &mut Context<Self>) {
+        let paths = self.debug.breakpoints.paths();
+        if paths.is_empty() {
+            return;
+        }
+        self.debug.breakpoints.clear();
+        if self.debug.is_active() && self.debug.client.is_some() {
+            for path in paths {
+                self.debug_send_breakpoints_for(&path);
+            }
+        }
+        self.status_message = Some("Removed all breakpoints".into());
+    }
+
+    pub(crate) fn debug_open_config_palette(&mut self) {
+        self.refresh_launch_configs();
+        if let Some(error) = self.debug.config_error.clone() {
+            self.status_message = Some(error);
+            return;
+        }
+        if self.debug.configs.is_empty() {
+            self.status_message =
+                Some("No launch configurations. Create .vscode/launch.json first.".into());
+            return;
+        }
+        self.sidebar = SidebarView::Run;
+        self.sidebar_visible = true;
+        self.open_palette(PaletteMode::DebugConfigs);
+    }
+
+    pub(crate) fn debug_prompt_add_watch(&mut self) {
+        self.sidebar = SidebarView::Run;
+        self.sidebar_visible = true;
+        self.debug.show_watch = true;
+        self.open_input(InputPurpose::DebugWatch, "Add Watch Expression", "");
+    }
+
+    pub(crate) fn debug_add_watch(&mut self, expression: &str, cx: &mut Context<Self>) {
+        if self.debug.add_watch(expression) {
+            self.status_message = Some(format!("Added watch: {}", expression.trim()));
+            self.sidebar = SidebarView::Run;
+            self.sidebar_visible = true;
+            self.debug.show_watch = true;
+            self.debug_evaluate_watches();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn debug_remove_watch(&mut self, index: usize, _cx: &mut Context<Self>) {
+        if self.debug.remove_watch(index) {
+            self.status_message = Some("Removed watch expression".into());
+        }
+    }
+
+    pub(crate) fn debug_create_launch_json(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.workspace.root.clone() else {
+            self.status_message = Some("Open a folder first to create launch.json".into());
+            cx.notify();
+            return;
+        };
+        let path = root.join(".vscode").join("launch.json");
+        if !path.exists() {
+            let _ = std::fs::create_dir_all(root.join(".vscode"));
+            let body = "{\n    // Use IntelliSense to learn about possible attributes.\n    \"version\": \"0.2.0\",\n    \"configurations\": [\n        {\n            \"name\": \"Run current file\",\n            \"type\": \"python\",\n            \"request\": \"launch\",\n            \"program\": \"${file}\",\n            \"stopOnEntry\": true\n        }\n    ]\n}\n";
+            if let Err(e) = std::fs::write(&path, body) {
+                self.status_message = Some(format!("Cannot create launch.json: {e}"));
+                cx.notify();
+                return;
+            }
+            self.workspace.reload();
+        }
+        self.load_file(&path);
+        self.focus = FocusArea::Editor;
+        self.refresh_launch_configs();
+        cx.notify();
+    }
+
+    pub(crate) fn debug_open_launch_json(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.debug_create_launch_json(cx);
+    }
+
+    pub(crate) fn debug_run_start(&mut self, no_debug: bool, cx: &mut Context<Self>) {
+        self.refresh_launch_configs();
+        if !no_debug && self.debug.is_paused() {
+            self.debug_continue(cx);
+            return;
+        }
+        if self.debug.is_active() {
+            self.status_message = Some("A debug session is already running".into());
+            cx.notify();
+            return;
+        }
+        self.start_debugging(no_debug, cx);
+    }
+
+    pub fn start_debugging(&mut self, no_debug: bool, cx: &mut Context<Self>) {
+        self.refresh_launch_configs();
+        self.start_debugging_selected(no_debug, cx);
+    }
+
+    /// Start the currently selected configuration without reloading
+    /// `launch.json` (used for transient extension-supplied configurations).
+    pub(crate) fn start_debugging_selected(
+        &mut self,
+        no_debug: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(config) = self.debug.config().cloned() else {
+            self.sidebar = SidebarView::Run;
+            self.sidebar_visible = true;
+            self.focus = FocusArea::Explorer;
+            let msg = match &self.debug.config_error {
+                Some(err) => format!("Run and Debug: invalid launch.json ({err})"),
+                None => "Run and Debug: no launch configuration. Add .vscode/launch.json."
+                    .to_string(),
+            };
+            self.status_message = Some(msg);
+            cx.notify();
+            return;
+        };
+        let active_file = self.active_doc().and_then(|o| o.doc.path.clone());
+        let root = self.workspace.root.clone();
+
+        // Explicit adapter command, then configured adapters, then inference.
+        let command = if !config.adapter_command.is_empty() {
+            Ok(config.adapter_command.clone())
+        } else if let Some(cmd) = self
             .settings
             .debug_adapters
-            .get(&config.debug_type)
-            .filter(|command| !command.is_empty())
+            .get(&config.kind)
+            .filter(|cmd| !cmd.is_empty())
         {
-            return Ok(command.clone());
-        }
-        if let Some(command) = auto_debug_adapter(&config.debug_type) {
-            return Ok(command);
-        }
-        Err(format!(
-            "No debug adapter for type '{}'. Add \"debugAdapterCommand\" to the launch configuration or \"bucode.debugAdapters\" to settings.json.",
-            config.debug_type
-        ))
-    }
-
-    // ---- starting / stopping sessions --------------------------------------
-
-    pub(crate) fn debug_start(&mut self, cx: &mut Context<Self>) {
-        match self.debug.phase {
-            DebugPhase::Stopped => self.debug_continue(cx),
-            DebugPhase::Starting | DebugPhase::Running => {}
-            DebugPhase::Idle | DebugPhase::Terminated => {
-                self.ensure_debug_configs();
-                if let Some(error) = self.debug.configs_error.clone() {
-                    self.status_message = Some(error);
-                    self.sidebar = SidebarView::Debug;
-                    self.sidebar_visible = true;
-                    return;
-                }
-                if self.debug.configs.is_empty() {
-                    self.status_message = Some(
-                        "No launch configurations. Create .vscode/launch.json to start debugging."
-                            .into(),
-                    );
-                    self.sidebar = SidebarView::Debug;
-                    self.sidebar_visible = true;
-                    self.focus = FocusArea::Debug;
-                    return;
-                }
-                let idx = self
-                    .debug
-                    .selected_config
-                    .min(self.debug.configs.len().saturating_sub(1));
-                self.debug_launch_idx(idx, cx);
-            }
-        }
-    }
-
-    fn debug_launch_idx(&mut self, idx: usize, cx: &mut Context<Self>) {
-        let Some(raw_config) = self.debug.configs.get(idx).cloned() else {
-            self.status_message = Some("Debug configuration no longer exists".into());
-            return;
+            Ok(cmd.clone())
+        } else {
+            infer_adapter_command(&config.kind)
         };
-        let workspace = self.workspace.root.clone();
-        let active_file = self.active_doc().and_then(|open| open.doc.path.clone());
-        let resolved =
-            resolve_launch_config(&raw_config, workspace.as_deref(), active_file.as_deref());
-        let adapter_command = match self.resolve_adapter_command(&resolved) {
-            Ok(command) => command,
-            Err(error) => {
-                self.status_message = Some(error.clone());
-                self.debug_console_line(error);
+        let mut command = match command {
+            Ok(cmd) => cmd,
+            Err(_) => {
+                let msg = format!(
+                    "No debug adapter for type '{}'. Add \"debugAdapterCommand\" to the launch configuration or \"bucode.debugAdapters\" to settings.json.",
+                    config.kind
+                );
+                self.debug.status = DebugStatus::Idle;
+                self.debug.no_debug = no_debug;
+                self.debug.session_name = None;
+                self.debug.session_type = None;
+                self.debug.clear_session();
+                self.debug.push_output(&msg);
+                self.status_message = Some(msg);
+                self.sidebar = SidebarView::Run;
+                self.sidebar_visible = true;
+                cx.notify();
                 return;
             }
         };
-        let cwd = config_cwd(&resolved.raw)
-            .or_else(|| workspace.clone())
-            .filter(|dir| dir.is_dir());
-        let env = adapter_env(&resolved.raw);
+        command = command
+            .into_iter()
+            .map(|part| {
+                substitute_launch_vars(&part, root.as_deref(), active_file.as_deref())
+            })
+            .collect();
 
-        // Fill in cwd for adapters that spawn the debuggee themselves.
-        let mut launch_config = resolved;
-        if let Some(obj) = launch_config.raw.as_object_mut() {
-            if !obj.contains_key("cwd") {
-                if let Some(cwd) = &cwd {
-                    obj.insert(
-                        "cwd".to_string(),
-                        Value::String(cwd.to_string_lossy().into_owned()),
-                    );
+        let cwd = config
+            .cwd
+            .as_ref()
+            .map(|c| {
+                let resolved = substitute_launch_vars(c, root.as_deref(), active_file.as_deref());
+                let p = PathBuf::from(resolved);
+                if p.is_absolute() {
+                    p
+                } else if let Some(root) = &root {
+                    root.join(p)
+                } else {
+                    p
                 }
-            }
-        }
+            })
+            .or_else(|| root.clone());
+        let env = config
+            .env
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.clone(),
+                    substitute_launch_vars(v, root.as_deref(), active_file.as_deref()),
+                )
+            })
+            .collect();
 
-        self.debug_generation = self.debug_generation.wrapping_add(1);
-        let generation = self.debug_generation;
+        if let Some(old) = self.debug.client.take() {
+            old.shutdown();
+        }
+        self.debug.generation += 1;
+        let generation = self.debug.generation;
+        self.debug.clear_session();
+        self.debug.status = DebugStatus::Starting;
+        self.debug.session_name = Some(config.name.clone());
+        self.debug.session_type = Some(config.kind.clone());
+        self.debug.no_debug = no_debug;
+        self.debug.output.clear();
+        self.sidebar = SidebarView::Run;
+        self.sidebar_visible = true;
+        self.focus = FocusArea::Explorer;
+        self.panel_visible = true;
+        self.panel_tab = PanelTab::DebugConsole;
+
         let sender = cx.ui_sender();
         let weak = cx.weak_entity();
         let callback: DapCallback = Arc::new(move |event| {
@@ -236,310 +757,618 @@ impl Workbench {
                 });
             });
         });
-        let spec = DapSpec {
-            command: adapter_command.clone(),
-            cwd: cwd.clone(),
-            env,
-        };
-        let client = match DapClient::start(&spec, callback) {
-            Ok(client) => client,
-            Err(error) => {
-                self.status_message = Some(error.clone());
-                self.debug_console_line(error);
-                return;
+        let spec = DapSpec { command, cwd, env };
+        match DapClient::start(&spec, callback) {
+            Ok(client) => {
+                self.debug.client = Some(client.clone());
+                self.debug.push_output(&format!(
+                    "Debug adapter '{}' started for {}",
+                    config.kind, config.name
+                ));
+                let init_args = json!({
+                    "clientID": "bucode",
+                    "clientName": "bucode",
+                    "adapterID": config.kind,
+                    "locale": "en-US",
+                    "linesStartAt1": true,
+                    "columnsStartAt1": true,
+                    "pathFormat": "path",
+                    "supportsRunInTerminalRequest": false,
+                    "supportsMemoryReferences": false,
+                    "supportsVariableType": true,
+                    "supportsProgressReporting": false,
+                    "supportsInvalidatedEvent": false,
+                });
+                let seq = client.request("initialize", init_args);
+                self.debug.pending.insert(seq, DapPending::Initialize);
+                self.debug.initialized_sent = false;
+                self.status_message = Some(format!("Launching {}", config.name));
             }
-        };
-        self.debug_client = Some(client.clone());
-        self.debug_launch_config = Some(launch_config);
-        self.debug.begin_session(idx);
-        self.debug_pending_pause = false;
-        self.debug_adapter_ready = false;
-        self.debug_console_line(format!("Debug adapter: {}", adapter_command.join(" ")));
-        self.status_message = Some(format!("Starting debug session: {}", raw_config.name));
-
-        let init_args = json!({
-            "clientID": "bucode",
-            "clientName": "bucode",
-            "adapterID": raw_config.debug_type,
-            "locale": "en-US",
-            "linesStartAt1": true,
-            "columnsStartAt1": true,
-            "pathFormat": "path",
-            "supportsVariableType": true,
-            "supportsVariablePaging": false,
-            "supportsRunInTerminalRequest": false,
-            "supportsStartDebuggingRequest": false,
-        });
-        if client
-            .request("initialize", Some(init_args), DapRequestTag::Initialize)
-            .is_none()
-        {
-            self.debug_fail("Debug adapter closed before initialize".into());
+            Err(e) => {
+                self.debug.status = DebugStatus::Idle;
+                self.debug.session_name = None;
+                self.debug.session_type = None;
+                self.debug.clear_session();
+                self.debug.push_output(&format!("Debug adapter error: {e}"));
+                self.status_message = Some(format!("Debug adapter failed: {e}"));
+            }
         }
+        cx.notify();
     }
 
-    fn debug_send_launch(&mut self) {
-        let Some(client) = self.debug_client.clone() else {
-            return;
-        };
-        let Some(config) = self.debug_launch_config.clone() else {
-            self.debug_fail("Debug launch configuration is missing".into());
-            return;
-        };
-        let arguments = launch_request_arguments(&config.raw);
-        let (command, tag) = if config.request == "attach" {
-            ("attach", DapRequestTag::Attach)
-        } else {
-            ("launch", DapRequestTag::Launch)
-        };
-        if client.request(command, Some(arguments), tag).is_none() {
-            self.debug_fail("Debug adapter closed before launch".into());
-        }
-    }
-
-    fn debug_send_breakpoints_for_path(&self, path: &Path) {
-        let Some(client) = &self.debug_client else {
-            return;
-        };
-        if !self.debug_adapter_ready {
+    fn debug_evaluate_watches(&mut self) {
+        if !self.debug.is_paused() {
             return;
         }
-        let lines = self.debug.breakpoints.enabled_lines(path);
-        let breakpoints: Vec<Value> = lines
+        let Some(client) = self.debug.client.clone() else {
+            return;
+        };
+        let frame_id = self.debug.selected_frame;
+        let entries: Vec<(usize, String)> = self
+            .debug
+            .watch
             .iter()
-            .map(|line| json!({ "line": line + 1 }))
+            .enumerate()
+            .map(|(i, entry)| (i, entry.expression.clone()))
             .collect();
-        let dap_lines: Vec<Value> = lines.iter().map(|line| json!(line + 1)).collect();
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let args = json!({
-            "source": {
-                "name": name,
-                "path": path.to_string_lossy(),
-            },
-            "breakpoints": breakpoints,
-            "lines": dap_lines,
-            "sourceModified": false,
+        for (index, expression) in entries {
+            let mut args = json!({
+                "expression": expression,
+                "context": "watch",
+            });
+            if let Some(frame_id) = frame_id {
+                args["frameId"] = json!(frame_id);
+            }
+            let seq = client.request("evaluate", args);
+            self.debug
+                .pending
+                .insert(seq, DapPending::EvaluateWatch(index));
+        }
+    }
+
+    fn debug_reveal_frame(&mut self, frame: &DapStackFrame) {
+        let Some(path) = frame.source.clone() else {
+            return;
+        };
+        let target = normalize_debug_path(&path);
+        let is_open = self.docs.iter().any(|open| {
+            open.doc
+                .path
+                .as_deref()
+                .is_some_and(|p| normalize_debug_path(p) == target)
         });
-        let _ = client.request(
-            "setBreakpoints",
-            Some(args),
-            DapRequestTag::SetBreakpoints {
-                path: normalize_debug_path(path),
+        if !is_open && path.is_file() {
+            self.load_file(&path);
+        }
+        if let Some(idx) = self.docs.iter().position(|open| {
+            open.doc
+                .path
+                .as_deref()
+                .is_some_and(|p| normalize_debug_path(p) == target)
+        }) {
+            if self.active != Some(idx) {
+                self.load_file(&path);
+            }
+            if let Some(idx) = self.active {
+                if self.docs[idx]
+                    .doc
+                    .path
+                    .as_deref()
+                    .is_some_and(|p| normalize_debug_path(p) == target)
+                {
+                    let doc = &mut self.docs[idx].doc;
+                    let line = frame.line.min(doc.line_count().saturating_sub(1));
+                    let col = frame.column.min(doc.line_len(line));
+                    doc.set_cursor(Position::new(line, col), false);
+                    self.ensure_cursor_visible();
+                }
+            }
+        }
+    }
+
+    fn debug_select_frame_state(&mut self, frame_id: i64) {
+        let frame = self.debug.stack.iter().find(|f| f.id == frame_id).cloned();
+        self.debug.scopes.clear();
+        self.debug.variables.clear();
+        self.debug.reset_watch_results();
+        if let Some(frame) = frame {
+            self.debug_reveal_frame(&frame);
+        }
+        if let Some(client) = self.debug.client.clone() {
+            let seq = client.request("scopes", json!({ "frameId": frame_id }));
+            self.debug.pending.insert(seq, DapPending::Scopes);
+        }
+        self.debug_evaluate_watches();
+        self.debug_autosave();
+    }
+
+    pub(crate) fn on_dap_event(&mut self, generation: u64, event: DapEvent) {
+        if generation != self.debug.generation {
+            return;
+        }
+        match event {
+            DapEvent::Log(line) => {
+                if self.debug.is_active() {
+                    self.debug.push_output(&line);
+                }
+            }
+            DapEvent::Exited { code } => {
+                if self.debug.is_active() {
+                    if let Some(code) = code {
+                        self.debug.push_output(&format!("[adapter exited with code {code}]"));
+                    }
+                    self.debug.status = DebugStatus::Terminated;
+                    self.debug.clear_frames();
+                    if let Some(client) = self.debug.client.take() {
+                        client.shutdown();
+                    }
+                }
+            }
+            DapEvent::Response(resp) => {
+                let pending_path = self.debug.pending_breakpoints.remove(&resp.request_seq);
+                let pending = self
+                    .debug
+                    .pending
+                    .remove(&resp.request_seq)
+                    .unwrap_or(DapPending::Ignore);
+                if !resp.success {
+                    let msg = resp
+                        .message
+                        .clone()
+                        .unwrap_or_else(|| "request failed".to_string());
+                    self.debug
+                        .push_output(&format!("[{}] error: {msg}", resp.command));
+                    match pending {
+                        DapPending::EvaluateWatch(index) => {
+                            if let Some(entry) = self.debug.watch.get_mut(index) {
+                                entry.value = Some(msg);
+                                entry.error = true;
+                            }
+                        }
+                        DapPending::EvaluateConsole => {
+                            self.debug.push_output(&format!("< {msg}"));
+                        }
+                        DapPending::Initialize
+                        | DapPending::Launch
+                        | DapPending::ConfigurationDone => {
+                            self.debug.status = DebugStatus::Terminated;
+                            self.debug.clear_frames();
+                            if let Some(client) = self.debug.client.take() {
+                                client.shutdown();
+                            }
+                            self.status_message = Some(format!("Debug adapter error: {msg}"));
+                        }
+                        DapPending::Continue
+                        | DapPending::Next
+                        | DapPending::StepIn
+                        | DapPending::StepOut
+                        | DapPending::Pause => {
+                            self.debug.push_output(&format!("< {msg}"));
+                            self.status_message = Some(msg);
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+                if let Some(path) = pending_path.as_deref() {
+                    self.debug_apply_breakpoint_response(path, &resp.body);
+                }
+                match pending {
+                    DapPending::Initialize => {
+                        if let Some(supported) = resp
+                            .body
+                            .get("supportsConfigurationDoneRequest")
+                            .and_then(|v| v.as_bool())
+                        {
+                            self.debug.supports_config_done = supported;
+                        } else {
+                            // Most adapters implement configurationDone even
+                            // if the capability is omitted.
+                            self.debug.supports_config_done = true;
+                        }
+                        if let Some(config) = self.debug.configs.get(self.debug.selected).cloned()
+                        {
+                            if !self.debug.launch_sent {
+                                self.debug_send_launch(&config);
+                            }
+                        }
+                    }
+                    DapPending::Launch => {
+                        if self.debug.status == DebugStatus::Starting {
+                            self.debug.status = DebugStatus::Running;
+                            self.status_message = None;
+                        }
+                        if let Some(client) = self.debug.client.clone() {
+                            let seq = client.request("threads", Value::Null);
+                            self.debug.pending.insert(seq, DapPending::Threads);
+                        }
+                    }
+                    DapPending::ConfigurationDone => {
+                        if self.debug.status == DebugStatus::Starting {
+                            self.debug.status = DebugStatus::Running;
+                        }
+                    }
+                    DapPending::StackTrace => {
+                        self.debug.stack.clear();
+                        self.debug.selected_frame = None;
+                        if let Some(frames) =
+                            resp.body.get("stackFrames").and_then(|v| v.as_array())
+                        {
+                            for frame in frames {
+                                let id = frame.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+                                let name = frame
+                                    .get("name")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("frame")
+                                    .to_string();
+                                let source_path = frame
+                                    .get("source")
+                                    .and_then(|s| s.get("path"))
+                                    .and_then(|p| p.as_str())
+                                    .filter(|p| !p.is_empty())
+                                    .map(|p| PathBuf::from(p));
+                                let line = frame
+                                    .get("line")
+                                    .and_then(|v| v.as_i64())
+                                    .unwrap_or(1)
+                                    .max(1) as usize
+                                    - 1;
+                                let column = frame
+                                    .get("column")
+                                    .and_then(|v| v.as_i64())
+                                    .unwrap_or(1)
+                                    .max(1) as usize
+                                    - 1;
+                                self.debug.stack.push(DapStackFrame {
+                                    id,
+                                    name,
+                                    source: source_path,
+                                    line,
+                                    column,
+                                });
+                            }
+                        }
+                        if let Some(frame) = self.debug.stack.first().cloned() {
+                            self.debug.selected_frame = Some(frame.id);
+                            self.debug_select_frame_state(frame.id);
+                        } else {
+                            self.debug.scopes.clear();
+                            self.debug.variables.clear();
+                            self.debug.reset_watch_results();
+                            self.debug_evaluate_watches();
+                        }
+                    }
+                    DapPending::Scopes => {
+                        self.debug.scopes.clear();
+                        self.debug.variables.clear();
+                        if let Some(scopes) =
+                            resp.body.get("scopes").and_then(|v| v.as_array())
+                        {
+                            for scope in scopes {
+                                let name = scope
+                                    .get("name")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("Scope")
+                                    .to_string();
+                                let variables_reference = scope
+                                    .get("variablesReference")
+                                    .and_then(|v| v.as_i64())
+                                    .unwrap_or(0);
+                                let expensive = scope
+                                    .get("expensive")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false);
+                                self.debug.scopes.push(DapScope {
+                                    name,
+                                    variables_reference,
+                                    expensive,
+                                });
+                            }
+                        }
+                        let refs: Vec<i64> = self
+                            .debug
+                            .scopes
+                            .iter()
+                            .filter(|s| s.variables_reference > 0 && !s.expensive)
+                            .map(|s| s.variables_reference)
+                            .collect();
+                        if let Some(client) = self.debug.client.clone() {
+                            for var_ref in refs {
+                                let seq = client.request(
+                                    "variables",
+                                    json!({ "variablesReference": var_ref }),
+                                );
+                                self.debug
+                                    .pending
+                                    .insert(seq, DapPending::Variables(var_ref));
+                            }
+                        }
+                    }
+                    DapPending::Variables(scope_ref) => {
+                        let mut vars = Vec::new();
+                        if let Some(items) =
+                            resp.body.get("variables").and_then(|v| v.as_array())
+                        {
+                            for var in items {
+                                let name = var
+                                    .get("name")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let value = var
+                                    .get("value")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let kind = var
+                                    .get("type")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::to_string);
+                                let variables_reference = var
+                                    .get("variablesReference")
+                                    .and_then(|v| v.as_i64())
+                                    .unwrap_or(0);
+                                vars.push(DapVariable {
+                                    name,
+                                    value,
+                                    kind,
+                                    variables_reference,
+                                });
+                            }
+                        }
+                        self.debug.variables.insert(scope_ref, vars);
+                    }
+                    DapPending::Threads => {
+                        self.debug.threads.clear();
+                        if let Some(threads) =
+                            resp.body.get("threads").and_then(|v| v.as_array())
+                        {
+                            for t in threads {
+                                let id = t.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+                                let name = t
+                                    .get("name")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("thread")
+                                    .to_string();
+                                self.debug.threads.push(DapThread { id, name });
+                            }
+                        }
+                        if self.debug.status == DebugStatus::Paused
+                            && self.debug.stack.is_empty()
+                        {
+                            if let Some(thread) = self.debug.threads.first() {
+                                let thread_id = thread.id;
+                                self.debug.active_thread = Some(thread_id);
+                                if let Some(client) = self.debug.client.clone() {
+                                    let seq = client.request(
+                                        "stackTrace",
+                                        json!({
+                                            "threadId": thread_id,
+                                            "startFrame": 0,
+                                            "levels": 20,
+                                        }),
+                                    );
+                                    self.debug.pending.insert(seq, DapPending::StackTrace);
+                                }
+                            }
+                        }
+                    }
+                    DapPending::Evaluate => {
+                        let result = parse_evaluate_result(&resp.body);
+                        self.debug.push_output(&format!("> {result}"));
+                    }
+                    DapPending::EvaluateConsole => {
+                        let result = parse_evaluate_result(&resp.body);
+                        self.debug.push_output(&result);
+                    }
+                    DapPending::EvaluateWatch(index) => {
+                        let result = parse_evaluate_result(&resp.body);
+                        if let Some(entry) = self.debug.watch.get_mut(index) {
+                            entry.value = Some(result);
+                            entry.error = false;
+                        }
+                    }
+                    DapPending::Ignore
+                    | DapPending::Continue
+                    | DapPending::Next
+                    | DapPending::StepIn
+                    | DapPending::StepOut
+                    | DapPending::Pause => {}
+                }
+            }
+            DapEvent::Event { event, body } => match event.as_str() {
+                "initialized" => {
+                    self.debug.initialized_sent = true;
+                    if let Some(config) =
+                        self.debug.configs.get(self.debug.selected).cloned()
+                    {
+                        self.debug_configure_session(&config);
+                    }
+                }
+                "stopped" => {
+                    let reason = body
+                        .get("reason")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("breakpoint")
+                        .to_string();
+                    self.debug.status = DebugStatus::Paused;
+                    self.debug.stop_reason = Some(reason);
+                    self.debug.clear_frames();
+                    let thread_id = body
+                        .get("threadId")
+                        .and_then(|v| v.as_i64())
+                        .or(self.debug.active_thread)
+                        .or_else(|| self.debug.threads.first().map(|t| t.id));
+                    self.debug.active_thread = thread_id;
+                    let desc = body
+                        .get("description")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Paused on breakpoint");
+                    self.status_message = Some(desc.to_string());
+                    if let Some(thread_id) = thread_id {
+                        if let Some(client) = self.debug.client.clone() {
+                            let seq = client.request(
+                                "stackTrace",
+                                json!({
+                                    "threadId": thread_id,
+                                    "startFrame": 0,
+                                    "levels": 20,
+                                }),
+                            );
+                            self.debug.pending.insert(seq, DapPending::StackTrace);
+                        }
+                    } else if let Some(client) = self.debug.client.clone() {
+                        let seq = client.request("threads", Value::Null);
+                        self.debug.pending.insert(seq, DapPending::Threads);
+                    }
+                }
+                "continued" => {
+                    self.debug.status = DebugStatus::Running;
+                    self.debug.stop_reason = None;
+                    self.debug.clear_frames();
+                }
+                "output" => {
+                    if let Some(text) = body.get("output").and_then(|v| v.as_str()) {
+                        let category = body
+                            .get("category")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        if category != "telemetry" {
+                            self.debug.push_output(text);
+                        }
+                    }
+                }
+                "exited" => {
+                    let code = body.get("exitCode").and_then(|v| v.as_i64());
+                    if let Some(code) = code {
+                        self.debug.push_output(&format!("[process exited with code {code}]"));
+                    }
+                    self.debug.status = DebugStatus::Terminated;
+                    self.debug.clear_frames();
+                    if let Some(client) = self.debug.client.take() {
+                        client.shutdown();
+                    }
+                    self.status_message = Some("Debug session ended".into());
+                }
+                "terminated" => {
+                    if self.debug.status != DebugStatus::Terminated {
+                        self.debug.status = DebugStatus::Terminated;
+                        self.debug.clear_frames();
+                        if let Some(client) = self.debug.client.take() {
+                            client.shutdown();
+                        }
+                        self.status_message = Some("Debug session ended".into());
+                    }
+                }
+                "breakpoint" => {
+                    if let Some(bp) = body.get("breakpoint") {
+                        let verified = bp.get("verified").and_then(Value::as_bool).unwrap_or(false);
+                        let source = bp
+                            .get("source")
+                            .and_then(|s| s.get("path"))
+                            .and_then(Value::as_str);
+                        let line = bp
+                            .get("line")
+                            .and_then(Value::as_u64)
+                            .map(|line| line.saturating_sub(1) as usize);
+                        if let (Some(path), Some(line)) = (source, line) {
+                            self.debug
+                                .breakpoints
+                                .apply_verified(Path::new(path), &[(line, verified)]);
+                        }
+                    }
+                }
+                "module" | "loadedSource" | "thread" | "process"
+                | "capabilities" | "memory" | "invalidated" => {}
+                _ => {}
             },
-        );
-    }
-
-    fn debug_configure_adapter(&mut self) {
-        let Some(client) = self.debug_client.clone() else {
-            return;
-        };
-        self.debug_adapter_ready = true;
-        for path in self.debug.breakpoints.paths() {
-            self.debug_send_breakpoints_for_path(&path);
-        }
-        let _ = client.request(
-            "setExceptionBreakpoints",
-            Some(json!({ "filters": [] })),
-            DapRequestTag::SetExceptionBreakpoints,
-        );
-        let _ = client.request(
-            "configurationDone",
-            Some(json!({})),
-            DapRequestTag::ConfigurationDone,
-        );
-    }
-
-    fn debug_request_threads(&self) {
-        if let Some(client) = &self.debug_client {
-            let _ = client.request("threads", None, DapRequestTag::Threads);
-        }
-    }
-
-    fn debug_request_stack(&self, thread_id: i64) {
-        if let Some(client) = &self.debug_client {
-            let _ = client.request(
-                "stackTrace",
-                Some(json!({
-                    "threadId": thread_id,
-                    "startFrame": 0,
-                    "levels": 50,
-                })),
-                DapRequestTag::StackTrace { thread_id },
-            );
-        }
-    }
-
-    fn debug_request_scopes(&self, frame_id: i64) {
-        if let Some(client) = &self.debug_client {
-            let _ = client.request(
-                "scopes",
-                Some(json!({ "frameId": frame_id })),
-                DapRequestTag::Scopes { frame_id },
-            );
-        }
-    }
-
-    fn debug_request_variables(&self, variables_reference: i64) {
-        if let Some(client) = &self.debug_client {
-            let _ = client.request(
-                "variables",
-                Some(json!({ "variablesReference": variables_reference })),
-                DapRequestTag::Variables {
-                    variables_reference,
-                },
-            );
-        }
-    }
-
-    fn debug_evaluate_watches(&self) {
-        let Some(client) = &self.debug_client else {
-            return;
-        };
-        if !self.debug.is_stopped() {
-            return;
-        }
-        let frame_id = self.debug.selected_frame().map(|frame| frame.id);
-        for entry in &self.debug.watch {
-            let _ = client.request(
-                "evaluate",
-                Some(evaluate_arguments(&entry.expression, frame_id, "watch")),
-                DapRequestTag::Evaluate {
-                    expression: entry.expression.clone(),
-                    frame_id,
-                    context: "watch".to_string(),
-                },
-            );
         }
     }
 
     fn debug_thread_id(&self) -> Option<i64> {
         self.debug
-            .thread_id
-            .or_else(|| self.debug.threads.first().map(|thread| thread.id))
-    }
-
-    /// After paused frames arrive (or the user picks another frame), load the
-    /// source, select the frame, ask for its scopes and evaluate watches.
-    fn debug_frame_selected(&mut self) {
-        self.debug.scopes.clear();
-        self.debug.reset_watch_results();
-        if let Some(frame) = self.debug.selected_frame().cloned() {
-            self.debug_reveal_frame(&frame);
-            self.debug_request_scopes(frame.id);
-        }
-        self.debug_evaluate_watches();
-    }
-
-    fn debug_reveal_frame(&mut self, frame: &StackFrame) {
-        let Some(path) = frame.source.clone() else {
-            return;
-        };
-        let is_open = self
-            .docs
-            .iter()
-            .any(|open| open.doc.path.as_deref() == Some(path.as_path()));
-        if !is_open && path.is_file() {
-            self.load_file(&path);
-        }
-        if let Some(idx) = self.active {
-            if self.docs[idx].doc.path.as_deref() == Some(path.as_path()) {
-                let doc = &mut self.docs[idx].doc;
-                let line = frame.line.min(doc.line_count().saturating_sub(1));
-                let col = frame.column.min(doc.line_len(line));
-                doc.set_cursor(Position::new(line, col), false);
-                self.ensure_cursor_visible();
-            }
-        }
-    }
-
-    pub(crate) fn debug_select_frame(&mut self, idx: usize, _cx: &mut Context<Self>) {
-        if idx >= self.debug.frames.len() {
-            return;
-        }
-        self.debug.selected_frame = idx;
-        self.debug_frame_selected();
+            .active_thread
+            .or(self.debug.current_frame().map(|f| f.id))
+            .or_else(|| self.debug.threads.first().map(|t| t.id))
     }
 
     pub(crate) fn debug_continue(&mut self, cx: &mut Context<Self>) {
-        let _ = cx;
-        if !self.debug.is_stopped() {
+        let Some(client) = self.debug.client.clone() else {
+            self.status_message = Some("No active debug session".into());
+            cx.notify();
+            return;
+        };
+        if !self.debug.is_paused() {
             return;
         }
         let Some(thread_id) = self.debug_thread_id() else {
             self.status_message = Some("No debug thread to continue".into());
+            cx.notify();
             return;
         };
-        let Some(client) = self.debug_client.clone() else {
-            return;
-        };
-        let sent = client.request(
+        let seq = client.request(
             "continue",
-            Some(json!({ "threadId": thread_id, "singleThread": false })),
-            DapRequestTag::Continue { thread_id },
+            json!({ "threadId": thread_id, "singleThread": false }),
         );
-        if sent.is_some() {
-            self.debug.phase = DebugPhase::Running;
-            self.debug.clear_paused();
-            self.debug.reset_watch_results();
-            self.status_message = None;
-        }
+        self.debug.pending.insert(seq, DapPending::Continue);
+        self.debug.status = DebugStatus::Running;
+        self.debug.stop_reason = None;
+        self.debug.clear_frames();
+        self.status_message = None;
+        cx.notify();
     }
 
-    pub(crate) fn debug_pause(&mut self, _cx: &mut Context<Self>) {
-        if !self.debug.is_running() {
-            return;
-        }
-        let Some(client) = self.debug_client.clone() else {
-            return;
-        };
-        if let Some(thread_id) = self.debug_thread_id() {
-            let _ = client.request(
-                "pause",
-                Some(json!({ "threadId": thread_id })),
-                DapRequestTag::Pause { thread_id },
-            );
-        } else {
-            self.debug_pending_pause = true;
-            let _ = client.request("threads", None, DapRequestTag::Threads);
-        }
-    }
-
-    fn debug_step(&mut self, command: &str, tag_for: fn(i64) -> DapRequestTag) {
-        if !self.debug.is_stopped() {
-            return;
-        }
-        let Some(thread_id) = self.debug_thread_id() else {
+    fn debug_step_command(&mut self, command: &str, pending: DapPending, cx: &mut Context<Self>) {
+        let Some(client) = self.debug.client.clone() else {
+            self.status_message = Some("No active debug session".into());
+            cx.notify();
             return;
         };
-        let Some(client) = self.debug_client.clone() else {
+        if !self.debug.is_active() {
+            self.status_message = Some("Debug session is not paused".into());
+            cx.notify();
+            return;
+        }
+        if !self.debug.is_paused() {
+            self.status_message = Some("Debug session is not paused".into());
+            cx.notify();
+            return;
+        }
+        let thread_id = self.debug_thread_id().unwrap_or(1);
+        let seq = client.request(command, json!({ "threadId": thread_id }));
+        self.debug.pending.insert(seq, pending);
+        self.debug.status = DebugStatus::Running;
+        self.debug.stop_reason = None;
+        self.debug.clear_frames();
+        self.status_message = None;
+        cx.notify();
+    }
+
+    pub(crate) fn debug_step_over(&mut self, cx: &mut Context<Self>) {
+        self.debug_step_command("next", DapPending::Next, cx);
+    }
+
+    pub(crate) fn debug_step_into(&mut self, cx: &mut Context<Self>) {
+        self.debug_step_command("stepIn", DapPending::StepIn, cx);
+    }
+
+    pub(crate) fn debug_step_out(&mut self, cx: &mut Context<Self>) {
+        self.debug_step_command("stepOut", DapPending::StepOut, cx);
+    }
+
+    pub(crate) fn debug_pause(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.debug.client.clone() else {
+            self.status_message = Some("No active debug session".into());
+            cx.notify();
             return;
         };
-        let sent = client.request(
-            command,
-            Some(json!({ "threadId": thread_id })),
-            tag_for(thread_id),
-        );
-        if sent.is_some() {
-            self.debug.phase = DebugPhase::Running;
-            self.debug.clear_paused();
-            self.debug.reset_watch_results();
-            self.status_message = None;
+        if !self.debug.is_active() {
+            return;
         }
-    }
-
-    pub(crate) fn debug_step_over(&mut self, _cx: &mut Context<Self>) {
-        self.debug_step("next", |thread_id| DapRequestTag::Next { thread_id });
-    }
-
-    pub(crate) fn debug_step_into(&mut self, _cx: &mut Context<Self>) {
-        self.debug_step("stepIn", |thread_id| DapRequestTag::StepIn { thread_id });
-    }
-
-    pub(crate) fn debug_step_out(&mut self, _cx: &mut Context<Self>) {
-        self.debug_step("stepOut", |thread_id| DapRequestTag::StepOut { thread_id });
+        let thread_id = self.debug_thread_id().unwrap_or(1);
+        let seq = client.request("pause", json!({ "threadId": thread_id }));
+        self.debug.pending.insert(seq, DapPending::Pause);
+        cx.notify();
     }
 
     /// Close an adapter off the UI thread after a short grace period so a
@@ -553,564 +1382,87 @@ impl Workbench {
             });
     }
 
-    pub(crate) fn debug_stop(&mut self, _cx: &mut Context<Self>) {
-        if self.debug_client.is_none() && !self.debug.is_active() {
-            return;
-        }
-        self.debug_generation = self.debug_generation.wrapping_add(1);
+    pub(crate) fn debug_stop(&mut self, cx: &mut Context<Self>) {
+        let had_session = self.debug.is_active() || self.debug.client.is_some();
         let was_active = self.debug.is_active();
-        if let Some(client) = self.debug_client.take() {
+        self.debug.generation = self.debug.generation.wrapping_add(1);
+        if let Some(client) = self.debug.client.take() {
             if was_active {
                 let _ = client.request(
                     "disconnect",
-                    Some(json!({ "restart": false, "terminateDebuggee": true })),
-                    DapRequestTag::Disconnect,
+                    json!({ "restart": false, "terminateDebuggee": true }),
                 );
             }
             Self::debug_dispose_client_later(client, 80);
         }
-        self.debug_launch_config = None;
-        self.debug_pending_pause = false;
-        self.debug_adapter_ready = false;
-        self.debug
-            .end_session(false, Some("Debug session stopped".into()));
-        self.status_message = Some("Debug session stopped".into());
+        self.debug.status = DebugStatus::Terminated;
+        self.debug.clear_session();
+        if had_session {
+            self.status_message = Some("Debug session stopped".into());
+        } else {
+            self.status_message = Some("No active debug session".into());
+        }
+        cx.notify();
     }
 
     pub(crate) fn debug_restart(&mut self, cx: &mut Context<Self>) {
-        let Some(active_idx) = self.debug.active_config else {
-            self.debug_start(cx);
+        if !self.debug.is_active() && self.debug.session_name.is_none() {
+            self.status_message = Some("No debug session to restart".into());
+            cx.notify();
             return;
-        };
-        let idx = active_idx.min(self.debug.configs.len().saturating_sub(1));
-        self.debug_generation = self.debug_generation.wrapping_add(1);
-        if let Some(client) = self.debug_client.take() {
-            let _ = client.request(
-                "disconnect",
-                Some(json!({ "restart": true, "terminateDebuggee": true })),
-                DapRequestTag::Disconnect,
-            );
+        }
+        let no_debug = self.debug.no_debug;
+        let was_active = self.debug.is_active();
+        self.debug.generation = self.debug.generation.wrapping_add(1);
+        if let Some(client) = self.debug.client.take() {
+            if was_active {
+                let _ = client.request(
+                    "disconnect",
+                    json!({ "restart": true, "terminateDebuggee": true }),
+                );
+            }
             Self::debug_dispose_client_later(client, 80);
         }
-        self.debug_launch_config = None;
-        self.debug_pending_pause = false;
-        self.debug_adapter_ready = false;
-        self.debug.end_session(false, None);
-        if self.debug.configs.is_empty() {
-            self.status_message = Some("No launch configuration to restart".into());
+        self.debug.status = DebugStatus::Idle;
+        self.debug.clear_session();
+        self.start_debugging(no_debug, cx);
+    }
+
+    pub(crate) fn debug_select_frame(&mut self, frame_id: i64, cx: &mut Context<Self>) {
+        if !self.debug.stack.iter().any(|f| f.id == frame_id) {
             return;
         }
-        self.debug_launch_idx(idx, cx);
+        self.debug.selected_frame = Some(frame_id);
+        self.debug_select_frame_state(frame_id);
+        cx.notify();
     }
 
-    fn debug_finish(&mut self, natural: bool, message: Option<String>) {
-        self.debug_generation = self.debug_generation.wrapping_add(1);
-        if let Some(client) = self.debug_client.take() {
-            client.shutdown();
-        }
-        self.debug_launch_config = None;
-        self.debug_pending_pause = false;
-        self.debug_adapter_ready = false;
-        self.debug.end_session(natural, message.clone());
-        if let Some(message) = message {
-            self.status_message = Some(message);
-        }
-    }
-
-    pub(crate) fn debug_fail(&mut self, message: String) {
-        self.debug_finish(false, None);
-        self.debug_console_line(message.clone());
-        self.status_message = Some(message);
-    }
-
-    // ---- protocol events ----------------------------------------------------
-
-    fn on_dap_event(&mut self, generation: u64, event: DapEvent) {
-        if generation != self.debug_generation {
-            return;
-        }
-        match event {
-            DapEvent::Response { tag, result } => self.on_dap_response(tag, result),
-            DapEvent::Event { name, body } => self.on_dap_notification(&name, &body),
-            DapEvent::Exited { code } => {
-                if self.debug_client.is_none() {
-                    return;
-                }
-                let message = match code {
-                    Some(code) => format!("Debug adapter exited with code {code}"),
-                    None => "Debug adapter exited".to_string(),
-                };
-                if self.debug.is_active() {
-                    self.debug_console_line(message.clone());
-                    self.debug_finish(true, Some(message));
-                }
-            }
-            DapEvent::Log(line) => {
-                if self.debug.is_active() {
-                    self.debug_console_line(line);
-                }
-            }
-        }
-    }
-
-    fn on_dap_response(&mut self, tag: DapRequestTag, result: Result<Value, String>) {
-        match tag {
-            DapRequestTag::Initialize => match result {
-                Ok(_) => self.debug_send_launch(),
-                Err(error) => self.debug_fail(format!("Debug adapter initialize failed: {error}")),
-            },
-            DapRequestTag::Launch | DapRequestTag::Attach => match result {
-                Ok(_) => {
-                    if self.debug.phase == DebugPhase::Starting {
-                        self.debug.phase = DebugPhase::Running;
-                        self.status_message = None;
-                        self.debug_request_threads();
-                    }
-                }
-                Err(error) => self.debug_fail(format!("Debug launch failed: {error}")),
-            },
-            DapRequestTag::SetBreakpoints { path } => {
-                if let Ok(body) = result {
-                    let enabled = self.debug.breakpoints.enabled_lines(&path);
-                    let mut updates: Vec<(usize, bool)> = Vec::new();
-                    if let Some(items) = body.get("breakpoints").and_then(Value::as_array) {
-                        for (i, item) in items.iter().enumerate() {
-                            let line = item
-                                .get("line")
-                                .and_then(Value::as_u64)
-                                .map(|line| line.saturating_sub(1) as usize)
-                                .or_else(|| enabled.get(i).copied());
-                            if let Some(line) = line {
-                                let verified = item
-                                    .get("verified")
-                                    .and_then(Value::as_bool)
-                                    .unwrap_or(false);
-                                updates.push((line, verified));
-                            }
-                        }
-                    }
-                    self.debug.breakpoints.apply_verified(&path, &updates);
-                }
-            }
-            DapRequestTag::SetExceptionBreakpoints | DapRequestTag::ConfigurationDone => {
-                if let Err(error) = result {
-                    self.debug_console_line(format!("< {error}"));
-                }
-            }
-            DapRequestTag::Threads => {
-                if let Ok(body) = result {
-                    let threads = parse_threads(&body);
-                    let had_thread = self.debug.thread_id;
-                    self.debug.threads = threads;
-                    let known = self
-                        .debug
-                        .thread_id
-                        .is_some_and(|id| self.debug.threads.iter().any(|t| t.id == id));
-                    if !known {
-                        self.debug.thread_id = self.debug.threads.first().map(|t| t.id);
-                    }
-                    if self.debug_pending_pause && self.debug.is_running() {
-                        self.debug_pending_pause = false;
-                        if let (Some(client), Some(thread_id)) =
-                            (self.debug_client.clone(), self.debug.thread_id)
-                        {
-                            let _ = client.request(
-                                "pause",
-                                Some(json!({ "threadId": thread_id })),
-                                DapRequestTag::Pause { thread_id },
-                            );
-                        }
-                    }
-                    if self.debug.is_stopped() && had_thread.is_none() {
-                        if let Some(thread_id) = self.debug.thread_id {
-                            self.debug_request_stack(thread_id);
-                        }
-                    }
-                }
-            }
-            DapRequestTag::StackTrace { thread_id } => {
-                if !self.debug.is_stopped() {
-                    return;
-                }
-                if let Some(current) = self.debug.thread_id {
-                    if current != thread_id {
-                        return;
-                    }
-                }
-                match result {
-                    Ok(body) => {
-                        self.debug.frames = parse_stack_frames(&body);
-                        self.debug.selected_frame = 0;
-                        if self.debug.frames.is_empty() {
-                            self.debug.scopes.clear();
-                            self.debug_evaluate_watches();
-                        } else {
-                            self.debug_frame_selected();
-                        }
-                    }
-                    Err(error) => {
-                        self.debug_console_line(format!("< stackTrace: {error}"));
-                    }
-                }
-            }
-            DapRequestTag::Scopes { frame_id } => {
-                if !self.debug.is_stopped() {
-                    return;
-                }
-                if self.debug.selected_frame().map(|f| f.id) != Some(frame_id) {
-                    return;
-                }
-                if let Ok(body) = result {
-                    self.debug.scopes = parse_scopes(&body);
-                    let refs: Vec<i64> = self
-                        .debug
-                        .scopes
-                        .iter()
-                        .filter(|scope| !scope.expensive && scope.variables_reference > 0)
-                        .map(|scope| scope.variables_reference)
-                        .collect();
-                    for reference in refs {
-                        self.debug_request_variables(reference);
-                    }
-                }
-            }
-            DapRequestTag::Variables {
-                variables_reference,
-            } => {
-                if let Ok(body) = result {
-                    let variables = parse_variables(&body);
-                    if let Some(scope) = self
-                        .debug
-                        .scopes
-                        .iter_mut()
-                        .find(|scope| scope.variables_reference == variables_reference)
-                    {
-                        scope.variables = variables;
-                    }
-                }
-            }
-            DapRequestTag::Evaluate {
-                expression,
-                frame_id,
-                context,
-            } => match result {
-                Ok(body) => {
-                    let value = parse_evaluate_result(&body);
-                    if context == "watch" {
-                        let current_frame = self.debug.selected_frame().map(|f| f.id);
-                        if frame_id == current_frame {
-                            for entry in &mut self.debug.watch {
-                                if entry.expression == expression {
-                                    entry.value = Some(value.clone());
-                                    entry.error = false;
-                                }
-                            }
-                        }
-                    } else {
-                        if value.is_empty() {
-                            self.debug_console_line(String::new());
-                        } else {
-                            self.debug_console_line(value);
-                        }
-                    }
-                }
-                Err(error) => {
-                    if context == "watch" {
-                        let current_frame = self.debug.selected_frame().map(|f| f.id);
-                        if frame_id == current_frame {
-                            for entry in &mut self.debug.watch {
-                                if entry.expression == expression {
-                                    entry.value = Some(error.clone());
-                                    entry.error = true;
-                                }
-                            }
-                        }
-                    } else {
-                        self.debug_console_line(format!("< {error}"));
-                    }
-                }
-            },
-            DapRequestTag::Continue { .. }
-            | DapRequestTag::Next { .. }
-            | DapRequestTag::StepIn { .. }
-            | DapRequestTag::StepOut { .. }
-            | DapRequestTag::Pause { .. } => {
-                if let Err(error) = result {
-                    self.debug_console_line(format!("< {error}"));
-                    self.status_message = Some(error);
-                }
-            }
-            DapRequestTag::Disconnect | DapRequestTag::Terminate => {}
-        }
-    }
-
-    fn on_dap_notification(&mut self, name: &str, body: &Value) {
-        match name {
-            "initialized" => self.debug_configure_adapter(),
-            "stopped" => {
-                if !self.debug.is_active() {
-                    return;
-                }
-                let reason = body
-                    .get("reason")
-                    .and_then(Value::as_str)
-                    .unwrap_or("pause")
-                    .to_string();
-                self.debug.phase = DebugPhase::Stopped;
-                self.debug.clear_paused();
-                self.debug.stop_reason = Some(reason);
-                self.debug_pending_pause = false;
-                self.debug.reset_watch_results();
-                if let Some(thread_id) = body.get("threadId").and_then(Value::as_i64) {
-                    self.debug.thread_id = Some(thread_id);
-                }
-                if let Some(thread_id) = self.debug.thread_id {
-                    self.debug_request_stack(thread_id);
-                } else {
-                    self.debug_request_threads();
-                }
-                self.status_message = None;
-            }
-            "continued" => {
-                if self.debug.phase == DebugPhase::Stopped {
-                    self.debug.phase = DebugPhase::Running;
-                    self.debug.clear_paused();
-                    self.debug.reset_watch_results();
-                    self.debug_pending_pause = false;
-                    self.status_message = None;
-                }
-            }
-            "output" => {
-                if let Some(output) = body.get("output").and_then(Value::as_str) {
-                    if !output.is_empty() {
-                        self.debug.push_output(output);
-                    }
-                }
-            }
-            "exited" => {
-                let code = body.get("exitCode").and_then(Value::as_i64);
-                if let Some(code) = code {
-                    self.debug_console_line(format!("Process exited with code {code}"));
-                } else {
-                    self.debug_console_line("Process exited".into());
-                }
-            }
-            "terminated" => {
-                if self.debug.is_active() {
-                    self.debug_console_line("Debug session ended".into());
-                    self.debug_finish(true, Some("Debug session ended".into()));
-                }
-            }
-            "breakpoint" => {
-                if let Some(bp) = body.get("breakpoint") {
-                    let verified = bp.get("verified").and_then(Value::as_bool).unwrap_or(false);
-                    let source = bp
-                        .get("source")
-                        .and_then(|s| s.get("path"))
-                        .and_then(Value::as_str);
-                    let line = bp
-                        .get("line")
-                        .and_then(Value::as_u64)
-                        .map(|line| line.saturating_sub(1) as usize);
-                    if let (Some(path), Some(line)) = (source, line) {
-                        self.debug
-                            .breakpoints
-                            .apply_verified(Path::new(path), &[(line, verified)]);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    // ---- breakpoints / watches / launch.json --------------------------------
-
-    pub(crate) fn debug_toggle_breakpoint(&mut self, cx: &mut Context<Self>) {
-        let Some(open) = self.active_doc() else {
+    pub fn debug_evaluate(&mut self, expression: &str, cx: &mut Context<Self>) {
+        let Some(client) = self.debug.client.clone() else {
+            self.status_message = Some("No active debug session".into());
+            cx.notify();
             return;
         };
-        let Some(path) = open.doc.path.clone() else {
-            self.status_message = Some("Cannot set a breakpoint in an untitled buffer".into());
+        let expr = expression.trim();
+        if expr.is_empty() {
             return;
-        };
-        let line = open.doc.cursor().line;
-        self.debug_toggle_breakpoint_at(&path, line, cx);
-    }
-
-    pub(crate) fn debug_toggle_breakpoint_on_line(&mut self, line: usize, cx: &mut Context<Self>) {
-        let Some(path) = self.active_doc().and_then(|open| open.doc.path.clone()) else {
-            self.status_message = Some("Cannot set a breakpoint in an untitled buffer".into());
-            return;
-        };
-        self.debug_toggle_breakpoint_at(&path, line, cx);
-    }
-
-    pub(crate) fn debug_toggle_breakpoint_at(
-        &mut self,
-        path: &Path,
-        line: usize,
-        _cx: &mut Context<Self>,
-    ) {
-        let added = self.debug.breakpoints.toggle(path, line);
-        self.status_message = Some(if added {
-            format!("Breakpoint added at line {}", line + 1)
+        }
+        let frame_id = if self.debug.is_paused() {
+            self.debug.selected_frame
         } else {
-            format!("Breakpoint removed at line {}", line + 1)
+            None
+        };
+        self.debug.push_output(&format!("> {expr}"));
+        let mut args = json!({
+            "expression": expr,
+            "context": "repl",
         });
-        if self.debug.is_active() {
-            self.debug_send_breakpoints_for_path(path);
+        if let Some(frame_id) = frame_id {
+            args["frameId"] = json!(frame_id);
         }
-    }
-
-    pub(crate) fn debug_toggle_breakpoint_enabled(
-        &mut self,
-        path: &Path,
-        line: usize,
-        _cx: &mut Context<Self>,
-    ) {
-        let path = normalize_debug_path(path);
-        let current = self.debug.breakpoints.state_for(&path, line);
-        let Some(current) = current else {
-            return;
-        };
-        if self.debug.breakpoints.set_enabled(&path, line, !current) {
-            self.status_message = Some(if current {
-                format!("Breakpoint disabled at line {}", line + 1)
-            } else {
-                format!("Breakpoint enabled at line {}", line + 1)
-            });
-            if self.debug.is_active() {
-                self.debug_send_breakpoints_for_path(&path);
-            }
-        }
-    }
-
-    pub(crate) fn debug_remove_breakpoint(
-        &mut self,
-        path: &Path,
-        line: usize,
-        _cx: &mut Context<Self>,
-    ) {
-        let path = normalize_debug_path(path);
-        if self.debug.breakpoints.remove(&path, line) {
-            self.status_message = Some(format!("Breakpoint removed at line {}", line + 1));
-            if self.debug.is_active() {
-                self.debug_send_breakpoints_for_path(&path);
-            }
-        }
-    }
-
-    pub(crate) fn debug_remove_all_breakpoints(&mut self, _cx: &mut Context<Self>) {
-        let paths = self.debug.breakpoints.paths();
-        if paths.is_empty() {
-            return;
-        }
-        self.debug.breakpoints.clear();
-        if self.debug.is_active() {
-            for path in paths {
-                self.debug_send_breakpoints_for_path(&path);
-            }
-        }
-        self.status_message = Some("Removed all breakpoints".into());
-    }
-
-    pub(crate) fn debug_open_config_palette(&mut self) {
-        self.ensure_debug_configs();
-        if let Some(error) = self.debug.configs_error.clone() {
-            self.status_message = Some(error);
-            return;
-        }
-        if self.debug.configs.is_empty() {
-            self.status_message =
-                Some("No launch configurations. Create .vscode/launch.json first.".into());
-            return;
-        }
-        self.sidebar = SidebarView::Debug;
-        self.sidebar_visible = true;
-        self.open_palette(PaletteMode::DebugConfigs);
-    }
-
-    pub(crate) fn debug_prompt_add_watch(&mut self) {
-        self.sidebar = SidebarView::Debug;
-        self.sidebar_visible = true;
-        self.debug.show_watch = true;
-        self.open_input(InputPurpose::DebugWatch, "Add Watch Expression", "");
-    }
-
-    pub(crate) fn debug_add_watch(&mut self, expression: &str, _cx: &mut Context<Self>) {
-        if self.debug.add_watch(expression) {
-            self.status_message = Some(format!("Added watch: {}", expression.trim()));
-            self.sidebar = SidebarView::Debug;
-            self.sidebar_visible = true;
-            self.debug_evaluate_watches();
-        }
-    }
-
-    pub(crate) fn debug_remove_watch(&mut self, index: usize, _cx: &mut Context<Self>) {
-        if self.debug.remove_watch(index) {
-            self.status_message = Some("Removed watch expression".into());
-        }
-    }
-
-    pub(crate) fn debug_open_launch_json(&mut self, cx: &mut Context<Self>) {
-        self.debug_create_launch_json(cx);
-    }
-
-    /// Create `.vscode/launch.json` with a starter configuration when it does
-    /// not exist, then open it in the editor and reload configurations.
-    pub(crate) fn debug_create_launch_json(&mut self, _cx: &mut Context<Self>) {
-        let Some(root) = self.workspace.root.clone() else {
-            self.status_message = Some("Open a folder to configure debugging".into());
-            return;
-        };
-        let path = launch_json_path(&root);
-        if !path.exists() {
-            let debug_type = match self.active_doc().map(|open| open.doc.language) {
-                Some(crate::model::syntax::Language::Go) => "go",
-                Some(crate::model::syntax::Language::Python) => "python",
-                _ => "lldb",
-            };
-            let template = format!(
-                r#"{{
-    // Use IntelliSense to learn about possible attributes.
-    // Set "debugAdapterCommand" or bucode.debugAdapters if your adapter is not on PATH.
-    "version": "0.2.0",
-    "configurations": [
-        {{
-            "name": "Debug Current File",
-            "type": "{debug_type}",
-            "request": "launch",
-            "program": "${{file}}",
-            "args": [],
-            "cwd": "${{workspaceFolder}}",
-            "stopOnEntry": false
-        }}
-    ]
-}}
-"#
-            );
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            if let Err(error) = std::fs::write(&path, template) {
-                self.status_message = Some(format!("Cannot create launch.json: {error}"));
-                return;
-            }
-            self.status_message = Some("Created .vscode/launch.json".into());
-        }
-        self.reload_debug_configs();
-        self.load_file(&path);
-        self.focus = FocusArea::Editor;
-    }
-
-    // ---- Debug Console ------------------------------------------------------
-
-    pub(crate) fn debug_console_line(&mut self, line: String) {
-        self.debug.output.push(line);
-        if self.debug.output.len() > MAX_DEBUG_OUTPUT {
-            let excess = self.debug.output.len() - MAX_DEBUG_OUTPUT;
-            self.debug.output.drain(..excess);
-        }
+        let seq = client.request("evaluate", args);
+        self.debug.pending.insert(seq, DapPending::Evaluate);
+        cx.notify();
     }
 
     pub(crate) fn debug_console_submit(&mut self) {
@@ -1119,31 +1471,26 @@ impl Workbench {
             return;
         }
         self.debug.console_input.clear();
-        self.debug_console_line(format!("> {expression}"));
-        let Some(client) = self.debug_client.clone() else {
-            self.debug_console_line("< debug session is not active >".into());
+        self.debug.push_output(&format!("> {expression}"));
+        let Some(client) = self.debug.client.clone() else {
+            self.debug
+                .push_output("< debug session is not active >");
             return;
         };
-        let frame_id = if self.debug.is_stopped() {
-            self.debug.selected_frame().map(|frame| frame.id)
+        let frame_id = if self.debug.is_paused() {
+            self.debug.selected_frame
         } else {
             None
         };
-        let args = evaluate_arguments(&expression, frame_id, "repl");
-        if client
-            .request(
-                "evaluate",
-                Some(args),
-                DapRequestTag::Evaluate {
-                    expression,
-                    frame_id,
-                    context: "repl".to_string(),
-                },
-            )
-            .is_none()
-        {
-            self.debug_console_line("< debug adapter is closed >".into());
+        let mut args = json!({
+            "expression": expression,
+            "context": "repl",
+        });
+        if let Some(frame_id) = frame_id {
+            args["frameId"] = json!(frame_id);
         }
+        let seq = client.request("evaluate", args);
+        self.debug.pending.insert(seq, DapPending::EvaluateConsole);
     }
 
     pub(crate) fn debug_console_key(
@@ -1189,604 +1536,14 @@ impl Workbench {
         cx.notify();
     }
 
-    pub(crate) fn render_debug_console_body(&mut self, cx: &mut Context<Self>) -> Div {
-        let mut lines = div().id("debug-console-lines").class("debug-console-lines");
-        if self.debug.output.is_empty() {
-            lines = lines.child(
-                div()
-                    .class("panel-empty")
-                    .child("Debug Console output will appear here."),
-            );
-        } else {
-            let skip = self.debug.output.len().saturating_sub(500);
-            for (offset, line) in self.debug.output[skip..].iter().enumerate() {
-                lines = lines.child(
-                    div()
-                        .id(format!("debug-output-{}", skip + offset))
-                        .class("debug-console-line")
-                        .child(line.clone()),
-                );
-            }
-        }
-        let focused = self.focus == FocusArea::DebugConsole;
-        let mut input = span().class("debug-console-input");
-        if self.debug.console_input.is_empty() {
-            input = input.child(span().class("placeholder").child("Evaluate expression"));
-        } else {
-            input = input.child(self.debug.console_input.clone());
-        }
-        if focused {
-            input = input.child(span().class("caret").child(""));
-        }
-        let row_class = if focused {
-            "debug-console-input-row focus"
-        } else {
-            "debug-console-input-row"
-        };
-        let row = div()
-            .id("debug-console-input-row")
-            .class(row_class)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.focus = FocusArea::DebugConsole;
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            )
-            .child(span().class("debug-console-prompt").child(">"))
-            .child(input);
-        div()
-            .id("panel-body")
-            .class("panel-body debug-console")
-            .child(lines)
-            .child(row)
+    pub(crate) fn debug_open_console(&mut self, cx: &mut Context<Self>) {
+        self.panel_visible = true;
+        self.panel_tab = PanelTab::DebugConsole;
+        self.focus = FocusArea::DebugConsole;
+        cx.notify();
     }
+}
 
-    // ---- render: toolbar ----------------------------------------------------
-
-    fn debug_tool_button(
-        id: &'static str,
-        icon: &'static str,
-        title: &'static str,
-        enabled: bool,
-        action: impl Fn(&mut Workbench, &mut Window, &mut Context<Workbench>) + 'static,
-        cx: &mut Context<Workbench>,
-    ) -> Div {
-        let mut button = div()
-            .id(id)
-            .class(if enabled {
-                "debug-tool-btn"
-            } else {
-                "debug-tool-btn disabled"
-            })
-            .title(title)
-            .child(img().src(icon).w(px(16.0)).h(px(16.0)));
-        if enabled {
-            button = button.on_click(cx.listener(move |this, _, window, cx| {
-                cx.stop_propagation();
-                action(this, window, cx);
-                cx.notify();
-            }));
-        }
-        button
-    }
-
-    pub(crate) fn render_debug_toolbar(&mut self, cx: &mut Context<Self>) -> Div {
-        let stopped = self.debug.is_stopped();
-        let running = self.debug.is_running();
-        let mut bar = div()
-            .id("debug-toolbar")
-            .class("debug-toolbar")
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(div().class("debug-drag-handle").child("⋮⋮"));
-        if stopped {
-            bar = bar.child(Self::debug_tool_button(
-                "debug-continue",
-                "assets/icons/debug-continue.svg",
-                "Continue (F5)",
-                true,
-                |this, _, cx| this.debug_continue(cx),
-                cx,
-            ));
-        } else {
-            bar = bar.child(Self::debug_tool_button(
-                "debug-pause",
-                "assets/icons/debug-pause.svg",
-                "Pause (F6)",
-                running,
-                |this, _, cx| this.debug_pause(cx),
-                cx,
-            ));
-        }
-        bar = bar
-            .child(Self::debug_tool_button(
-                "debug-step-over",
-                "assets/icons/debug-step-over.svg",
-                "Step Over (F10)",
-                stopped,
-                |this, _, cx| this.debug_step_over(cx),
-                cx,
-            ))
-            .child(Self::debug_tool_button(
-                "debug-step-into",
-                "assets/icons/debug-step-into.svg",
-                "Step Into (F11)",
-                stopped,
-                |this, _, cx| this.debug_step_into(cx),
-                cx,
-            ))
-            .child(Self::debug_tool_button(
-                "debug-step-out",
-                "assets/icons/debug-step-out.svg",
-                "Step Out (Shift+F11)",
-                stopped,
-                |this, _, cx| this.debug_step_out(cx),
-                cx,
-            ))
-            .child(Self::debug_tool_button(
-                "debug-restart",
-                "assets/icons/debug-restart.svg",
-                "Restart (Ctrl+Shift+F5)",
-                true,
-                |this, _, cx| this.debug_restart(cx),
-                cx,
-            ))
-            .child(Self::debug_tool_button(
-                "debug-stop",
-                "assets/icons/debug-stop.svg",
-                "Stop (Shift+F5)",
-                true,
-                |this, _, cx| this.debug_stop(cx),
-                cx,
-            ));
-        bar
-    }
-
-    // ---- render: Run and Debug side bar ------------------------------------
-
-    fn debug_section_header(
-        id: &'static str,
-        title: &str,
-        expanded: bool,
-        count: Option<usize>,
-        toggle: fn(&mut DebugState),
-        cx: &mut Context<Workbench>,
-    ) -> Div {
-        let chevron = if expanded {
-            "assets/icons/chevron-down.svg"
-        } else {
-            "assets/icons/chevron-right.svg"
-        };
-        let label = match count {
-            Some(count) => format!("{title} {count}"),
-            None => title.to_string(),
-        };
-        div()
-            .id(id)
-            .class("debug-section-header")
-            .on_click(cx.listener(move |this, _, _, cx| {
-                toggle(&mut this.debug);
-                cx.notify();
-            }))
-            .child(div().class("chevron").child(img().src(chevron)))
-            .child(span().class("debug-section-title").child(label))
-    }
-
-    pub(crate) fn render_debug_body(&mut self, cx: &mut Context<Self>) -> Div {
-        if self.workspace.root.is_none() {
-            return div().id("debug-scroll").class("sidebar-body").child(
-                div()
-                    .class("sidebar-empty")
-                    .child("Open a folder to start debugging.")
-                    .child(
-                        div()
-                            .id("debug-open-folder")
-                            .class("btn")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.execute_command("file.open_folder", window, cx);
-                            }))
-                            .child("Open Folder"),
-                    ),
-            );
-        }
-        let config_name = self
-            .debug
-            .selected_config()
-            .map(|config| config.name.clone())
-            .unwrap_or_else(|| "No Configurations".to_string());
-        let config_class = if self.debug.selected_config().is_some() {
-            "debug-config-select"
-        } else {
-            "debug-config-select empty"
-        };
-        let select = div()
-            .id("debug-config-select")
-            .class(config_class)
-            .title("Select Debug Configuration")
-            .on_click(cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                this.debug_open_config_palette();
-                cx.notify();
-            }))
-            .child(span().class("debug-config-name").child(config_name))
-            .child(span().class("debug-config-caret").child("▾"));
-        let gear = div()
-            .id("debug-config-gear")
-            .class("debug-icon-btn")
-            .title("Open launch.json")
-            .on_click(cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                this.debug_open_launch_json(cx);
-                cx.notify();
-            }))
-            .child(
-                img()
-                    .src("assets/icons/settings.svg")
-                    .w(px(15.0))
-                    .h(px(15.0)),
-            );
-        let play_class = if self.debug.configs.is_empty() || self.debug.is_active() {
-            "debug-play-btn disabled"
-        } else {
-            "debug-play-btn"
-        };
-        let play = div()
-            .id("debug-start")
-            .class(play_class)
-            .title("Start Debugging (F5)")
-            .on_click(cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                this.debug_start(cx);
-                cx.notify();
-            }))
-            .child(
-                img()
-                    .src("assets/icons/debug-continue.svg")
-                    .w(px(15.0))
-                    .h(px(15.0)),
-            );
-        let mut body = div().id("debug-scroll").class("sidebar-body debug-sidebar");
-        body = body.child(
-            div()
-                .class("debug-config-row")
-                .child(select)
-                .child(gear)
-                .child(play),
-        );
-        if let Some(error) = self.debug.configs_error.clone() {
-            body = body.child(div().class("debug-error").child(error));
-        }
-        if self.debug.configs.is_empty() && self.debug.configs_error.is_none() {
-            let mut hint = div().class("debug-hint");
-            hint = hint.child("To customize Run and Debug ");
-            hint = hint.child(
-                div()
-                    .id("debug-create-launch")
-                    .class("debug-link")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.debug_create_launch_json(cx);
-                        cx.notify();
-                    }))
-                    .child("create a launch.json file."),
-            );
-            if self.debug.is_active() {
-                hint = hint.child(
-                    div()
-                        .class("debug-hint-sub")
-                        .child(self.debug.status_text()),
-                );
-            }
-            body = body.child(hint);
-        }
-        body = body.child(self.render_debug_breakpoints(cx));
-        if self.debug.is_active() || !self.debug.frames.is_empty() {
-            body = body.child(self.render_debug_call_stack(cx));
-            body = body.child(self.render_debug_variables(cx));
-        }
-        body = body.child(self.render_debug_watch(cx));
-        body
-    }
-
-    fn render_debug_breakpoints(&mut self, cx: &mut Context<Self>) -> Div {
-        let mut section = div()
-            .class("debug-section")
-            .child(Self::debug_section_header(
-                "debug-breakpoints-header",
-                "Breakpoints",
-                self.debug.show_breakpoints,
-                Some(self.debug.breakpoints.len()),
-                toggle_breakpoints_section,
-                cx,
-            ));
-        if !self.debug.show_breakpoints {
-            return section;
-        }
-        let breakpoints = self.debug.breakpoints.all();
-        if breakpoints.is_empty() {
-            return section.child(
-                div()
-                    .class("debug-empty")
-                    .child("No breakpoints. Press F9 or click the gutter to add one."),
-            );
-        }
-        let session_live = self.debug.is_active();
-        for (i, bp) in breakpoints.into_iter().enumerate() {
-            let file_name = bp
-                .path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| bp.path.display().to_string());
-            let rel = self.rel_path(&bp.path);
-            let line = bp.line;
-            let path_row = bp.path.clone();
-            let path_toggle = bp.path.clone();
-            let path_remove = bp.path.clone();
-            let check_class = if bp.enabled {
-                "debug-checkbox checked"
-            } else {
-                "debug-checkbox"
-            };
-            let dot_class = if !bp.enabled {
-                "breakpoint-dot muted"
-            } else if session_live && !bp.verified {
-                "breakpoint-dot unverified"
-            } else {
-                "breakpoint-dot"
-            };
-            let check_mark = if bp.enabled { "✓" } else { "" };
-            let row = div()
-                .id(format!("bp-row-{i}"))
-                .class("debug-bp-row")
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.load_file(&path_row);
-                    if let Some(open) = this.active_doc_mut() {
-                        let line = line.min(open.doc.line_count().saturating_sub(1));
-                        open.doc.set_cursor(Position::new(line, 0), false);
-                    }
-                    this.ensure_cursor_visible();
-                    this.focus = FocusArea::Editor;
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .id(format!("bp-toggle-{i}"))
-                        .class(check_class)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.debug_toggle_breakpoint_enabled(&path_toggle, line, cx);
-                            cx.notify();
-                        }))
-                        .child(check_mark),
-                )
-                .child(
-                    div()
-                        .class("debug-bp-body")
-                        .child(
-                            div()
-                                .class("debug-bp-top")
-                                .child(div().class(dot_class))
-                                .child(span().class("debug-bp-file").child(file_name))
-                                .child(
-                                    span()
-                                        .class("debug-bp-line")
-                                        .child(format!("Line {}", line + 1)),
-                                ),
-                        )
-                        .child(div().class("debug-bp-path").child(rel)),
-                )
-                .child(
-                    div()
-                        .id(format!("bp-remove-{i}"))
-                        .class("debug-row-action")
-                        .title("Remove Breakpoint")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.debug_remove_breakpoint(&path_remove, line, cx);
-                            cx.notify();
-                        }))
-                        .child("×"),
-                );
-            section = section.child(row);
-        }
-        section
-    }
-
-    fn render_debug_call_stack(&mut self, cx: &mut Context<Self>) -> Div {
-        let mut section = div()
-            .class("debug-section")
-            .child(Self::debug_section_header(
-                "debug-call-stack-header",
-                "Call Stack",
-                self.debug.show_call_stack,
-                Some(self.debug.frames.len()),
-                toggle_call_stack_section,
-                cx,
-            ));
-        if !self.debug.show_call_stack {
-            return section;
-        }
-        if !self.debug.is_stopped() {
-            let threads = self.debug.threads.clone();
-            if threads.is_empty() {
-                return section.child(div().class("debug-empty").child(
-                    if self.debug.phase == DebugPhase::Starting {
-                        "Starting debug adapter…"
-                    } else {
-                        "Running…"
-                    },
-                ));
-            }
-            for (i, thread) in threads.into_iter().enumerate() {
-                section = section.child(
-                    div()
-                        .id(format!("debug-thread-{i}"))
-                        .class("debug-thread-row")
-                        .child(span().class("debug-thread-icon").child("▸"))
-                        .child(thread.name),
-                );
-            }
-            return section;
-        }
-        if self.debug.frames.is_empty() {
-            return section.child(div().class("debug-empty").child("Not paused."));
-        }
-        let frames = self.debug.frames.clone();
-        let selected = self.debug.selected_frame;
-        for (i, frame) in frames.into_iter().enumerate() {
-            let location = match &frame.source {
-                Some(path) => format!("{}:{}", self.rel_path(path), frame.line + 1),
-                None => format!("line {}", frame.line + 1),
-            };
-            let class = if i == selected {
-                "debug-frame selected"
-            } else {
-                "debug-frame"
-            };
-            section = section.child(
-                div()
-                    .id(format!("debug-frame-{i}"))
-                    .class(class)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.debug_select_frame(i, cx);
-                        cx.notify();
-                    }))
-                    .child(div().class("debug-frame-name").child(frame.name))
-                    .child(div().class("debug-frame-location").child(location)),
-            );
-        }
-        section
-    }
-
-    fn render_debug_variables(&mut self, cx: &mut Context<Self>) -> Div {
-        let mut section = div()
-            .class("debug-section")
-            .child(Self::debug_section_header(
-                "debug-variables-header",
-                "Variables",
-                self.debug.show_variables,
-                None,
-                toggle_variables_section,
-                cx,
-            ));
-        if !self.debug.show_variables {
-            return section;
-        }
-        if !self.debug.is_stopped() {
-            return section.child(div().class("debug-empty").child("Not paused."));
-        }
-        if self.debug.scopes.is_empty() {
-            return section.child(div().class("debug-empty").child("No variables available."));
-        }
-        let scopes = self.debug.scopes.clone();
-        for (si, scope) in scopes.iter().enumerate() {
-            section = section.child(
-                div()
-                    .id(format!("debug-scope-{si}"))
-                    .class("debug-scope-name")
-                    .child(scope.name.clone()),
-            );
-            if scope.variables.is_empty() {
-                let hint = if scope.variables_reference > 0 {
-                    "Loading…"
-                } else {
-                    "(empty)"
-                };
-                section = section.child(div().class("debug-empty debug-indent").child(hint));
-                continue;
-            }
-            for (vi, variable) in scope.variables.iter().enumerate() {
-                let mut value = span()
-                    .class("debug-var-value")
-                    .child(variable.value.clone());
-                if let Some(type_name) = &variable.type_name {
-                    value = value.child(
-                        span()
-                            .class("debug-var-type")
-                            .child(format!(" {type_name}")),
-                    );
-                }
-                section = section.child(
-                    div()
-                        .id(format!("var-{si}-{vi}"))
-                        .class("debug-var-row")
-                        .child(span().class("debug-var-name").child(variable.name.clone()))
-                        .child(span().class("debug-var-eq").child("="))
-                        .child(value),
-                );
-            }
-        }
-        section
-    }
-
-    fn render_debug_watch(&mut self, cx: &mut Context<Self>) -> Div {
-        let mut section = div().class("debug-section").child(
-            div()
-                .class("debug-section-top")
-                .child(Self::debug_section_header(
-                    "debug-watch-header",
-                    "Watch",
-                    self.debug.show_watch,
-                    Some(self.debug.watch.len()),
-                    toggle_watch_section,
-                    cx,
-                ))
-                .child(
-                    div()
-                        .id("debug-watch-add")
-                        .class("debug-row-action debug-watch-add")
-                        .title("Add Watch Expression")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.debug_prompt_add_watch();
-                            cx.notify();
-                        }))
-                        .child("+"),
-                ),
-        );
-        if !self.debug.show_watch {
-            return section;
-        }
-        if self.debug.watch.is_empty() {
-            return section.child(
-                div()
-                    .class("debug-empty")
-                    .child("Add a watch expression to evaluate it while debugging."),
-            );
-        }
-        let watch = self.debug.watch.clone();
-        let stopped = self.debug.is_stopped();
-        let active = self.debug.is_active();
-        for (i, entry) in watch.into_iter().enumerate() {
-            let (value, value_class) = match &entry.value {
-                Some(value) if entry.error => (value.clone(), "debug-watch-value error"),
-                Some(value) => (value.clone(), "debug-watch-value"),
-                None if stopped => ("not available".to_string(), "debug-watch-value dim"),
-                None if active => ("—".to_string(), "debug-watch-value dim"),
-                None => ("".to_string(), "debug-watch-value dim"),
-            };
-            section = section.child(
-                div()
-                    .id(format!("watch-row-{i}"))
-                    .class("debug-watch-row")
-                    .child(span().class("debug-watch-expr").child(entry.expression))
-                    .child(span().class("debug-watch-eq").child("="))
-                    .child(span().class(value_class).child(value))
-                    .child(
-                        div()
-                            .id(format!("watch-remove-{i}"))
-                            .class("debug-row-action")
-                            .title("Remove Watch Expression")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.debug_remove_watch(i, cx);
-                                cx.notify();
-                            }))
-                            .child("×"),
-                    ),
-            );
-        }
-        section
-    }
+fn active_file_deref(file: &Option<PathBuf>) -> Option<&Path> {
+    file.as_deref()
 }

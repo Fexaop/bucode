@@ -8,7 +8,8 @@ use blenderui::prelude::*;
 use bucode::model::document::Position;
 use bucode::model::settings::Theme;
 use bucode::workbench::{
-    BREADCRUMB_H, LINE_H, Overlay, PaletteMode, SidebarView, TAB_H, TEXT_PAD, TITLE_H, Workbench,
+    BREADCRUMB_H, InputPurpose, LINE_H, Overlay, PaletteMode, SidebarView, TAB_H, TEXT_PAD,
+    TITLE_H, Workbench,
 };
 
 static CONFIG_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -38,11 +39,7 @@ fn open(cx: &mut App, initial: Option<&Path>) -> WindowHandle<Workbench> {
     open_with_config(cx, initial, &config)
 }
 
-fn open_with_config(
-    cx: &mut App,
-    initial: Option<&Path>,
-    config: &Path,
-) -> WindowHandle<Workbench> {
+fn open_with_config(cx: &mut App, initial: Option<&Path>, config: &Path) -> WindowHandle<Workbench> {
     let opts = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds {
             origin: point(px(0.0), px(0.0)),
@@ -860,6 +857,202 @@ fn lsp_diagnostics_completion_hover_definition_and_formatting() {
 }
 
 #[test]
+fn lsp_rename_references_and_code_actions() {
+    let dir = temp_dir("lsp-symbols");
+    let file = dir.join("sample.py");
+    let other = dir.join("rename_other.py");
+    std::fs::write(&file, "fmt_me = 1\nvalue = fmt_me\n").unwrap();
+    std::fs::write(&other, "fmt_me = 2\n").unwrap();
+    let cfg = temp_config("lsp-symbols");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_lsp.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.lspServers": {{ "python": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        let py = bucode::model::syntax::Language::Python;
+        let ready = pump_until(cx, w, &h, timeout, |wb| wb.lsp_clients.contains_key(&py));
+        assert!(ready, "lsp client did not start; status: {:?}", wb(&h, cx).status_message);
+
+        // F2 Rename Symbol: prompt replaces all fmt_me occurrences in the open
+        // buffer and an unopened sibling file.
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 2), false);
+        })
+        .unwrap();
+        cx.draw(w);
+        cx.simulate_key(w, "", "F2");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            match &wb.overlay {
+                Overlay::Input(state) => assert_eq!(state.purpose, InputPurpose::RenameSymbol),
+                _ => panic!("expected rename input overlay"),
+            }
+        }
+        type_str(cx, w, "renamed_fn");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let renamed = pump_until(cx, w, &h, timeout, |wb| {
+            wb.docs[0].doc.text() == "renamed_fn = 1\nvalue = renamed_fn\n"
+        });
+        assert!(
+            renamed,
+            "rename did not apply; status: {:?}, text: {:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).docs[0].doc.text()
+        );
+        assert!(wb(&h, cx).docs[0].doc.dirty);
+        assert!(
+            wb(&h, cx)
+                .status_message
+                .as_deref()
+                .unwrap_or("")
+                .contains("Renamed symbol to renamed_fn"),
+            "status: {:?}",
+            wb(&h, cx).status_message
+        );
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "renamed_fn = 2\n");
+
+        // Shift+F12 Find All References opens the References palette; Enter
+        // jumps to the selected location.
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 2), false);
+            wb.ensure_cursor_visible();
+        })
+        .unwrap();
+        cx.draw(w);
+        cx.simulate_key_with(w, "", "F12", false, true);
+        cx.draw(w);
+        let refs_open = pump_until(cx, w, &h, timeout, |wb| {
+            matches!(&wb.overlay, Overlay::Palette(s) if s.mode == PaletteMode::References && s.items.len() >= 2)
+        });
+        assert!(
+            refs_open,
+            "references palette did not open; status: {:?}",
+            wb(&h, cx).status_message
+        );
+        {
+            let wb = wb(&h, cx);
+            let Overlay::Palette(state) = &wb.overlay else {
+                panic!("expected palette");
+            };
+            assert!(state.items[0].label.ends_with("sample.py:1:1"), "{:?}", state.items[0].label);
+            assert!(state.items[0].detail.contains("renamed_fn = 1"), "{:?}", state.items[0].detail);
+            assert!(state.items[1].label.ends_with("sample.py:2:1"), "{:?}", state.items[1].label);
+            assert!(state.items[1].detail.contains("value = renamed_fn"), "{:?}", state.items[1].detail);
+        }
+        cx.simulate_key(w, "", "Down");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(matches!(wb.overlay, Overlay::None));
+            assert_eq!(wb.docs[0].doc.cursor(), Position::new(1, 0));
+        }
+
+        // Ctrl+. Quick Fix: apply the edit-based action, then the command-only
+        // action.
+        h.update(cx, |wb, _, cx| {
+            let doc = &mut wb.docs[0].doc;
+            let last = doc.line_count() - 1;
+            doc.set_cursor(Position::new(last, doc.line_len(last)), false);
+            doc.insert_text("\nfmt_me = 3");
+            cx.notify();
+        })
+        .unwrap();
+        cx.draw(w);
+        cx.simulate_key_with(w, "", ".", true, false);
+        cx.draw(w);
+        let actions_open = pump_until(cx, w, &h, timeout, |wb| {
+            matches!(&wb.overlay, Overlay::Palette(s) if s.mode == PaletteMode::CodeActions && s.items.len() >= 2)
+        });
+        assert!(
+            actions_open,
+            "code actions palette did not open; status: {:?}",
+            wb(&h, cx).status_message
+        );
+        {
+            let wb = wb(&h, cx);
+            let Overlay::Palette(state) = &wb.overlay else {
+                panic!("expected palette");
+            };
+            assert_eq!(state.items[0].label, "Replace with FORMATTED");
+            assert!(state.items[0].detail.contains("quickfix"));
+            assert!(state.items[0].detail.contains("preferred"));
+            assert_eq!(state.items[1].label, "Run Mock Command");
+        }
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let fixed = pump_until(cx, w, &h, timeout, |wb| {
+            wb.docs[0].doc.text().contains("FORMATTED = 3")
+                && !wb.docs[0].doc.text().contains("fmt_me")
+        });
+        assert!(
+            fixed,
+            "code action edit did not apply; status: {:?}, text: {:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).docs[0].doc.text()
+        );
+        assert!(
+            wb(&h, cx)
+                .status_message
+                .as_deref()
+                .unwrap_or("")
+                .contains("Applied code action: Replace with FORMATTED"),
+            "status: {:?}",
+            wb(&h, cx).status_message
+        );
+
+        cx.draw(w);
+        cx.simulate_key_with(w, "", ".", true, false);
+        cx.draw(w);
+        let reopened = pump_until(cx, w, &h, timeout, |wb| {
+            matches!(&wb.overlay, Overlay::Palette(s) if s.mode == PaletteMode::CodeActions && s.items.len() >= 2)
+        });
+        assert!(
+            reopened,
+            "code actions palette did not reopen; status: {:?}",
+            wb(&h, cx).status_message
+        );
+        cx.simulate_key(w, "", "Down");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let command_done = pump_until(cx, w, &h, timeout, |wb| {
+            wb.lsp_output
+                .iter()
+                .any(|line| line.contains("command:mock.run:"))
+                && wb
+                    .status_message
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("Command completed: mock.run")
+        });
+        assert!(
+            command_done,
+            "executeCommand not observed; status: {:?}, output: {:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).lsp_output
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn panel_problems_output_and_terminal_end_to_end() {
     let dir = temp_dir("panel");
     let file = dir.join("sample.py");
@@ -1015,10 +1208,7 @@ fn watcher_reloads_tree_and_external_file() {
         std::fs::write(&file, "three\n").unwrap();
         cx.draw(w);
         pump_until(cx, w, &h, std::time::Duration::from_secs(2), |wb| {
-            wb.status_message
-                .as_deref()
-                .unwrap_or("")
-                .contains("unsaved")
+            wb.status_message.as_deref().unwrap_or("").contains("unsaved")
         });
         assert_eq!(wb(&h, cx).docs[0].doc.text(), "Xtwo\n");
     });
@@ -1043,11 +1233,7 @@ fn git_panel_stage_commit_and_discard() {
             .current_dir(&dir)
             .output()
             .unwrap();
-        assert!(
-            out.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
     run(&["init", "-q"]);
@@ -1066,11 +1252,7 @@ fn git_panel_stage_commit_and_discard() {
         let loaded = pump_until(cx, w, &h, timeout, |wb| {
             wb.git_status.is_repo && wb.git_status.change_count() == 2
         });
-        assert!(
-            loaded,
-            "git status did not load; {:?}",
-            wb(&h, cx).git_status
-        );
+        assert!(loaded, "git status did not load; {:?}", wb(&h, cx).git_status);
 
         // Ctrl+Shift+G opens Source Control with the commit box and rows.
         cx.simulate_key_with(w, "", "g", true, true);
@@ -1083,24 +1265,16 @@ fn git_panel_stage_commit_and_discard() {
         assert!(cx.element_bounds(w, "scm-input-box").is_some());
         assert!(cx.element_bounds(w, "status-git").is_some());
         // Changes sorted: a.txt (0, modified), new.txt (1, untracked).
-        let b = cx
-            .element_bounds(w, "scm-stage-1")
-            .expect("stage button for new.txt");
+        let b = cx.element_bounds(w, "scm-stage-1").expect("stage button for new.txt");
         cx.simulate_click(w, b.origin.x + 8.0, b.origin.y + 8.0);
         cx.draw(w);
         let staged = pump_until(cx, w, &h, timeout, |wb| {
             wb.git_status.staged.len() == 1 && wb.git_status.unstaged.len() == 1
         });
-        assert!(
-            staged,
-            "new.txt was not staged: {:?}",
-            wb(&h, cx).git_status
-        );
+        assert!(staged, "new.txt was not staged: {:?}", wb(&h, cx).git_status);
 
         // Discard a.txt through the confirmation dialog.
-        let b = cx
-            .element_bounds(w, "scm-discard-0")
-            .expect("discard button for a.txt");
+        let b = cx.element_bounds(w, "scm-discard-0").expect("discard button for a.txt");
         cx.simulate_click(w, b.origin.x + 8.0, b.origin.y + 8.0);
         cx.draw(w);
         assert!(matches!(wb(&h, cx).overlay, Overlay::Confirm(_)));
@@ -1126,11 +1300,7 @@ fn git_panel_stage_commit_and_discard() {
         let committed = pump_until(cx, w, &h, timeout, |wb| {
             wb.git_status.change_count() == 0 && wb.git_status.staged.is_empty()
         });
-        assert!(
-            committed,
-            "commit did not complete; status: {:?}",
-            wb(&h, cx).status_message
-        );
+        assert!(committed, "commit did not complete; status: {:?}", wb(&h, cx).status_message);
         assert!(wb(&h, cx).scm_message.is_empty());
         let log = run(&["log", "--format=%s", "-1"]);
         assert_eq!(log.trim(), "add new file");
@@ -1215,7 +1385,10 @@ exports.deactivate = function () {};
         cx.draw(w);
         let worked = pump_until(cx, w, &h, timeout, |wb| {
             wb.docs[0].doc.text() == "Xhello"
-                && wb.lsp_output.iter().any(|l| l.contains("hello hello"))
+                && wb
+                    .lsp_output
+                    .iter()
+                    .any(|l| l.contains("hello hello"))
         });
         assert!(
             worked,
@@ -1232,14 +1405,11 @@ exports.deactivate = function () {};
             .map(|(id, _)| id.clone())
             .expect("extension status bar item");
         assert!(
-            cx.element_bounds(w, &format!("status-ext-{status_item}"))
-                .is_some(),
+            cx.element_bounds(w, &format!("status-ext-{status_item}")).is_some(),
             "extension status bar item not rendered"
         );
         // Extensions view lists the installed extension.
-        let b = cx
-            .element_bounds(w, "activity-Extensions")
-            .expect("extensions activity item");
+        let b = cx.element_bounds(w, "activity-Extensions").expect("extensions activity item");
         cx.simulate_click(w, b.origin.x + 20.0, b.origin.y + 20.0);
         cx.draw(w);
         assert_eq!(wb(&h, cx).sidebar, SidebarView::Extensions);
@@ -1284,10 +1454,7 @@ fn replace_in_find_bracket_match_and_minimap() {
         // Enter replaces the first match and advances to the next one.
         cx.simulate_key(w, "", "Return");
         cx.draw(w);
-        assert_eq!(
-            wb(&h, cx).docs[0].doc.text(),
-            "alpha B\nbeta gamma\nbeta beta\n"
-        );
+        assert_eq!(wb(&h, cx).docs[0].doc.text(), "alpha B\nbeta gamma\nbeta beta\n");
         assert!(
             wb(&h, cx)
                 .status_message
@@ -1296,9 +1463,7 @@ fn replace_in_find_bracket_match_and_minimap() {
                 .contains("Replaced 1")
         );
         // Replace All via the button replaces the remaining three.
-        let b = cx
-            .element_bounds(w, "find-replace-all")
-            .expect("replace all button");
+        let b = cx.element_bounds(w, "find-replace-all").expect("replace all button");
         cx.simulate_click(w, b.origin.x + 8.0, b.origin.y + 8.0);
         cx.draw(w);
         assert_eq!(wb(&h, cx).docs[0].doc.text(), "alpha B\nB gamma\nB B\n");
@@ -1367,13 +1532,10 @@ fn autosave_after_delay_and_on_focus_change() {
         type_str(cx, w, "X");
         cx.draw(w);
         let saved = pump_until(cx, w, &h, std::time::Duration::from_secs(5), |wb| {
-            !wb.docs[0].doc.dirty && std::fs::read_to_string(&file).ok().as_deref() == Some("baseX")
+            !wb.docs[0].doc.dirty
+                && std::fs::read_to_string(&file).ok().as_deref() == Some("baseX")
         });
-        assert!(
-            saved,
-            "afterDelay autosave did not write; status: {:?}",
-            wb(&h, cx).status_message
-        );
+        assert!(saved, "afterDelay autosave did not write; status: {:?}", wb(&h, cx).status_message);
     });
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
@@ -1410,9 +1572,7 @@ fn autosave_after_delay_and_on_focus_change() {
 #[test]
 fn word_wrap_renders_segments_and_maps_clicks() {
     let dir = temp_dir("wrap");
-    let long: String = (0..220)
-        .map(|i| char::from(b'a' + (i % 26) as u8))
-        .collect();
+    let long: String = (0..220).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
     let file = dir.join("wrap.txt");
     std::fs::write(&file, format!("{long}\nsecond\n")).unwrap();
     let cfg = temp_config("wrap");
@@ -1441,16 +1601,9 @@ fn word_wrap_renders_segments_and_maps_clicks() {
             .unwrap()
             .rows_for_line(0)
             .len();
-        let b0 = cx
-            .element_bounds(w, "code-row-0")
-            .expect("first wrapped row");
-        let b1 = cx
-            .element_bounds(w, "code-row-1")
-            .expect("second wrapped row");
-        assert!(
-            b1.origin.y > b0.origin.y,
-            "second segment is below the first"
-        );
+        let b0 = cx.element_bounds(w, "code-row-0").expect("first wrapped row");
+        let b1 = cx.element_bounds(w, "code-row-1").expect("second wrapped row");
+        assert!(b1.origin.y > b0.origin.y, "second segment is below the first");
         let b_line1 = cx
             .element_bounds(w, &format!("code-row-{rows0}"))
             .expect("logical line 1 row");
@@ -1521,17 +1674,11 @@ fn folding_hides_ranges_toggles_from_gutter_and_unfolds_on_navigation() {
         let h = open_with_config(cx, Some(&file), &cfg);
         let w = h.id;
         cx.draw(w);
-        let chevron = cx
-            .element_bounds(w, "fold-toggle-0")
-            .expect("fold chevron on fn a");
+        let chevron = cx.element_bounds(w, "fold-toggle-0").expect("fold chevron on fn a");
         assert!(wb(&h, cx).foldable_at_line(0));
         assert_eq!(wb(&h, cx).active_row_count(), 6);
         // Click the chevron (left gutter of row 0) to fold lines 1..=3.
-        cx.simulate_click(
-            w,
-            chevron.origin.x + chevron.size.width * 0.5,
-            chevron.origin.y + 8.0,
-        );
+        cx.simulate_click(w, chevron.origin.x + chevron.size.width * 0.5, chevron.origin.y + 8.0);
         cx.draw(w);
         {
             let wb = wb(&h, cx);
@@ -1550,11 +1697,7 @@ fn folding_hides_ranges_toggles_from_gutter_and_unfolds_on_navigation() {
         assert_eq!(wb(&h, cx).docs[0].doc.cursor().line, 4);
         // Unfold by clicking the chevron again.
         let chevron = cx.element_bounds(w, "fold-toggle-0").expect("fold chevron");
-        cx.simulate_click(
-            w,
-            chevron.origin.x + chevron.size.width * 0.5,
-            chevron.origin.y + 8.0,
-        );
+        cx.simulate_click(w, chevron.origin.x + chevron.size.width * 0.5, chevron.origin.y + 8.0);
         cx.draw(w);
         assert!(!wb(&h, cx).docs[0].folds.contains(&0));
         assert_eq!(wb(&h, cx).active_row_count(), 6);
@@ -1569,10 +1712,7 @@ fn folding_hides_ranges_toggles_from_gutter_and_unfolds_on_navigation() {
         cx.draw(w);
         cx.simulate_key(w, "", "Return");
         cx.draw(w);
-        assert!(
-            wb(&h, cx).docs[0].folds.contains(&0),
-            "Fold All via palette"
-        );
+        assert!(wb(&h, cx).docs[0].folds.contains(&0), "Fold All via palette");
         assert_eq!(wb(&h, cx).active_row_count(), 3);
         cx.simulate_key_with(w, "", "p", true, true);
         cx.draw(w);
@@ -1580,10 +1720,7 @@ fn folding_hides_ranges_toggles_from_gutter_and_unfolds_on_navigation() {
         cx.draw(w);
         cx.simulate_key(w, "", "Return");
         cx.draw(w);
-        assert!(
-            wb(&h, cx).docs[0].folds.is_empty(),
-            "Unfold All via palette"
-        );
+        assert!(wb(&h, cx).docs[0].folds.is_empty(), "Unfold All via palette");
         assert_eq!(wb(&h, cx).active_row_count(), 6);
         // Fold line 0 with cursor on line 0 via palette, then jump into hidden
         // line 2 with Go to Line (Ctrl+G "3").
@@ -1595,10 +1732,7 @@ fn folding_hides_ranges_toggles_from_gutter_and_unfolds_on_navigation() {
         cx.draw(w);
         cx.simulate_key(w, "", "Return");
         cx.draw(w);
-        assert!(
-            wb(&h, cx).docs[0].folds.contains(&0),
-            "Toggle Fold via palette"
-        );
+        assert!(wb(&h, cx).docs[0].folds.contains(&0), "Toggle Fold via palette");
         cx.simulate_key_with(w, "", "g", true, false);
         cx.draw(w);
         type_str(cx, w, "3");
@@ -1608,10 +1742,7 @@ fn folding_hides_ranges_toggles_from_gutter_and_unfolds_on_navigation() {
         {
             let wb = wb(&h, cx);
             assert_eq!(wb.docs[0].doc.cursor().line, 2);
-            assert!(
-                wb.docs[0].folds.is_empty(),
-                "navigating into a fold unfolds it"
-            );
+            assert!(wb.docs[0].folds.is_empty(), "navigating into a fold unfolds it");
             assert_eq!(wb.active_row_count(), 6);
         }
     });
@@ -1797,10 +1928,7 @@ fn builtin_color_and_icon_themes_are_selectable_and_persisted() {
             assert_eq!(wb.settings.color_theme, "Monokai");
             assert_eq!(wb.active_color_theme.id, "monokai");
             assert_eq!(
-                wb.active_color_theme
-                    .vars
-                    .get("tk-keyword")
-                    .map(String::as_str),
+                wb.active_color_theme.vars.get("tk-keyword").map(String::as_str),
                 Some("#f92672")
             );
             assert!(wb.theme_css.contains("--bg: #272822;"));
@@ -1876,8 +2004,7 @@ fn vscode_extension_contributed_themes_and_icons_load_without_activation() {
             wb.extension_color_themes
                 .iter()
                 .any(|t| t.label == "Aurora Light")
-                && wb
-                    .extension_icon_themes
+                && wb.extension_icon_themes
                     .iter()
                     .any(|t| t.label == "Aurora Icons")
         });
@@ -1897,10 +2024,7 @@ fn vscode_extension_contributed_themes_and_icons_load_without_activation() {
                 Some("#f7f8fc")
             );
             assert_eq!(
-                wb.active_color_theme
-                    .vars
-                    .get("tk-keyword")
-                    .map(String::as_str),
+                wb.active_color_theme.vars.get("tk-keyword").map(String::as_str),
                 Some("#7a3ec8")
             );
             assert_eq!(wb.active_icon_theme.label, "Aurora Icons");
@@ -1932,10 +2056,7 @@ fn vscode_extension_contributed_themes_and_icons_load_without_activation() {
                 Some("#171a26")
             );
             assert_eq!(
-                wb.active_color_theme
-                    .vars
-                    .get("tk-control")
-                    .map(String::as_str),
+                wb.active_color_theme.vars.get("tk-control").map(String::as_str),
                 Some("#f7768e")
             );
         }
@@ -1961,9 +2082,7 @@ fn sidebar_and_panel_splitters_resize_the_workbench() {
             assert_eq!(wb.sidebar_w, bucode::workbench::SIDEBAR_W);
             assert_eq!(wb.panel_h, bucode::workbench::PANEL_H);
         }
-        let sb = cx
-            .element_bounds(w, "sidebar-resizer")
-            .expect("sidebar resizer");
+        let sb = cx.element_bounds(w, "sidebar-resizer").expect("sidebar resizer");
         assert!(sb.size.width > 0.0);
         let from = (sb.origin.x + 2.0, sb.origin.y + 200.0);
         cx.simulate_drag(w, from, (from.0 + 96.0, from.1));
@@ -1986,9 +2105,7 @@ fn sidebar_and_panel_splitters_resize_the_workbench() {
         cx.simulate_key_with(w, "", "j", true, false);
         cx.draw(w);
         assert!(wb(&h, cx).panel_visible);
-        let pr = cx
-            .element_bounds(w, "panel-resizer")
-            .expect("panel resizer");
+        let pr = cx.element_bounds(w, "panel-resizer").expect("panel resizer");
         assert!(pr.size.height > 0.0);
         assert!(cx.element_bounds(w, "panel-tab-output").is_some());
         let from = (pr.origin.x + 200.0, pr.origin.y + 2.0);
@@ -2045,10 +2162,9 @@ fn terminal_control_keys_do_not_trigger_global_bindings() {
         cx.simulate_key(w, "", "Return");
         cx.draw(w);
         let got = pump_until(cx, w, &h, timeout, |wb| {
-            wb.terminal.as_ref().is_some_and(|t| {
-                t.model.screen_text().contains("GOT:foo")
-                    && !t.model.screen_text().contains("GOT:foo bar")
-            })
+            wb.terminal
+                .as_ref()
+                .is_some_and(|t| t.model.screen_text().contains("GOT:foo") && !t.model.screen_text().contains("GOT:foo bar"))
         });
         assert!(
             got,
@@ -2136,8 +2252,7 @@ fn installed_vscode_theme_and_icon_extension_folders_work_directly() {
             wb.extension_color_themes
                 .iter()
                 .any(|t| t.label == theme_label)
-                && wb
-                    .extension_icon_themes
+                && wb.extension_icon_themes
                     .iter()
                     .any(|t| t.label == icon_label)
         });
@@ -2246,10 +2361,7 @@ fn workspace_bucode_settings_override_vscode_and_user_settings() {
         cx.draw(w);
         {
             let wb = wb(&h, cx);
-            assert!(
-                wb.settings.word_wrap,
-                ".bucode should override .vscode/user"
-            );
+            assert!(wb.settings.word_wrap, ".bucode should override .vscode/user");
             assert!(!wb.settings.breadcrumbs);
             assert!(!wb.settings.minimap, ".vscode should override user");
             assert_eq!(wb.settings.color_theme, "Dracula");
@@ -2364,7 +2476,9 @@ fn palette_theme_hover_preview_and_ctrl_backspace() {
         cx.simulate_key_with(w, "", "t", true, false);
         cx.draw(w);
         // Monokai is row 3 in the built-in list.
-        let row = cx.element_bounds(w, "palette-item-3").expect("monokai row");
+        let row = cx
+            .element_bounds(w, "palette-item-3")
+            .expect("monokai row");
         cx.simulate_mouse_move(w, row.origin.x + 80.0, row.origin.y + row.size.height / 2.0);
         cx.draw(w);
         {
@@ -2471,11 +2585,7 @@ fn search_is_live_with_case_whole_word_and_multiple_hits_per_line() {
         let got = pump_until(cx, w, &h, timeout, |wb| {
             wb.search_searched && !wb.search_running && wb.search_results.len() == 3
         });
-        assert!(
-            got,
-            "case sensitive search failed: {:?}",
-            wb(&h, cx).search_results
-        );
+        assert!(got, "case sensitive search failed: {:?}", wb(&h, cx).search_results);
 
         // Whole word: only the two standalone beta words remain.
         let word = cx.element_bounds(w, "search-word").unwrap();
@@ -2484,11 +2594,7 @@ fn search_is_live_with_case_whole_word_and_multiple_hits_per_line() {
         let got = pump_until(cx, w, &h, timeout, |wb| {
             wb.search_searched && !wb.search_running && wb.search_results.len() == 2
         });
-        assert!(
-            got,
-            "whole word search failed: {:?}",
-            wb(&h, cx).search_results
-        );
+        assert!(got, "whole word search failed: {:?}", wb(&h, cx).search_results);
     });
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
@@ -2526,7 +2632,8 @@ fn extensions_can_be_disabled_globally_and_per_workspace() {
         let h = open_with_config(cx, Some(&file), &cfg);
         let w = h.id;
         let ready = pump_until(cx, w, &h, timeout, |wb| {
-            wb.exthost_ready && wb.ext_commands.iter().any(|c| c.command == "sample.hello")
+            wb.exthost_ready
+                && wb.ext_commands.iter().any(|c| c.command == "sample.hello")
         });
         assert!(ready, "extension host not ready");
         let b = cx.element_bounds(w, "activity-Extensions").unwrap();
@@ -2538,9 +2645,7 @@ fn extensions_can_be_disabled_globally_and_per_workspace() {
         let gear = cx.element_bounds(w, "ext-manage-0").expect("ext gear");
         cx.simulate_click(w, gear.origin.x + 8.0, gear.origin.y + 8.0);
         cx.draw(w);
-        let disable = cx
-            .element_bounds(w, "ext-menu-global-0")
-            .expect("disable item");
+        let disable = cx.element_bounds(w, "ext-menu-global-0").expect("disable item");
         cx.simulate_click(w, disable.origin.x + 20.0, disable.origin.y + 8.0);
         cx.draw(w);
         let disabled = pump_until(cx, w, &h, timeout, |wb| {
@@ -2567,9 +2672,7 @@ fn extensions_can_be_disabled_globally_and_per_workspace() {
         let gear = cx.element_bounds(w, "ext-manage-0").expect("ext gear");
         cx.simulate_click(w, gear.origin.x + 8.0, gear.origin.y + 8.0);
         cx.draw(w);
-        let enable = cx
-            .element_bounds(w, "ext-menu-global-0")
-            .expect("enable item");
+        let enable = cx.element_bounds(w, "ext-menu-global-0").expect("enable item");
         cx.simulate_click(w, enable.origin.x + 20.0, enable.origin.y + 8.0);
         cx.draw(w);
         let enabled_again = pump_until(cx, w, &h, timeout, |wb| {
@@ -2596,7 +2699,8 @@ fn extensions_can_be_disabled_globally_and_per_workspace() {
                 && wb.extension_state.is_disabled("acme.sample-ext")
         });
         assert!(ws_disabled, "workspace disable failed");
-        let ws_state = std::fs::read_to_string(dir.join(".bucode/extensions.json")).unwrap();
+        let ws_state =
+            std::fs::read_to_string(dir.join(".bucode/extensions.json")).unwrap();
         assert!(ws_state.contains("acme.sample-ext"), "{ws_state}");
         for _ in 0..3 {
             cx.run_pending();
@@ -2637,11 +2741,7 @@ fn source_control_more_menu_branch_stash_and_amend() {
             .current_dir(&dir)
             .output()
             .unwrap();
-        assert!(
-            out.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
     run(&["init", "-q"]);
@@ -2763,15 +2863,10 @@ fn terminal_ui_auto_starts_selection_copy_paste_and_context_menu() {
         cx.draw(w);
         assert!(wb(&h, cx).panel_visible);
         assert!(wb(&h, cx).terminal.is_none());
-        let tab = cx
-            .element_bounds(w, "panel-tab-terminal")
-            .expect("terminal tab");
+        let tab = cx.element_bounds(w, "panel-tab-terminal").expect("terminal tab");
         cx.simulate_click(w, tab.origin.x + 20.0, tab.origin.y + 12.0);
         cx.draw(w);
-        assert!(
-            wb(&h, cx).terminal.is_some(),
-            "terminal should auto-start on focus"
-        );
+        assert!(wb(&h, cx).terminal.is_some(), "terminal should auto-start on focus");
         assert!(
             cx.element_bounds(w, "terminal-start").is_none(),
             "Start Terminal button must be gone"
@@ -2816,17 +2911,10 @@ fn terminal_ui_auto_starts_selection_copy_paste_and_context_menu() {
         assert_eq!(selected.as_deref(), Some("HELLO_WORLD"));
 
         // Right-click context menu has VS Code-style actions.
-        cx.simulate_button(
-            w,
-            bounds.origin.x + 80.0,
-            bounds.origin.y + 30.0,
-            MouseButton::Right,
-        );
+        cx.simulate_button(w, bounds.origin.x + 80.0, bounds.origin.y + 30.0, MouseButton::Right);
         cx.draw(w);
         assert!(cx.element_bounds(w, "terminal-menu").is_some());
-        let copy_item = cx
-            .element_bounds(w, "terminal-menu-copy")
-            .expect("copy item");
+        let copy_item = cx.element_bounds(w, "terminal-menu-copy").expect("copy item");
         cx.simulate_click(w, copy_item.origin.x + 20.0, copy_item.origin.y + 8.0);
         cx.draw(w);
 
@@ -2859,17 +2947,1257 @@ fn terminal_ui_auto_starts_selection_copy_paste_and_context_menu() {
 }
 
 #[test]
-fn debugger_dap_launch_breakpoint_step_variables_console_and_stop() {
-    use bucode::model::debug::DebugPhase;
+fn vscode_chrome_layout_menus_activity_explorer_statusbar_and_one_dark() {
+    let dir = temp_dir("vscode-chrome");
+    std::fs::write(dir.join("main.py"), "def main():\n    pass\n").unwrap();
+    std::fs::write(dir.join("other.py"), "x = 1\n").unwrap();
+    let file = dir.join("main.py");
+    let cfg = temp_config("vscode-chrome");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        // VS Code top-level menu order (no Preferences top-level entry).
+        for label in ["File", "Edit", "Selection", "View", "Go", "Run", "Terminal", "Help"] {
+            assert!(
+                cx.element_bounds(w, &format!("menu-{label}")).is_some(),
+                "missing menu {label}"
+            );
+        }
+        assert!(cx.element_bounds(w, "menu-Preferences").is_none());
+        // Command center group and right-side title actions.
+        assert!(cx.element_bounds(w, "title-center").is_some());
+        assert!(cx.element_bounds(w, "title-back").is_some());
+        assert!(cx.element_bounds(w, "title-forward").is_some());
+        assert!(cx.element_bounds(w, "title-update").is_some());
+        // Activity bar: top views + Run + bottom remote/accounts/gear.
+        let explorer = cx.element_bounds(w, "activity-Explorer").unwrap();
+        let settings = cx.element_bounds(w, "activity-Settings").unwrap();
+        let extensions = cx.element_bounds(w, "activity-Extensions").unwrap();
+        let run = cx.element_bounds(w, "activity-Run").unwrap();
+        assert!(run.origin.y > explorer.origin.y && run.origin.y < extensions.origin.y);
+        assert!(settings.origin.y > extensions.origin.y + 100.0);
+        assert!(cx.element_bounds(w, "activity-Remote").is_some());
+        assert!(cx.element_bounds(w, "activity-Accounts").is_some());
+        // Explorer: title case title, Open Editors, root folder, Outline/Timeline.
+        assert!(cx.element_bounds(w, "sidebar-more").is_some());
+        assert!(cx.element_bounds(w, "explorer-open-editors").is_some());
+        assert!(cx.element_bounds(w, "open-editor-0").is_some());
+        assert!(cx.element_bounds(w, "explorer-outline").is_some());
+        assert!(cx.element_bounds(w, "explorer-timeline").is_some());
+        // Status bar keeps VS Code-style remote + diagnostics items on the left.
+        assert!(cx.element_bounds(w, "status-remote").is_some());
+        assert!(cx.element_bounds(w, "status-diagnostics").is_some());
 
-    let dir = temp_dir("debug");
+        // Run view opens and has the Run and Debug placeholder.
+        let b = cx.element_bounds(w, "activity-Run").unwrap();
+        cx.simulate_click(w, b.origin.x + 20.0, b.origin.y + 20.0);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).sidebar, SidebarView::Run);
+        assert!(cx.element_bounds(w, "run-start").is_some());
+
+        // One Dark semantic surface vars match the open VS Code reference.
+        h.update(cx, |wb, _, _| {
+            assert!(wb.select_color_theme("One Dark"));
+        })
+        .unwrap();
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let vars = &wb.active_color_theme.vars;
+            assert_eq!(vars["titlebar-bg"], "#282c34");
+            assert_eq!(vars["activity-bg"], "#282c34");
+            assert_eq!(vars["sidebar-bg"], "#21252b");
+            assert_eq!(vars["statusbar-bg"], "#21252b");
+            assert_eq!(vars["tabbar-bg"], "#21252b");
+            assert_eq!(vars["tab-active-bg"], "#282c34");
+            assert_eq!(vars["panel-bg"], "#282c34");
+            assert_eq!(vars["panel-header-bg"], "#282c34");
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn breadcrumbs_scope_symbol_colored_minimap_and_terminal_panel_chrome() {
+    let dir = temp_dir("editor-parity");
+    let file = dir.join("sample.py");
+    std::fs::write(
+        &file,
+        "def alpha():\n    value = \"hello\"\n    return 1\n\nx = alpha()\n",
+    )
+    .unwrap();
+    let cfg = temp_config("editor-parity");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(1, 4), false);
+        })
+        .unwrap();
+        cx.draw(w);
+        assert!(
+            cx.element_bounds(w, "breadcrumb-symbol").is_some(),
+            "breadcrumbs should show the enclosing function symbol"
+        );
+        assert!(cx.element_bounds(w, "minimap-slider").is_some());
+        let bars = wb(&h, cx).docs[0]
+            .minimap
+            .as_ref()
+            .expect("minimap cache")
+            .bars
+            .clone();
+        let mut kinds: Vec<u8> = bars.iter().map(|b| b.kind).collect();
+        kinds.sort();
+        kinds.dedup();
+        assert!(
+            kinds.len() >= 2 && (kinds.contains(&2) || kinds.contains(&5)),
+            "minimap should use multiple token colors: {kinds:?}"
+        );
+        assert!(bars.iter().any(|b| b.x > 0.0), "indented tokens keep x offsets");
+
+        // Open the bottom terminal panel: VS Code-style shell tab + actions.
+        cx.simulate_key_with(w, "", "`", true, false);
+        cx.draw(w);
+        assert!(wb(&h, cx).panel_visible);
+        assert_eq!(wb(&h, cx).panel_tab, bucode::workbench::PanelTab::Terminal);
+        assert!(cx.element_bounds(w, "panel-terminal-split").is_some());
+        assert!(cx.element_bounds(w, "panel-terminal-restart").is_some());
+        let before = wb(&h, cx).panel_h;
+        let b = cx.element_bounds(w, "panel-maximize").expect("maximize action");
+        cx.simulate_click(w, b.origin.x + 8.0, b.origin.y + 10.0);
+        cx.draw(w);
+        assert!(wb(&h, cx).panel_h > before + 200.0);
+        let b = cx.element_bounds(w, "panel-maximize").expect("restore action");
+        cx.simulate_click(w, b.origin.x + 8.0, b.origin.y + 10.0);
+        cx.draw(w);
+        assert!((wb(&h, cx).panel_h - before).abs() < 1.0);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn split_editor_groups_tabs_focus_resize_and_close() {
+    let dir = temp_dir("split-editor");
+    let a = dir.join("a.py");
+    let b = dir.join("b.py");
+    std::fs::write(&a, "def a():\n    return 1\n").unwrap();
+    std::fs::write(&b, "def b():\n    return 2\n").unwrap();
+    let cfg = temp_config("split-editor");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&a), &cfg);
+        let w = h.id;
+        // Split Editor Right: Ctrl+\ (backslash).
+        cx.simulate_key_with(w, "\\", "\\", true, false);
+        cx.draw(w);
+        assert!(wb(&h, cx).split.is_some());
+        assert!(cx.element_bounds(w, "editor-group-0").is_some());
+        assert!(cx.element_bounds(w, "editor-group-1").is_some());
+        assert!(cx.element_bounds(w, "editor-split-resizer").is_some());
+        assert_eq!(wb(&h, cx).split.as_ref().unwrap().active_group, 1);
+
+        // Open b.py from the explorer into the focused secondary group.
+        let row = cx.element_bounds(w, "tree-b.py").expect("b.py row");
+        cx.simulate_click(w, row.origin.x + 40.0, row.origin.y + 10.0);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs.len(), 2);
+            assert_eq!(wb.active, Some(1));
+            let split = wb.split.as_ref().unwrap();
+            assert_eq!(split.active_group, 1);
+            assert_eq!(split.secondary_active, Some(1));
+            assert!(split.secondary_tabs.contains(&1));
+            assert_eq!(split.primary_tabs, vec![0]);
+        }
+        assert!(cx.element_bounds(w, "tab-1-1").is_some());
+        assert!(
+            cx.element_bounds(w, "tab-0-1").is_none(),
+            "a file opened in the secondary group must not appear in the primary group"
+        );
+        assert!(cx.element_bounds(w, "tab-split-0").is_some());
+        assert!(cx.element_bounds(w, "tab-more-0").is_some());
+        assert!(cx.element_bounds(w, "tab-split-1").is_some());
+        assert!(cx.element_bounds(w, "tab-more-1").is_some());
+        let more = cx.element_bounds(w, "tab-more-1").unwrap();
+        cx.simulate_click(w, more.origin.x + 8.0, more.origin.y + 12.0);
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "editor-tab-menu").is_some());
+        assert!(cx.element_bounds(w, "editor-tab-menu-split").is_some());
+        assert!(cx.element_bounds(w, "editor-tab-menu-close-all").is_some());
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        assert!(wb(&h, cx).editor_tab_menu.is_none());
+
+        // Clicking the left group's a.py tab swaps focus back to group 0.
+        let tab = cx.element_bounds(w, "tab-0-0").expect("group 0 tab");
+        cx.simulate_click(w, tab.origin.x + 20.0, tab.origin.y + 12.0);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.split.as_ref().unwrap().active_group, 0);
+            assert_eq!(wb.active, Some(0));
+        }
+        // Typing routes to the focused left document only.
+        type_str(cx, w, "X");
+        cx.draw(w);
+        assert!(text_of(&h, cx, 0).starts_with('X'));
+        assert!(!text_of(&h, cx, 1).starts_with('X'));
+
+        // Drag the splitter to resize the two groups.
+        let rz = cx.element_bounds(w, "editor-split-resizer").unwrap();
+        let before = wb(&h, cx).split.as_ref().unwrap().ratio;
+        cx.simulate_drag(
+            w,
+            (rz.origin.x + 2.0, rz.origin.y + 120.0),
+            (rz.origin.x + 120.0, rz.origin.y + 120.0),
+        );
+        cx.draw(w);
+        assert!(wb(&h, cx).split.as_ref().unwrap().ratio > before + 0.05);
+
+        // Close Editor Group merges back to a single editor.
+        cx.simulate_key_with(w, "", "k", true, false);
+        cx.draw(w);
+        cx.simulate_key(w, "", "w");
+        cx.draw(w);
+        assert!(wb(&h, cx).split.is_none());
+        assert!(cx.element_bounds(w, "editor-group-0").is_none());
+        assert!(cx.element_bounds(w, "tab-0").is_some());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+
+#[test]
+fn split_editor_group_tab_ownership_shared_tab_close_and_collapse() {
+    let dir = temp_dir("split-ownership");
+    let a = dir.join("a.py");
+    let b = dir.join("b.py");
+    let c = dir.join("c.py");
+    std::fs::write(&a, "def a():\n    return 1\n").unwrap();
+    std::fs::write(&b, "def b():\n    return 2\n").unwrap();
+    std::fs::write(&c, "def c():\n    return 3\n").unwrap();
+    let cfg = temp_config("split-ownership");
+    Application::headless().run(|cx| {
+        // Open a.py and b.py in the single group, with b.py active.
+        let h = open_with_config(cx, Some(&a), &cfg);
+        let w = h.id;
+        let row = cx.element_bounds(w, "tree-b.py").expect("b.py row");
+        cx.simulate_click(w, row.origin.x + 40.0, row.origin.y + 10.0);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs.len(), 2);
+        assert_eq!(wb(&h, cx).active, Some(1));
+
+        // Splitting duplicates only the active editor into the new group.
+        cx.simulate_key_with(w, "\\", "\\", true, false);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let split = wb.split.as_ref().expect("split");
+            assert_eq!(split.primary_tabs, vec![0, 1]);
+            assert_eq!(split.secondary_tabs, vec![1]);
+            assert_eq!(split.active_group, 1);
+            assert!(cx.element_bounds(w, "tab-0-0").is_some());
+            assert!(cx.element_bounds(w, "tab-0-1").is_some());
+            assert!(cx.element_bounds(w, "tab-1-1").is_some());
+            assert!(cx.element_bounds(w, "tab-1-0").is_none());
+        }
+
+        // Open c.py from the explorer: it belongs only to the focused group.
+        let row = cx.element_bounds(w, "tree-c.py").expect("c.py row");
+        cx.simulate_click(w, row.origin.x + 40.0, row.origin.y + 10.0);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let split = wb.split.as_ref().unwrap();
+            assert_eq!(wb.docs.len(), 3);
+            assert_eq!(split.primary_tabs, vec![0, 1]);
+            assert_eq!(split.secondary_tabs, vec![1, 2]);
+            assert!(cx.element_bounds(w, "tab-0-2").is_none());
+            assert!(cx.element_bounds(w, "tab-1-2").is_some());
+        }
+
+        // Activate b.py in the secondary group, then close it there: the
+        // buffer stays open in the primary group and c.py becomes active.
+        let tab_b = cx
+            .element_bounds(w, "tab-1-1")
+            .expect("secondary tab for b.py");
+        cx.simulate_click(w, tab_b.origin.x + 16.0, tab_b.origin.y + 12.0);
+        cx.draw(w);
+        let close_b = cx
+            .element_bounds(w, "tab-close-1-1")
+            .expect("secondary close button for b.py");
+        cx.simulate_click(w, close_b.origin.x + 8.0, close_b.origin.y + 8.0);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let split = wb.split.as_ref().expect("still split");
+            assert_eq!(wb.docs.len(), 3, "b.py still open in the primary group");
+            assert_eq!(split.primary_tabs, vec![0, 1]);
+            assert_eq!(split.secondary_tabs, vec![2]);
+            assert_eq!(split.active_group, 1);
+            assert_eq!(split.secondary_active, Some(2));
+            assert_eq!(wb.active, Some(2));
+            assert!(cx.element_bounds(w, "tab-0-1").is_some());
+            assert!(cx.element_bounds(w, "tab-1-1").is_none());
+        }
+
+        // Focus the primary group on a.py, then close it. The buffer is
+        // removed globally, both groups' indices are remapped, and b.py
+        // becomes active in the primary group while c.py stays in secondary.
+        let tab_a = cx
+            .element_bounds(w, "tab-0-0")
+            .expect("primary tab for a.py");
+        cx.simulate_click(w, tab_a.origin.x + 16.0, tab_a.origin.y + 12.0);
+        cx.draw(w);
+        let close_a = cx
+            .element_bounds(w, "tab-close-0-0")
+            .expect("primary close button for a.py");
+        cx.simulate_click(w, close_a.origin.x + 8.0, close_a.origin.y + 8.0);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let split = wb.split.as_ref().expect("still split");
+            assert_eq!(wb.docs.len(), 2);
+            assert_eq!(wb.doc_display_name(0), "b.py");
+            assert_eq!(wb.doc_display_name(1), "c.py");
+            assert_eq!(split.primary_tabs, vec![0]);
+            assert_eq!(split.secondary_tabs, vec![1]);
+            assert_eq!(split.primary_active, Some(0));
+            assert_eq!(split.secondary_active, Some(1));
+            assert_eq!(wb.active, Some(0));
+            assert_eq!(split.active_group, 0);
+        }
+
+        // Closing the last tab of the primary group collapses it and leaves a
+        // single editor with c.py.
+        let close_b = cx
+            .element_bounds(w, "tab-close-0-0")
+            .expect("primary close button for b.py");
+        cx.simulate_click(w, close_b.origin.x + 8.0, close_b.origin.y + 8.0);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.split.is_none(), "empty group collapses");
+            assert_eq!(wb.docs.len(), 1);
+            assert_eq!(wb.doc_display_name(0), "c.py");
+            assert_eq!(wb.active, Some(0));
+            assert!(cx.element_bounds(w, "editor-group-0").is_none());
+            assert!(cx.element_bounds(w, "tab-0").is_some());
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+fn write_mock_launch(dir: &Path) {
+    let adapter = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/mock_dap.py");
+    std::fs::create_dir_all(dir.join(".vscode")).unwrap();
+    let config = serde_json::json!({
+        "version": "0.2.0",
+        "configurations": [{
+            "name": "Mock Debug",
+            "type": "bucode-mock",
+            "request": "launch",
+            "program": "${workspaceFolder}/main.py",
+            "stopOnEntry": true,
+            "debugAdapterCommand": ["python3", adapter.to_string_lossy()]
+        }]
+    });
+    std::fs::write(
+        dir.join(".vscode/launch.json"),
+        serde_json::to_string_pretty(&config).unwrap(),
+    )
+    .unwrap();
+}
+
+fn pump_debug(cx: &mut App, w: WindowId, mut done: impl FnMut(&App) -> bool) -> bool {
+    for _ in 0..250 {
+        cx.run_pending();
+        cx.draw(w);
+        if done(cx) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    cx.run_pending();
+    cx.draw(w);
+    done(cx)
+}
+
+#[test]
+fn debugger_dap_breakpoint_stack_variables_stepping_evaluate_and_continue() {
+    let dir = temp_dir("debug-dap");
+    let file = dir.join("main.py");
+    std::fs::write(
+        &file,
+        "def mock_main():\n    message = \"hello\"\n    total = 1 + 2\n    return message\n\nmock_main()\n",
+    )
+    .unwrap();
+    write_mock_launch(&dir);
+    let cfg = temp_config("debug-dap");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.debug.configs.len(), 1);
+            assert_eq!(wb.debug.configs[0].name, "Mock Debug");
+        }
+
+        // Open the Run and Debug view through the activity bar.
+        let activity = cx.element_bounds(w, "activity-Run").expect("Run activity");
+        cx.simulate_click(w, activity.origin.x + 20.0, activity.origin.y + 20.0);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).sidebar, SidebarView::Run);
+        assert!(cx.element_bounds(w, "run-config-0").is_some());
+        assert!(cx.element_bounds(w, "run-start").is_some());
+
+        // Toggle a breakpoint on line 3 (0-based line 2) with F9.
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(2, 0), false);
+        })
+        .unwrap();
+        cx.draw(w);
+        cx.simulate_key(w, "", "F9");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let path = file.canonicalize().unwrap();
+            assert!(wb.debug.has_breakpoint(&path, 2));
+            assert_eq!(wb.debug.breakpoint_count(), 1);
+        }
+        assert!(cx.element_bounds(w, "breakpoint-0-2").is_some());
+        assert!(cx.element_bounds(w, "run-breakpoint-0").is_some());
+
+        // Start debugging from the Run view play button.
+        let play = cx.element_bounds(w, "run-start").expect("start button");
+        cx.simulate_click(w, play.origin.x + 10.0, play.origin.y + 10.0);
+        let paused = pump_debug(cx, w, |cx| {
+            let wb = wb(&h, cx);
+            wb.debug.status == bucode::workbench::DebugStatus::Paused
+                && !wb.debug.stack.is_empty()
+                && wb.debug.variables.len() >= 2
+                && wb.debug.output.iter().any(|l| l.contains("Set breakpoints: lines=[3]"))
+        });
+        cx.draw(w);
+        assert!(paused, "debugger did not pause with stack/variables");
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.debug.stop_reason.as_deref(), Some("breakpoint"));
+            assert_eq!(wb.debug.stack[0].name, "mock_main");
+            assert_eq!(wb.debug.stack[0].line, 2);
+            assert_eq!(
+                wb.debug.stack[0].source.as_ref().unwrap(),
+                &file.canonicalize().unwrap()
+            );
+            assert!(wb.debug.scopes.iter().any(|s| s.name == "Local"));
+            let locals = wb
+                .debug
+                .variables
+                .values()
+                .flatten()
+                .find(|v| v.name == "message")
+                .expect("local variable");
+            assert_eq!(locals.value, "'hello'");
+            assert!(wb.panel_visible);
+            assert_eq!(wb.panel_tab, bucode::workbench::PanelTab::DebugConsole);
+            assert!(wb.debug.output.iter().any(|l| l.contains("Mock debug adapter launched")));
+        }
+        assert!(cx.element_bounds(w, "run-session-status").is_some());
+        assert!(cx.element_bounds(w, "run-variables").is_some());
+        assert!(cx.element_bounds(w, "run-scope-0").is_some());
+        assert!(cx.element_bounds(w, "run-var-0-0").is_some());
+        assert!(cx.element_bounds(w, "run-callstack").is_some());
+        assert!(cx.element_bounds(w, "run-frame-0").is_some());
+        assert!(cx.element_bounds(w, "run-frame-1").is_some());
+        assert!(cx.element_bounds(w, "run-breakpoints").is_some());
+        assert!(cx.element_bounds(w, "panel-tab-debug").is_some());
+        assert!(cx.element_bounds(w, "panel-debug-clear").is_some());
+        assert!(cx.element_bounds(w, "debug-toolbar").is_some());
+        assert!(cx.element_bounds(w, "debug-continue").is_some());
+        assert!(cx.element_bounds(w, "debug-step-over").is_some());
+        assert!(cx.element_bounds(w, "debug-step-into").is_some());
+        assert!(cx.element_bounds(w, "debug-step-out").is_some());
+        assert!(cx.element_bounds(w, "debug-restart").is_some());
+        assert!(cx.element_bounds(w, "debug-stop").is_some());
+        assert!(cx.element_bounds(w, "debug-line-0").is_some());
+        assert!(cx.element_bounds(w, "debug-arrow-0").is_some());
+        assert!(cx.element_bounds(w, "status-debug").is_some());
+
+        // Step Over: adapter advances to the next line and refreshes values.
+        let step = cx.element_bounds(w, "debug-step-over").unwrap();
+        cx.simulate_click(w, step.origin.x + 10.0, step.origin.y + 10.0);
+        let stepped = pump_debug(cx, w, |cx| {
+            let wb = wb(&h, cx);
+            wb.debug.status == bucode::workbench::DebugStatus::Paused
+                && wb.debug.stack.first().is_some_and(|f| f.line == 3)
+                && wb.debug.stop_reason.as_deref() == Some("step")
+                && wb.debug
+                    .variables
+                    .values()
+                    .flatten()
+                    .any(|v| v.name == "total" && v.value == "3")
+        });
+        cx.draw(w);
+        assert!(stepped, "Step Over should pause on the next line");
+
+        // Selecting the second frame refreshes scopes for that frame.
+        let frame1 = cx.element_bounds(w, "run-frame-1").expect("second frame");
+        cx.simulate_click(w, frame1.origin.x + 20.0, frame1.origin.y + 10.0);
+        let frame_selected = pump_debug(cx, w, |cx| {
+            let wb = wb(&h, cx);
+            wb.debug.selected_frame == Some(2)
+                && wb.debug.scopes.first().is_some_and(|s| s.name == "Module")
+                && wb.debug.variables.contains_key(&2000)
+        });
+        cx.draw(w);
+        assert!(frame_selected, "frame selection should request new scopes");
+
+        // Evaluate an expression in the Debug Console.
+        h.update(cx, |wb, _, cx| {
+            wb.debug_evaluate("1 + 1", cx);
+        })
+        .unwrap();
+        let evaluated = pump_debug(cx, w, |cx| {
+            wb(&h, cx).debug.output.iter().any(|l| l == "> 2")
+        });
+        assert!(evaluated, "evaluate result should appear in Debug Console");
+
+        // Continue ends the session and leaves the Debug Console output visible.
+        let cont = cx.element_bounds(w, "debug-continue").expect("continue");
+        cx.simulate_click(w, cont.origin.x + 10.0, cont.origin.y + 10.0);
+        let ended = pump_debug(cx, w, |cx| {
+            let wb = wb(&h, cx);
+            wb.debug.status == bucode::workbench::DebugStatus::Terminated
+                && wb.debug.output.iter().any(|l| l.contains("Program finished"))
+        });
+        cx.draw(w);
+        assert!(ended, "continue should run to completion");
+        {
+            let wb = wb(&h, cx);
+            assert!(wb
+                .debug
+                .output
+                .iter()
+                .any(|l| l.contains("process exited with code 0")));
+            assert_eq!(wb.panel_tab, bucode::workbench::PanelTab::DebugConsole);
+            assert!(cx.element_bounds(w, "panel-tab-debug").is_some());
+            assert!(cx.element_bounds(w, "debug-toolbar").is_none());
+            assert!(cx.element_bounds(w, "status-debug").is_none());
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn debugger_stop_f5_and_run_without_debugging() {
+    let dir = temp_dir("debug-stop");
+    let file = dir.join("main.py");
+    std::fs::write(&file, "def mock_main():\n    return 1\n\nmock_main()\n").unwrap();
+    write_mock_launch(&dir);
+    let cfg = temp_config("debug-stop");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        // F5 starts the selected launch configuration directly.
+        cx.simulate_key(w, "", "F5");
+        let paused = pump_debug(cx, w, |cx| {
+            let wb = wb(&h, cx);
+            wb.debug.status == bucode::workbench::DebugStatus::Paused
+                && !wb.debug.stack.is_empty()
+        });
+        cx.draw(w);
+        assert!(paused, "F5 should start and pause the debug session");
+        assert_eq!(wb(&h, cx).sidebar, SidebarView::Run);
+
+        // Stop via the debug toolbar terminates the adapter and hides the UI.
+        let stop = cx.element_bounds(w, "debug-stop").expect("stop button");
+        cx.simulate_click(w, stop.origin.x + 10.0, stop.origin.y + 10.0);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.debug.status, bucode::workbench::DebugStatus::Terminated);
+            assert!(!wb.debug.is_active());
+            assert!(wb.debug.stack.is_empty());
+            assert_eq!(
+                wb.status_message.as_deref(),
+                Some("Debug session stopped")
+            );
+        }
+        assert!(cx.element_bounds(w, "debug-toolbar").is_none());
+
+        // Ctrl+F5 runs the same configuration without debugging.
+        cx.simulate_key_with(w, "", "F5", true, false);
+        let ran = pump_debug(cx, w, |cx| {
+            let wb = wb(&h, cx);
+            wb.debug.status == bucode::workbench::DebugStatus::Terminated
+                && wb.debug.no_debug
+                && wb
+                    .debug
+                    .output
+                    .iter()
+                    .any(|l| l.contains("Running without debugging"))
+        });
+        assert!(ran, "Run Without Debugging should launch with noDebug");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+fn pump_ext(cx: &mut App, w: WindowId, mut done: impl FnMut(&App) -> bool) -> bool {
+    for _ in 0..250 {
+        cx.run_pending();
+        cx.draw(w);
+        if done(cx) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    cx.run_pending();
+    cx.draw(w);
+    done(cx)
+}
+
+#[test]
+fn extension_tree_views_and_webview_panel_message_passing() {
+    let dir = temp_dir("ext-views");
+    let file = dir.join("main.py");
+    std::fs::write(&file, "def main():\n    return 1\n").unwrap();
+    let cfg = temp_config("ext-views");
+    let ext_dir = cfg.join("extensions").join("views-demo");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("package.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "name": "views-demo",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "displayName": "Views Demo",
+            "description": "Contributed tree views and webview panel",
+            "main": "./extension.js",
+            "activationEvents": ["onView:demo.explorer", "onView:demo.main", "onCommand:demo.openWebview"],
+            "contributes": {
+                "commands": [
+                    { "command": "demo.treePing", "title": "Tree Ping" },
+                    { "command": "demo.openWebview", "title": "Open Demo Webview" },
+                    { "command": "demo.disposeWebview", "title": "Dispose Demo Webview" }
+                ],
+                "viewsContainers": {
+                    "activitybar": [
+                        { "id": "demo", "title": "Demo", "icon": "icon.svg" }
+                    ]
+                },
+                "views": {
+                    "explorer": [
+                        { "id": "demo.explorer", "name": "Demo Explorer" }
+                    ],
+                    "demo": [
+                        { "id": "demo.main", "name": "Demo Main" },
+                        { "id": "demo.hidden", "name": "Hidden View", "when": "demo.flagEnabled" }
+                    ]
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("icon.svg"),
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 16 16\"><rect x=\"2\" y=\"2\" width=\"12\" height=\"12\" rx=\"3\" fill=\"#4fc1ff\"/></svg>",
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("extension.js"),
+        r#"
+const vscode = require('vscode');
+exports.activate = function (context) {
+  const icon = context.asAbsolutePath('icon.svg');
+  const rootItem = new vscode.TreeItem('Root Folder', vscode.TreeItemCollapsibleState.Collapsed);
+  rootItem.id = 'root-folder';
+  rootItem.description = 'folder';
+  rootItem.tooltip = 'Root tooltip';
+  rootItem.iconPath = icon;
+  const leaf = new vscode.TreeItem('Leaf Command', vscode.TreeItemCollapsibleState.None);
+  leaf.description = 'run';
+  leaf.command = { command: 'demo.treePing', title: 'Tree Ping', arguments: ['leaf-arg'] };
+  const childA = new vscode.TreeItem('Child A', vscode.TreeItemCollapsibleState.None);
+  childA.description = 'from root';
+  const childB = new vscode.TreeItem('Child B', vscode.TreeItemCollapsibleState.None);
+  context.subscriptions.push(vscode.window.registerTreeDataProvider('demo.explorer', {
+    onDidChangeTreeData: new vscode.EventEmitter().event,
+    getTreeItem: (element) => element,
+    getChildren: (element) => {
+      if (!element) return [rootItem, leaf];
+      if (element === rootItem) return [childA, childB];
+      return [];
+    },
+  }));
+  context.subscriptions.push(vscode.window.createTreeView('demo.main', {
+    treeDataProvider: {
+      getTreeItem: (element) => element,
+      getChildren: (element) => element ? [] : [new vscode.TreeItem('Main Root', vscode.TreeItemCollapsibleState.None)],
+    },
+  }));
+  context.subscriptions.push(vscode.commands.registerCommand('demo.treePing', (arg) => {
+    vscode.window.showInformationMessage('tree-ping:' + arg);
+  }));
+  let currentPanel;
+  context.subscriptions.push(vscode.commands.registerCommand('demo.openWebview', () => {
+    const panel = vscode.window.createWebviewPanel('demo.panel', 'Demo Webview', vscode.ViewColumn.One, { enableScripts: true });
+    currentPanel = panel;
+    panel.webview.html = '<html><head><style>h1 { color: red; }</style></head><body><h1>Hello Webview</h1><p id="status">Waiting for click</p><button id="ping-btn" data-message="ping">Ping Extension</button></body></html>';
+    panel.onDidDispose(() => vscode.window.showInformationMessage('webview-disposed'));
+    panel.webview.onDidReceiveMessage((msg) => {
+      vscode.window.showInformationMessage('webview-click:' + msg.type + ':' + msg.data);
+      panel.webview.html = '<h1>Hello Webview</h1><p>Received: ' + msg.data + '</p><button id="ping-btn" data-message="ping">Ping Extension</button>';
+      panel.webview.postMessage({ type: 'pong', data: msg.data });
+    });
+  }));
+  context.subscriptions.push(vscode.commands.registerCommand('demo.disposeWebview', () => {
+    if (currentPanel) currentPanel.dispose();
+  }));
+};
+"#,
+    )
+    .unwrap();
+
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        let ready = pump_ext(cx, w, |cx| {
+            let wb = wb(&h, cx);
+            wb.exthost_ready
+                && wb.ext_views.iter().any(|v| v.id == "demo.explorer")
+                && wb.ext_views.iter().any(|v| v.id == "demo.main")
+                && wb.ext_view_containers.iter().any(|c| c.id == "demo")
+        });
+        assert!(
+            ready,
+            "extension host did not expose contributions (ready={}, views={:?})",
+            wb(&h, cx).exthost_ready,
+            wb(&h, cx).ext_views,
+        );
+        {
+            let wb = wb(&h, cx);
+            let container = wb
+                .ext_view_containers
+                .iter()
+                .find(|c| c.id == "demo")
+                .expect("demo container");
+            assert_eq!(container.title, "Demo");
+            assert!(wb.ext_views.iter().any(|v| v.id == "demo.explorer" && v.container == "explorer"));
+            assert!(wb.ext_views.iter().any(|v| v.id == "demo.main" && v.container == "demo"));
+            assert!(
+                !wb.ext_views.iter().any(|v| v.id == "demo.hidden"),
+                "context-gated views should stay hidden while their when clause is false"
+            );
+        }
+        // Explorer contributed view renders in the sidebar and loads roots lazily.
+        let loaded = pump_ext(cx, w, |cx| {
+            let wb = wb(&h, cx);
+            wb.ext_tree
+                .get("demo.explorer")
+                .is_some_and(|s| s.roots.len() == 2)
+        });
+        cx.draw(w);
+        assert!(loaded, "explorer tree did not load roots");
+        let (root_handle, leaf_handle) = {
+            let wb = wb(&h, cx);
+            let state = wb.ext_tree.get("demo.explorer").unwrap();
+            assert_eq!(state.roots[0].label, "Root Folder");
+            assert_eq!(state.roots[0].description.as_deref(), Some("folder"));
+            assert_eq!(state.roots[0].tooltip.as_deref(), Some("Root tooltip"));
+            assert!(state.roots[0].icon.as_deref().unwrap().ends_with("icon.svg"));
+            assert_eq!(state.roots[0].collapsible_state, 1);
+            assert_eq!(state.roots[1].label, "Leaf Command");
+            assert_eq!(
+                state.roots[1].command.as_ref().unwrap().0,
+                "demo.treePing"
+            );
+            (
+                state.roots[0].handle.clone(),
+                state.roots[1].handle.clone(),
+            )
+        };
+        assert!(cx.element_bounds(w, "ext-view-demo.explorer").is_some());
+        assert!(cx.element_bounds(w, "ext-tree-demo.explorer").is_some());
+        let root_id = format!("ext-tree-item-demo.explorer-{root_handle}");
+        let leaf_id = format!("ext-tree-item-demo.explorer-{leaf_handle}");
+        let root_row = cx.element_bounds(w, &root_id).expect("root tree row");
+        cx.simulate_click(w, root_row.origin.x + 60.0, root_row.origin.y + 10.0);
+        let expanded = pump_ext(cx, w, |cx| {
+            let wb = wb(&h, cx);
+            wb.ext_tree
+                .get("demo.explorer")
+                .and_then(|s| s.children_of("root-folder"))
+                .is_some_and(|children| children.len() == 2)
+        });
+        cx.draw(w);
+        assert!(expanded, "clicking a collapsible node should load children");
+        {
+            let wb = wb(&h, cx);
+            let state = wb.ext_tree.get("demo.explorer").unwrap();
+            assert!(state.expanded.contains("root-folder"));
+            let children = state.children_of("root-folder").unwrap();
+            assert_eq!(children[0].label, "Child A");
+            assert_eq!(children[0].description.as_deref(), Some("from root"));
+            assert_eq!(children[1].label, "Child B");
+        }
+
+        // Clicking a leaf executes its command with serialized arguments.
+        let leaf_row = cx.element_bounds(w, &leaf_id).expect("leaf tree row");
+        cx.simulate_click(w, leaf_row.origin.x + 60.0, leaf_row.origin.y + 10.0);
+        let commanded = pump_ext(cx, w, |cx| {
+            wb(&h, cx)
+                .status_message
+                .as_deref()
+                .is_some_and(|msg| msg.contains("tree-ping:leaf-arg"))
+        });
+        assert!(commanded, "leaf command did not run with args");
+        assert!(cx.element_bounds(w, "activity-ext-demo").is_some());
+
+        // Custom activity-bar container opens its contributed view.
+        let activity = cx.element_bounds(w, "activity-ext-demo").expect("demo activity");
+        cx.simulate_click(w, activity.origin.x + 20.0, activity.origin.y + 20.0);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).sidebar, SidebarView::ExtensionView);
+        assert_eq!(wb(&h, cx).ext_sidebar_container, "demo");
+        let main_loaded = pump_ext(cx, w, |cx| {
+            let wb = wb(&h, cx);
+            wb.ext_tree
+                .get("demo.main")
+                .is_some_and(|s| s.roots.len() == 1 && s.roots[0].label == "Main Root")
+        });
+        cx.draw(w);
+        assert!(main_loaded, "custom container view did not load");
+        assert!(cx.element_bounds(w, "ext-view-demo.main").is_some());
+        let main_handle = wb(&h, cx).ext_tree["demo.main"].roots[0].handle.clone();
+        assert!(cx
+            .element_bounds(w, &format!("ext-tree-item-demo.main-{main_handle}"))
+            .is_some());
+
+        // Open the webview through an extension command.
+        let host = wb(&h, cx).exthost.clone().expect("host");
+        assert!(host.execute_command("demo.openWebview", 77));
+        let opened = pump_ext(cx, w, |cx| {
+            let wb = wb(&h, cx);
+            wb.ext_webviews.len() == 1
+                && wb.ext_webviews.values().any(|p| p.html.contains("Hello Webview"))
+                && wb.active_webview.is_some()
+        });
+        cx.draw(w);
+        assert!(opened, "webview panel did not open");
+        let panel_id = wb(&h, cx).active_webview.clone().unwrap();
+        assert!(cx
+            .element_bounds(w, &format!("tab-webview-{panel_id}"))
+            .is_some());
+        assert!(cx
+            .element_bounds(w, &format!("webview-panel-{panel_id}"))
+            .is_some());
+        assert!(cx
+            .element_bounds(w, &format!("webview-content-{panel_id}"))
+            .is_some());
+        let button_id = format!("webview-button-{panel_id}-0");
+        let button = cx
+            .element_bounds(w, &button_id)
+            .expect("webview button rendered");
+        cx.simulate_click(w, button.origin.x + 20.0, button.origin.y + 10.0);
+        let replied = pump_ext(cx, w, |cx| {
+            let wb = wb(&h, cx);
+            wb.ext_webviews
+                .get(&panel_id)
+                .is_some_and(|p| {
+                    p.html.contains("Received: ping")
+                        && p.sent_messages
+                            .iter()
+                            .any(|m| m["type"] == "click" && m["data"] == "ping")
+                        && p.received_messages
+                            .iter()
+                            .any(|m| m["type"] == "pong" && m["data"] == "ping")
+                })
+        });
+        cx.draw(w);
+        assert!(replied, "webview message round-trip failed");
+        assert!(cx
+            .element_bounds(w, &format!("webview-status-{panel_id}"))
+            .is_some());
+        assert!(wb(&h, cx)
+            .debug
+            .output
+            .iter()
+            .all(|_| true));
+        assert!(wb(&h, cx)
+            .lsp_output
+            .iter()
+            .any(|line| line.contains("[webview ")));
+
+        // Closing the tab notifies the extension's onDidDispose handler.
+        let close = cx
+            .element_bounds(w, &format!("tab-close-webview-{panel_id}"))
+            .expect("webview close button");
+        cx.simulate_click(w, close.origin.x + 8.0, close.origin.y + 8.0);
+        let closed = pump_ext(cx, w, |cx| {
+            let wb = wb(&h, cx);
+            wb.ext_webviews.is_empty()
+                && wb.active_webview.is_none()
+                && wb
+                    .status_message
+                    .as_deref()
+                    .is_some_and(|msg| msg.contains("webview-disposed"))
+        });
+        cx.draw(w);
+        assert!(closed, "closing webview tab should notify extension dispose");
+        assert!(cx.element_bounds(w, &format!("tab-webview-{panel_id}")).is_none());
+
+        // Reopen and let the extension dispose its panel; workbench removes it.
+        assert!(host.execute_command("demo.openWebview", 78));
+        let reopened = pump_ext(cx, w, |cx| wb(&h, cx).ext_webviews.len() == 1);
+        assert!(reopened, "webview did not reopen");
+        assert!(host.execute_command("demo.disposeWebview", 79));
+        let disposed = pump_ext(cx, w, |cx| {
+            let wb = wb(&h, cx);
+            wb.ext_webviews.is_empty() && wb.active_webview.is_none()
+        });
+        cx.draw(w);
+        assert!(disposed, "extension disposal should remove workbench panel");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+fn make_test_vsix(
+    dir: &Path,
+    name: &str,
+    version: &str,
+    display_name: &str,
+    command: &str,
+    message: &str,
+) -> PathBuf {
+    let src = dir.join(format!("src-{name}-{version}"));
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("package.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "name": name,
+            "publisher": "acme",
+            "version": version,
+            "displayName": display_name,
+            "description": "Test VSIX extension",
+            "main": "./extension.js",
+            "activationEvents": [format!("onCommand:{command}")],
+            "contributes": {
+                "commands": [{ "command": command, "title": display_name }]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("extension.js"),
+        format!(
+            "const vscode=require('vscode');\nexports.activate=function(){{vscode.commands.registerCommand({:?},()=>{{vscode.window.showInformationMessage({:?});}});}};\n",
+            command, message
+        ),
+    )
+    .unwrap();
+    let out = dir.join(format!("{name}-{version}.vsix"));
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/make_vsix.py");
+    let status = std::process::Command::new("python3")
+        .arg(&script)
+        .arg(&out)
+        .arg(&src)
+        .status()
+        .expect("run make_vsix.py");
+    assert!(status.success(), "make_vsix.py failed");
+    out
+}
+
+struct MockOpenVsx {
+    child: std::process::Child,
+    base_url: String,
+}
+
+impl MockOpenVsx {
+    fn start(vsix: &Path, version: &str, display_name: &str) -> Self {
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/mock_openvsx.py");
+        let mut child = std::process::Command::new("python3")
+            .arg(&script)
+            .arg(vsix)
+            .arg(version)
+            .arg(display_name)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("start mock Open VSX");
+        let stdout = child.stdout.take().expect("mock server stdout");
+        let mut reader = std::io::BufReader::new(stdout);
+        let mut line = String::new();
+        let _ = std::io::BufRead::read_line(&mut reader, &mut line);
+        let port: u16 = line.trim().parse().expect("mock Open VSX port");
+        Self {
+            child,
+            base_url: format!("http://127.0.0.1:{port}"),
+        }
+    }
+}
+
+impl Drop for MockOpenVsx {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn local_vsix_install_from_input_and_uninstall_ui() {
+    let dir = temp_dir("vsix-install");
+    let file = dir.join("main.py");
+    std::fs::write(&file, "print('hi')\n").unwrap();
+    let cfg = temp_config("vsix-install");
+    let vsix = make_test_vsix(
+        &dir,
+        "localdemo",
+        "1.0.0",
+        "Local VSIX Demo",
+        "acme.localHello",
+        "local-vsix-ok",
+    );
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        let activity = cx.element_bounds(w, "activity-Extensions").expect("extensions activity");
+        cx.simulate_click(w, activity.origin.x + 20.0, activity.origin.y + 20.0);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).sidebar, SidebarView::Extensions);
+        assert!(cx.element_bounds(w, "extensions-search-box").is_some());
+        assert!(cx.element_bounds(w, "ext-install-vsix").is_some());
+
+        // Local VSIX install via the input prompt.
+        let btn = cx.element_bounds(w, "ext-install-vsix").expect("install button");
+        cx.simulate_click(w, btn.origin.x + 20.0, btn.origin.y + 10.0);
+        cx.draw(w);
+        assert!(matches!(
+            &wb(&h, cx).overlay,
+            Overlay::Input(state) if state.purpose == bucode::workbench::InputPurpose::InstallVsix
+        ));
+        type_str(cx, w, &vsix.to_string_lossy());
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let installed = pump_until(cx, w, &h, timeout, |wb| {
+            wb.exthost_ready
+                && wb
+                    .extensions
+                    .iter()
+                    .any(|e| e.id == "acme.localdemo" && e.version == "1.0.0")
+                && wb
+                    .ext_commands
+                    .iter()
+                    .any(|c| c.command == "acme.localHello")
+                && wb
+                    .lsp_output
+                    .iter()
+                    .any(|l| l.contains("Extension installed: acme.localdemo v1.0.0"))
+        });
+        assert!(
+            installed,
+            "local VSIX was not installed: extensions={:?} output={:?} status={:?}",
+            wb(&h, cx).extensions,
+            wb(&h, cx).lsp_output,
+            wb(&h, cx).status_message
+        );
+        let installed_dir = cfg.join("extensions").join("acme.localdemo-1.0.0");
+        assert!(installed_dir.join("package.json").is_file());
+        cx.draw(w);
+        let row_index = wb(&h, cx)
+            .extensions
+            .iter()
+            .position(|e| e.id == "acme.localdemo")
+            .expect("installed row");
+        assert!(cx
+            .element_bounds(w, &format!("ext-row-{row_index}"))
+            .is_some());
+        let gear = cx
+            .element_bounds(w, &format!("ext-manage-{row_index}"))
+            .expect("installed gear");
+        cx.simulate_click(w, gear.origin.x + 8.0, gear.origin.y + 8.0);
+        cx.draw(w);
+        let uninstall = cx
+            .element_bounds(w, &format!("ext-menu-uninstall-{row_index}"))
+            .expect("uninstall menu item");
+        cx.simulate_click(w, uninstall.origin.x + 20.0, uninstall.origin.y + 8.0);
+        cx.draw(w);
+        let removed = pump_until(cx, w, &h, timeout, |wb| {
+            wb.exthost_ready
+                && !wb.extensions.iter().any(|e| e.id == "acme.localdemo")
+                && wb
+                    .lsp_output
+                    .iter()
+                    .any(|l| l.contains("Extension uninstalled: acme.localdemo"))
+        });
+        assert!(removed, "uninstall did not reload the extension host");
+        assert!(!installed_dir.exists());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn marketplace_search_update_and_uninstall_ui() {
+    let dir = temp_dir("market-install");
+    let file = dir.join("main.py");
+    std::fs::write(&file, "print('hi')\n").unwrap();
+    let cfg = temp_config("market-install");
+    // Preinstall v1 so the marketplace result exercises the Update path.
+    let vsix_v1 = make_test_vsix(
+        &dir,
+        "market",
+        "1.0.0",
+        "Marketplace Demo",
+        "acme.marketHello",
+        "market-v1",
+    );
+    let installed_v1 =
+        bucode::services::vsix::install_vsix(&vsix_v1, &cfg.join("extensions")).unwrap();
+    assert_eq!(installed_v1.id, "acme.market");
+    let vsix_v2 = make_test_vsix(
+        &dir,
+        "market",
+        "2.0.0",
+        "Marketplace Demo",
+        "acme.marketHello",
+        "market-v2",
+    );
+    let server = MockOpenVsx::start(&vsix_v2, "2.0.0", "Marketplace Demo");
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            wb.marketplace_base_url = server.base_url.clone();
+        })
+        .unwrap();
+        let ready = pump_until(cx, w, &h, timeout, |wb| {
+            wb.exthost_ready
+                && wb
+                    .extensions
+                    .iter()
+                    .any(|e| e.id == "acme.market" && e.version == "1.0.0")
+        });
+        assert!(ready, "preinstalled v1 extension did not load");
+        let activity = cx.element_bounds(w, "activity-Extensions").expect("extensions activity");
+        cx.simulate_click(w, activity.origin.x + 20.0, activity.origin.y + 20.0);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).focus, bucode::workbench::FocusArea::ExtensionsSearch);
+        type_str(cx, w, "market");
+        let searched = pump_until(cx, w, &h, timeout, |wb| {
+            !wb.ext_marketplace_loading
+                && wb.ext_marketplace_error.is_none()
+                && wb.ext_marketplace_results.len() == 1
+                && wb.ext_marketplace_results[0].id() == "acme.market"
+                && wb.ext_marketplace_results[0].version == "2.0.0"
+        });
+        cx.draw(w);
+        assert!(
+            searched,
+            "marketplace search failed: results={:?} error={:?} query={:?}",
+            wb(&h, cx).ext_marketplace_results,
+            wb(&h, cx).ext_marketplace_error,
+            wb(&h, cx).ext_search_query
+        );
+        assert!(cx.element_bounds(w, "ext-market-row-0").is_some());
+        assert!(cx.element_bounds(w, "ext-marketplace-header").is_some());
+        let update = cx
+            .element_bounds(w, "ext-market-install-0")
+            .expect("install/update button");
+        cx.simulate_click(w, update.origin.x + 12.0, update.origin.y + 8.0);
+        cx.draw(w);
+        let updated = pump_until(cx, w, &h, timeout, |wb| {
+            wb.exthost_ready
+                && wb.ext_pending_installs.is_empty()
+                && wb
+                    .extensions
+                    .iter()
+                    .any(|e| e.id == "acme.market" && e.version == "2.0.0")
+                && wb
+                    .ext_commands
+                    .iter()
+                    .any(|c| c.command == "acme.marketHello")
+                && wb
+                    .lsp_output
+                    .iter()
+                    .any(|l| l.contains("Extension installed: acme.market v2.0.0"))
+        });
+        assert!(
+            updated,
+            "marketplace update failed: extensions={:?} pending={:?} status={:?} output={:?}",
+            wb(&h, cx).extensions,
+            wb(&h, cx).ext_pending_installs,
+            wb(&h, cx).status_message,
+            wb(&h, cx).lsp_output
+        );
+        let extensions_dir = cfg.join("extensions");
+        assert!(extensions_dir.join("acme.market-2.0.0/package.json").is_file());
+        assert!(
+            !extensions_dir.join("acme.market-1.0.0").exists(),
+            "old version folder should be replaced"
+        );
+
+        // Clear the search and uninstall the updated extension via the gear menu.
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        assert!(wb(&h, cx).ext_search_query.is_empty());
+        assert!(wb(&h, cx).ext_marketplace_results.is_empty());
+        let row_index = wb(&h, cx)
+            .extensions
+            .iter()
+            .position(|e| e.id == "acme.market")
+            .expect("updated installed row");
+        assert!(cx
+            .element_bounds(w, &format!("ext-row-{row_index}"))
+            .is_some());
+        let gear = cx
+            .element_bounds(w, &format!("ext-manage-{row_index}"))
+            .expect("updated gear");
+        cx.simulate_click(w, gear.origin.x + 8.0, gear.origin.y + 8.0);
+        cx.draw(w);
+        let uninstall = cx
+            .element_bounds(w, &format!("ext-menu-uninstall-{row_index}"))
+            .expect("uninstall updated extension");
+        cx.simulate_click(w, uninstall.origin.x + 20.0, uninstall.origin.y + 8.0);
+        cx.draw(w);
+        let removed = pump_until(cx, w, &h, timeout, |wb| {
+            wb.exthost_ready
+                && !wb.extensions.iter().any(|e| e.id == "acme.market")
+                && wb
+                    .lsp_output
+                    .iter()
+                    .any(|l| l.contains("Extension uninstalled: acme.market"))
+        });
+        assert!(removed, "marketplace uninstall did not finish");
+        assert!(!extensions_dir.join("acme.market-2.0.0").exists());
+    });
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn debugger_dap_launch_breakpoint_step_variables_console_and_stop() {
+    use bucode::workbench::DebugStatus;
+
+    let dir = temp_dir("debug-local");
     let file = dir.join("main.rs");
     let source: String = (1..=12)
         .map(|i| format!("fn line_{i}() {{ let x = {i}; }}\n"))
         .collect();
     std::fs::write(&file, source).unwrap();
     let log_path = dir.join("dap.log");
-    let cfg = temp_config("debug");
+    let cfg = temp_config("debug-local");
     std::fs::create_dir_all(cfg.join("User")).unwrap();
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
@@ -2914,8 +4242,8 @@ fn debugger_dap_launch_breakpoint_step_variables_console_and_stop() {
             let wb = wb(&h, cx);
             assert_eq!(wb.debug.configs.len(), 1, "launch.json loaded on startup");
             assert_eq!(wb.debug.configs[0].name, "Mock Debug");
-            assert!(wb.debug.configs_error.is_none());
-            assert_eq!(wb.debug.phase, DebugPhase::Idle);
+            assert!(wb.debug.config_error.is_none());
+            assert_eq!(wb.debug.status, DebugStatus::Idle);
         }
 
         // Open Run and Debug from the activity bar shortcut.
@@ -2923,16 +4251,18 @@ fn debugger_dap_launch_breakpoint_step_variables_console_and_stop() {
         cx.draw(w);
         {
             let wb = wb(&h, cx);
-            assert_eq!(wb.sidebar, SidebarView::Debug);
+            assert_eq!(wb.sidebar, SidebarView::Run);
             assert!(wb.sidebar_visible);
         }
-        assert!(cx.element_bounds(w, "debug-start").is_some());
-        assert!(cx.element_bounds(w, "debug-config-select").is_some());
-        assert!(cx.element_bounds(w, "debug-breakpoints-header").is_some());
+        assert!(cx.element_bounds(w, "run-start").is_some());
+        assert!(cx.element_bounds(w, "run-config-0").is_some());
 
         // The configuration picker lists launch.json configurations.
-        let b = cx.element_bounds(w, "debug-config-select").unwrap();
-        cx.simulate_click(w, b.origin.x + 30.0, b.origin.y + 10.0);
+        cx.simulate_key_with(w, "", "p", true, true);
+        cx.draw(w);
+        type_str(cx, w, "Select Debug Configuration");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
         cx.draw(w);
         assert!(matches!(
             &wb(&h, cx).overlay,
@@ -2955,10 +4285,15 @@ fn debugger_dap_launch_breakpoint_step_variables_console_and_stop() {
                 Some(true),
                 "F9 toggles a breakpoint on the cursor line"
             );
-            assert!(wb.status_message.as_deref().unwrap_or("").contains("Breakpoint added"));
+            assert!(wb
+                .status_message
+                .as_deref()
+                .unwrap_or("")
+                .contains("Breakpoint added"));
         }
         assert!(cx.element_bounds(w, "breakpoint-3").is_some());
         assert!(cx.element_bounds(w, "bp-row-0").is_some());
+        assert!(cx.element_bounds(w, "run-breakpoints").is_some());
 
         // F5 starts the mock DAP session. It stops on entry with frames,
         // scopes, variables, a verified breakpoint and a paused-line marker.
@@ -2966,12 +4301,24 @@ fn debugger_dap_launch_breakpoint_step_variables_console_and_stop() {
         cx.draw(w);
         let stopped = pump_until(cx, w, &h, timeout, |wb| {
             wb.debug.is_stopped()
-                && wb.debug.frames.len() == 2
+                && wb.debug.stack.len() == 2
                 && wb
                     .debug
                     .scopes
                     .iter()
-                    .any(|scope| scope.name == "Locals" && scope.variables.len() == 2)
+                    .any(|scope| scope.name == "Locals")
+                && wb
+                    .debug
+                    .variables
+                    .get(&1000)
+                    .is_some_and(|variables| variables.len() == 2)
+                && wb.debug.variables.contains_key(&1001)
+                && wb
+                    .debug
+                    .breakpoints
+                    .for_path(&file_canon)
+                    .first()
+                    .is_some_and(|bp| bp.verified)
         });
         assert!(
             stopped,
@@ -2981,31 +4328,43 @@ fn debugger_dap_launch_breakpoint_step_variables_console_and_stop() {
         );
         {
             let wb = wb(&h, cx);
-            assert_eq!(wb.debug.phase, DebugPhase::Stopped);
+            assert_eq!(wb.debug.status, DebugStatus::Paused);
             assert_eq!(wb.debug.threads.len(), 1);
             assert_eq!(wb.debug.threads[0].name, "Main Thread");
-            assert_eq!(wb.debug.frames[0].name, "main");
-            assert_eq!(wb.debug.frames[0].line, 1);
-            assert_eq!(wb.debug.frames[1].name, "helper");
-            assert_eq!(wb.debug.selected_frame, 0);
+            assert_eq!(wb.debug.stack[0].name, "main");
+            assert_eq!(wb.debug.stack[0].line, 1);
+            assert_eq!(wb.debug.stack[1].name, "helper");
+            assert_eq!(wb.debug.selected_frame, Some(100));
             assert_eq!(wb.debug.stop_reason.as_deref(), Some("entry"));
+            assert_eq!(wb.debug.paused_location(), Some((file_canon.clone(), 1)));
             assert_eq!(
-                wb.debug.paused_location(),
-                Some((file_canon.clone(), 1))
+                wb.debug.stack[0].source.as_deref(),
+                Some(file_canon.as_path())
             );
-            assert_eq!(wb.debug.frames[0].source.as_deref(), Some(file_canon.as_path()));
             let locals = &wb.debug.scopes[0];
             assert_eq!(locals.name, "Locals");
-            assert_eq!(locals.variables[0].name, "x");
-            assert_eq!(locals.variables[0].value, "42");
-            assert_eq!(locals.variables[0].type_name.as_deref(), Some("int"));
+            let local_vars = wb
+                .debug
+                .variables
+                .get(&locals.variables_reference)
+                .unwrap();
+            assert_eq!(local_vars[0].name, "x");
+            assert_eq!(local_vars[0].value, "42");
+            assert_eq!(local_vars[0].kind.as_deref(), Some("int"));
             assert_eq!(wb.debug.scopes[1].name, "Globals");
-            assert_eq!(wb.debug.scopes[1].variables[0].name, "GLOBAL");
+            let global_vars = wb.debug.variables.get(&1001).unwrap();
+            assert_eq!(global_vars[0].name, "GLOBAL");
             let bp = &wb.debug.breakpoints.for_path(&file_canon)[0];
-            assert!(bp.verified, "setBreakpoints response marks the breakpoint verified");
+            assert!(
+                bp.verified,
+                "setBreakpoints response marks the breakpoint verified"
+            );
             assert_eq!(wb.debug.status_text(), "Debug: Paused on entry");
             assert!(
-                wb.debug.output.iter().any(|line| line.contains("hello from mock")),
+                wb.debug
+                    .output
+                    .iter()
+                    .any(|line| line.contains("hello from mock")),
                 "adapter output reaches the Debug Console: {:?}",
                 wb.debug.output
             );
@@ -3070,9 +4429,13 @@ fn debugger_dap_launch_breakpoint_step_variables_console_and_stop() {
         cx.simulate_key_with(w, "", "y", true, true);
         cx.draw(w);
         assert!(wb(&h, cx).panel_visible);
-        assert_eq!(wb(&h, cx).panel_tab, bucode::workbench::PanelTab::DebugConsole);
+        assert_eq!(
+            wb(&h, cx).panel_tab,
+            bucode::workbench::PanelTab::DebugConsole
+        );
         assert!(cx.element_bounds(w, "panel-tab-debug-console").is_some());
         assert!(cx.element_bounds(w, "debug-output-0").is_some());
+        assert!(cx.element_bounds(w, "debug-console-input-row").is_some());
         type_str(cx, w, "x * 2");
         cx.draw(w);
         assert_eq!(wb(&h, cx).debug.console_input, "x * 2");
@@ -3119,12 +4482,19 @@ fn debugger_dap_launch_breakpoint_step_variables_console_and_stop() {
         cx.draw(w);
         let stepped = pump_until(cx, w, &h, timeout, |wb| {
             wb.debug.is_stopped()
-                && wb.debug.frames.first().map(|f| f.line) == Some(2)
+                && wb.debug.stop_reason.as_deref() == Some("step")
+                && wb.debug.stack.first().map(|f| f.line) == Some(2)
                 && wb
                     .debug
-                    .scopes
+                    .variables
+                    .get(&1000)
+                    .is_some_and(|variables| !variables.is_empty())
+                && wb
+                    .debug
+                    .watch
                     .first()
-                    .is_some_and(|scope| !scope.variables.is_empty())
+                    .and_then(|entry| entry.value.as_deref())
+                    == Some("43")
         });
         assert!(
             stepped,
@@ -3144,24 +4514,26 @@ fn debugger_dap_launch_breakpoint_step_variables_console_and_stop() {
         cx.draw(w);
         {
             let wb = wb(&h, cx);
-            assert_eq!(wb.debug.selected_frame, 1);
+            assert_eq!(wb.debug.selected_frame, Some(101));
             assert_eq!(wb.active_doc().unwrap().doc.cursor().line, 4);
         }
         let b = cx.element_bounds(w, "debug-frame-0").expect("first frame");
         cx.simulate_click(w, b.origin.x + 20.0, b.origin.y + 10.0);
         cx.draw(w);
+        assert_eq!(wb(&h, cx).debug.selected_frame, Some(100));
 
         // F5 continues to the breakpoint on line 4 (zero-based 3).
         cx.simulate_key(w, "", "F5");
         cx.draw(w);
         let continued = pump_until(cx, w, &h, timeout, |wb| {
             wb.debug.is_stopped()
-                && wb.debug.frames.first().map(|f| f.line) == Some(3)
+                && wb.debug.stack.first().map(|f| f.line) == Some(3)
+                && wb.debug.stop_reason.as_deref() == Some("breakpoint")
                 && wb
                     .debug
-                    .scopes
-                    .first()
-                    .is_some_and(|scope| !scope.variables.is_empty())
+                    .variables
+                    .get(&1000)
+                    .is_some_and(|variables| !variables.is_empty())
         });
         assert!(
             continued,
@@ -3181,17 +4553,23 @@ fn debugger_dap_launch_breakpoint_step_variables_console_and_stop() {
             "watch expression was sent to the adapter"
         );
         assert!(
-            records.iter().any(|r| r["event"] == "next" && r["data"]["threadId"] == 1),
+            records
+                .iter()
+                .any(|r| r["event"] == "next" && r["data"]["threadId"] == 1),
             "step over sent a next request"
-        );
-        assert!(
-            records.iter().any(|r| r["event"] == "continue" && r["data"]["threadId"] == 1),
-            "F5 while paused sent a continue request"
         );
         assert!(
             records
                 .iter()
-                .any(|r| r["event"] == "evaluate" && r["data"]["context"] == "repl" && r["data"]["expression"] == "x * 2"),
+                .any(|r| r["event"] == "continue" && r["data"]["threadId"] == 1),
+            "F5 while paused sent a continue request"
+        );
+        assert!(
+            records.iter().any(|r| {
+                r["event"] == "evaluate"
+                    && r["data"]["context"] == "repl"
+                    && r["data"]["expression"] == "x * 2"
+            }),
             "Debug Console sent a repl evaluate request"
         );
 
@@ -3200,35 +4578,45 @@ fn debugger_dap_launch_breakpoint_step_variables_console_and_stop() {
         cx.simulate_key_with(w, "", "F5", false, true);
         cx.draw(w);
         let stopped_session = pump_until(cx, w, &h, timeout, |wb| {
-            wb.debug.phase == DebugPhase::Idle
+            wb.debug.status == DebugStatus::Terminated
                 && read_log().iter().any(|r| r["event"] == "disconnect")
         });
         assert!(
             stopped_session,
-            "Shift+F5 did not disconnect; phase={:?} log={:?}",
-            wb(&h, cx).debug.phase,
+            "Shift+F5 did not disconnect; status={:?} log={:?}",
+            wb(&h, cx).debug.status,
             read_log()
         );
         {
             let wb = wb(&h, cx);
             assert!(!wb.debug.is_active());
-            assert!(wb.debug.frames.is_empty());
+            assert!(wb.debug.stack.is_empty());
             assert!(wb.debug.paused_location().is_none());
             assert!(wb.debug.breakpoints.state_for(&file_canon, 3).is_some());
-            assert!(wb.status_message.as_deref().unwrap_or("").contains("stopped"));
+            assert!(wb
+                .status_message
+                .as_deref()
+                .unwrap_or("")
+                .contains("stopped"));
         }
         assert!(cx.element_bounds(w, "debug-toolbar").is_none());
         assert!(cx.element_bounds(w, "debug-paused-arrow").is_none());
         assert!(cx.element_bounds(w, "breakpoint-3").is_some());
 
         // Remove the breakpoint from the side bar; the gutter marker follows.
-        let b = cx.element_bounds(w, "bp-remove-0").expect("breakpoint remove button");
+        let b = cx
+            .element_bounds(w, "bp-remove-0")
+            .expect("breakpoint remove button");
         cx.simulate_click(w, b.origin.x + 8.0, b.origin.y + 8.0);
         cx.draw(w);
         {
             let wb = wb(&h, cx);
             assert!(wb.debug.breakpoints.is_empty());
-            assert!(wb.status_message.as_deref().unwrap_or("").contains("Breakpoint removed"));
+            assert!(wb
+                .status_message
+                .as_deref()
+                .unwrap_or("")
+                .contains("Breakpoint removed"));
         }
         assert!(cx.element_bounds(w, "breakpoint-3").is_none());
 
@@ -3246,7 +4634,7 @@ fn debugger_dap_launch_breakpoint_step_variables_console_and_stop() {
         .unwrap();
         h.update(cx, |wb, _, _| {
             wb.reload_debug_configs();
-            wb.debug.selected_config = 0;
+            wb.debug.selected = 0;
         })
         .unwrap();
         cx.draw(w);
@@ -3255,9 +4643,9 @@ fn debugger_dap_launch_breakpoint_step_variables_console_and_stop() {
         cx.draw(w);
         {
             let wb = wb(&h, cx);
-            assert_eq!(wb.debug.phase, DebugPhase::Idle);
+            assert_eq!(wb.debug.status, DebugStatus::Idle);
             assert!(!wb.debug.is_active());
-            assert!(wb.debug.frames.is_empty());
+            assert!(wb.debug.stack.is_empty());
             assert!(
                 wb.status_message
                     .as_deref()

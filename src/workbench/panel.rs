@@ -10,7 +10,9 @@ use crate::model::document::{Position, char_col_from_utf16};
 use crate::model::terminal::{Cell, TermColor, TerminalModel};
 use crate::services::pty::{TerminalCallback, TerminalEvent, TerminalSession, TerminalSpec};
 
-use super::{FONT_SIZE, FocusArea, PanelTab, TERM_FONT, TERM_LINE_H, TerminalView, Workbench};
+use super::{
+    FONT_SIZE, FocusArea, PanelTab, TERM_FONT, TERM_LINE_H, TerminalView, Workbench,
+};
 
 const PANEL_HEADER_H: f32 = 30.0;
 
@@ -184,7 +186,11 @@ impl Workbench {
         if a == b {
             return None;
         }
-        if a <= b { Some((a, b)) } else { Some((b, a)) }
+        if a <= b {
+            Some((a, b))
+        } else {
+            Some((b, a))
+        }
     }
 
     pub fn terminal_selected_text(&self) -> Option<String> {
@@ -206,7 +212,10 @@ impl Workbench {
                 continue;
             }
             let end_col = end_col.min(row.len().saturating_sub(1));
-            let text: String = row[start_col..=end_col].iter().map(|c| c.ch).collect();
+            let text: String = row[start_col..=end_col]
+                .iter()
+                .map(|c| c.ch)
+                .collect();
             lines.push(text.trim_end().to_string());
         }
         let result = lines.join("\n");
@@ -255,12 +264,8 @@ impl Workbench {
             let total = view.model.scrollback_len() + view.model.rows();
             if total > 0 {
                 view.selection_anchor = Some((0, 0));
-                view.selection_head = Some((
-                    total - 1,
-                    view.cols
-                        .saturating_sub(1)
-                        .min(view.model.cols().saturating_sub(1)),
-                ));
+                view.selection_head =
+                    Some((total - 1, view.cols.saturating_sub(1).min(view.model.cols().saturating_sub(1))));
                 view.scroll_back = 0;
             }
             view.menu_pos = None;
@@ -305,8 +310,8 @@ impl Workbench {
         // - Ctrl+C copies when there is a selection, otherwise sends SIGINT.
         // - Ctrl+Shift+C / Ctrl+Insert copy the selection when present.
         // - Ctrl+V / Ctrl+Shift+V / Shift+Insert paste.
-        let copy_shortcut =
-            (mods.control && mods.shift && lower == "c") || (mods.control && key == "Insert");
+        let copy_shortcut = (mods.control && mods.shift && lower == "c")
+            || (mods.control && key == "Insert");
         if copy_shortcut {
             if self.terminal_copy_selection(window) {
                 cx.notify();
@@ -444,6 +449,26 @@ impl Workbench {
         cx.notify();
     }
 
+    fn terminal_shell_label(&self) -> String {
+        let raw = self
+            .settings
+            .terminal_shell
+            .clone()
+            .or_else(|| std::env::var("SHELL").ok().filter(|s| !s.trim().is_empty()))
+            .unwrap_or_else(|| {
+                if cfg!(windows) {
+                    "cmd.exe".to_string()
+                } else {
+                    "/bin/sh".to_string()
+                }
+            });
+        let first = raw.split_whitespace().next().unwrap_or("sh");
+        std::path::Path::new(first)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| first.to_string())
+    }
+
     // ---- panel rendering ----------------------------------------------------
 
     pub(super) fn render_panel(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -500,25 +525,60 @@ impl Workbench {
                 "Output".to_string(),
                 cx,
             ));
-        if self.debug.is_active()
-            || !self.debug.output.is_empty()
-            || self.panel_tab == PanelTab::DebugConsole
-        {
-            header = header.child(tab_btn(
-                "panel-tab-debug-console",
-                PanelTab::DebugConsole,
-                "Debug Console".to_string(),
-                cx,
-            ));
+        if self.debug.has_console() {
+            let debug_active = self.panel_tab == PanelTab::DebugConsole;
+            let debug_tab_class = if debug_active {
+                "panel-tab active"
+            } else {
+                "panel-tab"
+            };
+            header = header.child(
+                div()
+                    .id("panel-tab-debug")
+                    .class(debug_tab_class)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.panel_tab = PanelTab::DebugConsole;
+                            this.focus = FocusArea::DebugConsole;
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        span()
+                            .id("panel-tab-debug-console")
+                            .class("panel-tab-inner")
+                            .child("Debug Console"),
+                    ),
+            );
         }
         header = header
             .child(tab_btn(
                 "panel-tab-terminal",
                 PanelTab::Terminal,
-                "Terminal".to_string(),
+                format!(">_ {}", self.terminal_shell_label()),
                 cx,
             ))
             .child(div().class("panel-spacer"));
+        if self.panel_tab == PanelTab::DebugConsole {
+            header = header.child(
+                div()
+                    .id("panel-debug-clear")
+                    .class("panel-action")
+                    .title("Clear Console")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.debug.output.clear();
+                            this.debug.console_input.clear();
+                            cx.notify();
+                        }),
+                    )
+                    .child("⌫"),
+            );
+        }
         if self.panel_tab == PanelTab::Terminal {
             header = header.child(
                 div()
@@ -535,6 +595,22 @@ impl Workbench {
                         }),
                     )
                     .child("+"),
+            );
+            header = header.child(
+                div()
+                    .id("panel-terminal-split")
+                    .class("panel-action")
+                    .title("Split Terminal")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.status_message =
+                                Some("Split terminals are not available yet".to_string());
+                            cx.notify();
+                        }),
+                    )
+                    .child("◫"),
             );
             header = header.child(
                 div()
@@ -583,6 +659,34 @@ impl Workbench {
                         }),
                     )
                     .child("↻"),
+            );
+            let maximized = self.panel_h >= self.geom.win_h * 0.45;
+            header = header.child(
+                div()
+                    .id("panel-maximize")
+                    .class("panel-action")
+                    .title(if maximized {
+                        "Restore Panel Size"
+                    } else {
+                        "Maximize Panel Size"
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if this.panel_h >= this.geom.win_h * 0.45 {
+                                this.panel_h = this
+                                    .panel_h_restore
+                                    .clamp(100.0, this.geom.win_h - 180.0);
+                            } else {
+                                this.panel_h_restore = this.panel_h;
+                                this.panel_h = (this.geom.win_h - 140.0).max(220.0);
+                            }
+                            this.schedule_session_save();
+                            cx.notify();
+                        }),
+                    )
+                    .child(if maximized { "⌄" } else { "⌃" }),
             );
         }
         header = header.child(
@@ -658,8 +762,7 @@ impl Workbench {
                         cx.listener(move |this, _, _, cx| {
                             this.load_file(&target);
                             if let Some(idx) = this.active {
-                                let line =
-                                    line.min(this.docs[idx].doc.line_count().saturating_sub(1));
+                                let line = line.min(this.docs[idx].doc.line_count().saturating_sub(1));
                                 let line_text = this.docs[idx].doc.line(line).into_owned();
                                 let col = char_col_from_utf16(&line_text, utf16);
                                 this.docs[idx]
@@ -676,14 +779,68 @@ impl Workbench {
                     )
                     .child(span().class(format!("problem-icon sev-{sev}")).child(icon))
                     .child(span().class("problem-message").child(diag.message.clone()))
-                    .child(
-                        span()
-                            .class("problem-location")
-                            .child(format!("{}:{}", rel, line + 1)),
-                    ),
+                    .child(span().class("problem-location").child(format!(
+                        "{}:{}",
+                        rel,
+                        line + 1
+                    ))),
             );
         }
         body
+    }
+
+    fn render_debug_console_body(&mut self, cx: &mut Context<Self>) -> Div {
+        let mut lines = div().id("debug-console-lines").class("debug-console-lines");
+        if self.debug.output.is_empty() {
+            lines = lines.child(
+                div()
+                    .class("panel-empty")
+                    .child("Debug Console output will appear here."),
+            );
+        } else {
+            let skip = self.debug.output.len().saturating_sub(500);
+            for (offset, line) in self.debug.output[skip..].iter().enumerate() {
+                lines = lines.child(
+                    div()
+                        .id(format!("debug-output-{}", skip + offset))
+                        .class("output-line debug-output-line debug-console-line")
+                        .child(line.clone()),
+                );
+            }
+        }
+        let focused = self.focus == FocusArea::DebugConsole;
+        let mut input = span().class("debug-console-input");
+        if self.debug.console_input.is_empty() {
+            input = input.child(span().class("placeholder").child("Evaluate expression"));
+        } else {
+            input = input.child(self.debug.console_input.clone());
+        }
+        if focused {
+            input = input.child(span().class("caret").child(""));
+        }
+        let row_class = if focused {
+            "debug-console-input-row focus"
+        } else {
+            "debug-console-input-row"
+        };
+        let row = div()
+            .id("debug-console-input-row")
+            .class(row_class)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.focus = FocusArea::DebugConsole;
+                    cx.notify();
+                }),
+            )
+            .child(span().class("debug-console-prompt").child(">"))
+            .child(input);
+        div()
+            .id("panel-body")
+            .class("panel-body panel-output panel-debug-console debug-console")
+            .child(lines)
+            .child(row)
     }
 
     fn render_output_body(&self, _cx: &mut Context<Self>) -> Div {
@@ -714,8 +871,10 @@ impl Workbench {
         let panel_w = self.geom.vp_w;
         let body_h = self.panel_h - PANEL_HEADER_H;
         let term_char_w = (self.char_w * TERM_FONT / FONT_SIZE).max(4.0);
-        let cols = (((panel_w - 18.0) / term_char_w).floor() as i64).clamp(20, 500) as usize;
-        let rows = (((body_h - 12.0) / TERM_LINE_H).floor() as i64).clamp(4, 200) as usize;
+        let cols = (((panel_w - 18.0) / term_char_w).floor() as i64)
+            .clamp(20, 500) as usize;
+        let rows = (((body_h - 12.0) / TERM_LINE_H).floor() as i64)
+            .clamp(4, 200) as usize;
         if let Some(view) = self.terminal.as_mut() {
             if view.cols != cols || view.rows != rows {
                 view.model.resize(rows, cols);
@@ -739,9 +898,7 @@ impl Workbench {
         let (crow, ccol) = view.model.cursor();
         let cursor_combined = view.model.scrollback_len() + crow;
         let cursor_visible = view.exited.is_none() && scroll_back == 0;
-        let cursor_display = cursor_combined
-            .checked_sub(start)
-            .filter(|r| *r < visible.len());
+        let cursor_display = cursor_combined.checked_sub(start).filter(|r| *r < visible.len());
         let selection = self.terminal_selection_range();
         let focused = self.focus == FocusArea::Terminal;
 
@@ -842,8 +999,8 @@ impl Workbench {
             let mut run_sig: Option<(String, Option<String>, Option<String>)> = None;
             let mut spans: Vec<Div> = Vec::new();
             let flush = |run_text: &mut String,
-                         run_sig: &mut Option<(String, Option<String>, Option<String>)>,
-                         spans: &mut Vec<Div>| {
+                             run_sig: &mut Option<(String, Option<String>, Option<String>)>,
+                             spans: &mut Vec<Div>| {
                 if run_text.is_empty() {
                     return;
                 }
@@ -859,7 +1016,9 @@ impl Workbench {
                 }
             };
             for (ci, cell) in row.iter().enumerate() {
-                let is_cursor = cursor_visible && cursor_display == Some(ri) && ci == ccol;
+                let is_cursor = cursor_visible
+                    && cursor_display == Some(ri)
+                    && ci == ccol;
                 let abs_row = start + ri;
                 let is_selected = selection.is_some_and(|(a, b)| {
                     let pos = (abs_row, ci);
@@ -903,47 +1062,42 @@ impl Workbench {
                 .style(format!("left: {mx:.1}px; top: {my:.1}px;"))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
-                    menu_item("terminal-menu-copy", "Copy").on_click(cx.listener(
-                        |this, _, window, cx| {
+                    menu_item("terminal-menu-copy", "Copy")
+                        .on_click(cx.listener(|this, _, window, cx| {
                             this.terminal_copy_selection(window);
                             if let Some(view) = this.terminal.as_mut() {
                                 view.menu_pos = None;
                             }
                             cx.notify();
-                        },
-                    )),
+                        })),
                 )
                 .child(
-                    menu_item("terminal-menu-paste", "Paste").on_click(cx.listener(
-                        |this, _, window, cx| {
+                    menu_item("terminal-menu-paste", "Paste")
+                        .on_click(cx.listener(|this, _, window, cx| {
                             this.terminal_paste_clipboard(window);
                             cx.notify();
-                        },
-                    )),
+                        })),
                 )
                 .child(
-                    menu_item("terminal-menu-select-all", "Select All").on_click(cx.listener(
-                        |this, _, _, cx| {
+                    menu_item("terminal-menu-select-all", "Select All")
+                        .on_click(cx.listener(|this, _, _, cx| {
                             this.terminal_select_all();
                             cx.notify();
-                        },
-                    )),
+                        })),
                 )
                 .child(
-                    menu_item("terminal-menu-clear", "Clear").on_click(cx.listener(
-                        |this, _, _, cx| {
+                    menu_item("terminal-menu-clear", "Clear")
+                        .on_click(cx.listener(|this, _, _, cx| {
                             this.terminal_clear();
                             cx.notify();
-                        },
-                    )),
+                        })),
                 )
                 .child(
-                    menu_item("terminal-menu-restart", "Restart Terminal").on_click(cx.listener(
-                        |this, _, _, cx| {
+                    menu_item("terminal-menu-restart", "Restart Terminal")
+                        .on_click(cx.listener(|this, _, _, cx| {
                             this.restart_terminal(cx);
                             cx.notify();
-                        },
-                    )),
+                        })),
                 );
             body = body.child(menu);
         }
@@ -965,9 +1119,10 @@ fn terminal_cell_at(
     term_char_w: f32,
 ) -> (usize, usize) {
     let start = terminal_visible_start(view);
-    let row = ((rel_y / TERM_LINE_H).floor().max(0.0) as usize).min(view.rows.saturating_sub(1));
-    let col =
-        ((rel_x / term_char_w.max(1.0)).floor().max(0.0) as usize).min(view.cols.saturating_sub(1));
+    let row = ((rel_y / TERM_LINE_H).floor().max(0.0) as usize)
+        .min(view.rows.saturating_sub(1));
+    let col = ((rel_x / term_char_w.max(1.0)).floor().max(0.0) as usize)
+        .min(view.cols.saturating_sub(1));
     (start + row, col)
 }
 

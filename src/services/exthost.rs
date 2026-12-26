@@ -155,6 +155,12 @@ pub struct ExtensionInfo {
     /// `contributes.iconThemes` entries (resolved to absolute file paths).
     #[serde(default)]
     pub icon_themes: Vec<IconThemeContribution>,
+    /// `contributes.viewsContainers.activitybar` entries.
+    #[serde(default)]
+    pub view_containers: Vec<ViewContainerContribution>,
+    /// `contributes.views` entries (tree/webview views in any container).
+    #[serde(default)]
+    pub views: Vec<ViewContribution>,
     /// Whether the extension is enabled (false when disabled globally or in
     /// this workspace). Disabled extensions are listed but never activated.
     #[serde(default = "default_enabled")]
@@ -194,6 +200,48 @@ pub struct IconThemeContribution {
     pub path: PathBuf,
     #[serde(default)]
     pub extension: Option<String>,
+}
+
+/// One activity-bar view container declared in
+/// `contributes.viewsContainers.activitybar`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewContainerContribution {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub icon: Option<PathBuf>,
+    #[serde(default)]
+    pub when: Option<String>,
+    #[serde(default)]
+    pub extension: Option<String>,
+}
+
+/// One contributed view (`contributes.views.<container>`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewContribution {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub container: String,
+    /// View kind (`tree` or `webview`). `type` is the manifest key.
+    #[serde(rename = "type", default = "default_view_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub icon: Option<PathBuf>,
+    #[serde(default)]
+    pub when: Option<String>,
+    #[serde(default)]
+    pub extension: Option<String>,
+}
+
+fn default_view_kind() -> String {
+    "tree".to_string()
 }
 
 /// One command declared in an extension's `contributes.commands`.
@@ -294,6 +342,84 @@ pub struct ExtDiagnostic {
     pub code: Option<String>,
 }
 
+/// One serialized node returned by a `TreeDataProvider`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtTreeItem {
+    #[serde(default)]
+    pub handle: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub tooltip: Option<String>,
+    #[serde(default)]
+    pub icon: Option<String>,
+    /// 0 = none, 1 = collapsed, 2 = expanded.
+    #[serde(default)]
+    pub collapsible_state: u8,
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub context_value: Option<String>,
+    #[serde(default)]
+    pub command: Option<ExtTreeCommand>,
+    #[serde(default)]
+    pub resource_uri: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtTreeCommand {
+    #[serde(default)]
+    pub command: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub arguments: Vec<Value>,
+}
+
+/// Snapshot of the active debug session mirrored into `vscode.debug`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtDebugSession {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub debug_type: String,
+    pub name: String,
+    #[serde(default)]
+    pub configuration: Value,
+    /// Workspace root path; exposed as the session's `workspaceFolder`.
+    #[serde(default)]
+    pub workspace_folder: Option<PathBuf>,
+}
+
+/// One breakpoint mirrored between the core debugger and `vscode.debug`.
+/// `line` is zero-based.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtDebugBreakpoint {
+    pub id: String,
+    pub path: PathBuf,
+    #[serde(default)]
+    pub line: usize,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub verified: bool,
+    #[serde(default)]
+    pub condition: Option<String>,
+    #[serde(default)]
+    pub hit_condition: Option<String>,
+    #[serde(default)]
+    pub log_message: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
 /// Messages sent from Rust to the Bun extension host.
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "type")]
@@ -329,6 +455,45 @@ pub enum ExtHostMessage {
     UpdateSettings { settings: Value },
     #[serde(rename = "ackEdit")]
     AckEdit { id: i64, ok: bool },
+    /// Active debug session and breakpoint snapshot. The host diffs this
+    /// against its local state to fire `vscode.debug` events.
+    #[serde(rename = "debugState")]
+    DebugState {
+        #[serde(rename = "activeSession")]
+        active_session: Option<ExtDebugSession>,
+        breakpoints: Vec<ExtDebugBreakpoint>,
+    },
+    /// Result for a host -> parent debug request (`startDebugging`,
+    /// `stopDebugging`, `addBreakpoints`, `removeBreakpoints`). `breakpoints`
+    /// carries the authoritative list for breakpoint mutations.
+    #[serde(rename = "ackDebug")]
+    AckDebug {
+        id: i64,
+        ok: bool,
+        #[serde(default)]
+        error: Option<String>,
+        #[serde(default)]
+        breakpoints: Option<Vec<ExtDebugBreakpoint>>,
+    },
+    #[serde(rename = "getTreeChildren")]
+    GetTreeChildren {
+        id: i64,
+        #[serde(rename = "viewId")]
+        view_id: String,
+        #[serde(default)]
+        parent: Option<String>,
+    },
+    #[serde(rename = "webviewMessage")]
+    WebviewMessage {
+        #[serde(rename = "panelId")]
+        panel_id: String,
+        message: Value,
+    },
+    #[serde(rename = "disposeWebview")]
+    DisposeWebview {
+        #[serde(rename = "panelId")]
+        panel_id: String,
+    },
     #[serde(rename = "shutdown")]
     Shutdown,
 }
@@ -386,6 +551,54 @@ pub enum ExtHostEvent {
     },
     /// The extension asked to open a document (`vscode.open`, `vscode.openWith`).
     OpenDocument { path: PathBuf },
+    /// `vscode.debug.startDebugging(folder, nameOrConfiguration)`.
+    DebugStart {
+        request_id: i64,
+        name: Option<String>,
+        configuration: Option<Value>,
+        folder: Option<PathBuf>,
+    },
+    /// `vscode.debug.stopDebugging(session?)`.
+    DebugStop {
+        request_id: i64,
+        session_id: Option<String>,
+    },
+    /// `vscode.debug.addBreakpoints(breakpoints)`.
+    DebugAddBreakpoints {
+        request_id: i64,
+        breakpoints: Vec<ExtDebugBreakpoint>,
+    },
+    /// `vscode.debug.removeBreakpoints(breakpoints)`.
+    DebugRemoveBreakpoints {
+        request_id: i64,
+        breakpoints: Vec<ExtDebugBreakpoint>,
+    },
+    /// A `TreeDataProvider` registered for a contributed view.
+    TreeProvider { view_id: String },
+    /// Tree data changed and the view should reload its roots.
+    TreeRefresh { view_id: String },
+    /// Reply to `GetTreeChildren`.
+    TreeChildren {
+        request_id: i64,
+        view_id: String,
+        parent: Option<String>,
+        items: Vec<ExtTreeItem>,
+        error: Option<String>,
+    },
+    /// A `window.createWebviewPanel` call.
+    WebviewCreated {
+        panel_id: String,
+        view_type: String,
+        title: String,
+    },
+    /// `webview.html = ...` update.
+    WebviewUpdate { panel_id: String, html: String },
+    /// `webview.postMessage(...)` delivered to the workbench.
+    WebviewPostMessage { panel_id: String, message: Value },
+    /// `panel.reveal(...)`.
+    WebviewReveal { panel_id: String },
+    /// Extension disposed its panel via `panel.dispose()`.
+    WebviewDispose { panel_id: String },
     /// The Bun process exited (stdout closed and the child was reaped).
     Exited { code: Option<i32> },
 }
@@ -737,6 +950,35 @@ impl ExtensionHost {
         })
     }
 
+    /// Ask a contributed `TreeDataProvider` for its root or child items.
+    pub fn request_tree_children(
+        &self,
+        view_id: &str,
+        parent: Option<&str>,
+        request_id: i64,
+    ) -> bool {
+        self.send(ExtHostMessage::GetTreeChildren {
+            id: request_id,
+            view_id: view_id.to_string(),
+            parent: parent.map(str::to_string),
+        })
+    }
+
+    /// Deliver a webview UI message to the extension's `onDidReceiveMessage`.
+    pub fn webview_message(&self, panel_id: &str, message: Value) -> bool {
+        self.send(ExtHostMessage::WebviewMessage {
+            panel_id: panel_id.to_string(),
+            message,
+        })
+    }
+
+    /// Tell the extension that the user closed a webview panel.
+    pub fn dispose_webview(&self, panel_id: &str) -> bool {
+        self.send(ExtHostMessage::DisposeWebview {
+            panel_id: panel_id.to_string(),
+        })
+    }
+
     /// OS process id of the Bun host, if it was spawned.
     pub fn pid(&self) -> Option<u32> {
         self.inner.pid
@@ -1069,6 +1311,106 @@ struct RawOpenDocument {
     path: PathBuf,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawDebugStart {
+    #[serde(default)]
+    request_id: i64,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    configuration: Option<Value>,
+    #[serde(default)]
+    folder: Option<PathBuf>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawDebugStop {
+    #[serde(default)]
+    request_id: i64,
+    #[serde(default)]
+    session_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawDebugBreakpoints {
+    #[serde(default)]
+    request_id: i64,
+    #[serde(default)]
+    breakpoints: Vec<ExtDebugBreakpoint>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawViewEvent {
+    #[serde(default)]
+    view_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawTreeChildren {
+    #[serde(default)]
+    request_id: i64,
+    #[serde(default)]
+    view_id: String,
+    #[serde(default)]
+    parent: Option<String>,
+    #[serde(default)]
+    items: Vec<ExtTreeItem>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawTreeError {
+    #[serde(default)]
+    request_id: i64,
+    #[serde(default)]
+    view_id: String,
+    #[serde(default)]
+    error: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawWebviewCreated {
+    #[serde(default)]
+    panel_id: String,
+    #[serde(default)]
+    view_type: String,
+    #[serde(default)]
+    title: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawWebviewUpdate {
+    #[serde(default)]
+    panel_id: String,
+    #[serde(default)]
+    html: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawWebviewPostMessage {
+    #[serde(default)]
+    panel_id: String,
+    #[serde(default)]
+    message: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawWebviewPanel {
+    #[serde(default)]
+    panel_id: String,
+}
+
 fn default_output_channel() -> String {
     "Extension Host".to_string()
 }
@@ -1161,6 +1503,115 @@ fn parse_event(value: Value) -> Result<Option<ExtHostEvent>, String> {
                 serde_json::from_value(value).map_err(|e| format!("bad openDocument event: {e}"))?;
             ExtHostEvent::OpenDocument { path: raw.path }
         }
+        "startDebugging" => {
+            let raw: RawDebugStart = serde_json::from_value(value)
+                .map_err(|e| format!("bad startDebugging event: {e}"))?;
+            ExtHostEvent::DebugStart {
+                request_id: raw.request_id,
+                name: raw.name,
+                configuration: raw.configuration,
+                folder: raw.folder,
+            }
+        }
+        "stopDebugging" => {
+            let raw: RawDebugStop = serde_json::from_value(value)
+                .map_err(|e| format!("bad stopDebugging event: {e}"))?;
+            ExtHostEvent::DebugStop {
+                request_id: raw.request_id,
+                session_id: raw.session_id,
+            }
+        }
+        "addBreakpoints" => {
+            let raw: RawDebugBreakpoints = serde_json::from_value(value)
+                .map_err(|e| format!("bad addBreakpoints event: {e}"))?;
+            ExtHostEvent::DebugAddBreakpoints {
+                request_id: raw.request_id,
+                breakpoints: raw.breakpoints,
+            }
+        }
+        "removeBreakpoints" => {
+            let raw: RawDebugBreakpoints = serde_json::from_value(value)
+                .map_err(|e| format!("bad removeBreakpoints event: {e}"))?;
+            ExtHostEvent::DebugRemoveBreakpoints {
+                request_id: raw.request_id,
+                breakpoints: raw.breakpoints,
+            }
+        }
+        "treeProvider" => {
+            let raw: RawViewEvent =
+                serde_json::from_value(value).map_err(|e| format!("bad treeProvider event: {e}"))?;
+            ExtHostEvent::TreeProvider {
+                view_id: raw.view_id,
+            }
+        }
+        "treeRefresh" => {
+            let raw: RawViewEvent =
+                serde_json::from_value(value).map_err(|e| format!("bad treeRefresh event: {e}"))?;
+            ExtHostEvent::TreeRefresh {
+                view_id: raw.view_id,
+            }
+        }
+        "treeChildren" => {
+            let raw: RawTreeChildren =
+                serde_json::from_value(value).map_err(|e| format!("bad treeChildren event: {e}"))?;
+            ExtHostEvent::TreeChildren {
+                request_id: raw.request_id,
+                view_id: raw.view_id,
+                parent: raw.parent,
+                items: raw.items,
+                error: raw.error,
+            }
+        }
+        "treeError" => {
+            let raw: RawTreeError =
+                serde_json::from_value(value).map_err(|e| format!("bad treeError event: {e}"))?;
+            ExtHostEvent::TreeChildren {
+                request_id: raw.request_id,
+                view_id: raw.view_id,
+                parent: None,
+                items: Vec::new(),
+                error: Some(raw.error),
+            }
+        }
+        "webviewCreated" => {
+            let raw: RawWebviewCreated = serde_json::from_value(value)
+                .map_err(|e| format!("bad webviewCreated event: {e}"))?;
+            ExtHostEvent::WebviewCreated {
+                panel_id: raw.panel_id,
+                view_type: raw.view_type,
+                title: raw.title,
+            }
+        }
+        "webviewUpdate" => {
+            let raw: RawWebviewUpdate = serde_json::from_value(value)
+                .map_err(|e| format!("bad webviewUpdate event: {e}"))?;
+            ExtHostEvent::WebviewUpdate {
+                panel_id: raw.panel_id,
+                html: raw.html,
+            }
+        }
+        "webviewPostMessage" => {
+            let raw: RawWebviewPostMessage = serde_json::from_value(value)
+                .map_err(|e| format!("bad webviewPostMessage event: {e}"))?;
+            ExtHostEvent::WebviewPostMessage {
+                panel_id: raw.panel_id,
+                message: raw.message,
+            }
+        }
+        "webviewReveal" => {
+            let raw: RawWebviewPanel = serde_json::from_value(value)
+                .map_err(|e| format!("bad webviewReveal event: {e}"))?;
+            ExtHostEvent::WebviewReveal {
+                panel_id: raw.panel_id,
+            }
+        }
+        "webviewDispose" => {
+            let raw: RawWebviewPanel = serde_json::from_value(value)
+                .map_err(|e| format!("bad webviewDispose event: {e}"))?;
+            ExtHostEvent::WebviewDispose {
+                panel_id: raw.panel_id,
+            }
+        }
         _ => return Ok(None),
     };
     Ok(Some(event))
@@ -1237,6 +1688,91 @@ mod tests {
                 assert_eq!(extensions[0].path, PathBuf::from("/tmp/ext"));
                 assert_eq!(commands[0].command, "sample.hello");
                 assert_eq!(commands[0].title, "Hello");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn serializes_debug_bridge_messages_and_parses_requests() {
+        let msg = ExtHostMessage::DebugState {
+            active_session: Some(ExtDebugSession {
+                id: "debug-1".into(),
+                debug_type: "mock".into(),
+                name: "Mock Debug".into(),
+                configuration: json!({ "name": "Mock Debug", "type": "mock" }),
+                workspace_folder: Some(PathBuf::from("/tmp/ws")),
+            }),
+            breakpoints: vec![ExtDebugBreakpoint {
+                id: "/tmp/ws/main.rs:2".into(),
+                path: PathBuf::from("/tmp/ws/main.rs"),
+                line: 2,
+                enabled: true,
+                verified: false,
+                condition: Some("x".into()),
+                hit_condition: None,
+                log_message: None,
+            }],
+        };
+        let value = serde_json::to_value(&msg).unwrap();
+        assert_eq!(value["type"], "debugState");
+        assert_eq!(value["activeSession"]["id"], "debug-1");
+        assert_eq!(value["activeSession"]["type"], "mock");
+        assert_eq!(value["activeSession"]["workspaceFolder"], "/tmp/ws");
+        assert_eq!(value["breakpoints"][0]["hitCondition"], serde_json::Value::Null);
+        assert_eq!(value["breakpoints"][0]["enabled"], true);
+
+        let ack = serde_json::to_value(ExtHostMessage::AckDebug {
+            id: 9,
+            ok: false,
+            error: Some("nope".into()),
+            breakpoints: None,
+        })
+        .unwrap();
+        assert_eq!(ack["type"], "ackDebug");
+        assert_eq!(ack["id"], 9);
+        assert_eq!(ack["ok"], false);
+        assert_eq!(ack["error"], "nope");
+
+        let start = parse_event(json!({
+            "type": "startDebugging",
+            "requestId": 4,
+            "configuration": { "name": "Mock", "type": "mock", "request": "launch" }
+        }))
+        .unwrap()
+        .unwrap();
+        match start {
+            ExtHostEvent::DebugStart {
+                request_id,
+                name,
+                configuration,
+                folder,
+            } => {
+                assert_eq!(request_id, 4);
+                assert_eq!(name, None);
+                assert_eq!(configuration.unwrap()["name"], "Mock");
+                assert_eq!(folder, None);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let add = parse_event(json!({
+            "type": "addBreakpoints",
+            "requestId": 5,
+            "breakpoints": [{ "id": "a:1", "path": "/tmp/a.rs", "line": 1, "enabled": true, "verified": false }]
+        }))
+        .unwrap()
+        .unwrap();
+        match add {
+            ExtHostEvent::DebugAddBreakpoints {
+                request_id,
+                breakpoints,
+            } => {
+                assert_eq!(request_id, 5);
+                assert_eq!(breakpoints.len(), 1);
+                assert_eq!(breakpoints[0].id, "a:1");
+                assert_eq!(breakpoints[0].path, PathBuf::from("/tmp/a.rs"));
+                assert!(breakpoints[0].enabled);
             }
             other => panic!("unexpected event: {other:?}"),
         }

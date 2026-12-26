@@ -234,14 +234,90 @@ impl Workbench {
                     }
                 }
             }
-            PaletteMode::DebugConfigs => {
-                for (idx, cfg) in self.debug.configs.iter().enumerate() {
-                    let label = cfg.name.clone();
-                    let detail = if idx == self.debug.selected_config {
-                        format!("{} · Current", cfg.debug_type)
-                    } else {
-                        format!("{} · {}", cfg.debug_type, cfg.request)
+            PaletteMode::References => {
+                let root = self.workspace.root.clone();
+                for loc in &self.references {
+                    let rel = match &root {
+                        Some(r) => loc
+                            .path
+                            .strip_prefix(r)
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|_| loc.path.display().to_string()),
+                        None => loc.path.display().to_string(),
                     };
+                    let line = loc.range.start.line as usize;
+                    let label = format!(
+                        "{rel}:{}:{}",
+                        line + 1,
+                        loc.range.start.character as usize + 1
+                    );
+                    let detail = self.line_preview(&loc.path, line);
+                    let payload = PalettePayload::Location {
+                        path: loc.path.clone(),
+                        line,
+                        utf16_col: loc.range.start.character,
+                    };
+                    if query.is_empty() {
+                        scored.push((
+                            0,
+                            PaletteItem {
+                                label,
+                                detail,
+                                positions: Vec::new(),
+                                payload,
+                            },
+                        ));
+                    } else if let Some(m) = fuzzy_match(query, &label) {
+                        scored.push((
+                            m.score,
+                            PaletteItem {
+                                label,
+                                detail,
+                                positions: m.positions,
+                                payload,
+                            },
+                        ));
+                    }
+                }
+            }
+            PaletteMode::CodeActions => {
+                for (idx, action) in self.code_actions.iter().enumerate() {
+                    let label = action.title.clone();
+                    let mut detail = action.kind.clone().unwrap_or_default();
+                    if action.is_preferred {
+                        if !detail.is_empty() {
+                            detail.push_str(" · ");
+                        }
+                        detail.push_str("preferred");
+                    }
+                    let payload = PalettePayload::CodeAction(idx);
+                    if query.is_empty() {
+                        scored.push((
+                            0,
+                            PaletteItem {
+                                label,
+                                detail,
+                                positions: Vec::new(),
+                                payload,
+                            },
+                        ));
+                    } else if let Some(m) = fuzzy_match(query, &label) {
+                        scored.push((
+                            m.score,
+                            PaletteItem {
+                                label,
+                                detail,
+                                positions: m.positions,
+                                payload,
+                            },
+                        ));
+                    }
+                }
+            }
+            PaletteMode::DebugConfigs => {
+                for (idx, config) in self.debug.configs.iter().enumerate() {
+                    let label = config.name.clone();
+                    let detail = format!("{} · {}", config.kind, config.request);
                     let payload = PalettePayload::DebugConfig(idx);
                     if query.is_empty() {
                         scored.push((
@@ -310,6 +386,25 @@ impl Workbench {
             .collect()
     }
 
+    fn line_preview(&self, path: &std::path::Path, line: usize) -> String {
+        let key = Self::diag_key(path);
+        if let Some(open) = self
+            .docs
+            .iter()
+            .find(|o| o.doc.path.as_ref().is_some_and(|p| Self::diag_key(p) == key))
+        {
+            if line < open.doc.line_count() {
+                return open.doc.line(line).trim().to_string();
+            }
+        }
+        if let Ok(text) = std::fs::read_to_string(path) {
+            if let Some(l) = text.split('\n').nth(line) {
+                return l.trim().to_string();
+            }
+        }
+        String::new()
+    }
+
     fn rebuild_palette(&mut self, query: &str) {
         let Overlay::Palette(state) = &mut self.overlay else {
             return;
@@ -355,13 +450,15 @@ impl Workbench {
                     self.run_extension_command(&command, cx);
                     return;
                 }
+                PalettePayload::CodeAction(idx) => {
+                    self.apply_code_action(idx, cx);
+                    return;
+                }
                 PalettePayload::DebugConfig(idx) => {
                     if idx < self.debug.configs.len() {
-                        self.debug.selected_config = idx;
-                        self.status_message = Some(format!(
-                            "Debug configuration: {}",
-                            self.debug.configs[idx].name
-                        ));
+                        self.debug.selected = idx;
+                        let name = self.debug.configs[idx].name.clone();
+                        self.status_message = Some(format!("Selected configuration: {name}"));
                     }
                 }
                 PalettePayload::Location {
@@ -374,12 +471,12 @@ impl Workbench {
                         let line_count = self.docs[idx].doc.line_count();
                         let line = line.min(line_count.saturating_sub(1));
                         let line_text = self.docs[idx].doc.line(line).into_owned();
-                        let col =
-                            crate::model::document::char_col_from_utf16(&line_text, utf16_col);
+                        let col = crate::model::document::char_col_from_utf16(&line_text, utf16_col);
                         self.docs[idx]
                             .doc
                             .set_cursor(crate::model::document::Position::new(line, col), false);
-                        self.docs[idx].scroll_y = (line as f32 * super::LINE_H - 80.0).max(0.0);
+                        self.docs[idx].scroll_y =
+                            (line as f32 * super::LINE_H - 80.0).max(0.0);
                         self.clamp_scroll();
                         self.ensure_cursor_visible();
                         self.focus = FocusArea::Editor;
@@ -567,7 +664,7 @@ impl Workbench {
             return;
         };
         match state.action {
-            ConfirmAction::CloseTab(idx) => {
+            ConfirmAction::CloseTab(idx, group) => {
                 if save {
                     let has_path = self.docs.get(idx).is_some_and(|o| o.doc.path.is_some());
                     if has_path {
@@ -582,14 +679,14 @@ impl Workbench {
                                 }
                             }
                         }
-                        self.close_tab_now(idx);
+                        self.close_tab_in_group_now(idx, group);
                     } else {
                         // Untitled buffer: make it active and ask for a path.
                         self.active = Some(idx);
                         self.save_as_prompt();
                     }
                 } else {
-                    self.close_tab_now(idx);
+                    self.close_tab_in_group_now(idx, group);
                 }
             }
             ConfirmAction::DiscardFile {
@@ -648,7 +745,9 @@ impl Workbench {
             PaletteMode::ColorTheme => "Select color theme",
             PaletteMode::IconTheme => "Select file icon theme",
             PaletteMode::Symbols => "Go to symbol in editor",
-            PaletteMode::DebugConfigs => "Select debug configuration",
+            PaletteMode::References => "Select reference",
+            PaletteMode::CodeActions => "Select a code action",
+            PaletteMode::DebugConfigs => "Select a debug configuration",
         };
         let input = if state.query.is_empty() {
             span().class("palette-input placeholder").child(placeholder)
@@ -740,7 +839,7 @@ impl Workbench {
                 .child("Cancel"),
         );
         match state.action {
-            ConfirmAction::CloseTab(_) => {
+            ConfirmAction::CloseTab(..) => {
                 buttons = buttons
                     .child(
                         div()
@@ -760,15 +859,14 @@ impl Workbench {
                     );
             }
             ConfirmAction::DiscardFile { .. } => {
-                buttons =
-                    buttons.child(
-                        div()
-                            .class("btn danger")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.confirm_choice(true, window, cx)
-                            }))
-                            .child("Discard"),
-                    );
+                buttons = buttons.child(
+                    div()
+                        .class("btn danger")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.confirm_choice(true, window, cx)
+                        }))
+                        .child("Discard"),
+                );
             }
         }
         div()
