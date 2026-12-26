@@ -1,5 +1,7 @@
 //! Command palette, quick open, input prompts and confirmation dialogs.
 
+use std::path::PathBuf;
+
 use blenderui::prelude::*;
 
 use crate::model::commands::COMMANDS;
@@ -109,6 +111,148 @@ impl Workbench {
                         line: sym.selection.start.line as usize,
                         utf16_col: sym.selection.start.character,
                     };
+                    if query.is_empty() {
+                        scored.push((
+                            0,
+                            PaletteItem {
+                                label,
+                                detail,
+                                positions: Vec::new(),
+                                payload,
+                            },
+                        ));
+                    } else if let Some(m) = fuzzy_match(query, &label) {
+                        scored.push((
+                            m.score,
+                            PaletteItem {
+                                label,
+                                detail,
+                                positions: m.positions,
+                                payload,
+                            },
+                        ));
+                    }
+                }
+            }
+            PaletteMode::WorkspaceSymbols => {
+                for sym in &self.workspace_symbols {
+                    let kind = crate::services::lsp::symbol_kind_label(sym.kind);
+                    let detail = if sym.detail.is_empty() {
+                        kind.to_string()
+                    } else {
+                        format!("{} · {}", sym.detail, kind)
+                    };
+                    let payload = PalettePayload::Location {
+                        path: sym.path.clone(),
+                        line: sym.selection.start.line as usize,
+                        utf16_col: sym.selection.start.character,
+                    };
+                    if query.is_empty() {
+                        scored.push((
+                            0,
+                            PaletteItem {
+                                label: sym.name.clone(),
+                                detail,
+                                positions: Vec::new(),
+                                payload,
+                            },
+                        ));
+                    } else if let Some(m) = fuzzy_match(query, &sym.name) {
+                        scored.push((
+                            m.score,
+                            PaletteItem {
+                                label: sym.name.clone(),
+                                detail,
+                                positions: m.positions,
+                                payload,
+                            },
+                        ));
+                    }
+                }
+            }
+            PaletteMode::References => {
+                let mut line_cache: std::collections::HashMap<PathBuf, Vec<String>> =
+                    std::collections::HashMap::new();
+                for loc in &self.references {
+                    let rel = match &self.workspace.root {
+                        Some(r) => loc
+                            .path
+                            .strip_prefix(r)
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|_| loc.path.display().to_string()),
+                        None => loc.path.display().to_string(),
+                    };
+                    let line_no = loc.range.start.line as usize;
+                    let mut preview = String::new();
+                    if let Some(open) = self.docs.iter().find(|o| {
+                        o.doc
+                            .path
+                            .as_ref()
+                            .is_some_and(|p| Workbench::diag_key(p) == Workbench::diag_key(&loc.path))
+                    }) {
+                        if line_no < open.doc.line_count() {
+                            preview = open.doc.line(line_no).trim().to_string();
+                        }
+                    } else if let Some(lines) = line_cache.get(&loc.path) {
+                        if let Some(text) = lines.get(line_no) {
+                            preview = text.trim().to_string();
+                        }
+                    } else if let Ok(text) = std::fs::read_to_string(&loc.path) {
+                        let lines: Vec<String> = text.lines().map(str::to_string).collect();
+                        if let Some(text) = lines.get(line_no) {
+                            preview = text.trim().to_string();
+                        }
+                        line_cache.insert(loc.path.clone(), lines);
+                    }
+                    if preview.chars().count() > 80 {
+                        preview = preview.chars().take(80).collect::<String>() + "…";
+                    }
+                    let label = format!(
+                        "{}:{}:{}",
+                        rel,
+                        line_no + 1,
+                        loc.range.start.character + 1
+                    );
+                    let payload = PalettePayload::Location {
+                        path: loc.path.clone(),
+                        line: line_no,
+                        utf16_col: loc.range.start.character,
+                    };
+                    if query.is_empty() {
+                        scored.push((
+                            0,
+                            PaletteItem {
+                                label,
+                                detail: preview,
+                                positions: Vec::new(),
+                                payload,
+                            },
+                        ));
+                    } else if let Some(m) = fuzzy_match(query, &label) {
+                        scored.push((
+                            m.score,
+                            PaletteItem {
+                                label,
+                                detail: preview,
+                                positions: m.positions,
+                                payload,
+                            },
+                        ));
+                    }
+                }
+            }
+            PaletteMode::CodeActions => {
+                for (i, action) in self.code_actions.iter().enumerate() {
+                    let label = action.title.clone();
+                    let mut detail = action.kind.clone();
+                    if action.is_preferred {
+                        detail = if detail.is_empty() {
+                            "preferred".to_string()
+                        } else {
+                            format!("{detail} · preferred")
+                        };
+                    }
+                    let payload = PalettePayload::CodeAction(i);
                     if query.is_empty() {
                         scored.push((
                             0,
@@ -291,6 +435,32 @@ impl Workbench {
         }
     }
 
+    fn rebuild_palette_query(&mut self, query: &str, cx: &mut Context<Self>) {
+        self.rebuild_palette(query);
+        if matches!(
+            &self.overlay,
+            Overlay::Palette(s) if s.mode == PaletteMode::WorkspaceSymbols
+        ) {
+            self.lsp_request_workspace_symbols(query.to_string(), cx);
+        }
+    }
+
+    /// Rebuild palette rows from current model state (used when async LSP
+    /// results arrive while the palette stays open).
+    pub(crate) fn refresh_palette(&mut self) {
+        let (mode, query) = match &self.overlay {
+            Overlay::Palette(s) => (s.mode, s.query.clone()),
+            _ => return,
+        };
+        let items = self.build_palette_items(mode, &query);
+        if let Overlay::Palette(s) = &mut self.overlay {
+            s.items = items;
+            if s.selected >= s.items.len() {
+                s.selected = s.items.len().saturating_sub(1);
+            }
+        }
+    }
+
     fn accept_palette_item(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Overlay::Palette(state) = std::mem::replace(&mut self.overlay, Overlay::None) else {
             return;
@@ -322,6 +492,9 @@ impl Workbench {
                 PalettePayload::ExtensionCommand(command) => {
                     self.run_extension_command(&command, cx);
                     return;
+                }
+                PalettePayload::CodeAction(idx) => {
+                    self.apply_code_action(idx, cx);
                 }
                 PalettePayload::Location {
                     path,
@@ -403,7 +576,7 @@ impl Workbench {
                     q.pop();
                 }
                 let query = q.clone();
-                self.rebuild_palette(&query);
+                self.rebuild_palette_query(&query, cx);
             }
             "Delete" => {
                 let q = match &mut self.overlay {
@@ -416,7 +589,7 @@ impl Workbench {
                 if mods.control {
                     super::delete_word_forward(q);
                     let query = q.clone();
-                    self.rebuild_palette(&query);
+                    self.rebuild_palette_query(&query, cx);
                 }
             }
             "space" => {
@@ -425,7 +598,7 @@ impl Workbench {
                         Overlay::Palette(s) => s.query.clone(),
                         _ => String::new(),
                     };
-                    self.rebuild_palette(&format!("{q} "));
+                    self.rebuild_palette_query(&format!("{q} "), cx);
                 }
             }
             _ => {
@@ -436,7 +609,7 @@ impl Workbench {
                                 Overlay::Palette(s) => s.query.clone(),
                                 _ => String::new(),
                             };
-                            self.rebuild_palette(&format!("{q}{ch}"));
+                            self.rebuild_palette_query(&format!("{q}{ch}"), cx);
                         }
                     }
                 }
@@ -607,6 +780,9 @@ impl Workbench {
             PaletteMode::ColorTheme => "Select color theme",
             PaletteMode::IconTheme => "Select file icon theme",
             PaletteMode::Symbols => "Go to symbol in editor",
+            PaletteMode::WorkspaceSymbols => "Go to symbol in workspace",
+            PaletteMode::References => "References",
+            PaletteMode::CodeActions => "Select a code action",
         };
         let input = if state.query.is_empty() {
             span().class("palette-input placeholder").child(placeholder)

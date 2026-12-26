@@ -54,7 +54,7 @@ pub(super) fn classic_file_icon(lang: Language) -> Div {
 
 impl Workbench {
     pub(crate) fn render_activity(&mut self, cx: &mut Context<Self>) -> Div {
-        let items: [(SidebarView, &str, &str); 4] = [
+        let items: [(SidebarView, &str, &str); 5] = [
             (
                 SidebarView::Explorer,
                 "Explorer",
@@ -65,6 +65,11 @@ impl Workbench {
                 SidebarView::SourceControl,
                 "Source Control",
                 "assets/icons/git.svg",
+            ),
+            (
+                SidebarView::RunDebug,
+                "Run and Debug",
+                "assets/icons/debug.svg",
             ),
             (
                 SidebarView::Extensions,
@@ -136,6 +141,7 @@ impl Workbench {
             SidebarView::Explorer => "Explorer",
             SidebarView::Search => "Search",
             SidebarView::SourceControl => "Source Control",
+            SidebarView::RunDebug => "Run and Debug",
             SidebarView::Extensions => "Extensions",
             SidebarView::Settings => "Settings",
         };
@@ -143,6 +149,7 @@ impl Workbench {
             SidebarView::Explorer => self.render_explorer_body(cx),
             SidebarView::Search => self.render_search_body(cx),
             SidebarView::SourceControl => self.render_scm_body(cx),
+            SidebarView::RunDebug => self.render_run_debug_body(cx),
             SidebarView::Extensions => self.render_extensions_body(cx),
             SidebarView::Settings => self.render_settings_body(cx),
         };

@@ -13,15 +13,20 @@ use std::thread;
 use blenderui::prelude::*;
 use serde_json::json;
 
-use crate::model::document::{Position, char_col_from_utf16, display_col, utf16_col};
+use crate::model::document::{
+    Position, TextDocument, char_col_from_utf16, display_col, utf16_col,
+};
 use crate::model::syntax::Language;
 use crate::services::lsp::{
     CompletionItem, Diagnostic, LspCallback, LspClient, LspEvent, LspRequestTag, ServerSpec,
-    command_available, parse_completion, parse_hover, parse_locations, parse_symbols,
-    parse_text_edits, uri_from_path,
+    TextEdit, WorkspaceEditFile, command_available, parse_code_actions, parse_completion,
+    parse_hover, parse_locations, parse_prepare_rename, parse_symbols, parse_text_edits,
+    parse_workspace_edit, uri_from_path,
 };
 
-use super::{CompletionState, HoverState, LINE_H, TEXT_PAD, Workbench};
+use super::{
+    CompletionState, HoverState, LINE_H, Overlay, PaletteMode, RenameState, TEXT_PAD, Workbench,
+};
 
 const MAX_COMPLETION_ROWS: usize = 12;
 
@@ -257,6 +262,13 @@ impl Workbench {
         {
             self.hover = None;
         }
+        if self
+            .rename
+            .as_ref()
+            .is_some_and(|r| Self::diag_key(&r.path) == key)
+        {
+            self.rename = None;
+        }
     }
 
     /// Send accumulated incremental changes for every open document to its
@@ -309,6 +321,10 @@ impl Workbench {
         self.diagnostics.clear();
         self.completion = None;
         self.hover = None;
+        self.rename = None;
+        self.references.clear();
+        self.code_actions.clear();
+        self.workspace_symbols.clear();
     }
 
     // ---- requests -----------------------------------------------------------
@@ -448,6 +464,354 @@ impl Workbench {
         let _ = idx;
     }
 
+    fn word_range_at(&self, idx: usize, pos: Position) -> Option<(Position, Position)> {
+        let open = self.docs.get(idx)?;
+        if pos.line >= open.doc.line_count() {
+            return None;
+        }
+        let line = open.doc.line(pos.line).into_owned();
+        let chars: Vec<char> = line.chars().collect();
+        if chars.is_empty() {
+            return None;
+        }
+        let is_word = |c: char| c.is_alphanumeric() || c == '_';
+        let mut col = pos.col.min(chars.len());
+        if col == chars.len() || !is_word(chars[col]) {
+            if col > 0 && is_word(chars[col - 1]) {
+                col -= 1;
+            } else {
+                return None;
+            }
+        }
+        let mut start = col;
+        while start > 0 && is_word(chars[start - 1]) {
+            start -= 1;
+        }
+        let mut end = col + 1;
+        while end < chars.len() && is_word(chars[end]) {
+            end += 1;
+        }
+        Some((Position::new(pos.line, start), Position::new(pos.line, end)))
+    }
+
+    pub(super) fn lsp_prepare_rename(&mut self, cx: &mut Context<Self>) {
+        self.ensure_lsp_services(cx);
+        let Some((idx, path, lang, pos)) = self.active_doc_lsp_target() else {
+            self.status_message = Some("No active editor".into());
+            return;
+        };
+        let Some(client) = self.lsp_clients.get(&lang).cloned() else {
+            self.status_message = Some(format!("No language server for {}", lang.name()));
+            return;
+        };
+        let line_text = self.docs[idx].doc.line(pos.line).into_owned();
+        let character = utf16_col(&line_text, pos.col);
+        client.request(
+            "textDocument/prepareRename",
+            json!({
+                "textDocument": { "uri": uri_from_path(&path) },
+                "position": { "line": pos.line, "character": character },
+            }),
+            LspRequestTag::PrepareRename { path, pos },
+        );
+    }
+
+    pub(super) fn rename_key(&mut self, e: &KeyDownEvent, cx: &mut Context<Self>) {
+        if self.rename.is_none() {
+            return;
+        }
+        let key = e.keystroke.key.as_str();
+        let mods = e.keystroke.modifiers.clone();
+        match key {
+            "Escape" => {
+                self.rename = None;
+                self.status_message = Some("Rename cancelled".into());
+            }
+            "Return" | "KP_Enter" => {
+                self.submit_rename(cx);
+                cx.notify();
+                return;
+            }
+            "BackSpace" => {
+                if let Some(state) = self.rename.as_mut() {
+                    if state.select_all {
+                        state.value.clear();
+                        state.select_all = false;
+                    } else {
+                        state.value.pop();
+                    }
+                }
+            }
+            "space" if !mods.control && !mods.alt => {
+                if let Some(state) = self.rename.as_mut() {
+                    if state.select_all {
+                        state.value.clear();
+                        state.select_all = false;
+                    }
+                    state.value.push(' ');
+                }
+            }
+            _ => {
+                if !mods.control && !mods.alt {
+                    if let Some(ch) = e.keystroke.key_char.as_deref() {
+                        if !ch.is_empty() && ch.chars().all(|c| !c.is_control()) {
+                            if let Some(state) = self.rename.as_mut() {
+                                if state.select_all {
+                                    state.value.clear();
+                                    state.select_all = false;
+                                }
+                                state.value.push_str(ch);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn submit_rename(&mut self, _cx: &mut Context<Self>) {
+        let Some(state) = self.rename.take() else {
+            return;
+        };
+        let new_name = state.value.trim().to_string();
+        if new_name.is_empty() {
+            self.status_message = Some("Rename cancelled".into());
+            return;
+        }
+        if new_name == state.original {
+            self.status_message = Some("Name unchanged".into());
+            return;
+        }
+        let client = self
+            .docs
+            .iter()
+            .find(|o| {
+                o.doc
+                    .path
+                    .as_ref()
+                    .is_some_and(|p| Self::diag_key(p) == Self::diag_key(&state.path))
+            })
+            .and_then(|o| self.lsp_clients.get(&o.doc.language))
+            .cloned()
+            .or_else(|| self.lsp_clients.values().next().cloned());
+        let Some(client) = client else {
+            self.status_message = Some("No language server for rename".into());
+            return;
+        };
+        client.request(
+            "textDocument/rename",
+            json!({
+                "textDocument": { "uri": uri_from_path(&state.path) },
+                "position": { "line": state.lsp_line, "character": state.lsp_character },
+                "newName": new_name,
+            }),
+            LspRequestTag::Rename {
+                path: state.path.clone(),
+                pos: Position::new(state.lsp_line as usize, 0),
+                new_name: new_name.clone(),
+            },
+        );
+        self.status_message = Some("Renaming...".into());
+    }
+
+    pub(super) fn lsp_find_references(&mut self, cx: &mut Context<Self>) {
+        self.ensure_lsp_services(cx);
+        let Some((idx, path, lang, pos)) = self.active_doc_lsp_target() else {
+            return;
+        };
+        let Some(client) = self.lsp_clients.get(&lang).cloned() else {
+            self.status_message = Some(format!("No language server for {}", lang.name()));
+            return;
+        };
+        let line_text = self.docs[idx].doc.line(pos.line).into_owned();
+        let character = utf16_col(&line_text, pos.col);
+        client.request(
+            "textDocument/references",
+            json!({
+                "textDocument": { "uri": uri_from_path(&path) },
+                "position": { "line": pos.line, "character": character },
+                "context": { "includeDeclaration": true },
+            }),
+            LspRequestTag::References { path, pos },
+        );
+    }
+
+    pub(super) fn lsp_code_actions(&mut self, cx: &mut Context<Self>) {
+        self.ensure_lsp_services(cx);
+        let Some((idx, path, lang, pos)) = self.active_doc_lsp_target() else {
+            return;
+        };
+        let Some(client) = self.lsp_clients.get(&lang).cloned() else {
+            self.status_message = Some(format!("No language server for {}", lang.name()));
+            return;
+        };
+        let (start, end) = self.docs[idx].doc.selected_range().unwrap_or((pos, pos));
+        let line_count = self.docs[idx].doc.line_count();
+        let start_line_text = self.docs[idx]
+            .doc
+            .line(start.line.min(line_count.saturating_sub(1)))
+            .into_owned();
+        let end_line_text = self.docs[idx]
+            .doc
+            .line(end.line.min(line_count.saturating_sub(1)))
+            .into_owned();
+        let range = json!({
+            "start": { "line": start.line, "character": utf16_col(&start_line_text, start.col) },
+            "end": { "line": end.line, "character": utf16_col(&end_line_text, end.col) },
+        });
+        let diags = self.diagnostics_for(&path);
+        let relevant: Vec<serde_json::Value> = diags
+            .iter()
+            .filter(|d| {
+                d.range.end.line >= start.line as u32 && d.range.start.line <= end.line as u32
+            })
+            .map(|d| {
+                let mut obj = json!({
+                    "range": d.range,
+                    "severity": d.severity_code(),
+                    "message": d.message,
+                });
+                if let Some(source) = &d.source {
+                    obj["source"] = json!(source);
+                }
+                if let Some(code) = &d.code {
+                    obj["code"] = code.clone();
+                }
+                obj
+            })
+            .collect();
+        client.request(
+            "textDocument/codeAction",
+            json!({
+                "textDocument": { "uri": uri_from_path(&path) },
+                "range": range,
+                "context": { "diagnostics": relevant, "triggerKind": 1 },
+            }),
+            LspRequestTag::CodeAction { path },
+        );
+    }
+
+    pub(super) fn apply_code_action(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let Some(action) = self.code_actions.get(idx).cloned() else {
+            return;
+        };
+        let title = action.title.clone();
+        let mut applied = 0usize;
+        if !action.edit.is_empty() {
+            applied = self.apply_workspace_edit(&action.edit);
+        }
+        if let Some(command) = action.command {
+            self.ensure_lsp_services(cx);
+            if let Some(client) = self.any_lsp_client() {
+                client.request(
+                    "workspace/executeCommand",
+                    json!({ "command": command, "arguments": [] }),
+                    LspRequestTag::ExecuteCommand {
+                        title: title.clone(),
+                    },
+                );
+                if applied == 0 {
+                    self.status_message = Some(format!("Running: {title}"));
+                }
+                return;
+            }
+        }
+        self.status_message = Some(if applied > 0 {
+            format!(
+                "Applied: {} ({} edit{})",
+                title,
+                applied,
+                if applied == 1 { "" } else { "s" }
+            )
+        } else {
+            format!("Applied: {title}")
+        });
+    }
+
+    pub(super) fn lsp_open_workspace_symbols(&mut self, cx: &mut Context<Self>) {
+        self.ensure_lsp_services(cx);
+        self.workspace_symbols.clear();
+        self.open_palette(PaletteMode::WorkspaceSymbols);
+        self.lsp_request_workspace_symbols(String::new(), cx);
+    }
+
+    pub(super) fn lsp_request_workspace_symbols(&mut self, query: String, cx: &mut Context<Self>) {
+        self.ensure_lsp_services(cx);
+        let Some(client) = self.any_lsp_client() else {
+            self.status_message = Some("No language server for workspace symbols".into());
+            return;
+        };
+        client.request(
+            "workspace/symbol",
+            json!({ "query": query }),
+            LspRequestTag::WorkspaceSymbol { query },
+        );
+    }
+
+    fn any_lsp_client(&self) -> Option<LspClient> {
+        self.active_doc()
+            .map(|o| o.doc.language)
+            .and_then(|l| self.lsp_clients.get(&l))
+            .or_else(|| self.lsp_clients.values().next())
+            .cloned()
+    }
+
+    fn apply_workspace_edit(&mut self, files: &[WorkspaceEditFile]) -> usize {
+        fn apply_to_doc(doc: &mut TextDocument, edits: &[TextEdit]) -> usize {
+            let line_count = doc.line_count();
+            if line_count == 0 {
+                return 0;
+            }
+            let mut converted: Vec<(Position, Position, String)> = Vec::with_capacity(edits.len());
+            for edit in edits {
+                let sl = (edit.range.start.line as usize).min(line_count - 1);
+                let el = (edit.range.end.line as usize).min(line_count - 1);
+                let start_line = doc.line(sl).into_owned();
+                let end_line = doc.line(el).into_owned();
+                let sc = char_col_from_utf16(&start_line, edit.range.start.character);
+                let ec = char_col_from_utf16(&end_line, edit.range.end.character);
+                converted.push((
+                    Position::new(sl, sc),
+                    Position::new(el, ec),
+                    edit.new_text.clone(),
+                ));
+            }
+            converted.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+            let count = converted.len();
+            for (start, end, text) in converted {
+                doc.apply_edit(start, end, &text);
+            }
+            count
+        }
+        let mut applied = 0usize;
+        for file in files {
+            let key = Self::diag_key(&file.path);
+            if let Some(idx) = self.docs.iter().position(|o| {
+                o.doc
+                    .path
+                    .as_ref()
+                    .is_some_and(|p| Self::diag_key(p) == key)
+            }) {
+                applied += apply_to_doc(&mut self.docs[idx].doc, &file.edits);
+                continue;
+            }
+            if let Ok(text) = std::fs::read_to_string(&file.path) {
+                let mut doc = TextDocument::from_text(Some(file.path.clone()), &text);
+                let n = apply_to_doc(&mut doc, &file.edits);
+                if n > 0 {
+                    if let Err(e) = doc.save() {
+                        self.status_message = Some(format!("Rename save failed: {e}"));
+                    } else {
+                        applied += n;
+                    }
+                }
+            }
+        }
+        self.ensure_cursor_visible();
+        applied
+    }
+
     fn on_lsp_response(&mut self, tag: LspRequestTag, result: Result<serde_json::Value, String>) {
         match tag {
             LspRequestTag::Completion { path, pos } => {
@@ -567,6 +931,162 @@ impl Workbench {
                 self.symbols = syms;
                 self.open_palette(super::PaletteMode::Symbols);
             }
+            LspRequestTag::PrepareRename { path, pos } => {
+                let active_matches = self
+                    .active_doc()
+                    .and_then(|o| o.doc.path.as_ref())
+                    .is_some_and(|p| Self::diag_key(p) == Self::diag_key(&path));
+                if !active_matches {
+                    return;
+                }
+                let Some(idx) = self.active else { return };
+                let prep = match &result {
+                    Ok(value) => match parse_prepare_rename(value) {
+                        Some(prep) => prep,
+                        None => {
+                            self.status_message = Some("Rename is not available here".into());
+                            return;
+                        }
+                    },
+                    Err(e) => {
+                        self.status_message = Some(format!("Rename failed: {e}"));
+                        return;
+                    }
+                };
+                let line_count = self.docs[idx].doc.line_count();
+                let line = (prep.range.start.line as usize).min(line_count.saturating_sub(1));
+                let (line_text, cursor_line_text, slice_text) = {
+                    let doc = &self.docs[idx].doc;
+                    let line_text = doc.line(line).into_owned();
+                    let cur_line = pos.line.min(line_count.saturating_sub(1));
+                    let cursor_line_text = doc.line(cur_line).into_owned();
+                    let start_col = char_col_from_utf16(&line_text, prep.range.start.character);
+                    let end_col = if prep.range.end.line as usize == line {
+                        char_col_from_utf16(&line_text, prep.range.end.character).max(start_col)
+                    } else {
+                        line_text.chars().count()
+                    };
+                    let slice_text: String = line_text
+                        .chars()
+                        .skip(start_col)
+                        .take(end_col.saturating_sub(start_col))
+                        .collect();
+                    (line_text, cursor_line_text, slice_text)
+                };
+                let start_col = char_col_from_utf16(&line_text, prep.range.start.character);
+                let end_col = if prep.range.end.line as usize == line {
+                    char_col_from_utf16(&line_text, prep.range.end.character).max(start_col)
+                } else {
+                    line_text.chars().count()
+                };
+                let mut original = prep.placeholder.unwrap_or_default();
+                if original.is_empty() {
+                    original = if !slice_text.is_empty() {
+                        slice_text
+                    } else {
+                        self.word_range_at(idx, pos)
+                            .map(|(s, e)| self.docs[idx].doc.slice(s, e))
+                            .unwrap_or_default()
+                    };
+                }
+                let lsp_character = utf16_col(&cursor_line_text, pos.col);
+                self.rename = Some(RenameState {
+                    path: path.clone(),
+                    line,
+                    start_col,
+                    end_col,
+                    lsp_line: pos.line as u32,
+                    lsp_character,
+                    value: original.clone(),
+                    original,
+                    select_all: true,
+                });
+                self.completion = None;
+                self.hover = None;
+                self.focus = super::FocusArea::Editor;
+                self.status_message =
+                    Some("Type the new name and press Enter (Esc to cancel)".into());
+            }
+            LspRequestTag::Rename {
+                path: _,
+                pos: _,
+                new_name,
+            } => match result {
+                Ok(value) => {
+                    let files = parse_workspace_edit(&value);
+                    if files.is_empty() {
+                        self.status_message = Some("No changes applied".into());
+                    } else {
+                        let applied = self.apply_workspace_edit(&files);
+                        self.status_message = Some(format!(
+                            "Renamed {} occurrence{} to {}",
+                            applied,
+                            if applied == 1 { "" } else { "s" },
+                            new_name
+                        ));
+                    }
+                }
+                Err(e) => {
+                    self.status_message = Some(format!("Rename failed: {e}"));
+                }
+            },
+            LspRequestTag::References { .. } => {
+                let Ok(value) = result else {
+                    self.status_message = Some("References request failed".into());
+                    return;
+                };
+                let locations = parse_locations(&value);
+                if locations.is_empty() {
+                    self.status_message = Some("No references found".into());
+                    return;
+                }
+                let count = locations.len();
+                self.references = locations;
+                self.open_palette(PaletteMode::References);
+                self.status_message = Some(format!(
+                    "{count} reference{}",
+                    if count == 1 { "" } else { "s" }
+                ));
+            }
+            LspRequestTag::CodeAction { path: _ } => {
+                let Ok(value) = result else {
+                    self.status_message = Some("Code actions request failed".into());
+                    return;
+                };
+                let actions = parse_code_actions(&value);
+                if actions.is_empty() {
+                    self.status_message = Some("No code actions available".into());
+                    return;
+                }
+                self.code_actions = actions;
+                self.open_palette(PaletteMode::CodeActions);
+            }
+            LspRequestTag::WorkspaceSymbol { query } => {
+                let Ok(value) = result else {
+                    self.status_message = Some("Workspace symbols request failed".into());
+                    return;
+                };
+                let current = match &self.overlay {
+                    Overlay::Palette(s) if s.mode == PaletteMode::WorkspaceSymbols => {
+                        Some(s.query.clone())
+                    }
+                    _ => None,
+                };
+                if current.as_deref() != Some(query.as_str()) {
+                    return;
+                }
+                self.workspace_symbols = parse_symbols(&value, None);
+                self.refresh_palette();
+                if self.workspace_symbols.is_empty() {
+                    self.status_message = Some("No symbols found".into());
+                } else {
+                    self.status_message = None;
+                }
+            }
+            LspRequestTag::ExecuteCommand { title } => match result {
+                Ok(_) => self.status_message = Some(format!("Applied: {title}")),
+                Err(e) => self.status_message = Some(format!("Command failed: {e}")),
+            },
         }
     }
 

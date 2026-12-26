@@ -9,6 +9,10 @@ Speaks LSP over stdin/stdout (Content-Length framing) and implements:
 - textDocument/hover (returns the current line in a markdown code block)
 - textDocument/definition (returns line 0, column 0 of the document)
 - textDocument/formatting (replaces "fmt_me" with "FORMATTED" across the doc)
+- textDocument/references (all word occurrences in the document)
+- textDocument/prepareRename + textDocument/rename (WorkspaceEdit changes)
+- textDocument/codeAction (quickfix replacing ERROR with FIXED)
+- workspace/symbol (functions across open documents matching the query)
 - workspace/configuration server->client request right after initialized
 """
 import json
@@ -58,6 +62,76 @@ def utf16_col(line, ch):
 
 def col_utf16(line, idx):
     return sum(2 if ord(c) > 0xFFFF else 1 for c in line[:idx])
+
+
+def word_at(doc, line_no, character):
+    """Return (word, start_char, end_char, line) for the word at an LSP pos."""
+    lines = doc["text"].split("\n")
+    if line_no >= len(lines):
+        return "", 0, 0, ""
+    line = lines[line_no]
+    idx = utf16_col(line, character)
+    is_word = lambda c: c.isalnum() or c == "_"
+    if idx < len(line) and is_word(line[idx]):
+        start = idx
+        end = idx + 1
+    elif idx > 0 and is_word(line[idx - 1]):
+        start = idx - 1
+        end = idx
+    else:
+        return "", 0, 0, line
+    while start > 0 and is_word(line[start - 1]):
+        start -= 1
+    while end < len(line) and is_word(line[end]):
+        end += 1
+    return line[start:end], start, end, line
+
+
+def find_word_spans(text, word):
+    """Yield (line_no, start_char, end_char) for whole-word occurrences."""
+    spans = []
+    for li, line in enumerate(text.split("\n")):
+        start = 0
+        while True:
+            idx = line.find(word, start)
+            if idx < 0:
+                break
+            before_ok = idx == 0 or not (line[idx - 1].isalnum() or line[idx - 1] == "_")
+            after = idx + len(word)
+            after_ok = after >= len(line) or not (line[after].isalnum() or line[after] == "_")
+            if before_ok and after_ok:
+                spans.append((li, idx, after))
+            start = idx + max(1, len(word))
+    return spans
+
+
+def collect_document_symbols(uri, doc):
+    out = []
+    for li, line in enumerate(doc["text"].split("\n")):
+        stripped = line.lstrip()
+        if stripped.startswith("def ") or stripped.startswith("fn "):
+            name = (
+                stripped.split()[1].split("(")[0].rstrip(":")
+                if len(stripped.split()) > 1
+                else "symbol"
+            )
+            col = line.find(name)
+            out.append(
+                {
+                    "name": name,
+                    "kind": 12,
+                    "uri": uri,
+                    "range": {
+                        "start": {"line": li, "character": 0},
+                        "end": {"line": li, "character": col_utf16(line, len(line))},
+                    },
+                    "selectionRange": {
+                        "start": {"line": li, "character": col_utf16(line, max(col, 0))},
+                        "end": {"line": li, "character": col_utf16(line, max(col, 0) + len(name))},
+                    },
+                }
+            )
+    return out
 
 
 def apply_change(text, change):
@@ -136,6 +210,10 @@ def handle(msg):
                         "completionProvider": {"triggerCharacters": ["."]},
                         "hoverProvider": True,
                         "definitionProvider": True,
+                        "referencesProvider": True,
+                        "renameProvider": {"prepareProvider": True},
+                        "codeActionProvider": True,
+                        "workspaceSymbolProvider": True,
                         "documentFormattingProvider": True,
                     },
                     "serverInfo": {"name": "mock-lsp", "version": "1.0"},
@@ -216,20 +294,16 @@ def handle(msg):
     if method == "textDocument/documentSymbol":
         uri = params["textDocument"]["uri"]
         doc = DOCS.get(uri, {"text": ""})
-        lines = doc["text"].split("\n")
+        raw = collect_document_symbols(uri, doc)
         symbols = []
-        for li, line in enumerate(lines):
-            stripped = line.lstrip()
-            if stripped.startswith("def ") or stripped.startswith("fn "):
-                name = stripped.split()[1].split("(")[0].rstrip(":") if len(stripped.split()) > 1 else "symbol"
-                col = col_utf16(line, line.find(name))
-                symbols.append({
-                    "name": name,
-                    "kind": 12,
-                    "range": {"start": {"line": li, "character": 0}, "end": {"line": li, "character": col_utf16(line, len(line))}},
-                    "selectionRange": {"start": {"line": li, "character": col}, "end": {"line": li, "character": col_utf16(line, line.find(name) + len(name))}},
-                    "children": [],
-                })
+        for sym in raw:
+            symbols.append({
+                "name": sym["name"],
+                "kind": sym["kind"],
+                "range": sym["range"],
+                "selectionRange": sym["selectionRange"],
+                "children": [],
+            })
         if not symbols:
             symbols.append({
                 "name": "x",
@@ -255,6 +329,137 @@ def handle(msg):
                 },
             }
         )
+        return
+
+    if method == "textDocument/prepareRename":
+        uri = params["textDocument"]["uri"]
+        doc = DOCS.get(uri, {"text": ""})
+        pos = params["position"]
+        word, start, end, _ = word_at(doc, pos["line"], pos["character"])
+        if not word:
+            send({"jsonrpc": "2.0", "id": mid, "result": None})
+            return
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": mid,
+                "result": {
+                    "range": {
+                        "start": {"line": pos["line"], "character": start},
+                        "end": {"line": pos["line"], "character": end},
+                    },
+                    "placeholder": word,
+                },
+            }
+        )
+        return
+
+    if method == "textDocument/rename":
+        uri = params["textDocument"]["uri"]
+        doc = DOCS.get(uri, {"text": ""})
+        pos = params["position"]
+        new_name = params.get("newName", "")
+        word, _, _, _ = word_at(doc, pos["line"], pos["character"])
+        if not word or not new_name or new_name == "INVALID":
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "error": {"code": -32602, "message": "invalid rename"},
+                }
+            )
+            return
+        edits = []
+        for li, start, end in find_word_spans(doc["text"], word):
+            edits.append(
+                {
+                    "range": {
+                        "start": {"line": li, "character": start},
+                        "end": {"line": li, "character": end},
+                    },
+                    "newText": new_name,
+                }
+            )
+        send({"jsonrpc": "2.0", "id": mid, "result": {"changes": {uri: edits}}})
+        return
+
+    if method == "textDocument/references":
+        uri = params["textDocument"]["uri"]
+        doc = DOCS.get(uri, {"text": ""})
+        pos = params["position"]
+        word, _, _, _ = word_at(doc, pos["line"], pos["character"])
+        locations = []
+        if word:
+            for li, start, end in find_word_spans(doc["text"], word):
+                locations.append(
+                    {
+                        "uri": uri,
+                        "range": {
+                            "start": {"line": li, "character": start},
+                            "end": {"line": li, "character": end},
+                        },
+                    }
+                )
+        send({"jsonrpc": "2.0", "id": mid, "result": locations})
+        return
+
+    if method == "textDocument/codeAction":
+        uri = params["textDocument"]["uri"]
+        doc = DOCS.get(uri, {"text": ""})
+        actions = []
+        if "ERROR" in doc["text"]:
+            edits = []
+            for li, start, end in find_word_spans(doc["text"], "ERROR"):
+                edits.append(
+                    {
+                        "range": {
+                            "start": {"line": li, "character": start},
+                            "end": {"line": li, "character": end},
+                        },
+                        "newText": "FIXED",
+                    }
+                )
+            actions.append(
+                {
+                    "title": "Mock: Replace ERROR with FIXED",
+                    "kind": "quickfix",
+                    "isPreferred": True,
+                    "edit": {"changes": {uri: edits}},
+                }
+            )
+        actions.append(
+            {
+                "title": "Mock: Run workspace command",
+                "kind": "refactor",
+                "command": {
+                    "title": "Mock: Run workspace command",
+                    "command": "mock.fixAll",
+                    "arguments": [uri],
+                },
+            }
+        )
+        send({"jsonrpc": "2.0", "id": mid, "result": actions})
+        return
+
+    if method == "workspace/symbol":
+        query = (params.get("query") or "").strip().lower()
+        results = []
+        for uri, doc in DOCS.items():
+            for sym in collect_document_symbols(uri, doc):
+                if query and query not in sym["name"].lower():
+                    continue
+                results.append(
+                    {
+                        "name": sym["name"],
+                        "kind": sym["kind"],
+                        "containerName": uri.rsplit("/", 1)[-1],
+                        "location": {
+                            "uri": uri,
+                            "range": sym["selectionRange"],
+                        },
+                    }
+                )
+        send({"jsonrpc": "2.0", "id": mid, "result": results})
         return
 
     if method == "textDocument/formatting":

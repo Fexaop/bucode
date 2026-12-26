@@ -1,6 +1,7 @@
 //! bucode's models: plain data with no UI dependency.
 
 pub mod commands;
+pub mod debug;
 pub mod document;
 pub mod extension_state;
 pub mod fuzzy;

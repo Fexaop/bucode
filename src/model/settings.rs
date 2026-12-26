@@ -78,6 +78,9 @@ pub struct Settings {
     /// Language id -> server command (`bucode.lspServers`), e.g.
     /// `{"rust": ["rust-analyzer"]}`. Empty means auto-detect.
     pub lsp_servers: BTreeMap<String, Vec<String>>,
+    /// Debug adapter type -> adapter command (`bucode.debugAdapters`), e.g.
+    /// `{"lldb": ["lldb-dap"], "python": ["python3", "-m", "debugpy.adapter"]}`.
+    pub debug_adapters: BTreeMap<String, Vec<String>>,
 }
 
 impl Default for Settings {
@@ -97,6 +100,7 @@ impl Default for Settings {
             search_exclude: Vec::new(),
             terminal_shell: None,
             lsp_servers: BTreeMap::new(),
+            debug_adapters: BTreeMap::new(),
         }
     }
 }
@@ -370,21 +374,43 @@ impl Settings {
         if let Some(val) = Self::lookup(v, &["bucode.lspServers", "lspServers"]) {
             if let Some(obj) = val.as_object() {
                 for (lang, cmd) in obj {
-                    let parts: Vec<String> = match cmd {
-                        Value::String(s) => vec![s.clone()],
-                        Value::Array(items) => items
-                            .iter()
-                            .filter_map(|x| x.as_str().map(str::to_string))
-                            .collect(),
-                        _ => Vec::new(),
-                    };
+                    let parts = command_list(cmd);
                     if !parts.is_empty() {
                         s.lsp_servers.insert(lang.clone(), parts);
                     }
                 }
             }
         }
+        if let Some(val) = Self::lookup(v, &["bucode.debugAdapters", "debugAdapters"]) {
+            if let Some(obj) = val.as_object() {
+                for (kind, cmd) in obj {
+                    let parts = command_list(cmd);
+                    if !parts.is_empty() {
+                        s.debug_adapters.insert(kind.clone(), parts);
+                    }
+                }
+            }
+        }
         s
+    }
+}
+
+/// A command setting: `"cmd arg"` string or an argv array.
+fn command_list(cmd: &Value) -> Vec<String> {
+    match cmd {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Vec::new()
+            } else {
+                vec![trimmed.to_string()]
+            }
+        }
+        Value::Array(items) => items
+            .iter()
+            .filter_map(|x| x.as_str().map(str::to_string))
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -487,6 +513,7 @@ mod tests {
                 "files.exclude": { "*.log": true, "keep": false },
                 "bucode.lspServers": { "rust": ["rust-analyzer"] },
                 "bucode.terminalShell": "/bin/bash",
+                "bucode.debugAdapters": { "mock": ["python3", "mock_dap.py"] },
             }"#,
         )
         .unwrap();
@@ -506,6 +533,10 @@ mod tests {
         assert_eq!(s.files_exclude, vec!["*.log".to_string()]);
         assert_eq!(s.search_exclude, vec!["*.lock".to_string()]);
         assert_eq!(s.lsp_servers["rust"], vec!["rust-analyzer".to_string()]);
+        assert_eq!(
+            s.debug_adapters["mock"],
+            vec!["python3".to_string(), "mock_dap.py".to_string()]
+        );
         assert_eq!(s.terminal_shell.as_deref(), Some("/bin/bash"));
         let _ = std::fs::remove_dir_all(&cfg);
         let _ = std::fs::remove_dir_all(&root);

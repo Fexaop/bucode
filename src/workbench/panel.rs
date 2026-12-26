@@ -473,8 +473,14 @@ impl Workbench {
                                 this.ensure_terminal(cx);
                                 this.focus = FocusArea::Terminal;
                             }
+                            PanelTab::DebugConsole => {
+                                this.focus = FocusArea::DebugConsole;
+                            }
                             _ => {
-                                if this.focus == FocusArea::Terminal {
+                                if matches!(
+                                    this.focus,
+                                    FocusArea::Terminal | FocusArea::DebugConsole
+                                ) {
                                     this.focus = FocusArea::Editor;
                                 }
                             }
@@ -497,6 +503,12 @@ impl Workbench {
                 "panel-tab-output",
                 PanelTab::Output,
                 "Output".to_string(),
+                cx,
+            ))
+            .child(tab_btn(
+                "panel-tab-debug-console",
+                PanelTab::DebugConsole,
+                "Debug Console".to_string(),
                 cx,
             ))
             .child(tab_btn(
@@ -581,7 +593,7 @@ impl Workbench {
                     cx.listener(|this, _, _, cx| {
                         cx.stop_propagation();
                         this.panel_visible = false;
-                        if this.focus == FocusArea::Terminal {
+                        if matches!(this.focus, FocusArea::Terminal | FocusArea::DebugConsole) {
                             this.focus = FocusArea::Editor;
                         }
                         cx.notify();
@@ -593,6 +605,7 @@ impl Workbench {
         let body = match self.panel_tab {
             PanelTab::Problems => self.render_problems_body(cx),
             PanelTab::Output => self.render_output_body(cx),
+            PanelTab::DebugConsole => self.render_debug_console_body(cx),
             PanelTab::Terminal => self.render_terminal_body(cx),
         };
         div()

@@ -219,15 +219,29 @@ fn default_bindings() -> Vec<Keybinding> {
             || cmd.id == "edit.copy"
             || cmd.id == "edit.paste"
             || cmd.id == "edit.toggle_comment"
+            || cmd.id == "edit.duplicate_line_down"
+            || cmd.id == "edit.duplicate_line_up"
+            || cmd.id == "edit.move_line_up"
+            || cmd.id == "edit.move_line_down"
             || cmd.id == "selection.select_all"
             || cmd.id == "go.line_start"
             || cmd.id == "go.line_end"
             || cmd.id == "go.definition"
             || cmd.id == "go.symbol"
+            || cmd.id == "go.workspace_symbol"
+            || cmd.id == "go.references"
+            || cmd.id == "go.bracket"
+            || cmd.id == "view.toggle_word_wrap"
         {
             Some("editorTextFocus".to_string())
         } else if cmd.id == "edit.find" {
             Some("!findInputFocus".to_string())
+        } else if cmd.id == "view.next_problem" || cmd.id == "view.prev_problem" {
+            Some("!terminalFocus".to_string())
+        } else if cmd.id == "debug.toggle_breakpoint" {
+            Some("editorTextFocus".to_string())
+        } else if cmd.id.starts_with("debug.") {
+            Some("!terminalFocus".to_string())
         } else {
             None
         };
@@ -428,6 +442,48 @@ mod tests {
             km.lookup(&[comma], &ctx_editor()),
             Lookup::Exact("preferences.open_settings".into())
         );
+    }
+
+    #[test]
+    fn default_keymap_binds_editor_and_lsp_parity_commands() {
+        let km = Keymap::with_defaults();
+        let editor = ctx_editor();
+        for (chord, command) in [
+            ("f2", "editor.rename"),
+            ("ctrl+.", "editor.code_action"),
+            ("shift+alt+down", "edit.duplicate_line_down"),
+            ("shift+alt+up", "edit.duplicate_line_up"),
+            ("alt+up", "edit.move_line_up"),
+            ("alt+down", "edit.move_line_down"),
+            ("alt+z", "view.toggle_word_wrap"),
+            ("ctrl+t", "go.workspace_symbol"),
+            ("shift+f12", "go.references"),
+            ("ctrl+shift+\\", "go.bracket"),
+        ] {
+            let c = Chord::parse(chord).unwrap();
+            assert_eq!(
+                km.lookup(&[c], &editor),
+                Lookup::Exact(command.into()),
+                "{chord} should bind {command}"
+            );
+        }
+        // Editor-scoped bindings do not fire without editor focus.
+        let f2 = Chord::parse("f2").unwrap();
+        assert_eq!(km.lookup(&[f2], &KeyContext::default()), Lookup::None);
+        // Problem navigation is global except in the terminal.
+        for (chord, command) in [("f8", "view.next_problem"), ("shift+f8", "view.prev_problem")] {
+            let c = Chord::parse(chord).unwrap();
+            assert_eq!(
+                km.lookup(&[c.clone()], &KeyContext::default()),
+                Lookup::Exact(command.into()),
+                "{chord} should bind {command}"
+            );
+            let term = KeyContext {
+                terminal_focus: true,
+                ..Default::default()
+            };
+            assert_eq!(km.lookup(&[c], &term), Lookup::None);
+        }
     }
 
     #[test]

@@ -5,6 +5,7 @@
 //! Views live in submodules as `impl Workbench` blocks. The data models stay
 //! UI-free under `crate::model`.
 
+mod debug;
 mod editor;
 mod extensions;
 mod git;
@@ -24,6 +25,7 @@ use std::rc::Rc;
 use blenderui::prelude::*;
 
 use crate::model::commands::CommandGroup;
+use crate::model::debug::{DebugState, LaunchConfig};
 use crate::model::document::{Position, TextDocument, display_col, raw_col_for_display};
 use crate::model::extension_state::ExtensionState;
 use crate::model::git::GitStatus;
@@ -36,7 +38,10 @@ use crate::model::syntax::Language;
 use crate::model::theme::{ColorTheme, IconTheme};
 use crate::model::workspace::{SearchHit, Workspace};
 use crate::services::DebouncedWriter;
-use crate::services::lsp::{CompletionItem, Diagnostic, LspClient};
+use crate::services::dap::DapClient;
+use crate::services::lsp::{
+    CodeActionItem, CompletionItem, Diagnostic, LspClient, LspLocation, SymbolItem,
+};
 use crate::services::pty::TerminalSession;
 use crate::services::exthost::{CommandContribution, ExtensionHost, ExtensionInfo};
 use crate::services::watcher::{FileWatcher, WatchCallback};
@@ -56,6 +61,7 @@ pub const FONT_SIZE: f32 = 13.0;
 pub const TEXT_PAD: f32 = 12.0;
 pub const DEFAULT_CHAR_W: f32 = 7.8;
 pub const PANEL_H: f32 = 230.0;
+pub const DEBUG_TOOLBAR_H: f32 = 28.0;
 pub const TERM_FONT: f32 = 12.0;
 pub const TERM_LINE_H: f32 = 16.0;
 
@@ -64,6 +70,7 @@ pub enum SidebarView {
     Explorer,
     Search,
     SourceControl,
+    RunDebug,
     Extensions,
     Settings,
 }
@@ -78,6 +85,7 @@ pub enum FocusArea {
     Input,
     Title,
     Terminal,
+    DebugConsole,
     ScmInput,
     Settings,
 }
@@ -151,6 +159,9 @@ pub enum PaletteMode {
     ColorTheme,
     IconTheme,
     Symbols,
+    WorkspaceSymbols,
+    References,
+    CodeActions,
 }
 
 #[derive(Clone, Debug)]
@@ -167,6 +178,23 @@ pub enum PalettePayload {
         line: usize,
         utf16_col: u32,
     },
+    CodeAction(usize),
+}
+
+/// Inline rename widget opened by F2 after `textDocument/prepareRename`.
+#[derive(Clone, Debug)]
+pub struct RenameState {
+    pub path: PathBuf,
+    pub line: usize,
+    /// Character columns of the symbol range (clamped to one line).
+    pub start_col: usize,
+    pub end_col: usize,
+    /// LSP position used for the rename request.
+    pub lsp_line: u32,
+    pub lsp_character: u32,
+    pub value: String,
+    pub original: String,
+    pub select_all: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -231,6 +259,7 @@ pub enum Overlay {
 pub enum PanelTab {
     Problems,
     Output,
+    DebugConsole,
     Terminal,
 }
 
@@ -239,6 +268,7 @@ impl PanelTab {
         match self {
             PanelTab::Problems => "Problems",
             PanelTab::Output => "Output",
+            PanelTab::DebugConsole => "Debug Console",
             PanelTab::Terminal => "Terminal",
         }
     }
@@ -246,6 +276,7 @@ impl PanelTab {
     pub fn from_name(name: &str) -> PanelTab {
         match name {
             "Problems" => PanelTab::Problems,
+            "Debug Console" | "DebugConsole" => PanelTab::DebugConsole,
             "Terminal" => PanelTab::Terminal,
             _ => PanelTab::Output,
         }
@@ -374,7 +405,11 @@ pub struct Workbench {
     pub hover: Option<HoverState>,
     pub lsp_output: Vec<String>,
     formatting_before_save: bool,
-    pub symbols: Vec<crate::services::lsp::SymbolItem>,
+    pub symbols: Vec<SymbolItem>,
+    pub workspace_symbols: Vec<SymbolItem>,
+    pub references: Vec<LspLocation>,
+    pub code_actions: Vec<CodeActionItem>,
+    pub rename: Option<RenameState>,
     autosave_seen: HashMap<PathBuf, u64>,
     focus_was_editor: bool,
 
@@ -382,6 +417,14 @@ pub struct Workbench {
     pub panel_tab: PanelTab,
     pub terminal: Option<TerminalView>,
     terminal_generation: u64,
+
+    pub debug: DebugState,
+    pub launch_configs: Vec<LaunchConfig>,
+    pub launch_error: Option<String>,
+    debug_client: Option<DapClient>,
+    debug_generation: u64,
+    debug_initialized: bool,
+    debug_config: Option<LaunchConfig>,
 
     watcher: Option<FileWatcher>,
     watcher_root: Option<PathBuf>,
@@ -483,12 +526,23 @@ impl Workbench {
             lsp_output: Vec::new(),
             formatting_before_save: false,
             symbols: Vec::new(),
+            workspace_symbols: Vec::new(),
+            references: Vec::new(),
+            code_actions: Vec::new(),
+            rename: None,
             autosave_seen: HashMap::new(),
             focus_was_editor: true,
             panel_visible: false,
             panel_tab: PanelTab::Output,
             terminal: None,
             terminal_generation: 0,
+            debug: DebugState::default(),
+            launch_configs: Vec::new(),
+            launch_error: None,
+            debug_client: None,
+            debug_generation: 0,
+            debug_initialized: false,
+            debug_config: None,
             watcher: None,
             watcher_root: None,
             watcher_generation: 0,
@@ -568,6 +622,7 @@ impl Workbench {
         if !explicit_file && wb.workspace.root.is_some() {
             wb.restore_session();
         }
+        wb.refresh_launch_configs();
         if !warnings.is_empty() {
             wb.status_message = Some(format!("Config: {}", warnings.join("; ")));
         }
@@ -934,7 +989,7 @@ impl Workbench {
             "view.toggle_panel" => {
                 if self.panel_visible {
                     self.panel_visible = false;
-                    if self.focus == FocusArea::Terminal {
+                    if matches!(self.focus, FocusArea::Terminal | FocusArea::DebugConsole) {
                         self.focus = FocusArea::Editor;
                     }
                 } else {
@@ -944,17 +999,28 @@ impl Workbench {
             "view.problems" => {
                 self.panel_visible = true;
                 self.panel_tab = PanelTab::Problems;
-                if self.focus == FocusArea::Terminal {
+                if matches!(self.focus, FocusArea::Terminal | FocusArea::DebugConsole) {
                     self.focus = FocusArea::Editor;
                 }
             }
             "view.output" => {
                 self.panel_visible = true;
                 self.panel_tab = PanelTab::Output;
-                if self.focus == FocusArea::Terminal {
+                if matches!(self.focus, FocusArea::Terminal | FocusArea::DebugConsole) {
                     self.focus = FocusArea::Editor;
                 }
             }
+            "view.run_debug" => self.debug_open_sidebar(),
+            "view.debug_console" => self.debug_open_console(),
+            "debug.start" => self.debug_start(cx),
+            "debug.stop" => self.debug_stop(cx),
+            "debug.restart" => self.debug_restart(cx),
+            "debug.step_over" => self.debug_step(debug::DebugStep::Over, cx),
+            "debug.step_into" => self.debug_step(debug::DebugStep::Into, cx),
+            "debug.step_out" => self.debug_step(debug::DebugStep::Out, cx),
+            "debug.pause" => self.debug_pause(cx),
+            "debug.toggle_breakpoint" => self.debug_toggle_breakpoint(cx),
+            "debug.open_launch" => self.debug_open_launch(),
             "terminal.toggle" => {
                 if self.panel_visible && self.panel_tab == PanelTab::Terminal {
                     self.panel_visible = false;
@@ -996,9 +1062,21 @@ impl Workbench {
             }
             "go.definition" => self.lsp_goto_definition(cx),
             "go.symbol" => self.lsp_request_symbols(cx),
+            "go.workspace_symbol" => self.lsp_open_workspace_symbols(cx),
+            "go.references" => self.lsp_find_references(cx),
+            "go.bracket" => self.goto_matching_bracket(),
             "editor.completion" => self.lsp_trigger_completion(cx),
             "editor.hover" => self.lsp_request_hover(cx),
             "editor.format" => self.lsp_format_document(cx),
+            "editor.rename" => self.lsp_prepare_rename(cx),
+            "editor.code_action" => self.lsp_code_actions(cx),
+            "edit.duplicate_line_down" => self.duplicate_line(1),
+            "edit.duplicate_line_up" => self.duplicate_line(-1),
+            "edit.move_line_up" => self.move_line(-1),
+            "edit.move_line_down" => self.move_line(1),
+            "view.toggle_word_wrap" => self.toggle_word_wrap(),
+            "view.next_problem" => self.goto_problem(1),
+            "view.prev_problem" => self.goto_problem(-1),
             "editor.toggle_fold" => self.toggle_fold_at_cursor(),
             "editor.fold_all" => self.fold_all(),
             "editor.unfold_all" => self.unfold_all(),
@@ -1348,6 +1426,242 @@ impl Workbench {
         self.status_message = Some(format!("Unfolded {removed} region(s)"));
     }
 
+    /// Toggle soft word wrap at runtime (Alt+Z / View: Toggle Word Wrap).
+    pub fn toggle_word_wrap(&mut self) {
+        self.settings.word_wrap = !self.settings.word_wrap;
+        if let Some(idx) = self.active {
+            self.docs[idx].wrap_key = None;
+        }
+        self.refresh_active_wrap();
+        self.clamp_scroll();
+        self.ensure_cursor_visible();
+        self.status_message = Some(format!(
+            "Word Wrap: {}",
+            if self.settings.word_wrap { "On" } else { "Off" }
+        ));
+    }
+
+    /// Jump the cursor to the bracket matching the one at/just before it.
+    pub fn goto_matching_bracket(&mut self) {
+        let Some((open_pos, close_pos)) = self.active_doc().and_then(|o| o.doc.matching_bracket())
+        else {
+            self.status_message = Some("No matching bracket".into());
+            return;
+        };
+        let Some(open) = self.active_doc_mut() else { return };
+        let cursor = open.doc.cursor();
+        let after_close = cursor.line == close_pos.line && cursor.col == close_pos.col + 1;
+        let target = if cursor == close_pos || after_close {
+            open_pos
+        } else {
+            close_pos
+        };
+        open.doc.set_cursor(target, false);
+        self.ensure_cursor_visible();
+    }
+
+    /// Duplicate the current line (or selected lines) below (`delta > 0`) or
+    /// above (`delta < 0`). The cursor moves onto the duplicated copy.
+    pub fn duplicate_line(&mut self, delta: isize) {
+        let Some(open) = self.active_doc_mut() else { return };
+        let line_count = open.doc.line_count();
+        if line_count == 0 {
+            return;
+        }
+        let sel = open.doc.selection;
+        let (first, last, n) = match open.doc.selected_range() {
+            Some((a, b)) => {
+                let mut last = b.line.min(line_count - 1);
+                if b.col == 0 && b.line > a.line {
+                    last = last.saturating_sub(1);
+                }
+                let first = a.line.min(last);
+                (first, last, last - first + 1)
+            }
+            None => {
+                let line = open.doc.cursor().line.min(line_count - 1);
+                (line, line, 1usize)
+            }
+        };
+        let block = open.doc.slice(
+            Position::new(first, 0),
+            Position::new(last, open.doc.line_len(last)),
+        );
+        let (insert_at, change) = if delta >= 0 {
+            (
+                Position::new(last, open.doc.line_len(last)),
+                format!("\n{block}"),
+            )
+        } else {
+            (
+                Position::new(first, 0),
+                format!("{block}\n"),
+            )
+        };
+        open.doc.apply_edit(insert_at, insert_at, &change);
+        if sel.is_empty() {
+            let cursor = sel.cursor;
+            let new_line = if delta >= 0 {
+                (cursor.line + n).min(open.doc.line_count().saturating_sub(1))
+            } else {
+                cursor.line.min(open.doc.line_count().saturating_sub(1))
+            };
+            open.doc.set_cursor(Position::new(new_line, cursor.col), false);
+        } else if delta >= 0 {
+            let anchor = Position::new(sel.anchor.line + n, sel.anchor.col);
+            let cursor = Position::new(sel.cursor.line + n, sel.cursor.col);
+            open.doc.set_selection(anchor, cursor);
+        } else {
+            // The duplicated copy occupies the original block's line indices.
+            open.doc.set_selection(sel.anchor, sel.cursor);
+        }
+        self.ensure_cursor_visible();
+    }
+
+    /// Move the current line (or selected lines) up (`delta < 0`) or down
+    /// (`delta > 0`) by one line, keeping the selection on the moved block.
+    pub fn move_line(&mut self, delta: isize) {
+        if delta == 0 {
+            return;
+        }
+        let Some(open) = self.active_doc_mut() else { return };
+        let line_count = open.doc.line_count();
+        if line_count == 0 {
+            return;
+        }
+        let sel = open.doc.selection;
+        let (first, last) = match open.doc.selected_range() {
+            Some((a, b)) => {
+                let mut last = b.line.min(line_count - 1);
+                if b.col == 0 && b.line > a.line {
+                    last = last.saturating_sub(1);
+                }
+                (a.line.min(last), last)
+            }
+            None => {
+                let line = open.doc.cursor().line.min(line_count - 1);
+                (line, line)
+            }
+        };
+        if delta < 0 && first == 0 {
+            return;
+        }
+        if delta > 0 && last + 1 >= line_count {
+            return;
+        }
+        let block = open.doc.slice(
+            Position::new(first, 0),
+            Position::new(last, open.doc.line_len(last)),
+        );
+        if delta < 0 {
+            let prev = open.doc.line(first - 1).into_owned();
+            let start = Position::new(first - 1, 0);
+            let end = Position::new(last, open.doc.line_len(last));
+            open.doc.apply_edit(start, end, &format!("{block}\n{prev}"));
+        } else {
+            let next = open.doc.line(last + 1).into_owned();
+            let start = Position::new(first, 0);
+            let end = Position::new(last + 1, open.doc.line_len(last + 1));
+            open.doc.apply_edit(start, end, &format!("{next}\n{block}"));
+        }
+        let shift = |p: Position| -> Position {
+            if delta < 0 {
+                Position::new(p.line.saturating_sub(1), p.col)
+            } else {
+                Position::new(p.line + 1, p.col)
+            }
+        };
+        if sel.is_empty() {
+            open.doc.set_cursor(shift(sel.cursor), false);
+        } else {
+            open.doc.set_selection(shift(sel.anchor), shift(sel.cursor));
+        }
+        self.ensure_cursor_visible();
+    }
+
+    /// Jump to the next (`delta > 0`) or previous (`delta < 0`) diagnostic
+    /// across the workspace, sorted by file and position and wrapping around.
+    pub fn goto_problem(&mut self, delta: isize) {
+        let mut problems: Vec<(PathBuf, usize, usize, String)> = Vec::new();
+        for (path, list) in &self.diagnostics {
+            for d in list {
+                problems.push((
+                    path.clone(),
+                    d.range.start.line as usize,
+                    d.range.start.character as usize,
+                    d.message.clone(),
+                ));
+            }
+        }
+        if problems.is_empty() {
+            self.status_message = Some("No problems found".into());
+            return;
+        }
+        problems.sort_by(|a, b| {
+            Self::diag_key(&a.0)
+                .cmp(&Self::diag_key(&b.0))
+                .then_with(|| (a.1, a.2).cmp(&(b.1, b.2)))
+        });
+        let len = problems.len();
+        let (cur_key, cur_line, cur_utf16) = match self.active_doc() {
+            Some(open) => {
+                let key = open.doc.path.as_ref().map(|p| Self::diag_key(p));
+                let cursor = open.doc.cursor();
+                let line = cursor.line.min(open.doc.line_count().saturating_sub(1));
+                let text = open.doc.line(line).into_owned();
+                (
+                    key,
+                    line,
+                    crate::model::document::utf16_col(&text, cursor.col) as usize,
+                )
+            }
+            None => (None, 0, 0),
+        };
+        let index = if let Some(cur_key) = cur_key {
+            if delta >= 0 {
+                problems
+                    .iter()
+                    .position(|p| {
+                        (Self::diag_key(&p.0), p.1, p.2) > (cur_key.clone(), cur_line, cur_utf16)
+                    })
+                    .unwrap_or(0)
+            } else {
+                problems
+                    .iter()
+                    .rposition(|p| {
+                        (Self::diag_key(&p.0), p.1, p.2) < (cur_key.clone(), cur_line, cur_utf16)
+                    })
+                    .unwrap_or(len - 1)
+            }
+        } else if delta >= 0 {
+            0
+        } else {
+            len - 1
+        };
+        let (path, line, utf16_col, message) = problems[index].clone();
+        self.load_file(&path);
+        if let Some(idx) = self.active {
+            let line_count = self.docs[idx].doc.line_count();
+            let line = line.min(line_count.saturating_sub(1));
+            let line_text = self.docs[idx].doc.line(line).into_owned();
+            let col =
+                crate::model::document::char_col_from_utf16(&line_text, utf16_col as u32);
+            self.docs[idx]
+                .doc
+                .set_cursor(Position::new(line, col), false);
+            self.docs[idx].scroll_y =
+                (line as f32 * LINE_H - self.geom.vp_h * 0.35).max(0.0);
+            self.clamp_scroll();
+            self.ensure_cursor_visible();
+            self.status_message = Some(format!(
+                "Problem {}/{}: {}",
+                index + 1,
+                len,
+                message
+            ));
+        }
+    }
+
     /// Add an extra cursor at `pos` (Alt+Click). The primary cursor stays put;
     /// any primary selection is collapsed so all cursors are insertion points.
     pub fn add_extra_cursor_at(&mut self, pos: Position) {
@@ -1593,6 +1907,7 @@ impl Workbench {
         self.settings = settings;
         self.keymap = keymap;
         self.apply_theme_state();
+        self.refresh_launch_configs();
         if self.workspace.set_excludes(&self.settings.files_exclude) {
             self.workspace.reload();
         }
@@ -1628,6 +1943,11 @@ impl Workbench {
         {
             self.reload_config();
         }
+        if path.file_name().is_some_and(|n| n == "launch.json")
+            && path.parent().and_then(|p| p.file_name()).is_some_and(|n| n == ".vscode")
+        {
+            self.refresh_launch_configs();
+        }
     }
 
     // ---- session -----------------------------------------------------------
@@ -1637,6 +1957,7 @@ impl Workbench {
             SidebarView::Explorer => "Explorer",
             SidebarView::Search => "Search",
             SidebarView::SourceControl => "SourceControl",
+            SidebarView::RunDebug => "RunDebug",
             SidebarView::Extensions => "Extensions",
             SidebarView::Settings => "Settings",
         }
@@ -1646,6 +1967,7 @@ impl Workbench {
         match name {
             "Search" => SidebarView::Search,
             "SourceControl" => SidebarView::SourceControl,
+            "RunDebug" | "Run and Debug" => SidebarView::RunDebug,
             "Extensions" => SidebarView::Extensions,
             "Settings" => SidebarView::Settings,
             _ => SidebarView::Explorer,
@@ -1918,6 +2240,7 @@ impl Workbench {
         let mut touched_tree = false;
         let mut settings_touched = false;
         let mut extension_state_touched = false;
+        let mut launch_touched = false;
         for path in &paths {
             let rel = path.strip_prefix(&root).ok();
             let inside_git = rel
@@ -1935,6 +2258,9 @@ impl Workbench {
                 if rel == Path::new(".bucode/extensions.json") {
                     extension_state_touched = true;
                 }
+                if rel == Path::new(".vscode/launch.json") {
+                    launch_touched = true;
+                }
             }
         }
         if touched_tree {
@@ -1942,6 +2268,9 @@ impl Workbench {
         }
         if extension_state_touched {
             self.reset_exthost_for_workspace();
+        }
+        if launch_touched {
+            self.refresh_launch_configs();
         }
         if settings_touched {
             let (fresh, _) = Settings::load(&self.config_dir, Some(&root));
@@ -2118,7 +2447,12 @@ impl Render for Workbench {
         } else {
             0.0
         };
-        let vp_y = TITLE_H + TAB_H + breadcrumb_h;
+        let debug_bar_h = if self.debug.is_active() {
+            DEBUG_TOOLBAR_H
+        } else {
+            0.0
+        };
+        let vp_y = TITLE_H + TAB_H + breadcrumb_h + debug_bar_h;
         let panel_h = if self.panel_visible { self.panel_h } else { 0.0 };
         let panel_resizer_h = if self.panel_visible { 4.0 } else { 0.0 };
         self.geom = Geom {
@@ -2230,6 +2564,9 @@ impl Drop for Workbench {
             host.shutdown();
         }
         self.lsp_shutdown_all();
+        if let Some(client) = &self.debug_client {
+            client.shutdown();
+        }
         if let Some(view) = &self.terminal {
             if let Some(session) = &view.session {
                 session.kill();

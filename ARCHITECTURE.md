@@ -15,9 +15,9 @@ language servers, portable-pty shells), and an optional Bun subprocess for
 extensions.
 
 Version 0.2 is a heavy workbench: rope documents, TextMate syntax, LSP,
-terminal, git, watcher, async search, bottom panel, extension host, wrap,
-folding and multi-cursor. It is not yet a 1:1 VS Code port (no debugger/DAP,
-focused `vscode` shim).
+DAP debugger, terminal, git, watcher, async search, bottom panel, extension
+host, wrap, folding and multi-cursor. It is not yet a 1:1 VS Code port (focused
+`vscode` shim and approximate debugger/editor surfaces).
 
 ## Crate layout
 
@@ -37,10 +37,12 @@ One crate, three layers, plus process glue:
 | `src/model/git.rs` | `git status --porcelain` parsing, staged/unstaged groups. |
 | `src/model/terminal.rs` | VT100 screen/cursor/colour model with scrollback. |
 | `src/model/theme.rs` | Built-in color/icon themes, VS Code theme JSON and icon-theme JSON parsers. |
+| `src/model/debug.rs` | `.vscode/launch.json` parsing and variable substitution, breakpoints, UI-facing debug session state (`DebugState`, frames, scopes, variables, console). |
 | `src/model/fuzzy.rs` | Subsequence fuzzy match, scoring, highlight runs, ranking. |
 | `src/model/commands.rs` | `COMMANDS` table: id, title, group, keybinding. |
 | `src/services/` | Background work and external integrations; talk to the UI through `UiSender`/`WeakEntity`. |
-| `src/services/lsp.rs` | LSP transport and client: Content-Length framing, JSON-RPC ids, initialize, incremental sync, diagnostics/completion/hover/definition/documentSymbol/formatting, server shutdown. |
+| `src/services/lsp.rs` | LSP transport and client: Content-Length framing, JSON-RPC ids, initialize, incremental sync, diagnostics/completion/hover/definition/documentSymbol/workspaceSymbol/references/prepareRename/rename/codeAction/executeCommand/formatting, WorkspaceEdit parsing, server shutdown. |
+| `src/services/dap.rs` | DAP transport and client: Content-Length framing, request tags, event dispatch, argument builders and payload parsers for capabilities/threads/stackTrace/scopes/variables/breakpoints/evaluate. |
 | `src/services/pty.rs` | portable-pty sessions: spawn shell, reader thread, resize, write, close. |
 | `src/services/watcher.rs` | Recursive `notify` watcher with debounce/generation guard, callback with changed paths. |
 | `src/services/persist.rs` | Debounced session writer. |
@@ -50,8 +52,9 @@ One crate, three layers, plus process glue:
 | `src/workbench/` | BUI views. Every file is an `impl Workbench` block plus small helpers. |
 | `src/workbench/mod.rs` | `Workbench` state, `OpenDoc`, document/tab operations, `execute_command`, config reload, autosave, session, watcher/git/exthost lifecycle, geometry/scroll, root render. |
 | `src/workbench/editor.rs` | Key dispatch, tabs, breadcrumbs, row-based viewport rendering, wrap/fold rendering, multi-cursor editing, find/replace widget, pointer/wheel handlers. |
-| `src/workbench/lsp.rs` | LSP server selection (`bucode.lspServers` or PATH auto-detect), lifecycle per language, request/response handling, diagnostics store, formatting, completion/hover/symbol flows. |
-| `src/workbench/panel.rs` | Bottom panel tabs: Problems, Output, Terminal rendering and input. |
+| `src/workbench/lsp.rs` | LSP server selection (`bucode.lspServers` or PATH auto-detect), lifecycle per language, request/response handling, diagnostics store, formatting, completion/hover/symbol flows, inline rename widget, references/code-action/workspace-symbol palettes, WorkspaceEdit application. |
+| `src/workbench/debug.rs` | Debugger workbench: launch config refresh, DAP event/response handling, breakpoint sync, stepping/evaluate, Run and Debug sidebar, debug toolbar, Debug Console, status text. |
+| `src/workbench/panel.rs` | Bottom panel tabs: Problems, Output, Debug Console, Terminal rendering and input. |
 | `src/workbench/git.rs` | Source Control panel: changed files, stage/unstage, commit, discard confirm, refresh. |
 | `src/workbench/extensions.rs` | Extension host bridge: document sync, command dispatch, status bar items, settings updates. |
 | `src/workbench/sidebar.rs` | Activity bar, Explorer, Search, Extensions views. |
@@ -65,6 +68,7 @@ One crate, three layers, plus process glue:
 | `tests/workbench.rs` | Headless end-to-end tests driving the real window and events. |
 | `tests/exthost.rs` | Integration tests against the real Bun host and embedded shim. |
 | `tests/support/mock_lsp.py` | Minimal stdio LSP server for the headless LSP tests. |
+| `tests/support/mock_dap.py` | Minimal stdio DAP debug adapter for service and headless debugger tests. |
 | `bench/` | Whole-app benchmark vs rscode and VS Code (`bench.py`, `sampler.py`, `window.py`), large-file scripts, `RESULTS*.md` and raw `results/*.tsv`. |
 
 ## Invariants
@@ -171,6 +175,8 @@ user bindings, chords, `when`), then the focused area:
   overtypes a matching closer), Escape collapses extra cursors/selection.
 - `Find`: query editing jumps to the first match; Enter/Shift+Enter step
   cyclically; replace current/all; Escape closes and returns focus to editor.
+- `DebugConsole`: printable text edits the evaluate prompt, Backspace/word
+  delete, Enter sends `evaluate`, Escape returns to the editor.
 - `Search`, `Explorer`, `Terminal`, `Panel`, `ScmInput`: area-specific key
   handling in their modules.
 
@@ -209,7 +215,32 @@ render through the same row mapping as the primary.
   and a reader thread delivers responses/notifications through `UiSender`.
   Cleanup calls `lsp_shutdown_all` on folder close/reload. Format-on-save
   requests formatting and writes in the response handler when the save was
-  deferred (`formatting_before_save`).
+  deferred (`formatting_before_save`). Rename (`F2`) sends `prepareRename`,
+  opens an inline widget (`RenameState`, rendered as `#rename-box` in the
+  viewport), and on Enter sends `rename`; the returned `WorkspaceEdit`
+  (`changes` or `documentChanges`) is applied to open buffers via
+  `TextDocument::apply_edit` and to closed files by read/edit/save.
+  References (`Shift+F12`) and code actions (`Ctrl+.`) open palettes built
+  from `references`/`code_actions`; accepting a code action applies its edit
+  and/or sends `workspace/executeCommand`. Workspace symbols (`Ctrl+T`) open
+  a palette and re-query `workspace/symbol` on every query change; stale
+  responses are ignored by comparing the current palette query. All requests
+  are tagged (`LspRequestTag`) and handled in `on_lsp_response` on the UI
+  thread.
+- **Debugger (DAP)**: `workbench/debug.rs` loads `.vscode/launch.json`
+  (`model/debug.rs`), resolves variables, looks up the adapter command in
+  `bucode.debugAdapters`, and starts `DapClient` on a background thread behind
+  a generation counter. On `Started` the workbench sends `initialize`; on the
+  `Initialize` response it sends `launch`/`attach`; on `Initialized` it
+  batches `setBreakpoints` for every breakpoint file and sends
+  `configurationDone`. `Stopped` clears prior stop state and runs the
+  `threads → stackTrace → scopes → variables` chain; `Continued`/`Terminated`/
+  `Exited` reset stop state or the whole session. `Output` lines append to
+  `DebugState::console`, rendered by the Debug Console panel, and the prompt
+  sends `evaluate`. Breakpoint toggles (gutter click, F9, sidebar remove)
+  re-send `setBreakpoints` for that file while a session is initialized.
+  `debug_client.shutdown()` runs on stop/restart/drop; the UI only receives
+  callbacks through `UiSender`.
 - **Terminal**: `services/pty.rs` reader thread feeds `model/terminal.rs`
   through `UiSender`; the model replies to terminal queries (DA1/DSR/window
   size/OSC color), which the panel writes back to the PTY. Key input writes
@@ -233,6 +264,12 @@ render through the same row mapping as the primary.
   amend/create-branch operations; `workbench/git.rs` renders a VS Code-style
   sidebar (branch row with refresh/overflow menu, commit box, section actions,
   hover file actions, status letters on the right, file icons).
+- **Debugger state**: `DebugState` is cloned/UI-facing data owned by
+  `Workbench`; `variables_by_ref` maps each scope reference to its variables
+  and `rebuild_variables` mirrors the first scope into `variables` for tests
+  and status summaries. `current_line` and `breakpoints` drive editor
+  decorations (paused-line highlight, execution glyph, gutter dots); the
+  decorator reads normalized paths per frame without touching DAP.
 - **Themes / icon themes**: `model/theme.rs` supplies built-ins and parses
   VS Code `contributes.themes` (color JSON including `include`/`tokenColors`)
   and `contributes.iconThemes` files. The workbench collects those
@@ -318,7 +355,15 @@ render through the same row mapping as the primary.
   scrollbar thumb dragging.
 - Find is single-line, capped at 2,000 matches; workspace search skips files
   over 512 KiB / >20,000 files and returns limited hits per file.
-- Extension shim is a focused subset; no marketplace, debugger, webviews,
+- LSP has no signature help, semantic tokens, inlay hints, call hierarchy,
+  document highlights or lightbulb UI; code actions are invoked from the
+  palette. Rename is single-cursor and applies whole-file edits without a
+  preview step.
+- Debugger UI covers breakpoints, stepping, call stack, scopes/variables,
+  evaluate and launch/attach configs. No breakpoint conditions/logpoints,
+  watch expressions, inline values, exception UI, data breakpoints or
+  `vscode.debug` API; adapters must be configured in `bucode.debugAdapters`.
+- Extension shim is a focused subset; no marketplace, debugger API, webviews,
   language providers or task/terminal API. It scans standard VS Code
   extension directories so installed theme/icon/extension folders load
   directly; custom `.woff` icon-font glyphs are not loaded (SVG/PNG icon paths

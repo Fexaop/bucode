@@ -47,6 +47,18 @@ impl Workbench {
         }
 
         let mut right = div().class("status-right");
+        if let Some(text) = self.debug_status_text() {
+            right = right.child(
+                div()
+                    .id("status-debug")
+                    .class("status-item status-debug")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.debug_open_console();
+                        cx.notify();
+                    }))
+                    .child(text),
+            );
+        }
         let ext_items: Vec<(String, crate::workbench::ExtStatusItem)> = self
             .ext_status_items
             .iter()

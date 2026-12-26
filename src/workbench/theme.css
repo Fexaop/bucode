@@ -816,7 +816,7 @@ html, body {
 
 .fold-chevron {
   position: absolute;
-  left: 2px;
+  right: 0;
   width: 14px;
   height: 19px;
   line-height: 19px;
@@ -1559,6 +1559,38 @@ html, body {
 .sev-2 { background: var(--warning); }
 .sev-3 { background: var(--info); }
 .sev-4 { background: var(--fg-dim); }
+
+/* ---- inline rename ----------------------------------------------------- */
+
+.rename-box {
+  position: absolute;
+  background: var(--input-bg);
+  border: 1px solid var(--accent);
+  border-radius: 2px;
+  box-shadow: 0 2px 8px var(--shadow);
+  padding: 1px 4px;
+  display: flex;
+  align-items: center;
+  z-index: 35;
+}
+
+.rename-value {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--fg);
+  white-space: pre;
+  overflow: hidden;
+}
+
+.rename-value.selected {
+  background: var(--selection);
+  color: var(--active-fg);
+}
+
+.rename-value.placeholder {
+  color: var(--placeholder);
+}
 
 
 /* ---- bottom panel ------------------------------------------------------ */
@@ -2712,4 +2744,422 @@ html, body {
 .minimap-line.keyword {
   background: var(--tk-keyword);
   opacity: 0.55;
+}
+
+/* ---- debugger --------------------------------------------------------- */
+
+.debug-sidebar {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+}
+
+.debug-controls {
+  display: flex;
+  flex-direction: column;
+  padding: 8px 12px 6px 12px;
+  gap: 6px;
+  border-bottom: 1px solid var(--border);
+}
+
+.debug-start-button {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 28px;
+  background: var(--accent);
+  color: var(--active-fg);
+  border-radius: 3px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.debug-start-button:hover {
+  background: var(--accent-hover);
+}
+
+.debug-start-button img {
+  width: 14px;
+  height: 14px;
+  filter: brightness(4);
+}
+
+.debug-selected-config {
+  font-size: 12px;
+  color: var(--fg-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.debug-row-actions {
+  display: flex;
+  flex-direction: row;
+  gap: 12px;
+}
+
+.debug-link-btn {
+  font-size: 11px;
+  color: var(--match);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.debug-link-btn:hover {
+  text-decoration: underline;
+}
+
+.debug-empty {
+  padding: 12px 16px;
+  font-size: 12px;
+  color: var(--fg-dim);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  align-items: flex-start;
+}
+
+.debug-empty-small {
+  padding: 4px 16px 8px 16px;
+  font-size: 11.5px;
+  color: var(--fg-dim);
+  line-height: 1.4;
+}
+
+.debug-section-header {
+  height: 24px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  padding: 4px 12px 0 12px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.5px;
+  color: var(--fg-section);
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.debug-config {
+  height: 32px;
+  flex: none;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  padding: 0 8px 0 14px;
+  cursor: pointer;
+}
+
+.debug-config:hover {
+  background: var(--hover);
+}
+
+.debug-config.selected {
+  background: var(--selected);
+}
+
+.debug-config-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  overflow: hidden;
+}
+
+.debug-config-name {
+  font-size: 12.5px;
+  color: var(--fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.debug-config-kind {
+  font-size: 10.5px;
+  color: var(--fg-dim);
+}
+
+.debug-config-play {
+  width: 22px;
+  height: 22px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 3px;
+  opacity: 0.75;
+}
+
+.debug-config-play:hover, .debug-config-play.active {
+  background: var(--hover);
+  opacity: 1;
+}
+
+.debug-config-play img {
+  width: 14px;
+  height: 14px;
+}
+
+.debug-bp-row {
+  height: 22px;
+  flex: none;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  padding: 0 8px 0 14px;
+  gap: 6px;
+  cursor: pointer;
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.debug-bp-row:hover {
+  background: var(--hover);
+}
+
+.debug-bp-dot {
+  width: 9px;
+  height: 9px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--error);
+}
+
+.debug-bp-dot.verified {
+  background: var(--error);
+}
+
+.debug-bp-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--fg);
+}
+
+.debug-bp-remove {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--fg-dim);
+  font-size: 13px;
+  border-radius: 2px;
+}
+
+.debug-bp-remove:hover {
+  background: var(--tab-close-hover);
+  color: var(--fg-title);
+}
+
+.debug-frame {
+  height: 22px;
+  flex: none;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  padding: 0 12px 0 26px;
+  font-size: 12px;
+  color: var(--fg);
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.debug-frame:hover {
+  background: var(--hover);
+}
+
+.debug-frame.selected {
+  background: var(--active-bg);
+  color: var(--active-fg);
+}
+
+.debug-frame-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.debug-frame-line {
+  color: var(--fg-dim);
+  margin-left: 4px;
+}
+
+.debug-frame.selected .debug-frame-line {
+  color: var(--fg);
+}
+
+.debug-scopes {
+  height: 0;
+}
+
+.debug-scope-name {
+  height: 22px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  padding: 0 12px 0 16px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--fg-section);
+  text-transform: uppercase;
+}
+
+.debug-var {
+  min-height: 20px;
+  flex: none;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  padding: 0 12px 0 28px;
+  font-size: 12px;
+  font-family: 'JetBrains Mono', monospace;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.debug-var-name {
+  color: var(--tk-property);
+  flex: none;
+}
+
+.debug-var-value {
+  color: var(--tk-number);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.debug-toolbar {
+  height: 28px;
+  flex: none;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 2px;
+  padding: 0 10px;
+  background: var(--bg-alt);
+  border-bottom: 1px solid var(--border);
+  font-size: 11.5px;
+}
+
+.debug-toolbar-title {
+  flex: 1;
+  min-width: 0;
+  color: var(--fg-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-right: 8px;
+}
+
+.debug-tool-btn {
+  width: 24px;
+  height: 22px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 3px;
+  color: var(--fg);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.debug-tool-btn:hover {
+  background: var(--hover);
+}
+
+.debug-tool-btn.disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.debug-tool-btn.disabled:hover {
+  background: transparent;
+}
+
+.panel-debug-console {
+  padding: 4px 0 6px 0;
+  background: var(--bg);
+  cursor: text;
+}
+
+.debug-console-line {
+  flex: none;
+  padding: 0 12px;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 12px;
+  line-height: 17px;
+  color: var(--fg);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.debug-console-prompt {
+  flex: none;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  padding: 2px 12px;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 12px;
+  line-height: 17px;
+  color: var(--fg);
+  min-height: 21px;
+}
+
+.debug-console-prompt.focused {
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+  background: var(--input-bg);
+}
+
+.debug-console-chevron {
+  color: var(--tk-keyword);
+  flex: none;
+}
+
+.debug-console-placeholder {
+  color: var(--placeholder);
+}
+
+.status-debug {
+  color: var(--tk-function);
+}
+
+.breakpoint-dot {
+  position: absolute;
+  left: 3px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--error);
+  z-index: 7;
+}
+
+.breakpoint-dot.verified {
+  background: var(--error);
+}
+
+.debug-exec-glyph {
+  position: absolute;
+  left: 2px;
+  width: 14px;
+  height: 19px;
+  line-height: 19px;
+  text-align: center;
+  font-size: 9px;
+  color: #ffd866;
+  z-index: 7;
+}
+
+.debug-line {
+  position: absolute;
+  background: rgba(255, 216, 102, 0.14);
 }

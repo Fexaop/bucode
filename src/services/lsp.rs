@@ -35,11 +35,47 @@ pub struct ServerSpec {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LspRequestTag {
-    Completion { path: PathBuf, pos: Position },
-    Hover { path: PathBuf, pos: Position },
-    Definition { path: PathBuf, pos: Position },
-    Formatting { path: PathBuf, save_after: bool },
-    DocumentSymbol { path: PathBuf },
+    Completion {
+        path: PathBuf,
+        pos: Position,
+    },
+    Hover {
+        path: PathBuf,
+        pos: Position,
+    },
+    Definition {
+        path: PathBuf,
+        pos: Position,
+    },
+    Formatting {
+        path: PathBuf,
+        save_after: bool,
+    },
+    DocumentSymbol {
+        path: PathBuf,
+    },
+    PrepareRename {
+        path: PathBuf,
+        pos: Position,
+    },
+    Rename {
+        path: PathBuf,
+        pos: Position,
+        new_name: String,
+    },
+    References {
+        path: PathBuf,
+        pos: Position,
+    },
+    CodeAction {
+        path: PathBuf,
+    },
+    WorkspaceSymbol {
+        query: String,
+    },
+    ExecuteCommand {
+        title: String,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -137,6 +173,27 @@ pub struct CompletionItem {
 pub struct LspLocation {
     pub path: PathBuf,
     pub range: LspRange,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceEditFile {
+    pub path: PathBuf,
+    pub edits: Vec<TextEdit>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodeActionItem {
+    pub title: String,
+    pub kind: String,
+    pub is_preferred: bool,
+    pub edit: Vec<WorkspaceEditFile>,
+    pub command: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrepareRename {
+    pub range: LspRange,
+    pub placeholder: Option<String>,
 }
 
 pub fn completion_kind_label(kind: Option<u32>) -> &'static str {
@@ -492,6 +549,109 @@ pub fn parse_text_edits(result: &Value) -> Vec<TextEdit> {
         .collect()
 }
 
+/// Parse a `textDocument/prepareRename` result: either a `Range`, a
+/// `{ range, placeholder }` object, or null/absent when rename is unavailable.
+pub fn parse_prepare_rename(result: &Value) -> Option<PrepareRename> {
+    if result.is_null() {
+        return None;
+    }
+    let range_val = result.get("range").unwrap_or(result);
+    let range: LspRange = serde_json::from_value(range_val.clone()).ok()?;
+    let placeholder = result
+        .get("placeholder")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    Some(PrepareRename { range, placeholder })
+}
+
+/// Parse a `WorkspaceEdit`: `changes` (URI -> TextEdit[]) and/or
+/// `documentChanges` (TextDocumentEdit[]). Non-text document operations are
+/// skipped.
+pub fn parse_workspace_edit(result: &Value) -> Vec<WorkspaceEditFile> {
+    let mut out: Vec<WorkspaceEditFile> = Vec::new();
+    fn push_file(out: &mut Vec<WorkspaceEditFile>, path: PathBuf, edits: Vec<TextEdit>) {
+        if edits.is_empty() {
+            return;
+        }
+        if let Some(existing) = out.iter_mut().find(|f| f.path == path) {
+            existing.edits.extend(edits);
+        } else {
+            out.push(WorkspaceEditFile { path, edits });
+        }
+    }
+    if let Some(changes) = result.get("changes").and_then(|c| c.as_object()) {
+        for (uri, edits_val) in changes {
+            let Some(path) = path_from_uri(uri) else {
+                continue;
+            };
+            let edits = parse_text_edits(edits_val);
+            push_file(&mut out, path, edits);
+        }
+    }
+    if let Some(changes) = result.get("documentChanges").and_then(|c| c.as_array()) {
+        for item in changes {
+            let Some(uri) = item
+                .pointer("/textDocument/uri")
+                .and_then(|u| u.as_str())
+            else {
+                continue;
+            };
+            let Some(path) = path_from_uri(uri) else {
+                continue;
+            };
+            let edits = item
+                .get("edits")
+                .map(parse_text_edits)
+                .unwrap_or_default();
+            push_file(&mut out, path, edits);
+        }
+    }
+    out
+}
+
+/// Parse `textDocument/codeAction` results: `CodeAction[]` (with optional
+/// `edit`/`command`) or bare `Command[]`.
+pub fn parse_code_actions(result: &Value) -> Vec<CodeActionItem> {
+    let Some(items) = result.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let Some(title) = item.get("title").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let kind = item
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let is_preferred = item
+            .get("isPreferred")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let edit = item
+            .get("edit")
+            .map(parse_workspace_edit)
+            .unwrap_or_default();
+        let command = match item.get("command") {
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(Value::Object(o)) => o
+                .get("command")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            _ => None,
+        };
+        out.push(CodeActionItem {
+            title: title.to_string(),
+            kind,
+            is_preferred,
+            edit,
+            command,
+        });
+    }
+    out
+}
+
 // ==========================================================================
 // Client
 
@@ -737,7 +897,8 @@ fn initialize_params(spec: &ServerSpec) -> Value {
                 "configuration": true,
                 "workspaceFolders": true,
                 "applyEdit": false,
-                "didChangeConfiguration": { "dynamicRegistration": false }
+                "didChangeConfiguration": { "dynamicRegistration": false },
+                "symbol": { "dynamicRegistration": false }
             },
             "textDocument": {
                 "synchronization": {
@@ -761,6 +922,17 @@ fn initialize_params(spec: &ServerSpec) -> Value {
                     "contentFormat": ["markdown", "plaintext"]
                 },
                 "definition": { "dynamicRegistration": false, "linkSupport": false },
+                "references": { "dynamicRegistration": false },
+                "rename": { "dynamicRegistration": false, "prepareSupport": true },
+                "codeAction": {
+                    "dynamicRegistration": false,
+                    "isPreferredSupport": true,
+                    "codeActionLiteralSupport": {
+                        "codeActionKind": {
+                            "valueSet": ["", "quickfix", "refactor", "source"]
+                        }
+                    }
+                },
                 "formatting": { "dynamicRegistration": false },
                 "documentSymbol": {
                     "dynamicRegistration": false,
@@ -1084,6 +1256,60 @@ mod tests {
         assert_eq!(syms[2].name, "Foo");
         assert_eq!(syms[2].path, PathBuf::from("/tmp/other.rs"));
         assert_eq!(syms[2].detail, "struct");
+    }
+
+    #[test]
+    fn parses_prepare_rename_workspace_edit_and_code_actions() {
+        let prep = parse_prepare_rename(&json!({
+            "range": {"start": {"line": 1, "character": 2}, "end": {"line": 1, "character": 7}},
+            "placeholder": "alpha"
+        }))
+        .unwrap();
+        assert_eq!(prep.placeholder.as_deref(), Some("alpha"));
+        assert_eq!(prep.range.start, LspPosition { line: 1, character: 2 });
+        let bare = parse_prepare_rename(&json!({
+            "start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}
+        }))
+        .unwrap();
+        assert_eq!(bare.range.end.character, 3);
+        assert!(parse_prepare_rename(&Value::Null).is_none());
+
+        let edit = json!({
+            "changes": {
+                "file:///tmp/a.rs": [
+                    {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}, "newText": "b"}
+                ]
+            },
+            "documentChanges": [
+                {"textDocument": {"uri": "file:///tmp/b.rs", "version": 2},
+                 "edits": [
+                    {"range": {"start": {"line": 2, "character": 1}, "end": {"line": 2, "character": 4}}, "newText": "beta"}
+                 ]}
+            ]
+        });
+        let files = parse_workspace_edit(&edit);
+        assert_eq!(files.len(), 2);
+        let a = files.iter().find(|f| f.path == PathBuf::from("/tmp/a.rs")).unwrap();
+        assert_eq!(a.edits.len(), 1);
+        assert_eq!(a.edits[0].new_text, "b");
+        let b = files.iter().find(|f| f.path == PathBuf::from("/tmp/b.rs")).unwrap();
+        assert_eq!(b.edits[0].new_text, "beta");
+
+        let actions = parse_code_actions(&json!([
+            {"title": "Fix error", "kind": "quickfix", "isPreferred": true,
+             "edit": {"changes": {"file:///tmp/a.rs": [
+                 {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}, "newText": "ok"}
+             ]}}},
+            {"title": "Run tool", "command": {"title": "Run tool", "command": "mock.run", "arguments": []}},
+            {"title": "Bare", "command": "mock.bare"}
+        ]));
+        assert_eq!(actions.len(), 3);
+        assert_eq!(actions[0].kind, "quickfix");
+        assert!(actions[0].is_preferred);
+        assert_eq!(actions[0].edit[0].edits[0].new_text, "ok");
+        assert_eq!(actions[1].command.as_deref(), Some("mock.run"));
+        assert_eq!(actions[2].command.as_deref(), Some("mock.bare"));
+        assert!(actions[1].edit.is_empty());
     }
 
     #[test]

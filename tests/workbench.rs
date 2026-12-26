@@ -2748,3 +2748,772 @@ fn terminal_ui_auto_starts_selection_copy_paste_and_context_menu() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+#[test]
+fn debugger_dap_session_breakpoints_stepping_evaluate_and_console() {
+    use bucode::model::debug::DebugStatus;
+    use bucode::workbench::FocusArea;
+
+    let dir = temp_dir("debug");
+    let file = dir.join("sample.py");
+    std::fs::write(&file, "x = 1\ny = 2\nmsg = \"hello\"\nprint(x)\nprint(msg)\n").unwrap();
+    std::fs::create_dir_all(dir.join(".vscode")).unwrap();
+    std::fs::write(
+        dir.join(".vscode/launch.json"),
+        r#"{
+            // mock adapter configuration
+            "version": "0.2.0",
+            "configurations": [
+                {
+                    "name": "Mock Debug",
+                    "type": "mock",
+                    "request": "launch",
+                    "program": "${file}",
+                    "cwd": "${workspaceFolder}"
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+    let cfg = temp_config("debug");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_dap.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.debugAdapters": {{ "mock": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        {
+            let w = wb(&h, cx);
+            assert_eq!(w.launch_configs.len(), 1, "launch.json loaded");
+            assert_eq!(w.launch_configs[0].name, "Mock Debug");
+            assert_eq!(w.launch_configs[0].kind, "mock");
+        }
+
+        // Click line 1 and toggle a breakpoint with F9.
+        let (x, y) = point_for(&h, cx, 1, 2);
+        cx.simulate_click(w, x, y);
+        cx.draw(w);
+        cx.simulate_key(w, "", "F9");
+        cx.draw(w);
+        {
+            let w = wb(&h, cx);
+            assert!(w.debug.breakpoint_at(&file, 1), "F9 sets a breakpoint on the cursor line");
+            assert_eq!(w.debug.breakpoints.len(), 1);
+        }
+
+        // Ctrl+Shift+D opens the Run and Debug sidebar with launch config UI.
+        cx.simulate_key_with(w, "", "d", true, true);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).sidebar, SidebarView::RunDebug);
+        assert!(cx.element_bounds(w, "debug-config-0").is_some());
+        assert!(cx.element_bounds(w, "debug-open-launch-btn").is_some());
+        assert!(cx.element_bounds(w, "debug-start-button").is_some());
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "debug-bp-0").is_some());
+
+        // F5 launches the mock adapter and stops on the breakpoint.
+        cx.simulate_key(w, "", "F5");
+        cx.draw(w);
+        let stopped = pump_until(cx, w, &h, timeout, |w| {
+            w.debug.is_stopped() && !w.debug.frames.is_empty() && !w.debug.variables.is_empty()
+        });
+        assert!(
+            stopped,
+            "debugger did not stop with frames/variables; status: {:?} console: {:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).debug.console
+        );
+        {
+            let w = wb(&h, cx);
+            assert_eq!(w.debug.status, DebugStatus::Stopped);
+            let canonical = file.canonicalize().unwrap();
+            assert_eq!(
+                w.debug.current_line.as_ref().map(|(p, l)| (p.clone(), *l)),
+                Some((canonical, 1))
+            );
+            assert_eq!(w.debug.frames.len(), 2);
+            assert_eq!(w.debug.frames[0].line, 1);
+            assert_eq!(w.debug.frames[1].line, 0);
+            assert_eq!(w.debug.selected_frame, 0);
+            assert_eq!(w.debug.scopes[0].name, "Locals");
+            assert!(
+                w.debug
+                    .variables
+                    .iter()
+                    .any(|v| v.name == "x" && v.value == "42"),
+                "variables: {:?}",
+                w.debug.variables
+            );
+            assert!(
+                w.debug
+                    .variables
+                    .iter()
+                    .any(|v| v.name == "msg" && v.value == "\"hello\""),
+                "variables: {:?}",
+                w.debug.variables
+            );
+            assert!(w.debug.console.iter().any(|l| l.contains("mock debuggee started")));
+            assert!(w.debug.console.iter().any(|l| l.contains("Paused on breakpoint")));
+            assert!(w.debug.config_name.as_deref() == Some("Mock Debug"));
+        }
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "debug-toolbar").is_some());
+        assert!(cx.element_bounds(w, "breakpoint-dot-1").is_some());
+        assert!(cx.element_bounds(w, "status-debug").is_some());
+        assert!(cx.element_bounds(w, "debug-frame-0").is_some());
+        assert!(cx.element_bounds(w, "debug-frame-1").is_some());
+        assert!(cx.element_bounds(w, "debug-var-0-0").is_some());
+
+        // Clicking a call-stack frame re-fetches its scopes and variables.
+        let frame1 = cx.element_bounds(w, "debug-frame-1").expect("second frame");
+        cx.simulate_click(w, frame1.origin.x + 30.0, frame1.origin.y + 8.0);
+        cx.draw(w);
+        let switched = pump_until(cx, w, &h, timeout, |w| {
+            w.debug.selected_frame == 1
+                && w.debug
+                    .variables
+                    .iter()
+                    .any(|v| v.name == "arg" && v.value == "arg")
+        });
+        assert!(switched, "switching frames did not reload variables");
+        {
+            let w = wb(&h, cx);
+            assert_eq!(w.debug.scopes[0].name, "Caller Locals");
+            assert_eq!(w.debug.current_line.as_ref().map(|(_, l)| *l), Some(0));
+        }
+        cx.draw(w);
+        // Switch back to frame 0.
+        let frame0 = cx.element_bounds(w, "debug-frame-0").expect("first frame");
+        cx.simulate_click(w, frame0.origin.x + 30.0, frame0.origin.y + 8.0);
+        cx.draw(w);
+        let back = pump_until(cx, w, &h, timeout, |w| {
+            w.debug.selected_frame == 0
+                && w.debug.variables.iter().any(|v| v.name == "x")
+        });
+        assert!(back, "switching back to frame 0 failed");
+
+        // Gutter click toggles a breakpoint off and back on (live setBreakpoints).
+        cx.draw(w);
+        let dot = cx.element_bounds(w, "breakpoint-dot-1").expect("gutter breakpoint dot");
+        cx.simulate_click(w, dot.origin.x + 2.0, dot.origin.y + 2.0);
+        cx.draw(w);
+        assert!(!wb(&h, cx).debug.breakpoint_at(&file, 1), "gutter click removes breakpoint");
+        assert!(cx.element_bounds(w, "breakpoint-dot-1").is_none());
+        cx.simulate_click(w, dot.origin.x + 2.0, dot.origin.y + 2.0);
+        cx.draw(w);
+        assert!(wb(&h, cx).debug.breakpoint_at(&file, 1), "gutter click re-adds breakpoint");
+
+        // Debug Console evaluate: click the panel tab, type `x`, Enter.
+        let tab = cx.element_bounds(w, "panel-tab-debug-console").expect("debug console tab");
+        cx.simulate_click(w, tab.origin.x + 20.0, tab.origin.y + 12.0);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).focus, FocusArea::DebugConsole);
+        let prompt = cx.element_bounds(w, "debug-console-input").expect("debug console prompt");
+        cx.simulate_click(w, prompt.origin.x + 20.0, prompt.origin.y + 8.0);
+        cx.draw(w);
+        type_str(cx, w, "x");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).debug.console_input, "x");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let evaluated = pump_until(cx, w, &h, timeout, |w| {
+            w.debug.console.iter().any(|l| l == "42")
+        });
+        assert!(
+            evaluated,
+            "evaluate did not return 42; console: {:?}",
+            wb(&h, cx).debug.console
+        );
+        assert!(wb(&h, cx).debug.console_input.is_empty());
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "debug-console-input").is_some());
+
+        // F10 steps over to the next line.
+        cx.simulate_key(w, "", "F10");
+        cx.draw(w);
+        let stepped = pump_until(cx, w, &h, timeout, |w| {
+            w.debug.is_stopped()
+                && w.debug.current_line.as_ref().is_some_and(|(_, l)| *l == 2)
+                && w.debug.frames.first().is_some_and(|f| f.line == 2)
+                && !w.debug.variables.is_empty()
+        });
+        assert!(
+            stepped,
+            "step over did not advance to line 2; status: {:?} console: {:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).debug.console
+        );
+
+        // F5 continues; debuggee prints output and terminates, session resets.
+        cx.simulate_key(w, "", "F5");
+        cx.draw(w);
+        let terminated = pump_until(cx, w, &h, timeout, |w| {
+            !w.debug.is_active()
+                && w.debug
+                    .console
+                    .iter()
+                    .any(|l| l.contains("hello from debuggee"))
+        });
+        assert!(
+            terminated,
+            "continue/terminate did not complete; status: {:?} console: {:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).debug.console
+        );
+        {
+            let w = wb(&h, cx);
+            assert_eq!(w.debug.status, DebugStatus::Inactive);
+            assert!(w.debug.frames.is_empty());
+            assert!(w.debug.current_line.is_none());
+            assert!(w.debug.console.iter().any(|l| l.contains("hello from debuggee")));
+        }
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "status-debug").is_none());
+        assert!(cx.element_bounds(w, "debug-toolbar").is_none());
+        assert!(cx.element_bounds(w, "debug-console-input").is_some());
+        assert!(cx.element_bounds(w, "breakpoint-dot-1").is_some());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+fn lsp_config(name: &str) -> PathBuf {
+    let cfg = temp_config(name);
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_lsp.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.lspServers": {{ "python": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+    cfg
+}
+
+#[test]
+fn lsp_rename_references_code_actions_and_workspace_symbols() {
+    let dir = temp_dir("lsp-parity");
+    let file = dir.join("sample.py");
+    std::fs::write(
+        &file,
+        "def helper():\n    return 1\n\ndef main():\n    x = helper()\n    return ERROR\n",
+    )
+    .unwrap();
+    let cfg = lsp_config("lsp-parity");
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        assert!(
+            pump_until(cx, w, &h, timeout, |wb| {
+                wb.diagnostics_for(&file).len() == 1
+            }),
+            "diagnostics did not arrive; status: {:?}",
+            wb(&h, cx).status_message
+        );
+
+        // Workspace symbols (Ctrl+T): query per keystroke, then jump.
+        cx.simulate_key_with(w, "", "t", true, false);
+        cx.draw(w);
+        let opened = pump_until(cx, w, &h, timeout, |wb| {
+            matches!(
+                &wb.overlay,
+                Overlay::Palette(s)
+                    if s.mode == PaletteMode::WorkspaceSymbols && s.items.len() == 2
+            )
+        });
+        assert!(
+            opened,
+            "workspace symbol palette did not populate; status: {:?}",
+            wb(&h, cx).status_message
+        );
+        {
+            let wb = wb(&h, cx);
+            if let Overlay::Palette(s) = &wb.overlay {
+                assert_eq!(s.items[0].label, "helper");
+                assert_eq!(s.items[1].label, "main");
+                assert!(s.items[0].detail.contains("sample.py"));
+            }
+        }
+        type_str(cx, w, "hel");
+        cx.draw(w);
+        let filtered = pump_until(cx, w, &h, timeout, |wb| {
+            matches!(
+                &wb.overlay,
+                Overlay::Palette(s)
+                    if s.mode == PaletteMode::WorkspaceSymbols
+                        && s.items.len() == 1
+                        && s.items[0].label == "helper"
+            )
+        });
+        assert!(filtered, "workspace symbol query did not filter");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(matches!(wb.overlay, Overlay::None));
+            assert_eq!(wb.docs[0].doc.cursor(), Position::new(0, 4));
+        }
+
+        // Rename (F2): inline widget, type new name, Enter applies WorkspaceEdit.
+        cx.simulate_key(w, "", "F2");
+        cx.draw(w);
+        let rename_open = pump_until(cx, w, &h, timeout, |wb| wb.rename.is_some());
+        assert!(
+            rename_open,
+            "rename widget did not open; status: {:?}",
+            wb(&h, cx).status_message
+        );
+        {
+            let wb = wb(&h, cx);
+            let r = wb.rename.as_ref().unwrap();
+            assert_eq!(r.value, "helper");
+            assert!(r.select_all);
+            assert_eq!(r.line, 0);
+            assert_eq!(r.start_col, 4);
+            assert_eq!(r.end_col, 10);
+        }
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "rename-box").is_some());
+        type_str(cx, w, "renamed");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let r = wb.rename.as_ref().unwrap();
+            assert_eq!(r.value, "renamed");
+            assert!(!r.select_all);
+        }
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let renamed = pump_until(cx, w, &h, timeout, |wb| {
+            wb.docs[0].doc.text().contains("renamed")
+                && !wb.docs[0].doc.text().contains("helper")
+        });
+        assert!(
+            renamed,
+            "rename did not apply; status: {:?}",
+            wb(&h, cx).status_message
+        );
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(
+                wb.docs[0].doc.text(),
+                "def renamed():\n    return 1\n\ndef main():\n    x = renamed()\n    return ERROR\n"
+            );
+            assert!(
+                wb.status_message
+                    .as_deref()
+                    .is_some_and(|s| s.contains("Renamed 2 occurrences to renamed")),
+                "status: {:?}",
+                wb.status_message
+            );
+            assert!(wb.rename.is_none());
+        }
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "rename-box").is_none());
+
+        // Esc cancels the rename widget.
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 4), false);
+        })
+        .unwrap();
+        cx.draw(w);
+        cx.simulate_key(w, "", "F2");
+        cx.draw(w);
+        assert!(pump_until(cx, w, &h, timeout, |wb| wb.rename.is_some()));
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.rename.is_none());
+            assert_eq!(wb.status_message.as_deref(), Some("Rename cancelled"));
+        }
+
+        // Invalid rename surfaces the server error and leaves the doc intact.
+        cx.simulate_key(w, "", "F2");
+        cx.draw(w);
+        assert!(pump_until(cx, w, &h, timeout, |wb| wb.rename.is_some()));
+        type_str(cx, w, "INVALID");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let failed = pump_until(cx, w, &h, timeout, |wb| {
+            wb.status_message
+                .as_deref()
+                .is_some_and(|s| s.contains("Rename failed"))
+        });
+        assert!(
+            failed,
+            "rename error not surfaced; status: {:?}",
+            wb(&h, cx).status_message
+        );
+        assert!(wb(&h, cx).status_message.as_deref().unwrap().contains("invalid rename"));
+        assert!(wb(&h, cx).docs[0].doc.text().contains("renamed"));
+
+        // References (Shift+F12): palette lists both occurrences, jump to second.
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 4), false);
+        })
+        .unwrap();
+        cx.draw(w);
+        cx.simulate_key_with(w, "", "F12", false, true);
+        cx.draw(w);
+        let refs_open = pump_until(cx, w, &h, timeout, |wb| {
+            matches!(
+                &wb.overlay,
+                Overlay::Palette(s) if s.mode == PaletteMode::References && s.items.len() == 2
+            )
+        });
+        assert!(
+            refs_open,
+            "references palette did not open; status: {:?}",
+            wb(&h, cx).status_message
+        );
+        {
+            let wb = wb(&h, cx);
+            if let Overlay::Palette(s) = &wb.overlay {
+                assert_eq!(s.items[0].label, "sample.py:1:5");
+                assert_eq!(s.items[1].label, "sample.py:5:9");
+                assert!(s.items[0].detail.contains("def renamed"));
+                assert!(s.items[1].detail.contains("x = renamed"));
+            }
+        }
+        cx.simulate_key(w, "", "Down");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(matches!(wb.overlay, Overlay::None));
+            assert_eq!(wb.docs[0].doc.cursor(), Position::new(4, 8));
+        }
+
+        // Code actions (Ctrl+.): quickfix edit, then workspace/executeCommand.
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(5, 12), false);
+        })
+        .unwrap();
+        cx.draw(w);
+        cx.simulate_key_with(w, ".", "period", true, false);
+        cx.draw(w);
+        let actions_open = pump_until(cx, w, &h, timeout, |wb| {
+            matches!(
+                &wb.overlay,
+                Overlay::Palette(s) if s.mode == PaletteMode::CodeActions && s.items.len() == 2
+            )
+        });
+        assert!(
+            actions_open,
+            "code action palette did not open; status: {:?}",
+            wb(&h, cx).status_message
+        );
+        {
+            let wb = wb(&h, cx);
+            if let Overlay::Palette(s) = &wb.overlay {
+                assert_eq!(s.items[0].label, "Mock: Replace ERROR with FIXED");
+                assert!(s.items[0].detail.contains("preferred"));
+                assert_eq!(s.items[1].label, "Mock: Run workspace command");
+            }
+        }
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let fixed = pump_until(cx, w, &h, timeout, |wb| {
+            wb.docs[0].doc.text().contains("FIXED")
+                && !wb.docs[0].doc.text().contains("ERROR")
+        });
+        assert!(
+            fixed,
+            "quickfix did not apply; status: {:?}",
+            wb(&h, cx).status_message
+        );
+        assert!(
+            wb(&h, cx)
+                .status_message
+                .as_deref()
+                .is_some_and(|s| s.contains("Applied: Mock: Replace ERROR with FIXED")),
+            "status: {:?}",
+            wb(&h, cx).status_message
+        );
+        cx.draw(w);
+
+        // Now only the command action remains; it runs workspace/executeCommand.
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(5, 12), false);
+        })
+        .unwrap();
+        cx.draw(w);
+        cx.simulate_key_with(w, ".", "period", true, false);
+        cx.draw(w);
+        let command_only = pump_until(cx, w, &h, timeout, |wb| {
+            matches!(
+                &wb.overlay,
+                Overlay::Palette(s) if s.mode == PaletteMode::CodeActions && s.items.len() == 1
+            )
+        });
+        assert!(command_only, "expected only the command code action");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let executed = pump_until(cx, w, &h, timeout, |wb| {
+            wb.status_message
+                .as_deref()
+                .is_some_and(|s| s.contains("Applied: Mock: Run workspace command"))
+        });
+        assert!(
+            executed,
+            "executeCommand action did not complete; status: {:?}",
+            wb(&h, cx).status_message
+        );
+        assert!(wb(&h, cx).docs[0].doc.text().contains("FIXED"));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn editor_parity_bracket_wrap_lines_and_problems() {
+    let dir = temp_dir("editor-parity");
+    let file = dir.join("sample.py");
+    let long = "a".repeat(200);
+    std::fs::write(
+        &file,
+        format!(
+            "def outer():\n    x = (1 + 2)\n    y = ERROR\n    z = warnme\n    long_line = \"{long}\"\n    alpha = 1\n    beta = 2\n    return x\n"
+        ),
+    )
+    .unwrap();
+    let cfg = lsp_config("editor-parity");
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        assert!(
+            pump_until(cx, w, &h, timeout, |wb| {
+                wb.diagnostics_for(&file).len() == 2
+            }),
+            "diagnostics did not arrive; status: {:?}",
+            wb(&h, cx).status_message
+        );
+
+        // Go to Bracket (Ctrl+Shift+\): jump between '(' and ')' and back.
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(1, 8), false);
+        })
+        .unwrap();
+        cx.draw(w);
+        cx.simulate_key_with(w, "\\", "backslash", true, true);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.cursor(), Position::new(1, 14));
+        cx.simulate_key_with(w, "\\", "backslash", true, true);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.cursor(), Position::new(1, 8));
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 0), false);
+        })
+        .unwrap();
+        cx.draw(w);
+        cx.simulate_key_with(w, "\\", "backslash", true, true);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).status_message.as_deref(), Some("No matching bracket"));
+
+        // Toggle Word Wrap via the command palette, then off via execute_command.
+        assert!(!wb(&h, cx).settings.word_wrap);
+        cx.draw(w);
+        cx.simulate_key_with(w, "", "p", true, true);
+        cx.draw(w);
+        type_str(cx, w, "Toggle Word Wrap");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.settings.word_wrap);
+            assert_eq!(wb.status_message.as_deref(), Some("Word Wrap: On"));
+            let open = &wb.docs[0];
+            let wrap = open.wrap.as_ref().expect("wrap layout built");
+            assert!(
+                wrap.row_count() > open.doc.line_count(),
+                "long line should wrap: {} rows for {} lines",
+                wrap.row_count(),
+                open.doc.line_count()
+            );
+        }
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("view.toggle_word_wrap", window, cx);
+        })
+        .unwrap();
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(!wb.settings.word_wrap);
+            assert_eq!(wb.status_message.as_deref(), Some("Word Wrap: Off"));
+            let open = &wb.docs[0];
+            let wrap = open.wrap.as_ref().expect("fold-only layout");
+            assert_eq!(wrap.row_count(), open.doc.line_count());
+        }
+
+        // Copy Line Down via palette: duplicate line 5, cursor moves to copy.
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(5, 4), false);
+        })
+        .unwrap();
+        cx.draw(w);
+        cx.simulate_key_with(w, "", "p", true, true);
+        cx.draw(w);
+        type_str(cx, w, "Copy Line Down");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let doc = &wb.docs[0].doc;
+            assert_eq!(doc.line(5), "    alpha = 1");
+            assert_eq!(doc.line(6), "    alpha = 1");
+            assert_eq!(doc.line(7), "    beta = 2");
+            assert_eq!(doc.line(8), "    return x");
+            assert_eq!(doc.cursor(), Position::new(6, 4));
+        }
+
+        // Move Line Down via palette: swap the duplicated alpha with beta.
+        cx.simulate_key_with(w, "", "p", true, true);
+        cx.draw(w);
+        type_str(cx, w, "Move Line Down");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let doc = &wb.docs[0].doc;
+            assert_eq!(doc.line(5), "    alpha = 1");
+            assert_eq!(doc.line(6), "    beta = 2");
+            assert_eq!(doc.line(7), "    alpha = 1");
+            assert_eq!(doc.cursor(), Position::new(7, 4));
+        }
+
+        // Move Line Up via execute_command swaps it back.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.move_line_up", window, cx);
+        })
+        .unwrap();
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let doc = &wb.docs[0].doc;
+            assert_eq!(doc.line(6), "    alpha = 1");
+            assert_eq!(doc.line(7), "    beta = 2");
+            assert_eq!(doc.cursor(), Position::new(6, 4));
+        }
+
+        // Selection moves with the block: select lines 5-6, move down then up.
+        h.update(cx, |wb, _, _| {
+            wb.docs[0]
+                .doc
+                .set_selection(Position::new(5, 0), Position::new(7, 0));
+        })
+        .unwrap();
+        cx.draw(w);
+        cx.simulate_key_with(w, "", "p", true, true);
+        cx.draw(w);
+        type_str(cx, w, "Move Line Down");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let doc = &wb.docs[0].doc;
+            assert_eq!(doc.line(5), "    beta = 2");
+            assert_eq!(doc.line(6), "    alpha = 1");
+            assert_eq!(doc.line(7), "    alpha = 1");
+            assert_eq!(
+                doc.selected_range(),
+                Some((Position::new(6, 0), Position::new(8, 0)))
+            );
+        }
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.move_line_up", window, cx);
+        })
+        .unwrap();
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let doc = &wb.docs[0].doc;
+            assert_eq!(doc.line(5), "    alpha = 1");
+            assert_eq!(doc.line(6), "    alpha = 1");
+            assert_eq!(doc.line(7), "    beta = 2");
+            assert_eq!(
+                doc.selected_range(),
+                Some((Position::new(5, 0), Position::new(7, 0)))
+            );
+        }
+
+        // Next/Previous Problem (F8 / Shift+F8) across workspace diagnostics.
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 0), false);
+        })
+        .unwrap();
+        cx.draw(w);
+        cx.simulate_key(w, "", "F8");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.cursor(), Position::new(2, 8));
+            assert_eq!(
+                wb.status_message.as_deref(),
+                Some("Problem 1/2: mock error token")
+            );
+        }
+        cx.simulate_key(w, "", "F8");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.cursor(), Position::new(3, 8));
+            assert_eq!(
+                wb.status_message.as_deref(),
+                Some("Problem 2/2: mock warning token")
+            );
+        }
+        cx.simulate_key(w, "", "F8");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.cursor(), Position::new(2, 8));
+            assert_eq!(
+                wb.status_message.as_deref(),
+                Some("Problem 1/2: mock error token")
+            );
+        }
+        cx.simulate_key_with(w, "", "F8", false, true);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.cursor(), Position::new(3, 8));
+            assert_eq!(
+                wb.status_message.as_deref(),
+                Some("Problem 2/2: mock warning token")
+            );
+        }
+        cx.simulate_key_with(w, "", "F8", false, true);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.cursor(), Position::new(2, 8));
+            assert_eq!(
+                wb.status_message.as_deref(),
+                Some("Problem 1/2: mock error token")
+            );
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}

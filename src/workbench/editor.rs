@@ -224,6 +224,10 @@ impl Workbench {
             self.menu = None;
         }
 
+        if self.rename.is_some() {
+            self.rename_key(e, cx);
+            return;
+        }
         if self.hover.is_some() {
             if e.keystroke.key == "Escape" {
                 self.hover = None;
@@ -250,6 +254,7 @@ impl Workbench {
             FocusArea::Terminal => self.terminal_key(e, window, cx),
             FocusArea::ScmInput => self.scm_key(e, window, cx),
             FocusArea::Settings => self.settings_key(e, cx),
+            FocusArea::DebugConsole => self.debug_console_key(e, cx),
             FocusArea::Editor => self.editor_key(e, window, cx),
             _ => {}
         }
@@ -942,6 +947,9 @@ impl Workbench {
     ) -> Div {
         let mut col = div().class("editor-col");
         col = col.child(self.render_tabs(cx));
+        if self.debug.is_active() {
+            col = col.child(self.render_debug_toolbar(cx));
+        }
         if self.settings_open {
             col = col.child(self.render_settings_view(cx));
             if self.panel_visible {
@@ -1188,6 +1196,25 @@ impl Workbench {
                 open.doc.selection,
             )
         };
+        let doc_key = self.docs[idx]
+            .doc
+            .path
+            .as_deref()
+            .map(crate::model::debug::normalize_path);
+        let bp_lines: Vec<usize> = match &doc_key {
+            Some(key) => self
+                .debug
+                .breakpoints
+                .iter()
+                .filter(|b| crate::model::debug::normalize_path(&b.path) == *key)
+                .map(|b| b.line)
+                .collect(),
+            None => Vec::new(),
+        };
+        let debug_line: Option<usize> = self.debug.current_line.as_ref().and_then(|(p, line)| {
+            let key = crate::model::debug::normalize_path(p);
+            doc_key.as_deref().filter(|d| **d == key).map(|_| *line)
+        });
         // The wrap layout is moved out for the frame so the document can be
         // borrowed mutably for syntax highlighting while row data is read.
         let wrap = self.docs[idx].wrap.take();
@@ -1293,6 +1320,23 @@ impl Workbench {
                             .left(px(gutter_w))
                             .top(px(y))
                             .w(px((vp_w - gutter_w - 14.0).max(10.0)))
+                            .h(px(LINE_H)),
+                    );
+                }
+            }
+        }
+
+        // paused execution line highlight (under selection/text)
+        if let Some(line) = debug_line {
+            for rv in &rows {
+                if rv.line == line {
+                    let y = rv.row as f32 * LINE_H - scroll_y;
+                    layers.push(
+                        div()
+                            .class("debug-line")
+                            .left(px(0.0))
+                            .top(px(y))
+                            .w(px(vp_w))
                             .h(px(LINE_H)),
                     );
                 }
@@ -1571,6 +1615,38 @@ impl Workbench {
                         .child(format!("{}", rv.line + 1)),
                 );
             }
+
+            if rv.first_seg && bp_lines.contains(&rv.line) {
+                let verified = self
+                    .debug
+                    .breakpoints
+                    .iter()
+                    .find(|b| {
+                        b.line == rv.line
+                            && doc_key.as_deref()
+                                == Some(crate::model::debug::normalize_path(&b.path).as_path())
+                    })
+                    .is_some_and(|b| b.verified);
+                let class = if verified {
+                    "breakpoint-dot verified"
+                } else {
+                    "breakpoint-dot"
+                };
+                numbers.push(
+                    div()
+                        .id(format!("breakpoint-dot-{}", rv.line))
+                        .class(class)
+                        .top(px(y + 4.0)),
+                );
+            }
+            if rv.first_seg && debug_line == Some(rv.line) {
+                numbers.push(
+                    div()
+                        .class("debug-exec-glyph")
+                        .top(px(y))
+                        .child("▶"),
+                );
+            }
         }
         layers.extend(line_els);
 
@@ -1635,7 +1711,29 @@ impl Workbench {
                     let row = row.min(row_count.saturating_sub(1));
                     let line = this.line_for_row(row);
                     let rel_x = e.position.x.0 - this.geom.vp_x;
-                    if rel_x < 18.0 && this.foldable_at_line(line) {
+                    // Left glyph margin: toggle a breakpoint on this line.
+                    if rel_x < 14.0 {
+                        if let Some(path) = this
+                            .active
+                            .and_then(|i| this.docs.get(i))
+                            .and_then(|o| o.doc.path.clone())
+                        {
+                            let now_set = this.debug.toggle_breakpoint(&path, line);
+                            if this.debug_initialized {
+                                this.debug_sync_breakpoints_for_path(&path);
+                            }
+                            this.status_message = Some(if now_set {
+                                format!("Breakpoint added at line {}", line + 1)
+                            } else {
+                                format!("Breakpoint removed at line {}", line + 1)
+                            });
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
+                    }
+                    // Fold chevrons sit at the right edge of the gutter.
+                    if rel_x >= this.gutter_w - 16.0 && this.foldable_at_line(line) {
                         this.toggle_fold_at(line);
                         cx.stop_propagation();
                         cx.notify();
@@ -1698,6 +1796,7 @@ impl Workbench {
                     this.focus = FocusArea::Editor;
                     this.completion = None;
                     this.hover = None;
+                    this.rename = None;
                     if let Some(pos) = this.position_from_point(e.position.x.0, e.position.y.0) {
                         if e.modifiers.alt {
                             this.add_extra_cursor_at(pos);
@@ -1984,6 +2083,55 @@ impl Workbench {
                 );
             }
             viewport = viewport.child(widget);
+        }
+        if let Some(rename) = self.rename.clone() {
+            let rv = rows.iter().find(|rv| {
+                rv.line == rename.line
+                    && rv.start_col <= rename.start_col
+                    && rename.start_col <= rv.end_col
+            });
+            let (x, y) = match rv {
+                Some(rv) => {
+                    let dcol = segment_disp(rv, rename.start_col);
+                    (
+                        gutter_w + TEXT_PAD + dcol as f32 * char_w - scroll_x,
+                        rv.row as f32 * LINE_H - scroll_y,
+                    )
+                }
+                None => (
+                    gutter_w + TEXT_PAD + rename.start_col as f32 * char_w - scroll_x,
+                    rename.line as f32 * LINE_H - scroll_y,
+                ),
+            };
+            let text_w = (rename.end_col.saturating_sub(rename.start_col).max(1) as f32
+                * char_w)
+                .max(char_w * 4.0)
+                + 16.0;
+            let mut value = span().class("rename-value");
+            if rename.value.is_empty() {
+                value = value.class("placeholder").child("New name");
+            } else {
+                value = value.child(rename.value.clone());
+            }
+            if rename.select_all {
+                value = value.class("selected");
+            }
+            let rename_box = div()
+                .id("rename-box")
+                .class("rename-box")
+                .left(px(x.max(4.0)))
+                .top(px((y + LINE_H + 2.0).max(4.0)))
+                .w(px(text_w.max(180.0)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.focus = FocusArea::Editor;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
+                .child(value);
+            viewport = viewport.child(rename_box);
         }
         if let Some(popup) = self.render_completion_popup(cx) {
             viewport = viewport.child(popup);

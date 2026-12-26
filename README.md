@@ -13,31 +13,35 @@ one native process, real widgets, no webview.
 ## Status
 
 **bucode 0.2.0** is a heavy native workbench: rope-backed documents with
-TextMate highlighting, an LSP client, a PTY terminal, git source control, a
-file watcher, async workspace search, a bottom panel, and a Bun extension host
-that runs folders of VS Code-style extensions.
+TextMate highlighting, an LSP client, a DAP debugger, a PTY terminal, git
+source control, a file watcher, async workspace search, a bottom panel, and a
+Bun extension host that runs folders of VS Code-style extensions.
 
-It is still not a 1:1 VS Code port — there is no debugger/DAP, the extension
-host implements a focused subset of the `vscode` API, and there is no
-marketplace. See [Roadmap and gaps](#roadmap-and-gaps).
+It is still not a 1:1 VS Code port — the extension host implements a focused
+subset of the `vscode` API, there is no marketplace, and several editor and
+debugger surfaces remain approximate. See
+[Roadmap and gaps](#roadmap-and-gaps).
 
 ## What works
 
 ### Workbench
 
 - **Native window** with a client-side title bar: app icon, working menus
-  (File, Edit, Selection, View, Go, Help), command-centre title and window
-  buttons (`WindowDecorations::Client`).
+  (File, Edit, Selection, View, Go, Run, Preferences, Terminal, Help),
+  command-centre title and window buttons (`WindowDecorations::Client`).
 - **Activity bar / sidebar**: Explorer (lazy folder tree, conflicts-ignored
   names such as `.git`, `node_modules`, `target`, reveal-on-open), Search
   (live debounced workspace search, case/whole-word toggles, every hit on a
   line, click-through), Source Control (branch switcher, sync/fetch/pull/push
   menu, commit/amend, staged/unstaged/merge groups, per-file and bulk
   stage/unstage/discard, stash/pop, create branch, file icons and status
-  letters like VS Code), Extensions (VS Code-style cards with icons,
-  descriptions, publisher/version and a per-row gear menu for Enable/Disable
-  globally or per workspace), and a Settings gear pinned to the bottom of the
-  activity bar.
+  letters like VS Code), Run and Debug (launch configurations from
+  `.vscode/launch.json`, Start/Continue and Stop controls, breakpoints with
+  verified state and remove buttons, call stack with frame selection, scope
+  variables, and "Open launch.json"), Extensions (VS Code-style cards with
+  icons, descriptions, publisher/version and a per-row gear menu for
+  Enable/Disable globally or per workspace), and a Settings gear pinned to the
+  bottom of the activity bar.
 - **Graphical Settings**: clicking the bottom gear or `Ctrl+Alt+,` opens a
   VS Code-style Settings editor tab with search, User/Workspace scope tabs,
   category sections, switches and dropdown-like controls; changes write
@@ -62,10 +66,13 @@ marketplace. See [Roadmap and gaps](#roadmap-and-gaps).
 - **Session restore**: open tabs, active tab, cursor and scroll positions are
   saved per workspace root and restored on the next launch.
 - **Bottom panel** (`Ctrl+J`): Problems (diagnostics from every open document),
-  Output (LSP/extension log), and Terminal.
+  Output (LSP/extension log), Debug Console (debuggee output and expression
+  evaluation prompt), and Terminal.
 - **Command palette** (`Ctrl+Shift+P`), **Quick Open** (`Ctrl+P`), **Go to
-  Line/Column** (`Ctrl+G`), **Go to Symbol in Editor** (`Ctrl+Shift+O`), input
-  prompts and confirmation dialogs.
+  Line/Column** (`Ctrl+G`), **Go to Symbol in Editor** (`Ctrl+Shift+O`), **Go
+  to Symbol in Workspace** (`Ctrl+T`), **Go to References** (`Shift+F12`),
+  **Quick Fix / Code Actions** (`Ctrl+.`), input prompts and confirmation
+  dialogs.
 - **Status bar**: git branch, status messages, cursor line/column, indentation,
   encoding, EOL, language, and extension-contributed items.
 - **Welcome page** when nothing is open.
@@ -86,10 +93,13 @@ marketplace. See [Roadmap and gaps](#roadmap-and-gaps).
   backspace, auto-indent (including Enter between `{}`), line comment toggle
   (`Ctrl+/`), Tab/Shift+Tab indentation, word/line/document motion, mouse
   drag selection, double-click word selection, undo/redo with typing
-  coalescing, copy/cut/paste, save/save-as.
-- **Word wrap** (`editor.wordWrap`): display-column wrapping with tab stops;
-  clicks, selections, find highlights, diagnostics, brackets and the cursor
-  map through wrapped rows; disabled above 50,000 lines.
+  coalescing, copy/cut/paste, save/save-as, duplicate line (`Shift+Alt+Down`/
+  `Shift+Alt+Up`), move line (`Alt+Up`/`Alt+Down`), and next/previous problem
+  (`F8`/`Shift+F8`).
+- **Word wrap** (`editor.wordWrap`, toggle at runtime with `Alt+Z`):
+  display-column wrapping with tab stops; clicks, selections, find highlights,
+  diagnostics, brackets and the cursor map through wrapped rows; disabled
+  above 50,000 lines.
 - **Code folding**: brace-based folds for C-like languages, indentation for
   Python/YAML; gutter chevrons, `Toggle Fold` (`Ctrl+K Ctrl+L`), `Fold All`
   (`Ctrl+K Ctrl+0`), `Unfold All` (`Ctrl+K Ctrl+J`); navigating into a folded
@@ -98,7 +108,8 @@ marketplace. See [Roadmap and gaps](#roadmap-and-gaps).
   Below` (`Ctrl+Alt+Down`); typing, Return, Backspace and Delete apply at
   every cursor; arrows/Home/End move all cursors; Escape collapses them.
 - **Brackets**: matching bracket highlight boxes (string/comment aware enough
-  for common code); bracket auto-closing and pair backspace.
+  for common code), Go to Bracket (`Ctrl+Shift+\`), bracket auto-closing and
+  pair backspace.
 - **Minimap** (`editor.minimap.enabled`): cached per document version and
   scroll, click to jump.
 - **Find and replace** (`Ctrl+F`, `Ctrl+H`): incremental query, case toggle,
@@ -107,7 +118,20 @@ marketplace. See [Roadmap and gaps](#roadmap-and-gaps).
   panel.
 - **LSP integration**: completion popup (`Ctrl+Space`), hover popup (`Ctrl+K
   Ctrl+I`), Go to Definition (`F12`), document symbols (`Ctrl+Shift+O`),
+  workspace symbols (`Ctrl+T`, queried per keystroke), references
+  (`Shift+F12` palette with jump), Rename Symbol (`F2` inline widget applying
+  `WorkspaceEdit` changes across open and closed files), Quick Fix / Code
+  Actions (`Ctrl+.` palette, applying edits and/or `workspace/executeCommand`),
   Format Document (`Shift+Alt+F`) and format-on-save.
+- **Debugging (DAP)**: gutter breakpoints (click the left glyph margin or
+  `F9`), paused-line highlight and execution glyph, floating debug toolbar
+  (`F5` continue/start, `F6` pause, `F10` step over, `F11` step into,
+  `Shift+F11` step out, `Shift+F5` stop, `Ctrl+Shift+F5` restart), Run and
+  Debug sidebar (`Ctrl+Shift+D`), Debug Console evaluation prompt, call-stack
+  frame switching, variables grouped by scope, and status-bar debug indicator.
+  Launch and attach configurations load from `.vscode/launch.json` (JSONC,
+  `${workspaceFolder}`/`${file}`/`${env:...}` substitution); adapters are
+  configured with `bucode.debugAdapters`.
 - **Auto-save** (`files.autoSave`): `afterDelay` version-guarded background
   timers or `onFocusChange`; skipped for untitled buffers.
 - Tabs with active indicator, dirty dot, close button and close confirmation
@@ -120,10 +144,22 @@ marketplace. See [Roadmap and gaps](#roadmap-and-gaps).
 - **LSP client** (`services/lsp.rs`, `workbench/lsp.rs`): stdio JSON-RPC with
   Content-Length framing, initialize handshake, incremental document sync
   using UTF-16 offsets, diagnostics, completion, hover, definition, document
-  symbols and formatting. Servers are auto-detected on `PATH` for Rust
+  symbols, workspace symbols, references, prepareRename/rename (including
+  `changes` and `documentChanges` WorkspaceEdits), code actions and
+  `workspace/executeCommand`, and formatting. Servers are auto-detected on `PATH` for Rust
   (`rust-analyzer`), C/C++ (`clangd`), Go (`gopls`) and TypeScript/JavaScript
   (`typescript-language-server --stdio`), or configured per language with
   `bucode.lspServers`. Servers are shut down when files/folders close.
+- **Debug Adapter Protocol client** (`services/dap.rs`, `model/debug.rs`,
+  `workbench/debug.rs`): Content-Length framed DAP over stdio with request
+  tags, event dispatch through `UiSender`, launch/attach handshake
+  (`initialize` → `launch`/`attach` → `initialized` → `setBreakpoints` →
+  `configurationDone`), `stopped`/`continued`/`terminated`/`exited`/`output`
+  events, threads → stackTrace → scopes → variables traversal, `next`,
+  `stepIn`, `stepOut`, `pause`, `continue`, `evaluate` and `disconnect`.
+  Adapters are configured per launch type with `bucode.debugAdapters`
+  (`{"mock": ["python3", "adapter.py"]}`). The client runs on a background
+  thread and posts UI updates asynchronously; the UI never blocks on DAP.
 - **Integrated terminal** (`services/pty.rs`, `model/terminal.rs`):
   portable-pty shell session, VT100 screen/cursor/colour model, auto-start on
   Terminal focus, resize handling (the PTY tracks the resizable panel),
@@ -163,7 +199,7 @@ marketplace. See [Roadmap and gaps](#roadmap-and-gaps).
   (configuration, text documents), `languages`, `extensions`, `env`, and
   common value types (`Uri`, `Position`, `Range`, `Selection`, `TextEdit`,
   `WorkspaceEdit`, `EventEmitter`, `Disposable`, diagnostics types). Edits
-  flow back to open buffers and are acknowledged.
+  flow back to open buffers and are acknowledged. No `vscode.debug` API.
 
 ## Install and run
 
@@ -204,6 +240,7 @@ bucode --help
 | `Ctrl+Shift+E` | Show Explorer |
 | `Ctrl+Shift+F` | Show Search |
 | `Ctrl+Shift+G` | Show Source Control |
+| `Ctrl+Shift+D` | Show Run and Debug |
 | `Ctrl+Shift+X` | Show Extensions |
 | `Ctrl+J` | Toggle Panel |
 | `Ctrl+Shift+M` | Problems |
@@ -222,6 +259,11 @@ bucode --help
 | `Ctrl+G` | Go to Line/Column (`line` or `line:column`) |
 | `Ctrl+Shift+O` | Go to Symbol in Editor |
 | `F12` | Go to Definition |
+| `F5` | Start / Continue Debugging |
+| `F6` | Pause Debugging |
+| `F9` | Toggle Breakpoint |
+| `F10` / `F11` / `Shift+F11` | Step Over / Into / Out |
+| `Shift+F5` / `Ctrl+Shift+F5` | Stop / Restart Debugging |
 | `Ctrl+Space` | Trigger Suggest (completion) |
 | `Ctrl+K Ctrl+I` | Show Hover |
 | `Shift+Alt+F` | Format Document |
@@ -272,6 +314,7 @@ the selected User or Workspace scope (`.bucode/settings.json`).
 | `bucode.searchExclude` / `search.exclude` | `[]` / `{}` | Extra names ignored by workspace search |
 | `bucode.terminalShell` / `terminal.integrated.shell` | `$SHELL` | Shell for the integrated terminal |
 | `bucode.lspServers` | `{}` | Map language id → argv array, e.g. `{"python": ["python3", "-m", "pyright"]}`; empty = auto-detect |
+| `bucode.debugAdapters` | `{}` | Map launch `type` → adapter argv array, e.g. `{"python": ["python3", "-m", "debugpy.adapter"]}` |
 
 ### Extensions
 
@@ -407,10 +450,12 @@ src/
     session.rs            per-workspace session save/restore
     git.rs                git status parsing
     terminal.rs           VT100 terminal model
+    debug.rs              launch.json parsing, breakpoints, debug session state
     fuzzy.rs              fuzzy matching and ranking
     commands.rs           command registry
   services/               background workers and integrations
     lsp.rs                stdio JSON-RPC LSP client
+    dap.rs                stdio Content-Length DAP client
     pty.rs                portable-pty terminal sessions
     watcher.rs            recursive notify file watcher
     persist.rs            debounced file writer
@@ -424,7 +469,8 @@ src/
     git.rs                Source Control panel
     editor.rs             tabs, breadcrumbs, row-based viewport, keys/mouse
     lsp.rs                diagnostics, completion, hover, symbols, formatting
-    panel.rs              Problems / Output / Terminal panel
+    debug.rs              DAP session, breakpoints, Run and Debug UI, Debug Console
+    panel.rs              Problems / Output / Debug Console / Terminal panel
     extensions.rs         extension host bridge
     themes.rs             active theme/icon state, extension theme loading
     overlay.rs            command palette, quick open, input, confirm
@@ -440,16 +486,19 @@ More detail, invariants and trade-offs: [ARCHITECTURE.md](ARCHITECTURE.md).
 cargo test
 ```
 
-Covers 111 model/service unit tests, 9 extension-host integration tests
-(`tests/exthost.rs`, real Bun host + shim) and 34 headless end-to-end tests
+Covers 118 model/service unit tests, 9 extension-host integration tests
+(`tests/exthost.rs`, real Bun host + shim) and 37 headless end-to-end tests
 (`tests/workbench.rs`) that drive the real window, layout, keys and mouse
 events: editing, undo/redo, save, tabs and confirmation, explorer, search,
 palette, quick open, find/replace, go to line, diagnostics/completion/hover/
-definition/format/go-to-symbol through the mock LSP server, terminal (real
-fish shell auto-start, queries/UTF-8 prompts, selection/copy/paste/context
-menu, control keys), extended git actions, graphical Settings UI and .bucode
-workspace settings, extension enable/disable menus, live search options,
-built-in and extension color/icon theme hover previews, resizable
+definition/format/go-to-symbol/rename/references/code-actions/workspace-
+symbols through the mock LSP server, editor parity (go to bracket, word wrap
+toggle, duplicate/move line, next/previous problem), DAP debugger sessions
+(breakpoints, stepping, call stack, variables, evaluate, Debug Console),
+terminal (real fish shell auto-start, queries/UTF-8 prompts, selection/copy/
+paste/context menu, control keys), extended git actions, graphical Settings UI
+and .bucode workspace settings, extension enable/disable menus, live search
+options, built-in and extension color/icon theme hover previews, resizable
 sidebar/panel splitters, session restore, word wrap, folding, multi-cursor,
 auto-save, tab cycling, and extension host commands/edits/status/diagnostics/
 workspace APIs.
@@ -465,13 +514,20 @@ cargo run --release -- --screenshot docs/screenshots/light.png --state light src
 ## Roadmap and gaps
 
 Implemented since 0.1: rope storage, TextMate highlighting, settings/
-keybindings/themes/session, LSP, PTY terminal, git SCM, file watcher, async
-search, bottom panel, Bun extension host, replace, brackets, minimap,
-auto-save, go-to-symbol, word wrap, folding, multi-cursor.
+keybindings/themes/session, LSP (including rename, references, code actions
+and workspace symbols), DAP debugger, PTY terminal, git SCM, file watcher,
+async search, bottom panel, Bun extension host, replace, brackets, minimap,
+auto-save, go-to-symbol, word wrap, folding, multi-cursor, duplicate/move
+line, go to bracket and next/previous problem.
 
 Still missing or approximate:
 
-- **Debugger / DAP**: not implemented.
+- **Debugger / DAP**: breakpoints, stepping, call stack, scopes/variables,
+  evaluate and launch/attach configs work; there is no breakpoint condition/
+  hit-count/logpoint editor, watch expressions, inline values, exception
+  breakpoint UI, data breakpoints, instruction stepping, multi-thread picker,
+  or `vscode.debug` extension API. Adapters must be configured explicitly in
+  `bucode.debugAdapters`.
 - **Extensions**: no marketplace/installer; VS Code extension folders,
   color themes, icon themes and contributed commands can be used directly
   from the scanned extension directories. The `vscode` shim covers a focused
@@ -479,10 +535,12 @@ Still missing or approximate:
   providers, no task/terminal API, custom icon-font `.woff` themes fall back
   to built-in badges); extension activation latency is not tuned.
 - **Editor**: no split editor groups, tab reordering or overflow scrolling, no
-  code actions/rename/references, no snippet engine, no IME in custom prompt
-  fields; find is single-line and capped at 2,000 matches; folds are heuristic
-  (brace/indent) and wrap/fold are disabled above 50,000 lines; syntax
-  resync across far jumps may mis-colour multi-line constructs.
+  snippet engine, no IME in custom prompt fields; find is single-line and
+  capped at 2,000 matches; folds are heuristic (brace/indent) and wrap/fold are
+  disabled above 50,000 lines; syntax resync across far jumps may mis-colour
+  multi-line constructs. LSP lacks signature help, semantic tokens, inlay
+  hints, call hierarchy, document highlights and code-action lightbulb UI
+  (code actions are invoked from the palette).
 - **Services**: git is CLI-based (stage/unstage/commit/discard only, no
   history/branch UI); workspace search caps results and skips files over
   512 KiB and >20,000 files; LSP auto-detect covers five servers; terminal is
