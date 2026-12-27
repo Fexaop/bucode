@@ -83,6 +83,7 @@ const state = {
   commands: new Map(), // id -> { handler, token }
   pendingEdits: new Map(), // requestId -> resolve(ok)
   pendingDebug: new Map(), // requestId -> { kind, resolve, reject, timer }
+  pendingUi: new Map(), // requestId -> { resolve }
   treeProviders: new Map(), // viewId -> { provider, token, elements, nextHandle }
   webviews: new Map(), // panelId -> { fireMessage, fireDispose }
   languageProviders: new Map(), // providerId -> { id, kind, selector, provider, token, extra }
@@ -818,6 +819,14 @@ const bridge = {
     send({ type: 'settingUpdate', key: String(key), value, target });
     return true;
   },
+  uiRequest(kind, payload) {
+    return new Promise((resolve) => {
+      const requestId = state.nextId++;
+      state.pendingUi.set(requestId, { resolve });
+      const extra = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {};
+      send({ ...extra, type: 'uiRequest', requestId, kind: String(kind) });
+    });
+  },
   showDocument(pathValue) {
     if (pathValue === undefined || pathValue === null || pathValue === '') return false;
     send({ type: 'openDocument', path: String(pathValue) });
@@ -954,6 +963,7 @@ const bridge = {
     documentOpened() {},
     documentChanged() {},
     documentSaved() {},
+    progressCancel() {},
   },
 };
 
@@ -1726,6 +1736,19 @@ function handleDebugState(msg) {
   bridge.dispatch.debugState(session, breakpoints);
 }
 
+function handleUiResponse(msg) {
+  const id = typeof msg.id === 'number' ? msg.id : Number(msg.id);
+  const entry = state.pendingUi.get(id);
+  if (!entry) return;
+  state.pendingUi.delete(id);
+  entry.resolve(msg.value === undefined ? null : msg.value);
+}
+
+function handleProgressCancel(msg) {
+  if (!bridge.dispatch || typeof bridge.dispatch.progressCancel !== 'function') return;
+  bridge.dispatch.progressCancel(Number(msg.id));
+}
+
 function handleAckDebug(msg) {
   const entry = state.pendingDebug.get(msg.id);
   if (!entry) return;
@@ -1820,6 +1843,12 @@ function handleLine(line) {
         break;
       case 'ackDebug':
         handleAckDebug(msg);
+        break;
+      case 'uiResponse':
+        handleUiResponse(msg);
+        break;
+      case 'progressCancel':
+        handleProgressCancel(msg);
         break;
       case 'getTreeChildren':
         handleGetTreeChildren(msg);

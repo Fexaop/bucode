@@ -10,8 +10,8 @@ use crate::model::fuzzy::{FuzzyMatcher, highlight_runs};
 use crate::model::settings::Theme;
 
 use super::{
-    ConfirmAction, ConfirmState, FocusArea, InputState, Overlay, PaletteItem, PaletteMode,
-    PalettePayload, PaletteState, Workbench,
+    ConfirmAction, ConfirmState, ExtInputState, ExtPickState, FocusArea, InputState, Overlay,
+    PaletteItem, PaletteMode, PalettePayload, PaletteState, Workbench,
 };
 
 const PALETTE_ROWS: usize = 12;
@@ -35,6 +35,189 @@ impl Workbench {
             items,
         });
         self.focus = FocusArea::Palette;
+    }
+
+    pub(crate) fn open_ext_pick(&mut self, state: ExtPickState) {
+        self.clear_theme_preview();
+        self.overlay = Overlay::ExtPick(state);
+        self.focus = FocusArea::Palette;
+    }
+
+    pub(crate) fn open_ext_input(&mut self, state: ExtInputState) {
+        self.overlay = Overlay::ExtInput(state);
+        self.focus = FocusArea::Input;
+    }
+
+    pub(crate) fn cancel_ext_ui(&mut self, cx: &mut Context<Self>) {
+        let request_id = match &self.overlay {
+            Overlay::ExtPick(state) => Some(state.request_id),
+            Overlay::ExtInput(state) => Some(state.request_id),
+            _ => None,
+        };
+        self.overlay = Overlay::None;
+        self.focus = FocusArea::Editor;
+        if let Some(request_id) = request_id {
+            if let Some(host) = &self.exthost {
+                host.send_ui_response(request_id, serde_json::Value::Null);
+            }
+        }
+        cx.notify();
+    }
+
+    fn ext_pick_rebuild(&mut self) {
+        let Overlay::ExtPick(state) = &mut self.overlay else {
+            return;
+        };
+        if state.kind == "message" {
+            state.filtered = (0..state.items.len()).collect();
+            state.selected = 0;
+            return;
+        }
+        let query = state.query.trim().to_lowercase();
+        if query.is_empty() {
+            state.filtered = (0..state.items.len()).collect();
+        } else {
+            state.filtered = state
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| {
+                    item.label.to_lowercase().contains(&query)
+                        || item.description.to_lowercase().contains(&query)
+                        || item.detail.to_lowercase().contains(&query)
+                })
+                .map(|(idx, _)| idx)
+                .collect();
+        }
+        state.selected = 0;
+    }
+
+    fn toggle_ext_pick_selected(&mut self) {
+        let item_idx = match &mut self.overlay {
+            Overlay::ExtPick(state) => {
+                let Some(&item_idx) = state.filtered.get(state.selected) else {
+                    return;
+                };
+                if let Some(checked) = state.checked.get_mut(item_idx) {
+                    *checked = !*checked;
+                }
+                Some(item_idx)
+            }
+            _ => None,
+        };
+        let _ = item_idx;
+    }
+
+    fn click_ext_pick_row(&mut self, visible_idx: usize, cx: &mut Context<Self>) {
+        let item_idx = match &self.overlay {
+            Overlay::ExtPick(state) => state.filtered.get(visible_idx).copied(),
+            _ => None,
+        };
+        let Some(item_idx) = item_idx else {
+            return;
+        };
+        let can_pick_many = matches!(&self.overlay, Overlay::ExtPick(s) if s.can_pick_many);
+        if can_pick_many {
+            if let Overlay::ExtPick(state) = &mut self.overlay {
+                if let Some(checked) = state.checked.get_mut(item_idx) {
+                    *checked = !*checked;
+                }
+            }
+            cx.notify();
+        } else {
+            self.accept_ext_pick_item(item_idx, cx);
+        }
+    }
+
+    fn accept_ext_pick_item(&mut self, item_idx: usize, cx: &mut Context<Self>) {
+        let Overlay::ExtPick(state) = std::mem::replace(&mut self.overlay, Overlay::None) else {
+            return;
+        };
+        self.focus = FocusArea::Editor;
+        if let Some(host) = &self.exthost {
+            host.send_ui_response(state.request_id, serde_json::json!(item_idx));
+        }
+        cx.notify();
+    }
+
+    fn accept_ext_pick_selected(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Overlay::ExtPick(state) = std::mem::replace(&mut self.overlay, Overlay::None) else {
+            return;
+        };
+        self.focus = FocusArea::Editor;
+        let value = if state.can_pick_many {
+            let mut indices: Vec<usize> = state
+                .checked
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, checked)| (*checked).then_some(idx))
+                .collect();
+            if indices.is_empty() {
+                if let Some(&idx) = state.filtered.get(state.selected) {
+                    indices.push(idx);
+                }
+            }
+            if indices.is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::json!(indices)
+            }
+        } else if let Some(&idx) = state.filtered.get(state.selected) {
+            serde_json::json!(idx)
+        } else {
+            serde_json::Value::Null
+        };
+        if let Some(host) = &self.exthost {
+            host.send_ui_response(state.request_id, value);
+        }
+        cx.notify();
+    }
+
+    fn accept_ext_input(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Overlay::ExtInput(state) = std::mem::replace(&mut self.overlay, Overlay::None) else {
+            return;
+        };
+        self.focus = FocusArea::Editor;
+        let value = if state.kind == "inputBox" {
+            serde_json::Value::String(state.value.clone())
+        } else {
+            let raw = state.value.trim();
+            if raw.is_empty() {
+                serde_json::Value::Null
+            } else {
+                let root = self.workspace.root.clone();
+                let resolve = |part: &str| -> String {
+                    let expanded = super::expand_home(part);
+                    let absolute = if expanded.is_absolute() {
+                        expanded
+                    } else if let Some(root) = &root {
+                        root.join(expanded)
+                    } else {
+                        expanded
+                    };
+                    absolute.to_string_lossy().into_owned()
+                };
+                if state.can_select_many {
+                    let paths: Vec<String> = raw
+                        .split([',', ';', '\n'])
+                        .map(str::trim)
+                        .filter(|part| !part.is_empty())
+                        .map(resolve)
+                        .collect();
+                    if paths.is_empty() {
+                        serde_json::Value::Null
+                    } else {
+                        serde_json::json!(paths)
+                    }
+                } else {
+                    serde_json::Value::String(resolve(raw))
+                }
+            }
+        };
+        if let Some(host) = &self.exthost {
+            host.send_ui_response(state.request_id, value);
+        }
+        cx.notify();
     }
 
     fn preview_palette_row(&mut self, idx: usize) {
@@ -684,6 +867,146 @@ impl Workbench {
         cx.notify();
     }
 
+    pub(crate) fn ext_pick_key(
+        &mut self,
+        e: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = e.keystroke.key.as_str();
+        let mods = &e.keystroke.modifiers;
+        let is_message =
+            matches!(&self.overlay, Overlay::ExtPick(state) if state.kind == "message");
+        match key {
+            "Escape" => {
+                self.cancel_ext_ui(cx);
+                return;
+            }
+            "Up" | "Prior" | "Page_Up" => {
+                if let Overlay::ExtPick(state) = &mut self.overlay {
+                    if !state.filtered.is_empty() {
+                        state.selected = if state.selected == 0 {
+                            state.filtered.len() - 1
+                        } else {
+                            state.selected - 1
+                        };
+                    }
+                }
+            }
+            "Down" | "Next" | "Page_Down" => {
+                if let Overlay::ExtPick(state) = &mut self.overlay {
+                    if !state.filtered.is_empty() {
+                        state.selected = (state.selected + 1) % state.filtered.len();
+                    }
+                }
+            }
+            "Return" | "KP_Enter" => {
+                self.accept_ext_pick_selected(window, cx);
+                return;
+            }
+            "space" => {
+                let can_pick_many = matches!(
+                    &self.overlay,
+                    Overlay::ExtPick(state) if state.can_pick_many
+                );
+                if can_pick_many {
+                    self.toggle_ext_pick_selected();
+                } else if !is_message {
+                    if let Overlay::ExtPick(state) = &mut self.overlay {
+                        state.query.push(' ');
+                    }
+                    self.ext_pick_rebuild();
+                }
+            }
+            "BackSpace" => {
+                if !is_message {
+                    if let Overlay::ExtPick(state) = &mut self.overlay {
+                        if mods.control || mods.alt {
+                            super::delete_word_backward(&mut state.query);
+                        } else {
+                            state.query.pop();
+                        }
+                    }
+                    self.ext_pick_rebuild();
+                }
+            }
+            "Delete" => {
+                if !is_message && mods.control {
+                    if let Overlay::ExtPick(state) = &mut self.overlay {
+                        super::delete_word_forward(&mut state.query);
+                    }
+                    self.ext_pick_rebuild();
+                }
+            }
+            _ => {
+                if !is_message && !mods.control && !mods.alt {
+                    if let Some(ch) = e.keystroke.key_char.as_deref() {
+                        if !ch.is_empty() && ch.chars().all(|c| !c.is_control()) {
+                            if let Overlay::ExtPick(state) = &mut self.overlay {
+                                state.query.push_str(ch);
+                            }
+                            self.ext_pick_rebuild();
+                        }
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn ext_input_key(
+        &mut self,
+        e: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = e.keystroke.key.as_str();
+        let mods = &e.keystroke.modifiers;
+        match key {
+            "Escape" => {
+                self.cancel_ext_ui(cx);
+                return;
+            }
+            "Return" | "KP_Enter" => {
+                self.accept_ext_input(window, cx);
+                return;
+            }
+            "BackSpace" => {
+                if let Overlay::ExtInput(state) = &mut self.overlay {
+                    if mods.control || mods.alt {
+                        super::delete_word_backward(&mut state.value);
+                    } else {
+                        state.value.pop();
+                    }
+                }
+            }
+            "Delete" => {
+                if mods.control {
+                    if let Overlay::ExtInput(state) = &mut self.overlay {
+                        super::delete_word_forward(&mut state.value);
+                    }
+                }
+            }
+            "space" => {
+                if let Overlay::ExtInput(state) = &mut self.overlay {
+                    state.value.push(' ');
+                }
+            }
+            _ => {
+                if !mods.control && !mods.alt {
+                    if let Some(ch) = e.keystroke.key_char.as_deref() {
+                        if !ch.is_empty() && ch.chars().all(|c| !c.is_control()) {
+                            if let Overlay::ExtInput(state) = &mut self.overlay {
+                                state.value.push_str(ch);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
     pub(crate) fn confirm_key(
         &mut self,
         e: &KeyDownEvent,
@@ -763,26 +1086,149 @@ impl Workbench {
     // ---- render -----------------------------------------------------------
 
     pub(crate) fn render_overlay(&mut self, cx: &mut Context<Self>) -> Option<Div> {
+        let ext_prompt = matches!(self.overlay, Overlay::ExtPick(_) | Overlay::ExtInput(_));
         let layer = match &self.overlay {
             Overlay::None => return None,
             Overlay::Palette(state) => self.render_palette(state, cx),
             Overlay::Input(state) => self.render_input_prompt(state, cx),
             Overlay::Confirm(state) => self.render_confirm(state, cx),
+            Overlay::ExtPick(state) => self.render_ext_pick(state, cx),
+            Overlay::ExtInput(state) => self.render_ext_input(state, cx),
         };
         Some(
             div()
                 .class("overlay")
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.overlay = Overlay::None;
-                        this.clear_theme_preview();
-                        this.focus = FocusArea::Editor;
-                        cx.notify();
+                    cx.listener(move |this, _, _, cx| {
+                        if ext_prompt {
+                            this.cancel_ext_ui(cx);
+                        } else {
+                            this.overlay = Overlay::None;
+                            this.clear_theme_preview();
+                            this.focus = FocusArea::Editor;
+                            cx.notify();
+                        }
                     }),
                 )
                 .child(layer),
         )
+    }
+
+    fn render_ext_pick(&self, state: &ExtPickState, cx: &mut Context<Self>) -> Div {
+        let mut panel = div()
+            .class("palette")
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        if !state.title.is_empty() {
+            panel = panel.child(div().class("palette-title").child(state.title.clone()));
+        }
+        if state.kind != "message" {
+            let input = if state.query.is_empty() {
+                span()
+                    .class("palette-input placeholder")
+                    .child(state.placeholder.clone())
+            } else {
+                span().class("palette-input").child(state.query.clone())
+            };
+            panel = panel.child(div().class("palette-input-row").child(input));
+        }
+        let mut list = div().class("palette-list");
+        if state.filtered.is_empty() {
+            list = list.child(div().class("palette-empty").child("No matching results"));
+        } else {
+            let selected = state.selected.min(state.filtered.len() - 1);
+            let start = selected
+                .saturating_sub(PALETTE_ROWS / 2)
+                .min(state.filtered.len().saturating_sub(PALETTE_ROWS));
+            let end = (start + PALETTE_ROWS).min(state.filtered.len());
+            for vis in start..end {
+                let item_idx = state.filtered[vis];
+                let item = &state.items[item_idx];
+                let active = vis == selected;
+                let class = if active {
+                    "palette-row active"
+                } else {
+                    "palette-row"
+                };
+                let mut label = String::new();
+                if state.can_pick_many {
+                    label.push_str(if state.checked.get(item_idx).copied().unwrap_or(false) {
+                        "☑ "
+                    } else {
+                        "☐ "
+                    });
+                }
+                label.push_str(&item.label);
+                let mut detail_parts: Vec<String> = Vec::new();
+                if !item.description.is_empty() {
+                    detail_parts.push(item.description.clone());
+                }
+                if !item.detail.is_empty() {
+                    detail_parts.push(item.detail.clone());
+                }
+                let mut row = div()
+                    .id(format!("ext-pick-item-{vis}"))
+                    .class(class)
+                    .on_mouse_enter(cx.listener(move |this, _, _, cx| {
+                        if let Overlay::ExtPick(state) = &mut this.overlay {
+                            state.selected = vis;
+                        }
+                        cx.notify();
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.click_ext_pick_row(vis, cx);
+                        }),
+                    )
+                    .child(span().class("plabel").child(label));
+                if !detail_parts.is_empty() {
+                    row = row.child(span().class("pdetail").child(detail_parts.join(" · ")));
+                }
+                list = list.child(row);
+            }
+        }
+        panel.child(list)
+    }
+
+    fn render_ext_input(&self, state: &ExtInputState, _cx: &mut Context<Self>) -> Div {
+        let mut panel = div()
+            .class("palette-box")
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        if !state.title.is_empty() {
+            panel = panel.child(div().class("palette-title").child(state.title.clone()));
+        }
+        if !state.message.is_empty() {
+            panel = panel.child(div().class("confirm-message").child(state.message.clone()));
+        }
+        if !state.prompt.is_empty() {
+            panel = panel.child(div().class("confirm-message").child(state.prompt.clone()));
+        }
+        let shown = if state.password {
+            "•".repeat(state.value.chars().count())
+        } else {
+            state.value.clone()
+        };
+        let input = if shown.is_empty() {
+            let placeholder = if state.placeholder.is_empty() {
+                "Type a value and press Enter".to_string()
+            } else {
+                state.placeholder.clone()
+            };
+            span().class("palette-input placeholder").child(placeholder)
+        } else {
+            span().class("palette-input").child(shown)
+        };
+        panel = panel.child(div().class("palette-input-row").child(input));
+        if let Some(validation) = state
+            .validation_message
+            .as_deref()
+            .filter(|message| !message.is_empty())
+        {
+            panel = panel.child(div().class("confirm-message").child(validation.to_string()));
+        }
+        panel
     }
 
     fn render_palette(&self, state: &PaletteState, cx: &mut Context<Self>) -> Div {

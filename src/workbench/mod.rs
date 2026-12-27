@@ -346,12 +346,64 @@ pub struct ConfirmState {
     pub action: ConfirmAction,
 }
 
+#[derive(Clone, Debug)]
+pub struct ExtPickState {
+    pub request_id: i64,
+    /// `quickPick` or `message` (notification with action items).
+    pub kind: String,
+    pub title: String,
+    pub placeholder: String,
+    pub query: String,
+    pub items: Vec<crate::services::exthost::ExtUiItem>,
+    /// Indices into `items` matching `query`.
+    pub filtered: Vec<usize>,
+    /// Selected row within `filtered`.
+    pub selected: usize,
+    pub can_pick_many: bool,
+    pub checked: Vec<bool>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExtNotification {
+    pub request_id: i64,
+    /// `info`, `warning`, or `error`.
+    pub level: String,
+    pub message: String,
+    pub detail: String,
+    pub items: Vec<crate::services::exthost::ExtUiItem>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExtInputState {
+    pub request_id: i64,
+    /// `inputBox`, `openDialog`, or `saveDialog`.
+    pub kind: String,
+    pub title: String,
+    pub message: String,
+    pub prompt: String,
+    pub placeholder: String,
+    pub value: String,
+    pub password: bool,
+    pub validation_message: Option<String>,
+    pub can_select_many: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ExtProgressState {
+    pub title: String,
+    pub message: String,
+    pub value: Option<f64>,
+    pub cancellable: bool,
+}
+
 #[derive(Debug)]
 pub enum Overlay {
     None,
     Palette(PaletteState),
     Input(InputState),
     Confirm(ConfirmState),
+    ExtPick(ExtPickState),
+    ExtInput(ExtInputState),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -622,6 +674,8 @@ pub struct Workbench {
     pub ext_views: Vec<ViewContribution>,
     pub ext_view_containers: Vec<ViewContainerContribution>,
     pub ext_sidebar_container: String,
+    pub ext_progress: BTreeMap<i64, ExtProgressState>,
+    pub ext_notifications: Vec<ExtNotification>,
     pub ext_tree: BTreeMap<String, ExtTreeViewState>,
     pub ext_webviews: BTreeMap<String, ExtWebviewPanel>,
     pub active_webview: Option<String>,
@@ -753,6 +807,8 @@ impl Workbench {
             ext_views: Vec::new(),
             ext_view_containers: Vec::new(),
             ext_sidebar_container: String::new(),
+            ext_progress: BTreeMap::new(),
+            ext_notifications: Vec::new(),
             ext_tree: BTreeMap::new(),
             ext_webviews: BTreeMap::new(),
             active_webview: None,
@@ -2686,7 +2742,7 @@ pub(super) fn delete_word_forward(text: &mut String) {
     text.drain(..cut);
 }
 
-fn expand_home(value: &str) -> PathBuf {
+pub(crate) fn expand_home(value: &str) -> PathBuf {
     let v = value.trim();
     if v == "~" {
         if let Ok(home) = std::env::var("HOME") {
@@ -2887,6 +2943,9 @@ impl Render for Workbench {
             root = root.child(layer);
         }
         if let Some(layer) = self.render_editor_tab_menu_layer(cx) {
+            root = root.child(layer);
+        }
+        if let Some(layer) = self.render_ext_notifications(cx) {
             root = root.child(layer);
         }
         if let Some(layer) = self.render_overlay(cx) {

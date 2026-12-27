@@ -362,6 +362,23 @@ pub struct ExtDiagnostic {
     pub code: Option<String>,
 }
 
+/// One item shown in an extension UI prompt (`window.showQuickPick` /
+/// `window.showInformationMessage` with actions).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtUiItem {
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub picked: bool,
+    #[serde(default)]
+    pub is_close_affordance: bool,
+}
+
 /// One serialized node returned by a `TreeDataProvider`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -512,6 +529,10 @@ pub enum ExtHostMessage {
         #[serde(default)]
         parent: Option<String>,
     },
+    #[serde(rename = "uiResponse")]
+    UiResponse { id: i64, value: Value },
+    #[serde(rename = "progressCancel")]
+    ProgressCancel { id: i64 },
     #[serde(rename = "webviewMessage")]
     WebviewMessage {
         #[serde(rename = "panelId")]
@@ -587,6 +608,39 @@ pub enum ExtHostEvent {
     Log { message: String },
     /// `window.showInformationMessage` / warning / error.
     Message { level: String, text: String },
+    /// Interactive UI request that needs a response via
+    /// [`ExtensionHost::send_ui_response`]. `kind` is `quickPick`, `message`,
+    /// `inputBox`, `openDialog`, `saveDialog`, or `workspaceFolderPick`.
+    UiRequest {
+        request_id: i64,
+        kind: String,
+        title: String,
+        message: String,
+        prompt: String,
+        placeholder: String,
+        value: String,
+        password: bool,
+        can_pick_many: bool,
+        validation_message: Option<String>,
+        level: Option<String>,
+        items: Vec<ExtUiItem>,
+        options: Value,
+    },
+    /// A `window.withProgress` task started.
+    ProgressStart {
+        request_id: i64,
+        title: String,
+        location: String,
+        cancellable: bool,
+    },
+    /// Progress task reported a message and/or percentage.
+    ProgressUpdate {
+        request_id: i64,
+        message: String,
+        value: Option<f64>,
+    },
+    /// A `window.withProgress` task finished.
+    ProgressEnd { request_id: i64 },
     /// Status bar item creation/update (`visible == false` when hidden or
     /// disposed).
     StatusBar {
@@ -1069,6 +1123,18 @@ impl ExtensionHost {
             view_id: view_id.to_string(),
             parent: parent.map(str::to_string),
         })
+    }
+
+    /// Respond to a host -> parent UI request (`showQuickPick`, `showInputBox`,
+    /// message actions, open/save dialogs). `value` is the selected index,
+    /// list of indexes, typed string/path, or `null` when cancelled.
+    pub fn send_ui_response(&self, id: i64, value: Value) -> bool {
+        self.send(ExtHostMessage::UiResponse { id, value })
+    }
+
+    /// Cancel an in-flight `window.withProgress` task started by an extension.
+    pub fn cancel_progress(&self, id: i64) -> bool {
+        self.send(ExtHostMessage::ProgressCancel { id })
     }
 
     /// Deliver a webview UI message to the extension's `onDidReceiveMessage`.
@@ -1557,6 +1623,61 @@ struct RawWebviewPostMessage {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct RawUiRequest {
+    #[serde(default)]
+    request_id: i64,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    message: String,
+    #[serde(default)]
+    prompt: String,
+    #[serde(default)]
+    placeholder: String,
+    #[serde(default)]
+    value: String,
+    #[serde(default)]
+    password: bool,
+    #[serde(default)]
+    can_pick_many: bool,
+    #[serde(default)]
+    validation_message: Option<String>,
+    #[serde(default)]
+    level: Option<String>,
+    #[serde(default)]
+    items: Vec<ExtUiItem>,
+    #[serde(default)]
+    options: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawProgressStart {
+    #[serde(default)]
+    request_id: i64,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    location: String,
+    #[serde(default)]
+    cancellable: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawProgressUpdate {
+    #[serde(default)]
+    request_id: i64,
+    #[serde(default)]
+    message: String,
+    #[serde(default)]
+    value: Option<f64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RawWebviewPanel {
     #[serde(default)]
     panel_id: String,
@@ -1610,6 +1731,51 @@ fn parse_event(value: Value) -> Result<Option<ExtHostEvent>, String> {
             ExtHostEvent::Message {
                 level: raw.level,
                 text: raw.text,
+            }
+        }
+        "uiRequest" => {
+            let raw: RawUiRequest =
+                serde_json::from_value(value).map_err(|e| format!("bad uiRequest event: {e}"))?;
+            ExtHostEvent::UiRequest {
+                request_id: raw.request_id,
+                kind: raw.kind,
+                title: raw.title,
+                message: raw.message,
+                prompt: raw.prompt,
+                placeholder: raw.placeholder,
+                value: raw.value,
+                password: raw.password,
+                can_pick_many: raw.can_pick_many,
+                validation_message: raw.validation_message,
+                level: raw.level,
+                items: raw.items,
+                options: raw.options,
+            }
+        }
+        "progressStart" => {
+            let raw: RawProgressStart = serde_json::from_value(value)
+                .map_err(|e| format!("bad progressStart event: {e}"))?;
+            ExtHostEvent::ProgressStart {
+                request_id: raw.request_id,
+                title: raw.title,
+                location: raw.location,
+                cancellable: raw.cancellable,
+            }
+        }
+        "progressUpdate" => {
+            let raw: RawProgressUpdate = serde_json::from_value(value)
+                .map_err(|e| format!("bad progressUpdate event: {e}"))?;
+            ExtHostEvent::ProgressUpdate {
+                request_id: raw.request_id,
+                message: raw.message,
+                value: raw.value,
+            }
+        }
+        "progressEnd" => {
+            let raw: RawProgressStart =
+                serde_json::from_value(value).map_err(|e| format!("bad progressEnd event: {e}"))?;
+            ExtHostEvent::ProgressEnd {
+                request_id: raw.request_id,
             }
         }
         "statusBar" => {

@@ -402,6 +402,14 @@ impl Workbench {
                 self.confirm_key(e, window, cx);
                 return;
             }
+            Overlay::ExtPick(_) => {
+                self.ext_pick_key(e, window, cx);
+                return;
+            }
+            Overlay::ExtInput(_) => {
+                self.ext_input_key(e, window, cx);
+                return;
+            }
             Overlay::None => {}
         }
         if self.menu.is_some() {

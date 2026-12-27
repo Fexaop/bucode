@@ -1330,6 +1330,97 @@ html, body {
   height: 14px;
 }
 
+/* ---- extension notifications ------------------------------------------ */
+
+.ext-notifications {
+  position: absolute;
+  top: 44px;
+  right: 12px;
+  width: 360px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  z-index: 50;
+}
+
+.ext-notification {
+  background: var(--popup-bg);
+  border: 1px solid var(--popup-border);
+  border-left: 3px solid var(--info);
+  border-radius: 6px;
+  box-shadow: 0 4px 16px var(--shadow);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ext-notification.level-warning {
+  border-left-color: var(--warning);
+}
+
+.ext-notification.level-error {
+  border-left-color: var(--error);
+}
+
+.ext-notification-header {
+  display: flex;
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.ext-notification-message {
+  flex: 1;
+  font-size: 13px;
+  color: var(--fg);
+  line-height: 1.4;
+}
+
+.ext-notification-close {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 3px;
+  color: var(--fg-dim);
+  cursor: pointer;
+}
+
+.ext-notification-close:hover {
+  background: var(--hover);
+  color: var(--fg);
+}
+
+.ext-notification-detail {
+  font-size: 12px;
+  color: var(--fg-dim);
+  line-height: 1.4;
+}
+
+.ext-notification-actions {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 2px;
+}
+
+.ext-notification-action {
+  padding: 3px 9px;
+  border-radius: 3px;
+  background: var(--accent);
+  color: var(--active-fg);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.ext-notification-action:hover {
+  background: var(--accent-hover);
+}
+
 /* ---- overlays --------------------------------------------------------- */
 
 .overlay {

@@ -95,6 +95,39 @@ impl Workbench {
                     .child("↻"),
             );
         }
+        let progresses: Vec<(i64, super::ExtProgressState)> = self
+            .ext_progress
+            .iter()
+            .map(|(id, progress)| (*id, progress.clone()))
+            .collect();
+        for (id, progress) in progresses {
+            let mut text = progress.title.clone();
+            if !progress.message.is_empty() {
+                if !text.is_empty() {
+                    text.push_str(" — ");
+                }
+                text.push_str(&progress.message);
+            }
+            if let Some(value) = progress.value {
+                text.push_str(&format!(" {}%", (value * 100.0).round() as i32));
+            }
+            if text.is_empty() {
+                text = "Working…".to_string();
+            }
+            let mut el = div()
+                .id(format!("status-progress-{id}"))
+                .class("status-item")
+                .child(text);
+            if progress.cancellable {
+                el = el.on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(host) = &this.exthost {
+                        host.cancel_progress(id);
+                    }
+                    cx.notify();
+                }));
+            }
+            left = left.child(el);
+        }
         if let Some(msg) = self.status_message.clone() {
             left = left.child(div().class("status-item").child(msg));
         }

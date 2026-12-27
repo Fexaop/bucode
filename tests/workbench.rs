@@ -695,6 +695,15 @@ fn pump_until(
     }
 }
 
+fn trigger_palette_command(cx: &mut App, w: WindowId, query: &str) {
+    cx.simulate_key_with(w, "", "p", true, true);
+    cx.draw(w);
+    type_str(cx, w, query);
+    cx.draw(w);
+    cx.simulate_key(w, "", "Return");
+    cx.draw(w);
+}
+
 #[test]
 fn lsp_diagnostics_completion_hover_definition_and_formatting() {
     let dir = temp_dir("lsp");
@@ -5044,6 +5053,336 @@ fn debugger_dap_launch_breakpoint_step_variables_console_and_stop() {
             );
         }
         assert!(cx.element_bounds(w, "debug-toolbar").is_none());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn extension_ui_prompts_dialogs_and_progress_work() {
+    let dir = temp_dir("ext-ui");
+    let file = dir.join("sample.txt");
+    std::fs::write(&file, "hello").unwrap();
+    let cfg = temp_config("ext-ui");
+    let ext_dir = cfg.join("extensions").join("uix-ext");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("package.json"),
+        r#"{
+            "name": "uix-ext",
+            "publisher": "acme",
+            "version": "1.0.0",
+            "main": "index.js",
+            "activationEvents": [
+                "onCommand:uix.pick",
+                "onCommand:uix.many",
+                "onCommand:uix.notify",
+                "onCommand:uix.toast",
+                "onCommand:uix.input",
+                "onCommand:uix.dialog",
+                "onCommand:uix.progress"
+            ],
+            "contributes": {
+                "commands": [
+                    { "command": "uix.pick", "title": "UIX Pick" },
+                    { "command": "uix.many", "title": "UIX Many" },
+                    { "command": "uix.notify", "title": "UIX Notify" },
+                    { "command": "uix.toast", "title": "UIX Toast" },
+                    { "command": "uix.input", "title": "UIX Input" },
+                    { "command": "uix.dialog", "title": "UIX Dialog" },
+                    { "command": "uix.progress", "title": "UIX Progress" }
+                ]
+            }
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("index.js"),
+        r#"
+const vscode = require('vscode');
+const path = require('path');
+exports.activate = function () {
+  const report = (tag, value) => vscode.window.showInformationMessage('ui-result:' + tag + ':' + value);
+  vscode.commands.registerCommand('uix.pick', async () => {
+    const picked = await vscode.window.showQuickPick([
+      { label: 'Alpha', description: 'first', detail: 'one' },
+      { label: 'Beta', description: 'second', detail: 'two' }
+    ], { title: 'UIX Chooser', placeHolder: 'Pick one' });
+    report('pick', picked ? picked.label : 'none');
+  });
+  vscode.commands.registerCommand('uix.many', async () => {
+    const picked = await vscode.window.showQuickPick(['One', 'Two', 'Three'], { canPickMany: true, title: 'UIX Many' });
+    report('many', picked ? picked.join(',') : 'none');
+  });
+  vscode.commands.registerCommand('uix.notify', async () => {
+    const choice = await vscode.window.showInformationMessage('UIX Proceed?', { modal: true }, 'Yes', { title: 'No', isCloseAffordance: true });
+    report('notify', typeof choice === 'string' ? choice : choice ? choice.title : 'none');
+  });
+  vscode.commands.registerCommand('uix.toast', async () => {
+    const choice = await vscode.window.showInformationMessage('UIX Toast?', 'Toast Yes', 'Toast No');
+    report('toast', typeof choice === 'string' ? choice : choice ? choice.title : 'none');
+  });
+  vscode.commands.registerCommand('uix.input', async () => {
+    const value = await vscode.window.showInputBox({
+      title: 'UIX Input',
+      prompt: 'Enter value',
+      value: 'pre',
+      validateInput: (v) => v.includes('!') ? 'No exclamation' : undefined
+    });
+    report('input', value === undefined ? 'none' : value);
+  });
+  vscode.commands.registerCommand('uix.dialog', async () => {
+    const root = vscode.workspace.rootPath;
+    const open = await vscode.window.showOpenDialog({
+      defaultUri: vscode.Uri.file(path.join(root, 'target.txt')),
+      canSelectMany: false,
+      title: 'UIX Open'
+    });
+    report('open', open && open.length ? open[0].fsPath : 'none');
+    const save = await vscode.window.showSaveDialog({
+      defaultUri: vscode.Uri.file(path.join(root, 'saved.txt')),
+      title: 'UIX Save'
+    });
+    report('save', save ? save.fsPath : 'none');
+  });
+  vscode.commands.registerCommand('uix.progress', async () => {
+    const result = await vscode.window.withProgress({
+      location: vscode.ProgressLocation.Window,
+      title: 'UIX Indexing',
+      cancellable: true
+    }, async (progress, token) => {
+      progress.report({ message: 'step 1', increment: 0.5 });
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, 1500);
+        token.onCancellationRequested(() => { clearTimeout(timer); resolve(); });
+      });
+      progress.report({ message: token.isCancellationRequested ? 'canceled' : 'done', increment: 0.5 });
+      return token.isCancellationRequested ? 'cancelled' : 'ok';
+    });
+    report('progress', result);
+  });
+};
+"#,
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        let ready = pump_until(cx, w, &h, timeout, |wb| {
+            wb.exthost_ready
+                && wb
+                    .ext_commands
+                    .iter()
+                    .any(|c| c.command == "uix.pick" && c.title == "UIX Pick")
+        });
+        assert!(ready, "extension host did not become ready");
+        for _ in 0..3 {
+            cx.draw(w);
+            cx.run_pending();
+        }
+
+        // Quick pick with typing filter; Enter selects the filtered row.
+        trigger_palette_command(cx, w, "UIX Pick");
+        let pick_open = pump_until(cx, w, &h, timeout, |wb| {
+            matches!(&wb.overlay, Overlay::ExtPick(s) if s.kind == "quickPick" && s.title == "UIX Chooser" && s.items.len() == 2)
+        });
+        assert!(pick_open, "quick pick overlay did not open; status: {:?}", wb(&h, cx).status_message);
+        type_str(cx, w, "Bet");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let picked = pump_until(cx, w, &h, timeout, |wb| {
+            wb.lsp_output.iter().any(|l| l.contains("ui-result:pick:Beta"))
+        });
+        assert!(picked, "quick pick result missing; output: {:?}", wb(&h, cx).lsp_output);
+
+        // Multi-select toggles rows with Space and returns the checked items.
+        trigger_palette_command(cx, w, "UIX Many");
+        let many_open = pump_until(cx, w, &h, timeout, |wb| {
+            matches!(&wb.overlay, Overlay::ExtPick(s) if s.can_pick_many && s.title == "UIX Many")
+        });
+        assert!(many_open, "multi pick overlay did not open");
+        cx.simulate_key(w, "", "space");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Down");
+        cx.draw(w);
+        cx.simulate_key(w, "", "space");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let many = pump_until(cx, w, &h, timeout, |wb| {
+            wb.lsp_output.iter().any(|l| l.contains("ui-result:many:One,Two"))
+        });
+        assert!(many, "multi pick result missing; output: {:?}", wb(&h, cx).lsp_output);
+
+        // Notification with action items resolves the chosen item.
+        trigger_palette_command(cx, w, "UIX Notify");
+        let notify_open = pump_until(cx, w, &h, timeout, |wb| {
+            matches!(&wb.overlay, Overlay::ExtPick(s) if s.kind == "message" && s.title.contains("UIX Proceed?"))
+        });
+        assert!(notify_open, "notification action overlay did not open");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let notified = pump_until(cx, w, &h, timeout, |wb| {
+            wb.lsp_output.iter().any(|l| l.contains("ui-result:notify:Yes"))
+        });
+        assert!(notified, "notification action result missing");
+
+        trigger_palette_command(cx, w, "UIX Notify");
+        let notify_open = pump_until(cx, w, &h, timeout, |wb| {
+            matches!(&wb.overlay, Overlay::ExtPick(s) if s.kind == "message")
+        });
+        assert!(notify_open, "second notification overlay did not open");
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        let dismissed = pump_until(cx, w, &h, timeout, |wb| {
+            wb.lsp_output.iter().any(|l| l.contains("ui-result:notify:none"))
+        });
+        assert!(dismissed, "dismissed notification did not resolve undefined");
+
+        // Non-modal notifications are clickable toasts that do not block input.
+        trigger_palette_command(cx, w, "UIX Toast");
+        let toast_open = pump_until(cx, w, &h, timeout, |wb| {
+            wb.ext_notifications
+                .iter()
+                .any(|n| n.message == "UIX Toast?" && n.items.len() == 2)
+                && matches!(wb.overlay, Overlay::None)
+        });
+        assert!(toast_open, "non-modal notification did not appear as a toast");
+        cx.draw(w);
+        let toast_id = wb(&h, cx)
+            .ext_notifications
+            .iter()
+            .find(|n| n.message == "UIX Toast?")
+            .unwrap()
+            .request_id;
+        let action = cx
+            .element_bounds(w, &format!("ext-notification-{toast_id}-action-0"))
+            .expect("notification action button");
+        cx.simulate_click(w, action.origin.x + 8.0, action.origin.y + 8.0);
+        cx.draw(w);
+        let toasted = pump_until(cx, w, &h, timeout, |wb| {
+            wb.lsp_output
+                .iter()
+                .any(|l| l.contains("ui-result:toast:Toast Yes"))
+                && !wb
+                    .ext_notifications
+                    .iter()
+                    .any(|n| n.message == "UIX Toast?")
+        });
+        assert!(toasted, "notification toast action did not resolve");
+        // Trigger again and dismiss via the close button.
+        trigger_palette_command(cx, w, "UIX Toast");
+        let toast_open = pump_until(cx, w, &h, timeout, |wb| {
+            wb.ext_notifications
+                .iter()
+                .any(|n| n.message == "UIX Toast?")
+        });
+        assert!(toast_open, "second toast did not appear");
+        cx.draw(w);
+        let toast_id = wb(&h, cx)
+            .ext_notifications
+            .iter()
+            .find(|n| n.message == "UIX Toast?")
+            .unwrap()
+            .request_id;
+        let close = cx
+            .element_bounds(w, &format!("ext-notification-{toast_id}-close"))
+            .expect("notification close button");
+        cx.simulate_click(w, close.origin.x + 5.0, close.origin.y + 5.0);
+        cx.draw(w);
+        let toast_closed = pump_until(cx, w, &h, timeout, |wb| {
+            wb.lsp_output
+                .iter()
+                .any(|l| l.contains("ui-result:toast:none"))
+        });
+        assert!(toast_closed, "notification close did not resolve undefined");
+
+        // Input box with validation keeps the overlay open and re-prompts.
+        trigger_palette_command(cx, w, "UIX Input");
+        let input_open = pump_until(cx, w, &h, timeout, |wb| {
+            matches!(&wb.overlay, Overlay::ExtInput(s) if s.kind == "inputBox" && s.title == "UIX Input" && s.value == "pre")
+        });
+        assert!(input_open, "input box overlay did not open");
+        type_str(cx, w, "!");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let validated = pump_until(cx, w, &h, timeout, |wb| {
+            matches!(&wb.overlay, Overlay::ExtInput(s) if s.kind == "inputBox" && s.value == "pre!" && s.validation_message.as_deref() == Some("No exclamation"))
+        });
+        assert!(
+            validated,
+            "validation message was not shown; overlay: {:?}",
+            wb(&h, cx).overlay
+        );
+        cx.simulate_key(w, "", "BackSpace");
+        cx.draw(w);
+        type_str(cx, w, "ok");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let input_done = pump_until(cx, w, &h, timeout, |wb| {
+            wb.lsp_output.iter().any(|l| l.contains("ui-result:input:preok"))
+        });
+        assert!(input_done, "input box result missing; output: {:?}", wb(&h, cx).lsp_output);
+
+        // Open and save dialogs return formatted Uri objects.
+        trigger_palette_command(cx, w, "UIX Dialog");
+        let open_dialog = pump_until(cx, w, &h, timeout, |wb| {
+            matches!(&wb.overlay, Overlay::ExtInput(s) if s.kind == "openDialog" && s.title == "UIX Open")
+        });
+        assert!(open_dialog, "open dialog overlay did not open");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let save_dialog = pump_until(cx, w, &h, timeout, |wb| {
+            matches!(&wb.overlay, Overlay::ExtInput(s) if s.kind == "saveDialog" && s.title == "UIX Save")
+        });
+        assert!(save_dialog, "save dialog overlay did not open; status: {:?}", wb(&h, cx).status_message);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let target = dir.join("target.txt");
+        let saved = dir.join("saved.txt");
+        let dialogs = pump_until(cx, w, &h, timeout, |wb| {
+            wb.lsp_output
+                .iter()
+                .any(|l| l.contains(&format!("ui-result:open:{}", target.display())))
+                && wb
+                    .lsp_output
+                    .iter()
+                    .any(|l| l.contains(&format!("ui-result:save:{}", saved.display())))
+        });
+        assert!(dialogs, "dialog results missing; output: {:?}", wb(&h, cx).lsp_output);
+
+        // Progress is shown in the status bar and can be cancelled.
+        trigger_palette_command(cx, w, "UIX Progress");
+        let progress_started = pump_until(cx, w, &h, timeout, |wb| {
+            wb.ext_progress
+                .values()
+                .any(|p| p.title == "UIX Indexing" && p.message == "step 1")
+        });
+        assert!(progress_started, "progress state did not appear; status: {:?}", wb(&h, cx).status_message);
+        cx.draw(w);
+        let progress_id = *wb(&h, cx).ext_progress.keys().next().expect("progress id");
+        let bounds = cx
+            .element_bounds(w, &format!("status-progress-{progress_id}"))
+            .expect("progress status bar item");
+        cx.simulate_click(w, bounds.origin.x + 6.0, bounds.origin.y + 8.0);
+        cx.draw(w);
+        let progress_done = pump_until(cx, w, &h, timeout, |wb| {
+            wb.ext_progress.is_empty()
+                && wb
+                    .lsp_output
+                    .iter()
+                    .any(|l| l.contains("ui-result:progress:cancelled"))
+        });
+        assert!(
+            progress_done,
+            "progress cancellation failed; status: {:?} output: {:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).lsp_output
+        );
     });
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);

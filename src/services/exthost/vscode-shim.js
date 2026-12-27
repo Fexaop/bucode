@@ -1641,6 +1641,16 @@ bridge.dispatch = {
     const doc = documentFromSnapshot(snapshot);
     if (doc) onDidSaveTextDocumentEmitter.fire(doc);
   },
+  progressCancel(requestId) {
+    const source = progressSources.get(Number(requestId));
+    if (source) {
+      try {
+        source.cancel();
+      } catch (_err) {
+        // ignore
+      }
+    }
+  },
 };
 
 // ---------------------------------------------------------------------------
@@ -2190,6 +2200,219 @@ function createWebviewPanelApi(viewType, title, showOptions, options) {
   return panel;
 }
 
+const progressSources = new Map();
+
+function messageActionRequest(level, message, rest) {
+  const args = Array.isArray(rest) ? rest : [];
+  let options = {};
+  let rawItems = args;
+  if (
+    args.length > 0 &&
+    args[0] &&
+    typeof args[0] === 'object' &&
+    typeof args[0].title !== 'string'
+  ) {
+    options = args[0];
+    rawItems = args.slice(1);
+  }
+  bridge.send({ type: 'message', level, text: String(message) });
+  const items = rawItems.filter(
+    (item) =>
+      typeof item === 'string' ||
+      (item && typeof item === 'object' && typeof item.title === 'string')
+  );
+  if (items.length === 0) return Promise.resolve(undefined);
+  const normalized = items.map((item) =>
+    typeof item === 'string'
+      ? { label: item, description: '', detail: '', picked: false, isCloseAffordance: false }
+      : {
+          label: String(item.title),
+          description: '',
+          detail: '',
+          picked: false,
+          isCloseAffordance: !!item.isCloseAffordance,
+        }
+  );
+  const payload = {
+    level,
+    message: String(message),
+    title: typeof options.detail === 'string' ? options.detail : '',
+    items: normalized,
+    options: {
+      modal: !!options.modal,
+      detail: typeof options.detail === 'string' ? options.detail : '',
+    },
+  };
+  return bridge.uiRequest('message', payload).then((value) => {
+    if (value === null || value === undefined) return undefined;
+    const index = Number(value);
+    if (!Number.isInteger(index) || index < 0 || index >= items.length) return undefined;
+    const chosen = items[index];
+    if (chosen && typeof chosen === 'object' && chosen.isCloseAffordance) return undefined;
+    return chosen;
+  });
+}
+
+function normalizeQuickPickItem(item) {
+  if (typeof item === 'string') {
+    return { label: item, description: '', detail: '', picked: false };
+  }
+  if (!item || typeof item !== 'object') {
+    return { label: '', description: '', detail: '', picked: false };
+  }
+  let label = item.label;
+  if (label && typeof label === 'object') label = label.label;
+  return {
+    label: label === undefined || label === null ? '' : String(label),
+    description:
+      item.description === undefined || item.description === null ? '' : String(item.description),
+    detail: item.detail === undefined || item.detail === null ? '' : String(item.detail),
+    picked: !!item.picked,
+  };
+}
+
+function showQuickPickImpl(itemsOrPromise, options, token) {
+  if (token && token.isCancellationRequested) return Promise.resolve(undefined);
+  const opts = options && typeof options === 'object' ? options : {};
+  return Promise.resolve(itemsOrPromise).then((resolved) => {
+    const rawItems = Array.isArray(resolved) ? resolved : [];
+    if (rawItems.length === 0) return undefined;
+    if (token && token.isCancellationRequested) return undefined;
+    const payload = {
+      title: typeof opts.title === 'string' ? opts.title : '',
+      placeholder: typeof opts.placeHolder === 'string' ? opts.placeHolder : '',
+      canPickMany: !!opts.canPickMany,
+      items: rawItems.map(normalizeQuickPickItem),
+      options: {
+        matchOnDescription: !!opts.matchOnDescription,
+        matchOnDetail: !!opts.matchOnDetail,
+        ignoreFocusOut: !!opts.ignoreFocusOut,
+      },
+    };
+    return bridge.uiRequest('quickPick', payload).then((value) => {
+      if (opts.canPickMany) {
+        if (!Array.isArray(value)) return undefined;
+        const chosen = [];
+        for (const rawIndex of value) {
+          const index = Number(rawIndex);
+          if (Number.isInteger(index) && index >= 0 && index < rawItems.length) {
+            chosen.push(rawItems[index]);
+          }
+        }
+        return chosen;
+      }
+      if (value === null || value === undefined) return undefined;
+      const index = Number(value);
+      if (!Number.isInteger(index) || index < 0 || index >= rawItems.length) return undefined;
+      return rawItems[index];
+    });
+  });
+}
+
+function showInputBoxImpl(options, token) {
+  const opts = options && typeof options === 'object' ? options : {};
+  let value = typeof opts.value === 'string' ? opts.value : '';
+  let validationMessage = '';
+  const run = () => {
+    if (token && token.isCancellationRequested) return Promise.resolve(undefined);
+    const payload = {
+      title: typeof opts.title === 'string' ? opts.title : '',
+      prompt: typeof opts.prompt === 'string' ? opts.prompt : '',
+      placeholder: typeof opts.placeHolder === 'string' ? opts.placeHolder : '',
+      value,
+      password: !!opts.password,
+      validationMessage,
+      options: { ignoreFocusOut: !!opts.ignoreFocusOut },
+    };
+    return bridge.uiRequest('inputBox', payload).then(async (response) => {
+      if (response === null || response === undefined) return undefined;
+      value = String(response);
+      if (typeof opts.validateInput === 'function') {
+        let problem;
+        try {
+          problem = await opts.validateInput(value);
+        } catch (err) {
+          problem = err && err.message ? err.message : String(err);
+        }
+        if (typeof problem === 'string' && problem.length > 0) {
+          validationMessage = problem;
+          return run();
+        }
+      }
+      return value;
+    });
+  };
+  return run();
+}
+
+function dialogDefaultValue(options, root, fallbackName) {
+  const opts = options && typeof options === 'object' ? options : {};
+  if (opts.defaultUri) {
+    const explicit = pathOfUriOrPath(opts.defaultUri);
+    if (explicit) return explicit;
+  }
+  if (root) {
+    if (fallbackName) return nodePath.join(root, fallbackName);
+    return root;
+  }
+  return '';
+}
+
+function showOpenDialogImpl(options) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const root = bridge.getWorkspaceRoot ? bridge.getWorkspaceRoot() : null;
+  const canSelectFolders = opts.canSelectFolders !== undefined ? !!opts.canSelectFolders : false;
+  const canSelectFiles = opts.canSelectFiles !== undefined ? !!opts.canSelectFiles : !canSelectFolders;
+  const canSelectMany = !!opts.canSelectMany;
+  const payload = {
+    title: typeof opts.title === 'string' && opts.title ? opts.title : 'Open',
+    message: typeof opts.openLabel === 'string' ? opts.openLabel : '',
+    placeholder:
+      canSelectFolders && !canSelectFiles
+        ? 'Enter a folder path'
+        : canSelectMany
+          ? 'Enter one or more paths (comma separated)'
+          : 'Enter a file path',
+    value: dialogDefaultValue(opts, root),
+    options: {
+      canSelectFiles,
+      canSelectFolders,
+      canSelectMany,
+      filters: opts.filters || undefined,
+    },
+  };
+  return bridge.uiRequest('openDialog', payload).then((result) => {
+    if (result === null || result === undefined) return undefined;
+    let paths = Array.isArray(result) ? result : [result];
+    paths = paths.map((p) => String(p).trim()).filter(Boolean);
+    if (paths.length === 0) return undefined;
+    if (!canSelectMany) paths = paths.slice(0, 1);
+    return paths.map((p) => Uri.file(p));
+  });
+}
+
+function showSaveDialogImpl(options) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const root = bridge.getWorkspaceRoot ? bridge.getWorkspaceRoot() : null;
+  const fallback =
+    opts.defaultUri && typeof opts.defaultUri === 'object' && typeof opts.defaultUri.path === 'string'
+      ? nodePath.basename(opts.defaultUri.path)
+      : 'untitled';
+  const payload = {
+    title: typeof opts.title === 'string' && opts.title ? opts.title : 'Save As',
+    message: typeof opts.saveLabel === 'string' ? opts.saveLabel : '',
+    placeholder: 'Enter a file path',
+    value: dialogDefaultValue(opts, root, fallback),
+    options: { filters: opts.filters || undefined },
+  };
+  return bridge.uiRequest('saveDialog', payload).then((result) => {
+    if (result === null || result === undefined) return undefined;
+    const pathValue = String(result).trim();
+    if (!pathValue) return undefined;
+    return Uri.file(pathValue);
+  });
+}
+
 const window = {
   get activeTextEditor() {
     return activeEditor();
@@ -2201,32 +2424,39 @@ const window = {
   get state() {
     return { focused: true };
   },
-  showInformationMessage(message, ..._items) {
-    bridge.send({ type: 'message', level: 'info', text: String(message) });
-    return Promise.resolve(undefined);
+  showInformationMessage(message, ...items) {
+    return messageActionRequest('info', message, items);
   },
-  showWarningMessage(message, ..._items) {
-    bridge.send({ type: 'message', level: 'warning', text: String(message) });
-    return Promise.resolve(undefined);
+  showWarningMessage(message, ...items) {
+    return messageActionRequest('warning', message, items);
   },
-  showErrorMessage(message, ..._items) {
-    bridge.send({ type: 'message', level: 'error', text: String(message) });
-    return Promise.resolve(undefined);
+  showErrorMessage(message, ...items) {
+    return messageActionRequest('error', message, items);
   },
-  showQuickPick(_items, _options) {
-    return Promise.resolve(undefined);
+  showQuickPick(items, options, token) {
+    return showQuickPickImpl(items, options, token);
   },
-  showInputBox(_options, _token) {
-    return Promise.resolve(undefined);
+  showInputBox(options, token) {
+    return showInputBoxImpl(options, token);
   },
-  showOpenDialog(_options) {
-    return Promise.resolve(undefined);
+  showOpenDialog(options) {
+    return showOpenDialogImpl(options);
   },
-  showSaveDialog(_options) {
-    return Promise.resolve(undefined);
+  showSaveDialog(options) {
+    return showSaveDialogImpl(options);
   },
-  showWorkspaceFolderPick(_options) {
-    return Promise.resolve(undefined);
+  showWorkspaceFolderPick(options) {
+    const root = bridge.getWorkspaceRoot ? bridge.getWorkspaceRoot() : null;
+    if (!root) return Promise.resolve(undefined);
+    const folder = {
+      uri: Uri.file(root),
+      name: nodePath.basename(root) || root,
+      index: 0,
+    };
+    const items = [{ label: folder.name, description: root, detail: '', folder }];
+    return showQuickPickImpl(items, options && typeof options === 'object' ? options : {}, undefined).then(
+      (selected) => (selected && selected.folder ? selected.folder : undefined)
+    );
   },
   showTextDocument(documentOrUri, _columnOrOptions) {
     const path = pathOfUriOrPath(documentOrUri);
@@ -2286,9 +2516,43 @@ const window = {
       onDidClose: new EventEmitter().event,
     };
   },
-  withProgress(_options, task) {
+  withProgress(options, task) {
+    const opts = options && typeof options === 'object' ? options : {};
+    const requestId = bridge.nextId();
     const source = new CancellationTokenSource();
-    return Promise.resolve().then(() => task({ report() {} }, source.token));
+    progressSources.set(requestId, source);
+    const location =
+      opts.location === 1 ? 'scm' : opts.location === 15 ? 'notification' : 'window';
+    bridge.send({
+      type: 'progressStart',
+      requestId,
+      title: typeof opts.title === 'string' ? opts.title : '',
+      location,
+      cancellable: !!opts.cancellable,
+    });
+    const progress = {
+      report(value) {
+        if (!value || typeof value !== 'object') return;
+        const message = typeof value.message === 'string' ? value.message : '';
+        let numeric;
+        if (typeof value.increment === 'number') numeric = value.increment;
+        else if (typeof value.value === 'number') numeric = value.value;
+        const update = { type: 'progressUpdate', requestId, message };
+        if (numeric !== undefined) update.value = numeric;
+        bridge.send(update);
+      },
+    };
+    return Promise.resolve()
+      .then(() => task(progress, source.token))
+      .finally(() => {
+        progressSources.delete(requestId);
+        try {
+          source.dispose();
+        } catch (_err) {
+          // ignore
+        }
+        bridge.send({ type: 'progressEnd', requestId });
+      });
   },
   withScmProgress(task) {
     return Promise.resolve().then(() => task({ report() {} }));

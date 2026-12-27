@@ -19,7 +19,10 @@ use crate::services::lsp::Diagnostic;
 use crate::services::{marketplace, vsix};
 use serde_json::Value;
 
-use super::{FocusArea, InputPurpose, SidebarView, Workbench};
+use super::{
+    ExtInputState, ExtNotification, ExtPickState, ExtProgressState, FocusArea, InputPurpose,
+    Overlay, SidebarView, Workbench,
+};
 
 fn extension_letter_icon(display_name: &str, id: &str) -> Div {
     let letter = display_name
@@ -61,6 +64,11 @@ impl Workbench {
         self.ext_sidebar_container.clear();
         self.ext_tree.clear();
         self.ext_webviews.clear();
+        self.ext_progress.clear();
+        self.ext_notifications.clear();
+        if matches!(self.overlay, Overlay::ExtPick(_) | Overlay::ExtInput(_)) {
+            self.overlay = Overlay::None;
+        }
         self.active_webview = None;
         self.ext_open_docs.clear();
         self.ext_active = None;
@@ -101,6 +109,11 @@ impl Workbench {
         self.ext_sidebar_container.clear();
         self.ext_tree.clear();
         self.ext_webviews.clear();
+        self.ext_progress.clear();
+        self.ext_notifications.clear();
+        if matches!(self.overlay, Overlay::ExtPick(_) | Overlay::ExtInput(_)) {
+            self.overlay = Overlay::None;
+        }
         self.active_webview = None;
         self.ext_open_docs.clear();
         self.ext_active = None;
@@ -290,6 +303,174 @@ impl Workbench {
             ExtHostEvent::Message { level, text } => {
                 self.status_message = Some(format!("{level}: {text}"));
                 self.push_output(format!("[{level}] {text}"));
+            }
+            ExtHostEvent::UiRequest {
+                request_id,
+                kind,
+                title,
+                message,
+                prompt,
+                placeholder,
+                value,
+                password,
+                can_pick_many,
+                validation_message,
+                level,
+                items,
+                options,
+            } => match kind.as_str() {
+                "message"
+                    if !options
+                        .get("modal")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false) =>
+                {
+                    let detail = options
+                        .get("detail")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    self.ext_notifications.push(ExtNotification {
+                        request_id,
+                        level: level.unwrap_or_else(|| "info".to_string()),
+                        message,
+                        detail,
+                        items,
+                    });
+                }
+                "message" | "quickPick" | "workspaceFolderPick" => {
+                    let is_message = kind == "message";
+                    let pick_title = if is_message {
+                        if message.is_empty() {
+                            title
+                        } else if title.is_empty() {
+                            message
+                        } else {
+                            format!("{message} — {title}")
+                        }
+                    } else {
+                        title
+                    };
+                    let mut state = ExtPickState {
+                        request_id,
+                        kind: if is_message {
+                            "message".to_string()
+                        } else {
+                            "quickPick".to_string()
+                        },
+                        title: pick_title,
+                        placeholder: if placeholder.is_empty() {
+                            if is_message {
+                                "Choose an action".to_string()
+                            } else {
+                                "Select an item".to_string()
+                            }
+                        } else {
+                            placeholder
+                        },
+                        query: String::new(),
+                        filtered: (0..items.len()).collect(),
+                        selected: 0,
+                        can_pick_many: if is_message { false } else { can_pick_many },
+                        checked: items.iter().map(|item| item.picked).collect(),
+                        items,
+                    };
+                    if let Some(first) = state.checked.iter().position(|checked| *checked) {
+                        state.selected = first;
+                    }
+                    self.open_ext_pick(state);
+                }
+                "inputBox" | "openDialog" | "saveDialog" => {
+                    let default_title = match kind.as_str() {
+                        "inputBox" => "Input",
+                        "openDialog" => "Open",
+                        _ => "Save As",
+                    };
+                    let can_select_many = options
+                        .get("canSelectMany")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let state = ExtInputState {
+                        request_id,
+                        kind,
+                        title: if title.is_empty() {
+                            default_title.to_string()
+                        } else {
+                            title
+                        },
+                        message,
+                        prompt,
+                        placeholder,
+                        value,
+                        password,
+                        validation_message: validation_message.filter(|m| !m.is_empty()),
+                        can_select_many,
+                    };
+                    self.open_ext_input(state);
+                }
+                _ => {
+                    if let Some(host) = &self.exthost {
+                        host.send_ui_response(request_id, Value::Null);
+                    }
+                }
+            },
+            ExtHostEvent::ProgressStart {
+                request_id,
+                title,
+                location: _,
+                cancellable,
+            } => {
+                self.ext_progress.insert(
+                    request_id,
+                    ExtProgressState {
+                        title: title.clone(),
+                        message: String::new(),
+                        value: None,
+                        cancellable,
+                    },
+                );
+                self.status_message = Some(if title.is_empty() {
+                    "Working…".to_string()
+                } else {
+                    title
+                });
+            }
+            ExtHostEvent::ProgressUpdate {
+                request_id,
+                message,
+                value,
+            } => {
+                let mut label = None;
+                if let Some(progress) = self.ext_progress.get_mut(&request_id) {
+                    if !message.is_empty() {
+                        progress.message = message;
+                    }
+                    if value.is_some() {
+                        progress.value = value;
+                    }
+                    let mut parts: Vec<String> = Vec::new();
+                    if !progress.title.is_empty() {
+                        parts.push(progress.title.clone());
+                    }
+                    if !progress.message.is_empty() {
+                        parts.push(progress.message.clone());
+                    }
+                    if let Some(percent) = progress.value {
+                        parts.push(format!("{}%", (percent * 100.0).round() as i32));
+                    }
+                    if !parts.is_empty() {
+                        label = Some(parts.join(" — "));
+                    }
+                }
+                if let Some(label) = label {
+                    self.status_message = Some(label);
+                }
+            }
+            ExtHostEvent::ProgressEnd { request_id } => {
+                self.ext_progress.remove(&request_id);
+                if self.ext_progress.is_empty() {
+                    self.status_message = None;
+                }
             }
             ExtHostEvent::StatusBar {
                 id,
@@ -620,6 +801,11 @@ impl Workbench {
                 self.ext_sidebar_container.clear();
                 self.ext_tree.clear();
                 self.ext_webviews.clear();
+                self.ext_progress.clear();
+                self.ext_notifications.clear();
+                if matches!(self.overlay, Overlay::ExtPick(_) | Overlay::ExtInput(_)) {
+                    self.overlay = Overlay::None;
+                }
                 self.active_webview = None;
                 self.ext_open_docs.clear();
                 self.ext_active = None;
@@ -632,6 +818,87 @@ impl Workbench {
                 self.push_output(format!("extension host exited ({code:?})"));
             }
         }
+    }
+
+    pub(super) fn respond_ext_notification(
+        &mut self,
+        request_id: i64,
+        index: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        self.ext_notifications
+            .retain(|notification| notification.request_id != request_id);
+        if let Some(host) = &self.exthost {
+            let value = match index {
+                Some(index) => Value::from(index as i64),
+                None => Value::Null,
+            };
+            host.send_ui_response(request_id, value);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn render_ext_notifications(&mut self, cx: &mut Context<Self>) -> Option<Div> {
+        if self.ext_notifications.is_empty() {
+            return None;
+        }
+        let notifications = self.ext_notifications.clone();
+        let mut stack = div()
+            .class("ext-notifications")
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        for notification in notifications {
+            let request_id = notification.request_id;
+            let mut card = div()
+                .id(format!("ext-notification-{request_id}"))
+                .class(format!("ext-notification level-{}", notification.level))
+                .child(
+                    div()
+                        .class("ext-notification-header")
+                        .child(
+                            span()
+                                .class("ext-notification-message")
+                                .child(notification.message.clone()),
+                        )
+                        .child(
+                            div()
+                                .id(format!("ext-notification-{request_id}-close"))
+                                .class("ext-notification-close")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.respond_ext_notification(request_id, None, cx);
+                                }))
+                                .child("×"),
+                        ),
+                );
+            if !notification.detail.is_empty() {
+                card = card.child(
+                    div()
+                        .class("ext-notification-detail")
+                        .child(notification.detail.clone()),
+                );
+            }
+            if !notification.items.is_empty() {
+                let mut actions = div().class("ext-notification-actions");
+                for (index, item) in notification.items.iter().enumerate() {
+                    let label = if item.label.is_empty() {
+                        "OK".to_string()
+                    } else {
+                        item.label.clone()
+                    };
+                    actions = actions.child(
+                        div()
+                            .id(format!("ext-notification-{request_id}-action-{index}"))
+                            .class("ext-notification-action")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.respond_ext_notification(request_id, Some(index), cx);
+                            }))
+                            .child(label),
+                    );
+                }
+                card = card.child(actions);
+            }
+            stack = stack.child(card);
+        }
+        Some(stack)
     }
 
     fn on_ext_tree_children(
