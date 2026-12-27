@@ -349,21 +349,36 @@ impl Workbench {
         let Some((_, path, lang, pos)) = self.active_doc_lsp_target() else {
             return;
         };
-        let Some(client) = self.lsp_clients.get(&lang).cloned() else {
-            self.status_message = Some(format!("No language server for {}", lang.name()));
-            return;
-        };
         let Some(idx) = self.active else { return };
         let line_text = self.docs[idx].doc.line(pos.line).into_owned();
         let character = utf16_col(&line_text, pos.col);
-        client.request(
-            "textDocument/definition",
-            json!({
-                "textDocument": { "uri": uri_from_path(&path) },
-                "position": { "line": pos.line, "character": character },
-            }),
-            LspRequestTag::Definition { path, pos },
-        );
+        let client = self.lsp_clients.get(&lang).cloned();
+        if let Some(client) = client {
+            client.request(
+                "textDocument/definition",
+                json!({
+                    "textDocument": { "uri": uri_from_path(&path) },
+                    "position": { "line": pos.line, "character": character },
+                }),
+                LspRequestTag::Definition { path, pos },
+            );
+            return;
+        }
+        if !self.send_ext_language_request(
+            "definition",
+            &path,
+            lang.lsp_id().unwrap_or("plaintext"),
+            pos.line as u32,
+            character,
+            None,
+            json!({}),
+            LspRequestTag::Definition {
+                path: path.clone(),
+                pos,
+            },
+        ) {
+            self.status_message = Some(format!("No language server for {}", lang.name()));
+        }
     }
 
     pub(super) fn lsp_trigger_completion(&mut self, cx: &mut Context<Self>) {
@@ -371,14 +386,27 @@ impl Workbench {
         let Some((_, path, lang, pos)) = self.active_doc_lsp_target() else {
             return;
         };
-        let Some(client) = self.lsp_clients.get(&lang).cloned() else {
-            self.status_message = Some(format!("No language server for {}", lang.name()));
-            return;
-        };
         let Some(idx) = self.active else { return };
         let line_text = self.docs[idx].doc.line(pos.line).into_owned();
         let character = utf16_col(&line_text, pos.col);
         self.completion = None;
+        let client = self.lsp_clients.get(&lang).cloned();
+        let ext_sent = self.send_ext_language_request(
+            "completion",
+            &path,
+            lang.lsp_id().unwrap_or("plaintext"),
+            pos.line as u32,
+            character,
+            None,
+            json!({ "triggerKind": 0 }),
+            LspRequestTag::Completion { path: path.clone(), pos },
+        );
+        let Some(client) = client else {
+            if !ext_sent {
+                self.status_message = Some(format!("No language server for {}", lang.name()));
+            }
+            return;
+        };
         client.request(
             "textDocument/completion",
             json!({
@@ -394,21 +422,35 @@ impl Workbench {
         let Some((_, path, lang, pos)) = self.active_doc_lsp_target() else {
             return;
         };
-        let Some(client) = self.lsp_clients.get(&lang).cloned() else {
-            self.status_message = Some(format!("No language server for {}", lang.name()));
-            return;
-        };
         let Some(idx) = self.active else { return };
         let line_text = self.docs[idx].doc.line(pos.line).into_owned();
         let character = utf16_col(&line_text, pos.col);
-        client.request(
-            "textDocument/hover",
-            json!({
-                "textDocument": { "uri": uri_from_path(&path) },
-                "position": { "line": pos.line, "character": character },
-            }),
-            LspRequestTag::Hover { path, pos },
-        );
+        if let Some(client) = self.lsp_clients.get(&lang).cloned() {
+            client.request(
+                "textDocument/hover",
+                json!({
+                    "textDocument": { "uri": uri_from_path(&path) },
+                    "position": { "line": pos.line, "character": character },
+                }),
+                LspRequestTag::Hover { path, pos },
+            );
+            return;
+        }
+        if !self.send_ext_language_request(
+            "hover",
+            &path,
+            lang.lsp_id().unwrap_or("plaintext"),
+            pos.line as u32,
+            character,
+            None,
+            json!({}),
+            LspRequestTag::Hover {
+                path: path.clone(),
+                pos,
+            },
+        ) {
+            self.status_message = Some(format!("No language server for {}", lang.name()));
+        }
     }
 
     pub(super) fn lsp_request_formatting_for(&mut self, idx: usize, path: PathBuf, save_after: bool) {
@@ -416,6 +458,22 @@ impl Workbench {
             return;
         };
         let Some(client) = self.lsp_clients.get(&open.doc.language).cloned() else {
+            let lang = open.doc.language;
+            if self.send_ext_language_request(
+                "formatting",
+                &path,
+                lang.lsp_id().unwrap_or("plaintext"),
+                0,
+                0,
+                None,
+                json!({ "options": { "tabSize": 4, "insertSpaces": true } }),
+                LspRequestTag::Formatting {
+                    path: path.clone(),
+                    save_after,
+                },
+            ) {
+                return;
+            }
             if save_after {
                 self.formatting_before_save = true;
                 self.save_doc(idx);
@@ -438,15 +496,28 @@ impl Workbench {
         let Some((_, path, lang, _)) = self.active_doc_lsp_target() else {
             return;
         };
-        let Some(client) = self.lsp_clients.get(&lang).cloned() else {
-            self.status_message = Some(format!("No language server for {}", lang.name()));
+        if let Some(client) = self.lsp_clients.get(&lang).cloned() {
+            client.request(
+                "textDocument/documentSymbol",
+                json!({ "textDocument": { "uri": uri_from_path(&path) } }),
+                LspRequestTag::DocumentSymbol { path },
+            );
             return;
-        };
-        client.request(
-            "textDocument/documentSymbol",
-            json!({ "textDocument": { "uri": uri_from_path(&path) } }),
-            LspRequestTag::DocumentSymbol { path },
-        );
+        }
+        if !self.send_ext_language_request(
+            "documentSymbol",
+            &path,
+            lang.lsp_id().unwrap_or("plaintext"),
+            0,
+            0,
+            None,
+            json!({}),
+            LspRequestTag::DocumentSymbol {
+                path: path.clone(),
+            },
+        ) {
+            self.status_message = Some(format!("No language server for {}", lang.name()));
+        }
     }
 
     pub(super) fn lsp_format_document(&mut self, cx: &mut Context<Self>) {
@@ -454,22 +525,36 @@ impl Workbench {
         let Some((idx, path, lang, _)) = self.active_doc_lsp_target() else {
             return;
         };
-        let Some(client) = self.lsp_clients.get(&lang).cloned() else {
-            self.status_message = Some(format!("No language server for {}", lang.name()));
+        if let Some(client) = self.lsp_clients.get(&lang).cloned() {
+            client.request(
+                "textDocument/formatting",
+                json!({
+                    "textDocument": { "uri": uri_from_path(&path) },
+                    "options": { "tabSize": 4, "insertSpaces": true },
+                }),
+                LspRequestTag::Formatting {
+                    path,
+                    save_after: false,
+                },
+            );
             return;
-        };
-        client.request(
-            "textDocument/formatting",
-            json!({
-                "textDocument": { "uri": uri_from_path(&path) },
-                "options": { "tabSize": 4, "insertSpaces": true },
-            }),
+        }
+        let _ = idx;
+        if !self.send_ext_language_request(
+            "formatting",
+            &path,
+            lang.lsp_id().unwrap_or("plaintext"),
+            0,
+            0,
+            None,
+            json!({ "options": { "tabSize": 4, "insertSpaces": true } }),
             LspRequestTag::Formatting {
-                path,
+                path: path.clone(),
                 save_after: false,
             },
-        );
-        let _ = idx;
+        ) {
+            self.status_message = Some(format!("No language server for {}", lang.name()));
+        }
     }
 
     fn active_path_matches(&self, path: &Path) -> bool {
@@ -512,7 +597,7 @@ impl Workbench {
         let Some((path, lang, pos)) = self.active_lsp_target() else {
             return;
         };
-        if !self.lsp_clients.contains_key(&lang) {
+        if !self.lsp_clients.contains_key(&lang) && !self.exthost_ready {
             self.status_message = Some(format!("No language server for {}", lang.name()));
             return;
         }
@@ -533,23 +618,38 @@ impl Workbench {
             self.status_message = Some("Rename cancelled".into());
             return;
         }
-        let Some(client) = self.lsp_clients.get(&lang).cloned() else {
-            self.status_message = Some(format!("No language server for {}", lang.name()));
+        if let Some(client) = self.lsp_clients.get(&lang).cloned() {
+            client.request(
+                "textDocument/rename",
+                json!({
+                    "textDocument": { "uri": uri_from_path(&path) },
+                    "position": { "line": pos.line, "character": pos.character },
+                    "newName": new_name,
+                }),
+                LspRequestTag::Rename {
+                    path,
+                    pos,
+                    new_name: new_name.to_string(),
+                },
+            );
             return;
-        };
-        client.request(
-            "textDocument/rename",
-            json!({
-                "textDocument": { "uri": uri_from_path(&path) },
-                "position": { "line": pos.line, "character": pos.character },
-                "newName": new_name,
-            }),
+        }
+        if !self.send_ext_language_request(
+            "rename",
+            &path,
+            lang.lsp_id().unwrap_or("plaintext"),
+            pos.line,
+            pos.character,
+            None,
+            json!({ "newName": new_name }),
             LspRequestTag::Rename {
-                path,
+                path: path.clone(),
                 pos,
                 new_name: new_name.to_string(),
             },
-        );
+        ) {
+            self.status_message = Some(format!("No language server for {}", lang.name()));
+        }
     }
 
     pub(super) fn lsp_find_references(&mut self, cx: &mut Context<Self>) {
@@ -560,26 +660,40 @@ impl Workbench {
         let Some((path, lang, pos)) = self.active_lsp_target() else {
             return;
         };
-        let Some(client) = self.lsp_clients.get(&lang).cloned() else {
-            self.status_message = Some(format!("No language server for {}", lang.name()));
-            return;
-        };
         let Some(open) = self.active_doc() else {
             return;
         };
         let lsp_pos = Self::resolved_lsp_position(open, pos);
-        client.request(
-            "textDocument/references",
-            json!({
-                "textDocument": { "uri": uri_from_path(&path) },
-                "position": { "line": lsp_pos.line, "character": lsp_pos.character },
-                "context": { "includeDeclaration": true },
-            }),
+        if let Some(client) = self.lsp_clients.get(&lang).cloned() {
+            client.request(
+                "textDocument/references",
+                json!({
+                    "textDocument": { "uri": uri_from_path(&path) },
+                    "position": { "line": lsp_pos.line, "character": lsp_pos.character },
+                    "context": { "includeDeclaration": true },
+                }),
+                LspRequestTag::References {
+                    path,
+                    pos: lsp_pos,
+                },
+            );
+            return;
+        }
+        if !self.send_ext_language_request(
+            "references",
+            &path,
+            lang.lsp_id().unwrap_or("plaintext"),
+            lsp_pos.line,
+            lsp_pos.character,
+            None,
+            json!({ "includeDeclaration": true }),
             LspRequestTag::References {
-                path,
+                path: path.clone(),
                 pos: lsp_pos,
             },
-        );
+        ) {
+            self.status_message = Some(format!("No language server for {}", lang.name()));
+        }
     }
 
     pub(super) fn lsp_code_actions(&mut self, cx: &mut Context<Self>) {
@@ -588,10 +702,6 @@ impl Workbench {
             return;
         }
         let Some((path, lang, cursor)) = self.active_lsp_target() else {
-            return;
-        };
-        let Some(client) = self.lsp_clients.get(&lang).cloned() else {
-            self.status_message = Some(format!("No language server for {}", lang.name()));
             return;
         };
         let Some(open) = self.active_doc() else {
@@ -608,21 +718,42 @@ impl Workbench {
             })
             .map(|d| d.to_lsp_json())
             .collect();
-        client.request(
-            "textDocument/codeAction",
-            json!({
-                "textDocument": { "uri": uri_from_path(&path) },
-                "range": {
-                    "start": { "line": start_lsp.line, "character": start_lsp.character },
-                    "end": { "line": end_lsp.line, "character": end_lsp.character },
+        if let Some(client) = self.lsp_clients.get(&lang).cloned() {
+            client.request(
+                "textDocument/codeAction",
+                json!({
+                    "textDocument": { "uri": uri_from_path(&path) },
+                    "range": {
+                        "start": { "line": start_lsp.line, "character": start_lsp.character },
+                        "end": { "line": end_lsp.line, "character": end_lsp.character },
+                    },
+                    "context": { "diagnostics": diagnostics },
+                }),
+                LspRequestTag::CodeAction {
+                    path,
+                    pos: start_lsp,
                 },
-                "context": { "diagnostics": diagnostics },
+            );
+            return;
+        }
+        if !self.send_ext_language_request(
+            "codeAction",
+            &path,
+            lang.lsp_id().unwrap_or("plaintext"),
+            start_lsp.line,
+            start_lsp.character,
+            Some((end_lsp.line, end_lsp.character)),
+            json!({
+                "diagnostics": diagnostics,
+                "triggerKind": 1,
             }),
             LspRequestTag::CodeAction {
-                path,
+                path: path.clone(),
                 pos: start_lsp,
             },
-        );
+        ) {
+            self.status_message = Some(format!("No language server for {}", lang.name()));
+        }
     }
 
     pub(super) fn send_lsp_command(
@@ -664,7 +795,18 @@ impl Workbench {
         let mut command_name = None;
         if let Some((command, arguments)) = action.command.clone() {
             command_name = Some(command.clone());
-            command_sent = self.send_lsp_command(command, arguments);
+            let is_extension_command = self
+                .ext_commands
+                .iter()
+                .any(|contrib| contrib.command == command);
+            let language = self.active_doc().map(|open| open.doc.language);
+            let has_lsp_client = language.is_some_and(|lang| self.lsp_clients.contains_key(&lang));
+            if is_extension_command || (!has_lsp_client && self.exthost_ready) {
+                self.run_extension_command_with_args(&command, arguments, cx);
+                command_sent = true;
+            } else {
+                command_sent = self.send_lsp_command(command, arguments);
+            }
         }
         if let Some(status) = edit_status {
             self.status_message = Some(status);
@@ -735,7 +877,11 @@ impl Workbench {
         stats
     }
 
-    fn on_lsp_response(&mut self, tag: LspRequestTag, result: Result<serde_json::Value, String>) {
+    pub(super) fn on_lsp_response(
+        &mut self,
+        tag: LspRequestTag,
+        result: Result<serde_json::Value, String>,
+    ) {
         match tag {
             LspRequestTag::Completion { path, pos } => {
                 let Ok(value) = result else {
@@ -751,8 +897,33 @@ impl Workbench {
                 if !matches_active {
                     return;
                 }
+                let same_popup = self.completion.as_ref().is_some_and(|existing| {
+                    Self::diag_key(&existing.path) == key && existing.pos == pos
+                });
                 if items.is_empty() {
-                    self.status_message = Some("No suggestions".into());
+                    if !same_popup {
+                        self.status_message = Some("No suggestions".into());
+                    }
+                    return;
+                }
+                if same_popup {
+                    if let Some(existing) = self.completion.as_mut() {
+                        for item in items {
+                            let duplicate = existing.items.iter().any(|have| {
+                                have.label == item.label
+                                    && have.detail == item.detail
+                                    && have.insert_text == item.insert_text
+                            });
+                            if !duplicate {
+                                existing.items.push(item);
+                            }
+                        }
+                        if existing.query.is_empty() {
+                            existing.filtered = (0..existing.items.len()).collect();
+                        } else {
+                            Self::refilter_completion(existing);
+                        }
+                    }
                     return;
                 }
                 let Some(idx) = self.active else { return };

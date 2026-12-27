@@ -85,9 +85,13 @@ const state = {
   pendingDebug: new Map(), // requestId -> { kind, resolve, reject, timer }
   treeProviders: new Map(), // viewId -> { provider, token, elements, nextHandle }
   webviews: new Map(), // panelId -> { fireMessage, fireDispose }
+  languageProviders: new Map(), // providerId -> { id, kind, selector, provider, token, extra }
+  nextLanguageProviderId: 1,
   nextWebviewId: 1,
   nextId: 1,
 };
+
+const LANGUAGE_PROVIDER_TIMEOUT_MS = 8000;
 
 const DEBUG_REQUEST_TIMEOUT_MS = 10000;
 
@@ -364,6 +368,402 @@ function handleDisposeWebview(msg) {
 }
 
 // ---------------------------------------------------------------------------
+// Language feature providers
+// ---------------------------------------------------------------------------
+
+function lspPosition(position) {
+  return {
+    line: Math.max(0, Math.trunc(Number(position && position.line) || 0)),
+    character: Math.max(0, Math.trunc(Number(position && position.character) || 0)),
+  };
+}
+
+function lspRange(range) {
+  const source = range || {};
+  return { start: lspPosition(source.start), end: lspPosition(source.end) };
+}
+
+function uriString(uri) {
+  if (!uri) return '';
+  if (typeof uri === 'string') return uri;
+  if (typeof uri.toString === 'function') return uri.toString();
+  if (typeof uri.fsPath === 'string') return `file://${uri.fsPath}`;
+  return String(uri);
+}
+
+function markdownText(value) {
+  if (value === undefined || value === null) return '';
+  if (typeof value === 'string') return value;
+  if (typeof value.value === 'string') {
+    if (value.language && typeof value.language === 'string' && !value.value.includes('```')) {
+      return `\`\`\`${value.language}\n${value.value}\n\`\`\``;
+    }
+    return value.value;
+  }
+  try {
+    return JSON.stringify(value);
+  } catch (_err) {
+    return String(value);
+  }
+}
+
+function normalizeCompletionItem(item) {
+  if (item === undefined || item === null) return null;
+  if (typeof item === 'string') return { label: item, detail: '' };
+  if (typeof item !== 'object') return null;
+  let label = item.label;
+  if (label && typeof label === 'object') label = label.label;
+  label = label === undefined || label === null ? '' : String(label);
+  if (!label) return null;
+  const out = { label, detail: item.detail === undefined || item.detail === null ? '' : String(item.detail) };
+  if (item.kind !== undefined && item.kind !== null) {
+    const kind = Number(item.kind);
+    // vscode.CompletionItemKind is 0-based; LSP/Lucide labels are 1-based.
+    if (Number.isFinite(kind)) out.kind = Math.trunc(kind) + 1;
+  }
+  if (item.documentation !== undefined && item.documentation !== null) {
+    const doc = markdownText(item.documentation);
+    if (doc) out.documentation = doc;
+  }
+  let insertText = item.insertText;
+  if (insertText && typeof insertText === 'object' && typeof insertText.value === 'string') {
+    insertText = insertText.value;
+  }
+  if (typeof insertText === 'string' && insertText.length > 0) out.insertText = insertText;
+  if (typeof item.filterText === 'string' && item.filterText) out.filterText = item.filterText;
+  if (item.textEdit && typeof item.textEdit === 'object') {
+    const te = item.textEdit;
+    const range = te.range || te.insert;
+    if (range && te.newText !== undefined && te.newText !== null) {
+      out.textEdit = { range: lspRange(range), newText: String(te.newText) };
+    }
+  } else if (item.range && typeof insertText === 'string') {
+    out.textEdit = { range: lspRange(item.range), newText: insertText };
+  }
+  return out;
+}
+
+function flattenResults(results) {
+  const out = [];
+  for (const result of results) {
+    if (result === undefined || result === null) continue;
+    if (Array.isArray(result)) {
+      for (const item of result) out.push(item);
+    } else {
+      out.push(result);
+    }
+  }
+  return out;
+}
+
+function normalizeHoverResult(results) {
+  for (const result of results) {
+    if (!result) continue;
+    const raw = result.contents !== undefined ? result.contents : result;
+    let text;
+    if (Array.isArray(raw)) {
+      text = raw.map(markdownText).filter((part) => part && part.trim()).join('\n\n');
+    } else {
+      text = markdownText(raw);
+    }
+    if (text && text.trim()) return { contents: { kind: 'markdown', value: text } };
+  }
+  return { contents: { kind: 'markdown', value: '' } };
+}
+
+function normalizeLocation(value) {
+  if (!value || typeof value !== 'object') return null;
+  const uri = value.uri || value.targetUri;
+  const range = value.range || value.targetSelectionRange || value.targetRange;
+  if (!uri || !range) return null;
+  const uriText = uriString(uri);
+  if (!uriText) return null;
+  return { uri: uriText, range: lspRange(range) };
+}
+
+function normalizeDocumentSymbol(value) {
+  if (!value || typeof value !== 'object') return null;
+  const name = value.name === undefined || value.name === null ? '' : String(value.name);
+  if (!name) return null;
+  const kind = Number(value.kind);
+  // vscode.SymbolKind is 0-based; LSP symbol kinds are 1-based.
+  const out = { name, kind: Number.isFinite(kind) ? Math.trunc(kind) + 1 : 0 };
+  if (value.detail !== undefined && value.detail !== null) out.detail = String(value.detail);
+  if (value.location && value.location.uri && value.location.range) {
+    out.location = {
+      uri: uriString(value.location.uri),
+      range: lspRange(value.location.range),
+    };
+    if (value.containerName !== undefined && value.containerName !== null) {
+      out.containerName = String(value.containerName);
+    }
+    return out;
+  }
+  if (!value.range || !value.selectionRange) return null;
+  out.range = lspRange(value.range);
+  out.selectionRange = lspRange(value.selectionRange);
+  if (Array.isArray(value.children) && value.children.length > 0) {
+    out.children = value.children
+      .map(normalizeDocumentSymbol)
+      .filter((child) => child !== null);
+  }
+  return out;
+}
+
+function normalizeWorkspaceEdit(edit) {
+  if (!edit || typeof edit !== 'object') return undefined;
+  if (typeof edit.entries === 'function') {
+    const changes = {};
+    for (const entry of edit.entries()) {
+      if (!entry || typeof entry !== 'object') continue;
+      const uri = uriString(entry.uri);
+      if (!uri) continue;
+      let range;
+      if (entry.range) range = entry.range;
+      else if (entry.start && entry.end) range = { start: entry.start, end: entry.end };
+      if (!range) continue;
+      if (!changes[uri]) changes[uri] = [];
+      changes[uri].push({
+        range: lspRange(range),
+        newText: String(entry.text !== undefined ? entry.text : entry.newText !== undefined ? entry.newText : ''),
+      });
+    }
+    return { changes };
+  }
+  if (edit.changes || edit.documentChanges) return edit;
+  return undefined;
+}
+
+function normalizeCodeAction(action) {
+  if (!action || typeof action !== 'object') return null;
+  const title = action.title === undefined || action.title === null ? '' : String(action.title);
+  if (!title) return null;
+  const out = { title };
+  if (action.kind !== undefined && action.kind !== null) {
+    out.kind = typeof action.kind === 'object' && action.kind.value !== undefined
+      ? String(action.kind.value)
+      : String(action.kind);
+  }
+  if (action.isPreferred) out.isPreferred = true;
+  if (action.edit) {
+    const edit = normalizeWorkspaceEdit(action.edit);
+    if (edit) out.edit = edit;
+  }
+  if (action.command) {
+    if (typeof action.command === 'string') {
+      out.command = action.command;
+      if (Array.isArray(action.arguments)) out.arguments = action.arguments;
+    } else if (typeof action.command === 'object' && action.command.command) {
+      out.command = {
+        command: String(action.command.command),
+        arguments: Array.isArray(action.command.arguments) ? action.command.arguments : [],
+      };
+    }
+  }
+  if (!out.edit && !out.command) return null;
+  return out;
+}
+
+function normalizeLanguageResult(kind, results) {
+  const flat = flattenResults(results);
+  switch (kind) {
+    case 'completion': {
+      const rawItems = [];
+      let isIncomplete = false;
+      for (const result of results) {
+        if (!result) continue;
+        if (Array.isArray(result)) rawItems.push(...result);
+        else if (result.items && Array.isArray(result.items)) {
+          rawItems.push(...result.items);
+          if (result.isIncomplete) isIncomplete = true;
+        } else rawItems.push(result);
+      }
+      return {
+        items: rawItems.map(normalizeCompletionItem).filter((item) => item !== null),
+        isIncomplete,
+      };
+    }
+    case 'hover':
+      return normalizeHoverResult(results);
+    case 'definition':
+    case 'references':
+      return flat.map(normalizeLocation).filter((item) => item !== null);
+    case 'documentSymbol':
+      return flat.map(normalizeDocumentSymbol).filter((item) => item !== null);
+    case 'formatting':
+    case 'rangeFormatting':
+      return flat
+        .filter((edit) => edit && edit.range && edit.newText !== undefined)
+        .map((edit) => ({ range: lspRange(edit.range), newText: String(edit.newText) }));
+    case 'codeAction':
+      return flat.map(normalizeCodeAction).filter((item) => item !== null);
+    case 'rename':
+      for (const result of results) {
+        const edit = normalizeWorkspaceEdit(result);
+        if (edit) return edit;
+      }
+      return { changes: {} };
+    default:
+      return null;
+  }
+}
+
+function callLanguageProvider(reg, vscode, document, position, range, msg, token) {
+  const provider = reg.provider;
+  switch (reg.kind) {
+    case 'completion':
+      return provider.provideCompletionItem(document, position, token, {
+        triggerKind: typeof msg.triggerKind === 'number' ? msg.triggerKind : 0,
+        triggerCharacter: msg.triggerCharacter,
+      });
+    case 'hover':
+      return provider.provideHover(document, position, token);
+    case 'definition':
+      return provider.provideDefinition(document, position, token);
+    case 'references':
+      return provider.provideReferences(document, position, { includeDeclaration: true }, token);
+    case 'documentSymbol':
+      return provider.provideDocumentSymbols(document, token);
+    case 'formatting': {
+      const options = msg.context && typeof msg.context.options === 'object'
+        ? msg.context.options
+        : { tabSize: 4, insertSpaces: true };
+      return provider.provideDocumentFormattingEdits(document, options, token);
+    }
+    case 'rangeFormatting': {
+      const options = msg.context && typeof msg.context.options === 'object'
+        ? msg.context.options
+        : { tabSize: 4, insertSpaces: true };
+      return provider.provideDocumentRangeFormattingEdits(document, range, options, token);
+    }
+    case 'codeAction': {
+      const context = {
+        diagnostics: Array.isArray(msg.context && msg.context.diagnostics) ? msg.context.diagnostics : [],
+        triggerKind: msg.context && msg.context.triggerKind ? msg.context.triggerKind : 1,
+        only: msg.context && msg.context.only,
+      };
+      return provider.provideCodeActions(document, range, context, token);
+    }
+    case 'rename':
+      return provider.provideRenameEdits(document, position, String(msg.newName || ''), token);
+    default:
+      return undefined;
+  }
+}
+
+function withProviderTimeout(promise, source) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try {
+        if (source && typeof source.cancel === 'function') source.cancel();
+      } catch (_err) {
+        // ignore
+      }
+      resolve(undefined);
+    }, LANGUAGE_PROVIDER_TIMEOUT_MS);
+    if (timer && typeof timer.unref === 'function') timer.unref();
+    Promise.resolve(promise).then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+async function ensureLanguageActivated(languageId) {
+  const activationEvent = `onLanguage:${languageId}`;
+  const candidates = state.extensions.filter(
+    (ext) =>
+      !ext.disabled &&
+      !ext.activated &&
+      !ext.failed &&
+      ext.activationEvents.includes(activationEvent)
+  );
+  for (const ext of candidates) {
+    await activateExtension(ext);
+  }
+}
+
+async function handleLanguageRequest(msg) {
+  const requestId = typeof msg.id === 'number' ? msg.id : 0;
+  const kind = String(msg.kind === undefined || msg.kind === null ? '' : msg.kind);
+  const languageId = String(msg.languageId === undefined || msg.languageId === null ? 'plaintext' : msg.languageId);
+  const sendResponse = (payload) => send({ type: 'languageResponse', requestId, kind, ...payload });
+  try {
+    await ensureLanguageActivated(languageId);
+    const path = String(msg.path === undefined || msg.path === null ? '' : msg.path);
+    const document = await vscode.workspace.openTextDocument(path);
+    if (document && languageId && document.languageId !== languageId) {
+      document.languageId = languageId;
+    }
+    const providers = [];
+    for (const reg of state.languageProviders.values()) {
+      if (reg.kind !== kind) continue;
+      let score = 0;
+      try {
+        score = vscode.languages.match(reg.selector, document);
+      } catch (_err) {
+        score = 0;
+      }
+      if (score > 0) providers.push(reg);
+    }
+    if (providers.length === 0) {
+      sendResponse({ matched: false, ok: true, result: null });
+      return;
+    }
+    const position = new vscode.Position(Math.max(0, Number(msg.line) || 0), Math.max(0, Number(msg.character) || 0));
+    const endLine = typeof msg.endLine === 'number' ? msg.endLine : position.line;
+    const endCharacter = typeof msg.endCharacter === 'number' ? msg.endCharacter : position.character;
+    const range = new vscode.Range(position.line, position.character, endLine, endCharacter);
+    const results = [];
+    const errors = [];
+    for (const reg of providers) {
+      const source = new vscode.CancellationTokenSource();
+      try {
+        const value = await withProviderTimeout(
+          callLanguageProvider(reg, vscode, document, position, range, msg, source.token),
+          source
+        );
+        results.push(value);
+      } catch (err) {
+        errors.push(err && err.message ? err.message : String(err));
+        log(`language provider (${kind}) failed: ${err && err.stack ? err.stack : err}`);
+      } finally {
+        try {
+          source.dispose();
+        } catch (_err) {
+          // ignore
+        }
+      }
+    }
+    if (errors.length > 0 && errors.length === providers.length) {
+      sendResponse({ matched: true, ok: false, error: errors[0] });
+      return;
+    }
+    const normalized = normalizeLanguageResult(kind, results);
+    sendResponse({ matched: true, ok: true, result: normalized });
+  } catch (err) {
+    sendResponse({
+      matched: false,
+      ok: false,
+      error: err && err.message ? err.message : String(err),
+    });
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Bridge installed before the shim/extension code runs
 // ---------------------------------------------------------------------------
 
@@ -525,6 +925,25 @@ const bridge = {
   },
   disposeWebview(panelId) {
     disposeWebviewInternal(String(panelId), true);
+  },
+  registerLanguageProvider(kind, selector, provider, token, extra) {
+    const id = state.nextLanguageProviderId++;
+    state.languageProviders.set(id, {
+      id,
+      kind: String(kind),
+      selector,
+      provider,
+      token,
+      extra: extra && typeof extra === 'object' ? extra : {},
+    });
+    return id;
+  },
+  unregisterLanguageProvider(id, token) {
+    const key = typeof id === 'number' ? id : Number(id);
+    const existing = state.languageProviders.get(key);
+    if (!existing) return;
+    if (token && existing.token && existing.token !== token) return;
+    state.languageProviders.delete(key);
   },
   dispatch: {
     activeEditorChanged() {},
@@ -1225,6 +1644,9 @@ function handleLine(line) {
         break;
       case 'disposeWebview':
         handleDisposeWebview(msg);
+        break;
+      case 'languageRequest':
+        handleLanguageRequest(msg);
         break;
       case 'shutdown':
         shutdown(0);

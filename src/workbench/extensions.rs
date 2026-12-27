@@ -64,6 +64,7 @@ impl Workbench {
         self.active_webview = None;
         self.ext_open_docs.clear();
         self.ext_active = None;
+        self.ext_lang_pending.clear();
         self.debug.exthost_session_sent = None;
         self.debug.exthost_breakpoints_sent = None;
         self.extension_color_themes.clear();
@@ -103,6 +104,7 @@ impl Workbench {
         self.active_webview = None;
         self.ext_open_docs.clear();
         self.ext_active = None;
+        self.ext_lang_pending.clear();
         self.debug.exthost_session_sent = None;
         self.debug.exthost_breakpoints_sent = None;
         self.extension_color_themes.clear();
@@ -488,6 +490,35 @@ impl Workbench {
                     self.focus = FocusArea::Editor;
                 }
             }
+            ExtHostEvent::LanguageResponse {
+                request_id,
+                kind,
+                matched,
+                ok,
+                result,
+                error,
+            } => {
+                let Some(tag) = self.ext_lang_pending.remove(&request_id) else {
+                    return;
+                };
+                let response = if !ok {
+                    Err(error.unwrap_or_else(|| format!("extension {kind} request failed")))
+                } else if matched {
+                    Ok(result)
+                } else {
+                    // No extension provider matched the document selector:
+                    // feed an empty result through the shared response path so
+                    // status messages and format-on-save behave consistently.
+                    Ok(match kind.as_str() {
+                        "completion" => serde_json::json!({ "items": [], "isIncomplete": false }),
+                        "rename" => serde_json::json!({ "changes": {} }),
+                        "definition" | "references" | "documentSymbol" | "formatting"
+                        | "rangeFormatting" | "codeAction" => serde_json::json!([]),
+                        _ => Value::Null,
+                    })
+                };
+                self.on_lsp_response(tag, response);
+            }
             ExtHostEvent::OpenDocument { path } => {
                 let root = self.workspace.root.clone();
                 let target = if path.is_absolute() {
@@ -591,6 +622,7 @@ impl Workbench {
                 self.active_webview = None;
                 self.ext_open_docs.clear();
                 self.ext_active = None;
+                self.ext_lang_pending.clear();
                 self.debug.exthost_session_sent = None;
                 self.debug.exthost_breakpoints_sent = None;
                 self.extension_color_themes.clear();
@@ -1088,6 +1120,45 @@ impl Workbench {
         }
         if let Some(host) = &self.exthost {
             host.did_save(path.to_path_buf());
+        }
+    }
+
+    /// Ask extension language providers for `kind` and remember `tag` so the
+    /// response flows through the shared LSP response handlers.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn send_ext_language_request(
+        &mut self,
+        kind: &str,
+        path: &Path,
+        language_id: &str,
+        line: u32,
+        character: u32,
+        end: Option<(u32, u32)>,
+        context: Value,
+        tag: crate::services::lsp::LspRequestTag,
+    ) -> bool {
+        if !self.exthost_ready {
+            return false;
+        }
+        let Some(host) = self.exthost.clone() else {
+            return false;
+        };
+        self.ext_request_counter += 1;
+        let request_id = self.ext_request_counter;
+        if host.request_language(
+            request_id,
+            kind,
+            path.to_path_buf(),
+            language_id,
+            line,
+            character,
+            end,
+            context,
+        ) {
+            self.ext_lang_pending.insert(request_id, tag);
+            true
+        } else {
+            false
         }
     }
 

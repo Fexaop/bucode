@@ -82,6 +82,10 @@ function standaloneBridge() {
       return true;
     },
     unregisterTreeDataProvider() {},
+    registerLanguageProvider() {
+      return 0;
+    },
+    unregisterLanguageProvider() {},
     createWebviewPanel() {
       return 'webview-0';
     },
@@ -522,32 +526,32 @@ class Hover {
 }
 
 const SymbolKind = {
-  File: 1,
-  Module: 2,
-  Namespace: 3,
-  Package: 4,
-  Class: 5,
-  Method: 6,
-  Property: 7,
-  Field: 8,
-  Constructor: 9,
-  Enum: 10,
-  Interface: 11,
-  Function: 12,
-  Variable: 13,
-  Constant: 14,
-  String: 15,
-  Number: 16,
-  Boolean: 17,
-  Array: 18,
-  Object: 19,
-  Key: 20,
-  Null: 21,
-  EnumMember: 22,
-  Struct: 23,
-  Event: 24,
-  Operator: 25,
-  TypeParameter: 26,
+  File: 0,
+  Module: 1,
+  Namespace: 2,
+  Package: 3,
+  Class: 4,
+  Method: 5,
+  Property: 6,
+  Field: 7,
+  Constructor: 8,
+  Enum: 9,
+  Interface: 10,
+  Function: 11,
+  Variable: 12,
+  Constant: 13,
+  String: 14,
+  Number: 15,
+  Boolean: 16,
+  Array: 17,
+  Object: 18,
+  Key: 19,
+  Null: 20,
+  EnumMember: 21,
+  Struct: 22,
+  Event: 23,
+  Operator: 24,
+  TypeParameter: 25,
 };
 
 const SymbolTag = { Deprecated: 1 };
@@ -1214,6 +1218,7 @@ const onDidChangeExtensionsEmitter = new EventEmitter();
 const onDidStartDebugSessionEmitter = new EventEmitter();
 const onDidTerminateDebugSessionEmitter = new EventEmitter();
 const onDidChangeBreakpointsEmitter = new EventEmitter();
+const onDidChangeDiagnosticsEmitter = new EventEmitter();
 
 let activeDebugSession = undefined;
 const debugBreakpoints = new Map(); // stable id -> Breakpoint
@@ -1888,6 +1893,64 @@ function languageIdForPath(path) {
   return LANGUAGE_BY_EXT[ext] || 'plaintext';
 }
 
+function normalizeGlob(pattern) {
+  return String(pattern || '').replace(/\\/g, '/').replace(/^\.?\//, '');
+}
+
+function selectorPatternMatches(pattern, document) {
+  if (pattern === undefined || pattern === null) return true;
+  const fileName = String(document.fileName || '').replace(/\\/g, '/');
+  if (typeof pattern === 'string') {
+    const re = globToRegExp(pattern);
+    return re.test(fileName) || re.test(nodePath.basename(fileName));
+  }
+  if (typeof pattern === 'object') {
+    const rawBase = pattern.base || pattern.baseUri;
+    const base = pathOfUriOrPath(rawBase);
+    const pat = pattern.pattern === undefined ? '**/*' : String(pattern.pattern);
+    const re = globToRegExp(pat);
+    if (base) {
+      const normalizedBase = normalizeGlob(base).replace(/\/+$/, '');
+      if (fileName === normalizedBase) return re.test('');
+      if (!fileName.startsWith(`${normalizedBase}/`)) return false;
+      const rel = fileName.slice(normalizedBase.length + 1);
+      return re.test(rel);
+    }
+    return re.test(fileName);
+  }
+  return false;
+}
+
+function selectorMatches(selector, document) {
+  if (!selector || !document) return false;
+  if (Array.isArray(selector)) return selector.some((item) => selectorMatches(item, document));
+  if (typeof selector === 'string') {
+    return selector === '*' || selector === document.languageId;
+  }
+  if (typeof selector === 'object') {
+    if (selector.not && selectorMatches(selector.not, document)) return false;
+    if (
+      selector.language !== undefined &&
+      selector.language !== '*' &&
+      selector.language !== document.languageId
+    ) {
+      return false;
+    }
+    if (
+      selector.scheme !== undefined &&
+      selector.scheme !== '*' &&
+      selector.scheme !== document.uri.scheme
+    ) {
+      return false;
+    }
+    if (selector.pattern !== undefined && !selectorPatternMatches(selector.pattern, document)) {
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+
 function globToRegExp(pattern) {
   let text = String(pattern || '**/*').replace(/\\/g, '/').replace(/^\.?\//, '');
   let out = '^';
@@ -2510,6 +2573,11 @@ function emitDiagnostics(uri, diagnostics) {
     };
   });
   bridge.send({ type: 'diagnostics', path, diagnostics: list });
+  try {
+    onDidChangeDiagnosticsEmitter.fire({ uris: [asUriOrParse(path)] });
+  } catch (_err) {
+    // Listener failures must not break diagnostic publishing.
+  }
 }
 
 function diagnosticCollection(name) {
@@ -2571,21 +2639,46 @@ function diagnosticCollection(name) {
   };
 }
 
+function registerLanguageProvider(kind, selector, provider, extra) {
+  if (!provider || typeof provider !== 'object') {
+    throw new Error(`register ${kind} provider requires a provider object`);
+  }
+  const token = {};
+  const id = bridge.registerLanguageProvider(kind, selector, provider, token, extra);
+  return new Disposable(() => {
+    bridge.unregisterLanguageProvider(id, token);
+  });
+}
+
 const languages = {
-  registerCompletionItemProvider: () => noopDisposable(),
-  registerHoverProvider: () => noopDisposable(),
-  registerDefinitionProvider: () => noopDisposable(),
-  registerDeclarationProvider: () => noopDisposable(),
-  registerTypeDefinitionProvider: () => noopDisposable(),
-  registerImplementationProvider: () => noopDisposable(),
-  registerReferenceProvider: () => noopDisposable(),
-  registerDocumentSymbolProvider: () => noopDisposable(),
-  registerWorkspaceSymbolProvider: () => noopDisposable(),
-  registerDocumentHighlightProvider: () => noopDisposable(),
-  registerCodeActionsProvider: () => noopDisposable(),
+  registerCompletionItemProvider: (selector, provider, ...triggerCharacters) =>
+    registerLanguageProvider('completion', selector, provider, { triggerCharacters }),
+  registerHoverProvider: (selector, provider) => registerLanguageProvider('hover', selector, provider),
+  registerDefinitionProvider: (selector, provider) =>
+    registerLanguageProvider('definition', selector, provider),
+  registerDeclarationProvider: (selector, provider) =>
+    registerLanguageProvider('definition', selector, provider),
+  registerTypeDefinitionProvider: (selector, provider) =>
+    registerLanguageProvider('definition', selector, provider),
+  registerImplementationProvider: (selector, provider) =>
+    registerLanguageProvider('definition', selector, provider),
+  registerReferenceProvider: (selector, provider) =>
+    registerLanguageProvider('references', selector, provider),
+  registerDocumentSymbolProvider: (selector, provider) =>
+    registerLanguageProvider('documentSymbol', selector, provider),
+  registerWorkspaceSymbolProvider: (selector, provider) =>
+    registerLanguageProvider('workspaceSymbol', selector, provider),
+  registerDocumentHighlightProvider: (selector, provider) =>
+    registerLanguageProvider('documentHighlight', selector, provider),
+  registerCodeActionsProvider: (selector, provider) =>
+    registerLanguageProvider('codeAction', selector, provider),
   registerCodeLensProvider: () => noopDisposable(),
-  registerDocumentFormattingEditProvider: () => noopDisposable(),
-  registerDocumentRangeFormattingEditProvider: () => noopDisposable(),
+  registerDocumentFormattingEditProvider: (selector, provider) =>
+    registerLanguageProvider('formatting', selector, provider),
+  registerDocumentRangeFormattingEditProvider: (selector, provider) =>
+    registerLanguageProvider('rangeFormatting', selector, provider),
+  registerRenameProvider: (selector, provider) =>
+    registerLanguageProvider('rename', selector, provider),
   registerOnTypeFormattingEditProvider: () => noopDisposable(),
   registerDocumentLinkProvider: () => noopDisposable(),
   registerSelectionRangeProvider: () => noopDisposable(),
@@ -2601,13 +2694,14 @@ const languages = {
     if (document) document.languageId = languageId;
     return Promise.resolve(document);
   },
-  match(_selector, _document) {
-    return 100;
+  match(selector, document) {
+    if (selectorMatches(selector, document)) return 10;
+    return 0;
   },
   getLanguages() {
     return Promise.resolve(Array.from(new Set(Object.values(LANGUAGE_BY_EXT))));
   },
-  onDidChangeDiagnostics: new EventEmitter().event,
+  onDidChangeDiagnostics: onDidChangeDiagnosticsEmitter.event,
 };
 
 function extensionFromMetadata(meta) {

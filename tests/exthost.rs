@@ -167,6 +167,29 @@ fn command_exists(commands: &[CommandContribution], id: &str) -> Option<CommandC
     commands.iter().find(|c| c.command == id).cloned()
 }
 
+fn wait_language_response(
+    h: &mut HostHarness,
+    id: i64,
+    timeout: Duration,
+) -> (String, bool, bool, Value, Option<String>) {
+    let event = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::LanguageResponse { request_id, .. } if *request_id == id)
+        })
+        .unwrap_or_else(|| panic!("timed out waiting for language response {id}"));
+    match event {
+        ExtHostEvent::LanguageResponse {
+            kind,
+            matched,
+            ok,
+            result,
+            error,
+            ..
+        } => (kind, matched, ok, result, error),
+        other => unreachable!("unexpected event: {other:?}"),
+    }
+}
+
 fn process_gone(pid: u32) -> bool {
     let stat = Path::new("/proc").join(pid.to_string());
     if !stat.exists() {
@@ -1508,11 +1531,393 @@ exports.activate = function () {
         ExtHostEvent::Message { text, .. } => {
             assert_eq!(
                 text,
-                "1.90.0|1|true|1|x$1|5|quickfix.test|true|zap|charts.red|**/*.rs|sample.run|FileNotFound|2|function|object"
+                "1.90.0|1|true|1|x$1|4|quickfix.test|true|zap|charts.red|**/*.rs|sample.run|FileNotFound|2|function|object"
             );
         }
         _ => unreachable!(),
     }
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn language_providers_are_bridged_and_normalized() {
+    let root = temp_root("language-providers");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+
+    let source = r#"
+const vscode = require('vscode');
+
+exports.activate = function () {
+  const selector = { language: 'langtest', scheme: 'file' };
+
+  vscode.languages.registerCompletionItemProvider(selector, {
+    provideCompletionItem(document, position, token, context) {
+      const item = new vscode.CompletionItem('hello', vscode.CompletionItemKind.Function);
+      item.detail = 'greeting';
+      item.documentation = new vscode.MarkdownString('**doc**');
+      item.insertText = 'hello()';
+      return new vscode.CompletionList([item], true);
+    }
+  }, '.');
+
+  vscode.languages.registerHoverProvider(selector, {
+    provideHover(document, position) {
+      return new vscode.Hover(new vscode.MarkdownString('**hover**'));
+    }
+  });
+
+  vscode.languages.registerDefinitionProvider(selector, {
+    provideDefinition(document, position) {
+      return new vscode.Location(vscode.Uri.file('/tmp/def.rs'), new vscode.Range(1, 2, 1, 5));
+    }
+  });
+
+  vscode.languages.registerReferenceProvider(selector, {
+    provideReferences(document, position, context) {
+      return [
+        new vscode.Location(vscode.Uri.file('/tmp/a.rs'), new vscode.Range(0, 0, 0, 1)),
+        new vscode.Location(vscode.Uri.file('/tmp/b.rs'), new vscode.Position(3, 4)),
+      ];
+    }
+  });
+
+  vscode.languages.registerDocumentSymbolProvider(selector, {
+    provideDocumentSymbols(document) {
+      return [new vscode.DocumentSymbol(
+        'Thing',
+        'struct',
+        vscode.SymbolKind.Struct,
+        new vscode.Range(0, 0, 2, 0),
+        new vscode.Range(0, 4, 0, 9)
+      )];
+    }
+  });
+
+  vscode.languages.registerDocumentFormattingEditProvider(selector, {
+    provideDocumentFormattingEdits(document, options) {
+      return [vscode.TextEdit.replace(new vscode.Range(0, 0, 0, 3), 'formatted:' + options.tabSize)];
+    }
+  });
+
+  vscode.languages.registerDocumentRangeFormattingEditProvider(selector, {
+    provideDocumentRangeFormattingEdits(document, range, options) {
+      return [vscode.TextEdit.replace(range, 'R')];
+    }
+  });
+
+  vscode.languages.registerCodeActionsProvider(selector, {
+    provideCodeActions(document, range, context) {
+      const action = new vscode.CodeAction('Fix thing', vscode.CodeActionKind.QuickFix);
+      action.isPreferred = true;
+      const edit = new vscode.WorkspaceEdit();
+      edit.replace(vscode.Uri.file(document.fileName), new vscode.Range(0, 0, 0, 1), 'F');
+      action.edit = edit;
+      const cmd = new vscode.CodeAction('Run command');
+      cmd.command = new vscode.Command('Run', 'sample.run', 3);
+      return [action, cmd];
+    }
+  });
+
+  vscode.languages.registerRenameProvider(selector, {
+    provideRenameEdits(document, position, newName) {
+      const edit = new vscode.WorkspaceEdit();
+      edit.replace(
+        vscode.Uri.file(document.fileName),
+        new vscode.Range(position.line, position.character, position.line, position.character + 1),
+        newName
+      );
+      return edit;
+    }
+  });
+
+  // Selectors that do not match the test document must be ignored.
+  vscode.languages.registerHoverProvider('mismatch', {
+    provideHover() {
+      return new vscode.Hover('wrong');
+    }
+  });
+  vscode.languages.registerDocumentSymbolProvider({ language: 'other' }, {
+    provideDocumentSymbols() {
+      return [];
+    }
+  });
+  return {};
+};
+"#;
+
+    write_extension(
+        &extensions_dir,
+        "languages",
+        &json!({
+            "name": "languages-ext",
+            "version": "0.1.0",
+            "main": "index.js",
+            "activationEvents": ["onStartupFinished"]
+        }),
+        "index.js",
+        source,
+    );
+
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace.clone()),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    h.wait_ready(timeout);
+
+    let doc_path = workspace.join("doc.langtest");
+    let doc_uri = format!("file://{}", doc_path.display());
+    assert!(h
+        .host
+        .did_open(&doc_path, "langtest", "hello world\nsecond line\n", 1));
+    let other_path = workspace.join("other.other");
+    assert!(h.host.did_open(&other_path, "other", "x", 1));
+
+    // Completion: CompletionList is unwrapped, kind converted to 1-based LSP.
+    assert!(h.host.request_language(
+        1,
+        "completion",
+        &doc_path,
+        "langtest",
+        0,
+        2,
+        None,
+        json!({ "triggerKind": 1, "triggerCharacter": "." }),
+    ));
+    let (kind, matched, ok, result, error) = wait_language_response(&mut h, 1, timeout);
+    assert_eq!(kind, "completion");
+    assert!(matched, "completion provider should match");
+    assert!(ok, "completion failed: {error:?}");
+    assert_eq!(result["isIncomplete"], json!(true));
+    let items = result["items"].as_array().expect("completion items array");
+    assert_eq!(items.len(), 1, "items: {items:?}");
+    assert_eq!(items[0]["label"], json!("hello"));
+    assert_eq!(items[0]["kind"], json!(3)); // CompletionItemKind.Function = 2 -> LSP 3
+    assert_eq!(items[0]["detail"], json!("greeting"));
+    assert_eq!(items[0]["documentation"], json!("**doc**"));
+    assert_eq!(items[0]["insertText"], json!("hello()"));
+
+    // Hover.
+    assert!(h
+        .host
+        .request_language(2, "hover", &doc_path, "langtest", 0, 1, None, json!({})));
+    let (kind, matched, ok, result, error) = wait_language_response(&mut h, 2, timeout);
+    assert_eq!(kind, "hover");
+    assert!(matched);
+    assert!(ok, "hover failed: {error:?}");
+    assert_eq!(result["contents"]["kind"], json!("markdown"));
+    assert_eq!(result["contents"]["value"], json!("**hover**"));
+
+    // Definition.
+    assert!(h
+        .host
+        .request_language(3, "definition", &doc_path, "langtest", 0, 1, None, json!({})));
+    let (_, matched, ok, result, error) = wait_language_response(&mut h, 3, timeout);
+    assert!(matched);
+    assert!(ok, "definition failed: {error:?}");
+    assert_eq!(
+        result,
+        json!([{
+            "uri": "file:///tmp/def.rs",
+            "range": {
+                "start": { "line": 1, "character": 2 },
+                "end": { "line": 1, "character": 5 }
+            }
+        }])
+    );
+
+    // References, including a zero-width range from a bare Position.
+    assert!(h
+        .host
+        .request_language(4, "references", &doc_path, "langtest", 0, 1, None, json!({})));
+    let (_, matched, ok, result, error) = wait_language_response(&mut h, 4, timeout);
+    assert!(matched);
+    assert!(ok, "references failed: {error:?}");
+    let refs = result.as_array().expect("references array");
+    assert_eq!(refs.len(), 2);
+    assert_eq!(refs[0]["uri"], json!("file:///tmp/a.rs"));
+    assert_eq!(refs[1]["uri"], json!("file:///tmp/b.rs"));
+    assert_eq!(
+        refs[1]["range"],
+        json!({
+            "start": { "line": 3, "character": 4 },
+            "end": { "line": 3, "character": 4 }
+        })
+    );
+
+    // Document symbols: SymbolKind.Struct is 22 in VS Code, 23 in LSP.
+    assert!(h.host.request_language(
+        5,
+        "documentSymbol",
+        &doc_path,
+        "langtest",
+        0,
+        0,
+        None,
+        json!({}),
+    ));
+    let (_, matched, ok, result, error) = wait_language_response(&mut h, 5, timeout);
+    assert!(matched);
+    assert!(ok, "documentSymbol failed: {error:?}");
+    assert_eq!(
+        result,
+        json!([{
+            "name": "Thing",
+            "detail": "struct",
+            "kind": 23,
+            "range": {
+                "start": { "line": 0, "character": 0 },
+                "end": { "line": 2, "character": 0 }
+            },
+            "selectionRange": {
+                "start": { "line": 0, "character": 4 },
+                "end": { "line": 0, "character": 9 }
+            }
+        }])
+    );
+
+    // Formatting passes options and returns TextEdit[].
+    assert!(h.host.request_language(
+        6,
+        "formatting",
+        &doc_path,
+        "langtest",
+        0,
+        0,
+        None,
+        json!({ "options": { "tabSize": 2, "insertSpaces": true } }),
+    ));
+    let (_, matched, ok, result, error) = wait_language_response(&mut h, 6, timeout);
+    assert!(matched);
+    assert!(ok, "formatting failed: {error:?}");
+    assert_eq!(
+        result,
+        json!([{
+            "range": {
+                "start": { "line": 0, "character": 0 },
+                "end": { "line": 0, "character": 3 }
+            },
+            "newText": "formatted:2"
+        }])
+    );
+
+    // Range formatting receives the requested end position.
+    assert!(h.host.request_language(
+        7,
+        "rangeFormatting",
+        &doc_path,
+        "langtest",
+        0,
+        1,
+        Some((1, 5)),
+        json!({ "options": { "tabSize": 4, "insertSpaces": true } }),
+    ));
+    let (_, matched, ok, result, error) = wait_language_response(&mut h, 7, timeout);
+    assert!(matched);
+    assert!(ok, "rangeFormatting failed: {error:?}");
+    assert_eq!(
+        result,
+        json!([{
+            "range": {
+                "start": { "line": 0, "character": 1 },
+                "end": { "line": 1, "character": 5 }
+            },
+            "newText": "R"
+        }])
+    );
+
+    // Code actions: one with a workspace edit, one with a command.
+    assert!(h.host.request_language(
+        8,
+        "codeAction",
+        &doc_path,
+        "langtest",
+        0,
+        0,
+        Some((0, 5)),
+        json!({ "diagnostics": [], "triggerKind": 1 }),
+    ));
+    let (_, matched, ok, result, error) = wait_language_response(&mut h, 8, timeout);
+    assert!(matched);
+    assert!(ok, "codeAction failed: {error:?}");
+    let actions = result.as_array().expect("actions array");
+    assert_eq!(actions.len(), 2, "actions: {actions:?}");
+    assert_eq!(actions[0]["title"], json!("Fix thing"));
+    assert_eq!(actions[0]["kind"], json!("quickfix"));
+    assert_eq!(actions[0]["isPreferred"], json!(true));
+    assert_eq!(
+        actions[0]["edit"]["changes"][&doc_uri],
+        json!([{
+            "range": {
+                "start": { "line": 0, "character": 0 },
+                "end": { "line": 0, "character": 1 }
+            },
+            "newText": "F"
+        }])
+    );
+    assert_eq!(actions[1]["title"], json!("Run command"));
+    assert_eq!(
+        actions[1]["command"],
+        json!({ "command": "sample.run", "arguments": [3] })
+    );
+
+    // Rename returns a WorkspaceEdit normalized to LSP `changes`.
+    assert!(h.host.request_language(
+        9,
+        "rename",
+        &doc_path,
+        "langtest",
+        0,
+        1,
+        None,
+        json!({ "newName": "renamed" }),
+    ));
+    let (_, matched, ok, result, error) = wait_language_response(&mut h, 9, timeout);
+    assert!(matched);
+    assert!(ok, "rename failed: {error:?}");
+    assert_eq!(
+        result["changes"][&doc_uri],
+        json!([{
+            "range": {
+                "start": { "line": 0, "character": 1 },
+                "end": { "line": 0, "character": 2 }
+            },
+            "newText": "renamed"
+        }])
+    );
+
+    // No provider matches the other document's language.
+    assert!(h
+        .host
+        .request_language(10, "hover", &other_path, "other", 0, 0, None, json!({})));
+    let (kind, matched, ok, result, _) = wait_language_response(&mut h, 10, timeout);
+    assert_eq!(kind, "hover");
+    assert!(!matched, "hover provider should not match language 'other'");
+    assert!(ok);
+    assert_eq!(result, Value::Null);
+
+    // The documentSymbol provider registered for 'other' does match and
+    // returns an empty list.
+    assert!(h.host.request_language(
+        11,
+        "documentSymbol",
+        &other_path,
+        "other",
+        0,
+        0,
+        None,
+        json!({}),
+    ));
+    let (_, matched, ok, result, _) = wait_language_response(&mut h, 11, timeout);
+    assert!(matched);
+    assert!(ok);
+    assert_eq!(result, json!([]));
+
     assert_eq!(h.shutdown_and_wait(timeout), Some(0));
     let _ = fs::remove_dir_all(&root);
 }

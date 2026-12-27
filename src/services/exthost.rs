@@ -512,6 +512,52 @@ pub enum ExtHostMessage {
         #[serde(rename = "panelId")]
         panel_id: String,
     },
+    /// Ask extension language providers (`vscode.languages.register*Provider`)
+    /// to answer a request for an open document. `kind` selects the provider
+    /// family (completion, hover, definition, documentSymbol, formatting,
+    /// rangeFormatting, codeAction, references, rename).
+    #[serde(rename = "languageRequest")]
+    LanguageRequest {
+        id: i64,
+        kind: String,
+        path: PathBuf,
+        #[serde(rename = "languageId")]
+        language_id: String,
+        line: u32,
+        character: u32,
+        #[serde(
+            default,
+            rename = "endLine",
+            skip_serializing_if = "Option::is_none"
+        )]
+        end_line: Option<u32>,
+        #[serde(
+            default,
+            rename = "endCharacter",
+            skip_serializing_if = "Option::is_none"
+        )]
+        end_character: Option<u32>,
+        #[serde(
+            default,
+            rename = "triggerKind",
+            skip_serializing_if = "Option::is_none"
+        )]
+        trigger_kind: Option<u32>,
+        #[serde(
+            default,
+            rename = "triggerCharacter",
+            skip_serializing_if = "Option::is_none"
+        )]
+        trigger_character: Option<String>,
+        #[serde(
+            default,
+            rename = "newName",
+            skip_serializing_if = "Option::is_none"
+        )]
+        new_name: Option<String>,
+        #[serde(default)]
+        context: Value,
+    },
     #[serde(rename = "shutdown")]
     Shutdown,
 }
@@ -617,6 +663,18 @@ pub enum ExtHostEvent {
     WebviewReveal { panel_id: String },
     /// Extension disposed its panel via `panel.dispose()`.
     WebviewDispose { panel_id: String },
+    /// Reply to a `LanguageRequest`. `result` is normalized to the LSP JSON
+    /// shape the workbench already parses (so LSP and extension providers
+    /// share code). `matched` is false when no registered provider matched the
+    /// document selector.
+    LanguageResponse {
+        request_id: i64,
+        kind: String,
+        matched: bool,
+        ok: bool,
+        result: Value,
+        error: Option<String>,
+    },
     /// The Bun process exited (stdout closed and the child was reaped).
     Exited { code: Option<i32> },
 }
@@ -1007,6 +1065,50 @@ impl ExtensionHost {
     pub fn dispose_webview(&self, panel_id: &str) -> bool {
         self.send(ExtHostMessage::DisposeWebview {
             panel_id: panel_id.to_string(),
+        })
+    }
+
+    /// Ask extension language providers for a document request. Positions are
+    /// 0-based lines and UTF-16 character offsets. The reply arrives as
+    /// [`ExtHostEvent::LanguageResponse`] with the same `id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn request_language(
+        &self,
+        request_id: i64,
+        kind: &str,
+        path: impl Into<PathBuf>,
+        language_id: &str,
+        line: u32,
+        character: u32,
+        end: Option<(u32, u32)>,
+        context: Value,
+    ) -> bool {
+        let (end_line, end_character) = match end {
+            Some((line, character)) => (Some(line), Some(character)),
+            None => (None, None),
+        };
+        let trigger_kind = context.get("triggerKind").and_then(Value::as_u64).map(|v| v as u32);
+        let trigger_character = context
+            .get("triggerCharacter")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let new_name = context
+            .get("newName")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        self.send(ExtHostMessage::LanguageRequest {
+            id: request_id,
+            kind: kind.to_string(),
+            path: path.into(),
+            language_id: language_id.to_string(),
+            line,
+            character,
+            end_line,
+            end_character,
+            trigger_kind,
+            trigger_character,
+            new_name,
+            context,
         })
     }
 
@@ -1442,6 +1544,23 @@ struct RawWebviewPanel {
     panel_id: String,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawLanguageResponse {
+    #[serde(default)]
+    request_id: i64,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    matched: bool,
+    #[serde(default)]
+    ok: bool,
+    #[serde(default)]
+    result: Value,
+    #[serde(default)]
+    error: Option<String>,
+}
+
 fn default_output_channel() -> String {
     "Extension Host".to_string()
 }
@@ -1641,6 +1760,18 @@ fn parse_event(value: Value) -> Result<Option<ExtHostEvent>, String> {
                 .map_err(|e| format!("bad webviewDispose event: {e}"))?;
             ExtHostEvent::WebviewDispose {
                 panel_id: raw.panel_id,
+            }
+        }
+        "languageResponse" => {
+            let raw: RawLanguageResponse = serde_json::from_value(value)
+                .map_err(|e| format!("bad languageResponse event: {e}"))?;
+            ExtHostEvent::LanguageResponse {
+                request_id: raw.request_id,
+                kind: raw.kind,
+                matched: raw.matched,
+                ok: raw.ok,
+                result: raw.result,
+                error: raw.error,
             }
         }
         _ => return Ok(None),

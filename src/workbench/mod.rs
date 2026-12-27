@@ -629,6 +629,7 @@ pub struct Workbench {
     ext_active: Option<PathBuf>,
     ext_request_counter: i64,
     ext_tree_request_counter: i64,
+    pub(super) ext_lang_pending: HashMap<i64, crate::services::lsp::LspRequestTag>,
 
     /// Built-in and extension-contributed themes.
     pub builtin_color_themes: Vec<ColorTheme>,
@@ -759,6 +760,7 @@ impl Workbench {
             ext_active: None,
             ext_request_counter: 0,
             ext_tree_request_counter: 0,
+            ext_lang_pending: HashMap::new(),
             builtin_color_themes: crate::model::theme::builtin_color_themes(),
             extension_color_themes: Vec::new(),
             builtin_icon_themes: crate::model::theme::builtin_icon_themes(),
