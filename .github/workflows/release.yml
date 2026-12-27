@@ -83,7 +83,8 @@ jobs:
         run: ./target/release/bucode --version
       - name: Check Windows binary starts
         if: runner.os == 'Windows'
-        run: .\target\release\bucode.exe --version
+        shell: pwsh
+        run: ./target/release/bucode.exe --version
       - name: Package Linux release
         if: runner.os == 'Linux'
         env:
