@@ -1044,6 +1044,42 @@ function handleDidChange(msg) {
   }
 }
 
+function offsetAtTextPosition(text, position) {
+  const line = Math.max(0, Number(position && position.line) || 0);
+  const character = Math.max(0, Number(position && position.character) || 0);
+  let offset = 0;
+  let current = 0;
+  while (current < line) {
+    const nl = text.indexOf('\n', offset);
+    if (nl === -1) return text.length;
+    offset = nl + 1;
+    current++;
+  }
+  return Math.min(offset + character, text.length);
+}
+
+function handleDidChangeIncremental(msg) {
+  const key = keyFor(msg.path);
+  const existing = state.documents.get(key);
+  if (!existing) return;
+  let text = existing.text;
+  const changes = Array.isArray(msg.changes) ? msg.changes : [];
+  for (const change of changes) {
+    if (!change || !change.start || !change.end) continue;
+    const start = offsetAtTextPosition(text, change.start);
+    const end = offsetAtTextPosition(text, change.end);
+    const insert = change.text === undefined || change.text === null ? '' : String(change.text);
+    if (end >= start) {
+      text = text.slice(0, start) + insert + text.slice(end);
+    }
+  }
+  const doc = putDocument(msg.path, undefined, text, msg.version);
+  bridge.dispatch.documentChanged(snapshotOf(doc));
+  if (state.activeKey === key) {
+    bridge.dispatch.activeEditorChanged(snapshotOf(doc));
+  }
+}
+
 function handleDidSave(msg) {
   const existing = state.documents.get(keyFor(msg.path));
   const doc = existing ? snapshotOf(existing) : { path: msg.path, languageId: 'plaintext', version: 1, text: '' };
@@ -1159,6 +1195,9 @@ function handleLine(line) {
         break;
       case 'didChange':
         handleDidChange(msg);
+        break;
+      case 'didChangeIncremental':
+        handleDidChangeIncremental(msg);
         break;
       case 'didSave':
         handleDidSave(msg);

@@ -271,14 +271,11 @@ impl Workbench {
     }
 
     /// Send accumulated incremental changes for every open document to its
-    /// language server. Non-blocking (channel sends only).
+    /// language server. Non-blocking (channel sends only). Changes stay
+    /// readable until the render loop clears them after extension-host sync.
     pub(super) fn lsp_sync_changes(&mut self) {
         for idx in 0..self.docs.len() {
             if !self.docs[idx].doc.has_changes() {
-                continue;
-            }
-            let changes = self.docs[idx].doc.take_changes();
-            if changes.is_empty() {
                 continue;
             }
             let open = &self.docs[idx];
@@ -289,7 +286,9 @@ impl Workbench {
                 continue;
             };
             let uri = uri_from_path(path);
-            let content_changes: Vec<serde_json::Value> = changes
+            let content_changes: Vec<serde_json::Value> = open
+                .doc
+                .changes()
                 .iter()
                 .map(|ch| {
                     json!({
@@ -301,6 +300,9 @@ impl Workbench {
                     })
                 })
                 .collect();
+            if content_changes.is_empty() {
+                continue;
+            }
             client.notify(
                 "textDocument/didChange",
                 json!({
@@ -308,6 +310,14 @@ impl Workbench {
                     "contentChanges": content_changes,
                 }),
             );
+        }
+    }
+
+    /// Clear the per-document incremental change log after every consumer
+    /// (LSP and extension host) has sent this render's batch.
+    pub(super) fn clear_doc_changes(&mut self) {
+        for open in &mut self.docs {
+            open.doc.clear_changes();
         }
     }
 
@@ -1157,8 +1167,8 @@ impl Workbench {
         let mut popup = div()
             .id("completion-popup")
             .class("completion-popup")
-            .css("left", format!("{x:.1}px"))
-            .css("top", format!("{y:.1}px"))
+            .left(px(x))
+            .top(px(y))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(list);
         if has_doc {
@@ -1203,8 +1213,8 @@ impl Workbench {
         let mut box_el = div()
             .id("hover-popup")
             .class("hover-popup")
-            .css("left", format!("{x:.1}px"))
-            .css("top", format!("{y:.1}px"))
+            .left(px(x))
+            .top(px(y))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         for (text, code) in lines {
             let class = if code { "hover-code" } else { "hover-text" };
@@ -1221,10 +1231,11 @@ impl Workbench {
     // ---- diagnostics helpers ------------------------------------------------
 
     pub fn diagnostics_for(&self, path: &Path) -> Vec<Diagnostic> {
-        self.diagnostics
-            .get(&Self::diag_key(path))
-            .cloned()
-            .unwrap_or_default()
+        if let Some(hit) = self.diagnostics.get(path) {
+            return hit.clone();
+        }
+        let key = Self::diag_key(path);
+        self.diagnostics.get(&key).cloned().unwrap_or_default()
     }
 
     pub fn workspace_diagnostic_counts(&self) -> (usize, usize) {

@@ -209,13 +209,16 @@ impl TerminalModel {
         if bytes.is_empty() {
             return;
         }
-        let data: Vec<u8> = if self.pending_utf8.is_empty() {
-            bytes.to_vec()
+        if self.pending_utf8.is_empty() {
+            self.feed_bytes(bytes);
         } else {
-            let mut d = std::mem::take(&mut self.pending_utf8);
-            d.extend_from_slice(bytes);
-            d
-        };
+            let mut combined = std::mem::take(&mut self.pending_utf8);
+            combined.extend_from_slice(bytes);
+            self.feed_bytes(&combined);
+        }
+    }
+
+    fn feed_bytes(&mut self, data: &[u8]) {
         let mut i = 0usize;
         while i < data.len() {
             let b = data[i];
@@ -682,18 +685,26 @@ impl TerminalModel {
     /// Rows visible in a viewport of `max_rows`, scrolled back by `scroll_back`
     /// from the live bottom. Rows are clones of screen/scrollback lines.
     pub fn visible_rows(&self, max_rows: usize, scroll_back: usize) -> Vec<Vec<Cell>> {
+        self.visible_row_refs(max_rows, scroll_back)
+            .into_iter()
+            .map(<[Cell]>::to_vec)
+            .collect()
+    }
+
+    /// Borrowed visible rows for rendering (no per-frame row clones).
+    pub fn visible_row_refs(&self, max_rows: usize, scroll_back: usize) -> Vec<&[Cell]> {
         let total = self.scrollback.len() + self.rows;
         let max_rows = max_rows.max(1);
         let max_back = total.saturating_sub(max_rows);
         let back = scroll_back.min(max_back);
         let bottom = total - back;
         let start = bottom.saturating_sub(max_rows);
-        let mut out = Vec::with_capacity(max_rows);
+        let mut out = Vec::with_capacity(bottom.saturating_sub(start));
         for idx in start..bottom {
             if idx < self.scrollback.len() {
-                out.push(self.scrollback[idx].clone());
+                out.push(self.scrollback[idx].as_slice());
             } else {
-                out.push(self.screen[idx - self.scrollback.len()].clone());
+                out.push(self.screen[idx - self.scrollback.len()].as_slice());
             }
         }
         out

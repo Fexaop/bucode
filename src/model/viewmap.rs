@@ -235,6 +235,10 @@ impl WrapLayout {
 /// Heuristic fold ranges `(start_line, end_line)` (lines `start+1..=end` are
 /// hidden when folded). Braces for C-like languages, indentation for
 /// Python/YAML. Empty for files above `MAX_WRAP_LINES`.
+///
+/// Runs directly over line bytes and keeps only a small stack, so detecting
+/// folds after an edit does not allocate per-line char buffers or rescan
+/// nested blocks quadratically.
 pub fn detect_folds(doc: &TextDocument) -> Vec<(usize, usize)> {
     let line_count = doc.line_count();
     if line_count > MAX_WRAP_LINES {
@@ -244,37 +248,44 @@ pub fn detect_folds(doc: &TextDocument) -> Vec<(usize, usize)> {
     let mut ranges: Vec<(usize, usize)> = Vec::new();
     match lang {
         Language::Python | Language::Yaml => {
-            let mut indents: Vec<Option<usize>> = Vec::with_capacity(line_count);
+            let mut stack: Vec<(usize, usize)> = Vec::new();
+            let mut last_meaningful: Option<usize> = None;
             for i in 0..line_count {
                 let line = doc.line(i);
-                let trimmed = line.trim();
-                if trimmed.is_empty() || trimmed.starts_with('#') {
-                    indents.push(None);
-                } else {
-                    let mut indent = 0usize;
-                    for ch in line.chars() {
-                        match ch {
-                            ' ' => indent += 1,
-                            '\t' => indent += TAB_WIDTH,
-                            _ => break,
+                let bytes = line.as_bytes();
+                let mut p = 0;
+                while p < bytes.len() && (bytes[p] == b' ' || bytes[p] == b'\t') {
+                    p += 1;
+                }
+                if p >= bytes.len() || bytes[p] == b'#' {
+                    continue;
+                }
+                let mut indent = 0usize;
+                for &b in &bytes[..p] {
+                    if b == b'\t' {
+                        indent += TAB_WIDTH - (indent % TAB_WIDTH);
+                    } else {
+                        indent += 1;
+                    }
+                }
+                while let Some(&(top_indent, start)) = stack.last() {
+                    if indent > top_indent {
+                        break;
+                    }
+                    stack.pop();
+                    if let Some(end) = last_meaningful {
+                        if end > start {
+                            ranges.push((start, end));
                         }
                     }
-                    indents.push(Some(indent));
                 }
+                stack.push((indent, i));
+                last_meaningful = Some(i);
             }
-            for i in 0..line_count {
-                let Some(base) = indents[i] else { continue };
-                let mut last_deeper: Option<usize> = None;
-                for j in i + 1..line_count {
-                    match indents[j] {
-                        None => continue,
-                        Some(ind) if ind > base => last_deeper = Some(j),
-                        Some(_) => break,
-                    }
-                }
-                if let Some(end) = last_deeper {
-                    if end > i {
-                        ranges.push((i, end));
+            while let Some((_, start)) = stack.pop() {
+                if let Some(end) = last_meaningful {
+                    if end > start {
+                        ranges.push((start, end));
                     }
                 }
             }
@@ -296,47 +307,51 @@ pub fn detect_folds(doc: &TextDocument) -> Vec<(usize, usize)> {
             let mut in_block_comment = false;
             for i in 0..line_count {
                 let line = doc.line(i);
-                let chars: Vec<char> = line.chars().collect();
+                let bytes = line.as_bytes();
+                let len = bytes.len();
                 let mut k = 0usize;
-                let mut in_string: Option<char> = None;
-                while k < chars.len() {
-                    let ch = chars[k];
+                let mut in_string: Option<u8> = None;
+                while k < len {
+                    let ch = bytes[k];
                     if in_block_comment {
-                        if ch == '*' && chars.get(k + 1) == Some(&'/') {
+                        if ch == b'*' && k + 1 < len && bytes[k + 1] == b'/' {
                             in_block_comment = false;
                             k += 2;
-                            continue;
+                        } else {
+                            k += 1;
                         }
-                        k += 1;
                         continue;
                     }
                     if let Some(q) = in_string {
-                        if ch == '\\' {
+                        if ch == b'\\' {
+                            k += 2;
+                        } else {
+                            if ch == q {
+                                in_string = None;
+                            }
+                            k += 1;
+                        }
+                        continue;
+                    }
+                    if ch == b'/' && k + 1 < len {
+                        let next = bytes[k + 1];
+                        if next == b'/' {
+                            break;
+                        }
+                        if next == b'*' {
+                            in_block_comment = true;
                             k += 2;
                             continue;
                         }
-                        if ch == q {
-                            in_string = None;
-                        }
-                        k += 1;
-                        continue;
                     }
-                    if ch == '/' && chars.get(k + 1) == Some(&'/') {
-                        break;
-                    }
-                    if ch == '/' && chars.get(k + 1) == Some(&'*') {
-                        in_block_comment = true;
-                        k += 2;
-                        continue;
-                    }
-                    if ch == '"' || ch == '\'' || ch == '`' {
+                    if ch == b'"' || ch == b'\'' || ch == b'`' {
                         in_string = Some(ch);
                         k += 1;
                         continue;
                     }
-                    if ch == '{' {
+                    if ch == b'{' {
                         stack.push(i);
-                    } else if ch == '}' {
+                    } else if ch == b'}' {
                         if let Some(start) = stack.pop() {
                             if i > start {
                                 ranges.push((start, i));

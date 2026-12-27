@@ -26,7 +26,9 @@ use std::rc::Rc;
 use blenderui::prelude::*;
 
 use crate::model::commands::CommandGroup;
-use crate::model::document::{Position, TextDocument, display_col, raw_col_for_display};
+use crate::model::document::{
+    DocumentChange, FindMatch, Position, TextDocument, display_col, raw_col_for_display,
+};
 use crate::model::extension_state::ExtensionState;
 use crate::model::git::GitStatus;
 use crate::model::keymap::{Chord, KeyContext, Keymap};
@@ -118,6 +120,43 @@ pub struct MinimapCache {
     pub bars: Rc<Vec<MinimapBar>>,
 }
 
+/// Cached `find_all` result for one open document. Find stays open while
+/// typing/scrolling, so without this every frame re-scanned the whole file.
+#[derive(Clone, Debug)]
+pub struct FindCache {
+    pub version: u64,
+    pub query: String,
+    pub case_sensitive: bool,
+    pub matches: Rc<Vec<FindMatch>>,
+}
+
+impl OpenDoc {
+    /// Matching bracket pair cached across frames while the document and
+    /// cursor are unchanged (scrolling/redraws inside a large brace block).
+    pub fn matching_bracket_cached(&mut self) -> Option<(Position, Position)> {
+        let version = self.doc.version;
+        let cursor = self.doc.cursor();
+        if let Some((cached_version, cached_cursor, cached)) = self.bracket_cache {
+            if cached_version == version && cached_cursor == cursor {
+                return cached;
+            }
+        }
+        let result = self.doc.matching_bracket();
+        self.bracket_cache = Some((version, cursor, result));
+        result
+    }
+}
+
+/// Cached breadcrumb symbol lookup for one document. A plain text or symbol-
+/// free large file otherwise re-scans every preceding line on each render.
+#[derive(Clone, Debug)]
+pub struct ScopeSymbolCache {
+    pub version: u64,
+    pub cursor_line: usize,
+    pub header_line: Option<usize>,
+    pub name: Option<String>,
+}
+
 pub struct OpenDoc {
     pub doc: TextDocument,
     pub scroll_x: f32,
@@ -129,6 +168,12 @@ pub struct OpenDoc {
     pub max_line_cols: usize,
     /// Cached minimap bars keyed by document version and row count.
     pub minimap: Option<MinimapCache>,
+    /// Cached find matches keyed by document version, query and case mode.
+    pub find_cache: Option<FindCache>,
+    /// Cached enclosing-symbol search for breadcrumbs.
+    pub scope_cache: Option<ScopeSymbolCache>,
+    /// Cached bracket-pair lookup keyed by document version and cursor.
+    pub bracket_cache: Option<(u64, Position, Option<(Position, Position)>)>,
     /// Cached word-wrap/fold layout (None when wrapping is off, no folds are
     /// active, or the file is above the wrap line limit).
     pub wrap: Option<crate::model::viewmap::WrapLayout>,
@@ -142,6 +187,41 @@ pub struct OpenDoc {
     /// Additional cursor positions for multi-cursor editing (the document's
     /// own cursor/selection is the primary cursor).
     pub extra_cursors: Vec<Position>,
+}
+
+/// True when every pending edit is an in-line text change that cannot alter
+/// brace/comment/string fold structure (so cached fold ranges stay valid).
+fn fold_edit_preserves_ranges(lang: Language, changes: &[DocumentChange]) -> bool {
+    use crate::model::syntax::Language::*;
+    let brace_folds = matches!(
+        lang,
+        Rust | C | Cpp | JavaScript | TypeScript | Go | Java | Json | Html | Css | Php
+            | CSharp | Swift
+    );
+    if !brace_folds {
+        // Python/YAML indentation folds depend on leading whitespace; other
+        // languages have no fold ranges at all.
+        return !matches!(lang, Python | Yaml);
+    }
+    if changes.is_empty() {
+        return false;
+    }
+    changes.iter().all(|change| {
+        change.start.line == change.end.line
+            && !change.removed.contains('\n')
+            && !change.inserted.contains('\n')
+            && !has_fold_syntax(&change.removed)
+            && !has_fold_syntax(&change.inserted)
+    })
+}
+
+fn has_fold_syntax(text: &str) -> bool {
+    text.bytes().any(|b| {
+        matches!(
+            b,
+            b'{' | b'}' | b'/' | b'*' | b'\'' | b'"' | b'`' | b'<' | b'\\'
+        )
+    })
 }
 
 /// Longest display width among the first 5,000 lines (used for horizontal
@@ -546,7 +626,7 @@ pub struct Workbench {
     pub ext_webviews: BTreeMap<String, ExtWebviewPanel>,
     pub active_webview: Option<String>,
     ext_open_docs: HashMap<PathBuf, u64>,
-    ext_active: Option<(PathBuf, u64)>,
+    ext_active: Option<PathBuf>,
     ext_request_counter: i64,
     ext_tree_request_counter: i64,
 
@@ -558,6 +638,9 @@ pub struct Workbench {
     pub active_color_theme: ColorTheme,
     pub active_icon_theme: IconTheme,
     pub theme_css: String,
+    /// Parsed theme CSS declarations whose values are shared Arcs, so passing
+    /// them to BUI every frame avoids re-parsing the theme CSS block.
+    pub theme_decls: Vec<blenderui::css::Decl>,
     /// Temporary theme shown while hovering a palette row (not persisted).
     pub preview_color_theme: Option<ColorTheme>,
     pub preview_icon_theme: Option<IconTheme>,
@@ -689,6 +772,7 @@ impl Workbench {
                 .next()
                 .expect("built-in icon themes"),
             theme_css: String::new(),
+            theme_decls: Vec::new(),
             preview_color_theme: None,
             preview_icon_theme: None,
             split: None,
@@ -790,6 +874,9 @@ impl Workbench {
                     untitled: None,
                     max_line_cols,
                     minimap: None,
+                    find_cache: None,
+                    scope_cache: None,
+                    bracket_cache: None,
                     wrap: None,
                     wrap_key: None,
                     fold_ranges: Vec::new(),
@@ -827,6 +914,9 @@ impl Workbench {
             untitled,
             max_line_cols: 0,
             minimap: None,
+            find_cache: None,
+            scope_cache: None,
+            bracket_cache: None,
             wrap: None,
             wrap_key: None,
             fold_ranges: Vec::new(),
@@ -1717,17 +1807,27 @@ impl Workbench {
         let version = self.docs[idx].doc.version;
         let too_large = line_count > crate::model::viewmap::MAX_WRAP_LINES;
         if self.docs[idx].fold_ranges_version != Some(version) {
-            let ranges = if too_large {
-                Vec::new()
+            let lang = self.docs[idx].doc.language;
+            let can_reuse = self.docs[idx].fold_ranges_version.is_some()
+                && !too_large
+                && fold_edit_preserves_ranges(lang, self.docs[idx].doc.changes());
+            if can_reuse {
+                self.docs[idx].fold_ranges_version = Some(version);
             } else {
-                crate::model::viewmap::detect_folds(&self.docs[idx].doc)
-            };
-            self.docs[idx].fold_ranges = ranges;
-            self.docs[idx].fold_ranges_version = Some(version);
-            let ranges_snapshot = self.docs[idx].fold_ranges.clone();
-            self.docs[idx]
-                .folds
-                .retain(|s| ranges_snapshot.iter().any(|(rs, re)| rs == s && re > rs));
+                let ranges = if too_large {
+                    Vec::new()
+                } else {
+                    crate::model::viewmap::detect_folds(&self.docs[idx].doc)
+                };
+                let open = &mut self.docs[idx];
+                open.fold_ranges = ranges;
+                open.fold_ranges_version = Some(version);
+                open.folds.retain(|s| {
+                    open.fold_ranges
+                        .binary_search_by_key(s, |r| r.0)
+                        .is_ok_and(|i| open.fold_ranges[i].1 > *s)
+                });
+            }
         }
         if too_large && !self.docs[idx].folds.is_empty() {
             self.docs[idx].folds.clear();
@@ -1743,8 +1843,11 @@ impl Workbench {
                 .copied()
                 .filter(|s| {
                     open.fold_ranges
-                        .iter()
-                        .any(|(rs, re)| rs == s && *rs < cursor_line && cursor_line <= *re)
+                        .binary_search_by_key(s, |r| r.0)
+                        .is_ok_and(|i| {
+                            let (rs, re) = open.fold_ranges[i];
+                            rs < cursor_line && cursor_line <= re
+                        })
                 })
                 .collect();
             for s in hidden {
@@ -1752,9 +1855,7 @@ impl Workbench {
             }
         }
         let enabled = !too_large
-            && (self.settings.word_wrap
-                || !self.docs[idx].folds.is_empty()
-                || !self.docs[idx].fold_ranges.is_empty());
+            && (self.settings.word_wrap || !self.docs[idx].folds.is_empty());
         if !enabled {
             if self.docs[idx].wrap.is_some() {
                 self.docs[idx].wrap = None;
@@ -1794,7 +1895,11 @@ impl Workbench {
     /// Whether a foldable range starts on logical line `line`.
     pub fn foldable_at_line(&self, line: usize) -> bool {
         self.active_doc()
-            .map(|o| o.fold_ranges.iter().any(|(s, e)| *s == line && e > s))
+            .map(|o| {
+                o.fold_ranges
+                    .binary_search_by_key(&line, |r| r.0)
+                    .is_ok_and(|i| o.fold_ranges[i].1 > line)
+            })
             .unwrap_or(false)
     }
 
@@ -1804,8 +1909,8 @@ impl Workbench {
         let Some(idx) = self.active else { return };
         let has_range = self.docs[idx]
             .fold_ranges
-            .iter()
-            .any(|(s, e)| *s == line && e > s);
+            .binary_search_by_key(&line, |r| r.0)
+            .is_ok_and(|i| self.docs[idx].fold_ranges[i].1 > line);
         if !has_range {
             self.status_message = Some("No foldable range on this line".into());
             return;
@@ -2246,6 +2351,9 @@ impl Workbench {
                             untitled: None,
                             max_line_cols,
                             minimap: None,
+                    find_cache: None,
+                    scope_cache: None,
+                    bracket_cache: None,
                             wrap: None,
                             wrap_key: None,
                             fold_ranges: Vec::new(),
@@ -2276,6 +2384,9 @@ impl Workbench {
                     untitled: Some(name),
                     max_line_cols,
                     minimap: None,
+                    find_cache: None,
+                    scope_cache: None,
+                    bracket_cache: None,
                     wrap: None,
                     wrap_key: None,
                     fold_ranges: Vec::new(),
@@ -2726,17 +2837,25 @@ impl Render for Workbench {
         }
         main = main.child(self.render_editor_col(window, cx));
 
-        let rendered_theme = self.rendered_color_theme().clone();
-        let theme_css = self.rendered_theme_css();
-        let app_class = format!(
-            "app theme-{} color-theme-{}",
-            rendered_theme.kind.css_class(),
-            rendered_theme.slug()
-        );
+        let preview_theme_decls = self
+            .preview_color_theme
+            .as_ref()
+            .map(|theme| themes::shared_theme_decls(&theme.css()));
+        let theme_decls = preview_theme_decls
+            .as_deref()
+            .unwrap_or(&self.theme_decls);
+        let app_class = {
+            let rendered_theme = self.rendered_color_theme();
+            format!(
+                "app theme-{} color-theme-{}",
+                rendered_theme.kind.css_class(),
+                rendered_theme.slug()
+            )
+        };
         let mut root = body()
             .id("app")
             .class(app_class)
-            .style(theme_css)
+            .style(theme_decls)
             .child(style().child(CSS))
             .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
                 if this.resize_drag.is_some() {
@@ -2771,6 +2890,7 @@ impl Render for Workbench {
         if let Some(layer) = self.render_overlay(cx) {
             root = root.child(layer);
         }
+        self.clear_doc_changes();
         root
     }
 }

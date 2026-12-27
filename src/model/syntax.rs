@@ -68,45 +68,104 @@ pub enum Language {
 
 impl Language {
     pub fn from_path(path: &Path) -> Language {
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if name == "dockerfile" || name.starts_with("dockerfile.") {
+        let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let dockerfile = file_name.eq_ignore_ascii_case("dockerfile")
+            || (file_name
+                .get(..11)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("dockerfile"))
+                && file_name.as_bytes().get(11) == Some(&b'.'));
+        if dockerfile {
             // No dedicated badge; Dockerfile grammars exist in two-face and
             // the Shell badge is the closest fit.
             return Language::Shell;
         }
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        match ext.as_str() {
-            "rs" => Language::Rust,
-            "py" | "pyi" | "pyw" => Language::Python,
-            "js" | "jsx" | "mjs" | "cjs" => Language::JavaScript,
-            "ts" | "tsx" | "mts" | "cts" => Language::TypeScript,
-            "json" | "jsonc" | "json5" => Language::Json,
-            "toml" => Language::Toml,
-            "yaml" | "yml" => Language::Yaml,
-            "md" | "markdown" | "mdx" => Language::Markdown,
-            "c" | "h" => Language::C,
-            "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" => Language::Cpp,
-            "go" => Language::Go,
-            "java" => Language::Java,
-            "html" | "htm" => Language::Html,
-            "css" | "scss" | "less" => Language::Css,
-            "sh" | "bash" | "zsh" | "fish" => Language::Shell,
-            "rb" | "rake" | "gemspec" => Language::Ruby,
-            "php" => Language::Php,
-            "sql" => Language::Sql,
-            "lua" => Language::Lua,
-            "cs" | "csx" => Language::CSharp,
-            "swift" => Language::Swift,
-            "xml" | "svg" | "xsl" | "plist" => Language::Xml,
-            _ => Language::Plain,
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        if ext.is_empty() {
+            return Language::Plain;
+        }
+        if ext.eq_ignore_ascii_case("rs") {
+            Language::Rust
+        } else if ext.eq_ignore_ascii_case("py")
+            || ext.eq_ignore_ascii_case("pyi")
+            || ext.eq_ignore_ascii_case("pyw")
+        {
+            Language::Python
+        } else if ext.eq_ignore_ascii_case("js")
+            || ext.eq_ignore_ascii_case("jsx")
+            || ext.eq_ignore_ascii_case("mjs")
+            || ext.eq_ignore_ascii_case("cjs")
+        {
+            Language::JavaScript
+        } else if ext.eq_ignore_ascii_case("ts")
+            || ext.eq_ignore_ascii_case("tsx")
+            || ext.eq_ignore_ascii_case("mts")
+            || ext.eq_ignore_ascii_case("cts")
+        {
+            Language::TypeScript
+        } else if ext.eq_ignore_ascii_case("json")
+            || ext.eq_ignore_ascii_case("jsonc")
+            || ext.eq_ignore_ascii_case("json5")
+        {
+            Language::Json
+        } else if ext.eq_ignore_ascii_case("toml") {
+            Language::Toml
+        } else if ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml") {
+            Language::Yaml
+        } else if ext.eq_ignore_ascii_case("md")
+            || ext.eq_ignore_ascii_case("markdown")
+            || ext.eq_ignore_ascii_case("mdx")
+        {
+            Language::Markdown
+        } else if ext.eq_ignore_ascii_case("c") || ext.eq_ignore_ascii_case("h") {
+            Language::C
+        } else if ext.eq_ignore_ascii_case("cpp")
+            || ext.eq_ignore_ascii_case("cc")
+            || ext.eq_ignore_ascii_case("cxx")
+            || ext.eq_ignore_ascii_case("hpp")
+            || ext.eq_ignore_ascii_case("hh")
+            || ext.eq_ignore_ascii_case("hxx")
+        {
+            Language::Cpp
+        } else if ext.eq_ignore_ascii_case("go") {
+            Language::Go
+        } else if ext.eq_ignore_ascii_case("java") {
+            Language::Java
+        } else if ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm") {
+            Language::Html
+        } else if ext.eq_ignore_ascii_case("css")
+            || ext.eq_ignore_ascii_case("scss")
+            || ext.eq_ignore_ascii_case("less")
+        {
+            Language::Css
+        } else if ext.eq_ignore_ascii_case("sh")
+            || ext.eq_ignore_ascii_case("bash")
+            || ext.eq_ignore_ascii_case("zsh")
+            || ext.eq_ignore_ascii_case("fish")
+        {
+            Language::Shell
+        } else if ext.eq_ignore_ascii_case("rb")
+            || ext.eq_ignore_ascii_case("rake")
+            || ext.eq_ignore_ascii_case("gemspec")
+        {
+            Language::Ruby
+        } else if ext.eq_ignore_ascii_case("php") {
+            Language::Php
+        } else if ext.eq_ignore_ascii_case("sql") {
+            Language::Sql
+        } else if ext.eq_ignore_ascii_case("lua") {
+            Language::Lua
+        } else if ext.eq_ignore_ascii_case("cs") || ext.eq_ignore_ascii_case("csx") {
+            Language::CSharp
+        } else if ext.eq_ignore_ascii_case("swift") {
+            Language::Swift
+        } else if ext.eq_ignore_ascii_case("xml")
+            || ext.eq_ignore_ascii_case("svg")
+            || ext.eq_ignore_ascii_case("xsl")
+            || ext.eq_ignore_ascii_case("plist")
+        {
+            Language::Xml
+        } else {
+            Language::Plain
         }
     }
 
@@ -270,7 +329,7 @@ impl std::fmt::Debug for SyntaxHighlighter {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct LineState {
     parse: ParseState,
     scopes: ScopeStack,
@@ -284,6 +343,9 @@ pub struct SyntaxHighlighter {
     /// are valid. `None` entries are stale and never read.
     states: Vec<Option<LineState>>,
     valid_states: usize,
+    /// After a single-line edit, states up to this index remain reusable if
+    /// the re-parsed state converges to the old state. 0 when not reusing.
+    reuse_until: usize,
     last_idx: usize,
     last_tokens: Vec<Token>,
     token_cache: HashMap<usize, Vec<Token>>,
@@ -300,6 +362,7 @@ impl SyntaxHighlighter {
             syntax: lang.syntax_reference(),
             states: Vec::new(),
             valid_states: 0,
+            reuse_until: 0,
             last_idx: usize::MAX,
             last_tokens: Vec::new(),
             token_cache: HashMap::new(),
@@ -317,6 +380,7 @@ impl SyntaxHighlighter {
 
     pub fn reset(&mut self, line_count: usize) {
         self.valid_states = 0;
+        self.reuse_until = 0;
         self.last_idx = usize::MAX;
         self.last_tokens.clear();
         self.token_cache.clear();
@@ -338,6 +402,7 @@ impl SyntaxHighlighter {
     pub fn invalidate(&mut self, line: usize) {
         let line = line.min(self.valid_states);
         self.valid_states = line;
+        self.reuse_until = 0;
         if line == 0 {
             // State 0 (empty scope stack, fresh parser) is always valid.
             if self.states.is_empty() {
@@ -351,6 +416,41 @@ impl SyntaxHighlighter {
         }
         self.last_idx = usize::MAX;
         self.token_cache.clear();
+    }
+
+    /// One logical line was edited in place without changing line count or
+    /// touching later line text. Keep the old states and cached tokens beyond
+    /// the edit as candidates: tokenization reuses them as soon as the parse
+    /// state after the edited line matches the old state again. This is the
+    /// common typing case, where re-lexing the whole visible viewport for one
+    /// keystroke is unnecessary.
+    pub fn on_single_line_edit(&mut self, line: usize) {
+        let old_valid = self.valid_states;
+        let start = line.min(old_valid);
+        self.valid_states = start;
+        self.reuse_until = if old_valid > start { old_valid } else { 0 };
+        // Preserve the previous last-line token vector in the cache when it is
+        // still a candidate (the next render may reuse it after convergence).
+        if self.last_idx != usize::MAX && self.last_idx != line && !self.last_tokens.is_empty() {
+            let prev = std::mem::take(&mut self.last_tokens);
+            if self.token_cache.len() >= TOKEN_CACHE_LINES {
+                if let Some(key) = self.token_cache.keys().next().copied() {
+                    self.token_cache.remove(&key);
+                }
+            }
+            self.token_cache.insert(self.last_idx, prev);
+        }
+        self.last_tokens.clear();
+        self.last_idx = usize::MAX;
+        self.token_cache.remove(&line);
+        if start == 0 && self.states.is_empty() {
+            if let Some(syntax) = self.syntax {
+                self.states.push(Some(LineState {
+                    parse: ParseState::new(syntax),
+                    scopes: ScopeStack::new(),
+                }));
+            }
+        }
     }
 
     /// The line count changed (newlines inserted or removed).
@@ -387,14 +487,18 @@ impl SyntaxHighlighter {
             self.last_idx = usize::MAX;
             return &self.last_tokens;
         }
-        // Reuse a cached token vector when scrolling/redrawing.
-        if let Some(tokens) = self.token_cache.remove(&idx) {
-            if self.last_idx != usize::MAX && !self.last_tokens.is_empty() {
-                self.token_cache.insert(self.last_idx, std::mem::take(&mut self.last_tokens));
+        // Reuse a cached token vector when scrolling/redrawing. Tokens past
+        // the valid-state boundary after an edit are only candidates until
+        // parsing converges back to their old state.
+        if idx <= self.valid_states {
+            if let Some(tokens) = self.token_cache.remove(&idx) {
+                if self.last_idx != usize::MAX && !self.last_tokens.is_empty() {
+                    self.token_cache.insert(self.last_idx, std::mem::take(&mut self.last_tokens));
+                }
+                self.last_tokens = tokens;
+                self.last_idx = idx;
+                return &self.last_tokens;
             }
-            self.last_tokens = tokens;
-            self.last_idx = idx;
-            return &self.last_tokens;
         }
         if self.last_idx != usize::MAX && !self.last_tokens.is_empty() {
             let prev = std::mem::take(&mut self.last_tokens);
@@ -418,6 +522,7 @@ impl SyntaxHighlighter {
             }
             self.token_cache.clear();
             self.valid_states = start;
+            self.reuse_until = 0;
             self.last_idx = usize::MAX;
         }
         if self.states.is_empty() || (self.valid_states == 0 && self.states[0].is_none()) {
@@ -446,6 +551,7 @@ impl SyntaxHighlighter {
                     scopes: ScopeStack::new(),
                 });
                 self.valid_states = 0;
+                self.reuse_until = 0;
                 continue;
             };
             line_buf.clear();
@@ -466,11 +572,36 @@ impl SyntaxHighlighter {
                     let _ = stack.apply(op);
                 }
             }
-            self.states[k + 1] = Some(LineState {
+            let next = LineState {
                 parse: state.parse,
                 scopes: stack,
-            });
-            self.valid_states = self.valid_states.max(k + 1);
+            };
+            let converged = self.reuse_until > k
+                && self
+                    .states
+                    .get(k + 1)
+                    .and_then(|slot| slot.as_ref())
+                    .is_some_and(|old| *old == next);
+            if converged {
+                // The edited line ended in the same grammar state as before:
+                // every later parse state and cached token vector is valid
+                // again. Skip directly to `idx` when it lies further ahead.
+                let reuse_until = self.reuse_until;
+                self.reuse_until = 0;
+                self.valid_states = reuse_until;
+                self.states[k + 1] = Some(next);
+                if k < idx {
+                    k = idx;
+                    continue;
+                }
+            } else {
+                if self.reuse_until > 0 {
+                    self.reuse_until = 0;
+                    self.token_cache.retain(|&line, _| line <= k);
+                }
+                self.states[k + 1] = Some(next);
+                self.valid_states = self.valid_states.max(k + 1);
+            }
             k += 1;
         }
         self.line_buf = line_buf;
@@ -528,19 +659,22 @@ impl SyntaxHighlighter {
         let scopes = stack.as_slice();
         // Special-case property names that grammars wrap in a `meta.*` scope
         // (JSON/JS object keys): those strings should read as properties.
+        // Combine the two scans into one pass while preserving property-wins
+        // precedence.
+        let mut fallback = None;
         for scope in scopes.iter().rev() {
             if self.is_property_scope(*scope) {
                 return Some(TokenKind::Property);
             }
-        }
-        for scope in scopes.iter().rev() {
-            if let Some(kind) = self.scope_kind(*scope) {
-                if kind != TokenKind::Plain {
-                    return Some(kind);
+            if fallback.is_none() {
+                if let Some(kind) = self.scope_kind(*scope) {
+                    if kind != TokenKind::Plain {
+                        fallback = Some(kind);
+                    }
                 }
             }
         }
-        None
+        fallback
     }
 
     fn is_property_scope(&mut self, scope: Scope) -> bool {

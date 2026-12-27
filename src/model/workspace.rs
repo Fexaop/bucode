@@ -1,6 +1,7 @@
 //! Workspace: the opened folder, a lazily-loaded file tree and a flat file
 //! index for quick open and search.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -49,6 +50,8 @@ pub struct Workspace {
     pub git_branch: Option<String>,
     /// Extra exclude globs (`files.exclude` settings).
     pub excludes: Vec<String>,
+    /// Cached flattened tree rows, invalidated by tree/expand mutations.
+    rows_cache: std::cell::RefCell<Option<std::rc::Rc<Vec<TreeRow>>>>,
 }
 
 impl Workspace {
@@ -72,6 +75,7 @@ impl Workspace {
         self.expanded.clear();
         self.expanded.insert(root.clone());
         self.selected = None;
+        self.rows_cache.get_mut().take();
         let children = list_dir_ex(&root, &self.excludes);
         self.tree = Some(TreeNode {
             name: self.root_name.clone(),
@@ -90,6 +94,7 @@ impl Workspace {
             return false;
         }
         self.excludes = patterns.to_vec();
+        self.rows_cache.get_mut().take();
         true
     }
 
@@ -101,16 +106,19 @@ impl Workspace {
         }
         if self.expanded.contains(path) {
             self.expanded.remove(path);
+            self.rows_cache.get_mut().take();
             return;
         }
         self.ensure_children(path);
         self.expanded.insert(path.to_path_buf());
+        self.rows_cache.get_mut().take();
     }
 
     pub fn expand(&mut self, path: &Path) {
         if path.is_dir() {
             self.ensure_children(path);
             self.expanded.insert(path.to_path_buf());
+            self.rows_cache.get_mut().take();
         }
     }
 
@@ -152,13 +160,24 @@ impl Workspace {
         self.selected = Some(path.to_path_buf());
     }
 
-    /// Flattened visible rows of the tree, depth-first.
-    pub fn rows(&self) -> Vec<TreeRow> {
+    /// Flattened visible rows of the tree, depth-first. Returns a cheap shared
+    /// handle to a cached vector so per-frame renders don't rebuild the tree.
+    pub fn rows_shared(&self) -> std::rc::Rc<Vec<TreeRow>> {
+        if let Some(cached) = self.rows_cache.borrow().as_ref() {
+            return cached.clone();
+        }
         let mut out = Vec::new();
         if let Some(tree) = &self.tree {
             push_rows(tree, 0, &self.expanded, &mut out);
         }
-        out
+        let rows = std::rc::Rc::new(out);
+        *self.rows_cache.borrow_mut() = Some(rows.clone());
+        rows
+    }
+
+    /// Flattened visible rows of the tree, depth-first.
+    pub fn rows(&self) -> Vec<TreeRow> {
+        self.rows_shared().as_ref().clone()
     }
 
     pub fn reload(&mut self) {
@@ -263,6 +282,23 @@ pub fn is_excluded(name: &str, rel: &str, excludes: &[String]) -> bool {
     false
 }
 
+fn cmp_names_ci(a: &str, b: &str) -> std::cmp::Ordering {
+    let mut ai = a.chars().flat_map(char::to_lowercase);
+    let mut bi = b.chars().flat_map(char::to_lowercase);
+    loop {
+        match (ai.next(), bi.next()) {
+            (Some(x), Some(y)) => match x.cmp(&y) {
+                std::cmp::Ordering::Equal => {}
+                other => return other,
+            },
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (None, None) => break,
+        }
+    }
+    a.cmp(b)
+}
+
 pub fn list_dir(dir: &Path) -> Vec<TreeNode> {
     list_dir_ex(dir, &[])
 }
@@ -273,9 +309,14 @@ pub fn list_dir_ex(dir: &Path, excludes: &[String]) -> Vec<TreeNode> {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
+    let has_excludes = !excludes.is_empty();
     for entry in rd.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if is_ignored_name(&name) || is_excluded(&name, &name, excludes) {
+        let name_os = entry.file_name();
+        let name = name_os.to_string_lossy();
+        if is_ignored_name(&name) {
+            continue;
+        }
+        if has_excludes && is_excluded(&name, &name, excludes) {
             continue;
         }
         let path = entry.path();
@@ -285,7 +326,7 @@ pub fn list_dir_ex(dir: &Path, excludes: &[String]) -> Vec<TreeNode> {
         };
         let is_dir = meta.is_dir();
         let node = TreeNode {
-            name,
+            name: name.into_owned(),
             path,
             is_dir,
             children: None,
@@ -296,14 +337,8 @@ pub fn list_dir_ex(dir: &Path, excludes: &[String]) -> Vec<TreeNode> {
             files.push(node);
         }
     }
-    let by_name = |a: &TreeNode, b: &TreeNode| {
-        a.name
-            .to_lowercase()
-            .cmp(&b.name.to_lowercase())
-            .then_with(|| a.name.cmp(&b.name))
-    };
-    dirs.sort_by(by_name);
-    files.sort_by(by_name);
+    dirs.sort_by(|a, b| cmp_names_ci(&a.name, &b.name));
+    files.sort_by(|a, b| cmp_names_ci(&a.name, &b.name));
     dirs.extend(files);
     dirs
 }
@@ -315,25 +350,30 @@ pub fn collect_files(root: &Path, limit: usize) -> Vec<PathBuf> {
 pub fn collect_files_ex(root: &Path, limit: usize, excludes: &[String]) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];
+    let has_excludes = !excludes.is_empty();
     while let Some(dir) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(&dir) else {
             continue;
         };
         let mut entries: Vec<_> = rd.flatten().collect();
-        entries.sort_by_key(|e| e.file_name());
+        entries.sort_by_cached_key(|e| e.file_name());
         // push dirs in reverse so they are visited in order
         for entry in entries.into_iter().rev() {
-            let name = entry.file_name().to_string_lossy().into_owned();
+            let name_os = entry.file_name();
+            let name = name_os.to_string_lossy();
             if is_ignored_name(&name) {
                 continue;
             }
             let path = entry.path();
-            let rel = path
-                .strip_prefix(root)
-                .map(|p| p.to_string_lossy().replace('\\', "/"))
-                .unwrap_or_else(|_| name.clone());
-            if is_excluded(&name, &rel, excludes) {
-                continue;
+            if has_excludes {
+                let rel_path = path
+                    .strip_prefix(root)
+                    .ok()
+                    .map(|p| p.to_string_lossy());
+                let rel = rel_path.as_deref().unwrap_or(name.as_ref());
+                if is_excluded(&name, rel, excludes) {
+                    continue;
+                }
             }
             let Ok(ft) = entry.file_type() else { continue };
             if ft.is_dir() {
@@ -392,6 +432,14 @@ fn is_word_boundary(text: &str, start: usize, end: usize) -> bool {
     !word(before) && !word(after)
 }
 
+#[inline]
+fn is_word_boundary_bytes(text: &[u8], start: usize, end: usize) -> bool {
+    let word = |b: Option<&u8>| {
+        b.is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'_')
+    };
+    !word(start.checked_sub(1).and_then(|i| text.get(i))) && !word(text.get(end))
+}
+
 /// Search with options: case sensitivity and whole-word matching. Returns
 /// every match on a line (up to a per-file cap), with the cursor column
 /// measured against the original line.
@@ -407,24 +455,68 @@ pub fn search_text_options(
     if query.is_empty() || limit == 0 {
         return Vec::new();
     }
+    let files = collect_files_ex(root, 20_000, excludes);
+    search_text_in_files(
+        root,
+        &files,
+        query,
+        limit,
+        excludes,
+        case_sensitive,
+        whole_word,
+    )
+}
+
+/// Same as [`search_text_options`] but over a pre-collected file list (the
+/// workbench reuses its cached workspace file index to avoid re-walking the
+/// directory tree on every debounced query).
+pub fn search_text_in_files(
+    root: &Path,
+    files: &[PathBuf],
+    query: &str,
+    limit: usize,
+    excludes: &[String],
+    case_sensitive: bool,
+    whole_word: bool,
+) -> Vec<SearchHit> {
+    let query = query.trim();
+    if query.is_empty() || limit == 0 {
+        return Vec::new();
+    }
     let needle = if case_sensitive {
         query.to_string()
     } else {
         query.to_lowercase()
     };
+    let finder = memchr::memmem::Finder::new(query.as_bytes());
+    let ascii_query = query.is_ascii();
+    let has_excludes = !excludes.is_empty();
     let mut hits = Vec::new();
-    let files = collect_files_ex(root, 20_000, excludes);
     for path in files {
         if hits.len() >= limit {
             break;
         }
-        let Ok(meta) = std::fs::metadata(&path) else {
+        if has_excludes {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy())
+                .unwrap_or_default();
+            let rel_path = path
+                .strip_prefix(root)
+                .ok()
+                .map(|p| p.to_string_lossy());
+            let rel = rel_path.as_deref().unwrap_or(name.as_ref());
+            if is_excluded(&name, rel, excludes) {
+                continue;
+            }
+        }
+        let Ok(meta) = std::fs::metadata(path) else {
             continue;
         };
         if meta.len() > 512 * 1024 {
             continue;
         }
-        let Ok(bytes) = std::fs::read(&path) else {
+        let Ok(bytes) = std::fs::read(path) else {
             continue;
         };
         // skip binary files
@@ -433,39 +525,97 @@ pub fn search_text_options(
         }
         let text = String::from_utf8_lossy(&bytes);
         for (li, line) in text.lines().enumerate() {
-            let hay = if case_sensitive {
-                line.to_string()
-            } else {
-                line.to_lowercase()
-            };
-            let mut from = 0usize;
+            if hits.len() >= limit {
+                break;
+            }
             let mut line_hits = 0usize;
-            while from <= hay.len() {
-                let Some(rel) = hay[from..].find(&needle) else {
-                    break;
-                };
-                let byte = from + rel;
-                let end = byte + needle.len();
-                from = end.max(byte + 1);
-                if whole_word && !is_word_boundary(line, byte, end) {
-                    continue;
+            if line.is_ascii() && ascii_query {
+                let hay = line.as_bytes();
+                let qbytes = query.as_bytes();
+                let mut from = 0usize;
+                while from <= hay.len() {
+                    let (bstart, bend) = if case_sensitive {
+                        let Some(rel) = finder.find(&hay[from..]) else {
+                            break;
+                        };
+                        let start = from + rel;
+                        let end = start + qbytes.len();
+                        from = end.max(start + 1);
+                        (start, end)
+                    } else {
+                        let first = qbytes[0].to_ascii_lowercase();
+                        let upper = first.to_ascii_uppercase();
+                        let found = if upper != first {
+                            memchr::memchr2(first, upper, &hay[from..])
+                        } else {
+                            memchr::memchr(first, &hay[from..])
+                        };
+                        let Some(rel) = found else {
+                            break;
+                        };
+                        let start = from + rel;
+                        let end = start + qbytes.len();
+                        if end > hay.len() {
+                            from = start + 1;
+                            continue;
+                        }
+                        if !hay[start..end].eq_ignore_ascii_case(qbytes) {
+                            from = start + 1;
+                            continue;
+                        }
+                        from = end.max(start + 1);
+                        (start, end)
+                    };
+                    if whole_word && !is_word_boundary_bytes(hay, bstart, bend) {
+                        continue;
+                    }
+                    let preview = line.trim().chars().take(200).collect();
+                    hits.push(SearchHit {
+                        path: path.clone(),
+                        line: li,
+                        col: bstart,
+                        preview,
+                    });
+                    line_hits += 1;
+                    if hits.len() >= limit || line_hits >= 50 {
+                        break;
+                    }
                 }
-                // Byte offset to char column in the original line (for
-                // lowercasing that changes byte length fall back safely).
-                let col = line
-                    .get(..byte)
-                    .map(|prefix| prefix.chars().count())
-                    .unwrap_or_else(|| line.chars().count());
-                let preview = line.trim().chars().take(200).collect();
-                hits.push(SearchHit {
-                    path: path.clone(),
-                    line: li,
-                    col,
-                    preview,
-                });
-                line_hits += 1;
-                if hits.len() >= limit || line_hits >= 50 {
-                    break;
+            } else {
+                let hay = if case_sensitive {
+                    Cow::Borrowed(line)
+                } else {
+                    Cow::Owned(line.to_lowercase())
+                };
+                let hay_str: &str = &hay;
+                let mut from = 0usize;
+                while from <= hay_str.len() {
+                    let Some(rel) = hay_str[from..].find(&needle) else {
+                        break;
+                    };
+                    let byte = from + rel;
+                    let end = byte + needle.len();
+                    from = end.max(byte + 1);
+                    if whole_word && !is_word_boundary(line, byte, end) {
+                        continue;
+                    }
+                    // Byte offset to char column in the original line (for
+                    // lowercasing that changes byte length fall back safely).
+                    let col = line
+                        .get(..byte)
+                        .map(|prefix| prefix.chars().count())
+                        .unwrap_or_else(|| line.chars().count());
+                    let preview = line.trim().chars().take(200).collect();
+                    hits.push(SearchHit {
+                        path: path.clone(),
+                        line: li,
+                        col,
+                        preview,
+                    });
+                    line_hits += 1;
+                    if hits.len() >= limit || line_hits >= 50 {
+                        break;
+                    }
                 }
             }
             if hits.len() >= limit {

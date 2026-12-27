@@ -7,37 +7,9 @@ use blenderui::prelude::*;
 
 use crate::model::document::Position;
 use crate::model::syntax::Language;
-use crate::model::workspace::search_text_options;
+use crate::model::workspace::search_text_in_files;
 
 use super::{FocusArea, SidebarView, Workbench};
-
-pub(super) fn lang_class(lang: Language) -> &'static str {
-    match lang {
-        Language::Rust => "fi-rust",
-        Language::Python => "fi-python",
-        Language::JavaScript => "fi-js",
-        Language::TypeScript => "fi-ts",
-        Language::Json => "fi-json",
-        Language::Toml => "fi-toml",
-        Language::Yaml => "fi-yaml",
-        Language::Markdown => "fi-md",
-        Language::C => "fi-c",
-        Language::Cpp => "fi-cpp",
-        Language::Go => "fi-go",
-        Language::Java => "fi-java",
-        Language::Html => "fi-html",
-        Language::Css => "fi-css",
-        Language::Shell => "fi-shell",
-        Language::Ruby => "fi-ruby",
-        Language::Php => "fi-php",
-        Language::Sql => "fi-sql",
-        Language::Lua => "fi-lua",
-        Language::CSharp => "fi-csharp",
-        Language::Swift => "fi-swift",
-        Language::Xml => "fi-xml",
-        Language::Plain => "fi-plain",
-    }
-}
 
 /// A small colored file badge (or a generic document icon).
 pub(super) fn classic_file_icon(lang: Language) -> Div {
@@ -46,11 +18,34 @@ pub(super) fn classic_file_icon(lang: Language) -> Div {
             .class("icon")
             .child(img().src("assets/icons/file.svg"))
     } else {
-        div().class("icon").child(
-            div()
-                .class(format!("file-badge {}", lang_class(lang)))
-                .child(lang.badge()),
-        )
+        let class = match lang {
+            Language::Rust => "file-badge fi-rust",
+            Language::Python => "file-badge fi-python",
+            Language::JavaScript => "file-badge fi-js",
+            Language::TypeScript => "file-badge fi-ts",
+            Language::Json => "file-badge fi-json",
+            Language::Toml => "file-badge fi-toml",
+            Language::Yaml => "file-badge fi-yaml",
+            Language::Markdown => "file-badge fi-md",
+            Language::C => "file-badge fi-c",
+            Language::Cpp => "file-badge fi-cpp",
+            Language::Go => "file-badge fi-go",
+            Language::Java => "file-badge fi-java",
+            Language::Html => "file-badge fi-html",
+            Language::Css => "file-badge fi-css",
+            Language::Shell => "file-badge fi-shell",
+            Language::Ruby => "file-badge fi-ruby",
+            Language::Php => "file-badge fi-php",
+            Language::Sql => "file-badge fi-sql",
+            Language::Lua => "file-badge fi-lua",
+            Language::CSharp => "file-badge fi-csharp",
+            Language::Swift => "file-badge fi-swift",
+            Language::Xml => "file-badge fi-xml",
+            Language::Plain => "file-badge fi-plain",
+        };
+        div()
+            .class("icon")
+            .child(div().class(class).child(lang.badge()))
     }
 }
 
@@ -221,7 +216,7 @@ impl Workbench {
         };
         div()
             .class("sidebar")
-            .style(format!("width: {}px;", self.sidebar_w))
+            .w(px(self.sidebar_w))
             .child(
                 div()
                     .class("sidebar-title")
@@ -259,7 +254,7 @@ impl Workbench {
         }
 
         let root_name = self.workspace.root_name.clone();
-        let rows = self.workspace.rows();
+        let rows = self.workspace.rows_shared();
         let selected = self.workspace.selected.clone();
         let mut body = div().class("sidebar-body").id("explorer-scroll");
 
@@ -307,7 +302,7 @@ impl Workbench {
                     } else {
                         "tree-row open-editor-row"
                     })
-                    .css("padding-left", "16px")
+                    .pl(px(16.0))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
@@ -342,7 +337,7 @@ impl Workbench {
                 .child(root_name),
         );
 
-        for row in rows {
+        for row in rows.iter() {
             let path = row.path.clone();
             let is_dir = row.is_dir;
             let is_selected = selected.as_deref() == Some(row.path.as_path());
@@ -358,7 +353,7 @@ impl Workbench {
             let mut row_el = div()
                 .id(id)
                 .class(class)
-                .css("padding-left", format!("{pad}px"))
+                .pl(px(pad))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
@@ -845,7 +840,7 @@ impl Workbench {
         let mut bar = div()
             .id("debug-toolbar")
             .class("debug-toolbar")
-            .style(format!("left: {x:.1}px;"))
+            .left(px(x))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(div().class("debug-drag").child("⠿"));
         if paused {
@@ -1020,7 +1015,7 @@ impl Workbench {
             if total >= 300 { "+" } else { "" }
         )));
 
-        let results = self.search_results.clone();
+        let results = &self.search_results;
         let mut i = 0;
         while i < results.len() {
             let path = results[i].path.clone();
@@ -1038,10 +1033,10 @@ impl Workbench {
                     .child(span().class("tree-label").child(rel)),
             );
             while i < results.len() && results[i].path == path {
-                let hit = results[i].clone();
-                let p = hit.path.clone();
-                let line = hit.line;
-                let col = hit.col;
+                let p = results[i].path.clone();
+                let line = results[i].line;
+                let col = results[i].col;
+                let preview = &results[i].preview;
                 let hit_id = format!("search-hit-{i}");
                 body = body.child(
                     div()
@@ -1059,8 +1054,8 @@ impl Workbench {
                             this.focus = FocusArea::Editor;
                             cx.notify();
                         }))
-                        .child(span().class("hit-line").child(format!("{}", hit.line + 1)))
-                        .child(span().class("hit-text").child(hit.preview.clone())),
+                        .child(span().class("hit-line").child(format!("{}", line + 1)))
+                        .child(span().class("hit-text").child(preview.clone())),
                 );
                 i += 1;
             }
@@ -1107,6 +1102,13 @@ impl Workbench {
         let excludes = self.settings.search_exclude.clone();
         let case_sensitive = self.search_case_sensitive;
         let whole_word = self.search_whole_word;
+        let files: Vec<PathBuf> = self
+            .workspace
+            .file_index
+            .iter()
+            .take(20_000)
+            .cloned()
+            .collect();
         let sender = cx.ui_sender();
         let weak = cx.weak_entity();
         let _ = thread::Builder::new()
@@ -1117,8 +1119,9 @@ impl Workbench {
                 if shared_token.load(std::sync::atomic::Ordering::SeqCst) != token {
                     return;
                 }
-                let hits = search_text_options(
+                let hits = search_text_in_files(
                     &root,
+                    &files,
                     &query,
                     300,
                     &excludes,

@@ -34,8 +34,8 @@ fn ansi256_rgb(i: u8) -> (u8, u8, u8) {
     }
 }
 
-fn hex(r: u8, g: u8, b: u8) -> String {
-    format!("#{r:02x}{g:02x}{b:02x}")
+fn term_rgb(r: u8, g: u8, b: u8) -> Rgba {
+    rgb(((r as u32) << 16) | ((g as u32) << 8) | b as u32)
 }
 
 impl Workbench {
@@ -715,7 +715,7 @@ impl Workbench {
         };
         div()
             .class("panel")
-            .style(format!("height: {}px;", self.panel_h))
+            .h(px(self.panel_h))
             .child(header)
             .child(body)
     }
@@ -891,7 +891,7 @@ impl Workbench {
             return div().id("panel-body").class("panel-body");
         };
         let scroll_back = view.scroll_back.min(view.model.scrollback_len());
-        let visible = view.model.visible_rows(view.rows, scroll_back);
+        let visible = view.model.visible_row_refs(view.rows, scroll_back);
         let total = view.model.scrollback_len() + view.model.rows();
         let bottom = total.saturating_sub(scroll_back);
         let start = bottom.saturating_sub(visible.len());
@@ -994,40 +994,56 @@ impl Workbench {
 
         for (ri, row) in visible.iter().enumerate() {
             let mut row_el = div().class("term-row");
-            // Group runs of cells with identical styling.
+            let abs_row = start + ri;
+            let selected_cols = selection.and_then(|(a, b)| {
+                if abs_row < a.0 || abs_row > b.0 {
+                    None
+                } else {
+                    Some((
+                        if abs_row == a.0 { a.1 } else { 0 },
+                        if abs_row == b.0 {
+                            b.1
+                        } else {
+                            usize::MAX
+                        },
+                    ))
+                }
+            });
+            // Group runs of cells with identical styling. The style signature
+            // is compared structurally per cell; CSS class/color strings are
+            // only allocated when a run actually starts.
             let mut run_text = String::new();
-            let mut run_sig: Option<(String, Option<String>, Option<String>)> = None;
+            let mut run_sig: Option<((String, Option<Rgba>, Option<Rgba>), TermStyleKey)> =
+                None;
             let mut spans: Vec<Div> = Vec::new();
             let flush = |run_text: &mut String,
-                             run_sig: &mut Option<(String, Option<String>, Option<String>)>,
+                             run_sig: &mut Option<(
+                (String, Option<Rgba>, Option<Rgba>),
+                TermStyleKey,
+            )>,
                              spans: &mut Vec<Div>| {
                 if run_text.is_empty() {
                     return;
                 }
-                if let Some((class, fg, bg)) = run_sig.take() {
+                if let Some(((class, fg, bg), _)) = run_sig.take() {
                     let mut sp = span().class(class).child(std::mem::take(run_text));
                     if let Some(fg) = fg {
-                        sp = sp.css("color", fg);
+                        sp = sp.text_color(fg);
                     }
                     if let Some(bg) = bg {
-                        sp = sp.css("background", bg);
+                        sp = sp.bg(bg);
                     }
                     spans.push(sp);
                 }
             };
             for (ci, cell) in row.iter().enumerate() {
-                let is_cursor = cursor_visible
-                    && cursor_display == Some(ri)
-                    && ci == ccol;
-                let abs_row = start + ri;
-                let is_selected = selection.is_some_and(|(a, b)| {
-                    let pos = (abs_row, ci);
-                    pos >= a && pos <= b
-                });
-                let sig = cell_style(cell, is_cursor, focused, is_selected);
-                if run_sig.as_ref() != Some(&sig) {
+                let is_cursor = cursor_visible && cursor_display == Some(ri) && ci == ccol;
+                let is_selected = selected_cols.is_some_and(|(a, b)| ci >= a && ci <= b);
+                let key = term_style_key(cell, is_cursor, focused, is_selected);
+                if run_sig.as_ref().is_none_or(|(_, k)| *k != key) {
                     flush(&mut run_text, &mut run_sig, &mut spans);
-                    run_sig = Some(sig);
+                    let style = cell_style(cell, is_cursor, focused, is_selected);
+                    run_sig = Some((style, key));
                 }
                 run_text.push(cell.ch);
             }
@@ -1059,7 +1075,8 @@ impl Workbench {
             let menu = div()
                 .id("terminal-menu")
                 .class("terminal-menu")
-                .style(format!("left: {mx:.1}px; top: {my:.1}px;"))
+                .left(px(mx))
+                .top(px(my))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
                     menu_item("terminal-menu-copy", "Copy")
@@ -1127,12 +1144,52 @@ fn terminal_cell_at(
 }
 
 /// Class and optional inline colors for one terminal cell.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TermStyleKey {
+    cursor: u8,
+    selected: bool,
+    fg: TermColor,
+    bg: TermColor,
+    flags: u8,
+}
+
+fn term_style_key(
+    cell: &Cell,
+    is_cursor: bool,
+    focused: bool,
+    is_selected: bool,
+) -> TermStyleKey {
+    if is_cursor {
+        return TermStyleKey {
+            cursor: if focused { 1 } else { 2 },
+            selected: false,
+            fg: TermColor::Default,
+            bg: TermColor::Default,
+            flags: 0,
+        };
+    }
+    let (fg, bg) = if cell.inverse {
+        (cell.bg, cell.fg)
+    } else {
+        (cell.fg, cell.bg)
+    };
+    TermStyleKey {
+        cursor: 0,
+        selected: is_selected,
+        fg,
+        bg,
+        flags: (cell.bold as u8)
+            | ((cell.italic as u8) << 1)
+            | ((cell.underline as u8) << 2),
+    }
+}
+
 fn cell_style(
     cell: &Cell,
     is_cursor: bool,
     focused: bool,
     is_selected: bool,
-) -> (String, Option<String>, Option<String>) {
+) -> (String, Option<Rgba>, Option<Rgba>) {
     if is_cursor {
         return (
             if focused {
@@ -1153,25 +1210,25 @@ fn cell_style(
     } else {
         (cell.fg, cell.bg)
     };
-    let mut fg_css: Option<String> = None;
-    let mut bg_css: Option<String> = None;
+    let mut fg_css: Option<Rgba> = None;
+    let mut bg_css: Option<Rgba> = None;
     match fg {
         TermColor::Default => {}
         TermColor::Indexed(i) if i < 16 => classes.push(format!("term-fg-{i}")),
         TermColor::Indexed(i) => {
             let (r, g, b) = ansi256_rgb(i);
-            fg_css = Some(hex(r, g, b));
+            fg_css = Some(term_rgb(r, g, b));
         }
-        TermColor::Rgb(r, g, b) => fg_css = Some(hex(r, g, b)),
+        TermColor::Rgb(r, g, b) => fg_css = Some(term_rgb(r, g, b)),
     }
     match bg {
         TermColor::Default => {}
         TermColor::Indexed(i) if i < 16 => classes.push(format!("term-bg-{i}")),
         TermColor::Indexed(i) => {
             let (r, g, b) = ansi256_rgb(i);
-            bg_css = Some(hex(r, g, b));
+            bg_css = Some(term_rgb(r, g, b));
         }
-        TermColor::Rgb(r, g, b) => bg_css = Some(hex(r, g, b)),
+        TermColor::Rgb(r, g, b) => bg_css = Some(term_rgb(r, g, b)),
     }
     if cell.bold {
         classes.push("term-bold".into());

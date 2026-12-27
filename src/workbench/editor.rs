@@ -8,16 +8,18 @@ use blenderui::prelude::*;
 use std::rc::Rc;
 
 use crate::model::document::{
-    Motion, Position, TAB_WIDTH, byte_of_col, char_col_from_utf16, display_col,
+    FindMatch, Motion, Position, TAB_WIDTH, byte_of_col, char_col_from_utf16, display_col,
     expand_tabs_with_width,
 };
 use crate::model::keymap::{Chord, Lookup, normalize_key};
 use crate::model::settings::Theme;
-use crate::model::syntax::TokenKind;
+use crate::model::syntax::{Language, TokenKind};
 use crate::model::theme::ColorTheme;
 
 use super::LINE_H;
-use super::{FocusArea, OpenDoc, Overlay, SidebarView, TEXT_PAD, Workbench};
+use super::{
+    FindCache, FocusArea, OpenDoc, Overlay, ScopeSymbolCache, SidebarView, TEXT_PAD, Workbench,
+};
 
 /// One visible display row (a logical line, or a wrapped segment of it).
 struct RowView {
@@ -196,20 +198,162 @@ fn minimap_colors(theme: &ColorTheme) -> [Rgba; 6] {
     ]
 }
 
-fn minimap_kind(kind: TokenKind) -> u8 {
-    match kind {
-        TokenKind::Comment => 1,
-        TokenKind::Keyword | TokenKind::Control => 2,
-        TokenKind::String | TokenKind::Heading | TokenKind::Link => 3,
-        TokenKind::Number | TokenKind::Constant => 4,
-        TokenKind::Type
-        | TokenKind::Function
-        | TokenKind::Macro
-        | TokenKind::Property
-        | TokenKind::Attribute
-        | TokenKind::Tag
-        | TokenKind::Variable => 5,
-        _ => 0,
+/// True for words that should be highlighted like keywords in the minimap.
+fn minimap_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "as" | "async" | "await" | "break" | "case" | "catch" | "class" | "const"
+            | "continue" | "def" | "default" | "do" | "else" | "enum" | "export" | "extends"
+            | "false" | "finally" | "fn" | "for" | "from" | "fun" | "func" | "function"
+            | "if" | "impl" | "import" | "in" | "interface" | "is" | "lambda" | "let"
+            | "loop" | "match" | "mod" | "mut" | "new" | "nil" | "none" | "None" | "not"
+            | "null" | "or" | "package" | "pass" | "pub" | "public" | "raise" | "return"
+            | "select" | "static" | "struct" | "super" | "switch" | "this" | "throw"
+            | "trait" | "true" | "True" | "False" | "try" | "type" | "typeof" | "union"
+            | "unsafe" | "use" | "var" | "void" | "where" | "while" | "with" | "yield"
+    )
+}
+
+/// Bounded, allocation-light syntax-colour runs for one minimap line.
+///
+/// The minimap shows at most 88 columns per sampled line, so lexing those
+/// columns directly is far cheaper than driving the full TextMate parser for
+/// hundreds of non-adjacent lines (which also used to invalidate/resync its
+/// parse cache on every edit).
+fn minimap_line_bars(line: &str, lang: Language, row: usize, out: &mut Vec<super::MinimapBar>) {
+    if lang == Language::Plain {
+        return;
+    }
+    const MINIMAP_COLS: usize = 88;
+    const SCALE: f32 = 0.72;
+    const MAX_BARS: usize = 28;
+
+    let hash_comments = matches!(
+        lang,
+        Language::Python
+            | Language::Yaml
+            | Language::Shell
+            | Language::Ruby
+            | Language::Toml
+    );
+    let dash_comments = matches!(lang, Language::Sql | Language::Lua);
+    let angle_comments = matches!(lang, Language::Html | Language::Xml);
+
+    let mut bars = 0usize;
+    let mut push = |out: &mut Vec<super::MinimapBar>, kind: u8, start: usize, end: usize| {
+        if end <= start || bars >= MAX_BARS {
+            return;
+        }
+        out.push(super::MinimapBar {
+            row,
+            x: start as f32 * SCALE,
+            width: ((end - start) as f32 * SCALE).max(1.0),
+            kind,
+        });
+        bars += 1;
+    };
+
+    let mut chars = line.chars().take(MINIMAP_COLS).enumerate().peekable();
+    let mut expect_name = false;
+    while let Some((col, ch)) = chars.next() {
+        if ch.is_whitespace() {
+            expect_name = false;
+            continue;
+        }
+        let next = chars.peek().map(|&(_, c)| c);
+        let comment = (ch == '/' && (next == Some('/') || next == Some('*')))
+            || (hash_comments && ch == '#')
+            || (dash_comments && ch == '-' && next == Some('-'))
+            || (angle_comments && ch == '<' && next == Some('!'));
+        if comment {
+            let end = chars.last().map(|(c, _)| c + 1).unwrap_or(col + 1);
+            push(out, 1, col, end);
+            break;
+        }
+        if ch == '"' || ch == '\'' || ch == '`' {
+            let quote = ch;
+            let mut end = col + 1;
+            let mut escaped = false;
+            for (c, n) in chars.by_ref() {
+                end = c + 1;
+                if escaped {
+                    escaped = false;
+                } else if n == '\\' {
+                    escaped = true;
+                } else if n == quote {
+                    break;
+                }
+            }
+            push(out, 3, col, end);
+            expect_name = false;
+            continue;
+        }
+        if ch.is_ascii_digit() {
+            let mut end = col + 1;
+            while let Some(&(c, n)) = chars.peek() {
+                if n.is_ascii_alphanumeric() || n == '_' || n == '.' {
+                    end = c + 1;
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            push(out, 4, col, end);
+            expect_name = false;
+            continue;
+        }
+        if ch.is_alphabetic() || ch == '_' {
+            let mut word = [0u8; 32];
+            let mut word_len = 0usize;
+            let mut overflow = false;
+            let mut push_word = |n: char| {
+                if (n.is_ascii_alphanumeric() || n == '_') && !overflow {
+                    if word_len < word.len() {
+                        word[word_len] = n as u8;
+                        word_len += 1;
+                    } else {
+                        overflow = true;
+                    }
+                } else {
+                    overflow = true;
+                }
+            };
+            push_word(ch);
+            let mut end = col + 1;
+            while let Some(&(c, n)) = chars.peek() {
+                if n.is_alphanumeric() || n == '_' {
+                    push_word(n);
+                    end = c + 1;
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            let word = if overflow {
+                ""
+            } else {
+                std::str::from_utf8(&word[..word_len]).unwrap_or("")
+            };
+            let kind = if expect_name {
+                expect_name = false;
+                5
+            } else if minimap_keyword(word) {
+                expect_name = matches!(
+                    word,
+                    "def" | "class" | "fn" | "struct" | "enum" | "trait" | "impl"
+                        | "function" | "func" | "fun" | "interface" | "type"
+                );
+                2
+            } else {
+                5
+            };
+            push(out, kind, col, end);
+            continue;
+        }
+        expect_name = false;
+        // Punctuation/operators are drawn as plain text runs only when they
+        // start a new visual segment; skipping them keeps the minimap sparse
+        // like VS Code's sampled rows.
     }
 }
 
@@ -828,15 +972,36 @@ impl Workbench {
         self.jump_to_find(0);
     }
 
-    fn find_matches(&self) -> Vec<crate::model::document::FindMatch> {
-        let Some(open) = self.active_doc() else {
-            return Vec::new();
-        };
-        if self.find.query.is_empty() {
-            return Vec::new();
+    fn find_matches_for(&mut self, idx: usize) -> Rc<Vec<FindMatch>> {
+        let query = self.find.query.clone();
+        let case = self.find.case_sensitive;
+        if query.is_empty() {
+            return Rc::new(Vec::new());
         }
-        open.doc
-            .find_all(&self.find.query, self.find.case_sensitive, 2000)
+        let Some(open) = self.docs.get_mut(idx) else {
+            return Rc::new(Vec::new());
+        };
+        let version = open.doc.version;
+        if let Some(cache) = &open.find_cache {
+            if cache.version == version && cache.case_sensitive == case && cache.query == query {
+                return cache.matches.clone();
+            }
+        }
+        let matches = Rc::new(open.doc.find_all(&query, case, 2000));
+        open.find_cache = Some(FindCache {
+            version,
+            query,
+            case_sensitive: case,
+            matches: matches.clone(),
+        });
+        matches
+    }
+
+    fn find_matches(&mut self) -> Rc<Vec<FindMatch>> {
+        match self.active {
+            Some(idx) if idx < self.docs.len() => self.find_matches_for(idx),
+            _ => Rc::new(Vec::new()),
+        }
     }
 
     fn jump_to_find(&mut self, index: usize) {
@@ -1259,11 +1424,8 @@ impl Workbench {
         let mut dropdown = div()
             .id("editor-tab-menu")
             .class("menu-dropdown editor-tab-menu")
-            .style(format!(
-                "left: {:.1}px; top: {:.1}px;",
-                x.max(8.0),
-                y.max(8.0)
-            ));
+            .left(px(x.max(8.0)))
+            .top(px(y.max(8.0)));
         for (id, label, key, cmd) in entries {
             let mut row = div()
                 .id(id)
@@ -1449,30 +1611,86 @@ impl Workbench {
         bar.child(self.render_tab_actions(0, cx))
     }
 
-    fn active_scope_symbol_for(&self, doc_idx: Option<usize>) -> Option<String> {
-        let open = doc_idx.and_then(|i| self.docs.get(i))?;
-        let cursor_line = open.doc.cursor().line;
-        for line_idx in (0..=cursor_line.min(open.doc.line_count().saturating_sub(1))).rev() {
-            let line = open.doc.line(line_idx);
-            let trimmed = line.trim_start();
-            for kw in [
-                "def ", "class ", "async def ", "fn ", "pub fn ", "struct ", "enum ",
-                "trait ", "impl ", "function ", "const ", "interface ", "type ",
-            ] {
-                let Some(rest) = trimmed.strip_prefix(kw) else {
-                    continue;
-                };
-                let rest = rest.trim_start();
-                let name: String = rest
-                    .chars()
-                    .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$')
-                    .collect();
-                if !name.is_empty() {
-                    return Some(name);
-                }
+    fn scope_symbol_header(line: &str) -> Option<String> {
+        let trimmed = line.trim_start();
+        for kw in [
+            "def ", "class ", "async def ", "fn ", "pub fn ", "struct ", "enum ",
+            "trait ", "impl ", "function ", "const ", "interface ", "type ",
+        ] {
+            let Some(rest) = trimmed.strip_prefix(kw) else {
+                continue;
+            };
+            let rest = rest.trim_start();
+            let end = rest
+                .char_indices()
+                .find(|&(_, c)| !(c.is_alphanumeric() || c == '_' || c == '$'))
+                .map(|(i, _)| i)
+                .unwrap_or(rest.len());
+            if end > 0 {
+                return Some(rest[..end].to_string());
             }
         }
         None
+    }
+
+    fn active_scope_symbol_for(&mut self, doc_idx: Option<usize>) -> Option<String> {
+        let idx = doc_idx?;
+        let cursor_line = self.docs.get(idx)?.doc.cursor().line;
+        let version = self.docs[idx].doc.version;
+        if let Some(cache) = &self.docs[idx].scope_cache {
+            if cache.cursor_line == cursor_line {
+                if cache.version == version {
+                    return cache.name.clone();
+                }
+                let changes = self.docs[idx].doc.changes();
+                if !changes.is_empty() {
+                    let cursor_header = Self::scope_symbol_header(
+                        &self.docs[idx].doc.line(cursor_line),
+                    )
+                    .is_some();
+                    let safe = match cache.header_line {
+                        Some(header_line) => {
+                            !cursor_header
+                                && changes
+                                    .iter()
+                                    .all(|ch| ch.start.line > header_line && ch.end.line > header_line)
+                        }
+                        None => {
+                            !cursor_header
+                                && changes.iter().all(|ch| ch.start.line >= cursor_line)
+                        }
+                    };
+                    if safe {
+                        let name = cache.name.clone();
+                        if let Some(cache) = self.docs[idx].scope_cache.as_mut() {
+                            cache.version = version;
+                        }
+                        return name;
+                    }
+                }
+            }
+        }
+        let line_count = self.docs[idx].doc.line_count();
+        let cursor_line = cursor_line.min(line_count.saturating_sub(1));
+        let mut found = None;
+        for line_idx in (0..=cursor_line).rev() {
+            let line = self.docs[idx].doc.line(line_idx);
+            if let Some(name) = Self::scope_symbol_header(&line) {
+                found = Some((line_idx, name));
+                break;
+            }
+        }
+        let (header_line, name) = match found {
+            Some((line, name)) => (Some(line), Some(name)),
+            None => (None, None),
+        };
+        self.docs[idx].scope_cache = Some(ScopeSymbolCache {
+            version,
+            cursor_line,
+            header_line,
+            name: name.clone(),
+        });
+        name
     }
 
     fn render_breadcrumbs(&mut self, cx: &mut Context<Self>) -> Div {
@@ -1499,7 +1717,8 @@ impl Workbench {
             }
             crumbs = crumbs.child(span().class("crumb-item").child(seg.clone()));
         }
-        if let Some(symbol) = self.active_scope_symbol_for(doc_idx) {
+        let symbol = self.active_scope_symbol_for(doc_idx);
+        if let Some(symbol) = symbol {
             crumbs = crumbs
                 .child(span().class("crumb-sep").child("›"))
                 .child(
@@ -1614,11 +1833,7 @@ impl Workbench {
                 open.doc.selection,
             )
         };
-        let doc_path = self.docs[idx]
-            .doc
-            .path
-            .clone()
-            .map(|p| p.canonicalize().unwrap_or(p));
+        let doc_path = self.docs[idx].doc.path.clone();
         let debug_breakpoints = doc_path
             .as_ref()
             .map(|p| self.debug.breakpoints.for_path(p))
@@ -1640,6 +1855,7 @@ impl Workbench {
         // previous line's string without per-frame hash-map bookkeeping.
         let mut cached_line = usize::MAX;
         let mut cached_text: Rc<String> = Rc::new(String::new());
+        let mut cached_len = 0usize;
         for r in first_row..=last_row {
             let (line, start_col, end_col, first_seg, foldable, folded) = if let Some(w) = &wrap {
                 match w.row(r) {
@@ -1655,17 +1871,25 @@ impl Workbench {
                 }
             } else {
                 // Unwrapped fast path: line end column comes from the rope's
-                // cached line lengths (O(log chunks), no char scan).
-                (r, 0, usize::MAX, true, false, false)
+                // cached line lengths (O(log chunks), no char scan). Fold
+                // chevrons still come from the cached fold ranges even when no
+                // wrap layout is built (the common editing case).
+                let foldable = self.docs[idx]
+                    .fold_ranges
+                    .binary_search_by_key(&r, |range| range.0)
+                    .is_ok_and(|i| self.docs[idx].fold_ranges[i].1 > r);
+                (r, 0, usize::MAX, true, foldable, false)
             };
-            let text = if line == cached_line {
-                cached_text.clone()
+            let line_len = if line == cached_line {
+                cached_len
             } else {
+                let (line_text, len) = self.docs[idx].doc.line_with_len(line);
                 cached_line = line;
-                cached_text = Rc::new(self.docs[idx].doc.line(line).into_owned());
-                cached_text.clone()
+                cached_len = len;
+                cached_text = Rc::new(line_text.into_owned());
+                len
             };
-            let line_len = self.docs[idx].doc.line_len(line);
+            let text = cached_text.clone();
             let end_col = if end_col == usize::MAX { line_len } else { end_col };
             rows.push(RowView {
                 row: r,
@@ -1687,7 +1911,7 @@ impl Workbench {
         let mut find_count = 0usize;
         let mut find_current = 0usize;
         if find_open && !find_query.is_empty() {
-            let matches = self.docs[idx].doc.find_all(&find_query, find_case, 2000);
+            let matches = self.find_matches_for(idx);
             find_count = matches.len();
             if find_count > 0 {
                 find_current = find_index.min(find_count - 1);
@@ -1871,7 +2095,7 @@ impl Workbench {
                 );
             }
         }
-        if let Some((open_pos, close_pos)) = self.docs[idx].doc.matching_bracket() {
+        if let Some((open_pos, close_pos)) = self.docs[idx].matching_bracket_cached() {
             for (bi, pos) in [open_pos, close_pos].iter().enumerate() {
                 let mapped = if let Some(w) = &wrap {
                     w.row_of_position(pos.line, pos.col)
@@ -2513,48 +2737,19 @@ impl Workbench {
             self.docs[idx].minimap.as_ref().unwrap().bars.clone()
         } else {
             let line_count = self.docs[idx].doc.line_count();
+            let lang = self.docs[idx].doc.language;
             let mut bars: Vec<super::MinimapBar> = Vec::with_capacity(rows);
-            const MINIMAP_COLS: usize = 88;
-            const SCALE: f32 = 0.72;
             if line_count > 0 {
                 for r in 0..rows {
                     let li = r * line_count / rows;
                     if li >= line_count {
                         continue;
                     }
-                    let text = self.docs[idx].doc.line(li).into_owned();
+                    let text = self.docs[idx].doc.line(li);
                     if text.trim().is_empty() {
                         continue;
                     }
-                    let tokens = self.docs[idx].doc.highlight_line_ref(li).to_vec();
-                    // Syntect tokens carry char columns; paint each token as
-                    // a mini colored run like VS Code's minimap.
-                    let mut painted = 0usize;
-                    for tok in tokens {
-                        if tok.start >= MINIMAP_COLS || painted >= 28 {
-                            break;
-                        }
-                        let end = tok.end.min(MINIMAP_COLS);
-                        if end <= tok.start {
-                            continue;
-                        }
-                        let has_ink = text
-                            .chars()
-                            .skip(tok.start)
-                            .take(end - tok.start)
-                            .any(|c| !c.is_whitespace());
-                        if !has_ink {
-                            continue;
-                        }
-                        let width = ((end - tok.start) as f32 * SCALE).max(1.0);
-                        bars.push(super::MinimapBar {
-                            row: r,
-                            x: tok.start as f32 * SCALE,
-                            width,
-                            kind: minimap_kind(tok.kind),
-                        });
-                        painted += 1;
-                    }
+                    minimap_line_bars(&text, lang, r, &mut bars);
                 }
             }
             let bars = Rc::new(bars);

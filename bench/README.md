@@ -91,7 +91,9 @@ rscode and VS Code receive:
 --extensions-dir <dir>/user-data/extensions <FOLDER>
 ```
 
-bucode receives only `<FOLDER>` plus `BUCODE_CONFIG_DIR`.
+bucode receives only `<FOLDER>` plus `BUCODE_CONFIG_DIR` and an isolated
+`HOME` under the scratch directory, so its VS Code extension discovery does
+not pick up the host user's personal `~/.vscode/extensions`.
 
 One warm-up run per editor is not counted. Measured rounds run the editors in
 a random order. Rounds 1..`--long-runs` measure idle CPU and memory between

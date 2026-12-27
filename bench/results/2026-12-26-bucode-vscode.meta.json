@@ -1,0 +1,39 @@
+{
+  "date": "2026-12-26 22:51:32 IST",
+  "folder": "/tmp/rscode-probe",
+  "folder_files": 2797,
+  "folder_dirs": 723,
+  "display": "Xvfb :90 1600x1000x24",
+  "cpu_model": "Intel(R) Core(TM) Ultra 7 258V",
+  "cores": 8,
+  "mem_gib": 30.8,
+  "kernel": "7.3.8-1-cachyos",
+  "load_before_run": 2.09,
+  "runs": 6,
+  "long_runs": 3,
+  "idle_from": 60.0,
+  "idle_seconds": 30.0,
+  "settings": {
+    "chat.disableAIFeatures": true
+  },
+  "fixture": "bench/fixtures/extensions/bench-first-call",
+  "configuration": "matched: no bundled extensions, same test extension activated in every app",
+  "apps": {
+    "bucode": {
+      "version": "bucode 0.2.0",
+      "binary": "/mnt/Programming/rusting/bucode/target/release/bucode",
+      "flags": []
+    },
+    "vscode": {
+      "version": "1.150.0",
+      "binary": "/usr/share/code/code",
+      "flags": [
+        "--no-sandbox",
+        "--disable-dev-shm-usage",
+        "--disable-extension",
+        "GitHub.copilot-chat"
+      ]
+    }
+  },
+  "python": "3.14.10"
+}

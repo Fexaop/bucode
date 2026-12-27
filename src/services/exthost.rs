@@ -266,7 +266,7 @@ pub struct ActiveEditorSnapshot {
     pub path: PathBuf,
     #[serde(default = "plaintext")]
     pub language_id: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub text: String,
     #[serde(default = "initial_version")]
     pub version: i64,
@@ -298,6 +298,15 @@ impl ActiveEditorSnapshot {
         self.version = version;
         self
     }
+}
+
+/// One incremental text replacement in the extension host's copy of a
+/// document. Positions use LSP's 0-based line and UTF-16 character units.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtTextChange {
+    pub start: ExtPosition,
+    pub end: ExtPosition,
+    pub text: String,
 }
 
 /// 0-based line/character position used by [`ExtEdit`].
@@ -443,6 +452,15 @@ pub enum ExtHostMessage {
     DidChange {
         path: PathBuf,
         text: String,
+        version: i64,
+    },
+    /// Incremental document change: the host applies the sequential UTF-16
+    /// ranges to its existing copy. Avoids serializing a whole large document
+    /// over the pipe on every keystroke.
+    #[serde(rename = "didChangeIncremental")]
+    DidChangeIncremental {
+        path: PathBuf,
+        changes: Vec<ExtTextChange>,
         version: i64,
     },
     #[serde(rename = "didSave")]
@@ -925,6 +943,19 @@ impl ExtensionHost {
         self.send(ExtHostMessage::DidChange {
             path: path.into(),
             text: text.into(),
+            version,
+        })
+    }
+
+    pub fn did_change_incremental(
+        &self,
+        path: impl Into<PathBuf>,
+        changes: Vec<ExtTextChange>,
+        version: i64,
+    ) -> bool {
+        self.send(ExtHostMessage::DidChangeIncremental {
+            path: path.into(),
+            changes,
             version,
         })
     }

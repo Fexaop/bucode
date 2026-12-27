@@ -134,45 +134,71 @@ pub fn parse_porcelain_z(input: &str) -> (Vec<GitChange>, Vec<GitChange>, Vec<Gi
     (staged, unstaged, conflicts)
 }
 
+/// Parse the `## ...` branch header emitted by
+/// `git status --porcelain=v1 --branch`: branch, upstream, ahead, behind.
+fn parse_branch_header(header: &str) -> (Option<String>, Option<String>, usize, usize) {
+    let rest = header.strip_prefix("## ").unwrap_or(header).trim();
+    if let Some(branch) = rest.strip_prefix("No commits yet on ") {
+        return (Some(branch.trim().to_string()), None, 0, 0);
+    }
+    let (branch_part, tracking) = rest
+        .split_once("...")
+        .map(|(b, t)| (b.trim(), Some(t.trim())))
+        .unwrap_or((rest, None));
+    let branch = if branch_part == "HEAD (no branch)" || branch_part == "HEAD" {
+        Some("HEAD".to_string())
+    } else if branch_part.is_empty() {
+        None
+    } else {
+        Some(branch_part.to_string())
+    };
+    let Some(tracking) = tracking else {
+        return (branch, None, 0, 0);
+    };
+    let mut parts = tracking.split_whitespace();
+    let upstream = parts.next().filter(|u| !u.is_empty()).map(str::to_string);
+    let mut ahead = 0usize;
+    let mut behind = 0usize;
+    if let Some(open) = tracking.find('[') {
+        let info = &tracking[open + 1..tracking.rfind(']').unwrap_or(tracking.len())];
+        for part in info.split(',') {
+            let part = part.trim();
+            if let Some(n) = part.strip_prefix("ahead ") {
+                ahead = n.trim().parse().unwrap_or(0);
+            } else if let Some(n) = part.strip_prefix("behind ") {
+                behind = n.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+    (branch, upstream, ahead, behind)
+}
+
 /// Query the repository containing `root`: branch, ahead/behind and changes.
 pub fn query_status(root: &Path) -> GitStatus {
-    let inside = run_git(root, &["rev-parse", "--is-inside-work-tree"])
-        .map(|s| s.trim() == "true")
-        .unwrap_or(false);
-    if !inside {
+    // One `git status --branch` call supplies branch, upstream, ahead/behind
+    // and the working-tree entries (instead of five separate git processes).
+    let out = match run_git(
+        root,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--branch",
+            "--untracked-files=normal",
+        ],
+    ) {
+        Ok(out) => out,
+        Err(_) => return GitStatus::default(),
+    };
+    let (header, body) = match out.split_once('\0') {
+        Some((header, body)) => (header, body),
+        None => (out.as_str(), ""),
+    };
+    if !header.starts_with("## ") {
         return GitStatus::default();
     }
-    let branch = run_git(root, &["symbolic-ref", "--short", "HEAD"])
-        .map(|s| s.trim().to_string())
-        .ok()
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            run_git(root, &["rev-parse", "--abbrev-ref", "HEAD"])
-                .map(|s| s.trim().to_string())
-                .ok()
-                .filter(|s| !s.is_empty())
-        });
-    let (ahead, behind) = run_git(root, &["rev-list", "--left-right", "--count", "HEAD...@{upstream}"])
-        .ok()
-        .and_then(|s| {
-            let mut parts = s.split_whitespace();
-            let a = parts.next()?.parse::<usize>().ok()?;
-            let b = parts.next()?.parse::<usize>().ok()?;
-            Some((a, b))
-        })
-        .unwrap_or((0, 0));
-    let upstream = run_git(
-        root,
-        &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
-    )
-    .ok()
-    .map(|s| s.trim().to_string())
-    .filter(|s| !s.is_empty());
-    let (staged, unstaged, conflicts) =
-        match run_git(root, &["status", "--porcelain=v1", "-z", "--untracked-files=normal"]) {
-            Ok(out) => parse_porcelain_z(&out),
-            Err(_) => (Vec::new(), Vec::new(), Vec::new()),
-        };
+    let (branch, upstream, ahead, behind) = parse_branch_header(header);
+    let (staged, unstaged, conflicts) = parse_porcelain_z(body);
     let recent_commits = run_git(root, &["log", "--pretty=format:%h %s", "-n", "8"])
         .map(|out| {
             out.lines()
