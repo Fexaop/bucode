@@ -555,29 +555,51 @@ impl Workbench {
                     self.diagnostics.insert(key, converted);
                 }
             }
-            ExtHostEvent::SettingUpdate { key, value, target } => {
+            ExtHostEvent::SettingUpdate {
+                request_id,
+                key,
+                value,
+                target,
+            } => {
+                let workspace_target = matches!(target, Some(2) | Some(3));
+                let mut failure = None;
                 if !key.is_empty() {
-                    let workspace_target = matches!(target, Some(2) | Some(3));
+                    let remove = value.is_null();
                     let result = if workspace_target {
                         self.workspace
                             .root
                             .as_ref()
                             .ok_or_else(|| "no workspace open".to_string())
                             .and_then(|root| {
-                                crate::model::settings::write_workspace_setting(root, &key, value)
+                                if remove {
+                                    crate::model::settings::delete_workspace_setting(root, &key)
+                                } else {
+                                    crate::model::settings::write_workspace_setting(
+                                        root, &key, value,
+                                    )
+                                }
                             })
+                    } else if remove {
+                        crate::model::settings::delete_user_setting(&self.config_dir, &key)
                     } else {
                         crate::model::settings::write_user_setting(&self.config_dir, &key, value)
                     };
                     if let Err(err) = result {
                         self.push_output(format!("Extension setting update '{key}' failed: {err}"));
+                        failure = Some(err);
                     } else {
+                        // Send the refreshed snapshot before acknowledging so
+                        // `await update()` observes the new value immediately.
                         self.reload_config();
                         self.status_message = Some(format!(
-                            "Setting updated{}: {key}",
+                            "Setting {}{}: {key}",
+                            if remove { "removed" } else { "updated" },
                             if workspace_target { " (workspace)" } else { "" }
                         ));
                     }
+                }
+                if let Some(host) = &self.exthost {
+                    host.ack_setting_update(request_id, failure.is_none(), failure);
                 }
             }
             ExtHostEvent::TreeProvider { view_id } => {

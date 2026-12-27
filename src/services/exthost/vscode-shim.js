@@ -28,6 +28,21 @@ function standaloneBridge() {
     getSettings() {
       return {};
     },
+    getSettingDefaults() {
+      return {};
+    },
+    getSettingDefault() {
+      return { found: false };
+    },
+    getSettingSchema() {
+      return null;
+    },
+    getLanguageSettingDefaults() {
+      return {};
+    },
+    getLanguageSettingDefault() {
+      return { found: false };
+    },
     getWorkspaceRoot() {
       return null;
     },
@@ -1832,38 +1847,244 @@ function lookupSetting(settings, fullKey) {
   return lookupPath(settings, String(fullKey).split('.'));
 }
 
-function getConfiguration(section) {
+function languageScopeId(scope) {
+  if (!scope) return undefined;
+  if (typeof scope === 'string') return scope || undefined;
+  if (typeof scope === 'object') {
+    if (typeof scope.languageId === 'string' && scope.languageId) return scope.languageId;
+    if (scope.document && typeof scope.document.languageId === 'string' && scope.document.languageId) {
+      return scope.document.languageId;
+    }
+  }
+  return undefined;
+}
+
+function languageSettingsFor(settings, languageId) {
+  if (!languageId || !settings || typeof settings !== 'object') return null;
+  const bracket = `[${languageId}]`;
+  const merged = {};
+  let found = false;
+  const nested = settings[bracket];
+  if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+    for (const [key, value] of Object.entries(nested)) {
+      merged[key] = value;
+      found = true;
+    }
+  }
+  // Also accept flat bracket-prefixed keys written by simple JSONC merges.
+  const flatPrefix = `${bracket}.`;
+  for (const [key, value] of Object.entries(settings)) {
+    if (key.startsWith(flatPrefix)) {
+      merged[key.slice(flatPrefix.length)] = value;
+      found = true;
+    }
+  }
+  return found ? merged : null;
+}
+
+function configDefaultFor(fullKey) {
+  if (typeof bridge.getSettingDefault === 'function') {
+    const result = bridge.getSettingDefault(fullKey);
+    if (result && typeof result === 'object' && Object.prototype.hasOwnProperty.call(result, 'found')) {
+      return result;
+    }
+    return result !== undefined && result !== null ? { found: true, value: result } : { found: false };
+  }
+  const defaults = typeof bridge.getSettingDefaults === 'function' ? bridge.getSettingDefaults() : null;
+  if (defaults && typeof defaults === 'object' && Object.prototype.hasOwnProperty.call(defaults, fullKey)) {
+    return { found: true, value: defaults[fullKey] };
+  }
+  return { found: false };
+}
+
+function languageConfigDefaultFor(languageId, fullKey) {
+  if (!languageId) return { found: false };
+  if (typeof bridge.getLanguageSettingDefault === 'function') {
+    const result = bridge.getLanguageSettingDefault(languageId, fullKey);
+    if (result && typeof result === 'object' && Object.prototype.hasOwnProperty.call(result, 'found')) {
+      return result;
+    }
+    return result !== undefined && result !== null ? { found: true, value: result } : { found: false };
+  }
+  const defaults =
+    typeof bridge.getLanguageSettingDefaults === 'function'
+      ? bridge.getLanguageSettingDefaults(languageId)
+      : null;
+  if (defaults && typeof defaults === 'object' && Object.prototype.hasOwnProperty.call(defaults, fullKey)) {
+    return { found: true, value: defaults[fullKey] };
+  }
+  return { found: false };
+}
+
+function setNestedConfigValue(target, parts, value) {
+  if (!parts.length) return;
+  let current = target;
+  for (let i = 0; i < parts.length - 1; i++) {
+    const part = parts[i];
+    if (!current[part] || typeof current[part] !== 'object' || Array.isArray(current[part])) {
+      current[part] = {};
+    }
+    current = current[part];
+  }
+  current[parts[parts.length - 1]] = value;
+}
+
+function collectConfigSection(settings, prefix) {
+  if (!prefix) return { found: true, value: settings };
+  const out = {};
+  let found = false;
+  const direct = lookupSetting(settings, prefix);
+  if (direct.found) {
+    if (direct.value && typeof direct.value === 'object' && !Array.isArray(direct.value)) {
+      Object.assign(out, direct.value);
+      found = true;
+    } else {
+      return direct;
+    }
+  }
+  const flatPrefix = `${prefix}.`;
+  for (const [key, value] of Object.entries(settings || {})) {
+    if (key.startsWith(flatPrefix)) {
+      setNestedConfigValue(out, key.slice(flatPrefix.length).split('.'), value);
+      found = true;
+    }
+  }
+  return found ? { found: true, value: out } : { found: false };
+}
+
+function collectDefaultSection(prefix, languageId) {
+  const out = {};
+  const apply = (source) => {
+    if (!source || typeof source !== 'object') return;
+    for (const [key, value] of Object.entries(source)) {
+      if (!prefix) {
+        out[key] = value;
+        continue;
+      }
+      if (!key.startsWith(`${prefix}.`)) continue;
+      setNestedConfigValue(out, key.slice(prefix.length + 1).split('.'), value);
+    }
+  };
+  apply(typeof bridge.getSettingDefaults === 'function' ? bridge.getSettingDefaults() : {});
+  if (languageId) {
+    const langDefaults =
+      typeof bridge.getLanguageSettingDefaults === 'function'
+        ? bridge.getLanguageSettingDefaults(languageId)
+        : {};
+    if (langDefaults && typeof langDefaults === 'object') {
+      for (const [key, value] of Object.entries(langDefaults)) {
+        if (typeof bridge.getLanguageSettingDefault === 'function') {
+          const allowed = bridge.getLanguageSettingDefault(languageId, key);
+          if (!allowed || !allowed.found) continue;
+        }
+        if (!prefix) {
+          out[key] = value;
+          continue;
+        }
+        if (!key.startsWith(`${prefix}.`)) continue;
+        setNestedConfigValue(out, key.slice(prefix.length + 1).split('.'), value);
+      }
+    }
+  }
+  return out;
+}
+
+function resolveConfigurationValue(fullKey, languageId) {
+  const settings = (bridge.getSettings ? bridge.getSettings() : {}) || {};
+  if (languageId) {
+    const languageSettings = languageSettingsFor(settings, languageId);
+    if (languageSettings) {
+      const override = lookupSetting(languageSettings, fullKey);
+      if (override.found) return override;
+    }
+  }
+  const explicit = lookupSetting(settings, fullKey);
+  if (explicit.found) return explicit;
+  if (languageId) {
+    const languageDefault = languageConfigDefaultFor(languageId, fullKey);
+    if (languageDefault.found) return languageDefault;
+  }
+  return configDefaultFor(fullKey);
+}
+
+function getConfiguration(section, scope) {
   const prefix = section === undefined || section === null ? '' : String(section);
+  const languageId = languageScopeId(scope);
   const fullKey = (key) => (prefix ? `${prefix}.${key}` : String(key));
   const settingsNow = () => (bridge.getSettings ? bridge.getSettings() : {}) || {};
   return {
     get(key, defaultValue) {
       if (key === undefined || key === null || key === '') {
-        if (!prefix) return settingsNow();
-        const single = lookupSetting(settingsNow(), prefix);
-        return single.found ? single.value : defaultValue;
+        const settings = settingsNow();
+        const explicit = collectConfigSection(settings, prefix);
+        const defaults = collectDefaultSection(prefix, languageId);
+        if (!prefix) {
+          const merged = { ...defaults, ...settings };
+          return Object.keys(merged).length > 0 || defaultValue === undefined ? merged : defaultValue;
+        }
+        if (explicit.found && explicit.value !== undefined) {
+          if (
+            explicit.value &&
+            typeof explicit.value === 'object' &&
+            !Array.isArray(explicit.value) &&
+            Object.keys(defaults).length > 0
+          ) {
+            return { ...defaults, ...explicit.value };
+          }
+          return explicit.value;
+        }
+        if (Object.keys(defaults).length > 0) return defaults;
+        return defaultValue;
       }
-      const result = lookupSetting(settingsNow(), fullKey(key));
+      const result = resolveConfigurationValue(fullKey(key), languageId);
       return result.found ? result.value : defaultValue;
     },
     has(key) {
-      return lookupSetting(settingsNow(), fullKey(key)).found;
+      return resolveConfigurationValue(fullKey(key), languageId).found;
     },
     inspect(key) {
-      const result = lookupSetting(settingsNow(), fullKey(key));
-      return {
-        key: fullKey(key),
-        defaultValue: undefined,
-        globalValue: result.found ? result.value : undefined,
-        workspaceValue: result.found ? result.value : undefined,
+      const full = fullKey(key);
+      const settings = settingsNow();
+      const explicit = lookupSetting(settings, full);
+      const languageOverride = languageId
+        ? lookupSetting(languageSettingsFor(settings, languageId) || {}, full)
+        : { found: false };
+      const languageDefault = languageId
+        ? languageConfigDefaultFor(languageId, full)
+        : { found: false };
+      const defaultValue = configDefaultFor(full);
+      const result = {
+        key: full,
+        defaultValue: defaultValue.found ? defaultValue.value : undefined,
+        defaultLanguageValue: languageDefault.found ? languageDefault.value : undefined,
+        globalValue: explicit.found ? explicit.value : undefined,
+        workspaceValue: explicit.found ? explicit.value : undefined,
         workspaceFolderValue: undefined,
+        globalLanguageValue: languageOverride.found ? languageOverride.value : undefined,
+        workspaceLanguageValue: undefined,
+        workspaceFolderLanguageValue: undefined,
       };
+      if (languageId) result.languageIds = [languageId];
+      return result;
     },
-    update(key, value, configurationTarget) {
-      if (bridge.updateSetting) {
-        bridge.updateSetting(fullKey(key), value, configurationTarget);
-      } else {
-        bridge.send({ type: 'settingUpdate', key: fullKey(key), value, target: configurationTarget });
+    update(key, value, configurationTarget, overrideInLanguage) {
+      let updateKey = fullKey(key);
+      if (overrideInLanguage && languageId) {
+        updateKey = `[${languageId}].${updateKey}`;
+      }
+      let target = configurationTarget;
+      if (target === true) target = 3;
+      else if (target === false) target = 1;
+      if (typeof bridge.updateSetting === 'function') {
+        return Promise.resolve(bridge.updateSetting(updateKey, value, target)).then(() => undefined);
+      }
+      if (typeof bridge.send === 'function') {
+        bridge.send({
+          type: 'settingUpdate',
+          key: updateKey,
+          value: value === undefined ? null : value,
+          target,
+        });
       }
       return Promise.resolve();
     },

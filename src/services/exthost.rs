@@ -501,6 +501,13 @@ pub enum ExtHostMessage {
     UpdateSettings { settings: Value },
     #[serde(rename = "ackEdit")]
     AckEdit { id: i64, ok: bool },
+    #[serde(rename = "ackSettingUpdate")]
+    AckSettingUpdate {
+        id: i64,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
     /// Active debug session and breakpoint snapshot. The host diffs this
     /// against its local state to fire `vscode.debug` events.
     #[serde(rename = "debugState")]
@@ -672,8 +679,12 @@ pub enum ExtHostEvent {
         diagnostics: Vec<ExtDiagnostic>,
     },
     /// `workspace.getConfiguration(...).update(key, value)` request.
-    /// `target`: 1 global (user), 2 workspace, 3 workspace folder.
+    /// `target`: 1 global (user), 2 workspace, 3 workspace folder. The
+    /// workbench acknowledges it with [`ExtensionHost::ack_setting_update`]
+    /// after persisting the setting and sending the refreshed settings
+    /// snapshot back to the host.
     SettingUpdate {
+        request_id: i64,
         key: String,
         value: Value,
         target: Option<u8>,
@@ -1111,6 +1122,21 @@ impl ExtensionHost {
         })
     }
 
+    /// Acknowledge an [`ExtHostEvent::SettingUpdate`] request, resolving or
+    /// rejecting the extension's `Configuration.update()` promise.
+    pub fn ack_setting_update(
+        &self,
+        request_id: i64,
+        ok: bool,
+        error: Option<String>,
+    ) -> bool {
+        self.send(ExtHostMessage::AckSettingUpdate {
+            id: request_id,
+            ok,
+            error,
+        })
+    }
+
     /// Ask a contributed `TreeDataProvider` for its root or child items.
     pub fn request_tree_children(
         &self,
@@ -1513,7 +1539,10 @@ struct RawDiagnostics {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RawSettingUpdate {
+    #[serde(default)]
+    request_id: i64,
     #[serde(default)]
     key: String,
     #[serde(default)]
@@ -1827,6 +1856,7 @@ fn parse_event(value: Value) -> Result<Option<ExtHostEvent>, String> {
             let raw: RawSettingUpdate =
                 serde_json::from_value(value).map_err(|e| format!("bad settingUpdate event: {e}"))?;
             ExtHostEvent::SettingUpdate {
+                request_id: raw.request_id,
                 key: raw.key,
                 value: raw.value,
                 target: raw.target,

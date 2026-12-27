@@ -76,12 +76,16 @@ const state = {
   extensionsDirs: [],
   workspaceRoot: null,
   settings: {},
+  configDefaults: {}, // full setting key -> contributed default
+  configMeta: {}, // full setting key -> contributed schema/metadata
+  languageConfigDefaults: {}, // languageId -> { full key -> default }
   disabledExtensions: new Set(),
   documents: new Map(), // key -> { path, languageId, version, text }
   activeKey: null,
   extensions: [],
   commands: new Map(), // id -> { handler, token }
   pendingEdits: new Map(), // requestId -> resolve(ok)
+  pendingSettingUpdates: new Map(), // requestId -> { resolve, timer, previousSettings }
   pendingDebug: new Map(), // requestId -> { kind, resolve, reject, timer }
   pendingUi: new Map(), // requestId -> { resolve }
   treeProviders: new Map(), // viewId -> { provider, token, elements, nextHandle }
@@ -933,6 +937,36 @@ const bridge = {
   getSettings() {
     return state.settings;
   },
+  getSettingDefaults() {
+    return state.configDefaults;
+  },
+  getSettingDefault(key) {
+    const k = String(key);
+    return Object.prototype.hasOwnProperty.call(state.configDefaults, k)
+      ? { found: true, value: state.configDefaults[k] }
+      : { found: false };
+  },
+  getSettingSchema(key) {
+    const k = String(key);
+    return Object.prototype.hasOwnProperty.call(state.configMeta, k) ? state.configMeta[k] : null;
+  },
+  getLanguageSettingDefaults(languageId) {
+    const lang = String(languageId);
+    return Object.prototype.hasOwnProperty.call(state.languageConfigDefaults, lang)
+      ? state.languageConfigDefaults[lang]
+      : {};
+  },
+  getLanguageSettingDefault(languageId, key) {
+    const lang = String(languageId);
+    const k = String(key);
+    const defaults = state.languageConfigDefaults[lang];
+    if (!defaults || !Object.prototype.hasOwnProperty.call(defaults, k)) return { found: false };
+    const meta = state.configMeta[k];
+    if (meta && typeof meta.scope === 'string' && meta.scope !== 'language-overridable') {
+      return { found: false };
+    }
+    return { found: true, value: defaults[k] };
+  },
   getWorkspaceRoot() {
     return state.workspaceRoot;
   },
@@ -969,8 +1003,50 @@ const bridge = {
     return activateExtension(ext);
   },
   updateSetting(key, value, target) {
-    send({ type: 'settingUpdate', key: String(key), value, target });
-    return true;
+    const settingKey = String(key);
+    const isRemove = value === undefined || value === null;
+    let previousSettings;
+    try {
+      previousSettings = JSON.parse(JSON.stringify(state.settings));
+    } catch (_err) {
+      previousSettings = { ...state.settings };
+    }
+    deleteSettingKey(state.settings, settingKey);
+    if (!isRemove) state.settings[settingKey] = value;
+    const requestId = state.nextId++;
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        state.pendingSettingUpdates.delete(requestId);
+        resolve();
+      }, 800);
+      if (timer && typeof timer.unref === 'function') timer.unref();
+      state.pendingSettingUpdates.set(requestId, {
+        timer,
+        previousSettings,
+        resolve(msg) {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (msg && msg.ok === false) {
+            state.settings = previousSettings;
+            bridge.dispatch.configurationChanged();
+            reject(new Error(msg.error || 'setting update failed'));
+            return;
+          }
+          resolve();
+        },
+      });
+      send({
+        type: 'settingUpdate',
+        requestId,
+        key: settingKey,
+        value: isRemove ? null : value,
+        target,
+      });
+    });
   },
   uiRequest(kind, payload) {
     return new Promise((resolve) => {
@@ -1173,6 +1249,28 @@ function readManifest(extensionDir) {
               }
             }
           }
+          const localizeConfigurationPart = (part) => {
+            if (!part || typeof part !== 'object') return;
+            if (typeof part.title === 'string') part.title = localize(part.title);
+            if (!part.properties || typeof part.properties !== 'object') return;
+            for (const schema of Object.values(part.properties)) {
+              if (!schema || typeof schema !== 'object') continue;
+              for (const field of ['description', 'markdownDescription', 'deprecationMessage']) {
+                if (typeof schema[field] === 'string') schema[field] = localize(schema[field]);
+              }
+              for (const field of ['enumDescriptions', 'markdownEnumDescriptions']) {
+                if (Array.isArray(schema[field])) {
+                  schema[field] = schema[field].map((entry) => localize(entry));
+                }
+              }
+            }
+          };
+          const rawConfiguration = manifest.contributes.configuration;
+          if (Array.isArray(rawConfiguration)) {
+            for (const part of rawConfiguration) localizeConfigurationPart(part);
+          } else {
+            localizeConfigurationPart(rawConfiguration);
+          }
         }
         if (typeof manifest.displayName === 'string') manifest.displayName = localize(manifest.displayName);
         if (typeof manifest.description === 'string') manifest.description = localize(manifest.description);
@@ -1182,6 +1280,72 @@ function readManifest(extensionDir) {
     // Localization is best-effort; raw labels still work.
   }
   return manifest;
+}
+
+function deleteSettingKey(settings, key) {
+  if (!settings || typeof settings !== 'object') return;
+  if (Object.prototype.hasOwnProperty.call(settings, key)) delete settings[key];
+  const parts = String(key).split('.');
+  if (parts.length < 2) return;
+  let current = settings;
+  for (let i = 0; i < parts.length - 1; i++) {
+    if (!current || typeof current !== 'object') return;
+    current = current[parts[i]];
+  }
+  if (current && typeof current === 'object' && Object.prototype.hasOwnProperty.call(current, parts[parts.length - 1])) {
+    delete current[parts[parts.length - 1]];
+  }
+}
+
+function cloneJsonValue(value) {
+  if (value === undefined) return undefined;
+  try {
+    return JSON.parse(JSON.stringify(value));
+  } catch (_err) {
+    return value;
+  }
+}
+
+function recordConfigurationContributions(manifest, extensionId) {
+  if (!manifest || !manifest.contributes || typeof manifest.contributes !== 'object') return;
+  const rawConfig = manifest.contributes.configuration;
+  const parts = Array.isArray(rawConfig)
+    ? rawConfig
+    : rawConfig && typeof rawConfig === 'object'
+      ? [rawConfig]
+      : [];
+  for (const part of parts) {
+    if (!part || typeof part !== 'object') continue;
+    const properties = part.properties;
+    if (!properties || typeof properties !== 'object' || Array.isArray(properties)) continue;
+    for (const [key, schema] of Object.entries(properties)) {
+      if (!key || !schema || typeof schema !== 'object' || Array.isArray(schema)) continue;
+      if (!Object.prototype.hasOwnProperty.call(state.configMeta, key)) {
+        state.configMeta[key] = { ...schema, id: key, extension: extensionId };
+      }
+      if (
+        Object.prototype.hasOwnProperty.call(schema, 'default') &&
+        !Object.prototype.hasOwnProperty.call(state.configDefaults, key)
+      ) {
+        state.configDefaults[key] = cloneJsonValue(schema.default);
+      }
+    }
+  }
+  const rawDefaults = manifest.contributes.configurationDefaults;
+  if (rawDefaults && typeof rawDefaults === 'object' && !Array.isArray(rawDefaults)) {
+    for (const [languageId, defaults] of Object.entries(rawDefaults)) {
+      if (!languageId || !defaults || typeof defaults !== 'object' || Array.isArray(defaults)) continue;
+      for (const [key, value] of Object.entries(defaults)) {
+        if (!key) continue;
+        const meta = state.configMeta[key];
+        if (meta && typeof meta.scope === 'string' && meta.scope !== 'language-overridable') continue;
+        if (!state.languageConfigDefaults[languageId]) state.languageConfigDefaults[languageId] = {};
+        if (!Object.prototype.hasOwnProperty.call(state.languageConfigDefaults[languageId], key)) {
+          state.languageConfigDefaults[languageId][key] = cloneJsonValue(value);
+        }
+      }
+    }
+  }
 }
 
 function discoverExtensions() {
@@ -1235,6 +1399,7 @@ function discoverExtensions() {
       const mainRel = typeof manifest.main === 'string' && manifest.main ? manifest.main : 'index.js';
       const mainPath = nodePath.resolve(extensionDir, mainRel);
       const enabled = !state.disabledExtensions.has(id.toLowerCase());
+      if (enabled) recordConfigurationContributions(manifest, id);
       const contributedCommands = [];
       const contributions = [];
       const rawCommands = enabled && manifest.contributes && Array.isArray(manifest.contributes.commands) ? manifest.contributes.commands : [];
@@ -1924,6 +2089,14 @@ function handleAckEdit(msg) {
   if (resolve) resolve(msg.ok !== false);
 }
 
+function handleAckSettingUpdate(msg) {
+  const id = typeof msg.id === 'number' ? msg.id : Number(msg.id);
+  const entry = state.pendingSettingUpdates.get(id);
+  if (!entry) return;
+  state.pendingSettingUpdates.delete(id);
+  entry.resolve(msg);
+}
+
 function handleDebugState(msg) {
   if (!bridge.dispatch || typeof bridge.dispatch.debugState !== 'function') return;
   const session = msg.activeSession && typeof msg.activeSession === 'object' ? msg.activeSession : null;
@@ -2041,6 +2214,9 @@ function handleLine(line) {
         break;
       case 'ackEdit':
         handleAckEdit(msg);
+        break;
+      case 'ackSettingUpdate':
+        handleAckSettingUpdate(msg);
         break;
       case 'debugState':
         handleDebugState(msg);

@@ -709,6 +709,16 @@ fn send_serializes_messages_for_protocol() {
     // The enum serialization is part of the stdin protocol contract.
     let value = serde_json::to_value(ExtHostMessage::AckEdit { id: 3, ok: true }).unwrap();
     assert_eq!(value, json!({ "type": "ackEdit", "id": 3, "ok": true }));
+    let value = serde_json::to_value(ExtHostMessage::AckSettingUpdate {
+        id: 4,
+        ok: false,
+        error: Some("denied".into()),
+    })
+    .unwrap();
+    assert_eq!(
+        value,
+        json!({ "type": "ackSettingUpdate", "id": 4, "ok": false, "error": "denied" })
+    );
     let value = serde_json::to_value(ExtHostMessage::DidChange {
         path: PathBuf::from("/tmp/a"),
         text: "x".into(),
@@ -836,7 +846,13 @@ exports.activate = function (context) {
         .wait_for(timeout, |e| matches!(e, ExtHostEvent::SettingUpdate { .. }))
         .expect("configuration.update should notify the workbench");
     match update {
-        ExtHostEvent::SettingUpdate { key, value, target } => {
+        ExtHostEvent::SettingUpdate {
+            request_id,
+            key,
+            value,
+            target,
+        } => {
+            assert!(request_id > 0);
             assert_eq!(key, "sample.value");
             assert_eq!(value, json!("updated"));
             assert_eq!(target, None);
@@ -849,7 +865,13 @@ exports.activate = function (context) {
         })
         .expect("workspace configuration.update should notify the workbench");
     match ws_update {
-        ExtHostEvent::SettingUpdate { key, value, target } => {
+        ExtHostEvent::SettingUpdate {
+            request_id,
+            key,
+            value,
+            target,
+        } => {
+            assert!(request_id > 0);
             assert_eq!(key, "sample.workspaceSetting");
             assert_eq!(value, json!("ws"));
             assert_eq!(target, Some(2));
@@ -2330,3 +2352,260 @@ exports.activate = function () {
     assert_eq!(h.shutdown_and_wait(timeout), Some(0));
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn contributed_configuration_defaults_inspect_language_and_update_ack() {
+    let root = temp_root("config-contrib");
+    let extensions_dir = root.join("extensions");
+    fs::create_dir_all(&extensions_dir).unwrap();
+
+    let manifest = json!({
+        "name": "cfg-contrib",
+        "publisher": "acme",
+        "version": "0.1.0",
+        "main": "index.js",
+        "activationEvents": ["onStartupFinished"],
+        "contributes": {
+            "commands": [{ "command": "sample.updateCfg", "title": "Update Settings" }],
+            "configuration": [{
+                "title": "Sample",
+                "properties": {
+                    "sample.mode": {
+                        "type": "string",
+                        "default": "balanced",
+                        "enum": ["fast", "balanced"],
+                        "description": "Mode"
+                    },
+                    "sample.pythonDefault": {
+                        "type": "number",
+                        "default": 4,
+                        "scope": "language-overridable",
+                        "description": "Per-language default"
+                    },
+                    "sample.pythonOnly": {
+                        "type": "number",
+                        "default": 4,
+                        "scope": "language-overridable"
+                    },
+                    "sample.onlyGeneral": {
+                        "type": "number",
+                        "default": 4,
+                        "scope": "language-overridable"
+                    },
+                    "sample.fixed": {
+                        "type": "number",
+                        "default": 10,
+                        "scope": "window"
+                    }
+                }
+            }],
+            "configurationDefaults": {
+                "python": {
+                    "sample.pythonDefault": 2,
+                    "sample.pythonOnly": 2,
+                    "sample.onlyGeneral": 2,
+                    "sample.fixed": 99
+                }
+            }
+        }
+    });
+
+    let source = r#"
+const vscode = require('vscode');
+exports.activate = function (context) {
+  const cfg = vscode.workspace.getConfiguration('sample');
+  const py = vscode.workspace.getConfiguration('sample', { languageId: 'python' });
+  const inspectMode = cfg.inspect('mode');
+  const inspectPy = py.inspect('pythonOnly');
+  const section = cfg.get();
+  vscode.window.showInformationMessage('initial:' + JSON.stringify({
+    mode: cfg.get('mode'),
+    missing: cfg.get('missing', 'fallback'),
+    hasMode: cfg.has('mode'),
+    hasNope: cfg.has('nope'),
+    globalPy: cfg.get('pythonOnly'),
+    pyPy: py.get('pythonOnly'),
+    pyDefault: py.get('pythonDefault'),
+    globalPyDefault: cfg.get('pythonDefault'),
+    onlyGeneral: py.get('onlyGeneral'),
+    pyFixed: py.get('fixed'),
+    sectionMode: section.mode,
+    inspectModeDefault: inspectMode.defaultValue,
+    inspectModeGlobal: inspectMode.globalValue === undefined ? 'undefined' : inspectMode.globalValue,
+    inspectPyDefault: inspectPy.defaultValue,
+    inspectPyLangDefault: inspectPy.defaultLanguageValue,
+    inspectPyGlobalLang: inspectPy.globalLanguageValue
+  }));
+  context.subscriptions.push(vscode.commands.registerCommand('sample.updateCfg', async () => {
+    await cfg.update('mode', 'fast');
+    const afterUpdate = cfg.get('mode');
+    await cfg.update('mode', undefined);
+    const afterDelete = cfg.get('mode');
+    let failure = 'none';
+    try {
+      await cfg.update('mode', 'broken');
+    } catch (err) {
+      failure = err && err.message ? err.message : String(err);
+    }
+    const afterFailure = cfg.get('mode');
+    vscode.window.showInformationMessage('updated:' + JSON.stringify({
+      afterUpdate, afterDelete, failure, afterFailure
+    }));
+  }));
+};
+"#;
+
+    write_extension(
+        &extensions_dir,
+        "cfg-contrib",
+        &manifest,
+        "index.js",
+        source,
+    );
+
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        settings: json!({
+            "sample.pythonOnly": 8,
+            "sample.onlyGeneral": 8,
+            "[python]": { "sample.pythonOnly": 6 }
+        }),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    h.wait_ready(timeout);
+
+    let initial = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::Message { text, .. } if text.starts_with("initial:"))
+        })
+        .expect("initial configuration summary");
+    let initial_json: serde_json::Value = match &initial {
+        ExtHostEvent::Message { text, .. } => {
+            serde_json::from_str(text.strip_prefix("initial:").unwrap()).unwrap()
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    };
+    assert_eq!(initial_json["mode"], "balanced");
+    assert_eq!(initial_json["missing"], "fallback");
+    assert_eq!(initial_json["hasMode"], true);
+    assert_eq!(initial_json["hasNope"], false);
+    assert_eq!(initial_json["globalPy"], 8);
+    assert_eq!(initial_json["pyPy"], 6, "language override wins over general explicit setting");
+    assert_eq!(initial_json["pyDefault"], 2, "language default applies when no explicit value");
+    assert_eq!(initial_json["globalPyDefault"], 4, "contributed default applies without language");
+    assert_eq!(initial_json["onlyGeneral"], 8, "explicit general setting beats language default");
+    assert_eq!(initial_json["pyFixed"], 10, "non-language-overridable default ignored");
+    assert_eq!(initial_json["sectionMode"], "balanced", "section get() includes defaults");
+    assert_eq!(initial_json["inspectModeDefault"], "balanced");
+    assert_eq!(initial_json["inspectModeGlobal"], "undefined");
+    assert_eq!(initial_json["inspectPyDefault"], 4);
+    assert_eq!(initial_json["inspectPyLangDefault"], 2);
+    assert_eq!(initial_json["inspectPyGlobalLang"], 6);
+
+    assert!(h.host.execute_command("sample.updateCfg", 44));
+
+    // First update succeeds: persist "fast" and send the refreshed snapshot
+    // back before acknowledging.
+    let first = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::SettingUpdate { .. }))
+        .expect("setting update 1");
+    let request_id = match first {
+        ExtHostEvent::SettingUpdate {
+            request_id,
+            key,
+            value,
+            target,
+        } => {
+            assert_eq!(key, "sample.mode");
+            assert_eq!(value, json!("fast"));
+            assert_eq!(target, None);
+            request_id
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    };
+    h.host.update_settings(json!({
+        "sample.pythonOnly": 8,
+        "sample.onlyGeneral": 8,
+        "[python]": { "sample.pythonOnly": 6 },
+        "sample.mode": "fast"
+    }));
+    assert!(h.host.ack_setting_update(request_id, true, None));
+
+    // Deleting by updating with undefined sends a null value.
+    let second = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::SettingUpdate { .. }))
+        .expect("setting update 2");
+    let request_id = match second {
+        ExtHostEvent::SettingUpdate {
+            request_id,
+            key,
+            value,
+            target,
+        } => {
+            assert_eq!(key, "sample.mode");
+            assert_eq!(value, serde_json::Value::Null);
+            assert_eq!(target, None);
+            request_id
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    };
+    h.host.update_settings(json!({
+        "sample.pythonOnly": 8,
+        "sample.onlyGeneral": 8,
+        "[python]": { "sample.pythonOnly": 6 }
+    }));
+    assert!(h.host.ack_setting_update(request_id, true, None));
+
+    // A rejected update restores the optimistic value and rejects update().
+    let third = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::SettingUpdate { .. }))
+        .expect("setting update 3");
+    let request_id = match third {
+        ExtHostEvent::SettingUpdate {
+            request_id,
+            key,
+            value,
+            target,
+        } => {
+            assert_eq!(key, "sample.mode");
+            assert_eq!(value, json!("broken"));
+            assert_eq!(target, None);
+            request_id
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    };
+    assert!(h
+        .host
+        .ack_setting_update(request_id, false, Some("permission denied".into())));
+
+    let updated = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::Message { text, .. } if text.starts_with("updated:"))
+        })
+        .expect("updated configuration summary");
+    let updated_json: serde_json::Value = match &updated {
+        ExtHostEvent::Message { text, .. } => {
+            serde_json::from_str(text.strip_prefix("updated:").unwrap()).unwrap()
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    };
+    assert_eq!(updated_json["afterUpdate"], "fast");
+    assert_eq!(updated_json["afterDelete"], "balanced");
+    assert_eq!(updated_json["failure"], "permission denied");
+    assert_eq!(updated_json["afterFailure"], "balanced");
+
+    let result = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::CommandResult { request_id: 44, .. })
+        })
+        .expect("update command result");
+    match result {
+        ExtHostEvent::CommandResult { ok, error, .. } => assert!(ok, "error: {error:?}"),
+        other => unreachable!("unexpected: {other:?}"),
+    }
+
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
