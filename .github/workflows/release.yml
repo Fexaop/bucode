@@ -116,7 +116,7 @@ jobs:
           Name=bucode
           Comment=A native Rust code editor
           Exec=bucode %F
-          Icon=bucode
+          Icon=logo
           Terminal=false
           Categories=Development;IDE;
           MimeType=text/plain;
