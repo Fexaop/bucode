@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="468" viewBox="0 0 860 468" role="img" aria-label="Typing latency — rust scenario">
+<rect width="860" height="468" fill="#1d1d2b"/><rect x="0.5" y="0.5" width="859" height="467" fill="none" stroke="#303045"/>
+<text x="22" y="27" fill="#ececf5" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="15" font-weight="600">Typing latency — rust scenario</text>
+<text x="22" y="46" fill="#9a9ab4" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">Key press to first XDamage paint (ms), Xvfb 1600×1000, solid caret; pooled samples</text>
+<circle cx="758" cy="65" r="4.2" fill="#e06c75"/>
+<text x="770" y="69" fill="#d6d6e4" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="11">Zed 1.32.0</text>
+<circle cx="642" cy="65" r="4.2" fill="#c9a227"/>
+<text x="654" y="69" fill="#d6d6e4" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="11">VS Code 1.150.0</text>
+<circle cx="520" cy="65" r="4.2" fill="#2fb392"/>
+<text x="532" y="69" fill="#d6d6e4" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="11">rscode 1.151.0.5</text>
+<circle cx="424" cy="65" r="4.2" fill="#8b7cf6"/>
+<text x="436" y="69" fill="#d6d6e4" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="11">bucode 0.2.0</text>
+<text x="22" y="101" fill="#c9c9da" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12.5">Median (ms)</text>
+<line x1="168" y1="84" x2="168" y2="148" stroke="#3a3a52" stroke-width="1"/>
+<rect x="168" y="86" width="12.00" height="12" rx="3.00" fill="#8b7cf6"/>
+<text x="186.00" y="97" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">3.71</text>
+<rect x="168" y="101" width="291.99" height="12" rx="3.00" fill="#2fb392"/>
+<text x="465.99" y="112" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">34.3</text>
+<rect x="168" y="116" width="136.59" height="12" rx="3.00" fill="#c9a227"/>
+<text x="310.59" y="127" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">9.98</text>
+<rect x="168" y="131" width="340.90" height="12" rx="3.00" fill="#e06c75"/>
+<text x="514.90" y="142" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">50.6</text>
+<text x="22" y="187" fill="#c9c9da" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12.5">p95 (ms)</text>
+<line x1="22" y1="160" x2="838" y2="160" stroke="#2b2b3d" stroke-width="1"/>
+<line x1="168" y1="170" x2="168" y2="234" stroke="#3a3a52" stroke-width="1"/>
+<rect x="168" y="172" width="12.00" height="12" rx="3.00" fill="#8b7cf6"/>
+<text x="186.00" y="183" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">5.81</text>
+<rect x="168" y="187" width="243.93" height="12" rx="3.00" fill="#2fb392"/>
+<text x="417.93" y="198" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">36.7</text>
+<rect x="168" y="202" width="193.75" height="12" rx="3.00" fill="#c9a227"/>
+<text x="367.75" y="213" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">24.6</text>
+<rect x="168" y="217" width="296.23" height="12" rx="3.00" fill="#e06c75"/>
+<text x="470.23" y="228" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">55.5</text>
+<text x="22" y="273" fill="#c9c9da" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12.5">p99 (ms)</text>
+<line x1="22" y1="246" x2="838" y2="246" stroke="#2b2b3d" stroke-width="1"/>
+<line x1="168" y1="256" x2="168" y2="320" stroke="#3a3a52" stroke-width="1"/>
+<rect x="168" y="258" width="12.00" height="12" rx="3.00" fill="#8b7cf6"/>
+<text x="186.00" y="269" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">6.59</text>
+<rect x="168" y="273" width="252.44" height="12" rx="3.00" fill="#2fb392"/>
+<text x="426.44" y="284" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">44.5</text>
+<rect x="168" y="288" width="250.36" height="12" rx="3.00" fill="#c9a227"/>
+<text x="424.36" y="299" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">43.8</text>
+<rect x="168" y="303" width="295.80" height="12" rx="3.00" fill="#e06c75"/>
+<text x="469.80" y="314" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">62.8</text>
+<text x="22" y="359" fill="#c9c9da" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12.5">Max (ms)</text>
+<line x1="22" y1="332" x2="838" y2="332" stroke="#2b2b3d" stroke-width="1"/>
+<line x1="168" y1="342" x2="168" y2="406" stroke="#3a3a52" stroke-width="1"/>
+<rect x="168" y="344" width="12.00" height="12" rx="3.00" fill="#8b7cf6"/>
+<text x="186.00" y="355" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">6.59</text>
+<rect x="168" y="359" width="252.44" height="12" rx="3.00" fill="#2fb392"/>
+<text x="426.44" y="370" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">44.5</text>
+<rect x="168" y="374" width="250.36" height="12" rx="3.00" fill="#c9a227"/>
+<text x="424.36" y="385" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">43.8</text>
+<rect x="168" y="389" width="295.80" height="12" rx="3.00" fill="#e06c75"/>
+<text x="469.80" y="400" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">62.8</text>
+<text x="22" y="452" fill="#81819b" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10">Apple scale (log ratio): +10% = 2× bar length; bar = 12px · (1 + ln(v/min) / ln 1.1), same 12px baseline grid for every metric.</text>
+</svg>

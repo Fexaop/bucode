@@ -1,38 +1,49 @@
 # Benchmark harness
 
-Compares **bucode**, **rscode** and **VS Code** on Linux with the whole-app
-methodology from rscode's [`docs/performance.md`](https://github.com/rokartur/rscode/blob/main/docs/performance.md)
+Compares **bucode**, **rscode**, **VS Code** and **Zed** on Linux with the
+whole-app methodology from rscode's [`docs/performance.md`](https://github.com/rokartur/rscode/blob/main/docs/performance.md)
 ("Whole app, measured from outside"), in a matched configuration: no bundled
 extensions, the same workspace and settings, and the same test extension
-installed and activated in every editor.
+installed and activated in bucode, rscode and VS Code. Zed does not implement
+the VS Code extension API, so it runs with an isolated clean profile and no
+test extension (its `extension_s` is n/a and extension-host metrics are 0).
+Typing latency, wheel scroll latency, UI large-file opening and install
+footprint have dedicated scripts.
 
-Results for this machine and versions: [RESULTS.md](RESULTS.md).
+Current four-way results for this machine and versions:
+[RESULTS_4WAY.md](RESULTS_4WAY.md). The earlier three-way matched run is kept in
+[RESULTS.md](RESULTS.md).
 
 ## Files
 
 | File | Purpose |
 |---|---|
-| `bench.py` | Runner: launches each editor on a private Xvfb display, measures startup, idle CPU, memory and quit, prints the median table and writes a TSV. |
+| `bench.py` | Runner: launches each editor on a private Xvfb display, measures startup, idle CPU, memory, threads/FDs and quit, prints the median table and writes a TSV. |
 | `sampler.py` | Process-tree sampler: CPU log every 50 ms, peak anonymous/RSS, per-process peaks, settled PSS/anonymous/RSS, inotify watches, extension-host and agent-host PSS. Adapted from rscode's `port/tools/perf/bench-memory.py` (Apache-2.0). |
-| `window.py` | X11 probe: lists wide mapped top-level windows, waits for a new one, sends `WM_DELETE_WINDOW`. Uses a before/after diff, because BUI's X11 host does not set `_NET_WM_PID` (rscode's probe matches on that property). |
-| `typing.py` | Typing-to-first-paint benchmark: real X11 window on Xvfb, XTEST key injection, XDamage timing, Ctrl+S buffer check; writes TSV/meta like `bench.py`. |
-| `run.sh` | One-shot full run (builds release bucode, calls `bench.py`). |
-| `large_file.py` | Large-file benchmark orchestrator: builds/runs `src/bin/largefile-bench.rs` per size and writes `RESULTS_LARGE_FILES.md`. |
-| `graph.py` | Renders benchmark TSVs as dark horizontal grouped-bar SVG charts with the "Apple scale" (log-ratio: +10% = 2× bar length). |
+| `window.py` | X11 probe: lists wide mapped top-level windows, waits for a new one, sends `WM_DELETE_WINDOW`, reports window geometry. Uses a before/after diff, because BUI's X11 host does not set `_NET_WM_PID` (rscode's probe matches on that property). |
+| `interactive.py` | Shared X11 input/paint probe (XTEST keys/wheel + XDamage), synthetic sample generators, percentile helpers. Lives under a non-`typing` name so `bench/typing.py` does not shadow Python's stdlib. |
+| `typing.py` | Typing-to-first-paint benchmark: real X11 window on Xvfb, XTEST key injection, XDamage timing, Ctrl+S buffer check; scenarios `plain`, `rust`, `rust-large`; writes TSV/meta with percentiles. |
+| `scroll.py` | Scroll-to-first-paint benchmark: wheel notches via XTEST, XDamage timing on the 500-line Rust sample; writes TSV/meta with percentiles. |
+| `openfile.py` | UI large-file open benchmark: launches editors directly on 500-line, ~1 MiB and ~5 MiB Rust files and measures ready time, extension answer, CPU, peak memory, PSS, processes/threads/FDs and quit. |
+| `footprint.py` | Installed footprint: logical bytes and file counts for each executable/install tree. |
+| `run.sh` | One-shot startup run (builds release bucode, calls `bench.py` for all four editors). |
+| `large_file.py` | Large-file microbenchmark orchestrator: builds/runs `src/bin/largefile-bench.rs` per size and writes `RESULTS_LARGE_FILES.md`. |
+| `graph.py` | Renders benchmark TSVs as dark horizontal grouped-bar SVG charts with the "Apple scale" (log-ratio: +10% = 2× bar length); supports latency/openfile summaries and `--scenario`. |
 | `largefile-bench.rs` | (in `src/bin/`) Rope-backed `TextDocument` benchmark: open, edits, undo/redo, find, save, line access, peak RSS. |
-| `fixtures/extensions/bench-first-call/` | Test extension installed in all three editors: records launch to the first answer from the main thread (`extension_s`). |
-| `results/` | Raw TSV (`<date>.tsv`), metadata (`<date>.meta.json`) and docs. |
+| `fixtures/extensions/bench-first-call/` | Test extension installed in bucode, rscode and VS Code (not Zed): records launch to the first answer from the main thread (`extension_s`). |
+| `results/` | Raw TSV (`<date>.tsv`), metadata (`<date>.meta.json`), SVG charts and docs. |
 
 Python 3 standard library only; no packages to install.
 
 ## Requirements
 
-- Linux with `libX11.so.6`, `Xvfb` and Python 3
+- Linux with `libX11.so.6`, `libXtst.so.6`, `libXdamage.so.1`, `Xvfb` and Python 3
 - A release bucode: `cargo build --release`
 - rscode Linux x64 release:
   `https://github.com/rokartur/rscode/releases/download/v1.151.0.5/RSCode-1.151.0.5-linux-x64.tar.gz`
   extracted to `/tmp/rscode-release/RSCode-linux-x64/` (`RSCODE=` overrides)
 - VS Code, binary at `/usr/share/code/code` (`VSCODE=` overrides; other layouts use `code`'s Electron binary)
+- Zed, binary at `/usr/lib/zed/zed-editor` (`ZED=` overrides; version detection uses `zeditor --version` when present)
 - The folder all editors open, e.g. a shallow clone of rscode:
   `git clone --depth 1 https://github.com/rokartur/rscode /tmp/rscode-probe`
 
@@ -50,22 +61,23 @@ has started):
 python3 bench/bench.py --runs 1 --long-runs 1 --warmup 0 --idle-from 15 --idle-seconds 3 --out /tmp/bench-smoke.tsv
 ```
 
-Useful flags: `--apps bucode,rscode,vscode` (subset), `--warmup N`,
-`--idle-from S`, `--idle-seconds S`, `--max-load L`, `--no-xvfb` (use the
-current `$DISPLAY`, which opens windows on the live desktop), `--keep` (keep
-per-app logs and process dumps). `BUCODE`, `RSCODE`, `VSCODE` override the
-binaries. Runs use a private Xvfb display by default: real X11 windows, never
-on the active desktop and never headless.
+Useful flags: `--apps bucode,rscode,vscode,zed` (subset; all four are the
+default), `--warmup N`, `--idle-from S`, `--idle-seconds S`, `--max-load L`,
+`--no-xvfb` (use the current `$DISPLAY`, which opens windows on the live
+desktop), `--keep` (keep per-app logs and process dumps). `BUCODE`, `RSCODE`,
+`VSCODE` and `ZED` override the binaries. Runs use a private Xvfb display by
+default: real X11 windows, never on the active desktop and never headless.
 
 ## What each editor gets
 
-Apples to apples — each editor gets the same three things:
+Apples to apples — matched profile for each editor:
 
 1. **Fresh profile.** Its own `user-data` dir for all its runs, created per
    benchmark invocation, with `User/settings.json` containing
    `{"chat.disableAIFeatures": true}`. bucode gets
    `BUCODE_CONFIG_DIR=<dir>/user-data`, so it uses the same settings and
-   `<dir>/user-data/extensions` instead of `~/.config/bucode`.
+   `<dir>/user-data/extensions` instead of `~/.config/bucode`, plus an isolated
+   `HOME`.
 2. **No bundled extensions.**
    - VS Code gets `--builtin-extensions-dir <dir>/builtin-extensions` (empty),
      plus `--no-sandbox --disable-dev-shm-usage --disable-extension
@@ -77,12 +89,20 @@ Apples to apples — each editor gets the same three things:
      to open a window without its default colour and icon themes. Those two
      packages contribute only themes and have no activation code.
    - bucode ships no built-in extensions.
+   - Zed runs with `--user-data-dir <dir>/user-data`, isolated
+     `HOME`/`XDG_{CONFIG,DATA,CACHE}_HOME`, and a settings file at
+     `<user-data>/config/settings.json` (Zed's path when `--user-data-dir` is
+     set) that disables AI, telemetry, auto-update, extension suggestions and
+     the HTML auto-install, pre-trusts workspaces and maps the solid caret to
+     `cursor_blink: false` for interactive runs.
 3. **The same test extension.** `bench/fixtures/extensions/bench-first-call`
-   is copied into `<dir>/user-data/extensions/` for every editor and declares
-   `"activationEvents": ["*"]`. Its `activate` awaits
+   is copied into `<dir>/user-data/extensions/` for bucode, rscode and VS Code
+   and declares `"activationEvents": ["*"]`. Its `activate` awaits
    `vscode.commands.getCommands(true)` and writes the timestamp to
-   `$BENCH_DATA/first-call`. All three editors therefore start an extension
-   host and activate the same extension at launch.
+   `$BENCH_DATA/first-call`. All three therefore start an extension host and
+   activate the same extension at launch. **Zed does not implement the VS Code
+   extension API**, so it gets no fixture; its `extension_s` is n/a and
+   extension-host PSS is 0.
 
 rscode and VS Code receive:
 
@@ -93,7 +113,8 @@ rscode and VS Code receive:
 
 bucode receives only `<FOLDER>` plus `BUCODE_CONFIG_DIR` and an isolated
 `HOME` under the scratch directory, so its VS Code extension discovery does
-not pick up the host user's personal `~/.vscode/extensions`.
+not pick up the host user's personal `~/.vscode/extensions`. Zed receives
+`--user-data-dir <dir>/user-data <FOLDER>` plus its isolated environment.
 
 One warm-up run per editor is not counted. Measured rounds run the editors in
 a random order. Rounds 1..`--long-runs` measure idle CPU and memory between
@@ -116,15 +137,20 @@ Same definitions as rscode's `port/tools/perf/bench`:
 | `peak_anonymous_mib`, `peak_rss_mib` | Largest sampled sum of `RssAnon` / `VmRSS` over the tree during the long run. |
 | `process_peaks_rss_mib` | Sum over processes of each process's own `VmHWM`. |
 | `pss_mib`, `anonymous_mib`, `rss_mib` | Settled sums from `smaps_rollup` / `status` at the end of the idle window. PSS divides shared pages among their users (Linux's equivalent of footprint). |
-| `exthost_pss_mib` | PSS of extension-host processes at the end of the idle window. rscode: the `bun ... bootstrap-exthost.js` process. bucode: `bun .../exthost/<hash>/host.js`. VS Code: the pid its main log reports for the extension host, because Electron rewrites `/proc/<pid>/cmdline` on Linux. |
-| `agenthost_pss_mib` | PSS of VS Code's built-in agent-host processes at the end of the idle window: the utility process VS Code prints as `[AgentHost:stderr] (node:PID)` plus any `copilot-runtime` child. 0 for bucode and rscode. |
+| `main_pss_mib`, `largest_process_pss_mib` | PSS of the launched main process and of the single largest process in the tree at the end of the idle window. |
+| `exthost_pss_mib` | PSS of extension-host processes at the end of the idle window. rscode: the `bun ... bootstrap-exthost.js` process. bucode: `bun .../exthost/<hash>/host.js`. VS Code: the pid its main log reports for the extension host, because Electron rewrites `/proc/<pid>/cmdline` on Linux. Zed: 0 (no extension host). |
+| `agenthost_pss_mib` | PSS of VS Code's built-in agent-host processes at the end of the idle window: the utility process VS Code prints as `[AgentHost:stderr] (node:PID)` plus any `copilot-runtime` child. 0 for bucode, rscode and Zed. |
 | `core_pss_mib` | `pss_mib - agenthost_pss_mib` (derived; excludes only VS Code's AI agent host). |
 | `processes` | Processes in the tree at the end of the idle window. |
+| `threads` | Total threads in the tree (`/proc/<pid>/task`) at the end of the idle window. |
+| `fds` | Open file descriptors in the tree (`/proc/<pid>/fd`) at the end of the idle window. |
 | `watches` | inotify watches held by the tree (shown in the raw TSV). |
 
-Typing-to-first-paint is measured separately by `typing.py` (see below). Not
-measured: scroll/full frame times, LSP responsiveness, terminal throughput,
-opening a large file, a cold file cache or long editing sessions.
+Typing-to-first-paint, scroll-to-first-paint, UI large-file opening and install
+footprint are measured separately by `typing.py`, `scroll.py`, `openfile.py` and
+`footprint.py` (see below). Not measured: LSP/server request latency, terminal
+throughput, cold file cache, or long editing sessions (bucode's rope-only model
+microbenchmark is in `RESULTS_LARGE_FILES.md`).
 
 ## Notes and limits
 
@@ -134,21 +160,26 @@ opening a large file, a cold file cache or long editing sessions.
   or X11 session. Rendering is software (no GPU acceleration), which affects
   frame cost, not the metrics above much beyond startup.
 - **Matched extensions, not identical editors.** Every editor runs its own
-  workbench core with no bundled extensions and the same test extension.
+  workbench core with no bundled extensions; bucode, rscode and VS Code also
+  load the same test extension, while Zed (no VS Code extension API) runs clean.
   bucode's core includes syntax highlighting, git SCM, the watcher, search and
   the LSP client; VS Code's core still includes Electron/Chromium, its debug
   and marketplace UI and the built-in agent host; rscode keeps two theme-only
   packages so it can open a window. Built-in extensions (language servers,
   debuggers, AI chat, git, grammars) are off everywhere. This compares the
-  workbench cores plus one identical extension, not full product scope.
+  workbench cores plus one identical extension where supported, not full
+  product scope.
 - **VS Code's agent host** (`copilot-runtime` + its utility process) starts in
   1.150 even with `chat.disableAIFeatures: true`, no built-in extensions and
   `--disable-extension GitHub.copilot-chat`. It is included in the total
   memory and timing numbers and its idle PSS is reported separately
   (`agenthost_pss_mib`, `core_pss_mib`).
+- **Zed profile path.** With `--user-data-dir`, Zed reads settings from
+  `<user-data-dir>/config/settings.json`; the harness writes the isolated
+  settings there and keeps `HOME`/XDG dirs inside the scratch directory.
 - **Time is noisy on a shared desktop**; memory is stable. Report the load
   with the numbers (it is in `*.meta.json` and the raw TSV).
-- The workspace is rscode's repository checkout (2,787 files including
+- The workspace is rscode's repository checkout (2,783 files including
   `.git`), not the 21,627-file VS Code checkout rscode's release notes use, so absolute times
   are lower for every editor and not directly comparable to their macOS table.
 
@@ -156,19 +187,74 @@ opening a large file, a cold file cache or long editing sessions.
 ## Typing latency benchmark
 
 ```sh
-python3 bench/typing.py --runs 3 --keys 30 --out bench/results/2026-12-25-typing.tsv
+python3 bench/typing.py --apps bucode,rscode,vscode,zed --runs 3 --keys 30 \
+  --scenario plain --out bench/results/2026-12-27-4way-typing-plain.tsv
 ```
 
-Uses the same matched profiles as `bench.py` (no bundled extensions, same
-settings and test extension, plus `"editor.cursorBlinking": "solid"`). Each
-editor opens a fresh 200-line plain-text file; after startup is ready and the
-extension has answered, the script focuses the real X11 window on a private
-Xvfb display and injects lower-case keys with XTEST. `median_ms`, `p95_ms` and
-`max_ms` are key press to the first XDamage event for the window. Ctrl+S is
-sent at the end and the file is read back to verify the typed text reached the
-buffer. This measures typing-to-first-paint on software-rendered Xvfb, not
-physical input latency, full frame time or scroll frames. Results are in
-[RESULTS.md](RESULTS.md); raw data in `results/<date>-typing.tsv`.
+Uses the matched profiles above plus `"editor.cursorBlinking": "solid"`
+(`cursor_blink: false` for Zed). Each editor opens a fresh sample file on a
+private Xvfb display; after startup is ready and the extension has answered
+(except Zed), the script focuses the real X11 window and injects lower-case
+keys with XTEST. `min_ms`, `median_ms`, `mean_ms`, `p90_ms`, `p95_ms`, `p99_ms`,
+`max_ms` and `stdev_ms` are key press to the first XDamage event for the
+window; all key presses across runs are pooled in the summary. Ctrl+S is sent at
+the end, the file is re-read and the run fails if the typed keys did not reach
+the buffer.
+
+Scenarios: `--scenario plain` (200-line plain text, default), `--scenario rust`
+(500-line Rust), `--scenario rust-large` (~1 MiB Rust). Each scenario supports
+`--warmup` and writes raw per-run rows and pooled summary to TSV plus meta.
+Results are in [RESULTS_4WAY.md](RESULTS_4WAY.md); raw data in
+`results/2026-12-27-4way-typing-*.tsv`.
+
+## Scroll latency benchmark
+
+```sh
+python3 bench/scroll.py --apps bucode,rscode,vscode,zed --runs 3 --warmup 1 \
+  --scrolls 30 --out bench/results/2026-12-27-4way-scroll.tsv
+```
+
+Opens the 500-line Rust file on Xvfb, waits for ready, moves the pointer into
+the window and injects wheel-down notches with XTEST; each notch is timed to the
+first XDamage paint. Solid caret avoids blink damage. A 2 s timeout fails the
+run. Writes per-run rows and pooled percentile summary like `typing.py`.
+
+## UI large-file opening benchmark
+
+```sh
+python3 bench/openfile.py --apps bucode,rscode,vscode,zed --runs 3 --warmup 1 \
+  --scenarios rust-500,rust-1m,rust-5m \
+  --out bench/results/2026-12-27-4way-openfile.tsv
+```
+
+Launches each editor directly on synthetic Rust files (~12.8 KB / 500 lines,
+~1 MiB / 40,945 lines, ~5 MiB / 203,809 lines) and measures first window,
+CPU-settled ready, extension first answer (VS Code-family), CPU until ready,
+process-tree peak anonymous/RSS, PSS at stop, processes, threads, FDs and quit.
+The summary is grouped by scenario; `graph.py --scenario <name>` renders one
+scenario's medians.
+
+## Install footprint
+
+```sh
+python3 bench/footprint.py --apps bucode,rscode,vscode,zed \
+  --out bench/results/2026-12-27-4way-footprint.tsv
+```
+
+Sums logical file sizes and counts files per installation: bucode's single
+executable; rscode's release directory; VS Code's `/usr/share/code`; Zed's
+`/usr/lib/zed` plus its `zeditor` CLI when present.
+
+## Interpreting typing and scroll numbers
+
+Timing is key/wheel event to first XDamage on software-rendered Xvfb, not
+physical input-to-photon latency or full frame time. XDamage fires for any
+window damage, including background syntax/tokenization repaints, so occasional
+fast samples or a bimodal run can appear on large syntax files (use run medians
+and p95/p99 rather than a pooled mean). Medians near 16.7/33.3/50 ms can reflect
+software frame pacing on Xvfb (rscode ~34 ms, Zed ~50 ms in the 2026-12-27 run),
+not necessarily rendering cost alone. This is a comparative harness under
+private Xvfb, not a desktop latency claim.
 
 ## Large-file benchmark
 

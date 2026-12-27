@@ -25,16 +25,18 @@ import sys
 BASE_PX = 12.0
 MAX_BAR_PX = 600.0
 
-APP_ORDER = ("bucode", "rscode", "vscode")
+APP_ORDER = ("bucode", "rscode", "vscode", "zed")
 APP_COLORS = {
     "bucode": "#8b7cf6",
     "rscode": "#2fb392",
     "vscode": "#c9a227",
+    "zed": "#e06c75",
 }
 APP_FALLBACK = {
     "bucode": "bucode",
     "rscode": "rscode",
     "vscode": "VS Code",
+    "zed": "Zed",
 }
 
 DEFAULT_METRICS = [
@@ -49,13 +51,40 @@ DEFAULT_METRICS = [
     ("watches", "watches", "int"),
 ]
 
+EXTRA_METRICS = [
+    ("extension_s", "Extension first answer (s)", "time"),
+    ("peak_anonymous_mib", "Peak anonymous (MiB)", "int"),
+    ("process_peaks_rss_mib", "Sum of process peak RSS (MiB)", "int"),
+    ("agenthost_pss_mib", "Agent host PSS (MiB)", "int"),
+    ("core_pss_mib", "PSS excluding agent host (MiB)", "int"),
+    ("anonymous_mib", "Anonymous at idle (MiB)", "int"),
+    ("rss_mib", "RSS at idle (MiB)", "int"),
+    ("main_pss_mib", "Main process PSS (MiB)", "int"),
+    ("largest_process_pss_mib", "Largest process PSS (MiB)", "int"),
+    ("exthost_pss_mib", "Extension host PSS (MiB)", "int"),
+    ("threads", "Threads", "int"),
+    ("fds", "Open file descriptors", "int"),
+    ("min_ms", "Min (ms)", "time"),
+    ("median_ms", "Median (ms)", "time"),
+    ("mean_ms", "Mean (ms)", "time"),
+    ("p90_ms", "p90 (ms)", "time"),
+    ("p95_ms", "p95 (ms)", "time"),
+    ("p99_ms", "p99 (ms)", "time"),
+    ("max_ms", "Max (ms)", "time"),
+    ("stdev_ms", "Std dev (ms)", "time"),
+    ("keys", "Key presses sampled", "int"),
+    ("scrolls", "Wheel notches sampled", "int"),
+]
+
 FONT = "Inter, 'Segoe UI', system-ui, sans-serif"
 
 
-def read_tsv(path):
+def read_tsv(path, scenario=None):
     rows = []
     medians = {}
     in_medians = False
+    scenario_summary = False
+    saw_scenario_summary = False
     with open(path, encoding="utf-8") as handle:
         lines = handle.read().splitlines()
     for line in lines:
@@ -64,10 +93,25 @@ def read_tsv(path):
         if line.startswith("# medians"):
             in_medians = True
             continue
+        if line.startswith("# summary"):
+            in_medians = True
+            if "scenario" in line:
+                scenario_summary = True
+                saw_scenario_summary = True
+            continue
         if in_medians:
-            if line.startswith("#") or line.startswith("app\tmetric"):
+            if line.startswith("#") or line.startswith("app\t"):
                 continue
             parts = line.split("\t")
+            if scenario_summary and len(parts) >= 4:
+                app, row_scenario, metric, value = parts[0], parts[1], parts[2], parts[3]
+                if scenario is not None and row_scenario != scenario:
+                    continue
+                try:
+                    medians[(app, metric)] = float(value)
+                except ValueError:
+                    pass
+                continue
             if len(parts) >= 3:
                 try:
                     medians[(parts[0], parts[1])] = float(parts[2])
@@ -77,6 +121,8 @@ def read_tsv(path):
         if line.startswith("#") or line.startswith("app\t"):
             continue
         rows.append(line)
+    if saw_scenario_summary and scenario is None:
+        raise SystemExit(f"{path}: pass --scenario to select one of the scenario summaries")
     if medians:
         return medians
     # Fallback: recompute medians from the raw rows (same columns as bench.py).
@@ -129,6 +175,8 @@ def load_labels(meta_path):
             labels[app] = f"rscode {version}"
         elif app == "vscode":
             labels[app] = version if version.startswith("VS Code") else f"VS Code {version}"
+        elif app == "zed":
+            labels[app] = version if version.startswith("Zed") else f"Zed {version}"
     return labels
 
 
@@ -163,12 +211,13 @@ def render_svg(medians, labels, metrics, title, subtitle):
         raise SystemExit("no benchmark medians found")
 
     width = 860
-    left = 168
+    max_label = max((len(label) for _key, label, _kind in metrics), default=16)
+    left = max(168, min(330, int(max_label * 7.0) + 30))
     right_pad = 74
     bar_h = 12
     bar_gap = 3
     row_gap = 26
-    header_h = 64
+    header_h = 86
     row_h = len(apps) * (bar_h + bar_gap) + row_gap
     footer_h = 38
     height = header_h + len(metrics) * row_h + footer_h
@@ -192,17 +241,17 @@ def render_svg(medians, labels, metrics, title, subtitle):
         f'{html.escape(subtitle)}</text>'
     )
 
-    # Legend, top right.
+    # Legend, on its own row under the subtitle so long titles never collide.
     lx = width - 26
     for app in reversed(apps):
         name = labels.get(app, app)
         text_w = max(60, int(len(name) * 6.4))
         lx -= text_w
         parts.append(
-            f'<circle cx="{lx - 12}" cy="21" r="4.2" fill="{APP_COLORS.get(app, "#999999")}"/>'
+            f'<circle cx="{lx - 12}" cy="65" r="4.2" fill="{APP_COLORS.get(app, "#999999")}"/>'
         )
         parts.append(
-            f'<text x="{lx}" y="25" fill="#d6d6e4" font-family="{FONT}" font-size="11">'
+            f'<text x="{lx}" y="69" fill="#d6d6e4" font-family="{FONT}" font-size="11">'
             f'{html.escape(name)}</text>'
         )
         lx -= 20
@@ -270,7 +319,7 @@ def main():
     parser.add_argument("tsv", nargs="?", default=os.path.join(os.path.dirname(__file__), "results", "2026-12-25.tsv"))
     parser.add_argument("-o", "--out", help="Output SVG (default: <tsv>.svg)")
     parser.add_argument("--meta", help="Metadata JSON (default: <tsv stem>.meta.json if present)")
-    parser.add_argument("--title", default="bucode vs rscode vs VS Code")
+    parser.add_argument("--title", default="bucode vs rscode vs VS Code vs Zed")
     parser.add_argument(
         "--subtitle",
         default="Median times, memory and process counts from the matched benchmark run",
@@ -280,9 +329,11 @@ def main():
         default=",".join(key for key, _l, _k in DEFAULT_METRICS),
         help="Comma-separated metric keys from the TSV",
     )
+    parser.add_argument("--scenario", help="Scenario to plot from an openfile TSV summary")
+    parser.add_argument("--labels", default="", help="Comma-separated metric=Label overrides")
     args = parser.parse_args()
 
-    medians = read_tsv(args.tsv)
+    medians = read_tsv(args.tsv, scenario=args.scenario)
     meta_path = args.meta
     if not meta_path:
         stem = args.tsv
@@ -292,14 +343,19 @@ def main():
         if os.path.exists(candidate):
             meta_path = candidate
     labels = load_labels(meta_path)
-    known = {key: (label, kind) for key, label, kind in DEFAULT_METRICS}
+    known = {key: (label, kind) for key, label, kind in DEFAULT_METRICS + EXTRA_METRICS}
+    label_overrides = {}
+    for part in args.labels.split(","):
+        if "=" in part:
+            key, label = part.split("=", 1)
+            label_overrides[key.strip()] = label.strip()
     metrics = []
     for key in [part.strip() for part in args.metrics.split(",") if part.strip()]:
         if key in known:
             label, kind = known[key]
-            metrics.append((key, label, kind))
+            metrics.append((key, label_overrides.get(key, label), kind))
         else:
-            metrics.append((key, key, "time"))
+            metrics.append((key, label_overrides.get(key, key), "time"))
     svg = render_svg(medians, labels, metrics, args.title, args.subtitle)
     out = args.out or (args.tsv[:-4] + ".svg" if args.tsv.endswith(".tsv") else args.tsv + ".svg")
     with open(out, "w", encoding="utf-8") as handle:

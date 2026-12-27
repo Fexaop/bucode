@@ -1,23 +1,26 @@
 #!/usr/bin/env python3
-"""Typing-to-paint latency for bucode, rscode and VS Code on Linux.
+"""Typing-to-paint latency for bucode, rscode, VS Code and Zed on Linux.
 
 Uses the same matched profile as `bench.py` (no bundled extensions, same
-settings and test extension) and a real X11 window on a private Xvfb display.
-Each editor opens a per-run plain-text file; after startup has settled, the
-script focuses the window, injects lower-case keys through XTEST, and measures
-the time from the XTEST key press to the first XDamage event for the window.
-The typed buffer is saved with Ctrl+S and read back to prove the keys reached
-the document.
+settings and test extension, except Zed which cannot load VS Code extensions)
+and a real X11 window on a private Xvfb display. Each editor opens a per-run
+text file; after startup has settled, the script focuses the window, injects
+lower-case keys through XTEST, and measures the time from the XTEST key press
+to the first XDamage event for the window. The typed buffer is saved with
+Ctrl+S and read back to prove the keys reached the document.
 
-    python3 bench/typing.py --runs 3 --keys 30 --out bench/results/typing.tsv
+Scenarios:
+  --scenario plain       200-line plain-text file (default)
+  --scenario rust        500-line syntax-highlighted Rust file
+  --scenario rust-large  ~1 MiB syntax-highlighted Rust file
+
+    python3 bench/typing.py --runs 5 --keys 40 --out bench/results/typing.tsv
 """
 import argparse
-import ctypes
 import json
 import os
 import platform
 import random
-import select
 import shutil
 import signal
 import statistics
@@ -25,162 +28,23 @@ import subprocess
 import sys
 import tempfile
 import time
-from ctypes import CDLL, POINTER, byref, c_int, c_ulong, c_void_p
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import bench as harness  # noqa: E402
+import interactive  # noqa: E402
 import window as xwin  # noqa: E402
 
 SETTINGS = {**harness.SETTINGS, 'editor.cursorBlinking': 'solid'}
-SAMPLE_LINES = [f'line {i} of the typing latency benchmark file' for i in range(200)]
-ALPHABET = 'abcdefghijklmnopqrstuvwxyz'
-
-x11 = CDLL('libX11.so.6')
-xtst = CDLL('libXtst.so.6')
-xdamage = CDLL('libXdamage.so.1')
-x11.XOpenDisplay.restype = c_void_p
-x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
-x11.XCloseDisplay.argtypes = [c_void_p]
-x11.XStringToKeysym.restype = c_ulong
-x11.XStringToKeysym.argtypes = [ctypes.c_char_p]
-x11.XKeysymToKeycode.restype = ctypes.c_ubyte
-x11.XKeysymToKeycode.argtypes = [c_void_p, c_ulong]
-x11.XSetInputFocus.argtypes = [c_void_p, c_ulong, c_int, c_ulong]
-x11.XRaiseWindow.argtypes = [c_void_p, c_ulong]
-x11.XSync.argtypes = [c_void_p, c_int]
-x11.XPending.argtypes = [c_void_p]
-x11.XPending.restype = c_int
-x11.XNextEvent.argtypes = [c_void_p, c_void_p]
-x11.XConnectionNumber.argtypes = [c_void_p]
-x11.XConnectionNumber.restype = c_int
-xtst.XTestFakeKeyEvent.argtypes = [c_void_p, ctypes.c_uint, c_int, c_ulong]
-xdamage.XDamageQueryExtension.argtypes = [c_void_p, POINTER(c_int), POINTER(c_int)]
-xdamage.XDamageQueryExtension.restype = c_int
-xdamage.XDamageCreate.argtypes = [c_void_p, c_ulong, c_int]
-xdamage.XDamageCreate.restype = c_ulong
-xdamage.XDamageSubtract.argtypes = [c_void_p, c_ulong, c_ulong, c_ulong]
-xdamage.XDamageDestroy.argtypes = [c_void_p, c_ulong]
 
 
 def log(msg):
     print(msg, file=sys.stderr, flush=True)
 
 
-class PaintProbe:
-    """One X11 connection watching a window's damage events."""
-
-    def __init__(self, display_name, window):
-        self.dpy = x11.XOpenDisplay(display_name.encode())
-        if not self.dpy:
-            raise RuntimeError(f'cannot open X display {display_name}')
-        event_base = c_int()
-        error_base = c_int()
-        if not xdamage.XDamageQueryExtension(self.dpy, byref(event_base), byref(error_base)):
-            raise RuntimeError('X Damage extension is unavailable')
-        self.event_base = event_base.value
-        x11.XRaiseWindow(self.dpy, c_ulong(window))
-        x11.XSetInputFocus(self.dpy, c_ulong(window), 1, 0)
-        x11.XSync(self.dpy, 0)
-        self.damage = xdamage.XDamageCreate(self.dpy, c_ulong(window), 1)
-        x11.XSync(self.dpy, 0)
-        self._buffer = (ctypes.c_long * 24)()
-
-    def close(self):
-        if self.dpy:
-            xdamage.XDamageDestroy(self.dpy, self.damage)
-            x11.XCloseDisplay(self.dpy)
-            self.dpy = None
-
-    def _damage(self):
-        return (self._buffer[0] & 0x7f) == self.event_base
-
-    def drain(self, quiet, timeout):
-        """Clear damage events until `quiet` seconds pass without one."""
-        count = 0
-        last = time.time()
-        deadline = last + timeout
-        while time.time() < deadline:
-            while x11.XPending(self.dpy):
-                x11.XNextEvent(self.dpy, self._buffer)
-                if self._damage():
-                    count += 1
-                    last = time.time()
-                    xdamage.XDamageSubtract(self.dpy, self.damage, 0, 0)
-            if time.time() - last >= quiet:
-                break
-            select.select([x11.XConnectionNumber(self.dpy)], [], [], 0.01)
-        x11.XSync(self.dpy, 0)
-        xdamage.XDamageSubtract(self.dpy, self.damage, 0, 0)
-        return count
-
-    def keycode(self, symbol):
-        code = x11.XKeysymToKeycode(self.dpy, x11.XStringToKeysym(symbol.encode()))
-        if not code:
-            raise RuntimeError(f'no keycode for {symbol!r}')
-        return code
-
-    def _fake(self, code, down):
-        xtst.XTestFakeKeyEvent(self.dpy, code, 1 if down else 0, 0)
-
-    def tap(self, symbol):
-        code = self.keycode(symbol)
-        t0 = time.perf_counter()
-        self._fake(code, True)
-        self._fake(code, False)
-        x11.XSync(self.dpy, 0)
-        return t0
-
-    def wait_damage(self, started, timeout=2.0):
-        end = started + timeout
-        while time.perf_counter() < end:
-            if x11.XPending(self.dpy):
-                x11.XNextEvent(self.dpy, self._buffer)
-                if self._damage():
-                    elapsed = time.perf_counter() - started
-                    xdamage.XDamageSubtract(self.dpy, self.damage, 0, 0)
-                    return elapsed
-                continue
-            select.select([x11.XConnectionNumber(self.dpy)], [], [], 0.01)
-        return None
-
-    def chord(self, modifier, symbol):
-        mod = self.keycode(modifier)
-        code = self.keycode(symbol)
-        self._fake(mod, True)
-        self._fake(code, True)
-        self._fake(code, False)
-        self._fake(mod, False)
-        x11.XSync(self.dpy, 0)
-
-
-def write_sample(path):
-    with open(path, 'w') as file:
-        file.write('\n'.join(SAMPLE_LINES) + '\n')
-
-
-def read_text(path):
-    try:
-        with open(path) as file:
-            return file.read()
-    except OSError:
-        return ''
-
-
-def percentile(values, fraction):
-    if not values:
-        return None
-    ordered = sorted(values)
-    index = max(0, min(len(ordered) - 1, int(len(ordered) * fraction + 0.999999) - 1))
-    return ordered[index]
-
-
-def p95(values):
-    return percentile(values, 0.95)
-
-
-def run_once(app, data_dir, env, args, scratch, round_index, warmup):
-    sample = os.path.join(data_dir, 'sample.txt')
+def run_once(app, data_dir, env, args, scratch, round_index):
+    suffix, content, sample_info = interactive.make_sample(args.scenario)
+    sample = os.path.join(data_dir, 'sample' + suffix)
     marker = os.path.join(data_dir, 'first-call')
     cpu_log = os.path.join(data_dir, f'cpu-typing-{round_index}.log')
     app_log_path = os.path.join(scratch, 'logs', f'{app.name}-typing-{round_index}.log')
@@ -188,8 +52,9 @@ def run_once(app, data_dir, env, args, scratch, round_index, warmup):
     for path in (cpu_log, marker):
         if os.path.exists(path):
             os.remove(path)
-    write_sample(sample)
-    original = read_text(sample)
+    with open(sample, 'w') as file:
+        file.write(content)
+    original = content
 
     harness.wait_for_quiet(args.max_load, args.load_wait)
     before = [window for window, _, _ in xwin.wide_windows()]
@@ -205,7 +70,8 @@ def run_once(app, data_dir, env, args, scratch, round_index, warmup):
         [sys.executable, os.path.join(HERE, 'sampler.py'), 'watch', str(proc.pid), cpu_log, app_log_path],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
-    metrics = {'app': app.name, 'round': round_index}
+    metrics = {'app': app.name, 'round': round_index,
+               'sample_lines': sample_info['lines'], 'sample_bytes': sample_info['bytes']}
     probe = None
     win_id = None
     try:
@@ -214,17 +80,18 @@ def run_once(app, data_dir, env, args, scratch, round_index, warmup):
             raise TimeoutError('no window in 60 s')
         shown, win_id = found
         harness.wait_ready(cpu_log, shown, start, 180.0)
-        deadline = time.time() + 180.0
-        while not read_text(marker).strip():
-            if time.time() >= deadline:
-                raise TimeoutError('test extension did not answer within 180 s')
-            time.sleep(0.05)
+        if app.name != 'zed':
+            deadline = time.time() + 180.0
+            while not interactive.read_text(marker).strip():
+                if time.time() >= deadline:
+                    raise TimeoutError('test extension did not answer within 180 s')
+                time.sleep(0.05)
 
         sampler_proc.send_signal(signal.SIGTERM)
         sampler_proc.communicate(timeout=20)
         sampler_proc = None
 
-        probe = PaintProbe(os.environ['DISPLAY'], win_id)
+        probe = interactive.PaintProbe(os.environ['DISPLAY'], win_id)
         probe.drain(quiet=1.0, timeout=30.0)
         idle = probe.drain(quiet=0.5, timeout=5.0)
         # Some editors animate scrollbars/notifications after the first frame.
@@ -235,7 +102,7 @@ def run_once(app, data_dir, env, args, scratch, round_index, warmup):
         timeouts = 0
         for index in range(args.keys):
             probe.drain(quiet=0.08, timeout=2.0)
-            symbol = ALPHABET[index % len(ALPHABET)]
+            symbol = interactive.ALPHABET[index % len(interactive.ALPHABET)]
             started = probe.tap(symbol)
             elapsed = probe.wait_damage(started)
             if elapsed is None:
@@ -244,8 +111,13 @@ def run_once(app, data_dir, env, args, scratch, round_index, warmup):
                 latencies.append(elapsed * 1000.0)
 
         probe.chord('Control_L', 's')
-        time.sleep(0.8)
-        saved = read_text(sample) != original
+        deadline = time.time() + 5.0
+        saved = False
+        while time.time() < deadline:
+            if interactive.read_text(sample) != original:
+                saved = True
+                break
+            time.sleep(0.05)
         if not saved:
             raise RuntimeError('typed keys did not reach the buffer (Ctrl+S left the file unchanged)')
         if timeouts:
@@ -254,9 +126,14 @@ def run_once(app, data_dir, env, args, scratch, round_index, warmup):
         metrics.update({
             'keys': len(latencies),
             'timeouts': timeouts,
+            'min_ms': round(min(latencies), 2) if latencies else None,
             'median_ms': round(statistics.median(latencies), 2) if latencies else None,
-            'p95_ms': round(p95(latencies), 2) if latencies else None,
+            'mean_ms': round(statistics.mean(latencies), 2) if latencies else None,
+            'p90_ms': round(interactive.percentile(latencies, 0.90), 2) if latencies else None,
+            'p95_ms': round(interactive.p95(latencies), 2) if latencies else None,
+            'p99_ms': round(interactive.p99(latencies), 2) if latencies else None,
             'max_ms': round(max(latencies), 2) if latencies else None,
+            'stdev_ms': round(statistics.stdev(latencies), 2) if len(latencies) > 1 else 0.0,
             'saved': int(saved),
         })
         metrics['_latencies'] = latencies
@@ -309,9 +186,14 @@ def summarize(rows, apps):
             'keys': len(latencies),
             'runs': len([r for r in rows if r['app'] == app.name and 'error' not in r]),
             'errors': errors,
+            'min_ms': round(min(latencies), 2) if latencies else None,
             'median_ms': round(statistics.median(latencies), 2) if latencies else None,
-            'p95_ms': round(p95(latencies), 2) if latencies else None,
+            'mean_ms': round(statistics.mean(latencies), 2) if latencies else None,
+            'p90_ms': round(interactive.percentile(latencies, 0.90), 2) if latencies else None,
+            'p95_ms': round(interactive.p95(latencies), 2) if latencies else None,
+            'p99_ms': round(interactive.p99(latencies), 2) if latencies else None,
             'max_ms': round(max(latencies), 2) if latencies else None,
+            'stdev_ms': round(statistics.stdev(latencies), 2) if len(latencies) > 1 else None,
             'run_median_min_ms': round(min(run_medians), 2) if run_medians else None,
             'run_median_max_ms': round(max(run_medians), 2) if run_medians else None,
         }
@@ -320,25 +202,28 @@ def summarize(rows, apps):
 
 def print_report(summary, apps):
     log('')
-    header = '| Metric | ' + ' | '.join(app.name for app in apps) + ' |'
-    log(header)
+    log('| Metric | ' + ' | '.join(app.name for app in apps) + ' |')
     log('|---|' + '|'.join('---:' for _ in apps) + '|')
     rows = [
-        ('median_ms', 'Typing to first paint, median (ms)', 2),
-        ('p95_ms', 'Typing to first paint, p95 (ms)', 2),
-        ('max_ms', 'Typing to first paint, max (ms)', 2),
-        ('run_median_min_ms', 'Run median, min (ms)', 2),
-        ('run_median_max_ms', 'Run median, max (ms)', 2),
-        ('keys', 'Key presses sampled', 0),
+        ('median_ms', 'Typing to first paint, median (ms)'),
+        ('p90_ms', 'Typing to first paint, p90 (ms)'),
+        ('p95_ms', 'Typing to first paint, p95 (ms)'),
+        ('p99_ms', 'Typing to first paint, p99 (ms)'),
+        ('max_ms', 'Typing to first paint, max (ms)'),
+        ('min_ms', 'Typing to first paint, min (ms)'),
+        ('mean_ms', 'Typing to first paint, mean (ms)'),
+        ('run_median_min_ms', 'Run median, min (ms)'),
+        ('run_median_max_ms', 'Run median, max (ms)'),
+        ('keys', 'Key presses sampled'),
     ]
-    for key, label, digits in rows:
+    for key, label in rows:
         values = []
         for app in apps:
             value = summary[app.name].get(key)
             if value is None:
                 values.append('—')
             elif isinstance(value, float):
-                values.append(f'{value:.{digits}f}')
+                values.append(f'{value:.2f}')
             else:
                 values.append(str(value))
         log(f'| {label} | ' + ' | '.join(values) + ' |')
@@ -353,7 +238,9 @@ def main():
     parser.add_argument('--max-load', type=float, default=10.0)
     parser.add_argument('--load-wait', type=float, default=120.0)
     parser.add_argument('--seed', type=int, default=20261225)
-    parser.add_argument('--apps', default='bucode,rscode,vscode')
+    parser.add_argument('--scenario', choices=['plain', 'rust', 'rust-large'], default='plain',
+                        help='sample file: 200-line plain text, 500-line Rust, or ~1 MiB Rust')
+    parser.add_argument('--apps', default='bucode,rscode,vscode,zed')
     parser.add_argument('--out', default=os.path.join(HERE, 'results', 'typing-latest.tsv'))
     parser.add_argument('--no-xvfb', action='store_true',
                         help='use the existing $DISPLAY instead of a private Xvfb (opens windows on your live desktop)')
@@ -396,7 +283,7 @@ def main():
                 tag = 'warm-up' if warmup else f'round {round_index}/{args.runs}'
                 log(f'{tag} · {app.name}')
                 row = run_once(app, data_dirs[app.name], env, args, scratch,
-                               0 if warmup else round_index, warmup)
+                               0 if warmup else round_index)
                 if 'error' in row:
                     log(f'  -> {row["error"]}')
                 else:
@@ -409,7 +296,9 @@ def main():
 
         out = os.path.abspath(args.out)
         os.makedirs(os.path.dirname(out), exist_ok=True)
-        columns = ['app', 'round', 'keys', 'timeouts', 'median_ms', 'p95_ms', 'max_ms', 'saved', 'error']
+        columns = ['app', 'round', 'keys', 'timeouts', 'sample_lines', 'sample_bytes', 'min_ms',
+                   'median_ms', 'mean_ms', 'p90_ms', 'p95_ms', 'p99_ms', 'max_ms', 'stdev_ms',
+                   'saved', 'error']
         tmp = out + '.tmp'
         with open(tmp, 'w') as file:
             file.write('\t'.join(columns) + '\n')
@@ -419,7 +308,8 @@ def main():
             file.write('app\tmetric\tvalue\truns\terrors\n')
             for app in apps:
                 entry = summary[app.name]
-                for key in ('median_ms', 'p95_ms', 'max_ms', 'run_median_min_ms', 'run_median_max_ms', 'keys'):
+                for key in ('min_ms', 'median_ms', 'mean_ms', 'p90_ms', 'p95_ms', 'p99_ms', 'max_ms',
+                            'stdev_ms', 'run_median_min_ms', 'run_median_max_ms', 'keys'):
                     if entry.get(key) is not None:
                         file.write(f'{app.name}\t{key}\t{entry[key]}\t{entry["runs"]}\t{entry["errors"]}\n')
         os.replace(tmp, out)
@@ -429,8 +319,10 @@ def main():
             'runs': args.runs,
             'warmup': args.warmup,
             'keys_per_run': args.keys,
+            'scenario': args.scenario,
             'settings': SETTINGS,
-            'configuration': 'matched: no bundled extensions, same test extension, plain-text file opened',
+            'configuration': 'matched: no bundled extensions, same test extension, sample file opened; '
+                             'Zed has no VS Code extension API so it runs clean without the fixture',
             'load_before_run': harness.load1(),
             'apps': {app.name: {'version': app.version, 'binary': app.binary, 'flags': app.flags}
                      for app in apps},
