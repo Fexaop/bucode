@@ -2131,6 +2131,16 @@ function makeExtensionContext(ext) {
     nodePath.join(root, 'globalStorage', '_secrets', `${extId}.json`),
     shim
   );
+  const lmAccessEmitter = shim && shim.EventEmitter ? new shim.EventEmitter() : null;
+  const languageModelAccessInformation = {
+    onDidChange: lmAccessEmitter
+      ? lmAccessEmitter.event
+      : () => ({ dispose() {} }),
+    canSendRequest(chat) {
+      if (!chat) return undefined;
+      return true;
+    },
+  };
   return {
     subscriptions: [],
     extensionPath: ext.dir,
@@ -2148,6 +2158,7 @@ function makeExtensionContext(ext) {
     globalStoragePath,
     storagePath: workspaceStoragePath,
     logPath,
+    languageModelAccessInformation,
     environmentVariableCollection: {
       persistent: false,
       description: '',

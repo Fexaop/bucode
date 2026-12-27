@@ -3641,3 +3641,454 @@ exports.activate = function (context) {
     assert_eq!(code, Some(0));
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn language_model_providers_streaming_tools_and_selectors_work() {
+    let root = temp_root("lm-api");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+
+    let provider = r#"
+const vscode = require('vscode');
+
+exports.activate = function () {
+  const provider = {
+    onDidChangeLanguageModelChatInformation: function () {
+      return { dispose() {} };
+    },
+    provideLanguageModelChatInformation: async function () {
+      return [
+        {
+          id: 'alpha',
+          name: 'Alpha Model',
+          family: 'alpha',
+          version: '1',
+          maxInputTokens: 4096,
+          maxOutputTokens: 1024,
+          capabilities: { toolCalling: true }
+        },
+        {
+          id: 'beta',
+          name: 'Beta Model',
+          family: 'beta',
+          version: '2',
+          maxInputTokens: 8192,
+          maxOutputTokens: 2048,
+          capabilities: {}
+        }
+      ];
+    },
+    provideLanguageModelChatResponse: async function (model, messages, options, progress) {
+      if (model.id === 'beta') {
+        throw new vscode.LanguageModelError('beta is blocked', 'Blocked');
+      }
+      const text = messages[messages.length - 1].content
+        .map(function (part) { return part.value || ''; })
+        .join('');
+      if (text.indexOf('stream') >= 0) {
+        progress.report(new vscode.LanguageModelTextPart('Hel'));
+        progress.report(new vscode.LanguageModelTextPart('lo'));
+        if (options.tools && options.tools.length > 0) {
+          progress.report(new vscode.LanguageModelToolCallPart('call-1', 'acme_echo', { text: 'hi' }));
+        }
+        return;
+      }
+      progress.report(new vscode.LanguageModelTextPart('Echo:' + text));
+    },
+    provideTokenCount: async function (model, text) {
+      if (typeof text === 'string') return text.length;
+      return (text.content || []).map(function (part) { return part.value || ''; }).join('').length;
+    }
+  };
+  vscode.lm.registerLanguageModelChatProvider('acme', provider);
+  vscode.lm.registerTool('acme_echo', {
+    async prepareInvocation(options) {
+      return { invocationMessage: 'Echo ' + options.input.text };
+    },
+    async invoke(options) {
+      return new vscode.LanguageModelToolResult([
+        new vscode.LanguageModelTextPart('echo:' + options.input.text)
+      ]);
+    }
+  });
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "lm-provider",
+        &json!({
+            "name": "lm-provider",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "extension.js",
+            "activationEvents": [],
+            "contributes": {
+                "languageModelChatProviders": [{
+                    "vendor": "acme",
+                    "displayName": "Acme Models"
+                }],
+                "languageModelTools": [{
+                    "name": "acme_echo",
+                    "tags": ["echo", "demo"],
+                    "displayName": "Echo",
+                    "modelDescription": "Echoes input text",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": { "text": { "type": "string" } },
+                        "required": ["text"]
+                    }
+                }]
+            }
+        }),
+        "extension.js",
+        provider,
+    );
+
+    let consumer = r#"
+const vscode = require('vscode');
+
+exports.activate = function (context) {
+  const report = (tag, value) => vscode.window.showInformationMessage('lm:' + tag + ':' + value);
+  context.subscriptions.push(vscode.commands.registerCommand('lm.run', async function () {
+    const providerExt = vscode.extensions.getExtension('acme.lm-provider');
+    const models = await vscode.lm.selectChatModels({ vendor: 'acme' });
+    report('activated', providerExt.isActive);
+    report('models', models.map(function (m) {
+      return m.id + '/' + m.family + '/' + m.maxInputTokens + '/' + m.capabilities.toolCalling;
+    }).join(','));
+    const alpha = await vscode.lm.selectChatModels({ vendor: 'acme', family: 'alpha' });
+    report('filtered', alpha.length + ':' + alpha[0].name);
+    const msg = vscode.LanguageModelChatMessage.User('world');
+    const response = await alpha[0].sendRequest([msg], {});
+    let streamed = '';
+    for await (const chunk of response.text) streamed += chunk;
+    report('text', streamed);
+
+    const tokens = await alpha[0].countTokens(msg);
+    const rawTokens = await alpha[0].countTokens('abcd');
+    report('tokens', tokens + ':' + rawTokens);
+
+    const tools = vscode.lm.tools;
+    report('tools', tools.map(function (t) {
+      return t.name + '|' + t.description + '|' + t.tags.join('+') + '|' + t.inputSchema.type;
+    }).join(','));
+
+    const stream = await alpha[0].sendRequest([vscode.LanguageModelChatMessage.User('stream')], {
+      tools: tools,
+      toolMode: vscode.LanguageModelChatToolMode.Auto
+    });
+    const parts = [];
+    for await (const part of stream.stream) {
+      if (part instanceof vscode.LanguageModelTextPart) parts.push('t:' + part.value);
+      else if (part instanceof vscode.LanguageModelToolCallPart) {
+        parts.push('c:' + part.callId + ':' + part.name + ':' + part.input.text);
+      }
+    }
+    report('stream', parts.join('|'));
+
+    const result = await vscode.lm.invokeTool('acme_echo', { input: { text: 'hello' } });
+    report('invoke', result.content.map(function (c) { return c.value; }).join(''));
+
+    const beta = await vscode.lm.selectChatModels({ vendor: 'acme', family: 'beta' });
+    try {
+      const r = await beta[0].sendRequest([msg], {});
+      for await (const _ of r.stream) {}
+      report('error', 'none');
+    } catch (err) {
+      report('error', (err instanceof vscode.LanguageModelError ? 'lm' : 'other') + ':' + err.code + ':' + err.message);
+    }
+
+    const source = new vscode.CancellationTokenSource();
+    source.cancel();
+    try {
+      await alpha[0].sendRequest([msg], {}, source.token);
+      report('cancel', 'none');
+    } catch (err) {
+      report('cancel', err instanceof vscode.CancellationError ? 'ok' : 'other');
+    }
+
+    const access = context.languageModelAccessInformation;
+    let accessChanges = 0;
+    const accessSub = access.onDidChange(function () { accessChanges++; });
+    report('access', access.canSendRequest(alpha[0]) + ':' + access.canSendRequest(undefined) + ':' + accessChanges);
+    accessSub.dispose();
+    report('done', 'ok');
+  }));
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "lm-consumer",
+        &json!({
+            "name": "lm-consumer",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "extension.js",
+            "activationEvents": ["onCommand:lm.run"],
+            "contributes": { "commands": [{ "command": "lm.run", "title": "LM Run" }] }
+        }),
+        "extension.js",
+        consumer,
+    );
+
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    h.wait_ready(timeout);
+    assert!(h.host.execute_command("lm.run", 91));
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "lm:activated:"),
+        "lm:activated:true"
+    );
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "lm:models:"),
+        "lm:models:alpha/alpha/4096/true,beta/beta/8192/undefined"
+    );
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "lm:filtered:"),
+        "lm:filtered:1:Alpha Model"
+    );
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "lm:text:"),
+        "lm:text:Echo:world"
+    );
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "lm:tokens:"),
+        "lm:tokens:5:4"
+    );
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "lm:tools:"),
+        "lm:tools:acme_echo|Echoes input text|echo+demo|object"
+    );
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "lm:stream:"),
+        "lm:stream:t:Hel|t:lo|c:call-1:acme_echo:hi"
+    );
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "lm:invoke:"),
+        "lm:invoke:echo:hello"
+    );
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "lm:error:"),
+        "lm:error:lm:Blocked:beta is blocked"
+    );
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "lm:cancel:"),
+        "lm:cancel:ok"
+    );
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "lm:access:"),
+        "lm:access:true:undefined:0"
+    );
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "lm:done:"),
+        "lm:done:ok"
+    );
+    let result = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::CommandResult { request_id: 91, .. })
+        })
+        .expect("command result");
+    match result {
+        ExtHostEvent::CommandResult { ok, error, .. } => assert!(ok, "error: {error:?}"),
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    let code = h.shutdown_and_wait(timeout);
+    assert_eq!(code, Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn builtin_local_language_model_provider_streams_and_calls_tools() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let mut bodies = Vec::new();
+        for request_index in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut data = Vec::new();
+            let mut buf = [0u8; 4096];
+            let header_end;
+            loop {
+                let n = stream.read(&mut buf).unwrap();
+                if n == 0 {
+                    return bodies;
+                }
+                data.extend_from_slice(&buf[..n]);
+                if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = pos + 4;
+                    break;
+                }
+            }
+            let headers = String::from_utf8_lossy(&data[..header_end]).to_string();
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    let lower = line.to_ascii_lowercase();
+                    lower
+                        .strip_prefix("content-length:")
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                })
+                .unwrap_or(0);
+            while data.len() < header_end + content_length {
+                let n = stream.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                data.extend_from_slice(&buf[..n]);
+            }
+            let body = String::from_utf8_lossy(&data[header_end..]).to_string();
+            bodies.push(body);
+            let sse = if request_index == 0 {
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Hi \"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"from local\"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"demo_tool\",\"arguments\":\"{\\\"x\\\":1}\"}}]}}]}\n\n",
+                    "data: [DONE]\n\n"
+                )
+            } else {
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\n",
+                    "data: [DONE]\n\n"
+                )
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+        bodies
+    });
+
+    let root = temp_root("lm-local");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    let main = r#"
+const vscode = require('vscode');
+
+exports.activate = function (context) {
+  const report = (tag, value) => vscode.window.showInformationMessage('local-lm:' + tag + ':' + value);
+  context.subscriptions.push(vscode.commands.registerCommand('local.run', async function () {
+    const models = await vscode.lm.selectChatModels({ vendor: 'localmock' });
+    report('models', models.map(function (m) { return m.id + '/' + m.detail + '/' + m.capabilities.toolCalling; }).join(','));
+    const model = models[0];
+    const response = await model.sendRequest(
+      [vscode.LanguageModelChatMessage.User('hi local')],
+      { tools: [{ name: 'demo_tool', description: 'Demo tool', inputSchema: { type: 'object' } }] }
+    );
+    let text = '';
+    const calls = [];
+    for await (const part of response.stream) {
+      if (part instanceof vscode.LanguageModelTextPart) text += part.value;
+      else if (part instanceof vscode.LanguageModelToolCallPart) {
+        calls.push(part.callId + ':' + part.name + ':' + part.input.x);
+      }
+    }
+    report('reply', text + '|' + calls.join(','));
+    const follow = await model.sendRequest([
+      vscode.LanguageModelChatMessage.User('hi local'),
+      vscode.LanguageModelChatMessage.Assistant([
+        new vscode.LanguageModelToolCallPart('call_1', 'demo_tool', { x: 1 })
+      ]),
+      vscode.LanguageModelChatMessage.User([
+        new vscode.LanguageModelToolResultPart('call_1', [new vscode.LanguageModelTextPart('tool-out')])
+      ])
+    ], {});
+    let followText = '';
+    for await (const part of follow.text) followText += part;
+    report('follow', followText);
+    report('tokens', await model.countTokens('12345'));
+    report('done', 'ok');
+  }));
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "local-consumer",
+        &json!({
+            "name": "local-consumer",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "extension.js",
+            "activationEvents": ["onCommand:local.run"],
+            "contributes": { "commands": [{ "command": "local.run", "title": "Local Run" }] }
+        }),
+        "extension.js",
+        main,
+    );
+    let settings = json!({
+        "bucode.lm.provider": "openai",
+        "bucode.lm.baseUrl": format!("http://127.0.0.1:{port}/v1"),
+        "bucode.lm.model": "mock-model",
+        "bucode.lm.vendor": "localmock",
+        "bucode.lm.maxInputTokens": 2048,
+        "bucode.lm.maxOutputTokens": 512
+    });
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace),
+        settings,
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    h.wait_ready(timeout);
+    assert!(h.host.execute_command("local.run", 92));
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "local-lm:models:"),
+        "local-lm:models:mock-model/OpenAI-compatible/true"
+    );
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "local-lm:reply:"),
+        "local-lm:reply:Hi from local|call_1:demo_tool:1"
+    );
+    // "12345" is 5 characters, approximated at ceil(5 / 4) = 2 tokens.
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "local-lm:follow:"),
+        "local-lm:follow:done"
+    );
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "local-lm:tokens:"),
+        "local-lm:tokens:2"
+    );
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "local-lm:done:"),
+        "local-lm:done:ok"
+    );
+    let result = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::CommandResult { request_id: 92, .. })
+        })
+        .expect("command result");
+    match result {
+        ExtHostEvent::CommandResult { ok, error, .. } => assert!(ok, "error: {error:?}"),
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    let bodies = server.join().unwrap();
+    assert_eq!(bodies.len(), 2);
+    let body = &bodies[0];
+    assert!(body.contains("\"model\":\"mock-model\""), "body: {body}");
+    assert!(body.contains("\"stream\":true"), "body: {body}");
+    assert!(body.contains("\"role\":\"user\""), "body: {body}");
+    assert!(body.contains("hi local"), "body: {body}");
+    assert!(body.contains("demo_tool"), "body: {body}");
+    let follow = &bodies[1];
+    assert!(follow.contains("\"tool_calls\""), "body: {follow}");
+    assert!(follow.contains("\"tool_call_id\":\"call_1\""), "body: {follow}");
+    assert!(follow.contains("tool-out"), "body: {follow}");
+    let code = h.shutdown_and_wait(timeout);
+    assert_eq!(code, Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
