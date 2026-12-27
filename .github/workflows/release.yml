@@ -137,7 +137,7 @@ jobs:
           exec "$APPDIR/usr/bin/bucode" "$@"
           EOF
           chmod +x AppDir/AppRun
-          APPIMAGE_EXTRACT_AND_RUN=1 ./linuxdeploy.AppImage \
+          ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 ./linuxdeploy.AppImage \
             --appdir AppDir \
             --output appimage
           mv bucode-x86_64.AppImage "dist/${name}.AppImage"
