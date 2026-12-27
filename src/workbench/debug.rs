@@ -242,7 +242,7 @@ impl DebugState {
         }
         let frame = self.current_frame()?;
         let src = frame.source.as_ref()?;
-        if normalize_debug_path(src) == normalize_debug_path(path) {
+        if src == path || normalize_debug_path(src) == normalize_debug_path(path) {
             Some(frame.line)
         } else {
             None

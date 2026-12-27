@@ -12,8 +12,8 @@ use crate::model::document::{Position, char_col_from_utf16};
 use crate::model::launch::parse_launch_json;
 use crate::services::exthost::{
     ActiveEditorSnapshot, ExtDebugBreakpoint, ExtDebugSession, ExtEdit, ExtHostEvent,
-    ExtHostEventCallback, ExtHostMessage, ExtensionHost, ExtensionHostOptions, ExtTreeItem,
-    ViewContribution,
+    ExtHostEventCallback, ExtHostMessage, ExtPosition, ExtTextChange, ExtensionHost,
+    ExtensionHostOptions, ExtTreeItem, ViewContribution,
 };
 use crate::services::lsp::Diagnostic;
 use crate::services::{marketplace, vsix};
@@ -28,14 +28,20 @@ fn extension_letter_icon(display_name: &str, id: &str) -> Div {
         .map(|c| c.to_ascii_uppercase().to_string())
         .unwrap_or_else(|| "E".to_string());
     let palette = [
-        "#3b82f6", "#8b5cf6", "#ec4899", "#ef4444", "#f59e0b", "#10b981", "#06b6d4",
+        rgb(0x3b82f6),
+        rgb(0x8b5cf6),
+        rgb(0xec4899),
+        rgb(0xef4444),
+        rgb(0xf59e0b),
+        rgb(0x10b981),
+        rgb(0x06b6d4),
     ];
     let hash = id
         .bytes()
         .fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize));
     div()
         .class("ext-icon")
-        .style(format!("background: {};", palette[hash % palette.len()]))
+        .bg(palette[hash % palette.len()])
         .child(letter)
 }
 
@@ -756,24 +762,50 @@ impl Workbench {
                 continue;
             };
             let version = open.doc.version;
-            if self.ext_open_docs.get(&path) == Some(&version) {
-                continue;
-            }
+            let previous = match self.ext_open_docs.get(&path) {
+                Some(&latest) if latest == version => continue,
+                Some(&latest) => Some(latest),
+                None => None,
+            };
             let lang = open
                 .doc
                 .language
                 .lsp_id()
                 .unwrap_or("plaintext")
                 .to_string();
-            let text = open.doc.text();
             let ver = version as i64;
-            if self.ext_open_docs.contains_key(&path) {
-                host.did_change(path.clone(), text, ver);
+            if let Some(previous) = previous {
+                let changes = open.doc.changes();
+                let contiguous = version.wrapping_sub(previous) == changes.len() as u64
+                    && !changes.is_empty();
+                if contiguous {
+                    let ext_changes: Vec<ExtTextChange> = changes
+                        .iter()
+                        .map(|ch| ExtTextChange {
+                            start: ExtPosition {
+                                line: ch.start.line as u32,
+                                character: ch.start_utf16,
+                            },
+                            end: ExtPosition {
+                                line: ch.end.line as u32,
+                                character: ch.end_utf16,
+                            },
+                            text: ch.inserted.clone(),
+                        })
+                        .collect();
+                    host.did_change_incremental(path.clone(), ext_changes, ver);
+                } else {
+                    host.did_change(path.clone(), open.doc.text(), ver);
+                }
             } else {
-                host.did_open(path.clone(), lang, text, ver);
+                host.did_open(path.clone(), lang, open.doc.text(), ver);
             }
             self.ext_open_docs.insert(path, version);
         }
+        // The active editor snapshot only needs to be pushed when the active
+        // path changes (or on first sync). Edits already update the host's
+        // copy through didChange above, and the host fires active-editor
+        // changes itself when that document is active.
         let snapshot = self.active.and_then(|idx| {
             let open = self.docs.get(idx)?;
             let path = open.doc.path.clone()?;
@@ -784,18 +816,17 @@ impl Workbench {
                     .lsp_id()
                     .unwrap_or("plaintext")
                     .to_string(),
-                open.doc.text(),
-                open.doc.version,
+                open.doc.version as i64,
             ))
         });
         match snapshot {
-            Some((path, lang, text, version)) => {
-                if self.ext_active.as_ref() != Some(&(path.clone(), version)) {
+            Some((path, lang, version)) => {
+                if self.ext_active.as_deref() != Some(path.as_path()) {
                     host.set_active_editor(Some(
-                        ActiveEditorSnapshot::new(path.clone(), lang, text)
-                            .with_version(version as i64),
+                        ActiveEditorSnapshot::new(path.clone(), lang, "")
+                            .with_version(version),
                     ));
-                    self.ext_active = Some((path, version));
+                    self.ext_active = Some(path);
                 }
             }
             None => {
@@ -1437,7 +1468,7 @@ impl Workbench {
             let mut row = div()
                 .id(format!("ext-tree-item-{}-{}", view_id, node.handle))
                 .class("tree-row ext-tree-row")
-                .css("padding-left", format!("{pad}px"));
+                .pl(px(pad));
             if node.is_collapsible() {
                 let chev = if expanded {
                     "assets/icons/chevron-down.svg"
@@ -1492,7 +1523,7 @@ impl Workbench {
                     rows.push(
                         div()
                             .class("ext-tree-loading")
-                            .css("padding-left", format!("{}px", 24.0 + depth as f32 * 12.0))
+                            .pl(px(24.0 + depth as f32 * 12.0))
                             .child("Loading…"),
                     );
                 }
@@ -1663,9 +1694,9 @@ impl Workbench {
             );
         }
 
-        let extensions = self.extensions.clone();
         let query_lower = query.trim().to_ascii_lowercase();
-        let matching_installed: Vec<(usize, super::ExtensionInfo)> = extensions
+        let matching_installed: Vec<usize> = self
+            .extensions
             .iter()
             .enumerate()
             .filter(|(_, ext)| {
@@ -1680,10 +1711,11 @@ impl Workbench {
                     .contains(&query_lower)
                 }
             })
-            .map(|(i, ext)| (i, ext.clone()))
+            .map(|(i, _)| i)
             .collect();
-        if !extensions.is_empty() {
-            let disabled_count = extensions
+        if !self.extensions.is_empty() {
+            let disabled_count = self
+                .extensions
                 .iter()
                 .filter(|ext| self.extension_state.is_disabled(&ext.id))
                 .count();
@@ -1691,11 +1723,11 @@ impl Workbench {
                 if disabled_count > 0 {
                     format!(
                         "INSTALLED ({}) · {} DISABLED",
-                        extensions.len(),
+                        self.extensions.len(),
                         disabled_count
                     )
                 } else {
-                    format!("INSTALLED ({})", extensions.len())
+                    format!("INSTALLED ({})", self.extensions.len())
                 }
             } else {
                 format!("INSTALLED ({}) MATCHING", matching_installed.len())
@@ -1719,7 +1751,8 @@ impl Workbench {
                 .root
                 .as_ref()
                 .map(|r| r.join(".bucode").join("extensions"));
-            for (i, ext) in matching_installed {
+            for i in matching_installed {
+                let ext = &self.extensions[i];
                 let display_name = if ext.display_name.is_empty() {
                     ext.name.clone()
                 } else {
@@ -1888,21 +1921,21 @@ impl Workbench {
                 );
             }
             for (mi, res) in results.iter().enumerate() {
-                let installed = extensions
+                let installed_version = self
+                    .extensions
                     .iter()
                     .find(|e| e.id.eq_ignore_ascii_case(&res.id()))
-                    .cloned();
+                    .map(|e| e.version.as_str());
+                let installed = installed_version.is_some();
                 let pending = self
                     .ext_pending_installs
                     .contains(&res.id().to_ascii_lowercase());
-                let same_version = installed
-                    .as_ref()
-                    .is_some_and(|e| e.version == res.version);
+                let same_version = installed_version == Some(res.version.as_str());
                 let label = if pending {
                     "Installing…"
                 } else if same_version {
                     "Installed"
-                } else if installed.is_some() {
+                } else if installed {
                     "Update"
                 } else {
                     "Install"
@@ -1911,7 +1944,7 @@ impl Workbench {
                     "ext-install-btn pending"
                 } else if same_version {
                     "ext-install-btn installed"
-                } else if installed.is_some() {
+                } else if installed {
                     "ext-install-btn update"
                 } else {
                     "ext-install-btn"

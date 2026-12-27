@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use bucode::services::exthost::{
     ActiveEditorSnapshot, CommandContribution, ExtDebugBreakpoint, ExtDebugSession, ExtEdit,
-    ExtHostEvent, ExtHostMessage, ExtPosition, ExtensionHost, ExtensionHostOptions,
-    ExtensionInfo,
+    ExtHostEvent, ExtHostMessage, ExtPosition, ExtTextChange, ExtensionHost,
+    ExtensionHostOptions, ExtensionInfo,
 };
 use serde_json::{Value, json};
 
@@ -564,6 +564,27 @@ exports.activate = function () {
     match changed {
         ExtHostEvent::Message { text, .. } => {
             assert_eq!(text, "changed:a\nb\n:3:rust:2");
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+
+    assert!(h.host.did_change_incremental(
+        &doc_path,
+        vec![ExtTextChange {
+            start: ExtPosition { line: 0, character: 1 },
+            end: ExtPosition { line: 1, character: 1 },
+            text: "!\nX".into(),
+        }],
+        3,
+    ));
+    let changed_inc = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::Message { text, .. } if text.starts_with("changed:a!"))
+        })
+        .expect("incremental did_change should fire onDidChangeTextDocument");
+    match changed_inc {
+        ExtHostEvent::Message { text, .. } => {
+            assert_eq!(text, "changed:a!\nX\n:3:rust:3");
         }
         other => unreachable!("unexpected: {other:?}"),
     }

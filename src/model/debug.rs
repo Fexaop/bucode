@@ -130,8 +130,14 @@ impl BreakpointStore {
     }
 
     pub fn for_path(&self, path: &Path) -> Vec<Breakpoint> {
-        let path = normalize_debug_path(path);
-        self.by_path.get(&path).cloned().unwrap_or_default()
+        self.by_path
+            .get(path)
+            .or_else(|| {
+                let normalized = normalize_debug_path(path);
+                self.by_path.get(&normalized)
+            })
+            .cloned()
+            .unwrap_or_default()
     }
 
     pub fn enabled_lines(&self, path: &Path) -> Vec<usize> {

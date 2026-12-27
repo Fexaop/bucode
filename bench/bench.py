@@ -210,6 +210,10 @@ class App:
         env = dict(base)
         if self.name == 'bucode':
             env['BUCODE_CONFIG_DIR'] = f'{data_dir}/user-data'
+            # bucode discovers extensions from the user's ~/.vscode/extensions;
+            # isolate HOME so the matched "no bundled extensions" profile does
+            # not pick up the host's personal VS Code extensions.
+            env['HOME'] = f'{data_dir}/home'
         elif self.name == 'rscode':
             env['VSCODE_GPUI_EXTENSIONS'] = f'{data_dir}/builtin-extensions'
         return env
@@ -224,6 +228,7 @@ def prepare_data_dir(app, data, settings=None):
     os.makedirs(extensions, exist_ok=True)
     os.makedirs(builtins, exist_ok=True)
     os.makedirs(os.path.join(data, 'shared-data'), exist_ok=True)
+    os.makedirs(os.path.join(data, 'home'), exist_ok=True)
     with open(os.path.join(user_data, 'User', 'settings.json'), 'w') as file:
         json.dump(SETTINGS if settings is None else settings, file)
     shutil.copytree(FIXTURE, os.path.join(extensions, 'bench-first-call'))

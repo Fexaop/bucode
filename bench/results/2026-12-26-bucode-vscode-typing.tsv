@@ -1,0 +1,22 @@
+app	round	keys	timeouts	median_ms	p95_ms	max_ms	saved	error
+vscode	1	30	0	9.18	19.98	33.38	1	
+bucode	1	30	0	2.8	4.0	4.15	1	
+bucode	2	30	0	3.64	4.15	4.21	1	
+vscode	2	30	0	8.65	17.57	36.49	1	
+vscode	3	30	0	9.17	19.93	33.97	1	
+bucode	3	30	0	2.29	3.57	3.93	1	
+
+# summary (all key presses pooled)
+app	metric	value	runs	errors
+bucode	median_ms	2.85	3	0
+bucode	p95_ms	4.04	3	0
+bucode	max_ms	4.21	3	0
+bucode	run_median_min_ms	2.29	3	0
+bucode	run_median_max_ms	3.64	3	0
+bucode	keys	90	3	0
+vscode	median_ms	9.08	3	0
+vscode	p95_ms	19.93	3	0
+vscode	max_ms	36.49	3	0
+vscode	run_median_min_ms	8.65	3	0
+vscode	run_median_max_ms	9.18	3	0
+vscode	keys	90	3	0

@@ -175,7 +175,7 @@ impl Workbench {
                 cx.notify();
             }),
         );
-        let mut dropdown = div().class("menu-dropdown").css("left", format!("{x}px"));
+        let mut dropdown = div().class("menu-dropdown").left(px(x));
         for row in rows {
             dropdown = dropdown.child(row);
         }

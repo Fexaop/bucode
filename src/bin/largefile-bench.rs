@@ -606,6 +606,9 @@ fn main() {
     let find_full_start = Instant::now();
     let matches_all = doc.find_all("needle", true, usize::MAX);
     let find_all_ms = ms_since(find_full_start);
+    let find_ci_start = Instant::now();
+    let matches_ci = doc.find_all("NEEDLE", false, usize::MAX);
+    let find_ci_ms = ms_since(find_ci_start);
     let expected_returned_1000 = expected_needles.min(1000);
     assert_eq!(
         matches_1000.len(),
@@ -616,6 +619,11 @@ fn main() {
         matches_all.len(),
         expected_needles,
         "find_all(limit=max) returned unexpected match count"
+    );
+    assert_eq!(
+        matches_ci.len(),
+        expected_needles,
+        "case-insensitive find_all returned unexpected match count"
     );
     if args.verbose {
         eprintln!(
@@ -764,6 +772,12 @@ fn main() {
                 "matches": matches_all.len(),
                 "expected": expected_needles,
                 "per_mib_ms": if input_mib > 0.0 { round(find_all_ms / input_mib, 4) } else { 0.0 },
+            },
+            "case_insensitive": {
+                "ms": round(find_ci_ms, 4),
+                "matches": matches_ci.len(),
+                "expected": expected_needles,
+                "per_mib_ms": if input_mib > 0.0 { round(find_ci_ms / input_mib, 4) } else { 0.0 },
             },
         },
         "highlight": highlight_json(&highlight),

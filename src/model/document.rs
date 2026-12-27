@@ -380,6 +380,10 @@ impl TextDocument {
         self.rope.line(i)
     }
 
+    pub fn line_with_len(&self, i: usize) -> (Cow<'_, str>, usize) {
+        self.rope.line_with_len(i)
+    }
+
     pub fn line_owned(&self, i: usize) -> String {
         self.rope.line(i).into_owned()
     }
@@ -558,13 +562,50 @@ impl TextDocument {
         if query.is_empty() || limit == 0 {
             return out;
         }
+        let ascii_ci = !case_sensitive && query.is_ascii();
         let needle = if case_sensitive {
             Cow::Borrowed(query)
         } else {
             Cow::Owned(query.to_lowercase())
         };
         let finder = memchr::memmem::Finder::new(needle.as_bytes());
+        let qbytes = query.as_bytes();
         self.rope.for_each_line_while(|li, line| {
+            if ascii_ci && line.is_ascii() {
+                let hay = line.as_bytes();
+                let mut from = 0usize;
+                while from <= hay.len() {
+                    let first = qbytes[0].to_ascii_lowercase();
+                    let upper = first.to_ascii_uppercase();
+                    let found = if upper != first {
+                        memchr::memchr2(first, upper, &hay[from..])
+                    } else {
+                        memchr::memchr(first, &hay[from..])
+                    };
+                    let Some(rel) = found else {
+                        break;
+                    };
+                    let bstart = from + rel;
+                    let bend = bstart + qbytes.len();
+                    if bend > hay.len() {
+                        from = bstart + 1;
+                        continue;
+                    }
+                    if !hay[bstart..bend].eq_ignore_ascii_case(qbytes) {
+                        from = bstart + 1;
+                        continue;
+                    }
+                    out.push(FindMatch {
+                        start: Position::new(li, bstart),
+                        end: Position::new(li, bend),
+                    });
+                    if out.len() >= limit {
+                        return false;
+                    }
+                    from = bend.max(bstart + 1);
+                }
+                return true;
+            }
             let hay = if case_sensitive {
                 Cow::Borrowed(line)
             } else {
@@ -608,6 +649,15 @@ impl TextDocument {
     /// Drain the edits since the last call.
     pub fn take_changes(&mut self) -> Vec<DocumentChange> {
         std::mem::take(&mut self.changes)
+    }
+
+    /// Borrow the pending incremental changes (shared by LSP/exthost sync).
+    pub fn changes(&self) -> &[DocumentChange] {
+        &self.changes
+    }
+
+    pub fn clear_changes(&mut self) {
+        self.changes.clear();
     }
 
     pub fn has_changes(&self) -> bool {
@@ -921,9 +971,14 @@ impl TextDocument {
             utf16_col(&line, end_col)
         };
         let old_text = self.rope.slice(s_off, e_off);
+        let single_line_edit = sl == el && !old_text.contains('\n') && !text.contains('\n');
         self.rope.replace(s_off, e_off, text);
         self.version = self.version.wrapping_add(1);
-        self.syntax.on_lines_changed(self.rope.line_count(), sl);
+        if single_line_edit {
+            self.syntax.on_single_line_edit(sl);
+        } else {
+            self.syntax.on_lines_changed(self.rope.line_count(), sl);
+        }
         self.changes.push(DocumentChange {
             start,
             end,
@@ -1097,18 +1152,30 @@ impl TextDocument {
     /// overtypes a matching closing character, and otherwise inserts normally.
     pub fn type_char(&mut self, ch: char) {
         if let Some((s, e)) = self.selected_range() {
-            let text = ch.to_string();
-            let after = Self::end_of_text(s, &text);
-            self.commit(s, e, &text, Selection::new(after), Coalesce::None);
+            let mut buf = [0u8; 4];
+            let text = ch.encode_utf8(&mut buf);
+            let after = Self::end_of_text(s, text);
+            self.commit(s, e, text, Selection::new(after), Coalesce::None);
             return;
         }
         let c = self.cursor();
         let (next, prev) = {
             let line = self.line(c.line);
-            let mut chars = line.chars();
-            let next = chars.nth(c.col);
-            let prev = c.col.checked_sub(1).and_then(|i| line.chars().nth(i));
-            (next, prev)
+            if line.is_ascii() {
+                let bytes = line.as_bytes();
+                (
+                    bytes.get(c.col).map(|&b| b as char),
+                    c.col
+                        .checked_sub(1)
+                        .and_then(|i| bytes.get(i))
+                        .map(|&b| b as char),
+                )
+            } else {
+                let mut chars = line.chars();
+                let next = chars.nth(c.col);
+                let prev = c.col.checked_sub(1).and_then(|i| line.chars().nth(i));
+                (next, prev)
+            }
         };
 
         if Self::is_closing(ch) && next == Some(ch) {
@@ -1127,9 +1194,12 @@ impl TextDocument {
                 }
             };
             if before_ok && after_ok {
-                let text: String = [ch, closer].iter().collect();
+                let mut buf = [0u8; 8];
+                let n = ch.encode_utf8(&mut buf).len();
+                let m = closer.encode_utf8(&mut buf[n..]).len();
+                let text = std::str::from_utf8(&buf[..n + m]).unwrap_or("");
                 let cursor = Position::new(c.line, c.col + 1);
-                self.commit(c, c, &text, Selection::new(cursor), Coalesce::None);
+                self.commit(c, c, text, Selection::new(cursor), Coalesce::None);
                 return;
             }
         }
@@ -1280,18 +1350,31 @@ impl TextDocument {
             // Backspace between an empty pair deletes both characters.
             let is_pair = {
                 let line = self.line(c.line);
-                let chars: Vec<char> = line.chars().collect();
-                let prev = chars.get(c.col - 1).copied();
-                let next = chars.get(c.col).copied();
-                matches!(
-                    (prev, next),
-                    (Some('('), Some(')'))
-                        | (Some('['), Some(']'))
-                        | (Some('{'), Some('}'))
-                        | (Some('"'), Some('"'))
-                        | (Some('\''), Some('\''))
-                        | (Some('`'), Some('`'))
-                )
+                if line.is_ascii() {
+                    let bytes = line.as_bytes();
+                    matches!(
+                        (bytes.get(c.col - 1), bytes.get(c.col)),
+                        (Some(b'('), Some(b')'))
+                            | (Some(b'['), Some(b']'))
+                            | (Some(b'{'), Some(b'}'))
+                            | (Some(b'"'), Some(b'"'))
+                            | (Some(b'\''), Some(b'\''))
+                            | (Some(b'`'), Some(b'`'))
+                    )
+                } else {
+                    let chars: Vec<char> = line.chars().collect();
+                    let prev = chars.get(c.col - 1).copied();
+                    let next = chars.get(c.col).copied();
+                    matches!(
+                        (prev, next),
+                        (Some('('), Some(')'))
+                            | (Some('['), Some(']'))
+                            | (Some('{'), Some('}'))
+                            | (Some('"'), Some('"'))
+                            | (Some('\''), Some('\''))
+                            | (Some('`'), Some('`'))
+                    )
+                }
             };
             if is_pair {
                 let end = Position::new(c.line, c.col + 1);

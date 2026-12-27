@@ -2,8 +2,11 @@
 
 use blenderui::prelude::*;
 
+use std::borrow::Cow;
+use std::path::Path;
+
 use crate::model::commands::COMMANDS;
-use crate::model::fuzzy::{fuzzy_match, highlight_runs};
+use crate::model::fuzzy::{FuzzyMatcher, highlight_runs};
 use crate::model::settings::Theme;
 
 use super::{
@@ -13,6 +16,13 @@ use super::{
 
 const PALETTE_ROWS: usize = 12;
 const MAX_FILE_ITEMS: usize = 200;
+
+fn relative_path_cow<'a>(path: &'a Path, root: Option<&Path>) -> Cow<'a, str> {
+    let rel = root
+        .and_then(|r| path.strip_prefix(r).ok())
+        .unwrap_or(path);
+    rel.to_string_lossy()
+}
 
 impl Workbench {
     pub(crate) fn open_palette(&mut self, mode: PaletteMode) {
@@ -39,6 +49,7 @@ impl Workbench {
 
     fn build_palette_items(&self, mode: PaletteMode, query: &str) -> Vec<PaletteItem> {
         let mut scored: Vec<(i64, PaletteItem)> = Vec::new();
+        let mut palette_matcher = (!query.is_empty()).then(|| FuzzyMatcher::new(query));
         match mode {
             PaletteMode::Command => {
                 for cmd in COMMANDS {
@@ -53,7 +64,10 @@ impl Workbench {
                                 payload: PalettePayload::Command(cmd.id),
                             },
                         ));
-                    } else if let Some(m) = fuzzy_match(query, &label) {
+                    } else if let Some(m) = palette_matcher
+                        .as_mut()
+                        .and_then(|matcher| matcher.match_candidate(&label))
+                    {
                         scored.push((
                             // Prefer built-in commands over extension commands on
                             // an otherwise equal match (e.g. "Format Document").
@@ -86,7 +100,10 @@ impl Workbench {
                                 payload,
                             },
                         ));
-                    } else if let Some(m) = fuzzy_match(query, &label) {
+                    } else if let Some(m) = palette_matcher
+                        .as_mut()
+                        .and_then(|matcher| matcher.match_candidate(&label))
+                    {
                         scored.push((
                             m.score,
                             PaletteItem {
@@ -119,7 +136,10 @@ impl Workbench {
                                 payload,
                             },
                         ));
-                    } else if let Some(m) = fuzzy_match(query, &label) {
+                    } else if let Some(m) = palette_matcher
+                        .as_mut()
+                        .and_then(|matcher| matcher.match_candidate(&label))
+                    {
                         scored.push((
                             m.score,
                             PaletteItem {
@@ -156,7 +176,10 @@ impl Workbench {
                                 payload,
                             },
                         ));
-                    } else if let Some(m) = fuzzy_match(query, &label) {
+                    } else if let Some(m) = palette_matcher
+                        .as_mut()
+                        .and_then(|matcher| matcher.match_candidate(&label))
+                    {
                         scored.push((
                             m.score,
                             PaletteItem {
@@ -188,7 +211,10 @@ impl Workbench {
                                 payload,
                             },
                         ));
-                    } else if let Some(m) = fuzzy_match(query, &label) {
+                    } else if let Some(m) = palette_matcher
+                        .as_mut()
+                        .and_then(|matcher| matcher.match_candidate(&label))
+                    {
                         scored.push((
                             m.score,
                             PaletteItem {
@@ -221,7 +247,10 @@ impl Workbench {
                                 payload,
                             },
                         ));
-                    } else if let Some(m) = fuzzy_match(query, &label) {
+                    } else if let Some(m) = palette_matcher
+                        .as_mut()
+                        .and_then(|matcher| matcher.match_candidate(&label))
+                    {
                         scored.push((
                             m.score,
                             PaletteItem {
@@ -267,7 +296,10 @@ impl Workbench {
                                 payload,
                             },
                         ));
-                    } else if let Some(m) = fuzzy_match(query, &label) {
+                    } else if let Some(m) = palette_matcher
+                        .as_mut()
+                        .and_then(|matcher| matcher.match_candidate(&label))
+                    {
                         scored.push((
                             m.score,
                             PaletteItem {
@@ -301,7 +333,10 @@ impl Workbench {
                                 payload,
                             },
                         ));
-                    } else if let Some(m) = fuzzy_match(query, &label) {
+                    } else if let Some(m) = palette_matcher
+                        .as_mut()
+                        .and_then(|matcher| matcher.match_candidate(&label))
+                    {
                         scored.push((
                             m.score,
                             PaletteItem {
@@ -329,7 +364,10 @@ impl Workbench {
                                 payload,
                             },
                         ));
-                    } else if let Some(m) = fuzzy_match(query, &label) {
+                    } else if let Some(m) = palette_matcher
+                        .as_mut()
+                        .and_then(|matcher| matcher.match_candidate(&label))
+                    {
                         scored.push((
                             m.score,
                             PaletteItem {
@@ -343,32 +381,42 @@ impl Workbench {
                 }
             }
             PaletteMode::QuickOpen => {
-                let root = self.workspace.root.clone();
-                for path in &self.workspace.file_index {
-                    let rel = match &root {
-                        Some(r) => path
-                            .strip_prefix(r)
-                            .map(|p| p.display().to_string())
-                            .unwrap_or_else(|_| path.display().to_string()),
-                        None => path.display().to_string(),
-                    };
-                    if query.is_empty() {
+                let root = self.workspace.root.as_deref();
+                if query.is_empty() {
+                    for path in self.workspace.file_index.iter().take(MAX_FILE_ITEMS) {
                         scored.push((
                             0,
                             PaletteItem {
-                                label: rel,
+                                label: relative_path_cow(path, root).into_owned(),
                                 detail: String::new(),
                                 positions: Vec::new(),
                                 payload: PalettePayload::File(path.clone()),
                             },
                         ));
-                    } else if let Some(m) = fuzzy_match(query, &rel) {
+                    }
+                } else {
+                    // Score every path first without allocating labels or
+                    // match-position vectors; only materialize the top hits.
+                    let mut matcher = FuzzyMatcher::new(query);
+                    let mut matches: Vec<(i64, usize)> = Vec::new();
+                    for (idx, path) in self.workspace.file_index.iter().enumerate() {
+                        if let Some(score) = matcher.score(&relative_path_cow(path, root)) {
+                            matches.push((score, idx));
+                        }
+                    }
+                    matches.sort_by(|a, b| b.0.cmp(&a.0));
+                    for (score, idx) in matches.into_iter().take(MAX_FILE_ITEMS) {
+                        let path = &self.workspace.file_index[idx];
+                        let positions = matcher
+                            .match_candidate(&relative_path_cow(path, root))
+                            .map(|m| m.positions)
+                            .unwrap_or_default();
                         scored.push((
-                            m.score,
+                            score,
                             PaletteItem {
-                                label: rel,
+                                label: relative_path_cow(path, root).into_owned(),
                                 detail: String::new(),
-                                positions: m.positions,
+                                positions,
                                 payload: PalettePayload::File(path.clone()),
                             },
                         ));

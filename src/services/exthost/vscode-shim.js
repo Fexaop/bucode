@@ -576,17 +576,22 @@ class TextDocument {
     this.isClosed = false;
     this.eol = 2; // EndOfLine.LF
     this.encoding = 'utf8';
-    this._lines = computeLines(this._text);
+    this._linesCache = null;
+  }
+  _lineInfo() {
+    if (this._linesCache === null) this._linesCache = computeLines(this._text);
+    return this._linesCache;
   }
   get lineCount() {
-    return this._lines.length;
+    return this._lineInfo().length;
   }
   lineAt(lineOrPosition) {
     const line = typeof lineOrPosition === 'number' ? lineOrPosition : lineOrPosition.line;
-    if (!Number.isInteger(line) || line < 0 || line >= this._lines.length) {
+    const lines = this._lineInfo();
+    if (!Number.isInteger(line) || line < 0 || line >= lines.length) {
       throw new Error(`Illegal value for line: ${line}`);
     }
-    return new TextLine(line, this._lines[line], line === this._lines.length - 1);
+    return new TextLine(line, lines[line], line === lines.length - 1);
   }
   getText(range) {
     if (!range) return this._text;
@@ -597,30 +602,33 @@ class TextDocument {
   }
   offsetAt(position) {
     const p = asPosition(position);
-    if (p.line >= this._lines.length) return this._text.length;
-    const info = this._lines[p.line];
+    const lines = this._lineInfo();
+    if (p.line >= lines.length) return this._text.length;
+    const info = lines[p.line];
     const character = Math.max(0, Math.min(p.character, info.text.length));
     return info.start + character;
   }
   positionAt(offset) {
     const clamped = Math.max(0, Math.min(Math.trunc(offset), this._text.length));
+    const lines = this._lineInfo();
     let lo = 0;
-    let hi = this._lines.length - 1;
+    let hi = lines.length - 1;
     while (lo < hi) {
       const mid = (lo + hi + 1) >> 1;
-      if (this._lines[mid].start <= clamped) lo = mid;
+      if (lines[mid].start <= clamped) lo = mid;
       else hi = mid - 1;
     }
-    const info = this._lines[lo];
+    const info = lines[lo];
     return new Position(lo, Math.min(clamped - info.start, info.text.length));
   }
   validatePosition(position) {
     const p = asPosition(position);
-    if (p.line >= this._lines.length) {
-      const last = this._lines.length - 1;
-      return new Position(last, this._lines[last].text.length);
+    const lines = this._lineInfo();
+    if (p.line >= lines.length) {
+      const last = lines.length - 1;
+      return new Position(last, lines[last].text.length);
     }
-    const info = this._lines[p.line];
+    const info = lines[p.line];
     return new Position(p.line, Math.min(p.character, info.text.length));
   }
   validateRange(range) {
@@ -667,10 +675,9 @@ const documentCache = new Map();
 function documentFromSnapshot(snapshot) {
   if (!snapshot || !snapshot.path) return undefined;
   const key = documentCacheKey(snapshot);
-  for (const [cachedKey, doc] of documentCache) {
-    if (cachedKey === key) return doc;
-  }
-  // Drop stale entries for the same path/version with older text.
+  const hit = documentCache.get(key);
+  if (hit) return hit;
+  // Drop the previous cached entry for this path.
   for (const cachedKey of documentCache.keys()) {
     if (cachedKey.startsWith(`${snapshot.path}\u0000`)) documentCache.delete(cachedKey);
   }

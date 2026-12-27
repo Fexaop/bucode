@@ -1,0 +1,31 @@
+{
+  "date": "2026-12-26 22:52:57 IST",
+  "display": "Xvfb :90 1600x1000x24",
+  "runs": 3,
+  "warmup": 1,
+  "keys_per_run": 30,
+  "settings": {
+    "chat.disableAIFeatures": true,
+    "editor.cursorBlinking": "solid"
+  },
+  "configuration": "matched: no bundled extensions, same test extension, plain-text file opened",
+  "load_before_run": 1.88,
+  "apps": {
+    "bucode": {
+      "version": "bucode 0.2.0",
+      "binary": "/mnt/Programming/rusting/bucode/target/release/bucode",
+      "flags": []
+    },
+    "vscode": {
+      "version": "1.150.0",
+      "binary": "/usr/share/code/code",
+      "flags": [
+        "--no-sandbox",
+        "--disable-dev-shm-usage",
+        "--disable-extension",
+        "GitHub.copilot-chat"
+      ]
+    }
+  },
+  "python": "3.14.10"
+}

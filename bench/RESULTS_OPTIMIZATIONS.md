@@ -136,3 +136,123 @@ cargo build --release --bin scroll-bench --bin largefile-bench
 
 Flame graphs were generated from the same binaries built with debug symbols
 using a small external `pprof` harness; the SVG files above are self-contained.
+
+---
+
+# Follow-up optimization pass (2026-12-27)
+
+**Host:** Intel Core Ultra 7 258V (8 cores), 30.8 GiB RAM, Linux
+7.3.8-1-cachyos, Xvfb 1600×1000×24 for whole-app runs; microbenchmarks ran
+locally against the pre-pass baseline captured on the same machine.
+
+## Whole-app benchmark
+
+Raw data:
+[`results/2026-12-27-bucode-rscode-vscode.tsv`](results/2026-12-27-bucode-rscode-vscode.tsv)
+and
+[`results/2026-12-27-bucode-rscode-vscode.meta.json`](results/2026-12-27-bucode-rscode-vscode.meta.json).
+The harness now isolates `HOME` for bucode (as it already did for the other
+editors' extension directories), so the matched no-bundled-extensions profile
+does not scan the host user's personal `~/.vscode/extensions`.
+
+| Metric | bucode | rscode | VS Code |
+|---|---:|---:|---:|
+| First window (s) | **0.03** | 0.18 | 0.27 |
+| Ready (s) | **0.08** | 0.52 | 3.78 |
+| Extension first answer (s) | **0.04** | 0.35 | 1.03 |
+| CPU until ready (s) | **0.11** | 0.52 | 3.94 |
+| Quit (s) | 0.06 | 0.06 | 0.84 |
+| Idle CPU (% of a core) | **0.0** | 0.8 | 0.4 |
+| Peak anonymous memory (MiB) | **23** | 150 | 830 |
+| Peak RSS (MiB) | **65** | 444 | 2,057 |
+| PSS at idle (MiB) | **50** | 300 | 766 |
+| PSS excluding VS Code agent host (MiB) | **50** | 300 | 552 |
+| Extension host PSS (MiB) | **23** | 75 | 53 |
+| Processes at idle | **2** | **2** | 12 |
+
+## Microbenchmarks
+
+Baseline was measured before this pass on the same machine:
+
+| Workload | Before | After | Improvement |
+|---|---:|---:|---:|
+| Typing, 70 KiB Rust file, average | 121.44 ms | 3.3–3.6 ms | **~35×** |
+| Typing, 70 KiB Rust file, p50 | 120.98 ms | 2.9–3.2 ms | **~40×** |
+| Scroll frame, 5 MiB / 66,508 lines, p50 | 3.04 ms | 2.25–2.39 ms | **~1.3×** |
+| Scroll frame p95 | 4.74 ms | 3.30–3.48 ms | **~1.4×** |
+| Rope edit at end, per edit | 1.32 µs | 0.30 µs | **~4.4×** |
+| Rope edit at middle, per edit | 0.88 µs | 0.37 µs | **~2.4×** |
+| Rope edit random middle, per edit | 4.52 µs | 3.75 µs | **~1.2×** |
+| Undo random middle | 1.23 µs | 0.52 µs | **~2.4×** |
+| `find_all` 5 MiB full scan | 1.97 ms | 1.60 ms | **~1.2×** |
+| Case-insensitive `find_all` (5 MiB) | new fast path | 1.46 ms | — |
+| Cold highlight window (131 lines) | 37.8 ms | 33.1 ms | **~1.1×** |
+| Warm highlight window | 0.0055 ms | 0.0041 ms | **~1.3×** |
+| Reopen from disk (5 MiB) | 3.33 ms | 2.61 ms | **~1.3×** |
+
+Typing latency is now flat with file size on the benchmark file (70 KiB,
+1 MiB, 2 MiB all ~3.1–3.6 ms per keystroke) because fold detection is reused
+for structure-neutral edits and the minimap no longer thrashes the TextMate
+parser.
+
+## What changed
+
+### Interaction and rendering
+
+- **Minimap:** replaced 266 random full-TextMate lookups per edit with a
+  bounded 88-column lightweight lexer; the old path cleared/resynced the
+  syntax parser thousands of lines per keystroke.
+- **Syntax highlighter:** single-line edits keep old parse states/token cache
+  as reuse candidates and converge back to them in O(1) when the grammar state
+  is unchanged; scopes are classified in one reverse pass.
+- **Fold/wrap layout:** byte-based fold detection, O(n) Python/YAML indentation
+  detection, no full `WrapLayout` rebuild while folds are inactive, binary
+  search for fold chevrons, and fold-range reuse when edits cannot change brace
+  or indentation structure.
+- **Editor caches:** find matches cached by `(version, query, case)`, bracket
+  pairs cached by `(version, cursor)`, enclosing-symbol breadcrumb lookup
+  cached/incrementally validated, duplicate rope line-length lookups removed,
+  and canonicalizing syscalls removed from the per-frame path.
+- **Themes/styles:** theme CSS parsed once into shared BUI `Decl`s; dynamic
+  `format!("...px")` CSS replaced with typed geometry methods; icon theme
+  lookups borrow instead of cloning definitions.
+- **Terminal:** rows rendered by borrowing instead of cloning screen rows,
+  style signatures compared structurally with CSS/value strings allocated only
+  per run, colors passed as `Rgba`, and PTY feeds parsed without a redundant
+  byte-buffer copy.
+- **Sidebar/explorer:** flattened tree rows cached with `Rc` invalidation;
+  search result rendering no longer clones the result list every frame;
+  extensions list/marketplace rendering avoids cloning all extension records.
+
+### Models and services
+
+- **Fuzzy/Quick Open:** reusable `FuzzyMatcher` with ASCII byte fast path,
+  O(n·m) scoring (12-char recent window + saturated prefix bucket), score-only
+  pass for all files and positions/labels materialized only for the top 200.
+  Command palette modes reuse one matcher per query.
+- **Workspace index/search:** no per-entry relative-path allocations when
+  excludes are empty, cached file index reused for live search instead of
+  re-walking the tree per keystroke, ASCII `memchr` case-insensitive search,
+  and exact allocation sizing for index collections.
+- **Rope/document:** single-chunk edits update prefix tables by suffix delta,
+  local-only normalization scans, exact-capacity newline tables, `memchr` line
+  iteration, ASCII fast paths for `type_char`/Backspace pair checks, and a
+  case-insensitive `find_all` fast path.
+- **Extension host:** incremental `didChangeIncremental` patch messages with
+  UTF-16 ranges (no full-document text over the pipe per keystroke), active
+  editor snapshots only on path change, lazy `TextDocument` line tables in the
+  shim, and direct cache-map lookup.
+- **Git:** `query_status` uses one `git status --branch -z` process for
+  branch/upstream/ahead-behind/changes instead of five separate git processes.
+- **LSP/exthost sync:** document changes are shared across LSP and extension
+  host consumers before clearing once at the end of the frame; diagnostics
+  lookup tries the direct path before canonicalizing.
+
+## Verification
+
+- `cargo test`: **125 lib tests, 11 exthost tests, 1 exthost_debug test, 45
+  workbench tests passed** (includes a new incremental didChange host test).
+- `scroll-bench --mb 5 --frames 1500 --json` (5 runs): median p50 **2.25 ms**,
+  p95 **3.30 ms**.
+- `typing-probe 70` (3 runs): median p50 **2.88–2.91 ms**, p95 **3.98–4.03 ms**.
+- `largefile-bench --mb 5 --json` (3 runs): values in the table above.

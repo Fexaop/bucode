@@ -14,6 +14,21 @@ use crate::model::theme::{
 
 use super::{PalettePayload, Workbench};
 
+/// Parse a theme declaration block into BUI `Decl`s whose token values are
+/// shared `Arc`s; cloning them into the element style each frame is cheap
+/// (only refcount bumps) instead of reparsing CSS on every render.
+pub(super) fn shared_theme_decls(css: &str) -> Vec<blenderui::css::Decl> {
+    use blenderui::css::{Value, parse_declarations};
+    parse_declarations(css)
+        .into_iter()
+        .map(|mut decl| {
+            let tokens: Vec<_> = decl.value.iter().cloned().collect();
+            decl.value = Value::Shared(tokens.into());
+            decl
+        })
+        .collect()
+}
+
 impl Workbench {
     /// Re-resolve the active color and icon theme from settings. Called after
     /// settings load, palette selection and extension theme discovery.
@@ -29,6 +44,7 @@ impl Workbench {
             });
         self.settings.theme = active.kind;
         self.theme_css = active.css();
+        self.theme_decls = shared_theme_decls(&self.theme_css);
         self.active_color_theme = active;
 
         let icon = find_icon_theme(&self.builtin_icon_themes, &self.settings.icon_theme)
@@ -254,12 +270,11 @@ impl Workbench {
     /// match; falls back to the classic colored language badges when the theme
     /// has no definition (or only an unloaded custom icon font).
     pub(super) fn file_icon_for(&self, lang: Language, _path: Option<&Path>, name: &str) -> Div {
-        let def = self
+        if let Some(def) = self
             .visible_icon_theme()
             .file_definition(name, lang.lsp_id())
-            .cloned();
-        if let Some(def) = def {
-            if let Some(el) = icon_definition_element(&def) {
+        {
+            if let Some(el) = icon_definition_element(def) {
                 return el;
             }
         }
@@ -268,12 +283,8 @@ impl Workbench {
 
     /// Icon element for a folder row.
     pub(super) fn folder_icon_for(&self, name: &str, expanded: bool) -> Div {
-        let def = self
-            .visible_icon_theme()
-            .folder_definition(name, expanded)
-            .cloned();
-        if let Some(def) = def {
-            if let Some(el) = icon_definition_element(&def) {
+        if let Some(def) = self.visible_icon_theme().folder_definition(name, expanded) {
+            if let Some(el) = icon_definition_element(def) {
                 return el;
             }
         }

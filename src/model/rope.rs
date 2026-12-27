@@ -27,10 +27,11 @@ pub const CHUNK_MAX: usize = 16 * 1024;
 /// one pass. `nl_offsets` fits in `u32` because chunks never exceed
 /// `CHUNK_MAX` chars.
 fn analyze(text: &str) -> (usize, bool, Vec<u32>) {
+    let bytes = text.as_bytes();
     if text.is_ascii() {
-        let nls: Vec<u32> = memchr::memchr_iter(b'\n', text.as_bytes())
-            .map(|b| b as u32)
-            .collect();
+        let count = memchr::memchr_iter(b'\n', bytes).count();
+        let mut nls = Vec::with_capacity(count);
+        nls.extend(memchr::memchr_iter(b'\n', bytes).map(|b| b as u32));
         (text.len(), true, nls)
     } else {
         let mut nls = Vec::new();
@@ -312,13 +313,20 @@ impl Rope {
     /// The text of `line` without its newline. Borrowed when it fits in one
     /// chunk.
     pub fn line(&self, line: usize) -> Cow<'_, str> {
+        self.line_with_len(line).0
+    }
+
+    /// Line text plus its character length, sharing the newline-offset lookup
+    /// so callers rendering lines don't binary-search the rope twice.
+    pub fn line_with_len(&self, line: usize) -> (Cow<'_, str>, usize) {
         if line >= self.line_count() {
-            return Cow::Borrowed("");
+            return (Cow::Borrowed(""), 0);
         }
         let start = self.line_start(line);
         let end = self.line_end(line);
+        let chars = end.saturating_sub(start);
         if start == end {
-            return Cow::Borrowed("");
+            return (Cow::Borrowed(""), 0);
         }
         let (ci, off) = self.locate(start);
         let first = &self.chunks[ci];
@@ -326,10 +334,10 @@ impl Rope {
         if end <= end_of_chunk {
             let b0 = first.byte_of(off);
             let b1 = first.byte_of(end - self.char_prefix[ci]);
-            return Cow::Borrowed(&first.text[b0..b1]);
+            return (Cow::Borrowed(&first.text[b0..b1]), chars);
         }
         // Crosses a chunk boundary: collect the pieces.
-        let mut out = String::with_capacity(end - start);
+        let mut out = String::with_capacity(chars + 64);
         let b0 = first.byte_of(off);
         out.push_str(&first.text[b0..]);
         let mut consumed = end_of_chunk;
@@ -341,7 +349,7 @@ impl Rope {
             consumed += take;
             c += 1;
         }
-        Cow::Owned(out)
+        (Cow::Owned(out), chars)
     }
 
     /// Slice `[start, end)` by char offsets, clamped.
@@ -397,10 +405,12 @@ impl Rope {
             text.chars().count()
         };
         if self.chunks[ci].chars + add_chars <= CHUNK_MAX {
+            let old_chars = self.chunks[ci].chars;
+            let old_newlines = self.chunks[ci].newlines();
             let chunk = &mut self.chunks[ci];
             let byte = chunk.byte_of(off);
             chunk.insert_at(off, byte, text, add_chars);
-            self.recompute_from(ci);
+            self.update_prefix_suffix(ci, old_chars, old_newlines);
             return;
         }
         // Split the target chunk around the insertion point.
@@ -439,8 +449,19 @@ impl Rope {
         let (ci, oi) = self.locate(start);
         let (cj, oj) = self.locate(end);
         if ci == cj {
+            let old_chars = self.chunks[ci].chars;
+            let old_newlines = self.chunks[ci].newlines();
             self.chunks[ci].remove_range(oi, oj);
-            self.normalize_from(ci);
+            let empty = self.chunks[ci].chars == 0;
+            let merge_back = ci > 0
+                && self.chunks[ci - 1].chars + self.chunks[ci].chars <= CHUNK_TARGET;
+            let merge_forward = ci + 1 < self.chunks.len()
+                && self.chunks[ci].chars + self.chunks[ci + 1].chars <= CHUNK_TARGET;
+            if empty || merge_back || merge_forward {
+                self.normalize_from(ci);
+            } else {
+                self.update_prefix_suffix(ci, old_chars, old_newlines);
+            }
             return;
         }
         // Text after the removed range inside the last chunk.
@@ -500,6 +521,25 @@ impl Rope {
         self.insert(start, text);
     }
 
+    /// Update prefix tables after a single chunk's char/newline counts
+    /// changed in place. Every later prefix shifts by the same delta.
+    fn update_prefix_suffix(&mut self, ci: usize, old_chars: usize, old_newlines: usize) {
+        let new_chars = self.chunks[ci].chars;
+        let new_newlines = self.chunks[ci].newlines();
+        let dc = new_chars as isize - old_chars as isize;
+        if dc != 0 {
+            for prefix in &mut self.char_prefix[ci + 1..] {
+                *prefix = (*prefix as isize + dc) as usize;
+            }
+        }
+        let dn = new_newlines as isize - old_newlines as isize;
+        if dn != 0 {
+            for prefix in &mut self.line_prefix[ci + 1..] {
+                *prefix = (*prefix as isize + dn) as usize;
+            }
+        }
+    }
+
     /// Merge small neighbours and split oversized chunks around `idx`, then
     /// refresh the prefix tables.
     fn normalize_from(&mut self, idx: usize) {
@@ -512,17 +552,19 @@ impl Rope {
         {
             i -= 1;
         }
-        // Merge forwards.
-        let mut j = i;
+        // Merge forwards locally; beyond the first non-mergeable neighbour
+        // the rope's existing layout is untouched.
+        let j = i;
         while j + 1 < self.chunks.len() {
             if self.chunks[j].chars + self.chunks[j + 1].chars <= CHUNK_TARGET {
                 let next = self.chunks.remove(j + 1);
                 self.chunks[j].append(next);
             } else {
-                j += 1;
+                break;
             }
         }
-        // Split anything oversized.
+        // Split anything oversized around the edit. Unaffected chunks already
+        // have `<= CHUNK_MAX` chars, so stop at the first chunk within bounds.
         let mut k = i;
         while k < self.chunks.len() {
             if self.chunks[k].chars > CHUNK_MAX {
@@ -534,7 +576,7 @@ impl Rope {
                 self.chunks.splice(k..=k, pieces);
                 k += count.max(1);
             } else {
-                k += 1;
+                break;
             }
         }
         if self.chunks.is_empty() {
@@ -551,7 +593,7 @@ impl Rope {
         for chunk in &self.chunks {
             let mut rest = chunk.text.as_str();
             if !pending.is_empty() {
-                if let Some(pos) = rest.find('\n') {
+                if let Some(pos) = memchr::memchr(b'\n', rest.as_bytes()) {
                     pending.push_str(&rest[..pos]);
                     if !f(line_no, &pending) {
                         return;
@@ -564,7 +606,7 @@ impl Rope {
                     continue;
                 }
             }
-            while let Some(pos) = rest.find('\n') {
+            while let Some(pos) = memchr::memchr(b'\n', rest.as_bytes()) {
                 if !f(line_no, &rest[..pos]) {
                     return;
                 }
