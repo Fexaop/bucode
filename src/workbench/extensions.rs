@@ -63,6 +63,33 @@ fn extension_letter_icon(display_name: &str, id: &str) -> Div {
         .child(letter)
 }
 
+fn open_external_uri(uri: &str) -> Result<(), String> {
+    let target = uri.trim();
+    if target.is_empty() {
+        return Err("empty URI".to_string());
+    }
+    let mut command = if cfg!(target_os = "macos") {
+        let mut c = std::process::Command::new("open");
+        c.arg(target);
+        c
+    } else if cfg!(target_os = "windows") {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", "start", ""]).arg(target);
+        c
+    } else {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(target);
+        c
+    };
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| format!("cannot launch external opener: {err}"))
+}
+
 impl Workbench {
     /// Push enabled extensions' language/grammar contributions into the
     /// global language registry and reclassify already-open documents.
@@ -223,12 +250,18 @@ impl Workbench {
             return;
         }
         let settings = crate::model::settings::raw_settings(&self.config_dir, Some(&root));
+        let theme_kind = match self.active_color_theme.kind {
+            crate::model::settings::Theme::Dark => "dark",
+            crate::model::settings::Theme::Light => "light",
+            crate::model::settings::Theme::HighContrast => "high-contrast",
+        };
         let options = ExtensionHostOptions::default()
             .with_extensions_dirs(candidates)
             .with_workspace_root(root)
             .with_settings(settings)
             .with_disabled_extensions(self.extension_state.effective_disabled_ids())
-            .with_storage_dir(self.config_dir.join("User"));
+            .with_storage_dir(self.config_dir.join("User"))
+            .with_theme_kind(theme_kind);
         let sender = cx.ui_sender();
         let weak = cx.weak_entity();
         let callback: ExtHostEventCallback = Arc::new(move |event| {
@@ -249,6 +282,20 @@ impl Workbench {
                 self.status_message = Some(format!("Extension host failed: {e}"));
             }
         }
+    }
+
+    /// Push the active color theme kind to the extension host so
+    /// `vscode.window.activeColorTheme` and its change event stay accurate.
+    pub(super) fn sync_exthost_theme(&self) {
+        let Some(host) = &self.exthost else {
+            return;
+        };
+        let kind = match self.active_color_theme.kind {
+            crate::model::settings::Theme::Dark => "dark",
+            crate::model::settings::Theme::Light => "light",
+            crate::model::settings::Theme::HighContrast => "high-contrast",
+        };
+        host.set_theme_kind(kind);
     }
 
     /// Rebuild the contributed tree/webview view lists from the current key
@@ -922,6 +969,22 @@ impl Workbench {
             ExtHostEvent::ClipboardWrite { request_id, text } => {
                 self.ext_clipboard
                     .push(ExtClipboardOp::Write(request_id, text));
+            }
+            ExtHostEvent::OpenExternal { request_id, uri } => {
+                match open_external_uri(&uri) {
+                    Ok(()) => {
+                        if let Some(host) = &self.exthost {
+                            host.ack_request(request_id, true, None);
+                        }
+                        self.status_message = Some(format!("Opened externally: {uri}"));
+                    }
+                    Err(err) => {
+                        if let Some(host) = &self.exthost {
+                            host.ack_request(request_id, false, Some(err.clone()));
+                        }
+                        self.status_message = Some(format!("Failed to open URI: {err}"));
+                    }
+                }
             }
             ExtHostEvent::OutputShow {
                 channel: _,

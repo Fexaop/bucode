@@ -53,6 +53,12 @@ function standaloneBridge() {
     getContributedLanguageIds() {
       return [];
     },
+    getEnvInfo() {
+      return {};
+    },
+    openExternal() {
+      return Promise.resolve(false);
+    },
     setContext() {
       return false;
     },
@@ -1330,6 +1336,31 @@ const onDidCloseTextDocumentEmitter = new EventEmitter();
 const onDidChangeTextEditorSelectionEmitter = new EventEmitter();
 const onDidChangeVisibleTextEditorsEmitter = new EventEmitter();
 const onDidChangeExtensionsEmitter = new EventEmitter();
+const onDidChangeActiveColorThemeEmitter = new EventEmitter();
+const onDidChangeWindowStateEmitter = new EventEmitter();
+const onDidChangeEnvLogLevelEmitter = new EventEmitter();
+const onDidChangeTelemetryEmitter = new EventEmitter();
+const onDidChangeShellEmitter = new EventEmitter();
+
+let activeColorThemeKind = 2; // ColorThemeKind.Dark until the host reports one.
+let currentWindowState = { focused: true, active: true };
+let envLogLevelValue = 3; // LogLevel.Info
+
+function applyThemeKind(kind) {
+  let next = kind;
+  if (typeof next === 'string') {
+    const normalized = next.toLowerCase();
+    if (normalized === 'light') next = 1;
+    else if (normalized === 'high-contrast' || normalized === 'highcontrast') next = 3;
+    else if (normalized === 'high-contrast-light' || normalized === 'highcontrastlight') next = 4;
+    else next = 2;
+  }
+  next = Number(next);
+  if (next !== 1 && next !== 2 && next !== 3 && next !== 4) next = 2;
+  if (next === activeColorThemeKind) return;
+  activeColorThemeKind = next;
+  onDidChangeActiveColorThemeEmitter.fire({ kind: activeColorThemeKind });
+}
 
 // ---------------------------------------------------------------------------
 // Debugging API (`vscode.debug`)
@@ -1787,6 +1818,16 @@ bridge.dispatch = {
       } catch (_err) {
         // ignore
       }
+    }
+  },
+  themeChanged(kind) {
+    applyThemeKind(kind);
+  },
+  logLevelChanged(level) {
+    const next = Number(level);
+    if (Number.isFinite(next) && next !== envLogLevelValue) {
+      envLogLevelValue = next;
+      onDidChangeEnvLogLevelEmitter.fire(next);
     }
   },
 };
@@ -2397,6 +2438,141 @@ function globToRegExp(pattern) {
 }
 
 // ---------------------------------------------------------------------------
+// Localization and language status
+// ---------------------------------------------------------------------------
+
+function l10nFormat(message, args) {
+  let text = message === undefined || message === null ? '' : String(message);
+  if (Array.isArray(args)) {
+    return text.replace(/\{(\d+)\}/g, (match, index) => {
+      const n = Number(index);
+      return Number.isInteger(n) && n >= 0 && n < args.length ? String(args[n]) : match;
+    });
+  }
+  if (args && typeof args === 'object') {
+    return text.replace(/\{([^{}]+)\}/g, (match, key) =>
+      Object.prototype.hasOwnProperty.call(args, key) ? String(args[key]) : match
+    );
+  }
+  return text;
+}
+
+const l10n = {
+  t(messageOrOptions, ...rest) {
+    let message;
+    let args;
+    if (messageOrOptions && typeof messageOrOptions === 'object') {
+      message = messageOrOptions.message;
+      args = messageOrOptions.args;
+    } else {
+      message = messageOrOptions;
+      args =
+        rest.length === 1 && rest[0] && typeof rest[0] === 'object' && !Array.isArray(rest[0])
+          ? rest[0]
+          : rest;
+    }
+    return l10nFormat(message, args);
+  },
+  bundle: undefined,
+  uri: undefined,
+};
+
+let languageStatusCounter = 0;
+
+function createLanguageStatusItem(id, selector) {
+  const bridgeId = `langstatus.${++languageStatusCounter}`;
+  let name = id === undefined || id === null ? '' : String(id);
+  let severity = 0;
+  let text = '';
+  let detail;
+  let busy = false;
+  let command;
+  let visible = true;
+  let disposed = false;
+
+  const emit = () => {
+    if (disposed) return;
+    bridge.send({
+      type: 'statusBar',
+      id: bridgeId,
+      text: String(text || name || ''),
+      tooltip: tooltipToString(detail || name || ''),
+      command: commandToString(command),
+      visible,
+    });
+  };
+
+  const item = {
+    id: id === undefined || id === null ? '' : String(id),
+    selector,
+    get name() {
+      return name;
+    },
+    set name(v) {
+      name = v === undefined || v === null ? '' : String(v);
+      emit();
+    },
+    get severity() {
+      return severity;
+    },
+    set severity(v) {
+      severity = typeof v === 'number' ? v : 0;
+      emit();
+    },
+    get text() {
+      return text;
+    },
+    set text(v) {
+      text = v === undefined || v === null ? '' : String(v);
+      emit();
+    },
+    get detail() {
+      return detail;
+    },
+    set detail(v) {
+      detail = v === undefined || v === null ? undefined : String(v);
+      emit();
+    },
+    get busy() {
+      return busy;
+    },
+    set busy(v) {
+      busy = !!v;
+      emit();
+    },
+    get command() {
+      return command;
+    },
+    set command(v) {
+      command = v;
+      emit();
+    },
+    get accessibilityInformation() {
+      return undefined;
+    },
+    set accessibilityInformation(_v) {},
+    show() {
+      if (disposed || visible) return;
+      visible = true;
+      emit();
+    },
+    hide() {
+      if (disposed || !visible) return;
+      visible = false;
+      emit();
+    },
+    dispose() {
+      if (disposed) return;
+      visible = false;
+      emit();
+      disposed = true;
+    },
+  };
+  emit();
+  return item;
+}
+
+// ---------------------------------------------------------------------------
 // commands / window / workspace / languages / extensions / env
 // ---------------------------------------------------------------------------
 
@@ -2829,6 +3005,318 @@ function showSaveDialogImpl(options) {
   });
 }
 
+function createQuickPickImpl() {
+  let disposed = false;
+  let visible = false;
+  let items = [];
+  let activeItems = [];
+  let selectedItems = [];
+  let value = '';
+  let placeholder;
+  let prompt;
+  let busy = false;
+  let enabled = true;
+  let canSelectMany = false;
+  let matchOnDescription = false;
+  let matchOnDetail = false;
+  let keepScrollPosition = false;
+  const buttons = [];
+  const onDidChangeValue = new EventEmitter();
+  const onDidChangeActive = new EventEmitter();
+  const onDidChangeSelection = new EventEmitter();
+  const onDidAccept = new EventEmitter();
+  const onDidHide = new EventEmitter();
+  const onDidTriggerButton = new EventEmitter();
+  const onDidTriggerItemButton = new EventEmitter();
+
+  const hide = () => {
+    if (!visible) return;
+    visible = false;
+    onDidHide.fire();
+  };
+
+  const pick = {
+    get value() {
+      return value;
+    },
+    set value(v) {
+      value = v === undefined || v === null ? '' : String(v);
+    },
+    get placeholder() {
+      return placeholder;
+    },
+    set placeholder(v) {
+      placeholder = v === undefined || v === null ? undefined : String(v);
+    },
+    get prompt() {
+      return prompt;
+    },
+    set prompt(v) {
+      prompt = v === undefined || v === null ? undefined : String(v);
+    },
+    get busy() {
+      return busy;
+    },
+    set busy(v) {
+      busy = !!v;
+    },
+    get enabled() {
+      return enabled;
+    },
+    set enabled(v) {
+      enabled = !!v;
+    },
+    get items() {
+      return items;
+    },
+    set items(v) {
+      items = Array.isArray(v) ? v.slice() : [];
+    },
+    get canSelectMany() {
+      return canSelectMany;
+    },
+    set canSelectMany(v) {
+      canSelectMany = !!v;
+    },
+    get matchOnDescription() {
+      return matchOnDescription;
+    },
+    set matchOnDescription(v) {
+      matchOnDescription = !!v;
+    },
+    get matchOnDetail() {
+      return matchOnDetail;
+    },
+    set matchOnDetail(v) {
+      matchOnDetail = !!v;
+    },
+    get keepScrollPosition() {
+      return keepScrollPosition;
+    },
+    set keepScrollPosition(v) {
+      keepScrollPosition = !!v;
+    },
+    get buttons() {
+      return buttons;
+    },
+    set buttons(v) {
+      buttons.length = 0;
+      if (Array.isArray(v)) buttons.push(...v);
+    },
+    get activeItems() {
+      return activeItems;
+    },
+    set activeItems(v) {
+      activeItems = Array.isArray(v) ? v.slice() : [];
+    },
+    get selectedItems() {
+      return selectedItems;
+    },
+    set selectedItems(v) {
+      selectedItems = Array.isArray(v) ? v.slice() : [];
+    },
+    onDidChangeValue: onDidChangeValue.event,
+    onDidChangeActive: onDidChangeActive.event,
+    onDidChangeSelection: onDidChangeSelection.event,
+    onDidAccept: onDidAccept.event,
+    onDidHide: onDidHide.event,
+    onDidTriggerButton: onDidTriggerButton.event,
+    onDidTriggerItemButton: onDidTriggerItemButton.event,
+    show() {
+      if (disposed || visible) return;
+      visible = true;
+      const rawItems = items.slice();
+      const payload = {
+        title: '',
+        placeholder: typeof placeholder === 'string' ? placeholder : '',
+        canPickMany: canSelectMany,
+        items: rawItems.map(normalizeQuickPickItem),
+        options: { matchOnDescription, matchOnDetail },
+      };
+      bridge.uiRequest('quickPick', payload).then((response) => {
+        if (disposed || !visible) return;
+        if (response === null || response === undefined) {
+          hide();
+          return;
+        }
+        const chosen = [];
+        const pushIndex = (raw) => {
+          const index = Number(raw);
+          if (Number.isInteger(index) && index >= 0 && index < rawItems.length) {
+            chosen.push(rawItems[index]);
+          }
+        };
+        if (canSelectMany) {
+          if (Array.isArray(response)) response.forEach(pushIndex);
+          else pushIndex(response);
+        } else if (Array.isArray(response)) {
+          response.forEach(pushIndex);
+        } else {
+          pushIndex(response);
+        }
+        if (chosen.length > 0) {
+          selectedItems = chosen.slice();
+          activeItems = chosen.slice(0, 1);
+          onDidChangeSelection.fire(selectedItems.slice());
+          onDidChangeActive.fire(activeItems.slice());
+        }
+        onDidAccept.fire();
+        hide();
+      });
+    },
+    hide,
+    dispose() {
+      if (disposed) return;
+      hide();
+      disposed = true;
+      for (const emitter of [
+        onDidChangeValue,
+        onDidChangeActive,
+        onDidChangeSelection,
+        onDidAccept,
+        onDidHide,
+        onDidTriggerButton,
+        onDidTriggerItemButton,
+      ]) {
+        try {
+          emitter.dispose();
+        } catch (_err) {
+          // ignore
+        }
+      }
+    },
+  };
+  return pick;
+}
+
+function createInputBoxImpl() {
+  let disposed = false;
+  let visible = false;
+  let value = '';
+  let placeholder;
+  let prompt;
+  let password = false;
+  let busy = false;
+  let enabled = true;
+  let valueSelection;
+  let validationMessage;
+  const buttons = [];
+  const onDidChangeValue = new EventEmitter();
+  const onDidAccept = new EventEmitter();
+  const onDidHide = new EventEmitter();
+  const onDidTriggerButton = new EventEmitter();
+
+  const hide = () => {
+    if (!visible) return;
+    visible = false;
+    onDidHide.fire();
+  };
+
+  const box = {
+    get value() {
+      return value;
+    },
+    set value(v) {
+      value = v === undefined || v === null ? '' : String(v);
+    },
+    get valueSelection() {
+      return valueSelection;
+    },
+    set valueSelection(v) {
+      valueSelection = Array.isArray(v) ? [Number(v[0]) || 0, Number(v[1]) || 0] : undefined;
+    },
+    get placeholder() {
+      return placeholder;
+    },
+    set placeholder(v) {
+      placeholder = v === undefined || v === null ? undefined : String(v);
+    },
+    get prompt() {
+      return prompt;
+    },
+    set prompt(v) {
+      prompt = v === undefined || v === null ? undefined : String(v);
+    },
+    get password() {
+      return password;
+    },
+    set password(v) {
+      password = !!v;
+    },
+    get validationMessage() {
+      return validationMessage;
+    },
+    set validationMessage(v) {
+      validationMessage = v === undefined || v === null ? undefined : v;
+    },
+    get busy() {
+      return busy;
+    },
+    set busy(v) {
+      busy = !!v;
+    },
+    get enabled() {
+      return enabled;
+    },
+    set enabled(v) {
+      enabled = !!v;
+    },
+    get buttons() {
+      return buttons;
+    },
+    set buttons(v) {
+      buttons.length = 0;
+      if (Array.isArray(v)) buttons.push(...v);
+    },
+    onDidChangeValue: onDidChangeValue.event,
+    onDidAccept: onDidAccept.event,
+    onDidHide: onDidHide.event,
+    onDidTriggerButton: onDidTriggerButton.event,
+    show() {
+      if (disposed || visible) return;
+      visible = true;
+      let message = '';
+      if (typeof validationMessage === 'string') message = validationMessage;
+      else if (validationMessage && typeof validationMessage.message === 'string') {
+        message = validationMessage.message;
+      }
+      const payload = {
+        title: '',
+        prompt: typeof prompt === 'string' ? prompt : '',
+        placeholder: typeof placeholder === 'string' ? placeholder : '',
+        value,
+        password,
+        validationMessage: message,
+        options: {},
+      };
+      bridge.uiRequest('inputBox', payload).then((response) => {
+        if (disposed || !visible) return;
+        if (response === null || response === undefined) {
+          hide();
+          return;
+        }
+        value = String(response);
+        onDidAccept.fire();
+        hide();
+      });
+    },
+    hide,
+    dispose() {
+      if (disposed) return;
+      hide();
+      disposed = true;
+      for (const emitter of [onDidChangeValue, onDidAccept, onDidHide, onDidTriggerButton]) {
+        try {
+          emitter.dispose();
+        } catch (_err) {
+          // ignore
+        }
+      }
+    },
+  };
+  return box;
+}
+
 const terminals = [];
 let activeTerminal;
 const onDidOpenTerminalEmitter = new EventEmitter();
@@ -2948,7 +3436,16 @@ const window = {
     return editor ? [editor] : [];
   },
   get state() {
-    return { focused: true };
+    return { ...currentWindowState };
+  },
+  get activeColorTheme() {
+    return { kind: activeColorThemeKind };
+  },
+  createQuickPick() {
+    return createQuickPickImpl();
+  },
+  createInputBox() {
+    return createInputBoxImpl();
   },
   showInformationMessage(message, ...items) {
     return messageActionRequest('info', message, items);
@@ -3113,6 +3610,8 @@ const window = {
   onDidChangeActiveTextEditor: onDidChangeActiveTextEditorEmitter.event,
   onDidChangeTextEditorSelection: onDidChangeTextEditorSelectionEmitter.event,
   onDidChangeVisibleTextEditors: onDidChangeVisibleTextEditorsEmitter.event,
+  onDidChangeActiveColorTheme: onDidChangeActiveColorThemeEmitter.event,
+  onDidChangeWindowState: onDidChangeWindowStateEmitter.event,
   onDidOpenTerminal: onDidOpenTerminalEmitter.event,
   onDidCloseTerminal: onDidCloseTerminalEmitter.event,
   onDidChangeActiveTerminal: onDidChangeActiveTerminalEmitter.event,
@@ -3120,6 +3619,8 @@ const window = {
 };
 
 const workspace = {
+  isTrusted: true,
+  onDidGrantWorkspaceTrust: new EventEmitter().event,
   get rootPath() {
     const root = bridge.getWorkspaceRoot ? bridge.getWorkspaceRoot() : null;
     return root || undefined;
@@ -3551,6 +4052,9 @@ const languages = {
   registerSignatureHelpProvider: () => noopDisposable(),
   registerDocumentSemanticTokensProvider: () => noopDisposable(),
   registerDocumentRangeSemanticTokensProvider: () => noopDisposable(),
+  createLanguageStatusItem(id, selector) {
+    return createLanguageStatusItem(id, selector);
+  },
   createDiagnosticCollection: diagnosticCollection,
   setLanguageConfiguration: () => noopDisposable(),
   setTextDocumentLanguage(document, languageId) {
@@ -3607,14 +4111,112 @@ const extensions = {
   onDidChange: onDidChangeExtensionsEmitter.event,
 };
 
+function envInfo() {
+  if (typeof bridge.getEnvInfo === 'function') {
+    try {
+      const info = bridge.getEnvInfo();
+      if (info && typeof info === 'object') return info;
+    } catch (_err) {
+      // fall through to defaults
+    }
+  }
+  return {};
+}
+
 const env = {
   appName: 'bucode',
-  appRoot: '',
-  language: 'en',
-  uriScheme: 'bucode',
+  get appRoot() {
+    return envInfo().appRoot || '';
+  },
+  appHost: 'desktop',
+  get language() {
+    return envInfo().language || 'en';
+  },
+  get uriScheme() {
+    return envInfo().uriScheme || 'bucode';
+  },
   remoteName: undefined,
-  machineId: 'bucode',
-  sessionId: 'bucode-exthost',
+  get machineId() {
+    return envInfo().machineId || 'bucode';
+  },
+  get sessionId() {
+    return envInfo().sessionId || 'bucode-exthost';
+  },
+  isNewAppInstall: false,
+  isAppPortable: false,
+  get isTelemetryEnabled() {
+    return Boolean(envInfo().isTelemetryEnabled);
+  },
+  onDidChangeTelemetryEnabled: onDidChangeTelemetryEmitter.event,
+  get shell() {
+    return envInfo().shell || '';
+  },
+  onDidChangeShell: onDidChangeShellEmitter.event,
+  get uiKind() {
+    return envInfo().uiKind === UIKind.Web ? UIKind.Web : UIKind.Desktop;
+  },
+  get logLevel() {
+    const info = envInfo();
+    return typeof info.logLevel === 'number' ? info.logLevel : envLogLevelValue;
+  },
+  onDidChangeLogLevel: onDidChangeEnvLogLevelEmitter.event,
+  openExternal(target) {
+    let uri;
+    if (typeof target === 'string') uri = target;
+    else if (target && typeof target.toString === 'function') uri = target.toString();
+    else uri = String(target);
+    if (typeof bridge.openExternal === 'function') {
+      return Promise.resolve(bridge.openExternal(uri)).then(
+        (ok) => ok !== false,
+        () => false
+      );
+    }
+    return Promise.resolve(false);
+  },
+  asExternalUri(target) {
+    if (typeof target === 'string') return Promise.resolve(Uri.parse(target));
+    if (target instanceof Uri) return Promise.resolve(target);
+    if (target && typeof target === 'object') return Promise.resolve(Uri.from(target));
+    return Promise.resolve(target);
+  },
+  createTelemetryLogger(sender, _options) {
+    const enablement = new EventEmitter();
+    const call = (method, ...args) => {
+      try {
+        if (sender && typeof sender[method] === 'function') sender[method](...args);
+      } catch (_err) {
+        // telemetry must never break extensions
+      }
+    };
+    let disposed = false;
+    return {
+      onDidChangeEnablement: enablement.event,
+      get isUsageEnabled() {
+        return Boolean(env.isTelemetryEnabled) && !disposed;
+      },
+      get isErrorsEnabled() {
+        return Boolean(env.isTelemetryEnabled) && !disposed;
+      },
+      logUsage(eventName, data) {
+        if (disposed) return;
+        call('sendEventData', String(eventName), data || {}, {});
+      },
+      logError(eventNameOrException, data) {
+        if (disposed) return;
+        if (typeof eventNameOrException === 'string') {
+          call('sendErrorData', eventNameOrException, data || {}, {});
+        } else {
+          call('sendErrorData', eventNameOrException, data || {}, {});
+        }
+      },
+      dispose() {
+        if (disposed) return;
+        disposed = true;
+        enablement.dispose();
+        call('dispose');
+      },
+    };
+  },
   clipboard: {
     readText() {
       if (typeof bridge.clipboardRead === 'function') {
@@ -3662,6 +4264,14 @@ const UIKind = { Desktop: 1, Web: 2 };
 const ColorThemeKind = { Light: 1, Dark: 2, HighContrast: 3 };
 const QuickPickItemKind = { Separator: -1, Default: 0 };
 const TreeItemCollapsibleState = { None: 0, Collapsed: 1, Expanded: 2 };
+const LanguageStatusSeverity = { Information: 0, Warning: 1, Error: 2 };
+const InputBoxValidationSeverity = { Info: 1, Warning: 2, Error: 3 };
+const QuickInputButtons = {
+  Back: {
+    iconPath: new ThemeIcon('arrow-left'),
+    tooltip: 'Back',
+  },
+};
 
 // ---------------------------------------------------------------------------
 // Module exports
@@ -3758,6 +4368,10 @@ const api = {
   UIKind,
   ColorThemeKind,
   QuickPickItemKind,
+  LanguageStatusSeverity,
+  InputBoxValidationSeverity,
+  QuickInputButtons,
+  l10n,
 };
 
 module.exports = api;

@@ -84,6 +84,9 @@ pub struct ExtensionHostOptions {
     pub bun: Option<String>,
     /// Override the directory where the embedded scripts are extracted.
     pub cache_dir: Option<PathBuf>,
+    /// Initial color theme kind (`dark`, `light`, `high-contrast`) exposed to
+    /// `vscode.window.activeColorTheme`.
+    pub theme_kind: Option<String>,
 }
 
 impl Default for ExtensionHostOptions {
@@ -97,6 +100,7 @@ impl Default for ExtensionHostOptions {
             storage_dir: None,
             bun: None,
             cache_dir: None,
+            theme_kind: None,
         }
     }
 }
@@ -129,6 +133,11 @@ impl ExtensionHostOptions {
 
     pub fn with_storage_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.storage_dir = Some(dir.into());
+        self
+    }
+
+    pub fn with_theme_kind(mut self, kind: impl Into<String>) -> Self {
+        self.theme_kind = Some(kind.into());
         self
     }
 
@@ -706,6 +715,10 @@ pub enum ExtHostMessage {
     UiResponse { id: i64, value: Value },
     #[serde(rename = "progressCancel")]
     ProgressCancel { id: i64 },
+    #[serde(rename = "setThemeKind")]
+    SetThemeKind { kind: String },
+    #[serde(rename = "setLogLevel")]
+    SetLogLevel { level: u32 },
     #[serde(rename = "webviewMessage")]
     WebviewMessage {
         #[serde(rename = "panelId")]
@@ -885,6 +898,9 @@ pub enum ExtHostEvent {
     ClipboardRead { request_id: i64 },
     /// `env.clipboard.writeText(text)`.
     ClipboardWrite { request_id: i64, text: String },
+    /// `env.openExternal(uri)`; the parent opens the URI with the OS default
+    /// application (or a file document inside bucode) and acknowledges.
+    OpenExternal { request_id: i64, uri: String },
     /// Output channel `show()` / `hide()`.
     OutputShow {
         channel: String,
@@ -1227,6 +1243,7 @@ impl ExtensionHost {
             "storageDir": storage_dir
                 .as_ref()
                 .map(|dir| dir.to_string_lossy().into_owned()),
+            "themeKind": options.theme_kind,
         });
         host.send_raw(&init);
 
@@ -1405,6 +1422,18 @@ impl ExtensionHost {
     /// Cancel an in-flight `window.withProgress` task started by an extension.
     pub fn cancel_progress(&self, id: i64) -> bool {
         self.send(ExtHostMessage::ProgressCancel { id })
+    }
+
+    /// Notify extensions that the workbench color theme kind changed.
+    pub fn set_theme_kind(&self, kind: &str) -> bool {
+        self.send(ExtHostMessage::SetThemeKind {
+            kind: kind.to_string(),
+        })
+    }
+
+    /// Notify extensions that the editor log level changed.
+    pub fn set_log_level(&self, level: u32) -> bool {
+        self.send(ExtHostMessage::SetLogLevel { level })
     }
 
     /// Deliver a webview UI message to the extension's `onDidReceiveMessage`.
@@ -1871,6 +1900,15 @@ struct RawClipboardWrite {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct RawOpenExternal {
+    #[serde(default)]
+    request_id: i64,
+    #[serde(default)]
+    uri: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RawOutputShow {
     #[serde(default)]
     channel: String,
@@ -2280,6 +2318,14 @@ fn parse_event(value: Value) -> Result<Option<ExtHostEvent>, String> {
             ExtHostEvent::ClipboardWrite {
                 request_id: raw.request_id,
                 text: raw.text,
+            }
+        }
+        "openExternal" => {
+            let raw: RawOpenExternal = serde_json::from_value(value)
+                .map_err(|e| format!("bad openExternal event: {e}"))?;
+            ExtHostEvent::OpenExternal {
+                request_id: raw.request_id,
+                uri: raw.uri,
             }
         }
         "outputShow" => {

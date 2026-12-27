@@ -3418,3 +3418,226 @@ exports.activate = function (context) {
     assert_eq!(code, Some(0));
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn compatibility_shims_env_l10n_language_status_and_quick_input_work() {
+    let root = temp_root("compat-shims");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    let main = r#"
+const vscode = require('vscode');
+
+exports.activate = function (context) {
+  const report = (tag, value) => vscode.window.showInformationMessage('compat:' + tag + ':' + value);
+  context.subscriptions.push(vscode.window.onDidChangeActiveColorTheme(function (theme) {
+    report('theme', theme.kind);
+  }));
+  context.subscriptions.push(vscode.commands.registerCommand('compat.run', async function () {
+    report('env', JSON.stringify({
+      appName: vscode.env.appName,
+      appHost: vscode.env.appHost,
+      uiKind: vscode.env.uiKind,
+      remoteName: vscode.env.remoteName === undefined ? 'undef' : vscode.env.remoteName,
+      shell: typeof vscode.env.shell === 'string' && vscode.env.shell.length > 0,
+      telemetry: vscode.env.isTelemetryEnabled,
+      logLevel: vscode.env.logLevel,
+      theme: vscode.window.activeColorTheme.kind,
+      focused: vscode.window.state.focused,
+      trusted: vscode.workspace.isTrusted
+    }));
+    report('l10n', [
+      vscode.l10n.t('Hi {0} {1}', 'A', 'B'),
+      vscode.l10n.t('Hi {name}', { name: 'Z' }),
+      vscode.l10n.t({ message: 'X {0}', args: ['Y'], comment: 'c' })
+    ].join('|'));
+    const opened = await vscode.env.openExternal(vscode.Uri.parse('https://example.com/docs'));
+    report('external', opened);
+    const externalUri = await vscode.env.asExternalUri(vscode.Uri.parse('http://localhost:1234/a?b=c'));
+    report('externalUri', externalUri.toString());
+
+    const item = vscode.languages.createLanguageStatusItem('compat.lang', { language: '*' });
+    item.name = 'Compat Lang';
+    item.text = 'Ready $(check)';
+    item.detail = 'Tooltip detail';
+    item.severity = vscode.LanguageStatusSeverity.Warning;
+    item.command = { command: 'compat.noop', title: 'Noop' };
+    report('status', item.id + ':' + item.severity);
+    item.text = 'Updated';
+    item.hide();
+    item.show();
+    item.dispose();
+
+    const pick = vscode.window.createQuickPick();
+    pick.items = [{ label: 'One' }, { label: 'Two', description: 'second' }];
+    let hidden = 0;
+    pick.onDidHide(function () { hidden++; });
+    const picked = await new Promise(function (resolve) {
+      pick.onDidAccept(function () {
+        resolve(pick.selectedItems.map(function (i) { return i.label; }).join(','));
+      });
+      pick.show();
+    });
+    report('pick', picked + ':' + hidden);
+
+    const box = vscode.window.createInputBox();
+    box.prompt = 'Type a value';
+    box.placeholder = 'value';
+    box.password = true;
+    const typed = await new Promise(function (resolve) {
+      box.onDidAccept(function () { resolve(box.value); });
+      box.show();
+    });
+    report('input', typed + ':' + box.password);
+    report('done', 'ok');
+  }));
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "compat-ext",
+        &json!({
+            "name": "compat-ext",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "extension.js",
+            "activationEvents": ["onCommand:compat.run"],
+            "contributes": { "commands": [{ "command": "compat.run", "title": "Compat Run" }] }
+        }),
+        "extension.js",
+        main,
+    );
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace),
+        theme_kind: Some("light".to_string()),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    h.wait_ready(timeout);
+    assert!(h.host.execute_command("compat.run", 88));
+
+    let env_line = wait_info_message(&mut h, timeout, "compat:env:");
+    let env_json: Value = serde_json::from_str(env_line.trim_start_matches("compat:env:")).unwrap();
+    assert_eq!(env_json["appName"], "bucode");
+    assert_eq!(env_json["appHost"], "desktop");
+    assert_eq!(env_json["uiKind"], 1);
+    assert_eq!(env_json["remoteName"], "undef");
+    assert_eq!(env_json["shell"], true);
+    assert_eq!(env_json["telemetry"], false);
+    assert_eq!(env_json["logLevel"], 3);
+    assert_eq!(env_json["theme"], 1);
+    assert_eq!(env_json["focused"], true);
+    assert_eq!(env_json["trusted"], true);
+
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "compat:l10n:"),
+        "compat:l10n:Hi A B|Hi Z|X Y"
+    );
+
+    let open = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::OpenExternal { .. }))
+        .expect("openExternal event");
+    match open {
+        ExtHostEvent::OpenExternal { request_id, uri } => {
+            assert_eq!(uri, "https://example.com/docs");
+            assert!(h.host.ack_request(request_id, true, None));
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "compat:external:"),
+        "compat:external:true"
+    );
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "compat:externalUri:"),
+        "compat:externalUri:http://localhost:1234/a?b=c"
+    );
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "compat:status:"),
+        "compat:status:compat.lang:1"
+    );
+
+    // Language status items are rendered through the status-bar bridge.
+    let status = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::StatusBar { id, text, visible, .. }
+                if id.starts_with("langstatus.") && text == "Updated" && *visible)
+        })
+        .expect("updated language status item");
+    match status {
+        ExtHostEvent::StatusBar { text, tooltip, command, visible, .. } => {
+            assert_eq!(text, "Updated");
+            assert_eq!(tooltip.as_deref(), Some("Tooltip detail"));
+            assert_eq!(command.as_deref(), Some("compat.noop"));
+            assert!(visible);
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    let disposed = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::StatusBar { id, visible, .. }
+                if id.starts_with("langstatus.") && !*visible)
+        })
+        .expect("disposed language status item");
+    assert!(matches!(disposed, ExtHostEvent::StatusBar { visible: false, .. }));
+
+    let pick = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::UiRequest { kind, .. } if kind == "quickPick")
+        })
+        .unwrap_or_else(|| panic!("quickPick request; buffered: {:?}", h.events));
+    match pick {
+        ExtHostEvent::UiRequest { request_id, items, .. } => {
+            assert_eq!(items.len(), 2);
+            assert_eq!(items[1].label, "Two");
+            assert!(h.host.send_ui_response(request_id, json!(1)));
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "compat:pick:"),
+        "compat:pick:Two:1"
+    );
+
+    let input = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::UiRequest { kind, .. } if kind == "inputBox"))
+        .expect("inputBox request");
+    match input {
+        ExtHostEvent::UiRequest { request_id, prompt, placeholder, password, .. } => {
+            assert_eq!(prompt, "Type a value");
+            assert_eq!(placeholder, "value");
+            assert!(password);
+            assert!(h.host.send_ui_response(request_id, json!("typed-value")));
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "compat:input:"),
+        "compat:input:typed-value:true"
+    );
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "compat:done:"),
+        "compat:done:ok"
+    );
+
+    let result = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::CommandResult { request_id: 88, .. })
+        })
+        .expect("command result");
+    match result {
+        ExtHostEvent::CommandResult { ok, error, .. } => assert!(ok, "error: {error:?}"),
+        other => unreachable!("unexpected: {other:?}"),
+    }
+
+    assert!(h.host.set_theme_kind("dark"));
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "compat:theme:"),
+        "compat:theme:2"
+    );
+    let code = h.shutdown_and_wait(timeout);
+    assert_eq!(code, Some(0));
+    let _ = fs::remove_dir_all(&root);
+}

@@ -93,6 +93,10 @@ const state = {
   treeProviders: new Map(), // viewId -> { provider, token, elements, nextHandle }
   webviews: new Map(), // panelId -> { fireMessage, fireDispose }
   languageProviders: new Map(), // providerId -> { id, kind, selector, provider, token, extra }
+  themeKind: 'dark',
+  envLogLevel: 3,
+  sessionId: `bucode-${process.pid}-${Date.now()}`,
+  machineId: 'bucode-local',
   nextLanguageProviderId: 1,
   nextWebviewId: 1,
   nextId: 1,
@@ -1075,6 +1079,31 @@ const bridge = {
   languageIdForPath(pathValue) {
     return contributedLanguageIdForPath(pathValue);
   },
+  getEnvInfo() {
+    const rawLang = process.env.LC_ALL || process.env.LC_MESSAGES || process.env.LANG || 'en';
+    let language = String(rawLang).split('.')[0].replace('_', '-') || 'en';
+    if (language === 'C' || language === 'POSIX') language = 'en';
+    return {
+      appRoot: HOST_DIR,
+      language,
+      uriScheme: 'bucode',
+      machineId: state.machineId,
+      sessionId: state.sessionId,
+      shell: process.env.SHELL || '/bin/bash',
+      uiKind: 1,
+      logLevel: state.envLogLevel,
+      isTelemetryEnabled: false,
+      themeKind: state.themeKind,
+    };
+  },
+  openExternal(uri) {
+    const requestId = state.nextId++;
+    return requestWithAck(
+      requestId,
+      { type: 'openExternal', requestId, uri: String(uri === undefined || uri === null ? '' : uri) },
+      { ok: false }
+    ).then((msg) => msg.ok === true);
+  },
   getContributedLanguageIds() {
     return contributedLanguageIds();
   },
@@ -1397,6 +1426,8 @@ const bridge = {
     documentSaved() {},
     selectionChanged() {},
     progressCancel() {},
+    themeChanged() {},
+    logLevelChanged() {},
   },
 };
 
@@ -2225,6 +2256,14 @@ function handleInit(msg) {
   state.workspaceRoot = typeof msg.workspaceRoot === 'string' && msg.workspaceRoot ? msg.workspaceRoot : null;
   state.storageDir = typeof msg.storageDir === 'string' && msg.storageDir ? msg.storageDir : null;
   state.settings = msg.settings && typeof msg.settings === 'object' && !Array.isArray(msg.settings) ? msg.settings : {};
+  if (typeof msg.themeKind === 'string' && msg.themeKind) state.themeKind = msg.themeKind;
+  if (typeof msg.logLevel === 'number') state.envLogLevel = msg.logLevel;
+  if (state.themeKind && bridge.dispatch && typeof bridge.dispatch.themeChanged === 'function') {
+    bridge.dispatch.themeChanged(state.themeKind);
+  }
+  if (bridge.dispatch && typeof bridge.dispatch.logLevelChanged === 'function') {
+    bridge.dispatch.logLevelChanged(state.envLogLevel);
+  }
   state.disabledExtensions = new Set(
     (Array.isArray(msg.disabledExtensions) ? msg.disabledExtensions : [])
       .filter((id) => typeof id === 'string')
@@ -2484,6 +2523,22 @@ function handleProgressCancel(msg) {
   bridge.dispatch.progressCancel(Number(msg.id));
 }
 
+function handleSetThemeKind(msg) {
+  state.themeKind = typeof msg.kind === 'string' && msg.kind ? msg.kind : 'dark';
+  if (bridge.dispatch && typeof bridge.dispatch.themeChanged === 'function') {
+    bridge.dispatch.themeChanged(state.themeKind);
+  }
+}
+
+function handleSetLogLevel(msg) {
+  const level = Number(msg.level);
+  if (!Number.isFinite(level)) return;
+  state.envLogLevel = level;
+  if (bridge.dispatch && typeof bridge.dispatch.logLevelChanged === 'function') {
+    bridge.dispatch.logLevelChanged(level);
+  }
+}
+
 function handleAckDebug(msg) {
   const entry = state.pendingDebug.get(msg.id);
   if (!entry) return;
@@ -2590,6 +2645,12 @@ function handleLine(line) {
         break;
       case 'progressCancel':
         handleProgressCancel(msg);
+        break;
+      case 'setThemeKind':
+        handleSetThemeKind(msg);
+        break;
+      case 'setLogLevel':
+        handleSetLogLevel(msg);
         break;
       case 'getTreeChildren':
         handleGetTreeChildren(msg);
