@@ -228,15 +228,9 @@ fn minimap_line_bars(line: &str, lang: Language, row: usize, out: &mut Vec<super
     const SCALE: f32 = 0.72;
     const MAX_BARS: usize = 28;
 
-    let hash_comments = matches!(
-        lang,
-        Language::Python
-            | Language::Yaml
-            | Language::Shell
-            | Language::Ruby
-            | Language::Toml
-    );
-    let dash_comments = matches!(lang, Language::Sql | Language::Lua);
+    let line_comment = lang.line_comment().unwrap_or("");
+    let hash_comments = line_comment.starts_with('#');
+    let dash_comments = line_comment.starts_with("--");
     let angle_comments = matches!(lang, Language::Html | Language::Xml);
 
     let mut bars = 0usize;

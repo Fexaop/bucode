@@ -11,7 +11,6 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::model::document::{Position, TAB_WIDTH, TextDocument, display_col, raw_col_for_display};
-use crate::model::syntax::Language;
 
 pub const MAX_WRAP_LINES: usize = 50_000;
 
@@ -246,8 +245,7 @@ pub fn detect_folds(doc: &TextDocument) -> Vec<(usize, usize)> {
     }
     let lang = doc.language;
     let mut ranges: Vec<(usize, usize)> = Vec::new();
-    match lang {
-        Language::Python | Language::Yaml => {
+    if lang.indent_folds() {
             let mut stack: Vec<(usize, usize)> = Vec::new();
             let mut last_meaningful: Option<usize> = None;
             for i in 0..line_count {
@@ -289,20 +287,7 @@ pub fn detect_folds(doc: &TextDocument) -> Vec<(usize, usize)> {
                     }
                 }
             }
-        }
-        Language::Rust
-        | Language::C
-        | Language::Cpp
-        | Language::JavaScript
-        | Language::TypeScript
-        | Language::Go
-        | Language::Java
-        | Language::Json
-        | Language::Html
-        | Language::Css
-        | Language::Php
-        | Language::CSharp
-        | Language::Swift => {
+    } else if lang.brace_folds() {
             let mut stack: Vec<usize> = Vec::new();
             let mut in_block_comment = false;
             for i in 0..line_count {
@@ -361,8 +346,6 @@ pub fn detect_folds(doc: &TextDocument) -> Vec<(usize, usize)> {
                     k += 1;
                 }
             }
-        }
-        _ => {}
     }
     // Sort by start ascending, keep the longest range per start.
     ranges.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));

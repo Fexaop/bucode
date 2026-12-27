@@ -44,6 +44,7 @@ pub(super) fn classic_file_icon(lang: Language) -> Div {
             Language::Swift => "file-badge fi-swift",
             Language::Xml => "file-badge fi-xml",
             Language::Plain => "file-badge fi-plain",
+            Language::Custom(_) => "file-badge fi-plain",
         };
         div()
             .class("icon")

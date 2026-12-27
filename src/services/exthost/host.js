@@ -929,6 +929,55 @@ async function handleLanguageRequest(msg) {
 // Bridge installed before the shim/extension code runs
 // ---------------------------------------------------------------------------
 
+function contributedLanguageIdForPath(pathValue) {
+  const full = String(pathValue === undefined || pathValue === null ? '' : pathValue);
+  if (!full) return undefined;
+  const base = nodePath.basename(full);
+  const lowerBase = base.toLowerCase();
+  const ext = nodePath.extname(full).slice(1).toLowerCase();
+  let filenameMatch;
+  let extensionMatch;
+  let patternMatch;
+  for (const extension of state.extensions) {
+    if (!extension.enabled) continue;
+    const languages = Array.isArray(extension.languages) ? extension.languages : [];
+    for (const language of languages) {
+      if (!language || typeof language.id !== 'string' || !language.id) continue;
+      for (const filename of language.filenames || []) {
+        if (String(filename).toLowerCase() === lowerBase) filenameMatch = language.id;
+      }
+      if (ext) {
+        for (const raw of language.extensions || []) {
+          const normalized = String(raw).trim().replace(/^\./, '').toLowerCase();
+          if (normalized && normalized === ext) extensionMatch = language.id;
+        }
+      }
+      for (const pattern of language.filenamePatterns || []) {
+        try {
+          const re = globToRegExp(pattern);
+          if (re.test(base) || re.test(full)) patternMatch = language.id;
+        } catch (_err) {
+          // Ignore malformed patterns.
+        }
+      }
+    }
+  }
+  return filenameMatch || extensionMatch || patternMatch;
+}
+
+function contributedLanguageIds() {
+  const ids = [];
+  for (const extension of state.extensions) {
+    if (!extension.enabled) continue;
+    for (const language of extension.languages || []) {
+      if (language && typeof language.id === 'string' && language.id && !ids.includes(language.id)) {
+        ids.push(language.id);
+      }
+    }
+  }
+  return ids;
+}
+
 const bridge = {
   send,
   log,
@@ -970,6 +1019,12 @@ const bridge = {
   },
   getWorkspaceRoot() {
     return state.workspaceRoot;
+  },
+  languageIdForPath(pathValue) {
+    return contributedLanguageIdForPath(pathValue);
+  },
+  getContributedLanguageIds() {
+    return contributedLanguageIds();
   },
   setContext(key, value) {
     const name = String(key === undefined || key === null ? '' : key);
@@ -1564,6 +1619,52 @@ function discoverExtensions() {
           keybindings.push(binding);
         }
       }
+      const languages = [];
+      const grammars = [];
+      if (enabled && manifest.contributes && typeof manifest.contributes === 'object') {
+        const rawLanguages = Array.isArray(manifest.contributes.languages)
+          ? manifest.contributes.languages
+          : [];
+        for (const item of rawLanguages) {
+          if (!item || typeof item !== 'object') continue;
+          if (typeof item.id !== 'string' || !item.id.trim()) continue;
+          const language = { id: item.id.trim(), extension: id };
+          if (Array.isArray(item.aliases)) {
+            const aliases = item.aliases
+              .filter((a) => typeof a === 'string' && a.trim())
+              .map((a) => a.trim());
+            if (aliases.length) language.aliases = aliases;
+          }
+          for (const field of ['extensions', 'filenames', 'filenamePatterns']) {
+            if (!Array.isArray(item[field])) continue;
+            const values = item[field]
+              .filter((v) => typeof v === 'string' && v.trim())
+              .map((v) => v.trim());
+            if (values.length) language[field] = values;
+          }
+          if (typeof item.configuration === 'string' && item.configuration.trim()) {
+            language.configuration = nodePath.resolve(extensionDir, item.configuration.trim());
+          }
+          languages.push(language);
+        }
+        const rawGrammars = Array.isArray(manifest.contributes.grammars)
+          ? manifest.contributes.grammars
+          : [];
+        for (const item of rawGrammars) {
+          if (!item || typeof item !== 'object') continue;
+          if (typeof item.path !== 'string' || !item.path.trim()) continue;
+          if (typeof item.scopeName !== 'string' || !item.scopeName.trim()) continue;
+          const grammar = {
+            scopeName: item.scopeName.trim(),
+            path: nodePath.resolve(extensionDir, item.path.trim()),
+            extension: id,
+          };
+          if (typeof item.language === 'string' && item.language.trim()) {
+            grammar.language = item.language.trim();
+          }
+          grammars.push(grammar);
+        }
+      }
       const menus = [];
       if (enabled && manifest.contributes && typeof manifest.contributes === 'object') {
         const rawMenus = manifest.contributes.menus;
@@ -1612,6 +1713,8 @@ function discoverExtensions() {
         views,
         keybindings,
         menus,
+        languages,
+        grammars,
         enabled,
         disabled: !enabled,
         activated: false,
@@ -2005,6 +2108,8 @@ function handleInit(msg) {
     views: ext.views,
     keybindings: ext.keybindings,
     menus: ext.menus,
+    languages: ext.languages,
+    grammars: ext.grammars,
     enabled: ext.enabled,
   }));
   const commands = [];

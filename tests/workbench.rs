@@ -5853,3 +5853,218 @@ exports.activate = async function (context) {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+#[test]
+fn extension_contributed_language_syntax_and_comment_config_work() {
+    let dir = temp_dir("ext-contributed-lang");
+    let file = dir.join("sample.acmeit");
+    std::fs::write(&file, "let x = 1\nlet y = \"hi\" // go\n").unwrap();
+    // Also a file matched by the contributed filename association; it is
+    // opened later, after the language registry is populated.
+    std::fs::write(dir.join("AcmeItFile"), "let z = 2\n").unwrap();
+
+    let cfg = temp_config("ext-contributed-lang");
+    let ext_dir = cfg.join("extensions").join("acme-lang");
+    std::fs::create_dir_all(ext_dir.join("syntaxes")).unwrap();
+    std::fs::write(
+        ext_dir.join("package.json"),
+        r#"{
+            "name": "acme-lang",
+            "displayName": "Acme Language",
+            "publisher": "acme",
+            "version": "1.0.0",
+            "main": "index.js",
+            "contributes": {
+                "languages": [{
+                    "id": "acme-it-lang",
+                    "aliases": ["Acme IT", "Acme"],
+                    "extensions": [".acmeit"],
+                    "filenames": ["AcmeItFile"],
+                    "filenamePatterns": ["**/*.acmeitpat"],
+                    "configuration": "./language-configuration.json"
+                }],
+                "grammars": [{
+                    "language": "acme-it-lang",
+                    "scopeName": "source.acme-it",
+                    "path": "./syntaxes/acme.tmLanguage.json"
+                }]
+            }
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("language-configuration.json"),
+        r#"{
+            // custom line comment
+            "comments": { "lineComment": "//" }
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("syntaxes/acme.tmLanguage.json"),
+        r#"{
+            "name": "Acme IT",
+            "scopeName": "source.acme-it",
+            "patterns": [
+                { "name": "keyword.control.acme", "match": "\\blet\\b" },
+                { "name": "comment.line.acme", "match": "//.*$" },
+                {
+                    "name": "string.quoted.double.acme",
+                    "begin": "\"",
+                    "end": "\""
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("index.js"),
+        r#"
+const vscode = require('vscode');
+exports.activate = function (context) {
+  vscode.window.showInformationMessage('acmeit:activated');
+  context.subscriptions.push(vscode.workspace.onDidOpenTextDocument(function (doc) {
+    vscode.window.showInformationMessage('acmeit:opened:' + doc.languageId);
+  }));
+};
+"#,
+    )
+    .unwrap();
+
+    let timeout = std::time::Duration::from_secs(20);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        assert_eq!(
+            wb(&h, cx).docs[0].doc.language,
+            bucode::model::syntax::Language::Plain,
+            "before the extension host is ready the custom extension is unknown"
+        );
+
+        let ready = pump_until(cx, w, &h, timeout, |wb| {
+            wb.exthost_ready
+                && wb.docs[0].doc.language
+                    == bucode::model::syntax::Language::from_id("acme-it-lang")
+                && wb.docs[0].doc.language.name() == "Acme IT"
+                && wb
+                    .lsp_output
+                    .iter()
+                    .any(|line| line.contains("acmeit:activated"))
+                && wb
+                    .lsp_output
+                    .iter()
+                    .any(|line| line.contains("acmeit:opened:acme-it-lang"))
+        });
+        assert!(
+            ready,
+            "custom language extension did not activate; lang={:?}, output={:?}, status={:?}",
+            wb(&h, cx).docs[0].doc.language,
+            wb(&h, cx).lsp_output,
+            wb(&h, cx).status_message
+        );
+        let expected_lang = bucode::model::syntax::Language::from_id("acme-it-lang");
+        assert_ne!(expected_lang, bucode::model::syntax::Language::Plain);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.language.name(), "Acme IT");
+            assert_eq!(wb.docs[0].doc.language.badge(), "AI");
+            assert_eq!(
+                wb.docs[0].doc.language.line_comment(),
+                Some("// ")
+            );
+            let lines = &wb.lsp_output;
+            let activated = lines
+                .iter()
+                .position(|line| line.contains("acmeit:activated"))
+                .unwrap();
+            let opened = lines
+                .iter()
+                .position(|line| line.contains("acmeit:opened:acme-it-lang"))
+                .unwrap();
+            assert!(
+                activated < opened,
+                "onLanguage activation must precede onDidOpenTextDocument: {lines:?}"
+            );
+        }
+
+        // The contributed TextMate grammar produces editor tokens.
+        assert!(
+            wb(&h, cx).docs[0].doc.syntax_enabled(),
+            "custom grammar should be active"
+        );
+        let (kinds, kinds1) = h
+            .update(cx, |wb, _, _| {
+            let doc = &mut wb.docs[0].doc;
+            let line0 = doc.text();
+            let line0 = line0.lines().next().unwrap_or("").to_string();
+            let kinds: Vec<(String, bucode::model::syntax::TokenKind)> = doc
+                .highlight_line(0)
+                .into_iter()
+                .map(|t| (line0[t.start..t.end].to_string(), t.kind))
+                .collect();
+            let line1 = doc.text();
+            let line1 = line1.lines().nth(1).unwrap_or("").to_string();
+            let kinds1: Vec<(String, bucode::model::syntax::TokenKind)> = doc
+                .highlight_line(1)
+                .into_iter()
+                .map(|t| (line1[t.start..t.end].to_string(), t.kind))
+                .collect();
+            (kinds, kinds1)
+            })
+            .expect("workbench update");
+        assert!(
+            kinds
+                .iter()
+                .any(|(text, kind)| text == "let"
+                    && *kind == bucode::model::syntax::TokenKind::Control),
+            "keyword token missing: {kinds:?}"
+        );
+        assert!(
+            kinds1
+                .iter()
+                .any(|(text, kind)| text.contains("hi")
+                    && *kind == bucode::model::syntax::TokenKind::String)
+                || kinds1.iter().any(|(text, kind)| text == "\""
+                    && *kind == bucode::model::syntax::TokenKind::String),
+            "string token missing: {kinds1:?}"
+        );
+        assert!(
+            kinds1
+                .iter()
+                .any(|(text, kind)| text.starts_with("//")
+                    && *kind == bucode::model::syntax::TokenKind::Comment),
+            "comment token missing: {kinds1:?}"
+        );
+
+        // Toggling comments uses the contributed language configuration.
+        let (x, y) = point_for(&h, cx, 0, 0);
+        cx.simulate_click(w, x, y);
+        cx.draw(w);
+        cx.simulate_key_with(w, "/", "slash", true, false);
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "// let x = 1\nlet y = \"hi\" // go\n");
+
+        // A filename association works for files opened after registration.
+        let b = cx
+            .element_bounds(w, "tree-AcmeItFile")
+            .expect("AcmeItFile tree row");
+        cx.simulate_click(w, b.origin.x + 40.0, b.origin.y + 10.0);
+        cx.draw(w);
+        let opened_by_name = pump_until(cx, w, &h, timeout, |wb| {
+            wb.docs
+                .iter()
+                .any(|d| d.doc.name() == "AcmeItFile" && d.doc.language == expected_lang)
+        });
+        assert!(
+            opened_by_name,
+            "filename association did not classify opened file: {:?}",
+            wb(&h, cx)
+                .docs
+                .iter()
+                .map(|d| (d.doc.name(), d.doc.language))
+                .collect::<Vec<_>>()
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}

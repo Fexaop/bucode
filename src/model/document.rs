@@ -1209,26 +1209,8 @@ impl TextDocument {
     /// Comment or uncomment the selected lines (or the current line) using the
     /// language's line-comment prefix. Returns false for languages without one.
     pub fn toggle_line_comment(&mut self) -> bool {
-        let prefix = match self.language {
-            Language::Rust
-            | Language::C
-            | Language::Cpp
-            | Language::Go
-            | Language::Java
-            | Language::JavaScript
-            | Language::TypeScript
-            | Language::Json
-            | Language::CSharp
-            | Language::Swift => "// ",
-            Language::Python
-            | Language::Shell
-            | Language::Toml
-            | Language::Yaml
-            | Language::Ruby
-            | Language::Php
-            | Language::Sql
-            | Language::Lua => "# ",
-            _ => return false,
+        let Some(prefix) = self.language.line_comment() else {
+            return false;
         };
         let prefix_core = prefix.trim_end();
         let (first, last) = match self.selected_range() {

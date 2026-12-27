@@ -178,6 +178,12 @@ pub struct ExtensionInfo {
     /// Flattened `contributes.menus` entries (one per location/item).
     #[serde(default)]
     pub menus: Vec<MenuContribution>,
+    /// `contributes.languages` entries.
+    #[serde(default)]
+    pub languages: Vec<LanguageContribution>,
+    /// `contributes.grammars` entries (resolved to absolute paths).
+    #[serde(default)]
+    pub grammars: Vec<GrammarContribution>,
     /// Whether the extension is enabled (false when disabled globally or in
     /// this workspace). Disabled extensions are listed but never activated.
     #[serde(default = "default_enabled")]
@@ -312,6 +318,41 @@ pub struct MenuContribution {
     pub alt: Option<String>,
     #[serde(default)]
     pub submenu: Option<String>,
+    #[serde(default)]
+    pub extension: Option<String>,
+}
+
+/// One entry from `contributes.languages`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LanguageContribution {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default)]
+    pub extensions: Vec<String>,
+    #[serde(default)]
+    pub filenames: Vec<String>,
+    #[serde(default)]
+    pub filename_patterns: Vec<String>,
+    /// Resolved `configuration` JSON(C) path (language configuration).
+    #[serde(default)]
+    pub configuration: Option<PathBuf>,
+    #[serde(default)]
+    pub extension: Option<String>,
+}
+
+/// One entry from `contributes.grammars`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GrammarContribution {
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub scope_name: String,
+    #[serde(default)]
+    pub path: PathBuf,
     #[serde(default)]
     pub extension: Option<String>,
 }

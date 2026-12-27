@@ -2863,3 +2863,173 @@ exports.activate = function () {
     assert_eq!(h.shutdown_and_wait(timeout), Some(0));
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn contributed_languages_and_grammars_are_reported_and_used_by_shim() {
+    let root = temp_root("lang-contrib");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(workspace.join("nested")).unwrap();
+    fs::write(workspace.join("sample.acmet"), "let x // hi\n").unwrap();
+    fs::write(workspace.join("AcmeFile"), "file\n").unwrap();
+    fs::write(workspace.join("nested/path.acmepat"), "pat\n").unwrap();
+    fs::write(workspace.join("doc.acme2"), "hi\n").unwrap();
+
+    let lang_dir = write_extension(
+        &extensions_dir,
+        "lang-ext",
+        &json!({
+            "name": "lang-ext",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "index.js",
+            "activationEvents": ["onStartupFinished"],
+            "contributes": {
+                "languages": [{
+                    "id": "acmelang",
+                    "aliases": ["Acme Lang", "Acme"],
+                    "extensions": [".acmet"],
+                    "filenames": ["AcmeFile"],
+                    "filenamePatterns": ["**/*.acmepat"],
+                    "configuration": "./language-configuration.json"
+                }],
+                "grammars": [{
+                    "language": "acmelang",
+                    "scopeName": "source.acmelang",
+                    "path": "./syntaxes/acme.tmLanguage.json"
+                }]
+            }
+        }),
+        "index.js",
+        r#"
+const vscode = require('vscode');
+const nodePath = require('path');
+exports.activate = async function () {
+  const root = vscode.workspace.workspaceFolders[0].uri.fsPath;
+  const langs = await vscode.languages.getLanguages();
+  const a = await vscode.workspace.openTextDocument(nodePath.join(root, 'sample.acmet'));
+  const b = await vscode.workspace.openTextDocument(nodePath.join(root, 'AcmeFile'));
+  const c = await vscode.workspace.openTextDocument(nodePath.join(root, 'nested', 'path.acmepat'));
+  const plain = await vscode.workspace.openTextDocument({ content: 'x', language: 'plaintext' });
+  vscode.window.showInformationMessage(
+    'langinfo:' + (langs.includes('acmelang') ? 'yes' : 'no') + ':' +
+    a.languageId + ':' + b.languageId + ':' + c.languageId + ':' + plain.languageId
+  );
+};
+"#,
+    );
+    fs::create_dir_all(lang_dir.join("syntaxes")).unwrap();
+    fs::write(
+        lang_dir.join("language-configuration.json"),
+        r#"{
+            // JSONC comment allowed
+            "comments": { "lineComment": "//" }
+        }"#,
+    )
+    .unwrap();
+    fs::write(
+        lang_dir.join("syntaxes/acme.tmLanguage.json"),
+        json!({
+            "name": "Acme Lang",
+            "scopeName": "source.acmelang",
+            "patterns": [
+                { "name": "keyword.control.acme", "match": "\\blet\\b" }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    write_extension(
+        &extensions_dir,
+        "lang-only",
+        &json!({
+            "name": "lang-only",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "index.js",
+            "contributes": {
+                "languages": [{
+                    "id": "acmelangtwo",
+                    "aliases": ["Acme Two"],
+                    "extensions": [".acme2"]
+                }]
+            }
+        }),
+        "index.js",
+        r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  vscode.window.showInformationMessage('activated:acme2');
+  vscode.workspace.onDidOpenTextDocument(function (doc) {
+    vscode.window.showInformationMessage('acme2-opened:' + doc.languageId);
+  });
+};
+"#,
+    );
+
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace.clone()),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    let (extensions, _commands) = h.wait_ready(timeout);
+    let ext = extensions
+        .iter()
+        .find(|e| e.id == "acme.lang-ext")
+        .expect("language extension should be listed");
+    assert_eq!(ext.languages.len(), 1);
+    let lang = &ext.languages[0];
+    assert_eq!(lang.id, "acmelang");
+    assert_eq!(lang.aliases, vec!["Acme Lang", "Acme"]);
+    assert_eq!(lang.extensions, vec![".acmet"]);
+    assert_eq!(lang.filenames, vec!["AcmeFile"]);
+    assert_eq!(lang.filename_patterns, vec!["**/*.acmepat"]);
+    assert_eq!(
+        lang.configuration.as_deref(),
+        Some(lang_dir.join("language-configuration.json").as_path())
+    );
+    assert_eq!(lang.extension.as_deref(), Some("acme.lang-ext"));
+    assert_eq!(ext.grammars.len(), 1);
+    let grammar = &ext.grammars[0];
+    assert_eq!(grammar.language.as_deref(), Some("acmelang"));
+    assert_eq!(grammar.scope_name, "source.acmelang");
+    assert_eq!(
+        grammar.path,
+        lang_dir.join("syntaxes/acme.tmLanguage.json")
+    );
+    assert_eq!(grammar.extension.as_deref(), Some("acme.lang-ext"));
+
+    let info = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::Message { text, .. } if text.starts_with("langinfo:"))
+        })
+        .expect("extension should report language info");
+    match info {
+        ExtHostEvent::Message { text, .. } => {
+            assert_eq!(
+                text,
+                "langinfo:yes:acmelang:acmelang:acmelang:plaintext"
+            );
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+
+    // A language contributed without explicit activationEvents gets implicit
+    // `onLanguage:<id>` activation when a document with that language opens.
+    let doc_path = workspace.join("doc.acme2");
+    assert!(h.host.did_open(&doc_path, "acmelangtwo", "hi\n", 1));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "activated:acme2")
+    })
+    .expect("implicit onLanguage should activate the language extension");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "acme2-opened:acmelangtwo")
+    })
+    .expect("onDidOpenTextDocument should see the contributed language id");
+
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let _ = fs::remove_dir_all(&root);
+}

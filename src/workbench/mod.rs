@@ -192,16 +192,10 @@ pub struct OpenDoc {
 /// True when every pending edit is an in-line text change that cannot alter
 /// brace/comment/string fold structure (so cached fold ranges stay valid).
 fn fold_edit_preserves_ranges(lang: Language, changes: &[DocumentChange]) -> bool {
-    use crate::model::syntax::Language::*;
-    let brace_folds = matches!(
-        lang,
-        Rust | C | Cpp | JavaScript | TypeScript | Go | Java | Json | Html | Css | Php
-            | CSharp | Swift
-    );
-    if !brace_folds {
+    if !lang.brace_folds() {
         // Python/YAML indentation folds depend on leading whitespace; other
         // languages have no fold ranges at all.
-        return !matches!(lang, Python | Yaml);
+        return !lang.indent_folds();
     }
     if changes.is_empty() {
         return false;

@@ -13,6 +13,7 @@ pub mod session;
 pub mod settings;
 pub mod syntax;
 pub mod terminal;
+pub mod textmate;
 pub mod theme;
 pub mod viewmap;
 pub mod workspace;

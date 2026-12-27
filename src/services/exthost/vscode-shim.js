@@ -46,6 +46,12 @@ function standaloneBridge() {
     getWorkspaceRoot() {
       return null;
     },
+    languageIdForPath() {
+      return undefined;
+    },
+    getContributedLanguageIds() {
+      return [];
+    },
     setContext() {
       return false;
     },
@@ -2123,6 +2129,10 @@ const LANGUAGE_BY_EXT = {
 };
 
 function languageIdForPath(path) {
+  if (typeof bridge.languageIdForPath === 'function') {
+    const contributed = bridge.languageIdForPath(path);
+    if (typeof contributed === 'string' && contributed) return contributed;
+  }
   const ext = nodePath.extname(String(path || '')).slice(1).toLowerCase();
   return LANGUAGE_BY_EXT[ext] || 'plaintext';
 }
@@ -3198,7 +3208,15 @@ const languages = {
     return 0;
   },
   getLanguages() {
-    return Promise.resolve(Array.from(new Set(Object.values(LANGUAGE_BY_EXT))));
+    const ids = new Set(Object.values(LANGUAGE_BY_EXT));
+    const contributed =
+      typeof bridge.getContributedLanguageIds === 'function'
+        ? bridge.getContributedLanguageIds()
+        : [];
+    for (const id of contributed || []) {
+      if (typeof id === 'string' && id) ids.add(id);
+    }
+    return Promise.resolve(Array.from(ids));
   },
   onDidChangeDiagnostics: onDidChangeDiagnosticsEmitter.event,
 };

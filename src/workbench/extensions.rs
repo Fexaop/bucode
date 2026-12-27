@@ -10,6 +10,7 @@ use blenderui::prelude::*;
 use crate::model::debug::normalize_debug_path;
 use crate::model::document::{Position, char_col_from_utf16};
 use crate::model::launch::parse_launch_json;
+use crate::model::syntax::{GrammarSpec, Language, LanguageSpec};
 use crate::services::exthost::{
     ActiveEditorSnapshot, ExtDebugBreakpoint, ExtDebugSession, ExtEdit, ExtHostEvent,
     ExtHostEventCallback, ExtHostMessage, ExtPosition, ExtTextChange, ExtensionHost,
@@ -49,6 +50,56 @@ fn extension_letter_icon(display_name: &str, id: &str) -> Div {
 }
 
 impl Workbench {
+    /// Push enabled extensions' language/grammar contributions into the
+    /// global language registry and reclassify already-open documents.
+    fn register_extension_languages(&mut self) {
+        let mut languages: Vec<LanguageSpec> = Vec::new();
+        let mut grammars: Vec<GrammarSpec> = Vec::new();
+        for ext in self.extensions.iter().filter(|ext| ext.enabled) {
+            for lang in &ext.languages {
+                languages.push(LanguageSpec {
+                    id: lang.id.clone(),
+                    aliases: lang.aliases.clone(),
+                    extensions: lang.extensions.clone(),
+                    filenames: lang.filenames.clone(),
+                    filename_patterns: lang.filename_patterns.clone(),
+                    configuration: lang.configuration.clone(),
+                });
+            }
+            for grammar in &ext.grammars {
+                grammars.push(GrammarSpec {
+                    language: grammar.language.clone(),
+                    scope_name: grammar.scope_name.clone(),
+                    path: grammar.path.clone(),
+                });
+            }
+        }
+        crate::model::syntax::register_extension_languages(&languages, &grammars);
+        for idx in 0..self.docs.len() {
+            let Some(path) = self.docs[idx].doc.path.clone() else {
+                continue;
+            };
+            let old = self.docs[idx].doc.language;
+            let new = Language::from_path(&path);
+            if old != new {
+                self.lsp_did_close(&path, old);
+                self.docs[idx].doc.set_language(new);
+                self.docs[idx].minimap = None;
+                self.docs[idx].fold_ranges.clear();
+                self.docs[idx].folds.clear();
+                self.docs[idx].fold_ranges_version = None;
+                self.lsp_did_open(idx);
+            } else {
+                // Same language id, but an extension may have contributed a
+                // grammar override for a built-in language; re-selecting the
+                // language picks up the lazily loaded grammar and drops stale
+                // token state.
+                self.docs[idx].doc.set_language(new);
+                self.docs[idx].minimap = None;
+            }
+        }
+    }
+
     pub(super) fn reset_exthost_for_workspace(&mut self) {
         if let Some(host) = &self.exthost {
             host.shutdown();
@@ -275,6 +326,7 @@ impl Workbench {
                     self.extensions.len(),
                     self.ext_commands.len()
                 ));
+                self.register_extension_languages();
                 self.ext_sidebar_container.clear();
                 self.refresh_extension_views(true);
                 self.ext_open_docs.clear();
