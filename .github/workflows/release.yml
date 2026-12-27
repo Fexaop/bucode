@@ -100,6 +100,47 @@ jobs:
           cp -R assets "$stage/assets"
           cp README.md LICENSE THIRD_PARTY_NOTICES.md "$stage/"
           tar -C dist -czf "dist/${name}.tar.gz" "$name"
+      - name: Package Linux AppImage
+        if: runner.os == 'Linux'
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          PLATFORM: ${{ matrix.platform }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="bucode-${RELEASE_TAG}-${PLATFORM}"
+          mkdir -p dist
+          cat > bucode.desktop <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=bucode
+          Comment=A native Rust code editor
+          Exec=bucode %F
+          Icon=bucode
+          Terminal=false
+          Categories=Development;IDE;
+          MimeType=text/plain;
+          EOF
+          curl -fsSL -o linuxdeploy.AppImage \
+            https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
+          chmod +x linuxdeploy.AppImage
+          APPIMAGE_EXTRACT_AND_RUN=1 ./linuxdeploy.AppImage \
+            --appdir AppDir \
+            --executable target/release/bucode \
+            --desktop-file bucode.desktop \
+            --icon-file assets/icons/logo.svg
+          cp -R assets AppDir/usr/bin/assets
+          cat > AppDir/AppRun <<'EOF'
+          #!/bin/sh
+          APPDIR="$(dirname "$(readlink -f "$0")")"
+          cd "$APPDIR/usr/bin"
+          exec "$APPDIR/usr/bin/bucode" "$@"
+          EOF
+          chmod +x AppDir/AppRun
+          APPIMAGE_EXTRACT_AND_RUN=1 ./linuxdeploy.AppImage \
+            --appdir AppDir \
+            --output appimage
+          mv bucode-x86_64.AppImage "dist/${name}.AppImage"
       - name: Package Windows release
         if: runner.os == 'Windows'
         env:
@@ -117,7 +158,9 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: bucode-${{ matrix.platform }}
-          path: dist/bucode-${{ needs.prepare.outputs.tag }}-${{ matrix.platform }}.${{ matrix.archive }}
+          path: |
+            dist/bucode-${{ needs.prepare.outputs.tag }}-${{ matrix.platform }}.${{ matrix.archive }}
+            dist/bucode-${{ needs.prepare.outputs.tag }}-${{ matrix.platform }}.AppImage
           if-no-files-found: error
           retention-days: 7
 
