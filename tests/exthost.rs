@@ -2609,3 +2609,129 @@ exports.activate = function (context) {
     let _ = fs::remove_dir_all(&root);
 }
 
+#[test]
+fn contributed_keybindings_and_set_context_work() {
+    let root = temp_root("keybindings-context");
+    let extensions_dir = root.join("extensions");
+    fs::create_dir_all(&extensions_dir).unwrap();
+
+    let manifest = json!({
+        "name": "kb-ext",
+        "publisher": "acme",
+        "version": "0.1.0",
+        "main": "index.js",
+        "activationEvents": ["onStartupFinished"],
+        "contributes": {
+            "commands": [
+                { "command": "sample.setFlag", "title": "Set Flag" }
+            ],
+            "keybindings": [
+                {
+                    "key": "ctrl+alt+k",
+                    "command": "sample.setFlag",
+                    "when": "sample.flag && editorTextFocus",
+                    "mac": "cmd+alt+k",
+                    "linux": "ctrl+alt+l",
+                    "win": "ctrl+alt+w"
+                },
+                {
+                    "key": "ctrl+alt+x",
+                    "command": "sample.flagOn"
+                }
+            ]
+        }
+    });
+    let source = r#"
+const vscode = require('vscode');
+exports.activate = async function () {
+  await vscode.commands.executeCommand('setContext', 'sample.ready', true);
+  vscode.commands.registerCommand('sample.setFlag', async (value) => {
+    await vscode.commands.executeCommand('setContext', 'sample.flag', value);
+    return 'ok';
+  });
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "kb-ext",
+        &manifest,
+        "index.js",
+        source,
+    );
+
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    let (extensions, _commands) = h.wait_ready(timeout);
+    let kbs = &extensions[0].keybindings;
+    assert_eq!(kbs.len(), 2);
+    assert_eq!(kbs[0].key, "ctrl+alt+k");
+    assert_eq!(kbs[0].command, "sample.setFlag");
+    assert_eq!(kbs[0].when.as_deref(), Some("sample.flag && editorTextFocus"));
+    assert_eq!(kbs[0].mac.as_deref(), Some("cmd+alt+k"));
+    assert_eq!(kbs[0].linux.as_deref(), Some("ctrl+alt+l"));
+    assert_eq!(kbs[0].win.as_deref(), Some("ctrl+alt+w"));
+    assert_eq!(kbs[1].when, None);
+
+    let ready = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::ContextKey { key, .. } if key == "sample.ready")
+        })
+        .expect("activation setContext event");
+    match ready {
+        ExtHostEvent::ContextKey { key, value } => {
+            assert_eq!(key, "sample.ready");
+            assert_eq!(value, json!(true));
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+
+    assert!(h.host.execute_command_with_args(
+        "sample.setFlag",
+        vec![json!(true)],
+        61
+    ));
+    let flag = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::ContextKey { key, .. } if key == "sample.flag")
+        })
+        .expect("setFlag setContext event");
+    match flag {
+        ExtHostEvent::ContextKey { key, value } => {
+            assert_eq!(key, "sample.flag");
+            assert_eq!(value, json!(true));
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    let result = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::CommandResult { request_id: 61, .. })
+        })
+        .expect("command result");
+    match result {
+        ExtHostEvent::CommandResult { ok, error, .. } => assert!(ok, "error: {error:?}"),
+        other => unreachable!("unexpected: {other:?}"),
+    }
+
+    // Clearing the context key emits the new false value.
+    assert!(h.host.execute_command_with_args(
+        "sample.setFlag",
+        vec![json!(false)],
+        62
+    ));
+    let cleared = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::ContextKey { key, value } if key == "sample.flag" && *value == json!(false))
+        })
+        .expect("cleared context key event");
+    match cleared {
+        ExtHostEvent::ContextKey { value, .. } => assert_eq!(value, json!(false)),
+        other => unreachable!("unexpected: {other:?}"),
+    }
+
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+

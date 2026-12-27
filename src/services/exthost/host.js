@@ -79,6 +79,7 @@ const state = {
   configDefaults: {}, // full setting key -> contributed default
   configMeta: {}, // full setting key -> contributed schema/metadata
   languageConfigDefaults: {}, // languageId -> { full key -> default }
+  contextKeys: {}, // dynamically set context keys (setContext command)
   disabledExtensions: new Set(),
   documents: new Map(), // key -> { path, languageId, version, text }
   activeKey: null,
@@ -970,6 +971,13 @@ const bridge = {
   getWorkspaceRoot() {
     return state.workspaceRoot;
   },
+  setContext(key, value) {
+    const name = String(key === undefined || key === null ? '' : key);
+    if (!name) return false;
+    state.contextKeys[name] = value;
+    send({ type: 'contextKey', key: name, value });
+    return true;
+  },
   getActiveSnapshot,
   getDocument: getDocumentSnapshot,
   getDocuments() {
@@ -1538,6 +1546,24 @@ function discoverExtensions() {
           }
         }
       }
+      const keybindings = [];
+      if (enabled && manifest.contributes && typeof manifest.contributes === 'object') {
+        const rawKeybindings = Array.isArray(manifest.contributes.keybindings)
+          ? manifest.contributes.keybindings
+          : [];
+        for (const item of rawKeybindings) {
+          if (!item || typeof item !== 'object') continue;
+          if (typeof item.command !== 'string' || !item.command.trim()) continue;
+          const binding = { command: item.command.trim(), extension: id };
+          for (const field of ['key', 'when', 'mac', 'linux', 'win']) {
+            if (typeof item[field] === 'string' && item[field].trim()) {
+              binding[field] = item[field].trim();
+            }
+          }
+          if (!binding.key && !binding.mac && !binding.linux && !binding.win) continue;
+          keybindings.push(binding);
+        }
+      }
       state.extensions.push({
         id,
         name,
@@ -1558,6 +1584,7 @@ function discoverExtensions() {
         iconThemes,
         viewContainers,
         views,
+        keybindings,
         enabled,
         disabled: !enabled,
         activated: false,
@@ -1949,6 +1976,7 @@ function handleInit(msg) {
     iconThemes: ext.iconThemes,
     viewContainers: ext.viewContainers,
     views: ext.views,
+    keybindings: ext.keybindings,
     enabled: ext.enabled,
   }));
   const commands = [];

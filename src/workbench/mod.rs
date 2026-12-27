@@ -674,6 +674,8 @@ pub struct Workbench {
     pub ext_views: Vec<ViewContribution>,
     pub ext_view_containers: Vec<ViewContainerContribution>,
     pub ext_sidebar_container: String,
+    /// Dynamic context keys set by extensions through `setContext`.
+    pub ext_context_keys: HashMap<String, Value>,
     pub ext_progress: BTreeMap<i64, ExtProgressState>,
     pub ext_notifications: Vec<ExtNotification>,
     pub ext_tree: BTreeMap<String, ExtTreeViewState>,
@@ -807,6 +809,7 @@ impl Workbench {
             ext_views: Vec::new(),
             ext_view_containers: Vec::new(),
             ext_sidebar_container: String::new(),
+            ext_context_keys: HashMap::new(),
             ext_progress: BTreeMap::new(),
             ext_notifications: Vec::new(),
             ext_tree: BTreeMap::new(),
@@ -1700,7 +1703,11 @@ impl Workbench {
                 ));
             }
             _ => {
-                self.status_message = Some(format!("Unknown command: {id}"));
+                if self.exthost_ready && self.exthost.is_some() {
+                    self.run_extension_command(id, cx);
+                } else {
+                    self.status_message = Some(format!("Unknown command: {id}"));
+                }
             }
         }
         cx.notify();
@@ -2252,15 +2259,122 @@ impl Workbench {
     // ---- settings / keymap -------------------------------------------------
 
     pub fn key_context(&self) -> KeyContext {
+        let focus = self.focus;
+        let active = self.active_doc();
+        let (has_selection, language, path) = match active {
+            Some(open) => (
+                open.doc.selected_range().is_some(),
+                open.doc
+                    .language
+                    .lsp_id()
+                    .unwrap_or("plaintext")
+                    .to_string(),
+                open.doc.path.clone(),
+            ),
+            None => (false, "plaintext".to_string(), None),
+        };
+        let (scheme, filename, extname, dirname, path_str) = match path {
+            Some(path) => {
+                let filename = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let extname = path
+                    .extension()
+                    .map(|e| format!(".{}", e.to_string_lossy()))
+                    .unwrap_or_default();
+                let dirname = path
+                    .parent()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                (
+                    "file".to_string(),
+                    filename,
+                    extname,
+                    dirname,
+                    path.display().to_string(),
+                )
+            }
+            None => {
+                let name = self
+                    .active
+                    .and_then(|i| self.docs.get(i))
+                    .and_then(|open| open.untitled.clone())
+                    .unwrap_or_else(|| "Untitled".to_string());
+                (
+                    "untitled".to_string(),
+                    name,
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                )
+            }
+        };
+        let input_focus = matches!(
+            focus,
+            FocusArea::Input
+                | FocusArea::Find
+                | FocusArea::Search
+                | FocusArea::ExtensionsSearch
+                | FocusArea::ScmInput
+        );
         KeyContext {
-            editor_text_focus: self.focus == FocusArea::Editor,
-            find_input_focus: self.focus == FocusArea::Find,
-            search_focus: self.focus == FocusArea::Search,
-            explorer_focus: self.focus == FocusArea::Explorer,
-            palette_focus: self.focus == FocusArea::Palette,
-            terminal_focus: self.focus == FocusArea::Terminal,
-            ..Default::default()
+            editor_text_focus: focus == FocusArea::Editor,
+            editor_focus: matches!(focus, FocusArea::Editor | FocusArea::Find),
+            find_input_focus: focus == FocusArea::Find,
+            find_widget_visible: self.find.open,
+            search_focus: focus == FocusArea::Search,
+            explorer_focus: focus == FocusArea::Explorer,
+            sidebar_focus: matches!(
+                focus,
+                FocusArea::Explorer
+                    | FocusArea::Search
+                    | FocusArea::ExtensionsSearch
+                    | FocusArea::ScmInput
+            ),
+            palette_focus: focus == FocusArea::Palette,
+            terminal_focus: focus == FocusArea::Terminal,
+            panel_focus: matches!(focus, FocusArea::Terminal | FocusArea::DebugConsole),
+            input_focus,
+            text_input_focus: input_focus
+                || matches!(focus, FocusArea::Editor | FocusArea::Palette),
+            has_selection,
+            readonly: false,
+            resource_language: language,
+            resource_scheme: scheme,
+            resource_filename: filename,
+            resource_extname: extname,
+            resource_dirname: dirname,
+            resource_path: path_str,
+            extra: self.ext_context_keys.clone(),
         }
+    }
+
+    /// Rebuild the keymap from defaults, enabled extension contributions and
+    /// the user's keybindings.json (in increasing priority order).
+    pub(super) fn rebuild_keymap(&mut self) -> Vec<String> {
+        let mut keymap = Keymap::with_defaults();
+        let bindings: Vec<crate::model::keymap::ExtensionKeybinding> = self
+            .extensions
+            .iter()
+            .filter(|ext| ext.enabled)
+            .flat_map(|ext| {
+                ext.keybindings.iter().map(|binding| {
+                    crate::model::keymap::ExtensionKeybinding {
+                        key: binding.key.clone(),
+                        command: binding.command.clone(),
+                        when: binding.when.clone(),
+                        mac: binding.mac.clone(),
+                        linux: binding.linux.clone(),
+                        win: binding.win.clone(),
+                    }
+                })
+            })
+            .collect();
+        let mut warnings = keymap.load_extension_bindings(&bindings);
+        warnings.extend(keymap.load_user(&user_keybindings_path(&self.config_dir)));
+        self.keymap = keymap;
+        warnings
     }
 
     /// Reload settings and keybindings from disk.
@@ -2268,11 +2382,9 @@ impl Workbench {
         self.lsp_shutdown_all();
         let (settings, mut warnings) =
             Settings::load(&self.config_dir, self.workspace.root.as_deref());
-        let mut keymap = Keymap::with_defaults();
-        let user_keys = user_keybindings_path(&self.config_dir);
-        warnings.extend(keymap.load_user(&user_keys));
         self.settings = settings;
-        self.keymap = keymap;
+        let key_warnings = self.rebuild_keymap();
+        warnings.extend(key_warnings);
         self.apply_theme_state();
         if self.workspace.set_excludes(&self.settings.files_exclude) {
             self.workspace.reload();

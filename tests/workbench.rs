@@ -5387,3 +5387,167 @@ exports.activate = function () {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+#[test]
+fn extension_keybindings_and_context_keys_work() {
+    let dir = temp_dir("ext-keybindings");
+    let file = dir.join("sample.txt");
+    std::fs::write(&file, "hello\n").unwrap();
+    let cfg = temp_config("ext-keybindings");
+    let ext_dir = cfg.join("extensions").join("kb-ext");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("package.json"),
+        r#"{
+            "name": "kb-ext",
+            "displayName": "Keybinding Extension",
+            "version": "0.1.0",
+            "main": "./extension.js",
+            "contributes": {
+                "commands": [
+                    { "command": "sample.enable", "title": "Enable Keybinding" },
+                    { "command": "sample.disable", "title": "Disable Keybinding" },
+                    { "command": "sample.onKey", "title": "Key Fired" }
+                ],
+                "keybindings": [
+                    {
+                        "key": "ctrl+shift+j",
+                        "command": "sample.onKey",
+                        "when": "sample.flag && editorTextFocus"
+                    }
+                ]
+            }
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("extension.js"),
+        r#"
+const vscode = require('vscode');
+exports.activate = function (context) {
+  context.subscriptions.push(vscode.commands.registerCommand('sample.enable', async () => {
+    await vscode.commands.executeCommand('setContext', 'sample.flag', true);
+    vscode.window.showInformationMessage('enabled-kb');
+  }));
+  context.subscriptions.push(vscode.commands.registerCommand('sample.disable', async () => {
+    await vscode.commands.executeCommand('setContext', 'sample.flag', false);
+    vscode.window.showInformationMessage('disabled-kb');
+  }));
+  context.subscriptions.push(vscode.commands.registerCommand('sample.onKey', () => {
+    vscode.window.showInformationMessage('key-fired');
+  }));
+};
+"#,
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        let ready = pump_until(cx, w, &h, timeout, |wb| {
+            wb.exthost_ready
+                && wb
+                    .ext_commands
+                    .iter()
+                    .any(|c| c.command == "sample.onKey")
+        });
+        assert!(
+            ready,
+            "extension host did not become ready; status: {:?}",
+            wb(&h, cx).status_message
+        );
+        assert!(
+            wb(&h, cx).keymap.bindings().iter().any(|b| {
+                b.command == "sample.onKey"
+                    && b.when.as_deref() == Some("sample.flag && editorTextFocus")
+            }),
+            "contributed keybinding was not loaded into the keymap"
+        );
+
+        // Before the extension sets its context key the binding stays inactive.
+        cx.simulate_key_with(w, "", "j", true, true);
+        cx.draw(w);
+        for _ in 0..12 {
+            cx.run_pending();
+            cx.draw(w);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            !wb(&h, cx)
+                .lsp_output
+                .iter()
+                .any(|line| line.contains("key-fired")),
+            "keybinding fired before its when clause matched"
+        );
+
+        // Running the extension command sets the context key.
+        trigger_palette_command(cx, w, "enable keybinding");
+        let enabled = pump_until(cx, w, &h, timeout, |wb| {
+            wb.ext_context_keys
+                .get("sample.flag")
+                .is_some_and(|value| value == &serde_json::Value::Bool(true))
+                && wb
+                    .lsp_output
+                    .iter()
+                    .any(|line| line.contains("enabled-kb"))
+        });
+        assert!(
+            enabled,
+            "setContext did not reach the workbench: keys={:?} output={:?} status={:?}",
+            wb(&h, cx).ext_context_keys,
+            wb(&h, cx).lsp_output,
+            wb(&h, cx).status_message
+        );
+
+        // Now the keybinding runs the extension command.
+        cx.simulate_key_with(w, "", "j", true, true);
+        cx.draw(w);
+        let fired = pump_until(cx, w, &h, timeout, |wb| {
+            wb.lsp_output
+                .iter()
+                .any(|line| line.contains("key-fired"))
+        });
+        assert!(
+            fired,
+            "contributed keybinding did not invoke extension command: output={:?} status={:?}",
+            wb(&h, cx).lsp_output,
+            wb(&h, cx).status_message
+        );
+
+        // Clearing the context key disables the binding again.
+        trigger_palette_command(cx, w, "disable keybinding");
+        let disabled = pump_until(cx, w, &h, timeout, |wb| {
+            wb.ext_context_keys
+                .get("sample.flag")
+                .is_some_and(|value| value == &serde_json::Value::Bool(false))
+                && wb
+                    .lsp_output
+                    .iter()
+                    .any(|line| line.contains("disabled-kb"))
+        });
+        assert!(disabled, "setContext(false) was not applied");
+        let fired_count = wb(&h, cx)
+            .lsp_output
+            .iter()
+            .filter(|line| line.contains("key-fired"))
+            .count();
+        cx.simulate_key_with(w, "", "j", true, true);
+        cx.draw(w);
+        for _ in 0..12 {
+            cx.run_pending();
+            cx.draw(w);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            fired_count,
+            wb(&h, cx)
+                .lsp_output
+                .iter()
+                .filter(|line| line.contains("key-fired"))
+                .count(),
+            "keybinding fired after its when clause became false"
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}

@@ -46,6 +46,9 @@ function standaloneBridge() {
     getWorkspaceRoot() {
       return null;
     },
+    setContext() {
+      return false;
+    },
     getActiveSnapshot() {
       return null;
     },
@@ -2252,8 +2255,19 @@ const commands = {
       if (target && bridge.showDocument) bridge.showDocument(target);
       return Promise.resolve();
     }
+    if (id === 'setContext') {
+      const key = args[0];
+      const value = args[1];
+      if (typeof key === 'string' && key) {
+        if (typeof bridge.setContext === 'function') {
+          bridge.setContext(key, value);
+        } else if (typeof bridge.send === 'function') {
+          bridge.send({ type: 'contextKey', key, value });
+        }
+      }
+      return Promise.resolve(undefined);
+    }
     if (
-      id === 'setContext' ||
       id.startsWith('workbench.action.') ||
       id.startsWith('vscode.') ||
       id.startsWith('editor.action.')

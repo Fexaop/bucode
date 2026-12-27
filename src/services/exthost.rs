@@ -172,6 +172,9 @@ pub struct ExtensionInfo {
     /// `contributes.views` entries (tree/webview views in any container).
     #[serde(default)]
     pub views: Vec<ViewContribution>,
+    /// `contributes.keybindings` entries.
+    #[serde(default)]
+    pub keybindings: Vec<KeybindingContribution>,
     /// Whether the extension is enabled (false when disabled globally or in
     /// this workspace). Disabled extensions are listed but never activated.
     #[serde(default = "default_enabled")]
@@ -265,6 +268,26 @@ pub struct CommandContribution {
     pub title: String,
     #[serde(default)]
     pub category: Option<String>,
+    #[serde(default)]
+    pub extension: Option<String>,
+}
+
+/// One keybinding declared in an extension's `contributes.keybindings`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeybindingContribution {
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub command: String,
+    #[serde(default)]
+    pub when: Option<String>,
+    #[serde(default)]
+    pub mac: Option<String>,
+    #[serde(default)]
+    pub linux: Option<String>,
+    #[serde(default)]
+    pub win: Option<String>,
     #[serde(default)]
     pub extension: Option<String>,
 }
@@ -689,6 +712,8 @@ pub enum ExtHostEvent {
         value: Value,
         target: Option<u8>,
     },
+    /// `vscode.commands.executeCommand('setContext', key, value)`.
+    ContextKey { key: String, value: Value },
     /// The extension asked to open a document (`vscode.open`, `vscode.openWith`).
     OpenDocument { path: PathBuf },
     /// `vscode.debug.startDebugging(folder, nameOrConfiguration)`.
@@ -1539,6 +1564,14 @@ struct RawDiagnostics {
 }
 
 #[derive(Deserialize)]
+struct RawContextKey {
+    #[serde(default)]
+    key: String,
+    #[serde(default)]
+    value: Value,
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawSettingUpdate {
     #[serde(default)]
@@ -1974,6 +2007,14 @@ fn parse_event(value: Value) -> Result<Option<ExtHostEvent>, String> {
                 .map_err(|e| format!("bad webviewDispose event: {e}"))?;
             ExtHostEvent::WebviewDispose {
                 panel_id: raw.panel_id,
+            }
+        }
+        "contextKey" => {
+            let raw: RawContextKey = serde_json::from_value(value)
+                .map_err(|e| format!("bad contextKey event: {e}"))?;
+            ExtHostEvent::ContextKey {
+                key: raw.key,
+                value: raw.value,
             }
         }
         "languageResponse" => {

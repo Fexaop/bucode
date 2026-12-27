@@ -13,7 +13,7 @@ use crate::model::launch::parse_launch_json;
 use crate::services::exthost::{
     ActiveEditorSnapshot, ExtDebugBreakpoint, ExtDebugSession, ExtEdit, ExtHostEvent,
     ExtHostEventCallback, ExtHostMessage, ExtPosition, ExtTextChange, ExtensionHost,
-    ExtensionHostOptions, ExtTreeItem, ViewContribution,
+    ExtensionHostOptions, ExtTreeItem, ViewContainerContribution, ViewContribution,
 };
 use crate::services::lsp::Diagnostic;
 use crate::services::{marketplace, vsix};
@@ -62,6 +62,7 @@ impl Workbench {
         self.ext_views.clear();
         self.ext_view_containers.clear();
         self.ext_sidebar_container.clear();
+        self.ext_context_keys.clear();
         self.ext_tree.clear();
         self.ext_webviews.clear();
         self.ext_progress.clear();
@@ -79,6 +80,7 @@ impl Workbench {
         self.extension_icon_themes.clear();
         self.preview_color_theme = None;
         self.preview_icon_theme = None;
+        let _ = self.rebuild_keymap();
         self.extension_state =
             crate::model::extension_state::ExtensionState::load(
                 &self.config_dir,
@@ -107,6 +109,7 @@ impl Workbench {
         self.ext_views.clear();
         self.ext_view_containers.clear();
         self.ext_sidebar_container.clear();
+        self.ext_context_keys.clear();
         self.ext_tree.clear();
         self.ext_webviews.clear();
         self.ext_progress.clear();
@@ -123,6 +126,7 @@ impl Workbench {
         self.extension_color_themes.clear();
         self.extension_icon_themes.clear();
         self.apply_theme_state();
+        let _ = self.rebuild_keymap();
 
         let mut candidates = vec![
             self.config_dir.join("extensions"),
@@ -172,58 +176,68 @@ impl Workbench {
         }
     }
 
-    /// Evaluate a VS Code-style `when` clause with the default context.
-    /// Context keys set by extensions are not yet tracked; unknown keys are
-    /// false, matching views hidden until their extension activates.
-    fn extension_when_matches(when: Option<&str>) -> bool {
-        let Some(when) = when.map(str::trim).filter(|w| !w.is_empty()) else {
-            return true;
+    /// Rebuild the contributed tree/webview view lists from the current key
+    /// context (including extension `setContext` keys) and container filters.
+    fn refresh_extension_views(&mut self, reset_tree: bool) {
+        let ctx = self.key_context();
+        let when_ok = |when: &Option<String>| {
+            when.as_deref()
+                .map(str::trim)
+                .filter(|when| !when.is_empty())
+                .map(|when| ctx.eval(when))
+                .unwrap_or(true)
         };
-        fn eval_clause(raw: &str) -> bool {
-            let clause = raw.trim().trim_matches(|c| c == '(' || c == ')').trim();
-            if clause.is_empty() {
-                return true;
-            }
-            if clause == "true" {
-                return true;
-            }
-            if clause == "false" {
-                return false;
-            }
-            if let Some(rest) = clause.strip_prefix('!') {
-                return !eval_clause(rest);
-            }
-            for op in ["==", "!="] {
-                if let Some(pos) = clause.find(op) {
-                    let key = clause[..pos].trim();
-                    let value = clause[pos + op.len()..]
-                        .trim()
-                        .trim_matches(|c| c == '\'' || c == '"');
-                    let actual = match key {
-                        "true" => "true",
-                        "false" => "false",
-                        _ => "",
-                    };
-                    return if op == "==" {
-                        actual == value
-                    } else {
-                        actual != value
-                    };
-                }
-            }
-            // Any unknown context key defaults to false.
-            false
-        }
-        fn eval_and(part: &str) -> bool {
-            part.split("&&").all(|clause| {
-                let clause = clause.trim();
-                if let Some(pos) = clause.find("||") {
-                    let _ = pos;
-                }
-                eval_clause(clause)
+        let views: Vec<ViewContribution> = self
+            .extensions
+            .iter()
+            .filter(|ext| ext.enabled)
+            .flat_map(|ext| ext.views.iter().cloned())
+            .filter(|view| view.kind == "tree" && when_ok(&view.when))
+            .collect();
+        self.ext_views = views;
+        let containers: Vec<ViewContainerContribution> = self
+            .extensions
+            .iter()
+            .filter(|ext| ext.enabled)
+            .flat_map(|ext| ext.view_containers.iter().cloned())
+            .filter(|container| {
+                when_ok(&container.when)
+                    && self
+                        .ext_views
+                        .iter()
+                        .any(|view| view.container == container.id)
             })
+            .collect();
+        self.ext_view_containers = containers;
+        if reset_tree {
+            self.ext_tree.clear();
         }
-        when.split("||").any(|part| eval_and(part))
+        let ids: std::collections::HashSet<String> = self
+            .ext_views
+            .iter()
+            .map(|view| view.id.clone())
+            .collect();
+        self.ext_tree.retain(|id, _| ids.contains(id));
+        for view in &self.ext_views {
+            self.ext_tree
+                .entry(view.id.clone())
+                .or_insert_with(|| super::ExtTreeViewState {
+                    view_id: view.id.clone(),
+                    ..Default::default()
+                });
+        }
+        if self.ext_sidebar_container.is_empty()
+            || !self
+                .ext_view_containers
+                .iter()
+                .any(|container| container.id == self.ext_sidebar_container)
+        {
+            self.ext_sidebar_container = self
+                .ext_view_containers
+                .first()
+                .map(|container| container.id.clone())
+                .unwrap_or_default();
+        }
     }
 
     pub(super) fn on_exthost_event(&mut self, event: ExtHostEvent, cx: &mut Context<Self>) {
@@ -233,6 +247,11 @@ impl Workbench {
                 commands,
             } => {
                 self.extensions = extensions;
+                self.ext_context_keys.clear();
+                let key_warnings = self.rebuild_keymap();
+                if !key_warnings.is_empty() {
+                    self.push_output(format!("Keybindings: {}", key_warnings.join("; ")));
+                }
                 self.ext_commands = commands
                     .into_iter()
                     .filter(|cmd| {
@@ -254,44 +273,8 @@ impl Workbench {
                     self.extensions.len(),
                     self.ext_commands.len()
                 ));
-                self.ext_views = self
-                    .extensions
-                    .iter()
-                    .filter(|ext| ext.enabled)
-                    .flat_map(|ext| ext.views.iter().cloned())
-                    .filter(|view| {
-                        view.kind == "tree"
-                            && Self::extension_when_matches(view.when.as_deref())
-                    })
-                    .collect();
-                self.ext_view_containers = self
-                    .extensions
-                    .iter()
-                    .filter(|ext| ext.enabled)
-                    .flat_map(|ext| ext.view_containers.iter().cloned())
-                    .filter(|container| {
-                        Self::extension_when_matches(container.when.as_deref())
-                            && self
-                                .ext_views
-                                .iter()
-                                .any(|view| view.container == container.id)
-                    })
-                    .collect();
-                self.ext_tree.clear();
-                for view in &self.ext_views {
-                    self.ext_tree.insert(
-                        view.id.clone(),
-                        super::ExtTreeViewState {
-                            view_id: view.id.clone(),
-                            ..Default::default()
-                        },
-                    );
-                }
-                if self.ext_sidebar_container.is_empty() {
-                    if let Some(container) = self.ext_view_containers.first() {
-                        self.ext_sidebar_container = container.id.clone();
-                    }
-                }
+                self.ext_sidebar_container.clear();
+                self.refresh_extension_views(true);
                 self.ext_open_docs.clear();
                 self.ext_active = None;
                 self.load_extension_themes();
@@ -602,6 +585,12 @@ impl Workbench {
                     host.ack_setting_update(request_id, failure.is_none(), failure);
                 }
             }
+            ExtHostEvent::ContextKey { key, value } => {
+                if !key.is_empty() {
+                    self.ext_context_keys.insert(key, value);
+                    self.refresh_extension_views(false);
+                }
+            }
             ExtHostEvent::TreeProvider { view_id } => {
                 let state = self.ext_tree.entry(view_id.clone()).or_insert_with(|| {
                     super::ExtTreeViewState {
@@ -821,6 +810,7 @@ impl Workbench {
                 self.ext_views.clear();
                 self.ext_view_containers.clear();
                 self.ext_sidebar_container.clear();
+                self.ext_context_keys.clear();
                 self.ext_tree.clear();
                 self.ext_webviews.clear();
                 self.ext_progress.clear();
@@ -837,6 +827,7 @@ impl Workbench {
                 self.extension_color_themes.clear();
                 self.extension_icon_themes.clear();
                 self.apply_theme_state();
+                let _ = self.rebuild_keymap();
                 self.push_output(format!("extension host exited ({code:?})"));
             }
         }
