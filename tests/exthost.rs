@@ -2117,3 +2117,216 @@ exports.activate = function (context) {
     assert_eq!(h.shutdown_and_wait(timeout), Some(0));
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn activation_events_implicit_language_workspace_and_debug() {
+    let root = temp_root("activation-events");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(workspace.join("sub")).unwrap();
+    fs::write(workspace.join("marker.trigger"), "x").unwrap();
+
+    // No explicit activationEvents: implicit onCommand/onLanguage/onView from
+    // contributions must activate this extension.
+    write_extension(
+        &extensions_dir,
+        "implicit",
+        &json!({
+            "name": "implicit-ext",
+            "publisher": "acme",
+            "version": "1.0.0",
+            "main": "index.js",
+            "contributes": {
+                "commands": [{ "command": "implicit.run", "title": "Run" }],
+                "languages": [{ "id": "langtest", "extensions": [".langtest"] }],
+                "views": { "explorer": [{ "id": "implicit.view", "name": "Implicit View" }] }
+            }
+        }),
+        "index.js",
+        r#"
+const vscode = require('vscode');
+exports.activate = function (context) {
+  vscode.window.showInformationMessage('activated:implicit');
+  context.subscriptions.push(vscode.workspace.onDidOpenTextDocument((doc) => {
+    vscode.window.showInformationMessage('opened:' + doc.languageId);
+  }));
+  context.subscriptions.push(vscode.commands.registerCommand('implicit.run', () => 'implicit-ok'));
+  context.subscriptions.push(vscode.languages.registerHoverProvider('langtest', {
+    provideHover() { return new vscode.Hover('implicit-hover'); }
+  }));
+  context.subscriptions.push(vscode.window.registerTreeDataProvider('implicit.view', {
+    getTreeItem: (item) => item,
+    getChildren: () => [new vscode.TreeItem('Implicit Leaf')]
+  }));
+};
+"#,
+    );
+
+    write_extension(
+        &extensions_dir,
+        "workspace-match",
+        &json!({
+            "name": "workspace-match",
+            "publisher": "acme",
+            "version": "1.0.0",
+            "main": "index.js",
+            "activationEvents": ["workspaceContains:**/*.trigger"]
+        }),
+        "index.js",
+        r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  vscode.window.showInformationMessage('activated:workspace');
+};
+"#,
+    );
+
+    write_extension(
+        &extensions_dir,
+        "workspace-miss",
+        &json!({
+            "name": "workspace-miss",
+            "publisher": "acme",
+            "version": "1.0.0",
+            "main": "index.js",
+            "activationEvents": ["workspaceContains:**/*.never"]
+        }),
+        "index.js",
+        r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  vscode.window.showInformationMessage('activated:nomatch');
+};
+"#,
+    );
+
+    write_extension(
+        &extensions_dir,
+        "debug-resolve",
+        &json!({
+            "name": "debug-resolve",
+            "publisher": "acme",
+            "version": "1.0.0",
+            "main": "index.js",
+            "activationEvents": ["onDebugResolve:mock"]
+        }),
+        "index.js",
+        r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  vscode.window.showInformationMessage('activated:debug');
+};
+"#,
+    );
+
+    write_extension(
+        &extensions_dir,
+        "view-only",
+        &json!({
+            "name": "view-only",
+            "publisher": "acme",
+            "version": "1.0.0",
+            "main": "index.js",
+            "contributes": {
+                "views": { "explorer": [{ "id": "viewonly.view", "name": "View Only" }] }
+            }
+        }),
+        "index.js",
+        r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  vscode.window.showInformationMessage('activated:view');
+  vscode.window.registerTreeDataProvider('viewonly.view', {
+    getTreeItem: (item) => item,
+    getChildren: () => [new vscode.TreeItem('View Only Leaf')]
+  });
+};
+"#,
+    );
+
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace.clone()),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    h.wait_ready(timeout);
+
+    // Implicit onView from contributes.views activates when children are requested.
+    assert!(h.host.request_tree_children("viewonly.view", None, 3));
+    h.wait_for(timeout, |e| matches!(e, ExtHostEvent::Message { text, .. } if text == "activated:view"))
+        .expect("contributed view should implicitly activate extension on tree request");
+    let tree = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::TreeChildren { request_id: 3, .. }))
+        .expect("tree children response");
+    match tree {
+        ExtHostEvent::TreeChildren { items, error, .. } => {
+            assert!(error.is_none(), "tree error: {error:?}");
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].label, "View Only Leaf");
+        }
+        _ => unreachable!(),
+    }
+
+    // workspaceContains activation happens after Ready; non-matching stays off.
+    let matched = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::Message { text, .. } if text == "activated:workspace"))
+        .expect("workspaceContains matching extension should activate");
+    match matched {
+        ExtHostEvent::Message { text, .. } => assert_eq!(text, "activated:workspace"),
+        _ => unreachable!(),
+    }
+
+    // onLanguage fires on document open before onDidOpenTextDocument listeners,
+    // and the implicit language activation also makes the hover provider work.
+    let doc_path = workspace.join("doc.langtest");
+    assert!(h.host.did_open(&doc_path, "langtest", "hello\n", 1));
+    h.wait_for(timeout, |e| matches!(e, ExtHostEvent::Message { text, .. } if text == "activated:implicit"))
+        .expect("contributed language should implicitly activate extension on didOpen");
+    h.wait_for(timeout, |e| matches!(e, ExtHostEvent::Message { text, .. } if text == "opened:langtest"))
+        .expect("onDidOpenTextDocument should fire after onLanguage activation");
+    assert!(h
+        .host
+        .request_language(1, "hover", &doc_path, "langtest", 0, 0, None, json!({})));
+    let (_, matched_hover, ok, result, error) = wait_language_response(&mut h, 1, timeout);
+    assert!(matched_hover, "hover provider should match");
+    assert!(ok, "hover failed: {error:?}");
+    assert_eq!(result["contents"]["value"], json!("implicit-hover"));
+
+    // Implicit onCommand from contributes.commands (also activates any
+    // still-inactive in-progress extension on first command execution).
+    assert!(h.host.execute_command("implicit.run", 2));
+    let result_event = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::CommandResult { request_id: 2, .. }))
+        .expect("implicit command result");
+    match result_event {
+        ExtHostEvent::CommandResult { ok, error, .. } => assert!(ok, "implicit command failed: {error:?}"),
+        _ => unreachable!(),
+    }
+
+    // onDebugResolve:<type> activates when a matching debug session starts.
+    h.host.send(ExtHostMessage::DebugState {
+        active_session: Some(ExtDebugSession {
+            id: "debug-1".into(),
+            debug_type: "mock".into(),
+            name: "Mock".into(),
+            configuration: json!({ "type": "mock", "name": "Mock" }),
+            workspace_folder: Some(workspace.clone()),
+        }),
+        breakpoints: Vec::new(),
+    });
+    h.wait_for(timeout, |e| matches!(e, ExtHostEvent::Message { text, .. } if text == "activated:debug"))
+        .expect("onDebugResolve should activate extension");
+
+    // Give the workspace-contains scan time to settle, then verify the
+    // non-matching extension never activated.
+    std::thread::sleep(Duration::from_millis(200));
+    let unexpected = h.wait_for(Duration::from_millis(50), |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "activated:nomatch")
+    });
+    assert!(unexpected.is_none(), "non-matching workspaceContains extension activated");
+
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let _ = fs::remove_dir_all(&root);
+}

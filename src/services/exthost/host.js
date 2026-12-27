@@ -99,6 +99,166 @@ const LANGUAGE_PROVIDER_TIMEOUT_MS = 8000;
 
 const DEBUG_REQUEST_TIMEOUT_MS = 10000;
 
+function globToRegExp(pattern) {
+  let text = String(pattern === undefined || pattern === null ? '' : pattern)
+    .replace(/\\/g, '/')
+    .replace(/^\.?\//, '');
+  if (!text) return /^$/;
+  let out = '^';
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '*') {
+      if (text[i + 1] === '*') {
+        i++;
+        if (text[i + 1] === '/') {
+          i++;
+          out += '(?:.*/)?';
+        } else {
+          out += '.*';
+        }
+      } else {
+        out += '[^/]*';
+      }
+    } else if (ch === '?') {
+      out += '[^/]';
+    } else if (ch === '{') {
+      const close = text.indexOf('}', i + 1);
+      if (close > i) {
+        const options = text
+          .slice(i + 1, close)
+          .split(',')
+          .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+        out += `(?:${options.join('|')})`;
+        i = close;
+      } else {
+        out += '\\{';
+      }
+    } else if ('+.^$()|[]'.includes(ch)) {
+      out += `\\${ch}`;
+    } else {
+      out += ch;
+    }
+  }
+  out += '$';
+  try {
+    return new RegExp(out, 'i');
+  } catch (_err) {
+    return /^.*$/;
+  }
+}
+
+function collectWorkspaceEntries(root) {
+  const entries = [];
+  const seen = new Set();
+  const limit = 20000;
+  const walk = (dir, relBase) => {
+    if (entries.length >= limit) return;
+    let dirents;
+    try {
+      dirents = fs.readdirSync(dir, { withFileTypes: true });
+    } catch (_err) {
+      return;
+    }
+    dirents.sort((a, b) => String(a.name).localeCompare(String(b.name)));
+    for (const entry of dirents) {
+      if (entries.length >= limit) return;
+      const name = String(entry.name);
+      if (name === '.git' || name === 'node_modules') continue;
+      const rel = relBase ? `${relBase}/${name}` : name;
+      const full = nodePath.join(dir, name);
+      let isDir = false;
+      let isFile = false;
+      try {
+        isDir = entry.isDirectory();
+        isFile = entry.isFile();
+        if (entry.isSymbolicLink()) {
+          const stat = fs.statSync(full);
+          isFile = stat.isFile();
+          // Do not follow directory symlinks to avoid cycles.
+        }
+      } catch (_err) {
+        continue;
+      }
+      if (!isDir && !isFile) continue;
+      if (seen.has(rel)) continue;
+      seen.add(rel);
+      entries.push(rel);
+      if (isDir) {
+        entries.push(`${rel}/`);
+        walk(full, rel);
+      }
+    }
+  };
+  walk(root, '');
+  return entries;
+}
+
+function activateWorkspaceContainsExtensions() {
+  if (!state.workspaceRoot) return;
+  const candidates = state.extensions.filter(
+    (ext) =>
+      !ext.disabled &&
+      !ext.activated &&
+      !ext.failed &&
+      ext.activationEvents.some((event) => event.startsWith('workspaceContains:'))
+  );
+  if (candidates.length === 0) return;
+  let entries = null;
+  for (const ext of candidates) {
+    let matched = false;
+    for (const event of ext.activationEvents) {
+      if (!event.startsWith('workspaceContains:')) continue;
+      const pattern = event.slice('workspaceContains:'.length).trim();
+      if (!pattern) continue;
+      if (entries === null) entries = collectWorkspaceEntries(state.workspaceRoot);
+      const re = globToRegExp(pattern);
+      if (entries.some((entry) => re.test(entry))) {
+        matched = true;
+        break;
+      }
+    }
+    if (matched) {
+      activateExtension(ext).catch((err) =>
+        log(`workspaceContains activation error: ${err && err.stack ? err.stack : err}`)
+      );
+    }
+  }
+}
+
+function eligibleExtensionsForEvents(events) {
+  const wanted = Array.isArray(events) ? events.filter((e) => typeof e === 'string' && e) : [];
+  if (wanted.length === 0) return [];
+  const wantedSet = new Set(wanted);
+  return state.extensions.filter(
+    (ext) =>
+      !ext.disabled &&
+      !ext.activated &&
+      !ext.failed &&
+      ext.activationEvents.some((event) => wantedSet.has(event))
+  );
+}
+
+// Run `callback` now if no disabled/inactive extension matches, otherwise
+// after all matching extensions finish activating (successfully or not).
+function afterActivation(events, callback) {
+  const candidates = eligibleExtensionsForEvents(events);
+  if (candidates.length === 0) {
+    callback();
+    return;
+  }
+  (async () => {
+    for (const ext of candidates) {
+      try {
+        await activateExtension(ext);
+      } catch (err) {
+        log(`activation event ${events.join(',')} failed for ${ext.id}: ${err && err.message ? err.message : err}`);
+      }
+    }
+  })()
+    .catch((err) => log(`activation error: ${err && err.stack ? err.stack : err}`))
+    .finally(callback);
+}
+
 function debugRequest(requestId, kind, sendMessage) {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
@@ -687,14 +847,7 @@ function withProviderTimeout(promise, source) {
 }
 
 async function ensureLanguageActivated(languageId) {
-  const activationEvent = `onLanguage:${languageId}`;
-  const candidates = state.extensions.filter(
-    (ext) =>
-      !ext.disabled &&
-      !ext.activated &&
-      !ext.failed &&
-      ext.activationEvents.includes(activationEvent)
-  );
+  const candidates = eligibleExtensionsForEvents([`onLanguage:${languageId}`]);
   for (const ext of candidates) {
     await activateExtension(ext);
   }
@@ -1097,6 +1250,38 @@ function discoverExtensions() {
       const activationEvents = Array.isArray(manifest.activationEvents)
         ? manifest.activationEvents.filter((e) => typeof e === 'string')
         : [];
+      const addActivationEvent = (event) => {
+        if (event && !activationEvents.includes(event)) activationEvents.push(event);
+      };
+      // Implicit activation events generated from contributions (VS Code
+      // 1.74+): commands, declared languages, and views activate their
+      // extension when used even without explicit activationEvents entries.
+      if (enabled) {
+        for (const command of contributedCommands) addActivationEvent(`onCommand:${command}`);
+        if (manifest.contributes && typeof manifest.contributes === 'object') {
+          if (Array.isArray(manifest.contributes.languages)) {
+            for (const item of manifest.contributes.languages) {
+              if (item && typeof item.id === 'string' && item.id.trim()) {
+                addActivationEvent(`onLanguage:${item.id.trim()}`);
+              }
+            }
+          }
+          const rawViewsForActivation =
+            manifest.contributes.views &&
+            typeof manifest.contributes.views === 'object' &&
+            !Array.isArray(manifest.contributes.views)
+              ? manifest.contributes.views
+              : {};
+          for (const list of Object.values(rawViewsForActivation)) {
+            if (!Array.isArray(list)) continue;
+            for (const item of list) {
+              if (item && typeof item.id === 'string' && item.id.trim()) {
+                addActivationEvent(`onView:${item.id.trim()}`);
+              }
+            }
+          }
+        }
+      }
       // Theme and icon-theme contributions are resolved to absolute paths at
       // discovery time so the workbench can apply them without activating the
       // extension's main module.
@@ -1609,7 +1794,10 @@ function handleInit(msg) {
 
   // Eager activation runs after Ready so a broken startup extension can never
   // delay or prevent discovery/command contributions.
-  setImmediate(activateStartupExtensions);
+  setImmediate(() => {
+    activateStartupExtensions();
+  });
+  setImmediate(activateWorkspaceContainsExtensions);
 }
 
 function handleExecuteCommand(msg) {
@@ -1642,11 +1830,14 @@ function handleExecuteCommand(msg) {
 
 function handleDidOpen(msg) {
   const doc = putDocument(msg.path, msg.languageId, msg.text, msg.version);
-  bridge.dispatch.documentOpened(snapshotOf(doc));
   const key = keyFor(msg.path);
-  if (state.activeKey === key) {
-    bridge.dispatch.activeEditorChanged(snapshotOf(doc));
-  }
+  afterActivation([`onLanguage:${doc.languageId}`], () => {
+    const latest = state.documents.get(key) || doc;
+    bridge.dispatch.documentOpened(snapshotOf(latest));
+    if (state.activeKey === key) {
+      bridge.dispatch.activeEditorChanged(snapshotOf(latest));
+    }
+  });
 }
 
 function handleDidChange(msg) {
@@ -1715,8 +1906,12 @@ function handleSetActiveEditor(msg) {
   } else if (editor.languageId !== undefined || editor.version !== undefined) {
     doc = putDocument(editor.path, editor.languageId, doc.text, editor.version);
   }
-  state.activeKey = keyFor(editor.path);
-  bridge.dispatch.activeEditorChanged(snapshotOf(doc));
+  const key = keyFor(editor.path);
+  state.activeKey = key;
+  afterActivation([`onLanguage:${doc.languageId}`], () => {
+    const latest = state.documents.get(key) || doc;
+    bridge.dispatch.activeEditorChanged(snapshotOf(latest));
+  });
 }
 
 function handleUpdateSettings(msg) {
@@ -1733,7 +1928,16 @@ function handleDebugState(msg) {
   if (!bridge.dispatch || typeof bridge.dispatch.debugState !== 'function') return;
   const session = msg.activeSession && typeof msg.activeSession === 'object' ? msg.activeSession : null;
   const breakpoints = Array.isArray(msg.breakpoints) ? msg.breakpoints : [];
-  bridge.dispatch.debugState(session, breakpoints);
+  const apply = () => bridge.dispatch.debugState(session, breakpoints);
+  if (!session) {
+    apply();
+    return;
+  }
+  const events = ['onDebug', 'onDebugInitialConfigurations', 'onDebugDynamicConfigurations'];
+  if (typeof session.type === 'string' && session.type) {
+    events.push(`onDebugResolve:${session.type}`);
+  }
+  afterActivation(events, apply);
 }
 
 function handleUiResponse(msg) {
