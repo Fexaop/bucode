@@ -6,12 +6,19 @@
   <img src="docs/branding/bucode-banner.svg" alt="bucode — a native Rust code editor" width="900">
 </p>
 
-<p align="center"><strong>VS Code, rebuilt on BUI.</strong><br>
+<p align="center"><strong>A VS Code-style editor that was ready in 0.26 s with 86 MiB peak memory in our Linux benchmark.</strong><br>
 A native Rust code editor drawn by the engine behind Blender's interface — without Electron, Chromium, or a DOM.</p>
 
 <p align="center">
+  <a href="https://github.com/Fexaop/bucode/releases/latest"><img src="https://img.shields.io/github/v/release/Fexaop/bucode" alt="Release"></a>
+  <a href="https://github.com/Fexaop/bucode/actions/workflows/ci.yml"><img src="https://github.com/Fexaop/bucode/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue" alt="License"></a>
+  <img src="https://img.shields.io/badge/platform-Linux%20(primary)-lightgrey" alt="Platform">
+</p>
+
+<p align="center">
   <a href="#features">Features</a> ·
-  <a href="#getting-started">Getting started</a> ·
+  <a href="#installation">Installation</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="#roadmap">Roadmap</a>
 </p>
@@ -83,8 +90,11 @@ The first build compiles BUI's C engine; subsequent builds are incremental.
 
 ### Headline results
 
-**bucode is ready in 0.26 s, uses 86 MiB peak RSS, and paints plain-text
-typing in 2.46 ms median** in this matched Linux/X11 run.
+**Ready in 0.26 s with 86 MiB peak RSS**, against 4.59 s / 1,790 MiB for VS Code
+and 1.96 s / 356 MiB for Zed, on one Linux/X11 machine.
+
+These runs used software rendering (Xvfb, no GPU). That especially affects
+typing and scrolling latency, so do not read those rows as real-display speed.
 
 ### Benchmark graph
 
@@ -101,12 +111,6 @@ and raw data.
 | Peak RSS (MiB) | **86** | 294 | 1,790 | 356 |
 | PSS at idle (MiB) | **68** | 249 | 710 (546 excluding agent host) | 320 |
 | Plain-text typing, median (ms) | **2.46** | 34.26 | 8.81 | 49.55 |
-
-Relative to the other editors, bucode was **4.4× faster to ready, 3.4× lower
-peak RSS, and 13.9× faster at plain-text typing than rscode**; **17.8× faster
-to ready, 20.8× lower peak RSS, and 3.6× faster typing than VS Code**; and
-**7.6× faster to ready, 4.1× lower peak RSS, and 20.1× faster typing than
-Zed**.
 
 <details>
 <summary>Full benchmark results</summary>
@@ -146,86 +150,9 @@ Full methodology, spreads, charts, caveats, and reproduction steps:
 [`bench/README.md`](bench/README.md). Large-file details:
 [`bench/RESULTS_LARGE_FILES.md`](bench/RESULTS_LARGE_FILES.md).
 
-### CLI
+## Usage
 
-```text
-bucode [PATH]                         Open a file or folder
-bucode --screenshot FILE [--state S]  Render a headless PNG
-bucode --version                      Print version
-bucode --help                         Show help
-```
-
-Screenshot states include `editor`, `palette`, `quickopen`, `find`, `search`,
-`welcome`, `settings`, `extensions`, `scm`, `terminal`, `split`, and `debug`.
-
-### Key shortcuts
-
-| Shortcut | Action |
-|---|---|
-| `Ctrl+P` | Quick Open |
-| `Ctrl+Shift+P` | Command Palette |
-| `Ctrl+Shift+E` / `F` / `G` / `X` | Explorer / Search / Source Control / Extensions |
-| `Ctrl+Shift+D` | Run and Debug |
-| `Ctrl+J` | Toggle bottom panel |
-| ``Ctrl+` `` | Toggle terminal |
-| `Ctrl+,` / `Ctrl+Alt+,` | Settings JSON / Settings UI |
-| `Ctrl+F` / `Ctrl+H` | Find / Replace |
-| `Ctrl+G` | Go to line or column |
-| `F12` / `Ctrl+Space` | Go to Definition / Trigger Suggest |
-| `F5` / `Ctrl+F5` | Start Debugging / Run Without Debugging |
-| `F9` | Toggle breakpoint |
-| `Ctrl+S` / `Ctrl+Shift+S` | Save / Save As |
-| `Ctrl+Z` / `Ctrl+Y` | Undo / Redo |
-| `Ctrl+Alt+Up` / `Ctrl+Alt+Down` | Add cursor above / below |
-
-More commands are available in the palette. User keybindings go in
-`<config>/User/keybindings.json`.
-
-### Settings
-
-Settings use JSONC. User settings live at `<config>/User/settings.json`; the
-workspace layers are `.vscode/settings.json` and `.bucode/settings.json` (the
-latter takes precedence). `<config>` resolves from `$BUCODE_CONFIG_DIR`, then
-`$XDG_CONFIG_HOME/bucode`, then `~/.config/bucode`.
-
-Common settings include `workbench.colorTheme`, `workbench.iconTheme`,
-`editor.wordWrap`, `editor.minimap.enabled`, `editor.lineNumbers`,
-`files.autoSave`, `editor.formatOnSave`, `bucode.lspServers`, and
-`bucode.debugAdapters`. Use the Settings UI or edit JSON directly.
-
-### Debugging
-
-Create `.vscode/launch.json` or `.bucode/launch.json`:
-
-```jsonc
-{
-  "version": "0.2.0",
-  "configurations": [
-    {
-      "name": "Debug Rust",
-      "type": "lldb",
-      "request": "launch",
-      "program": "${workspaceFolder}/target/debug/app",
-      "cwd": "${workspaceFolder}",
-      "debugAdapterCommand": ["lldb-dap", "--stdio"]
-    }
-  ]
-}
-```
-
-Adapters can also be configured by type with `bucode.debugAdapters`.
-
-### Extensions
-
-VS Code-compatible extension folders can be placed in
-`<config>/extensions/`, `<workspace>/.bucode/extensions/`, or
-`<workspace>/.vscode/extensions/`. The host requires `bun` on `PATH`; no npm
-install is needed. Open VSX search is available in the Extensions view, and
-local `.vsix` packages can be installed from its menu. Set
-`BUCODE_OPENVSX_URL` to use another Open VSX registry.
-
-Examples: [`hello-bucode`](examples/extensions/hello-bucode/) and
-[`bucode-themes`](examples/extensions/bucode-themes/).
+CLI, shortcuts, settings, debugging and extensions: [docs/USAGE.md](docs/USAGE.md).
 
 ## Screenshots
 
@@ -234,9 +161,6 @@ Examples: [`hello-bucode`](examples/extensions/hello-bucode/) and
 | ![Editor](docs/screenshots/editor.png) | ![Command palette](docs/screenshots/palette.png) |
 | ![Search](docs/screenshots/search.png) | ![Run and Debug](docs/screenshots/debug.png) |
 | ![Light theme](docs/screenshots/light.png) | ![Welcome](docs/screenshots/welcome.png) |
-
-@@:after 
-The first build compiles BUI's C engine; subsequent builds are incremental.
 
 ## Architecture
 
@@ -280,7 +204,7 @@ Code clone. Current limitations include:
 - Linux/X11 is the primary tested platform. macOS is experimental, Windows is
   unverified, and remote/SSH development is not supported.
 
-See the previous detailed feature notes in project history and open an issue
+Open an issue
 for gaps that matter to your workflow.
 
 ## License
