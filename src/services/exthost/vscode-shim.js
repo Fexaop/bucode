@@ -15,6 +15,7 @@
 const nodePath = require('node:path');
 const nodeFs = require('node:fs');
 const nodeFsPromises = require('node:fs/promises');
+const nodeUtil = require('node:util');
 
 function standaloneBridge() {
   return {
@@ -79,6 +80,26 @@ function standaloneBridge() {
     showDocument() {
       return false;
     },
+    saveDocument() {
+      return Promise.resolve(false);
+    },
+    saveAll() {
+      return Promise.resolve(false);
+    },
+    applyWorkspaceEdit() {
+      return Promise.resolve(false);
+    },
+    clipboardRead() {
+      return Promise.resolve('');
+    },
+    clipboardWrite() {
+      return Promise.resolve(false);
+    },
+    terminalCreate() {},
+    terminalSendText() {},
+    terminalShow() {},
+    terminalHide() {},
+    terminalDispose() {},
     registerCommand() {},
     unregisterCommand() {},
     executeCommand() {
@@ -928,6 +949,7 @@ class TextEdit {
 class WorkspaceEdit {
   constructor() {
     this._edits = [];
+    this._fileOps = [];
   }
   replace(uri, range, newText) {
     this._edits.push({ uri, start: asRange(range).start, end: asRange(range).end, text: String(newText) });
@@ -940,11 +962,59 @@ class WorkspaceEdit {
     const r = asRange(range);
     this._edits.push({ uri, start: r.start, end: r.end, text: '' });
   }
+  createFile(uri, options) {
+    const opts = options && typeof options === 'object' ? options : {};
+    this._fileOps.push({
+      kind: 'create',
+      path: pathOfUriOrPath(uri),
+      overwrite: !!opts.overwrite,
+      ignoreIfExists: !!opts.ignoreIfExists,
+    });
+  }
+  deleteFile(uri, options) {
+    const opts = options && typeof options === 'object' ? options : {};
+    this._fileOps.push({
+      kind: 'delete',
+      path: pathOfUriOrPath(uri),
+      recursive: !!opts.recursive,
+      ignoreIfNotExists: !!opts.ignoreIfNotExists,
+    });
+  }
+  renameFile(oldUri, newUri, options) {
+    const opts = options && typeof options === 'object' ? options : {};
+    this._fileOps.push({
+      kind: 'rename',
+      oldPath: pathOfUriOrPath(oldUri),
+      newPath: pathOfUriOrPath(newUri),
+      overwrite: !!opts.overwrite,
+    });
+  }
   entries() {
     return this._edits.slice();
   }
+  has(uri) {
+    const path = pathOfUriOrPath(uri);
+    return (
+      this._edits.some((entry) => pathOfUriOrPath(entry.uri) === path) ||
+      this._fileOps.some(
+        (op) =>
+          (op.path !== undefined && op.path === path) ||
+          (op.oldPath !== undefined && op.oldPath === path) ||
+          (op.newPath !== undefined && op.newPath === path)
+      )
+    );
+  }
+  get(uri) {
+    const path = pathOfUriOrPath(uri);
+    return this._edits
+      .filter((entry) => pathOfUriOrPath(entry.uri) === path)
+      .map((entry) => ({
+        newText: entry.text,
+        range: new Range(entry.start, entry.end),
+      }));
+  }
   get size() {
-    return this._edits.length;
+    return this._edits.length + this._fileOps.length;
   }
 }
 
@@ -1110,7 +1180,8 @@ class TextDocument {
     return new Range(this.validatePosition(r.start), this.validatePosition(r.end));
   }
   save() {
-    return Promise.resolve(false);
+    if (typeof bridge.saveDocument !== 'function') return Promise.resolve(false);
+    return Promise.resolve(bridge.saveDocument(this.fileName)).then((ok) => ok === true);
   }
 }
 
@@ -1138,6 +1209,23 @@ class TextEditorEdit {
   setEndOfLine() {}
 }
 
+function serializeSelection(selection) {
+  if (!selection) return undefined;
+  const anchor = selection.anchor !== undefined ? selection.anchor : selection.start;
+  const active = selection.active !== undefined ? selection.active : selection.end;
+  if (!anchor && !active) return undefined;
+  const anchorPos = asPosition(anchor || active);
+  const activePos = asPosition(active || anchor);
+  return { anchor: serializePosition(anchorPos), active: serializePosition(activePos) };
+}
+
+function selectionFromSnapshot(selection) {
+  if (!selection) return undefined;
+  const anchor = selection.anchor || selection.start || selection;
+  const active = selection.active || selection.end || anchor;
+  return new Selection(asPosition(anchor), asPosition(active));
+}
+
 function documentCacheKey(snapshot) {
   return `${snapshot.path}\u0000${snapshot.languageId || ''}\u0000${snapshot.version || 0}\u0000${
     snapshot.text === undefined || snapshot.text === null ? '' : snapshot.text
@@ -1161,13 +1249,24 @@ function documentFromSnapshot(snapshot) {
 }
 
 class TextEditor {
-  constructor(document) {
+  constructor(document, snapshot) {
     this.document = document;
-    this.selection = new Selection(0, 0, 0, 0);
+    const selection = snapshot ? selectionFromSnapshot(snapshot.selection) : undefined;
+    this.selection = selection || new Selection(0, 0, 0, 0);
     this.selections = [this.selection];
     this.options = { tabSize: 4, insertSpaces: true };
     this.viewColumn = 1;
     this.visible = true;
+  }
+  _applySnapshotSelection(snapshot) {
+    const next = selectionFromSnapshot(snapshot && snapshot.selection);
+    if (!next) return false;
+    if (this.selection && this.selection.isEqual(next) && this.selection.isReversed === next.isReversed) {
+      return false;
+    }
+    this.selection = next;
+    this.selections = [next];
+    return true;
   }
   edit(callback) {
     if (typeof callback !== 'function') {
@@ -1207,11 +1306,14 @@ function activeEditor() {
     return undefined;
   }
   const key = documentCacheKey(snapshot);
-  if (cachedActiveKey === key && cachedEditor) return cachedEditor;
+  if (cachedActiveKey === key && cachedEditor) {
+    cachedEditor._applySnapshotSelection(snapshot);
+    return cachedEditor;
+  }
   const doc = documentFromSnapshot(snapshot);
   if (!doc) return undefined;
   cachedActiveKey = key;
-  cachedEditor = new TextEditor(doc);
+  cachedEditor = new TextEditor(doc, snapshot);
   return cachedEditor;
 }
 
@@ -1639,6 +1741,18 @@ bridge.dispatch = {
     onDidChangeActiveTextEditorEmitter.fire(editor);
     onDidChangeVisibleTextEditorsEmitter.fire(editor ? [editor] : []);
   },
+  selectionChanged(snapshot) {
+    cachedActiveKey = null;
+    cachedEditor = null;
+    const editor = activeEditor();
+    if (!editor) return;
+    if (snapshot) editor._applySnapshotSelection(snapshot);
+    onDidChangeTextEditorSelectionEmitter.fire({
+      textEditor: editor,
+      kind: 1,
+      selections: editor.selections,
+    });
+  },
   configurationChanged(section) {
     cachedActiveKey = null;
     onDidChangeConfigurationEmitter.fire({
@@ -1799,28 +1913,73 @@ function createStatusBarItem(alignmentOrId, priority) {
   return item;
 }
 
-function createOutputChannel(name) {
+function createOutputChannel(name, _options) {
   const channel = String(name === undefined || name === null ? 'Extension Host' : name);
   let disposed = false;
+  let logLevel = LogLevel.Info;
+  const logLevelEmitter = new EventEmitter();
+  const send = (text) => {
+    if (!disposed) bridge.send({ type: 'output', channel, text: String(text) });
+  };
+  const formatMessage = (message, args) => {
+    if (args && args.length > 0) return nodeUtil.format(message, ...args);
+    return message === undefined || message === null ? '' : String(message);
+  };
+  const log = (level, message, args) => {
+    if (level < logLevel) return;
+    send(`${formatMessage(message, args)}\n`);
+  };
   return {
     name: channel,
     append(value) {
-      if (!disposed) bridge.send({ type: 'output', channel, text: String(value) });
+      send(value);
     },
     appendLine(value) {
-      if (!disposed) bridge.send({ type: 'output', channel, text: `${value === undefined ? '' : String(value)}\n` });
+      send(`${value === undefined ? '' : String(value)}\n`);
     },
     replace(value) {
-      if (!disposed) bridge.send({ type: 'output', channel, text: String(value) });
+      send(value);
     },
     clear() {
-      if (!disposed) bridge.send({ type: 'output', channel, text: '' });
+      send('');
     },
-    show() {},
+    show(preserveFocus) {
+      if (!disposed) {
+        if (typeof bridge.send === 'function') {
+          bridge.send({ type: 'outputShow', channel, preserveFocus: !!preserveFocus });
+        }
+      }
+    },
     hide() {},
     dispose() {
       disposed = true;
+      logLevelEmitter.dispose();
     },
+    trace(message, ...args) {
+      log(LogLevel.Trace, message, args);
+    },
+    debug(message, ...args) {
+      log(LogLevel.Debug, message, args);
+    },
+    info(message, ...args) {
+      log(LogLevel.Info, message, args);
+    },
+    warn(message, ...args) {
+      log(LogLevel.Warning, message, args);
+    },
+    error(message, ...args) {
+      log(LogLevel.Error, message, args);
+    },
+    get logLevel() {
+      return logLevel;
+    },
+    set logLevel(value) {
+      const next = Number(value);
+      if (!Number.isFinite(next) || next === logLevel) return;
+      logLevel = next;
+      logLevelEmitter.fire(logLevel);
+    },
+    onDidChangeLogLevel: logLevelEmitter.event,
   };
 }
 
@@ -2257,12 +2416,24 @@ const commands = {
     const pathArg = (value) => pathOfUriOrPath(value);
     if (id === 'vscode.open' || id === 'vscode.openWith' || id === 'vscode.openWith.default') {
       const target = pathArg(args[0]);
-      if (target && bridge.showDocument) bridge.showDocument(target);
+      const options =
+        id === 'vscode.openWith'
+          ? args[2] && typeof args[2] === 'object'
+            ? args[2]
+            : {}
+          : args[1] && typeof args[1] === 'object'
+            ? args[1]
+            : {};
+      if (target && bridge.showDocument) {
+        return Promise.resolve(bridge.showDocument(target, options)).then(() => undefined);
+      }
       return Promise.resolve();
     }
     if (id === 'vscode.diff' || id === 'vscode.changes') {
       const target = pathArg(args[0]) || pathArg(args[1]);
-      if (target && bridge.showDocument) bridge.showDocument(target);
+      if (target && bridge.showDocument) {
+        return Promise.resolve(bridge.showDocument(target)).then(() => undefined);
+      }
       return Promise.resolve();
     }
     if (id === 'setContext') {
@@ -2658,9 +2829,119 @@ function showSaveDialogImpl(options) {
   });
 }
 
+const terminals = [];
+let activeTerminal;
+const onDidOpenTerminalEmitter = new EventEmitter();
+const onDidCloseTerminalEmitter = new EventEmitter();
+const onDidChangeActiveTerminalEmitter = new EventEmitter();
+const onDidChangeTerminalStateEmitter = new EventEmitter();
+
+class Terminal {
+  constructor(options) {
+    const opts =
+      typeof options === 'string'
+        ? { name: options }
+        : options && typeof options === 'object'
+          ? options
+          : {};
+    this._id = typeof bridge.nextId === 'function' ? bridge.nextId() : Date.now();
+    this.name = typeof opts.name === 'string' && opts.name ? opts.name : 'terminal';
+    this.creationOptions = opts;
+    this.processId = Promise.resolve(undefined);
+    this.exitStatus = undefined;
+    this.state = { isInteractedWith: false };
+    this._disposed = false;
+    this._closeEmitter = new EventEmitter();
+    this._stateEmitter = new EventEmitter();
+    this.onDidClose = this._closeEmitter.event;
+    this.onDidChangeTerminalState = this._stateEmitter.event;
+
+    const cwd = opts.cwd ? pathOfUriOrPath(opts.cwd) : undefined;
+    let shellPath;
+    let shellArgs = [];
+    if (typeof opts.shellPath === 'string') shellPath = opts.shellPath;
+    else if (opts.shell && typeof opts.shell === 'object' && typeof opts.shell.path === 'string') {
+      shellPath = opts.shell.path;
+    }
+    if (Array.isArray(opts.shellArgs)) shellArgs = opts.shellArgs.map(String);
+    else if (opts.shell && typeof opts.shell === 'object' && Array.isArray(opts.shell.args)) {
+      shellArgs = opts.shell.args.map(String);
+    }
+    const env = {};
+    if (opts.env && typeof opts.env === 'object') {
+      for (const [key, value] of Object.entries(opts.env)) {
+        if (value !== undefined && value !== null) env[key] = String(value);
+      }
+    }
+    this._bridgeOptions = {
+      name: this.name,
+      cwd,
+      shellPath: typeof shellPath === 'string' ? shellPath : undefined,
+      shellArgs,
+      env,
+    };
+    if (typeof bridge.terminalCreate === 'function') {
+      bridge.terminalCreate(this._id, this._bridgeOptions);
+    }
+    terminals.push(this);
+    activeTerminal = this;
+    onDidOpenTerminalEmitter.fire(this);
+    onDidChangeActiveTerminalEmitter.fire(this);
+  }
+  _markInteracted() {
+    if (this.state.isInteractedWith) return;
+    this.state.isInteractedWith = true;
+    this._stateEmitter.fire(this);
+    onDidChangeTerminalStateEmitter.fire(this);
+  }
+  sendText(text, addNewline) {
+    if (this._disposed) return;
+    this._markInteracted();
+    if (typeof bridge.terminalSendText === 'function') {
+      bridge.terminalSendText(this._id, text, addNewline !== false);
+    }
+  }
+  show(preserveFocus) {
+    if (this._disposed) return;
+    this._markInteracted();
+    activeTerminal = this;
+    if (typeof bridge.terminalShow === 'function') {
+      bridge.terminalShow(this._id, !!preserveFocus);
+    }
+    onDidChangeActiveTerminalEmitter.fire(this);
+  }
+  hide() {
+    if (this._disposed) return;
+    if (typeof bridge.terminalHide === 'function') bridge.terminalHide(this._id);
+  }
+  dispose() {
+    if (this._disposed) return;
+    this._disposed = true;
+    if (typeof bridge.terminalDispose === 'function') bridge.terminalDispose(this._id);
+    const idx = terminals.indexOf(this);
+    if (idx >= 0) terminals.splice(idx, 1);
+    const wasActive = activeTerminal === this;
+    if (wasActive) activeTerminal = terminals.length > 0 ? terminals[terminals.length - 1] : undefined;
+    try {
+      this._closeEmitter.fire(this);
+    } catch (_err) {
+      // ignore listener failures
+    }
+    this._stateEmitter.dispose();
+    onDidCloseTerminalEmitter.fire(this);
+    if (wasActive) onDidChangeActiveTerminalEmitter.fire(activeTerminal);
+  }
+}
+
 const window = {
   get activeTextEditor() {
     return activeEditor();
+  },
+  get activeTerminal() {
+    return activeTerminal;
+  },
+  get terminals() {
+    return terminals.slice();
   },
   get visibleTextEditors() {
     const editor = activeEditor();
@@ -2703,12 +2984,39 @@ const window = {
       (selected) => (selected && selected.folder ? selected.folder : undefined)
     );
   },
-  showTextDocument(documentOrUri, _columnOrOptions) {
+  showTextDocument(documentOrUri, columnOrOptions, preserveFocusArg) {
     const path = pathOfUriOrPath(documentOrUri);
-    if (path && bridge.showDocument) {
-      bridge.showDocument(path);
+    if (!path) return Promise.reject(new Error('cannot show document: no path'));
+    let options = {};
+    if (typeof columnOrOptions === 'number') {
+      options = { viewColumn: columnOrOptions, preserveFocus: !!preserveFocusArg };
+    } else if (columnOrOptions && typeof columnOrOptions === 'object') {
+      options = columnOrOptions;
     }
-    return Promise.resolve(activeEditor());
+    const selection = serializeSelection(options.selection);
+    const showOptions = {
+      selection,
+      preserveFocus: !!options.preserveFocus,
+      preview: options.preview,
+    };
+    const request =
+      typeof bridge.showDocument === 'function'
+        ? Promise.resolve(bridge.showDocument(path, showOptions))
+        : Promise.resolve(false);
+    return request.then((ok) => {
+      if (ok === false) throw new Error(`cannot show document: ${path}`);
+      const editor = activeEditor();
+      if (editor && editor.document && editor.document.fileName === path) return editor;
+      if (documentOrUri instanceof TextDocument) {
+        const fallback = new TextEditor(documentOrUri, { selection });
+        return fallback;
+      }
+      if (editor) return editor;
+      const snapshot = bridge.getDocument ? bridge.getDocument(path) : undefined;
+      const doc = snapshot ? documentFromSnapshot(snapshot) : undefined;
+      if (doc) return new TextEditor(doc, { selection });
+      throw new Error(`cannot show document: ${path}`);
+    });
   },
   createStatusBarItem,
   setStatusBarMessage(text, timeoutOrThenable) {
@@ -2750,16 +3058,16 @@ const window = {
   createWebviewPanel(viewType, title, showOptions, options) {
     return createWebviewPanelApi(viewType, title, showOptions, options);
   },
-  createTerminal(_options) {
-    return {
-      name: 'terminal',
-      processId: Promise.resolve(undefined),
-      sendText() {},
-      show() {},
-      hide() {},
-      dispose() {},
-      onDidClose: new EventEmitter().event,
-    };
+  createTerminal(optionsOrName, shellPath, shellArgs) {
+    let options;
+    if (typeof optionsOrName === 'string' && shellPath !== undefined) {
+      options = { name: optionsOrName, shellPath, shellArgs };
+    } else if (typeof optionsOrName === 'string') {
+      options = { name: optionsOrName };
+    } else {
+      options = optionsOrName && typeof optionsOrName === 'object' ? optionsOrName : {};
+    }
+    return new Terminal(options);
   },
   withProgress(options, task) {
     const opts = options && typeof options === 'object' ? options : {};
@@ -2805,8 +3113,10 @@ const window = {
   onDidChangeActiveTextEditor: onDidChangeActiveTextEditorEmitter.event,
   onDidChangeTextEditorSelection: onDidChangeTextEditorSelectionEmitter.event,
   onDidChangeVisibleTextEditors: onDidChangeVisibleTextEditorsEmitter.event,
-  onDidOpenTerminal: new EventEmitter().event,
-  onDidCloseTerminal: new EventEmitter().event,
+  onDidOpenTerminal: onDidOpenTerminalEmitter.event,
+  onDidCloseTerminal: onDidCloseTerminalEmitter.event,
+  onDidChangeActiveTerminal: onDidChangeActiveTerminalEmitter.event,
+  onDidChangeTerminalState: onDidChangeTerminalStateEmitter.event,
 };
 
 const workspace = {
@@ -2863,26 +3173,70 @@ const workspace = {
   },
   applyEdit(edit, _token) {
     if (!edit || typeof edit.entries !== 'function') return Promise.resolve(false);
-    const entries = edit.entries();
-    if (!entries || entries.length === 0) return Promise.resolve(true);
-    const byPath = new Map();
+    const entries = edit.entries() || [];
+    const fileOps = Array.isArray(edit._fileOps) ? edit._fileOps : [];
+    if (entries.length === 0 && fileOps.length === 0) return Promise.resolve(true);
+    const edits = [];
     for (const entry of entries) {
       const path = pathOfUriOrPath(entry.uri);
       if (!path) return Promise.resolve(false);
-      if (!byPath.has(path)) byPath.set(path, []);
-      byPath.get(path).push({
+      edits.push({
+        path,
         start: serializePosition(entry.start),
         end: serializePosition(entry.end),
         text: String(entry.text === undefined || entry.text === null ? '' : entry.text),
       });
     }
+    const fileOperations = [];
+    for (const op of fileOps) {
+      if (!op || typeof op !== 'object') continue;
+      if (op.kind === 'create') {
+        if (!op.path) return Promise.resolve(false);
+        fileOperations.push({
+          kind: 'create',
+          path: op.path,
+          overwrite: !!op.overwrite,
+          ignoreIfExists: !!op.ignoreIfExists,
+        });
+      } else if (op.kind === 'delete') {
+        if (!op.path) return Promise.resolve(false);
+        fileOperations.push({
+          kind: 'delete',
+          path: op.path,
+          recursive: !!op.recursive,
+          ignoreIfNotExists: !!op.ignoreIfNotExists,
+        });
+      } else if (op.kind === 'rename') {
+        if (!op.oldPath || !op.newPath) return Promise.resolve(false);
+        fileOperations.push({
+          kind: 'rename',
+          oldPath: op.oldPath,
+          newPath: op.newPath,
+          overwrite: !!op.overwrite,
+        });
+      }
+    }
+    if (typeof bridge.applyWorkspaceEdit === 'function') {
+      return Promise.resolve(bridge.applyWorkspaceEdit({ edits, fileOperations })).then(
+        (ok) => ok === true
+      );
+    }
+    // Fallback for old hosts: send per-file text edits.
     const promises = [];
-    for (const [path, edits] of byPath) {
-      promises.push(bridge.requestEdit(bridge.nextId(), path, edits));
+    for (const entry of edits) {
+      promises.push(bridge.requestEdit(bridge.nextId(), entry.path, [entry]));
     }
     return Promise.all(promises).then((results) => results.every((ok) => ok !== false));
   },
-  saveAll(_includeUntitled) {
+  saveAll(includeUntitled) {
+    const docs = this.textDocuments || [];
+    const paths = docs
+      .map((doc) => doc.fileName)
+      .filter((p) => typeof p === 'string' && p && (includeUntitled || !p.startsWith('untitled:')));
+    if (paths.length === 0) return Promise.resolve(true);
+    if (typeof bridge.saveAll === 'function') {
+      return Promise.resolve(bridge.saveAll(paths)).then((ok) => ok === true);
+    }
     return Promise.resolve(true);
   },
   asRelativePath(pathOrUri, _includeWorkspaceFolder) {
@@ -3263,9 +3617,18 @@ const env = {
   sessionId: 'bucode-exthost',
   clipboard: {
     readText() {
+      if (typeof bridge.clipboardRead === 'function') {
+        return Promise.resolve(bridge.clipboardRead()).then((value) =>
+          value === undefined || value === null ? '' : String(value)
+        );
+      }
       return Promise.resolve('');
     },
-    writeText(_value) {
+    writeText(value) {
+      const text = value === undefined || value === null ? '' : String(value);
+      if (typeof bridge.clipboardWrite === 'function') {
+        return Promise.resolve(bridge.clipboardWrite(text)).then(() => undefined);
+      }
       return Promise.resolve();
     },
   },
@@ -3330,6 +3693,7 @@ const api = {
   TextLine,
   TextEditor,
   TextEditorEdit,
+  Terminal,
   MarkdownString,
   SnippetString,
   CompletionItem,

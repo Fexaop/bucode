@@ -6068,3 +6068,222 @@ exports.activate = function (context) {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+#[test]
+fn extension_editor_workspace_clipboard_terminal_output_work_end_to_end() {
+    let dir = temp_dir("ext-bridge-wb");
+    let initial = dir.join("open.txt");
+    let show = dir.join("show.txt");
+    let old = dir.join("old.txt");
+    let gone = dir.join("gone.txt");
+    std::fs::write(&initial, "alpha\nbeta\n").unwrap();
+    std::fs::write(&show, "first\nsecond\n").unwrap();
+    std::fs::write(&old, "old-content").unwrap();
+    std::fs::write(&gone, "delete-me").unwrap();
+    let cfg = temp_config("ext-bridge-wb");
+    let ext_dir = cfg.join("extensions").join("wb-bridge");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("package.json"),
+        r#"{
+            "name": "wb-bridge",
+            "displayName": "WB Bridge",
+            "version": "0.1.0",
+            "main": "./extension.js",
+            "activationEvents": ["onCommand:wb.run", "onCommand:wb.cleanup"],
+            "contributes": {
+                "commands": [
+                    { "command": "wb.run", "title": "WB Run" },
+                    { "command": "wb.cleanup", "title": "WB Cleanup" }
+                ]
+            }
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("extension.js"),
+        r#"
+const vscode = require('vscode');
+const path = require('path');
+let extTerm;
+exports.activate = function (context) {
+  context.subscriptions.push(vscode.commands.registerCommand('wb.run', async function () {
+    const root = vscode.workspace.rootPath;
+    const channel = vscode.window.createOutputChannel('WbOut', { log: true });
+    const selSub = vscode.window.onDidChangeTextEditorSelection(function (event) {
+      const s = event.selections[0];
+      channel.appendLine('wb-sel:' + s.anchor.line + ',' + s.anchor.character + '>' +
+        s.active.line + ',' + s.active.character);
+    });
+    const showUri = vscode.Uri.file(path.join(root, 'show.txt'));
+    const editor = await vscode.window.showTextDocument(showUri, {
+      selection: new vscode.Range(1, 2, 1, 4),
+      preserveFocus: false,
+      preview: false
+    });
+    channel.appendLine('wb-open:' + (editor.document.fileName === showUri.fsPath) + ':' +
+      editor.selection.anchor.line + ',' + editor.selection.anchor.character + '-' +
+      editor.selection.active.line + ',' + editor.selection.active.character + ':' +
+      editor.document.getText().split('\n')[0]);
+    await editor.edit(function (edit) {
+      edit.insert(new vscode.Position(0, 0), 'Z');
+    });
+    const saved = await editor.document.save();
+    const edit = new vscode.WorkspaceEdit();
+    edit.replace(showUri, new vscode.Range(0, 0, 0, 1), 'Q');
+    const created = vscode.Uri.file(path.join(root, 'new.txt'));
+    edit.createFile(created, { overwrite: true });
+    edit.insert(created, new vscode.Position(0, 0), 'created-body');
+    edit.renameFile(
+      vscode.Uri.file(path.join(root, 'old.txt')),
+      vscode.Uri.file(path.join(root, 'moved.txt')),
+      { overwrite: true }
+    );
+    edit.deleteFile(
+      vscode.Uri.file(path.join(root, 'gone.txt')),
+      { ignoreIfNotExists: true }
+    );
+    const applied = await vscode.workspace.applyEdit(edit);
+    await vscode.env.clipboard.writeText('wb-clip');
+    const clip = await vscode.env.clipboard.readText();
+    extTerm = vscode.window.createTerminal({
+      name: 'WbTerm',
+      cwd: root,
+      shellPath: '/bin/sh',
+      env: { EXT_MARK: 'wb-env' }
+    });
+    extTerm.sendText('echo "$EXT_MARK-ok"', true);
+    extTerm.show(false);
+    channel.appendLine('wb-done:' + saved + ':' + applied + ':' + clip);
+    channel.show(false);
+    selSub.dispose();
+  }));
+  context.subscriptions.push(vscode.commands.registerCommand('wb.cleanup', function () {
+    if (extTerm) {
+      extTerm.dispose();
+      extTerm = undefined;
+    }
+  }));
+};
+"#,
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(20);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&initial), &cfg);
+        let w = h.id;
+        let ready = pump_until(cx, w, &h, timeout, |wb| {
+            wb.exthost_ready
+                && wb
+                    .ext_commands
+                    .iter()
+                    .any(|c| c.command == "wb.run" && c.title == "WB Run")
+        });
+        assert!(
+            ready,
+            "extension host did not become ready; status: {:?}",
+            wb(&h, cx).status_message
+        );
+        for _ in 0..3 {
+            cx.draw(w);
+            cx.run_pending();
+        }
+        trigger_palette_command(cx, w, "WB Run");
+        let done = pump_until(cx, w, &h, timeout, |wb| {
+            wb.lsp_output
+                .iter()
+                .any(|line| line.contains("[WbOut] wb-done:true:true:wb-clip"))
+        });
+        assert!(
+            done,
+            "extension bridge run did not finish; output={:?} status={:?} notifications={:?}",
+            wb(&h, cx).lsp_output,
+            wb(&h, cx).status_message,
+            wb(&h, cx)
+                .ext_notifications
+                .iter()
+                .map(|n| n.message.clone())
+                .collect::<Vec<_>>()
+        );
+        let output = wb(&h, cx).lsp_output.clone();
+        assert!(
+            output
+                .iter()
+                .any(|line| line.contains("[WbOut] wb-open:true:1,2-1,4:first")),
+            "showTextDocument result wrong: {output:?}"
+        );
+        assert!(
+            output
+                .iter()
+                .any(|line| line.contains("[WbOut] wb-sel:1,2>1,4")),
+            "selection event missing: {output:?}"
+        );
+        {
+            let w = wb(&h, cx);
+            let show_doc = w
+                .docs
+                .iter()
+                .find(|o| {
+                    o.doc
+                        .path
+                        .as_ref()
+                        .is_some_and(|p| p.file_name().and_then(|n| n.to_str()) == Some("show.txt"))
+                })
+                .expect("show.txt should be open");
+            assert_eq!(show_doc.doc.text(), "Qfirst\nsecond\n");
+            assert_eq!(w.active, Some(w.docs.len() - 1));
+            assert!(
+                w.docs
+                    .iter()
+                    .find(|o| o.doc.path.as_ref().is_some_and(|p| p.ends_with("open.txt")))
+                    .is_some(),
+                "initial file should remain open"
+            );
+            assert!(w.panel_visible, "output panel should be visible");
+            assert_eq!(
+                w.panel_tab,
+                bucode::workbench::PanelTab::Output,
+                "output channel show should select Output"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(&show).unwrap(),
+            "Zfirst\nsecond\n",
+            "save should have written the edited buffer before applyEdit"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("new.txt")).unwrap(),
+            "created-body"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("moved.txt")).unwrap(),
+            "old-content"
+        );
+        assert!(!old.exists(), "renamed source should be gone");
+        assert!(!gone.exists(), "deleted file should be gone");
+        // Workspace index was reloaded after the file operations.
+        let view = wb(&h, cx);
+        assert!(view.workspace.file_index.iter().any(|p| p.ends_with("new.txt")));
+        assert!(view.workspace.file_index.iter().any(|p| p.ends_with("moved.txt")));
+        assert!(!view.workspace.file_index.iter().any(|p| p.ends_with("old.txt")));
+        assert!(!view.workspace.file_index.iter().any(|p| p.ends_with("gone.txt")));
+
+        // The extension terminal runs the shell with its env and receives sendText.
+        let ran = pump_until(cx, w, &h, timeout, |wb| {
+            wb.terminal
+                .as_ref()
+                .is_some_and(|t| t.model.all_text().contains("wb-env-ok"))
+        });
+        assert!(
+            ran,
+            "extension terminal did not run command; screen: {:?}",
+            wb(&h, cx).terminal.as_ref().map(|t| t.model.all_text())
+        );
+
+        trigger_palette_command(cx, w, "WB Cleanup");
+        let disposed = pump_until(cx, w, &h, timeout, |wb| wb.terminal.is_none());
+        assert!(disposed, "terminal.dispose did not close the terminal");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}

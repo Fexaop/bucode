@@ -86,6 +86,7 @@ const state = {
   extensions: [],
   commands: new Map(), // id -> { handler, token }
   pendingEdits: new Map(), // requestId -> resolve(ok)
+  pendingRequests: new Map(), // requestId -> { resolve } for ack-based requests
   pendingSettingUpdates: new Map(), // requestId -> { resolve, timer, previousSettings }
   pendingDebug: new Map(), // requestId -> { kind, resolve, reject, timer }
   pendingUi: new Map(), // requestId -> { resolve }
@@ -290,9 +291,37 @@ function keyFor(pathValue) {
   return nodePath.isAbsolute(str) ? nodePath.normalize(str) : str;
 }
 
+function normalizeSelection(selection) {
+  if (!selection || typeof selection !== 'object') return undefined;
+  const anchor = selection.anchor || selection.start;
+  const active = selection.active || selection.end || anchor;
+  if (!anchor || !active) return undefined;
+  const pos = (value) => ({
+    line: Math.max(0, Math.trunc(Number(value && value.line) || 0)),
+    character: Math.max(0, Math.trunc(Number(value && value.character) || 0)),
+  });
+  return { anchor: pos(anchor), active: pos(active) };
+}
+
+function samePosition(a, b) {
+  return Boolean(a && b && a.line === b.line && a.character === b.character);
+}
+
+function sameSelection(a, b) {
+  if (!a || !b) return !a && !b;
+  return samePosition(a.anchor, b.anchor) && samePosition(a.active, b.active);
+}
+
 function snapshotOf(doc) {
   if (!doc) return undefined;
-  return { path: doc.path, languageId: doc.languageId, version: doc.version, text: doc.text };
+  const snapshot = {
+    path: doc.path,
+    languageId: doc.languageId,
+    version: doc.version,
+    text: doc.text,
+  };
+  if (doc.selection) snapshot.selection = doc.selection;
+  return snapshot;
 }
 
 function getDocumentSnapshot(pathValue) {
@@ -306,7 +335,7 @@ function getActiveSnapshot() {
   return doc ? snapshotOf(doc) : null;
 }
 
-function putDocument(pathValue, languageId, text, version) {
+function putDocument(pathValue, languageId, text, version, selection) {
   const key = keyFor(pathValue);
   const existing = state.documents.get(key);
   const doc = {
@@ -314,9 +343,32 @@ function putDocument(pathValue, languageId, text, version) {
     languageId: languageId !== undefined ? languageId : existing ? existing.languageId : 'plaintext',
     version: typeof version === 'number' ? version : existing ? existing.version : 1,
     text: text === undefined || text === null ? (existing ? existing.text : '') : String(text),
+    selection:
+      selection !== undefined
+        ? normalizeSelection(selection)
+        : existing && existing.selection
+          ? existing.selection
+          : undefined,
   };
   state.documents.set(key, doc);
   return doc;
+}
+
+function requestWithAck(requestId, event, fallback, timeoutMs) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      if (!state.pendingRequests.delete(requestId)) return;
+      resolve(typeof fallback === 'function' ? fallback() : fallback);
+    }, timeoutMs || 2000);
+    if (timer && typeof timer.unref === 'function') timer.unref();
+    state.pendingRequests.set(requestId, {
+      resolve(msg) {
+        clearTimeout(timer);
+        resolve(msg && typeof msg === 'object' ? msg : { ok: false });
+      },
+    });
+    send(event);
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -1119,10 +1171,98 @@ const bridge = {
       send({ ...extra, type: 'uiRequest', requestId, kind: String(kind) });
     });
   },
-  showDocument(pathValue) {
-    if (pathValue === undefined || pathValue === null || pathValue === '') return false;
-    send({ type: 'openDocument', path: String(pathValue) });
-    return true;
+  showDocument(pathValue, options) {
+    if (pathValue === undefined || pathValue === null || pathValue === '') {
+      return Promise.resolve(false);
+    }
+    const requestId = state.nextId++;
+    const opts = options && typeof options === 'object' ? options : {};
+    const event = { type: 'showDocument', requestId, path: String(pathValue) };
+    const selection = normalizeSelection(opts.selection);
+    if (selection) event.selection = selection;
+    if (opts.preserveFocus) event.preserveFocus = true;
+    if (opts.preview !== undefined) event.preview = Boolean(opts.preview);
+    return requestWithAck(requestId, event, { ok: true }).then((msg) => msg.ok !== false);
+  },
+  saveDocument(pathValue) {
+    if (pathValue === undefined || pathValue === null || pathValue === '') {
+      return Promise.resolve(false);
+    }
+    const requestId = state.nextId++;
+    return requestWithAck(
+      requestId,
+      { type: 'saveDocument', requestId, path: String(pathValue) },
+      { ok: false }
+    ).then((msg) => msg.ok === true);
+  },
+  saveAll(paths) {
+    const requestId = state.nextId++;
+    const list = Array.isArray(paths) ? paths.filter((p) => typeof p === 'string' && p) : [];
+    return requestWithAck(
+      requestId,
+      { type: 'saveAll', requestId, paths: list },
+      { ok: false }
+    ).then((msg) => msg.ok === true);
+  },
+  applyWorkspaceEdit(edit) {
+    const requestId = state.nextId++;
+    const source = edit && typeof edit === 'object' ? edit : {};
+    return requestWithAck(
+      requestId,
+      {
+        type: 'applyWorkspaceEdit',
+        requestId,
+        edits: Array.isArray(source.edits) ? source.edits : [],
+        fileOperations: Array.isArray(source.fileOperations) ? source.fileOperations : [],
+      },
+      { ok: false }
+    ).then((msg) => msg.ok === true);
+  },
+  clipboardRead() {
+    const requestId = state.nextId++;
+    return requestWithAck(
+      requestId,
+      { type: 'clipboardRead', requestId },
+      { ok: true, value: '' }
+    ).then((msg) => (typeof msg.value === 'string' ? msg.value : ''));
+  },
+  clipboardWrite(text) {
+    const requestId = state.nextId++;
+    return requestWithAck(
+      requestId,
+      { type: 'clipboardWrite', requestId, text: String(text === undefined || text === null ? '' : text) },
+      { ok: true }
+    ).then((msg) => msg.ok !== false);
+  },
+  terminalCreate(id, options) {
+    const opts = options && typeof options === 'object' ? options : {};
+    const msg = {
+      type: 'terminalCreate',
+      id: Number(id) || 0,
+      name: typeof opts.name === 'string' ? opts.name : 'terminal',
+    };
+    if (typeof opts.cwd === 'string' && opts.cwd) msg.cwd = opts.cwd;
+    if (opts.shellPath) msg.shellPath = String(opts.shellPath);
+    if (Array.isArray(opts.shellArgs)) msg.shellArgs = opts.shellArgs.map(String);
+    if (opts.env && typeof opts.env === 'object') msg.env = opts.env;
+    send(msg);
+  },
+  terminalSendText(id, text, addNewline) {
+    send({
+      type: 'terminalSendText',
+      id: Number(id) || 0,
+      text: String(text === undefined || text === null ? '' : text),
+      addNewline: addNewline !== false,
+    });
+  },
+  terminalShow(id, preserveFocus) {
+    send({ type: 'terminalShow', id: Number(id) || 0, preserveFocus: Boolean(preserveFocus) });
+  },
+  terminalHide(id) {
+    send({ type: 'terminalHide', id: Number(id) || 0 });
+  },
+  terminalDispose(id) {
+    send({ type: 'terminalDispose', id: Number(id) || 0 });
   },
   registerCommand(command, handler, token) {
     state.commands.set(String(command), { handler, token });
@@ -1255,6 +1395,7 @@ const bridge = {
     documentOpened() {},
     documentChanged() {},
     documentSaved() {},
+    selectionChanged() {},
     progressCancel() {},
   },
 };
@@ -2245,19 +2386,46 @@ function handleSetActiveEditor(msg) {
     bridge.dispatch.activeEditorChanged(null);
     return;
   }
-  let doc = state.documents.get(keyFor(editor.path));
-  if (editor.text !== undefined && editor.text !== null) {
-    doc = putDocument(editor.path, editor.languageId, editor.text, editor.version);
-  } else if (!doc) {
-    doc = putDocument(editor.path, editor.languageId, '', editor.version);
-  } else if (editor.languageId !== undefined || editor.version !== undefined) {
-    doc = putDocument(editor.path, editor.languageId, doc.text, editor.version);
-  }
   const key = keyFor(editor.path);
+  const wasActive = state.activeKey === key;
+  const existing = state.documents.get(key);
+  const priorSelection = existing ? existing.selection : undefined;
+  const incomingSelection = normalizeSelection(editor.selection);
+  let doc;
+  if (editor.text !== undefined && editor.text !== null) {
+    doc = putDocument(
+      editor.path,
+      editor.languageId,
+      editor.text,
+      editor.version,
+      incomingSelection
+    );
+  } else if (!existing) {
+    doc = putDocument(editor.path, editor.languageId, '', editor.version, incomingSelection);
+  } else if (editor.languageId !== undefined || editor.version !== undefined || incomingSelection) {
+    doc = putDocument(
+      editor.path,
+      editor.languageId,
+      existing.text,
+      editor.version,
+      incomingSelection !== undefined ? incomingSelection : existing.selection
+    );
+  } else {
+    doc = existing;
+  }
+  const selectionChanged = wasActive && !sameSelection(priorSelection, incomingSelection ?? priorSelection);
   state.activeKey = key;
   afterActivation([`onLanguage:${doc.languageId}`], () => {
     const latest = state.documents.get(key) || doc;
-    bridge.dispatch.activeEditorChanged(snapshotOf(latest));
+    const snapshot = snapshotOf(latest);
+    if (!wasActive) {
+      bridge.dispatch.activeEditorChanged(snapshot);
+      if (snapshot.selection) bridge.dispatch.selectionChanged(snapshot);
+    } else if (selectionChanged) {
+      bridge.dispatch.selectionChanged(snapshot);
+    } else {
+      bridge.dispatch.activeEditorChanged(snapshot);
+    }
   });
 }
 
@@ -2269,6 +2437,14 @@ function handleUpdateSettings(msg) {
 function handleAckEdit(msg) {
   const resolve = state.pendingEdits.get(msg.id);
   if (resolve) resolve(msg.ok !== false);
+}
+
+function handleAck(msg) {
+  const id = typeof msg.id === 'number' ? msg.id : Number(msg.id);
+  const entry = state.pendingRequests.get(id);
+  if (!entry) return;
+  state.pendingRequests.delete(id);
+  entry.resolve(msg);
 }
 
 function handleAckSettingUpdate(msg) {
@@ -2396,6 +2572,9 @@ function handleLine(line) {
         break;
       case 'ackEdit':
         handleAckEdit(msg);
+        break;
+      case 'ack':
+        handleAck(msg);
         break;
       case 'ackSettingUpdate':
         handleAckSettingUpdate(msg);

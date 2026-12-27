@@ -87,6 +87,46 @@ impl Workbench {
         self.start_terminal_spec(spec, cx);
     }
 
+    /// Start (or switch to) an extension-created terminal described by
+    /// `window.createTerminal`.
+    pub(super) fn start_extension_terminal(
+        &mut self,
+        shell_path: Option<&str>,
+        shell_args: &[String],
+        cwd: Option<PathBuf>,
+        env: Vec<(String, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        let cwd = cwd.or_else(|| self.workspace.root.clone());
+        let rows = self.terminal_rows_hint();
+        let cols = self.terminal_cols_hint();
+        let spec = match shell_path.map(str::trim).filter(|p| !p.is_empty()) {
+            Some(path) => {
+                let mut command = vec![path.to_string()];
+                command.extend(shell_args.iter().cloned());
+                TerminalSpec {
+                    command,
+                    cwd,
+                    env,
+                    rows,
+                    cols,
+                }
+            }
+            None => {
+                let mut spec = TerminalSpec::shell(
+                    self.settings.terminal_shell.as_deref(),
+                    cwd,
+                    rows,
+                    cols,
+                );
+                spec.command.extend(shell_args.iter().cloned());
+                spec.env = env;
+                spec
+            }
+        };
+        self.start_terminal_spec(spec, cx);
+    }
+
     fn terminal_rows_hint(&self) -> u16 {
         (((self.panel_h - PANEL_HEADER_H - 12.0) / TERM_LINE_H).floor() as i64).clamp(4, 200) as u16
     }

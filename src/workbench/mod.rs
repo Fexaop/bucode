@@ -400,6 +400,14 @@ pub enum Overlay {
     ExtInput(ExtInputState),
 }
 
+/// Clipboard operations requested by the extension host. They are queued on
+/// the UI thread and completed in `render` where a `Window` is available.
+#[derive(Debug)]
+pub(super) enum ExtClipboardOp {
+    Read(i64),
+    Write(i64, String),
+}
+
 #[derive(Clone, Debug)]
 pub enum ContextMenuTarget {
     Editor,
@@ -692,6 +700,10 @@ pub struct Workbench {
     pub active_webview: Option<String>,
     ext_open_docs: HashMap<PathBuf, u64>,
     ext_active: Option<PathBuf>,
+    ext_active_selection: Option<crate::services::exthost::ExtSelection>,
+    ext_clipboard: Vec<ExtClipboardOp>,
+    ext_terminals: BTreeMap<i64, extensions::ExtTerminalState>,
+    ext_terminal_active: Option<i64>,
     ext_request_counter: i64,
     ext_tree_request_counter: i64,
     pub(super) ext_lang_pending: HashMap<i64, crate::services::lsp::LspRequestTag>,
@@ -827,6 +839,10 @@ impl Workbench {
             active_webview: None,
             ext_open_docs: HashMap::new(),
             ext_active: None,
+            ext_active_selection: None,
+            ext_clipboard: Vec::new(),
+            ext_terminals: BTreeMap::new(),
+            ext_terminal_active: None,
             ext_request_counter: 0,
             ext_tree_request_counter: 0,
             ext_lang_pending: HashMap::new(),
@@ -2985,6 +3001,7 @@ impl Render for Workbench {
         self.ensure_watcher(cx);
         self.ensure_git_status(cx);
         self.ensure_exthost(cx);
+        self.flush_ext_clipboard(window);
         self.sync_exthost_documents();
         self.autosave_after_render(cx);
         let sidebar_w = if self.sidebar_visible { self.sidebar_w } else { 0.0 };

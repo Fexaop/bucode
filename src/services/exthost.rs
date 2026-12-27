@@ -369,6 +369,10 @@ pub struct ActiveEditorSnapshot {
     pub text: String,
     #[serde(default = "initial_version")]
     pub version: i64,
+    /// Current selection anchor (orientation start) and active cursor. Positions
+    /// use 0-based line and UTF-16 character units.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<ExtSelection>,
 }
 
 fn plaintext() -> String {
@@ -390,6 +394,7 @@ impl ActiveEditorSnapshot {
             language_id: language_id.into(),
             text: text.into(),
             version: 1,
+            selection: None,
         }
     }
 
@@ -397,6 +402,67 @@ impl ActiveEditorSnapshot {
         self.version = version;
         self
     }
+
+    pub fn with_selection(mut self, selection: ExtSelection) -> Self {
+        self.selection = Some(selection);
+        self
+    }
+}
+
+/// A selection in a document (VS Code's `anchor` to `active` direction).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtSelection {
+    #[serde(default)]
+    pub anchor: ExtPosition,
+    #[serde(default)]
+    pub active: ExtPosition,
+}
+
+impl ExtSelection {
+    pub fn new(anchor: ExtPosition, active: ExtPosition) -> Self {
+        Self { anchor, active }
+    }
+}
+
+/// One text edit in a `WorkspaceEdit`, grouped by file path.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtWorkspaceTextEdit {
+    pub path: PathBuf,
+    #[serde(default)]
+    pub start: ExtPosition,
+    #[serde(default)]
+    pub end: ExtPosition,
+    #[serde(default)]
+    pub text: String,
+}
+
+/// File/folder operations in a `WorkspaceEdit` (`createFile`, `deleteFile`,
+/// `renameFile`). Applied in order before text edits.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ExtFileOperation {
+    Create {
+        path: PathBuf,
+        #[serde(default)]
+        overwrite: bool,
+        #[serde(default, rename = "ignoreIfExists")]
+        ignore_if_exists: bool,
+    },
+    Delete {
+        path: PathBuf,
+        #[serde(default)]
+        recursive: bool,
+        #[serde(default, rename = "ignoreIfNotExists")]
+        ignore_if_not_exists: bool,
+    },
+    Rename {
+        #[serde(rename = "oldPath")]
+        old_path: PathBuf,
+        #[serde(rename = "newPath")]
+        new_path: PathBuf,
+        #[serde(default)]
+        overwrite: bool,
+    },
 }
 
 /// One incremental text replacement in the extension host's copy of a
@@ -589,6 +655,18 @@ pub enum ExtHostMessage {
     UpdateSettings { settings: Value },
     #[serde(rename = "ackEdit")]
     AckEdit { id: i64, ok: bool },
+    /// Generic acknowledgement for host -> parent requests (show document,
+    /// save, workspace edits, clipboard, terminal/output). `value` carries
+    /// read results such as clipboard text.
+    #[serde(rename = "ack")]
+    Ack {
+        id: i64,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: Option<Value>,
+    },
     #[serde(rename = "ackSettingUpdate")]
     AckSettingUpdate {
         id: i64,
@@ -781,6 +859,55 @@ pub enum ExtHostEvent {
     ContextKey { key: String, value: Value },
     /// The extension asked to open a document (`vscode.open`, `vscode.openWith`).
     OpenDocument { path: PathBuf },
+    /// `window.showTextDocument(...)`; the parent should activate the editor
+    /// (optionally setting the selection/focus) and acknowledge with `ack`.
+    ShowDocument {
+        request_id: i64,
+        path: PathBuf,
+        selection: Option<ExtSelection>,
+        preserve_focus: bool,
+        preview: bool,
+    },
+    /// `TextDocument.save()` request.
+    SaveDocument { request_id: i64, path: PathBuf },
+    /// `workspace.saveAll()` request for the listed paths.
+    SaveAll {
+        request_id: i64,
+        paths: Vec<PathBuf>,
+    },
+    /// `workspace.applyEdit(...)` request (text edits + file operations).
+    ApplyWorkspaceEdit {
+        request_id: i64,
+        edits: Vec<ExtWorkspaceTextEdit>,
+        file_operations: Vec<ExtFileOperation>,
+    },
+    /// `env.clipboard.readText()`.
+    ClipboardRead { request_id: i64 },
+    /// `env.clipboard.writeText(text)`.
+    ClipboardWrite { request_id: i64, text: String },
+    /// Output channel `show()` / `hide()`.
+    OutputShow {
+        channel: String,
+        preserve_focus: bool,
+    },
+    /// `window.createTerminal(...)`.
+    TerminalCreate {
+        id: i64,
+        name: String,
+        cwd: Option<PathBuf>,
+        shell_path: Option<String>,
+        shell_args: Vec<String>,
+        env: std::collections::BTreeMap<String, String>,
+    },
+    /// `terminal.sendText(text, addNewline)`.
+    TerminalSendText {
+        id: i64,
+        text: String,
+        add_newline: bool,
+    },
+    TerminalShow { id: i64, preserve_focus: bool },
+    TerminalHide { id: i64 },
+    TerminalDispose { id: i64 },
     /// `vscode.debug.startDebugging(folder, nameOrConfiguration)`.
     DebugStart {
         request_id: i64,
@@ -1227,6 +1354,33 @@ impl ExtensionHost {
         })
     }
 
+    /// Generic acknowledgement for host -> parent requests (show/save,
+    /// clipboard, workspace edits, terminal/output).
+    pub fn ack_request(&self, id: i64, ok: bool, error: Option<String>) -> bool {
+        self.send(ExtHostMessage::Ack {
+            id,
+            ok,
+            error,
+            value: None,
+        })
+    }
+
+    /// Like [`ExtensionHost::ack_request`] with a JSON result value.
+    pub fn ack_request_value(
+        &self,
+        id: i64,
+        ok: bool,
+        error: Option<String>,
+        value: Value,
+    ) -> bool {
+        self.send(ExtHostMessage::Ack {
+            id,
+            ok,
+            error,
+            value: Some(value),
+        })
+    }
+
     /// Ask a contributed `TreeDataProvider` for its root or child items.
     pub fn request_tree_children(
         &self,
@@ -1657,6 +1811,118 @@ struct RawOpenDocument {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct RawShowDocument {
+    #[serde(default)]
+    request_id: i64,
+    #[serde(default)]
+    path: PathBuf,
+    #[serde(default)]
+    selection: Option<ExtSelection>,
+    #[serde(default)]
+    preserve_focus: bool,
+    #[serde(default)]
+    preview: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawSaveDocument {
+    #[serde(default)]
+    request_id: i64,
+    #[serde(default)]
+    path: PathBuf,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawSaveAll {
+    #[serde(default)]
+    request_id: i64,
+    #[serde(default)]
+    paths: Vec<PathBuf>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawApplyWorkspaceEdit {
+    #[serde(default)]
+    request_id: i64,
+    #[serde(default)]
+    edits: Vec<ExtWorkspaceTextEdit>,
+    #[serde(default, rename = "fileOperations")]
+    file_operations: Vec<ExtFileOperation>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawClipboardRead {
+    #[serde(default)]
+    request_id: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawClipboardWrite {
+    #[serde(default)]
+    request_id: i64,
+    #[serde(default)]
+    text: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawOutputShow {
+    #[serde(default)]
+    channel: String,
+    #[serde(default)]
+    preserve_focus: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawTerminalCreate {
+    #[serde(default)]
+    id: i64,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    cwd: Option<PathBuf>,
+    #[serde(default)]
+    shell_path: Option<String>,
+    #[serde(default)]
+    shell_args: Vec<String>,
+    #[serde(default)]
+    env: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawTerminalSendText {
+    #[serde(default)]
+    id: i64,
+    #[serde(default)]
+    text: String,
+    #[serde(default = "default_true")]
+    add_newline: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawTerminalShow {
+    #[serde(default)]
+    id: i64,
+    #[serde(default)]
+    preserve_focus: bool,
+}
+
+#[derive(Deserialize)]
+struct RawTerminalId {
+    #[serde(default)]
+    id: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RawDebugStart {
     #[serde(default)]
     request_id: i64,
@@ -1964,6 +2230,104 @@ fn parse_event(value: Value) -> Result<Option<ExtHostEvent>, String> {
             let raw: RawOpenDocument =
                 serde_json::from_value(value).map_err(|e| format!("bad openDocument event: {e}"))?;
             ExtHostEvent::OpenDocument { path: raw.path }
+        }
+        "showDocument" => {
+            let raw: RawShowDocument =
+                serde_json::from_value(value).map_err(|e| format!("bad showDocument event: {e}"))?;
+            ExtHostEvent::ShowDocument {
+                request_id: raw.request_id,
+                path: raw.path,
+                selection: raw.selection,
+                preserve_focus: raw.preserve_focus,
+                preview: raw.preview,
+            }
+        }
+        "saveDocument" => {
+            let raw: RawSaveDocument =
+                serde_json::from_value(value).map_err(|e| format!("bad saveDocument event: {e}"))?;
+            ExtHostEvent::SaveDocument {
+                request_id: raw.request_id,
+                path: raw.path,
+            }
+        }
+        "saveAll" => {
+            let raw: RawSaveAll =
+                serde_json::from_value(value).map_err(|e| format!("bad saveAll event: {e}"))?;
+            ExtHostEvent::SaveAll {
+                request_id: raw.request_id,
+                paths: raw.paths,
+            }
+        }
+        "applyWorkspaceEdit" => {
+            let raw: RawApplyWorkspaceEdit = serde_json::from_value(value)
+                .map_err(|e| format!("bad applyWorkspaceEdit event: {e}"))?;
+            ExtHostEvent::ApplyWorkspaceEdit {
+                request_id: raw.request_id,
+                edits: raw.edits,
+                file_operations: raw.file_operations,
+            }
+        }
+        "clipboardRead" => {
+            let raw: RawClipboardRead = serde_json::from_value(value)
+                .map_err(|e| format!("bad clipboardRead event: {e}"))?;
+            ExtHostEvent::ClipboardRead {
+                request_id: raw.request_id,
+            }
+        }
+        "clipboardWrite" => {
+            let raw: RawClipboardWrite = serde_json::from_value(value)
+                .map_err(|e| format!("bad clipboardWrite event: {e}"))?;
+            ExtHostEvent::ClipboardWrite {
+                request_id: raw.request_id,
+                text: raw.text,
+            }
+        }
+        "outputShow" => {
+            let raw: RawOutputShow =
+                serde_json::from_value(value).map_err(|e| format!("bad outputShow event: {e}"))?;
+            ExtHostEvent::OutputShow {
+                channel: raw.channel,
+                preserve_focus: raw.preserve_focus,
+            }
+        }
+        "terminalCreate" => {
+            let raw: RawTerminalCreate = serde_json::from_value(value)
+                .map_err(|e| format!("bad terminalCreate event: {e}"))?;
+            ExtHostEvent::TerminalCreate {
+                id: raw.id,
+                name: raw.name,
+                cwd: raw.cwd,
+                shell_path: raw.shell_path,
+                shell_args: raw.shell_args,
+                env: raw.env,
+            }
+        }
+        "terminalSendText" => {
+            let raw: RawTerminalSendText = serde_json::from_value(value)
+                .map_err(|e| format!("bad terminalSendText event: {e}"))?;
+            ExtHostEvent::TerminalSendText {
+                id: raw.id,
+                text: raw.text,
+                add_newline: raw.add_newline,
+            }
+        }
+        "terminalShow" => {
+            let raw: RawTerminalShow = serde_json::from_value(value)
+                .map_err(|e| format!("bad terminalShow event: {e}"))?;
+            ExtHostEvent::TerminalShow {
+                id: raw.id,
+                preserve_focus: raw.preserve_focus,
+            }
+        }
+        "terminalHide" => {
+            let raw: RawTerminalId =
+                serde_json::from_value(value).map_err(|e| format!("bad terminalHide event: {e}"))?;
+            ExtHostEvent::TerminalHide { id: raw.id }
+        }
+        "terminalDispose" => {
+            let raw: RawTerminalId = serde_json::from_value(value)
+                .map_err(|e| format!("bad terminalDispose event: {e}"))?;
+            ExtHostEvent::TerminalDispose { id: raw.id }
         }
         "startDebugging" => {
             let raw: RawDebugStart = serde_json::from_value(value)

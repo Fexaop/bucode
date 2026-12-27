@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use bucode::services::exthost::{
     ActiveEditorSnapshot, CommandContribution, ExtDebugBreakpoint, ExtDebugSession, ExtEdit,
-    ExtHostEvent, ExtHostMessage, ExtPosition, ExtTextChange, ExtensionHost,
-    ExtensionHostOptions, ExtensionInfo,
+    ExtFileOperation, ExtHostEvent, ExtHostMessage, ExtPosition, ExtSelection, ExtTextChange,
+    ExtWorkspaceTextEdit, ExtensionHost, ExtensionHostOptions, ExtensionInfo,
 };
 use serde_json::{Value, json};
 
@@ -187,6 +187,18 @@ fn wait_language_response(
             ..
         } => (kind, matched, ok, result, error),
         other => unreachable!("unexpected event: {other:?}"),
+    }
+}
+
+fn wait_info_message(h: &mut HostHarness, timeout: Duration, prefix: &str) -> String {
+    let event = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::Message { level, text } if level == "info" && text.starts_with(prefix))
+        })
+        .unwrap_or_else(|| panic!("timed out waiting for message '{prefix}'; events: {:?}", h.events));
+    match event {
+        ExtHostEvent::Message { text, .. } => text,
+        other => unreachable!("unexpected: {other:?}"),
     }
 }
 
@@ -879,11 +891,21 @@ exports.activate = function (context) {
         other => unreachable!("unexpected: {other:?}"),
     }
     let opened = h
-        .wait_for(timeout, |e| matches!(e, ExtHostEvent::OpenDocument { .. }))
-        .expect("vscode.openWith should emit OpenDocument instead of failing");
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::ShowDocument { .. }))
+        .expect("vscode.openWith should emit ShowDocument instead of failing");
     match opened {
-        ExtHostEvent::OpenDocument { path } => {
+        ExtHostEvent::ShowDocument {
+            request_id,
+            path,
+            selection,
+            preserve_focus,
+            preview,
+        } => {
             assert_eq!(path, workspace.join("disk.txt"));
+            assert_eq!(selection, None);
+            assert!(!preserve_focus);
+            assert!(!preview);
+            assert!(h.host.ack_request(request_id, true, None));
         }
         other => unreachable!("unexpected: {other:?}"),
     }
@@ -3031,5 +3053,368 @@ exports.activate = function () {
     .expect("onDidOpenTextDocument should see the contributed language id");
 
     assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn editor_workspace_clipboard_and_terminal_bridge_work() {
+    let root = temp_root("bridge");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    let main = r#"
+const vscode = require('vscode');
+const path = require('path');
+
+exports.activate = function (context) {
+  const report = (tag, value) => vscode.window.showInformationMessage('bridge:' + tag + ':' + value);
+  context.subscriptions.push(vscode.window.onDidChangeTextEditorSelection(function (event) {
+    const s = event.selections[0];
+    report('selection', s.anchor.line + ',' + s.anchor.character + '>' + s.active.line + ',' + s.active.character);
+  }));
+  context.subscriptions.push(vscode.commands.registerCommand('bridge.run', async function () {
+    const root = vscode.workspace.rootPath;
+    const uri = vscode.Uri.file(path.join(root, 'hello.txt'));
+    const editor = await vscode.window.showTextDocument(uri, {
+      selection: new vscode.Range(1, 0, 1, 4),
+      preserveFocus: true,
+      preview: false
+    });
+    report('open', editor.document.fileName + ':' + editor.document.getText() + ':' +
+      editor.selection.anchor.line + ',' + editor.selection.anchor.character + '-' +
+      editor.selection.active.line + ',' + editor.selection.active.character);
+    const saved = await editor.document.save();
+    report('saved', saved);
+    const all = await vscode.workspace.saveAll();
+    report('saveAll', all);
+    const edit = new vscode.WorkspaceEdit();
+    edit.replace(uri, new vscode.Range(0, 0, 0, 3), 'HEY');
+    const created = vscode.Uri.file(path.join(root, 'new.txt'));
+    const oldFile = vscode.Uri.file(path.join(root, 'old.txt'));
+    const deleted = vscode.Uri.file(path.join(root, 'gone.txt'));
+    edit.createFile(created, { overwrite: true });
+    edit.insert(created, new vscode.Position(0, 0), 'created!');
+    edit.renameFile(oldFile, vscode.Uri.file(path.join(root, 'moved.txt')), { overwrite: true });
+    edit.deleteFile(deleted, { ignoreIfNotExists: true });
+    const applied = await vscode.workspace.applyEdit(edit);
+    report('edit', applied);
+    await vscode.env.clipboard.writeText('clip-out');
+    const clip = await vscode.env.clipboard.readText();
+    report('clip', clip);
+    const term = vscode.window.createTerminal({
+      name: 'ExtSh',
+      cwd: root,
+      shellPath: '/bin/sh',
+      shellArgs: ['-l'],
+      env: { EXT_MARK: 'yes' }
+    });
+    term.sendText('echo ext-term', true);
+    term.show(false);
+    term.hide();
+    report('term', term.name + ':' + vscode.window.terminals.length + ':' +
+      (vscode.window.activeTerminal === term));
+    term.dispose();
+    const channel = vscode.window.createOutputChannel('Ext Log', { log: true });
+    channel.appendLine('plain line');
+    channel.info('info msg');
+    channel.logLevel = vscode.LogLevel.Trace;
+    channel.debug('debug', 1);
+    channel.warn('warn msg');
+    channel.error('error msg');
+    channel.show(true);
+    report('output', channel.name + ':' + channel.logLevel);
+    report('done', 'ok');
+  }));
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "bridge-ext",
+        &json!({
+            "name": "bridge-ext",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "extension.js",
+            "activationEvents": ["onCommand:bridge.run"],
+            "contributes": { "commands": [{ "command": "bridge.run", "title": "Bridge Run" }] }
+        }),
+        "extension.js",
+        main,
+    );
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace.clone()),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    h.wait_ready(timeout);
+    let hello_path = workspace.join("hello.txt");
+    assert!(h.host.did_open(
+        hello_path.clone(),
+        "plaintext".to_string(),
+        "hello\nworld".to_string(),
+        1
+    ));
+    assert!(h.host.set_active_editor(Some(
+        ActiveEditorSnapshot::new(&hello_path, "plaintext", "hello\nworld").with_version(1)
+    )));
+    assert!(h.host.execute_command("bridge.run", 77));
+
+    let show = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::ShowDocument { .. }))
+        .expect("showTextDocument request");
+    match show {
+        ExtHostEvent::ShowDocument {
+            request_id,
+            path,
+            selection,
+            preserve_focus,
+            preview,
+        } => {
+            assert_eq!(path, hello_path);
+            assert_eq!(
+                selection,
+                Some(ExtSelection::new(ExtPosition::new(1, 0), ExtPosition::new(1, 4)))
+            );
+            assert!(preserve_focus);
+            assert!(!preview);
+            assert!(h.host.set_active_editor(Some(
+                ActiveEditorSnapshot::new(&hello_path, "plaintext", "hello\nworld")
+                    .with_version(1)
+                    .with_selection(ExtSelection::new(
+                        ExtPosition::new(1, 0),
+                        ExtPosition::new(1, 4)
+                    ))
+            )));
+            assert!(h.host.ack_request(request_id, true, None));
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    let open = wait_info_message(&mut h, timeout, "bridge:open:");
+    assert!(
+        open.contains("hello\nworld") && open.ends_with(":1,0-1,4"),
+        "{open:?}"
+    );
+    let selection = wait_info_message(&mut h, timeout, "bridge:selection:");
+    assert_eq!(selection, "bridge:selection:1,0>1,4");
+
+    let save = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::SaveDocument { .. }))
+        .expect("document.save request");
+    match save {
+        ExtHostEvent::SaveDocument { request_id, path } => {
+            assert_eq!(path, hello_path);
+            assert!(h.host.ack_request(request_id, true, None));
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    assert_eq!(wait_info_message(&mut h, timeout, "bridge:saved:"), "bridge:saved:true");
+
+    let save_all = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::SaveAll { .. }))
+        .expect("saveAll request");
+    match save_all {
+        ExtHostEvent::SaveAll { request_id, paths } => {
+            assert!(paths.contains(&hello_path), "paths: {paths:?}");
+            assert!(h.host.ack_request(request_id, true, None));
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    assert_eq!(wait_info_message(&mut h, timeout, "bridge:saveAll:"), "bridge:saveAll:true");
+
+    let edit = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::ApplyWorkspaceEdit { .. }))
+        .expect("applyEdit request");
+    match edit {
+        ExtHostEvent::ApplyWorkspaceEdit {
+            request_id,
+            edits,
+            file_operations,
+        } => {
+            assert_eq!(
+                edits,
+                vec![
+                    ExtWorkspaceTextEdit {
+                        path: hello_path.clone(),
+                        start: ExtPosition::new(0, 0),
+                        end: ExtPosition::new(0, 3),
+                        text: "HEY".to_string(),
+                    },
+                    ExtWorkspaceTextEdit {
+                        path: workspace.join("new.txt"),
+                        start: ExtPosition::new(0, 0),
+                        end: ExtPosition::new(0, 0),
+                        text: "created!".to_string(),
+                    },
+                ]
+            );
+            assert_eq!(file_operations.len(), 3, "{file_operations:?}");
+            assert_eq!(
+                file_operations[0],
+                ExtFileOperation::Create {
+                    path: workspace.join("new.txt"),
+                    overwrite: true,
+                    ignore_if_exists: false,
+                }
+            );
+            assert_eq!(
+                file_operations[1],
+                ExtFileOperation::Rename {
+                    old_path: workspace.join("old.txt"),
+                    new_path: workspace.join("moved.txt"),
+                    overwrite: true,
+                }
+            );
+            assert_eq!(
+                file_operations[2],
+                ExtFileOperation::Delete {
+                    path: workspace.join("gone.txt"),
+                    recursive: false,
+                    ignore_if_not_exists: true,
+                }
+            );
+            assert!(h.host.ack_request(request_id, true, None));
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    assert_eq!(wait_info_message(&mut h, timeout, "bridge:edit:"), "bridge:edit:true");
+
+    let clip_write = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::ClipboardWrite { .. }))
+        .expect("clipboard.writeText request");
+    match clip_write {
+        ExtHostEvent::ClipboardWrite { request_id, text } => {
+            assert_eq!(text, "clip-out");
+            assert!(h.host.ack_request(request_id, true, None));
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    let clip_read = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::ClipboardRead { .. }))
+        .expect("clipboard.readText request");
+    match clip_read {
+        ExtHostEvent::ClipboardRead { request_id } => {
+            assert!(request_id > 0);
+            assert!(h.host.ack_request_value(
+                request_id,
+                true,
+                None,
+                Value::String("clip-in".to_string())
+            ));
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    assert_eq!(wait_info_message(&mut h, timeout, "bridge:clip:"), "bridge:clip:clip-in");
+
+    let create = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::TerminalCreate { .. }))
+        .expect("terminalCreate event");
+    let term_id = match create {
+        ExtHostEvent::TerminalCreate {
+            id,
+            name,
+            cwd,
+            shell_path,
+            shell_args,
+            env,
+        } => {
+            assert_eq!(name, "ExtSh");
+            assert_eq!(cwd, Some(workspace.clone()));
+            assert_eq!(shell_path.as_deref(), Some("/bin/sh"));
+            assert_eq!(shell_args, vec!["-l".to_string()]);
+            assert_eq!(env.get("EXT_MARK").map(String::as_str), Some("yes"));
+            id
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    };
+    let send = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::TerminalSendText { .. }))
+        .expect("terminalSendText event");
+    match send {
+        ExtHostEvent::TerminalSendText {
+            id,
+            text,
+            add_newline,
+        } => {
+            assert_eq!(id, term_id);
+            assert_eq!(text, "echo ext-term");
+            assert!(add_newline);
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    let show = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::TerminalShow { .. }))
+        .expect("terminalShow event");
+    match show {
+        ExtHostEvent::TerminalShow { id, preserve_focus } => {
+            assert_eq!(id, term_id);
+            assert!(!preserve_focus);
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    let hide = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::TerminalHide { .. }))
+        .expect("terminalHide event");
+    assert!(matches!(hide, ExtHostEvent::TerminalHide { id } if id == term_id));
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "bridge:term:"),
+        "bridge:term:ExtSh:1:true"
+    );
+    let dispose = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::TerminalDispose { .. }))
+        .expect("terminalDispose event");
+    assert!(matches!(dispose, ExtHostEvent::TerminalDispose { id } if id == term_id));
+
+    let mut outputs = Vec::new();
+    let mut output_show = None;
+    let deadline = Instant::now() + timeout;
+    while (outputs.len() < 5 || output_show.is_none()) && Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let event = match h.rx.recv_timeout(remaining) {
+            Ok(event) => event,
+            Err(_) => break,
+        };
+        match event {
+            ExtHostEvent::Output { channel, text } if channel == "Ext Log" => {
+                outputs.push(text);
+            }
+            ExtHostEvent::OutputShow {
+                channel,
+                preserve_focus,
+            } if channel == "Ext Log" => {
+                output_show = Some(preserve_focus);
+            }
+            other => h.events.push(other),
+        }
+    }
+    assert_eq!(
+        outputs,
+        vec![
+            "plain line\n".to_string(),
+            "info msg\n".to_string(),
+            "debug 1\n".to_string(),
+            "warn msg\n".to_string(),
+            "error msg\n".to_string(),
+        ]
+    );
+    assert_eq!(output_show, Some(true));
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "bridge:output:"),
+        format!("bridge:output:Ext Log:{}", 1)
+    );
+    assert_eq!(wait_info_message(&mut h, timeout, "bridge:done:"), "bridge:done:ok");
+
+    let result = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::CommandResult { request_id: 77, .. })
+        })
+        .expect("command result");
+    match result {
+        ExtHostEvent::CommandResult { ok, error, .. } => assert!(ok, "error: {error:?}"),
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    let code = h.shutdown_and_wait(timeout);
+    assert_eq!(code, Some(0));
     let _ = fs::remove_dir_all(&root);
 }

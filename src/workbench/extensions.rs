@@ -2,28 +2,42 @@
 //! sync, command palette contributions, status bar items, applying extension
 //! edits, and the Extensions sidebar view.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use blenderui::prelude::*;
 
 use crate::model::debug::normalize_debug_path;
-use crate::model::document::{Position, char_col_from_utf16};
+use crate::model::document::{Position, TextDocument, char_col_from_utf16, utf16_col};
 use crate::model::launch::parse_launch_json;
 use crate::model::syntax::{GrammarSpec, Language, LanguageSpec};
 use crate::services::exthost::{
-    ActiveEditorSnapshot, ExtDebugBreakpoint, ExtDebugSession, ExtEdit, ExtHostEvent,
-    ExtHostEventCallback, ExtHostMessage, ExtPosition, ExtTextChange, ExtensionHost,
-    ExtensionHostOptions, ExtTreeItem, ViewContainerContribution, ViewContribution,
+    ActiveEditorSnapshot, ExtDebugBreakpoint, ExtDebugSession, ExtEdit, ExtFileOperation,
+    ExtHostEvent, ExtHostEventCallback, ExtHostMessage, ExtPosition, ExtSelection,
+    ExtTextChange, ExtWorkspaceTextEdit, ExtensionHost, ExtensionHostOptions, ExtTreeItem,
+    ViewContainerContribution, ViewContribution,
 };
 use crate::services::lsp::Diagnostic;
 use crate::services::{marketplace, vsix};
 use serde_json::Value;
 
 use super::{
-    ContextMenuTarget, ExtInputState, ExtNotification, ExtPickState, ExtProgressState, FocusArea,
-    InputPurpose, Overlay, SidebarView, Workbench,
+    ContextMenuTarget, ExtClipboardOp, ExtInputState, ExtNotification, ExtPickState,
+    ExtProgressState, FocusArea, InputPurpose, Overlay, PanelTab, SidebarView, Workbench,
 };
+
+/// Connection details for a terminal created by an extension
+/// (`window.createTerminal`). The workbench has one visible terminal view;
+/// switching between extension terminals restarts the PTY with the matching
+/// configuration.
+#[derive(Clone, Debug)]
+pub(super) struct ExtTerminalState {
+    name: String,
+    cwd: Option<PathBuf>,
+    shell_path: Option<String>,
+    shell_args: Vec<String>,
+    env: Vec<(String, String)>,
+}
 
 fn extension_letter_icon(display_name: &str, id: &str) -> Div {
     let letter = display_name
@@ -125,6 +139,10 @@ impl Workbench {
         self.active_webview = None;
         self.ext_open_docs.clear();
         self.ext_active = None;
+        self.ext_active_selection = None;
+        self.ext_clipboard.clear();
+        self.ext_terminals.clear();
+        self.ext_terminal_active = None;
         self.ext_lang_pending.clear();
         self.debug.exthost_session_sent = None;
         self.debug.exthost_breakpoints_sent = None;
@@ -173,6 +191,10 @@ impl Workbench {
         self.active_webview = None;
         self.ext_open_docs.clear();
         self.ext_active = None;
+        self.ext_active_selection = None;
+        self.ext_clipboard.clear();
+        self.ext_terminals.clear();
+        self.ext_terminal_active = None;
         self.ext_lang_pending.clear();
         self.debug.exthost_session_sent = None;
         self.debug.exthost_breakpoints_sent = None;
@@ -331,6 +353,10 @@ impl Workbench {
                 self.refresh_extension_views(true);
                 self.ext_open_docs.clear();
                 self.ext_active = None;
+                self.ext_active_selection = None;
+                self.ext_clipboard.clear();
+                self.ext_terminals.clear();
+                self.ext_terminal_active = None;
                 self.load_extension_themes();
                 self.sync_exthost_documents();
             }
@@ -789,6 +815,201 @@ impl Workbench {
                         Some(format!("Cannot open {}: file not found", target.display()));
                 }
             }
+            ExtHostEvent::ShowDocument {
+                request_id,
+                path,
+                selection,
+                preserve_focus,
+                preview: _,
+            } => {
+                let target = self.ext_resolved_path(&path);
+                let prior_focus = self.focus;
+                let mut error = None;
+                if target.is_file() {
+                    self.load_file(&target);
+                    if let Some(selection) = selection {
+                        if let Some(idx) = self.ext_doc_index(&target) {
+                            let doc = &self.docs[idx].doc;
+                            let anchor = Self::doc_position_from_ext(doc, selection.anchor);
+                            let active = Self::doc_position_from_ext(doc, selection.active);
+                            self.docs[idx].doc.set_selection(anchor, active);
+                        }
+                    }
+                    if preserve_focus {
+                        self.focus = prior_focus;
+                    }
+                    self.ensure_cursor_visible();
+                    self.status_message = Some(format!(
+                        "Opened {}",
+                        target
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| target.display().to_string())
+                    ));
+                    self.sync_exthost_documents();
+                } else {
+                    error = Some(format!("file not found: {}", target.display()));
+                    self.status_message =
+                        Some(format!("Cannot open {}: file not found", target.display()));
+                }
+                if let Some(host) = &self.exthost {
+                    host.ack_request(request_id, error.is_none(), error);
+                }
+            }
+            ExtHostEvent::SaveDocument { request_id, path } => {
+                let target = self.ext_resolved_path(&path);
+                let result = match self.ext_doc_index(&target) {
+                    Some(idx) => self.save_ext_document_direct(idx),
+                    None => Err(format!("document is not open: {}", target.display())),
+                };
+                if let Err(err) = &result {
+                    self.status_message = Some(format!("Save failed: {err}"));
+                }
+                if let Some(host) = &self.exthost {
+                    host.ack_request(request_id, result.is_ok(), result.err());
+                }
+            }
+            ExtHostEvent::SaveAll { request_id, paths } => {
+                let targets: Vec<PathBuf> = if paths.is_empty() {
+                    self.docs
+                        .iter()
+                        .filter_map(|o| o.doc.path.clone())
+                        .collect()
+                } else {
+                    paths
+                        .iter()
+                        .map(|p| self.ext_resolved_path(p))
+                        .collect()
+                };
+                let mut failure = None;
+                for target in targets {
+                    if let Some(idx) = self.ext_doc_index(&target) {
+                        if let Err(err) = self.save_ext_document_direct(idx) {
+                            failure = Some(err);
+                            break;
+                        }
+                    }
+                }
+                if let Some(err) = &failure {
+                    self.status_message = Some(format!("Save all failed: {err}"));
+                }
+                if let Some(host) = &self.exthost {
+                    host.ack_request(request_id, failure.is_none(), failure);
+                }
+            }
+            ExtHostEvent::ApplyWorkspaceEdit {
+                request_id,
+                edits,
+                file_operations,
+            } => {
+                let result = self.apply_ext_workspace_edit(&edits, &file_operations);
+                match &result {
+                    Ok(()) => {
+                        self.workspace.reload();
+                        self.status_message = Some("Applied workspace edit".to_string());
+                    }
+                    Err(err) => {
+                        self.status_message = Some(format!("Workspace edit failed: {err}"));
+                    }
+                }
+                if let Some(host) = &self.exthost {
+                    host.ack_request(request_id, result.is_ok(), result.err());
+                }
+            }
+            ExtHostEvent::ClipboardRead { request_id } => {
+                self.ext_clipboard.push(ExtClipboardOp::Read(request_id));
+            }
+            ExtHostEvent::ClipboardWrite { request_id, text } => {
+                self.ext_clipboard
+                    .push(ExtClipboardOp::Write(request_id, text));
+            }
+            ExtHostEvent::OutputShow {
+                channel: _,
+                preserve_focus,
+            } => {
+                self.panel_visible = true;
+                self.panel_tab = PanelTab::Output;
+                if !preserve_focus
+                    && matches!(self.focus, FocusArea::Terminal | FocusArea::DebugConsole)
+                {
+                    self.focus = FocusArea::Editor;
+                }
+            }
+            ExtHostEvent::TerminalCreate {
+                id,
+                name,
+                cwd,
+                shell_path,
+                shell_args,
+                env,
+            } => {
+                let cwd = cwd.map(|p| self.ext_resolved_path(&p));
+                self.ext_terminals.insert(
+                    id,
+                    ExtTerminalState {
+                        name,
+                        cwd,
+                        shell_path,
+                        shell_args,
+                        env: env.into_iter().collect(),
+                    },
+                );
+            }
+            ExtHostEvent::TerminalSendText {
+                id,
+                text,
+                add_newline,
+            } => {
+                if self.ensure_ext_terminal_started(id, cx) {
+                    let mut payload = text;
+                    if add_newline {
+                        payload.push('\r');
+                    }
+                    if let Some(view) = self.terminal.as_mut() {
+                        if let Some(session) = &view.session {
+                            session.write(payload.as_bytes());
+                        }
+                        view.scroll_back = 0;
+                    }
+                }
+            }
+            ExtHostEvent::TerminalShow { id, preserve_focus } => {
+                if self.ensure_ext_terminal_started(id, cx) {
+                    self.panel_visible = true;
+                    self.panel_tab = PanelTab::Terminal;
+                    if !preserve_focus {
+                        self.focus = FocusArea::Terminal;
+                    }
+                }
+            }
+            ExtHostEvent::TerminalHide { id } => {
+                if self.ext_terminal_active == Some(id)
+                    && self.panel_visible
+                    && self.panel_tab == PanelTab::Terminal
+                {
+                    self.panel_visible = false;
+                    if self.focus == FocusArea::Terminal {
+                        self.focus = FocusArea::Editor;
+                    }
+                }
+            }
+            ExtHostEvent::TerminalDispose { id } => {
+                self.ext_terminals.remove(&id);
+                if self.ext_terminal_active == Some(id) {
+                    self.ext_terminal_active = None;
+                    if let Some(view) = self.terminal.take() {
+                        if let Some(session) = view.session {
+                            session.kill();
+                        }
+                    }
+                    if self.panel_visible && self.panel_tab == PanelTab::Terminal {
+                        self.panel_visible = false;
+                        if self.focus == FocusArea::Terminal {
+                            self.focus = FocusArea::Editor;
+                        }
+                    }
+                }
+            }
             ExtHostEvent::DebugStart {
                 request_id,
                 name,
@@ -876,6 +1097,10 @@ impl Workbench {
                 self.active_webview = None;
                 self.ext_open_docs.clear();
                 self.ext_active = None;
+                self.ext_active_selection = None;
+                self.ext_clipboard.clear();
+                self.ext_terminals.clear();
+                self.ext_terminal_active = None;
                 self.ext_lang_pending.clear();
                 self.debug.exthost_session_sent = None;
                 self.debug.exthost_breakpoints_sent = None;
@@ -1185,25 +1410,115 @@ impl Workbench {
                     .unwrap_or("plaintext")
                     .to_string(),
                 open.doc.version as i64,
+                Self::ext_selection_of(&open.doc),
             ))
         });
         match snapshot {
-            Some((path, lang, version)) => {
-                if self.ext_active.as_deref() != Some(path.as_path()) {
+            Some((path, lang, version, selection)) => {
+                if self.ext_active.as_deref() != Some(path.as_path())
+                    || self.ext_active_selection != Some(selection)
+                {
                     host.set_active_editor(Some(
                         ActiveEditorSnapshot::new(path.clone(), lang, "")
-                            .with_version(version),
+                            .with_version(version)
+                            .with_selection(selection),
                     ));
                     self.ext_active = Some(path);
+                    self.ext_active_selection = Some(selection);
                 }
             }
             None => {
                 if self.ext_active.take().is_some() {
                     host.set_active_editor(None);
                 }
+                self.ext_active_selection = None;
             }
         }
         self.sync_exthost_debug();
+    }
+
+    fn ext_position_of(doc: &TextDocument, pos: Position) -> ExtPosition {
+        let line_idx = pos.line.min(doc.line_count().saturating_sub(1));
+        let line = doc.line(line_idx);
+        let col = pos.col.min(line.chars().count());
+        ExtPosition::new(line_idx as u32, utf16_col(&line, col))
+    }
+
+    fn ext_selection_of(doc: &TextDocument) -> ExtSelection {
+        let selection = doc.selection;
+        ExtSelection::new(
+            Self::ext_position_of(doc, selection.anchor),
+            Self::ext_position_of(doc, selection.cursor),
+        )
+    }
+
+    fn doc_position_from_ext(doc: &TextDocument, pos: ExtPosition) -> Position {
+        let line_idx = (pos.line as usize).min(doc.line_count().saturating_sub(1));
+        let line = doc.line(line_idx);
+        let col = char_col_from_utf16(&line, pos.character);
+        Position::new(line_idx, col)
+    }
+
+    fn ext_resolved_path(&self, path: &Path) -> PathBuf {
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else if let Some(root) = self.workspace.root.as_ref() {
+            root.join(path)
+        } else {
+            path.to_path_buf()
+        }
+    }
+
+    fn ext_doc_index(&self, path: &Path) -> Option<usize> {
+        let key = Self::diag_key(path);
+        self.docs.iter().position(|o| {
+            o.doc
+                .path
+                .as_ref()
+                .is_some_and(|p| Self::diag_key(p) == key)
+        })
+    }
+
+    fn save_ext_document_direct(&mut self, idx: usize) -> Result<(), String> {
+        let path = self
+            .docs
+            .get(idx)
+            .and_then(|o| o.doc.path.clone())
+            .ok_or_else(|| "document is not open".to_string())?;
+        self.docs[idx]
+            .doc
+            .save()
+            .map_err(|e| format!("failed to save {}: {e}", path.display()))?;
+        self.status_message = Some(format!("Saved {}", self.docs[idx].doc.name()));
+        self.on_saved_path(&path);
+        self.lsp_did_save(&path);
+        self.exthost_did_save(&path);
+        self.schedule_session_save();
+        Ok(())
+    }
+
+    /// Complete queued extension clipboard operations. Called from `render`
+    /// because only the Window owns clipboard access.
+    pub(super) fn flush_ext_clipboard(&mut self, window: &mut Window) {
+        if self.ext_clipboard.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.ext_clipboard);
+        let Some(host) = self.exthost.clone() else {
+            return;
+        };
+        for op in pending {
+            match op {
+                ExtClipboardOp::Write(request_id, text) => {
+                    window.write_clipboard(&text);
+                    host.ack_request(request_id, true, None);
+                }
+                ExtClipboardOp::Read(request_id) => {
+                    let text = window.read_clipboard().unwrap_or_default();
+                    host.ack_request_value(request_id, true, None, Value::String(text));
+                }
+            }
+        }
     }
 
     // ---- debug bridge -------------------------------------------------------
@@ -1520,6 +1835,179 @@ impl Workbench {
             self.status_message = Some("Extension host is not running".into());
         }
         cx.notify();
+    }
+
+    fn ensure_ext_terminal_started(&mut self, id: i64, cx: &mut Context<Self>) -> bool {
+        let Some(state) = self.ext_terminals.get(&id).cloned() else {
+            return false;
+        };
+        let running = self
+            .terminal
+            .as_ref()
+            .is_some_and(|view| view.exited.is_none() && view.session.is_some());
+        if self.ext_terminal_active != Some(id) || !running {
+            self.start_extension_terminal(
+                state.shell_path.as_deref(),
+                &state.shell_args,
+                state.cwd,
+                state.env,
+                cx,
+            );
+            self.ext_terminal_active = Some(id);
+        }
+        let _ = &state.name;
+        true
+    }
+
+    fn apply_ext_workspace_edit(
+        &mut self,
+        edits: &[ExtWorkspaceTextEdit],
+        file_operations: &[ExtFileOperation],
+    ) -> Result<(), String> {
+        for op in file_operations {
+            match op {
+                ExtFileOperation::Create {
+                    path,
+                    overwrite,
+                    ignore_if_exists,
+                } => {
+                    let target = self.ext_resolved_path(path);
+                    if target.exists() {
+                        if *ignore_if_exists {
+                            continue;
+                        }
+                        if !*overwrite {
+                            return Err(format!("file already exists: {}", target.display()));
+                        }
+                        if target.is_dir() {
+                            return Err(format!(
+                                "cannot create file over directory: {}",
+                                target.display()
+                            ));
+                        }
+                    }
+                    if let Some(parent) = target.parent() {
+                        std::fs::create_dir_all(parent).map_err(|e| {
+                            format!("failed to create {}: {e}", parent.display())
+                        })?;
+                    }
+                    std::fs::write(&target, "")
+                        .map_err(|e| format!("failed to create {}: {e}", target.display()))?;
+                }
+                ExtFileOperation::Delete {
+                    path,
+                    recursive,
+                    ignore_if_not_exists,
+                } => {
+                    let target = self.ext_resolved_path(path);
+                    if !target.exists() {
+                        if *ignore_if_not_exists {
+                            continue;
+                        }
+                        return Err(format!("file not found: {}", target.display()));
+                    }
+                    let result = if target.is_dir() {
+                        if *recursive {
+                            std::fs::remove_dir_all(&target)
+                        } else {
+                            std::fs::remove_dir(&target)
+                        }
+                    } else {
+                        std::fs::remove_file(&target)
+                    };
+                    result.map_err(|e| format!("failed to delete {}: {e}", target.display()))?;
+                }
+                ExtFileOperation::Rename {
+                    old_path,
+                    new_path,
+                    overwrite,
+                } => {
+                    let old_target = self.ext_resolved_path(old_path);
+                    let new_target = self.ext_resolved_path(new_path);
+                    if !old_target.exists() {
+                        return Err(format!("file not found: {}", old_target.display()));
+                    }
+                    if new_target.exists() {
+                        if !*overwrite {
+                            return Err(format!(
+                                "destination already exists: {}",
+                                new_target.display()
+                            ));
+                        }
+                        if new_target.is_dir() {
+                            std::fs::remove_dir_all(&new_target)
+                        } else {
+                            std::fs::remove_file(&new_target)
+                        }
+                        .map_err(|e| {
+                            format!("failed to replace {}: {e}", new_target.display())
+                        })?;
+                    }
+                    if let Some(parent) = new_target.parent() {
+                        std::fs::create_dir_all(parent).map_err(|e| {
+                            format!("failed to create {}: {e}", parent.display())
+                        })?;
+                    }
+                    std::fs::rename(&old_target, &new_target).map_err(|e| {
+                        format!(
+                            "failed to rename {} to {}: {e}",
+                            old_target.display(),
+                            new_target.display()
+                        )
+                    })?;
+                }
+            }
+        }
+
+        let mut groups: Vec<(PathBuf, Vec<ExtWorkspaceTextEdit>)> = Vec::new();
+        for edit in edits {
+            let path = self.ext_resolved_path(&edit.path);
+            let key = Self::diag_key(&path);
+            if let Some((_, list)) = groups
+                .iter_mut()
+                .find(|(existing, _)| Self::diag_key(existing) == key)
+            {
+                list.push(edit.clone());
+            } else {
+                groups.push((path, vec![edit.clone()]));
+            }
+        }
+        for (path, list) in groups {
+            if let Some(idx) = self.ext_doc_index(&path) {
+                Self::apply_ext_text_edits_to_doc(&mut self.docs[idx].doc, &list);
+                continue;
+            }
+            let bytes = std::fs::read(&path)
+                .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            let mut doc = TextDocument::from_text(Some(path.clone()), &text);
+            Self::apply_ext_text_edits_to_doc(&mut doc, &list);
+            std::fs::write(&path, doc.text())
+                .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+        }
+        Ok(())
+    }
+
+    fn apply_ext_text_edits_to_doc(doc: &mut TextDocument, edits: &[ExtWorkspaceTextEdit]) {
+        let line_count = doc.line_count();
+        let mut converted: Vec<(Position, Position, String)> = Vec::with_capacity(edits.len());
+        for edit in edits {
+            let sl = (edit.start.line as usize).min(line_count.saturating_sub(1));
+            let el = (edit.end.line as usize).min(line_count.saturating_sub(1));
+            let start_line = doc.line(sl).into_owned();
+            let end_line = doc.line(el).into_owned();
+            let sc = char_col_from_utf16(&start_line, edit.start.character);
+            let ec = char_col_from_utf16(&end_line, edit.end.character);
+            converted.push((
+                Position::new(sl, sc),
+                Position::new(el, ec),
+                edit.text.clone(),
+            ));
+        }
+        converted.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        for (start, end, text) in converted {
+            doc.apply_edit(start, end, &text);
+        }
     }
 
     fn apply_extension_edits(&mut self, path: &Path, edits: &[ExtEdit]) -> bool {
