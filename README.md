@@ -1,4 +1,10 @@
-<h1 align="center">bucode</h1>
+<h1 align="center">
+  <img src="docs/branding/bucode-icon.svg" alt="bucode logo" width="88">
+</h1>
+
+<p align="center">
+  <img src="docs/branding/bucode-banner.svg" alt="bucode — a native Rust code editor" width="900">
+</p>
 
 <p align="center"><strong>VS Code, rebuilt on BUI.</strong><br>
 A native Rust code editor drawn by the engine behind Blender's interface — without Electron, Chromium, or a DOM.</p>
