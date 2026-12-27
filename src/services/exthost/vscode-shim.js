@@ -400,6 +400,452 @@ class MarkdownString {
   }
 }
 
+class ThemeIcon {
+  constructor(id, color) {
+    this.id = String(id);
+    this.color = color;
+  }
+}
+ThemeIcon.File = new ThemeIcon('file');
+ThemeIcon.Folder = new ThemeIcon('folder');
+
+class ThemeColor {
+  constructor(id) {
+    this.id = String(id);
+  }
+}
+
+class SnippetString {
+  constructor(value) {
+    this.value = value === undefined || value === null ? '' : String(value);
+  }
+  appendText(value) {
+    this.value += String(value).replace(/[$}\\]/g, '\\$&');
+    return this;
+  }
+  appendTabstop(number) {
+    this.value += `$${number === undefined ? 0 : number}`;
+    return this;
+  }
+  appendPlaceholder(value, number) {
+    const inner = String(value).replace(/[$}\\]/g, '\\$&');
+    this.value += `\${${number === undefined ? 1 : number}:${inner}}`;
+    return this;
+  }
+  appendChoice(values, number) {
+    const inner = (Array.isArray(values) ? values : []).map((v) => String(v).replace(/[,}]/g, '\\$&')).join(',');
+    this.value += `\${${number === undefined ? 1 : number}|${inner}|}`;
+    return this;
+  }
+  appendVariable(name, defaultValue) {
+    const inner = defaultValue === undefined ? '' : `:${String(defaultValue).replace(/[$}\\]/g, '\\$&')}`;
+    this.value += `\${${name}${inner}}`;
+    return this;
+  }
+}
+
+const CompletionItemKind = {
+  Text: 0,
+  Method: 1,
+  Function: 2,
+  Constructor: 3,
+  Field: 4,
+  Variable: 5,
+  Class: 6,
+  Interface: 7,
+  Module: 8,
+  Property: 9,
+  Unit: 10,
+  Value: 11,
+  Enum: 12,
+  Keyword: 13,
+  Snippet: 14,
+  Color: 15,
+  File: 16,
+  Reference: 17,
+  Folder: 18,
+  EnumMember: 19,
+  Constant: 20,
+  Struct: 21,
+  Event: 22,
+  Operator: 23,
+  TypeParameter: 24,
+  User: 25,
+  Issue: 26,
+};
+
+const CompletionItemTag = { Deprecated: 1 };
+const CompletionTriggerKind = { Invoke: 0, TriggerCharacter: 1, TriggerForIncompleteCompletions: 2 };
+const InsertTextRules = {
+  KeepWhitespace: 1,
+  InsertAsSnippet: 4,
+};
+
+class CompletionItem {
+  constructor(label, kind) {
+    if (label && typeof label === 'object') {
+      this.label = String(label.label === undefined ? '' : label.label);
+    } else {
+      this.label = label === undefined || label === null ? '' : String(label);
+    }
+    this.kind = kind;
+    this.id = undefined;
+    this.label2 = undefined;
+    this.description = undefined;
+    this.detail = undefined;
+    this.documentation = undefined;
+    this.tags = undefined;
+    this.sortText = undefined;
+    this.filterText = undefined;
+    this.insertText = undefined;
+    this.range = undefined;
+    this.textEdit = undefined;
+    this.additionalTextEdits = undefined;
+    this.commitCharacters = undefined;
+    this.command = undefined;
+    this.preselect = undefined;
+  }
+}
+
+class CompletionList {
+  constructor(items, isIncomplete) {
+    this.items = Array.isArray(items) ? items : [];
+    this.isIncomplete = Boolean(isIncomplete);
+  }
+}
+
+class Hover {
+  constructor(contents, range) {
+    this.contents = Array.isArray(contents) ? contents : contents === undefined ? [] : [contents];
+    this.range = range;
+  }
+}
+
+const SymbolKind = {
+  File: 1,
+  Module: 2,
+  Namespace: 3,
+  Package: 4,
+  Class: 5,
+  Method: 6,
+  Property: 7,
+  Field: 8,
+  Constructor: 9,
+  Enum: 10,
+  Interface: 11,
+  Function: 12,
+  Variable: 13,
+  Constant: 14,
+  String: 15,
+  Number: 16,
+  Boolean: 17,
+  Array: 18,
+  Object: 19,
+  Key: 20,
+  Null: 21,
+  EnumMember: 22,
+  Struct: 23,
+  Event: 24,
+  Operator: 25,
+  TypeParameter: 26,
+};
+
+const SymbolTag = { Deprecated: 1 };
+
+class DocumentSymbol {
+  constructor(name, detail, kind, range, selectionRange) {
+    this.name = String(name);
+    this.detail = detail;
+    this.kind = kind;
+    this.range = asRange(range);
+    this.selectionRange = asRange(selectionRange);
+    this.tags = undefined;
+    this.children = undefined;
+  }
+}
+
+class SymbolInformation {
+  constructor(name, kind, containerNameOrRange, locationOrUri, locationOrRange) {
+    this.name = String(name);
+    this.kind = kind;
+    if (typeof containerNameOrRange === 'string') {
+      this.containerName = containerNameOrRange;
+      this.location = locationOrUri;
+    } else {
+      const range = containerNameOrRange;
+      this.location = new Location(asUriOrParse(locationOrRange || locationOrUri), range);
+    }
+    this.tags = undefined;
+  }
+}
+
+const CodeActionKind = (() => {
+  const make = (value) => {
+    const kind = {
+      value,
+      append(suffix) {
+        return make(value ? `${value}.${suffix}` : String(suffix));
+      },
+      prepend(prefix) {
+        return make(prefix ? `${prefix}.${value}` : value);
+      },
+      contains(other) {
+        const value2 = other && typeof other === 'object' ? other.value : String(other || '');
+        return value === value2 || (value !== '' && value2.startsWith(`${value}.`));
+      },
+      intersects(other) {
+        const value2 = other && typeof other === 'object' ? other.value : String(other || '');
+        return value === value2 || value.startsWith(`${value2}.`) || value2.startsWith(`${value}.`);
+      },
+      toString() {
+        return value;
+      },
+    };
+    kind[Symbol.toPrimitive] = () => value;
+    return kind;
+  };
+  return {
+    Empty: make(''),
+    QuickFix: make('quickfix'),
+    Refactor: make('refactor'),
+    RefactorExtract: make('refactor.extract'),
+    RefactorInline: make('refactor.inline'),
+    RefactorRewrite: make('refactor.rewrite'),
+    Source: make('source'),
+    SourceOrganizeImports: make('source.organizeImports'),
+    SourceFixAll: make('source.fixAll'),
+    Notebook: make('notebook'),
+  };
+})();
+
+const CodeActionTriggerKind = { Invoke: 1, Automatic: 2 };
+
+class CodeAction {
+  constructor(title, kind) {
+    this.title = String(title);
+    this.kind = kind;
+    this.diagnostics = undefined;
+    this.edit = undefined;
+    this.command = undefined;
+    this.isPreferred = undefined;
+    this.disabled = undefined;
+  }
+}
+
+class Command {
+  constructor(title, command, ...args) {
+    this.title = String(title);
+    this.command = String(command);
+    if (arguments.length > 2) this.arguments = args;
+    else this.arguments = undefined;
+  }
+}
+
+class RelativePattern {
+  constructor(base, pattern) {
+    this.baseUri = base && base.uri ? base.uri : base;
+    this.base = this.baseUri;
+    this.pattern = String(pattern);
+  }
+}
+
+class FileSystemError extends Error {
+  constructor(messageOrUri, code) {
+    let message = messageOrUri;
+    if (messageOrUri && typeof messageOrUri === 'object' && typeof messageOrUri.fsPath === 'string') {
+      message = messageOrUri.fsPath;
+    }
+    super(String(message === undefined || message === null ? 'File system error' : message));
+    this.name = 'FileSystemError';
+    this.code = code || 'Unknown';
+  }
+  static FileNotFound(message) {
+    return new FileSystemError(message, 'FileNotFound');
+  }
+  static FileExists(message) {
+    return new FileSystemError(message, 'FileExists');
+  }
+  static FileNotADirectory(message) {
+    return new FileSystemError(message, 'FileNotADirectory');
+  }
+  static FileIsADirectory(message) {
+    return new FileSystemError(message, 'FileIsADirectory');
+  }
+  static NoPermissions(message) {
+    return new FileSystemError(message, 'NoPermissions');
+  }
+  static Unavailable(message) {
+    return new FileSystemError(message, 'Unavailable');
+  }
+}
+
+const LogLevel = { Off: 0, Trace: 1, Debug: 2, Info: 3, Warning: 4, Error: 5 };
+
+class DocumentHighlight {
+  constructor(range, kind) {
+    this.range = asRange(range);
+    this.kind = kind;
+  }
+}
+const DocumentHighlightKind = { Text: 0, Read: 1, Write: 2 };
+
+class FoldingRange {
+  constructor(start, end, kind) {
+    this.start = start;
+    this.end = end;
+    this.kind = kind;
+  }
+}
+const FoldingRangeKind = { Comment: 1, Imports: 2, Region: 3 };
+
+class SelectionRange {
+  constructor(range, parent) {
+    this.range = asRange(range);
+    this.parent = parent;
+  }
+}
+
+class InlayHint {
+  constructor(position, label, kind) {
+    this.position = asPosition(position);
+    this.label = label;
+    this.kind = kind;
+    this.tooltip = undefined;
+    this.paddingLeft = undefined;
+    this.paddingRight = undefined;
+    this.command = undefined;
+  }
+}
+const InlayHintKind = { Type: 1, Parameter: 2 };
+
+class DocumentLink {
+  constructor(range, target) {
+    this.range = asRange(range);
+    this.target = target;
+    this.tooltip = undefined;
+  }
+}
+
+class ParameterInformation {
+  constructor(label, documentation) {
+    this.label = label;
+    this.documentation = documentation;
+  }
+}
+
+class SignatureInformation {
+  constructor(label, documentation) {
+    this.label = label;
+    this.documentation = documentation;
+    this.parameters = [];
+    this.activeParameter = undefined;
+  }
+}
+
+class SignatureHelp {
+  constructor() {
+    this.signatures = [];
+    this.activeSignature = 0;
+    this.activeParameter = 0;
+  }
+}
+
+class CallHierarchyItem {
+  constructor(kind, name, detail, uri, range, selectionRange) {
+    this.kind = kind;
+    this.name = name;
+    this.detail = detail;
+    this.uri = uri;
+    this.range = asRange(range);
+    this.selectionRange = asRange(selectionRange);
+    this.tags = undefined;
+  }
+}
+
+class DocumentDropEdit {
+  constructor(insertText) {
+    this.insertText = insertText;
+    this.title = undefined;
+  }
+}
+
+class ShellQuotedString {
+  constructor(value, quoting) {
+    this.value = value;
+    this.quoting = quoting;
+  }
+}
+
+class ShellExecution {
+  constructor(commandLineOrCommand, argsOrOptions, options) {
+    if (typeof commandLineOrCommand === 'string') {
+      this.commandLine = commandLineOrCommand;
+      this.options = argsOrOptions;
+    } else {
+      this.command = commandLineOrCommand;
+      this.args = Array.isArray(argsOrOptions) ? argsOrOptions : [];
+      this.options = options;
+    }
+  }
+}
+
+class ProcessExecution {
+  constructor(process, argsOrOptions, options) {
+    this.process = process;
+    this.args = Array.isArray(argsOrOptions) ? argsOrOptions : [];
+    this.options = Array.isArray(argsOrOptions) ? options : argsOrOptions;
+  }
+}
+
+class CustomExecution {
+  constructor(callback) {
+    this.callback = callback;
+  }
+}
+
+const TaskScope = { Global: 1, Workspace: 2 };
+
+class Task {
+  constructor(taskDefinition, scope, name, source, execution, problemMatchers) {
+    this.definition = taskDefinition;
+    this.scope = scope;
+    this.name = name;
+    this.source = source;
+    this.execution = execution;
+    this.problemMatchers = problemMatchers;
+    this.isBackground = false;
+    this.presentationOptions = {};
+    this.group = undefined;
+  }
+}
+
+class DebugAdapterExecutable {
+  constructor(command, argsOrOptions, options) {
+    this.command = command;
+    if (Array.isArray(argsOrOptions)) {
+      this.args = argsOrOptions;
+      this.options = options;
+    } else {
+      this.args = [];
+      this.options = argsOrOptions;
+    }
+  }
+}
+
+class DebugAdapterServer {
+  constructor(port, host) {
+    this.port = port;
+    this.host = host;
+  }
+}
+
+class DebugAdapterInlineImplementation {
+  constructor(implementation) {
+    this.implementation = implementation;
+  }
+}
+
+
 class TreeItem {
   constructor(label, collapsibleState) {
     if (label && typeof label === 'object' && typeof label.label === 'string') {
@@ -1409,6 +1855,12 @@ function getConfiguration(section) {
   };
 }
 
+function asUriOrParse(value) {
+  if (value instanceof Uri) return value;
+  if (typeof value === 'string') return Uri.parse(value);
+  return Uri.file(String(value === undefined || value === null ? '' : value));
+}
+
 function pathOfUriOrPath(value) {
   if (!value) return undefined;
   if (typeof value === 'string') return value;
@@ -2268,6 +2720,49 @@ const api = {
   TextEditor,
   TextEditorEdit,
   MarkdownString,
+  SnippetString,
+  CompletionItem,
+  CompletionList,
+  CompletionItemKind,
+  CompletionItemTag,
+  CompletionTriggerKind,
+  InsertTextRules,
+  Hover,
+  DocumentSymbol,
+  SymbolInformation,
+  SymbolKind,
+  SymbolTag,
+  CodeAction,
+  CodeActionKind,
+  CodeActionTriggerKind,
+  Command,
+  RelativePattern,
+  FileSystemError,
+  ThemeIcon,
+  ThemeColor,
+  DocumentHighlight,
+  DocumentHighlightKind,
+  FoldingRange,
+  FoldingRangeKind,
+  SelectionRange,
+  InlayHint,
+  InlayHintKind,
+  DocumentLink,
+  ParameterInformation,
+  SignatureInformation,
+  SignatureHelp,
+  CallHierarchyItem,
+  DocumentDropEdit,
+  ShellQuotedString,
+  ShellExecution,
+  ProcessExecution,
+  CustomExecution,
+  Task,
+  TaskScope,
+  DebugAdapterExecutable,
+  DebugAdapterServer,
+  DebugAdapterInlineImplementation,
+  LogLevel,
   TreeItem,
   TreeItemCollapsibleState,
   Diagnostic,

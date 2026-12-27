@@ -1433,3 +1433,86 @@ exports.activate = function () {
     assert_eq!(code, Some(0));
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn shim_value_classes_and_namespaces_are_available() {
+    let root = temp_root("value-types");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+
+    let source = r#"
+const vscode = require('vscode');
+
+exports.activate = function () {
+  const ci = new vscode.CompletionItem('foo', vscode.CompletionItemKind.Function);
+  ci.detail = 'fn';
+  const list = new vscode.CompletionList([ci], true);
+  const hover = new vscode.Hover(new vscode.MarkdownString('**hi**'), new vscode.Range(0, 0, 0, 1));
+  const snippet = new vscode.SnippetString().appendText('x').appendTabstop(1);
+  const sym = new vscode.DocumentSymbol('Foo', 'class', vscode.SymbolKind.Class, new vscode.Range(0, 0, 2, 0), new vscode.Range(0, 0, 0, 3));
+  const action = new vscode.CodeAction('Fix', vscode.CodeActionKind.QuickFix.append('test'));
+  const icon = new vscode.ThemeIcon('zap', new vscode.ThemeColor('charts.red'));
+  const rel = new vscode.RelativePattern(vscode.Uri.file('/tmp'), '**/*.rs');
+  const cmd = new vscode.Command('Run', 'sample.run', 1);
+  const err = vscode.FileSystemError.FileNotFound('nope');
+  vscode.window.showInformationMessage([
+    vscode.version,
+    list.items.length,
+    list.isIncomplete,
+    hover.contents.length,
+    snippet.value,
+    sym.kind,
+    action.kind.value,
+    vscode.CodeActionKind.QuickFix.contains(action.kind),
+    icon.id,
+    icon.color.id,
+    rel.pattern,
+    cmd.command,
+    err.code,
+    vscode.TaskScope.Workspace,
+    typeof vscode.DocumentSymbol,
+    typeof vscode.CompletionItemKind,
+  ].join('|'));
+  return {};
+};
+"#;
+
+    write_extension(
+        &extensions_dir,
+        "values",
+        &json!({
+            "name": "values-ext",
+            "version": "0.1.0",
+            "main": "index.js",
+            "activationEvents": ["onStartupFinished"]
+        }),
+        "index.js",
+        source,
+    );
+
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    h.wait_ready(timeout);
+    let message = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::Message { text, .. } if text.starts_with("1.90.0|"))
+        })
+        .expect("activation should report constructed classes");
+    match message {
+        ExtHostEvent::Message { text, .. } => {
+            assert_eq!(
+                text,
+                "1.90.0|1|true|1|x$1|5|quickfix.test|true|zap|charts.red|**/*.rs|sample.run|FileNotFound|2|function|object"
+            );
+        }
+        _ => unreachable!(),
+    }
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
