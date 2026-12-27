@@ -74,6 +74,11 @@ pub struct ExtensionHostOptions {
     /// extensions are still listed, but commands/themes are not loaded and
     /// they are never activated.
     pub disabled_extensions: Vec<String>,
+    /// Persistent extension storage root (the user-data directory, e.g.
+    /// `<config>/User`). The host stores `globalState`, `workspaceState` and
+    /// `secrets` beneath `globalStorage/` and `workspaceStorage/`. When
+    /// `None`, storage is ephemeral per host process.
+    pub storage_dir: Option<PathBuf>,
     /// Bun executable (default `bun`). Missing executables fail `start` with a
     /// clear error instead of panicking.
     pub bun: Option<String>,
@@ -89,6 +94,7 @@ impl Default for ExtensionHostOptions {
             workspace_root: None,
             settings: Value::Object(serde_json::Map::new()),
             disabled_extensions: Vec::new(),
+            storage_dir: None,
             bun: None,
             cache_dir: None,
         }
@@ -118,6 +124,11 @@ impl ExtensionHostOptions {
 
     pub fn with_disabled_extensions(mut self, ids: impl IntoIterator<Item = String>) -> Self {
         self.disabled_extensions = ids.into_iter().collect();
+        self
+    }
+
+    pub fn with_storage_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.storage_dir = Some(dir.into());
         self
     }
 
@@ -916,6 +927,10 @@ impl ExtensionHost {
             }),
         };
 
+        let storage_dir = options
+            .storage_dir
+            .as_deref()
+            .map(|dir| absolutize(dir, workspace_root.as_deref()));
         let init = json!({
             "type": "init",
             "extensionsDirs": extensions_dirs
@@ -927,6 +942,9 @@ impl ExtensionHost {
                 .map(|root| root.to_string_lossy().into_owned()),
             "settings": options.settings,
             "disabledExtensions": options.disabled_extensions,
+            "storageDir": storage_dir
+                .as_ref()
+                .map(|dir| dir.to_string_lossy().into_owned()),
         });
         host.send_raw(&init);
 

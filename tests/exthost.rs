@@ -1921,3 +1921,199 @@ exports.activate = function () {
     assert_eq!(h.shutdown_and_wait(timeout), Some(0));
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn extension_storage_and_secrets_persist_across_restarts() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = temp_root("storage-persist");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    let storage_dir = root.join("User");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&storage_dir).unwrap();
+
+    let source = r#"
+const vscode = require('vscode');
+const fs = require('fs');
+const path = require('path');
+
+exports.activate = function (context) {
+  context.secrets.onDidChange((e) => {
+    vscode.window.showInformationMessage('secretChanged:' + e.key);
+  });
+  vscode.commands.registerCommand('sample.write', async () => {
+    await context.globalState.update('greeting', 'g1');
+    await context.workspaceState.update('opened', 'w1');
+    fs.writeFileSync(path.join(context.globalStoragePath, 'global-marker.txt'), 'g');
+    fs.writeFileSync(path.join(context.storagePath, 'workspace-marker.txt'), 'w');
+    fs.writeFileSync(path.join(context.logPath, 'log-marker.txt'), 'l');
+    await context.secrets.store('token', 's3cr3t');
+    vscode.window.showInformationMessage(
+      'paths:' + (context.globalStorageUri ? context.globalStorageUri.scheme : 'none') + ':' +
+      (context.storageUri && context.storageUri.fsPath === context.storagePath) + ':' +
+      context.extensionMode
+    );
+    return true;
+  });
+  vscode.commands.registerCommand('sample.read', async () => {
+    const greeting = context.globalState.get('greeting', 'none');
+    const opened = context.workspaceState.get('opened', 'none');
+    const token = await context.secrets.get('token');
+    vscode.window.showInformationMessage('persisted:' + greeting + ':' + opened + ':' + String(token));
+    return { greeting, opened, token };
+  });
+  vscode.commands.registerCommand('sample.clear', async () => {
+    await context.secrets.delete('token');
+    const token = await context.secrets.get('token');
+    vscode.window.showInformationMessage('cleared:' + String(token));
+  });
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "persist",
+        &json!({
+            "name": "persist",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "index.js",
+            "activationEvents": [
+                "onCommand:sample.write",
+                "onCommand:sample.read",
+                "onCommand:sample.clear"
+            ],
+            "contributes": {
+                "commands": [
+                    { "command": "sample.write", "title": "Write" },
+                    { "command": "sample.read", "title": "Read" },
+                    { "command": "sample.clear", "title": "Clear" }
+                ]
+            }
+        }),
+        "index.js",
+        source,
+    );
+
+    let timeout = Duration::from_secs(10);
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir.clone()),
+        workspace_root: Some(workspace.clone()),
+        storage_dir: Some(storage_dir.clone()),
+        ..Default::default()
+    });
+    h.wait_ready(timeout);
+
+    assert!(h.host.execute_command("sample.write", 1));
+    let changed = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::Message { text, .. } if text.starts_with("secretChanged:"))
+        })
+        .expect("secrets.onDidChange should fire on store");
+    match changed {
+        ExtHostEvent::Message { text, .. } => assert_eq!(text, "secretChanged:token"),
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    let paths = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::Message { text, .. } if text.starts_with("paths:"))
+        })
+        .expect("write command should report storage paths");
+    match paths {
+        ExtHostEvent::Message { text, .. } => assert_eq!(text, "paths:file:true:1"),
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    let result = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::CommandResult { request_id: 1, .. }))
+        .expect("write command result");
+    match result {
+        ExtHostEvent::CommandResult { ok, error, .. } => assert!(ok, "error: {error:?}"),
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+
+    // Files on disk are under the configured storage root.
+    let global_dir = storage_dir.join("globalStorage").join("acme.persist");
+    let workspace_dir_root = storage_dir.join("workspaceStorage");
+    let workspace_hash = fs::read_dir(&workspace_dir_root)
+        .unwrap()
+        .flatten()
+        .find(|e| e.path().is_dir())
+        .map(|e| e.path())
+        .expect("workspace storage hash directory");
+    let workspace_dir = workspace_hash.join("acme.persist");
+    let log_dir = storage_dir.join("logs").join("acme.persist");
+    assert!(global_dir.join("global-marker.txt").is_file());
+    assert!(workspace_dir.join("workspace-marker.txt").is_file());
+    assert!(log_dir.join("log-marker.txt").is_file());
+
+    let global_state: Value =
+        serde_json::from_str(&fs::read_to_string(global_dir.join("state.json")).unwrap()).unwrap();
+    assert_eq!(global_state["greeting"], json!("g1"));
+    let workspace_state: Value =
+        serde_json::from_str(&fs::read_to_string(workspace_dir.join("state.json")).unwrap())
+            .unwrap();
+    assert_eq!(workspace_state["opened"], json!("w1"));
+
+    let secrets_path = storage_dir
+        .join("globalStorage")
+        .join("_secrets")
+        .join("acme.persist.json");
+    assert!(secrets_path.is_file());
+    let mode = fs::metadata(&secrets_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "secrets file should be 0600");
+    let secrets: Value = serde_json::from_str(&fs::read_to_string(&secrets_path).unwrap()).unwrap();
+    assert_eq!(secrets["token"], json!("s3cr3t"));
+
+    // Restarting the host against the same workspace/storage reads the state back.
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace),
+        storage_dir: Some(storage_dir.clone()),
+        ..Default::default()
+    });
+    h.wait_ready(timeout);
+    assert!(h.host.execute_command("sample.read", 2));
+    let persisted = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::Message { text, .. } if text.starts_with("persisted:"))
+        })
+        .expect("read command should report persisted state");
+    match persisted {
+        ExtHostEvent::Message { text, .. } => assert_eq!(text, "persisted:g1:w1:s3cr3t"),
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    let result = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::CommandResult { request_id: 2, .. }))
+        .expect("read command result");
+    match result {
+        ExtHostEvent::CommandResult { ok, error, .. } => assert!(ok, "error: {error:?}"),
+        other => unreachable!("unexpected: {other:?}"),
+    }
+
+    assert!(h.host.execute_command("sample.clear", 3));
+    let deleted = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::Message { text, .. } if text.starts_with("secretChanged:"))
+        })
+        .expect("secrets.onDidChange should fire on delete");
+    match deleted {
+        ExtHostEvent::Message { text, .. } => assert_eq!(text, "secretChanged:token"),
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    let cleared = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::Message { text, .. } if text.starts_with("cleared:"))
+        })
+        .expect("clear command should report secret");
+    match cleared {
+        ExtHostEvent::Message { text, .. } => assert_eq!(text, "cleared:undefined"),
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::CommandResult { request_id: 3, .. })
+    });
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let _ = fs::remove_dir_all(&root);
+}

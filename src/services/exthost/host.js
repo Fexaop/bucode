@@ -89,6 +89,9 @@ const state = {
   nextLanguageProviderId: 1,
   nextWebviewId: 1,
   nextId: 1,
+  storageDir: null,
+  ephemeralStorageDir: null,
+  secretEmitters: new Map(), // secrets file path -> Set<EventEmitter>
 };
 
 const LANGUAGE_PROVIDER_TIMEOUT_MS = 8000;
@@ -1222,6 +1225,191 @@ async function loadExtensionModule(mainPath) {
   }
 }
 
+function safeStorageId(id) {
+  const safe = String(id === undefined || id === null ? '' : id).replace(/[^A-Za-z0-9._-]/g, '_');
+  return safe || 'extension';
+}
+
+// Stable FNV-1a 64-bit hash used to name per-workspace storage directories.
+function workspaceStorageKey(root) {
+  const text = String(root === undefined || root === null ? '' : root);
+  const mask = 0xffffffffffffffffn;
+  let hash = 0xcbf29ce484222325n;
+  for (let i = 0; i < text.length; i++) {
+    hash ^= BigInt(text.charCodeAt(i));
+    hash = (hash * 0x100000001b3n) & mask;
+  }
+  return hash.toString(16).padStart(16, '0');
+}
+
+function extensionStorageRoot() {
+  if (state.storageDir) return state.storageDir;
+  if (!state.ephemeralStorageDir) {
+    try {
+      fs.mkdirSync(nodePath.join(os.tmpdir(), 'bucode-exthost'), { recursive: true });
+      state.ephemeralStorageDir = fs.mkdtempSync(
+        nodePath.join(os.tmpdir(), 'bucode-exthost', 'session-')
+      );
+    } catch (_err) {
+      state.ephemeralStorageDir = nodePath.join(
+        os.tmpdir(),
+        'bucode-exthost',
+        `ephemeral-${process.pid}`
+      );
+      try {
+        fs.mkdirSync(state.ephemeralStorageDir, { recursive: true });
+      } catch (_ignored) {
+        // Fall through; storage writes are best-effort.
+      }
+    }
+  }
+  return state.ephemeralStorageDir;
+}
+
+function readJsonObject(filePath) {
+  try {
+    const raw = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+  } catch (_err) {
+    // Missing or corrupt state starts fresh instead of breaking activation.
+  }
+  return {};
+}
+
+function writeJsonObject(filePath, data, mode) {
+  fs.mkdirSync(nodePath.dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`;
+  const options = mode !== undefined ? { mode } : undefined;
+  fs.writeFileSync(tmp, JSON.stringify(data), options);
+  if (mode !== undefined) {
+    try {
+      fs.chmodSync(tmp, mode);
+    } catch (_err) {
+      // Best-effort permissions on platforms that do not support chmod.
+    }
+  }
+  fs.renameSync(tmp, filePath);
+}
+
+function makePersistentMemento(filePath) {
+  let data = readJsonObject(filePath);
+  const persist = () => {
+    try {
+      writeJsonObject(filePath, data);
+    } catch (err) {
+      log(`failed to persist memento '${filePath}': ${err && err.message ? err.message : err}`);
+    }
+  };
+  return {
+    keys() {
+      return Object.keys(data);
+    },
+    get(key, defaultValue) {
+      const k = String(key);
+      return Object.prototype.hasOwnProperty.call(data, k) ? data[k] : defaultValue;
+    },
+    update(key, value) {
+      const k = String(key);
+      if (value === undefined) {
+        if (!Object.prototype.hasOwnProperty.call(data, k)) return Promise.resolve();
+        delete data[k];
+      } else {
+        try {
+          // Keep only values that can round-trip through JSON.
+          data[k] = JSON.parse(JSON.stringify(value));
+        } catch (_err) {
+          data[k] = value;
+        }
+      }
+      persist();
+      return Promise.resolve();
+    },
+    setKeysForSync() {},
+  };
+}
+
+function makeMemoryMemento() {
+  const data = new Map();
+  return {
+    keys() {
+      return Array.from(data.keys());
+    },
+    get(key, defaultValue) {
+      return data.has(String(key)) ? data.get(String(key)) : defaultValue;
+    },
+    update(key, value) {
+      if (value === undefined) data.delete(String(key));
+      else data.set(String(key), value);
+      return Promise.resolve();
+    },
+    setKeysForSync() {},
+  };
+}
+
+function makePersistentSecrets(filePath, shim) {
+  let emitter = null;
+  if (shim && typeof shim.EventEmitter === 'function') {
+    emitter = new shim.EventEmitter();
+    let set = state.secretEmitters.get(filePath);
+    if (!set) {
+      set = new Set();
+      state.secretEmitters.set(filePath, set);
+    }
+    set.add(emitter);
+  }
+  const persist = (data) => {
+    writeJsonObject(filePath, data, 0o600);
+    try {
+      fs.chmodSync(filePath, 0o600);
+    } catch (_err) {
+      // Best-effort permissions on platforms that do not support chmod.
+    }
+  };
+  const fire = (key) => {
+    const set = state.secretEmitters.get(filePath);
+    if (!set) return;
+    for (const target of set) {
+      try {
+        target.fire({ key });
+      } catch (err) {
+        log(`secret change listener failed: ${err && err.message ? err.message : err}`);
+      }
+    }
+  };
+  return {
+    get(key) {
+      const data = readJsonObject(filePath);
+      const k = String(key);
+      return Promise.resolve(
+        Object.prototype.hasOwnProperty.call(data, k) ? String(data[k]) : undefined
+      );
+    },
+    store(key, value) {
+      const k = String(key);
+      const data = readJsonObject(filePath);
+      data[k] = String(value);
+      persist(data);
+      fire(k);
+      return Promise.resolve();
+    },
+    delete(key) {
+      const k = String(key);
+      const data = readJsonObject(filePath);
+      const existed = Object.prototype.hasOwnProperty.call(data, k);
+      if (existed) {
+        delete data[k];
+        persist(data);
+        fire(k);
+      }
+      return Promise.resolve();
+    },
+    onDidChange: emitter
+      ? emitter.event
+      : () => ({ dispose() {} }),
+  };
+}
+
 function makeExtensionContext(ext) {
   let shim;
   try {
@@ -1230,51 +1418,47 @@ function makeExtensionContext(ext) {
     shim = undefined;
   }
   const Uri = shim && shim.Uri;
-  const storageRoot = nodePath.join(os.tmpdir(), 'bucode-exthost', String(ext.id).replace(/[^A-Za-z0-9._-]/g, '_'));
-  const makeMemento = () => ({
-    _data: new Map(),
-    keys() {
-      return Array.from(this._data.keys());
-    },
-    get(key, defaultValue) {
-      return this._data.has(key) ? this._data.get(key) : defaultValue;
-    },
-    update(key, value) {
-      if (value === undefined) this._data.delete(key);
-      else this._data.set(key, value);
-      return Promise.resolve();
-    },
-    setKeysForSync() {},
-  });
-  const noopEmitter = () => {
-    if (shim && typeof shim.EventEmitter === 'function') {
-      const e = new shim.EventEmitter();
-      return e.event;
+  const uriFor = (target) => (Uri && target ? Uri.file(target) : undefined);
+  const root = extensionStorageRoot();
+  const extId = safeStorageId(ext.id);
+  const globalStoragePath = nodePath.join(root, 'globalStorage', extId);
+  const workspaceStoragePath = state.workspaceRoot
+    ? nodePath.join(root, 'workspaceStorage', workspaceStorageKey(state.workspaceRoot), extId)
+    : undefined;
+  const logPath = nodePath.join(root, 'logs', extId);
+  for (const dir of [globalStoragePath, workspaceStoragePath, logPath]) {
+    if (!dir) continue;
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+    } catch (_err) {
+      // Extension activation continues even if a directory cannot be created.
     }
-    return undefined;
-  };
+  }
+  const globalState = makePersistentMemento(nodePath.join(globalStoragePath, 'state.json'));
+  const workspaceState = workspaceStoragePath
+    ? makePersistentMemento(nodePath.join(workspaceStoragePath, 'state.json'))
+    : makeMemoryMemento();
+  const secrets = makePersistentSecrets(
+    nodePath.join(root, 'globalStorage', '_secrets', `${extId}.json`),
+    shim
+  );
   return {
     subscriptions: [],
     extensionPath: ext.dir,
-    extensionUri: Uri ? Uri.file(ext.dir) : undefined,
-    globalState: makeMemento(),
-    workspaceState: makeMemento(),
-    secrets: {
-      get: () => Promise.resolve(undefined),
-      store: () => Promise.resolve(),
-      delete: () => Promise.resolve(),
-      onDidChange: noopEmitter(),
-    },
+    extensionUri: uriFor(ext.dir),
+    globalState,
+    workspaceState,
+    secrets,
     asAbsolutePath(rel) {
       return nodePath.join(ext.dir, rel);
     },
-    extensionMode: 3,
-    globalStorageUri: Uri ? Uri.file(storageRoot) : undefined,
-    storageUri: Uri ? Uri.file(storageRoot) : undefined,
-    logUri: Uri ? Uri.file(storageRoot) : undefined,
-    globalStoragePath: storageRoot,
-    storagePath: storageRoot,
-    logPath: storageRoot,
+    extensionMode: 1, // vscode.ExtensionMode.Production
+    globalStorageUri: uriFor(globalStoragePath),
+    storageUri: uriFor(workspaceStoragePath),
+    logUri: uriFor(logPath),
+    globalStoragePath,
+    storagePath: workspaceStoragePath,
+    logPath,
     environmentVariableCollection: {
       persistent: false,
       description: '',
@@ -1381,6 +1565,7 @@ function handleInit(msg) {
       ? [String(msg.extensionsDir)]
       : [];
   state.workspaceRoot = typeof msg.workspaceRoot === 'string' && msg.workspaceRoot ? msg.workspaceRoot : null;
+  state.storageDir = typeof msg.storageDir === 'string' && msg.storageDir ? msg.storageDir : null;
   state.settings = msg.settings && typeof msg.settings === 'object' && !Array.isArray(msg.settings) ? msg.settings : {};
   state.disabledExtensions = new Set(
     (Array.isArray(msg.disabledExtensions) ? msg.disabledExtensions : [])

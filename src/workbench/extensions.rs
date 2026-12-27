@@ -135,7 +135,8 @@ impl Workbench {
             .with_extensions_dirs(candidates)
             .with_workspace_root(root)
             .with_settings(settings)
-            .with_disabled_extensions(self.extension_state.effective_disabled_ids());
+            .with_disabled_extensions(self.extension_state.effective_disabled_ids())
+            .with_storage_dir(self.config_dir.join("User"));
         let sender = cx.ui_sender();
         let weak = cx.weak_entity();
         let callback: ExtHostEventCallback = Arc::new(move |event| {
