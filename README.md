@@ -20,10 +20,6 @@ rebuild the familiar VS Code workbench in Rust. Its UI runs on
 UI engine. The result is a single native editor process, with a separate Bun
 process only when VS Code-style extensions are used.
 
-> **Status:** 0.2.0. A usable native workbench with editing, LSP, debugging,
-> terminal, Git, search, themes, and a focused VS Code extension API subset.
-> This is not a 1:1 VS Code port; known gaps are listed in [Roadmap](#roadmap).
-
 ## Features
 
 ### Editor
@@ -50,7 +46,11 @@ process only when VS Code-style extensions are used.
   can contribute commands, themes, icons, tree views, and native-tab webviews.
 - File watching, async workspace search, and a native client-side title bar.
 
-## Getting started
+## Installation
+
+**Download bucode from [GitHub Releases](https://github.com/Fexaop/bucode/releases/latest).**
+
+To build from source:
 
 ### Requirements
 
@@ -72,6 +72,73 @@ cargo run --release -- PATH
 ```
 
 The first build compiles BUI's C engine; subsequent builds are incremental.
+
+## Benchmarks
+
+### Headline results
+
+**bucode is ready in 0.26 s, uses 86 MiB peak RSS, and paints plain-text
+typing in 2.46 ms median** in this matched Linux/X11 run.
+
+### Benchmark graph
+
+![Four-way startup, memory, idle, and quit benchmark graph](bench/results/2026-12-27-4way.svg)
+
+The graph uses the benchmark report's Apple scale (log-ratio bars) so the large
+memory range does not flatten the startup comparisons. The report also includes
+a detailed resource graph, typing and scrolling results, large-file results,
+and raw data.
+
+| Metric | bucode 0.2.0 | rscode 1.151.0.5 | VS Code 1.150.0 | Zed 1.32.0 |
+|---|---:|---:|---:|---:|
+| Ready (s) | **0.26** | 1.14 | 4.59 | 1.96 |
+| Peak RSS (MiB) | **86** | 294 | 1,790 | 356 |
+| PSS at idle (MiB) | **68** | 249 | 710 (546 excluding agent host) | 320 |
+| Plain-text typing, median (ms) | **2.46** | 34.26 | 8.81 | 49.55 |
+
+Relative to the other editors, bucode was **4.4× faster to ready, 3.4× lower
+peak RSS, and 13.9× faster at plain-text typing than rscode**; **17.8× faster
+to ready, 20.8× lower peak RSS, and 3.6× faster typing than VS Code**; and
+**7.6× faster to ready, 4.1× lower peak RSS, and 20.1× faster typing than
+Zed**.
+
+<details>
+<summary>Full benchmark results</summary>
+
+| Metric | bucode 0.2.0 | rscode 1.151.0.5 | VS Code 1.150.0 | Zed 1.32.0 |
+|---|---:|---:|---:|---:|
+| First window (s) | **0.03** | 0.61 | 0.49 | 0.29 |
+| Ready (s) | **0.26** | 1.14 | 4.59 | 1.96 |
+| Extension first answer (s) | **0.06** | 0.92 | 1.88 | n/a |
+| CPU until ready (s) | **0.33** | 1.29 | 7.78 | 2.24 |
+| Peak RSS (MiB) | **86** | 294 | 1,790 | 356 |
+| PSS at idle (MiB) | **68** | 249 | 710 (546 excluding agent host) | 320 |
+| Processes / threads / FDs | 2 / 20 / 24 | 2 / 63 / 133 | 12 / 239 / 461 | 1 / 81 / 110 |
+| Idle CPU (% of a core) | **0.0** | 0.9 | 0.2 | 0.5 |
+| Quit (s) | **0.07** | **0.07** | 1.14 | **0.07** |
+| Typing plain, median / p95 (ms) | **2.46 / 3.00** | 34.26 / 37.10 | 8.81 / 11.14 | 49.55 / 52.11 |
+| Typing 500-line Rust, median / p95 (ms) | **3.71 / 5.81** | 34.29 / 36.66 | 9.98 / 24.61 | 50.57 / 55.54 |
+| Typing ~1 MiB Rust, median / p95 (ms) | **3.87 / 6.05** | 37.93 / 69.86 | 11.34 / 25.55 | 53.57 / 60.88 |
+| Scroll 500-line Rust, median / p95 (ms) | **4.48 / 6.66** | 35.27 / 37.26 | 9.29 / 12.90 | 50.29 / 53.48 |
+| Open 5 MiB Rust, ready (s) | **0.06** | 2.17 | 5.78 | 2.91 |
+| Open 5 MiB Rust, peak RSS (MiB) | **134** | 447 | 1,904 | 729 |
+| Install footprint | **15.3 MiB (1 file)** | 421.9 MiB | 950.7 MiB | 306.1 MiB |
+
+</details>
+
+### Method and caveats
+
+All editors opened the same 2,783-file folder on a private Xvfb display, with
+isolated profiles and matched settings. bucode, rscode, and VS Code ran the
+same test extension; Zed has no VS Code extension API and ran without it. VS
+Code's built-in agent host remained active and is included in its totals (163
+MiB PSS at idle; 546 MiB PSS excluding that host). Results are specific to this
+host and setup, not universal performance guarantees.
+
+Full methodology, spreads, charts, caveats, and reproduction steps:
+[`bench/RESULTS_4WAY.md`](bench/RESULTS_4WAY.md) ·
+[`bench/README.md`](bench/README.md). Large-file details:
+[`bench/RESULTS_LARGE_FILES.md`](bench/RESULTS_LARGE_FILES.md).
 
 ### CLI
 
@@ -162,72 +229,8 @@ Examples: [`hello-bucode`](examples/extensions/hello-bucode/) and
 | ![Search](docs/screenshots/search.png) | ![Run and Debug](docs/screenshots/debug.png) |
 | ![Light theme](docs/screenshots/light.png) | ![Welcome](docs/screenshots/welcome.png) |
 
-## Benchmarks
-
-### Headline results
-
-**bucode is ready in 0.26 s, uses 86 MiB peak RSS, and paints plain-text
-typing in 2.46 ms median** in this matched Linux/X11 run.
-
-| Metric | bucode 0.2.0 | rscode 1.151.0.5 | VS Code 1.150.0 | Zed 1.32.0 |
-|---|---:|---:|---:|---:|
-| Ready (s) | **0.26** | 1.14 | 4.59 | 1.96 |
-| Peak RSS (MiB) | **86** | 294 | 1,790 | 356 |
-| PSS at idle (MiB) | **68** | 249 | 710 (546 excluding agent host) | 320 |
-| Plain-text typing, median (ms) | **2.46** | 34.26 | 8.81 | 49.55 |
-
-Relative to the other editors, bucode was **4.4× faster to ready, 3.4× lower
-peak RSS, and 13.9× faster at plain-text typing than rscode**; **17.8× faster
-to ready, 20.8× lower peak RSS, and 3.6× faster typing than VS Code**; and
-**7.6× faster to ready, 4.1× lower peak RSS, and 20.1× faster typing than
-Zed**.
-
-### Benchmark graph
-
-![Four-way startup, memory, idle, and quit benchmark graph](bench/results/2026-12-27-4way.svg)
-
-The graph uses the benchmark report's Apple scale (log-ratio bars) so the large
-memory range does not flatten the startup comparisons. The report also includes
-a detailed resource graph, typing and scrolling results, large-file results,
-and raw data.
-
-<details>
-<summary>Full benchmark results</summary>
-
-| Metric | bucode 0.2.0 | rscode 1.151.0.5 | VS Code 1.150.0 | Zed 1.32.0 |
-|---|---:|---:|---:|---:|
-| First window (s) | **0.03** | 0.61 | 0.49 | 0.29 |
-| Ready (s) | **0.26** | 1.14 | 4.59 | 1.96 |
-| Extension first answer (s) | **0.06** | 0.92 | 1.88 | n/a |
-| CPU until ready (s) | **0.33** | 1.29 | 7.78 | 2.24 |
-| Peak RSS (MiB) | **86** | 294 | 1,790 | 356 |
-| PSS at idle (MiB) | **68** | 249 | 710 (546 excluding agent host) | 320 |
-| Processes / threads / FDs | 2 / 20 / 24 | 2 / 63 / 133 | 12 / 239 / 461 | 1 / 81 / 110 |
-| Idle CPU (% of a core) | **0.0** | 0.9 | 0.2 | 0.5 |
-| Quit (s) | **0.07** | **0.07** | 1.14 | **0.07** |
-| Typing plain, median / p95 (ms) | **2.46 / 3.00** | 34.26 / 37.10 | 8.81 / 11.14 | 49.55 / 52.11 |
-| Typing 500-line Rust, median / p95 (ms) | **3.71 / 5.81** | 34.29 / 36.66 | 9.98 / 24.61 | 50.57 / 55.54 |
-| Typing ~1 MiB Rust, median / p95 (ms) | **3.87 / 6.05** | 37.93 / 69.86 | 11.34 / 25.55 | 53.57 / 60.88 |
-| Scroll 500-line Rust, median / p95 (ms) | **4.48 / 6.66** | 35.27 / 37.26 | 9.29 / 12.90 | 50.29 / 53.48 |
-| Open 5 MiB Rust, ready (s) | **0.06** | 2.17 | 5.78 | 2.91 |
-| Open 5 MiB Rust, peak RSS (MiB) | **134** | 447 | 1,904 | 729 |
-| Install footprint | **15.3 MiB (1 file)** | 421.9 MiB | 950.7 MiB | 306.1 MiB |
-
-</details>
-
-### Method and caveats
-
-All editors opened the same 2,783-file folder on a private Xvfb display, with
-isolated profiles and matched settings. bucode, rscode, and VS Code ran the
-same test extension; Zed has no VS Code extension API and ran without it. VS
-Code's built-in agent host remained active and is included in its totals (163
-MiB PSS at idle; 546 MiB PSS excluding that host). Results are specific to this
-host and setup, not universal performance guarantees.
-
-Full methodology, spreads, charts, caveats, and reproduction steps:
-[`bench/RESULTS_4WAY.md`](bench/RESULTS_4WAY.md) ·
-[`bench/README.md`](bench/README.md). Large-file details:
-[`bench/RESULTS_LARGE_FILES.md`](bench/RESULTS_LARGE_FILES.md).
+@@:after 
+The first build compiles BUI's C engine; subsequent builds are incremental.
 
 ## Architecture
 
