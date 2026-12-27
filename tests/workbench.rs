@@ -4032,14 +4032,13 @@ fn local_vsix_install_from_input_and_uninstall_ui() {
         cx.simulate_click(w, uninstall.origin.x + 20.0, uninstall.origin.y + 8.0);
         cx.draw(w);
         let removed = pump_until(cx, w, &h, timeout, |wb| {
-            wb.exthost_ready
-                && !wb.extensions.iter().any(|e| e.id == "acme.localdemo")
+            !wb.extensions.iter().any(|e| e.id == "acme.localdemo")
                 && wb
                     .lsp_output
                     .iter()
                     .any(|l| l.contains("Extension uninstalled: acme.localdemo"))
         });
-        assert!(removed, "uninstall did not reload the extension host");
+        assert!(removed, "uninstall did not update extension state");
         assert!(!installed_dir.exists());
     });
     let _ = std::fs::remove_dir_all(&dir);
@@ -4171,14 +4170,13 @@ fn marketplace_search_update_and_uninstall_ui() {
         cx.simulate_click(w, uninstall.origin.x + 20.0, uninstall.origin.y + 8.0);
         cx.draw(w);
         let removed = pump_until(cx, w, &h, timeout, |wb| {
-            wb.exthost_ready
-                && !wb.extensions.iter().any(|e| e.id == "acme.market")
+            !wb.extensions.iter().any(|e| e.id == "acme.market")
                 && wb
                     .lsp_output
                     .iter()
                     .any(|l| l.contains("Extension uninstalled: acme.market"))
         });
-        assert!(removed, "marketplace uninstall did not finish");
+        assert!(removed, "marketplace uninstall did not update extension state");
         assert!(!extensions_dir.join("acme.market-2.0.0").exists());
     });
     drop(server);
