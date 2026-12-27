@@ -412,6 +412,14 @@ impl Workbench {
             }
             Overlay::None => {}
         }
+        if self.context_menu.is_some() {
+            if e.keystroke.key == "Escape" {
+                self.context_menu = None;
+                cx.notify();
+                return;
+            }
+            self.context_menu = None;
+        }
         if self.menu.is_some() {
             if e.keystroke.key == "Escape" {
                 self.menu = None;
@@ -2487,6 +2495,19 @@ impl Workbench {
                     }
                 }),
             )
+            .on_context_menu(cx.listener(move |this, e: &ContextMenuEvent, _, cx| {
+                cx.stop_propagation();
+                if this.split.is_some() {
+                    this.focus_editor_group(group);
+                }
+                this.focus = FocusArea::Editor;
+                this.context_menu = Some(super::ContextMenuState {
+                    x: e.position.x.0,
+                    y: e.position.y.0,
+                    target: super::ContextMenuTarget::Editor,
+                });
+                cx.notify();
+            }))
             .on_scroll_wheel(cx.listener(|this, e: &ScrollWheelEvent, _, cx| {
                 if e.modifiers.shift {
                     this.scroll_editor(0.0, e.delta);

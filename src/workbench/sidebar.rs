@@ -9,7 +9,9 @@ use crate::model::document::Position;
 use crate::model::syntax::Language;
 use crate::model::workspace::search_text_in_files;
 
-use super::{FocusArea, SidebarView, Workbench};
+use super::{
+    ContextMenuState, ContextMenuTarget, FocusArea, SidebarView, Workbench,
+};
 
 /// A small colored file badge (or a generic document icon).
 pub(super) fn classic_file_icon(lang: Language) -> Div {
@@ -294,29 +296,46 @@ impl Workbench {
         for (idx, name, dirty, lang, path) in open_docs {
             let icon = self.file_icon_for(lang, path.as_deref(), &name);
             let active = !self.settings_open && self.active == Some(idx);
-            body = body.child(
-                div()
-                    .id(format!("open-editor-{idx}"))
-                    .class(if active {
-                        "tree-row open-editor-row selected"
-                    } else {
-                        "tree-row open-editor-row"
-                    })
-                    .pl(px(16.0))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            this.settings_open = false;
-                            this.focus = FocusArea::Explorer;
-                            this.activate_doc(idx);
-                            cx.notify();
-                        }),
-                    )
-                    .child(div().class("chevron"))
-                    .child(icon)
-                    .child(div().class("tree-label").child(name.clone()))
-                    .child(div().class("open-editor-dirty").child(if dirty { "●" } else { "" })),
-            );
+            let mut row_el = div()
+                .id(format!("open-editor-{idx}"))
+                .class(if active {
+                    "tree-row open-editor-row selected"
+                } else {
+                    "tree-row open-editor-row"
+                })
+                .pl(px(16.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.settings_open = false;
+                        this.focus = FocusArea::Explorer;
+                        this.activate_doc(idx);
+                        cx.notify();
+                    }),
+                );
+            if let Some(ctx_path) = path {
+                row_el = row_el.on_context_menu(cx.listener(
+                    move |this, e: &ContextMenuEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.focus = FocusArea::Explorer;
+                        this.context_menu = Some(ContextMenuState {
+                            x: e.position.x.0,
+                            y: e.position.y.0,
+                            target: ContextMenuTarget::Explorer {
+                                path: ctx_path.clone(),
+                                is_dir: false,
+                            },
+                        });
+                        cx.notify();
+                    },
+                ));
+            }
+            row_el = row_el
+                .child(div().class("chevron"))
+                .child(icon)
+                .child(div().class("tree-label").child(name.clone()))
+                .child(div().class("open-editor-dirty").child(if dirty { "●" } else { "" }));
+            body = body.child(row_el);
         }
 
         body = body.child(
@@ -349,6 +368,7 @@ impl Workbench {
             let pad = 8.0 + row.depth as f32 * 12.0;
             let id = format!("tree-{}", self.rel_path(&path));
             let lang = Language::from_path(&path);
+            let ctx_path = path.clone();
 
             let mut row_el = div()
                 .id(id)
@@ -365,7 +385,22 @@ impl Workbench {
                         }
                         cx.notify();
                     }),
-                );
+                )
+                .on_context_menu(cx.listener(
+                    move |this, e: &ContextMenuEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.focus = FocusArea::Explorer;
+                        this.context_menu = Some(ContextMenuState {
+                            x: e.position.x.0,
+                            y: e.position.y.0,
+                            target: ContextMenuTarget::Explorer {
+                                path: ctx_path.clone(),
+                                is_dir,
+                            },
+                        });
+                        cx.notify();
+                    },
+                ));
 
             if is_dir {
                 let chev = if row.expanded {

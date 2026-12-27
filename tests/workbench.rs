@@ -5551,3 +5551,305 @@ exports.activate = function (context) {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+#[test]
+fn extension_menus_filter_palette_and_drive_editor_and_explorer_context_menus() {
+    let dir = temp_dir("ext-menus");
+    std::fs::write(dir.join("sample.py"), "print('hi')\n").unwrap();
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("sub/note.txt"), "note\n").unwrap();
+    let file = dir.join("sample.py");
+    let cfg = temp_config("ext-menus");
+    let ext_dir = cfg.join("extensions").join("menu-ext");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("package.json"),
+        r#"{
+            "name": "menu-ext",
+            "displayName": "Menu Extension",
+            "publisher": "acme",
+            "version": "1.0.0",
+            "main": "index.js",
+            "activationEvents": ["onStartupFinished"],
+            "contributes": {
+                "commands": [
+                    { "command": "menu.enableHidden", "title": "Menu Enable Hidden" },
+                    { "command": "menu.hidden", "title": "Hidden Action" },
+                    { "command": "menu.palette", "title": "Palette Conditional Action" },
+                    { "command": "menu.editor", "title": "Editor Context Action" },
+                    { "command": "menu.rustOnly", "title": "Rust Only Action" },
+                    { "command": "menu.explorer", "title": "Explorer File Action" },
+                    { "command": "menu.folderOnly", "title": "Explorer Folder Action" }
+                ],
+                "menus": {
+                    "commandPalette": [
+                        { "command": "menu.hidden", "when": "sample.hidden" },
+                        { "command": "menu.palette", "when": "sample.palette" }
+                    ],
+                    "editor/context": [
+                        { "command": "menu.editor", "when": "resourceLangId == python && editorTextFocus", "group": "1_modification" },
+                        { "command": "menu.rustOnly", "when": "resourceLangId == rust", "group": "1_modification" },
+                        { "command": "menu.enableHidden", "when": "false", "group": "9_hidden" }
+                    ],
+                    "explorer/context": [
+                        { "command": "menu.explorer", "when": "explorerResourceIsFolder == false && resourceExtname == .py", "group": "1_modification" },
+                        { "command": "menu.folderOnly", "when": "explorerResourceIsFolder", "group": "2_folder" }
+                    ]
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("index.js"),
+        r#"
+const vscode = require('vscode');
+exports.activate = async function (context) {
+  await vscode.commands.executeCommand('setContext', 'sample.palette', true);
+  context.subscriptions.push(vscode.commands.registerCommand('menu.enableHidden', async () => {
+    await vscode.commands.executeCommand('setContext', 'sample.hidden', true);
+    vscode.window.showInformationMessage('hidden-enabled');
+  }));
+  context.subscriptions.push(vscode.commands.registerCommand('menu.hidden', () => {
+    vscode.window.showInformationMessage('ran-hidden');
+  }));
+  context.subscriptions.push(vscode.commands.registerCommand('menu.palette', () => {
+    vscode.window.showInformationMessage('ran-palette');
+  }));
+  context.subscriptions.push(vscode.commands.registerCommand('menu.editor', (uri) => {
+    const target = uri && uri.fsPath ? uri.fsPath : 'none';
+    vscode.window.showInformationMessage('editor-ctx:' + target);
+  }));
+  context.subscriptions.push(vscode.commands.registerCommand('menu.rustOnly', () => {}));
+  context.subscriptions.push(vscode.commands.registerCommand('menu.explorer', (uri) => {
+    const kind = uri instanceof vscode.Uri ? 'uri' : 'plain';
+    const target = uri && uri.fsPath ? uri.fsPath : 'none';
+    vscode.window.showInformationMessage('explorer-ctx:' + kind + ':' + target);
+  }));
+  context.subscriptions.push(vscode.commands.registerCommand('menu.folderOnly', (uri) => {
+    const target = uri && uri.fsPath ? uri.fsPath : 'none';
+    vscode.window.showInformationMessage('folder-ctx:' + target);
+  }));
+};
+"#,
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        let ready = pump_until(cx, w, &h, timeout, |wb| {
+            wb.exthost_ready
+                && wb
+                    .ext_context_keys
+                    .get("sample.palette")
+                    .is_some_and(|v| v == &serde_json::Value::Bool(true))
+                && wb
+                    .ext_commands
+                    .iter()
+                    .any(|c| c.command == "menu.hidden")
+        });
+        assert!(
+            ready,
+            "menu extension did not become ready; keys={:?} output={:?} status={:?}",
+            wb(&h, cx).ext_context_keys,
+            wb(&h, cx).lsp_output,
+            wb(&h, cx).status_message
+        );
+
+        let palette_has = |wb: &Workbench, command: &str| match &wb.overlay {
+            Overlay::Palette(state) => state.items.iter().any(|item| {
+                matches!(
+                    &item.payload,
+                    bucode::workbench::PalettePayload::ExtensionCommand(cmd) if cmd == command
+                )
+            }),
+            _ => false,
+        };
+
+        // commandPalette when clauses hide menu.hidden until its context key is true.
+        cx.simulate_key_with(w, "", "p", true, true);
+        cx.draw(w);
+        type_str(cx, w, "hidden action");
+        cx.draw(w);
+        assert!(matches!(wb(&h, cx).overlay, Overlay::Palette(_)));
+        assert!(
+            !palette_has(wb(&h, cx), "menu.hidden"),
+            "hidden extension command leaked into command palette"
+        );
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+
+        cx.simulate_key_with(w, "", "p", true, true);
+        cx.draw(w);
+        type_str(cx, w, "palette conditional action");
+        cx.draw(w);
+        assert!(
+            palette_has(wb(&h, cx), "menu.palette"),
+            "visible extension command missing from command palette"
+        );
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+
+        // Enable the hidden command through a palette command that sets a context key.
+        trigger_palette_command(cx, w, "menu enable hidden");
+        let enabled = pump_until(cx, w, &h, timeout, |wb| {
+            wb.ext_context_keys
+                .get("sample.hidden")
+                .is_some_and(|v| v == &serde_json::Value::Bool(true))
+                && wb
+                    .lsp_output
+                    .iter()
+                    .any(|line| line.contains("hidden-enabled"))
+        });
+        assert!(enabled, "failed to enable menu.hidden context key");
+
+        cx.simulate_key_with(w, "", "p", true, true);
+        cx.draw(w);
+        type_str(cx, w, "hidden action");
+        cx.draw(w);
+        assert!(
+            palette_has(wb(&h, cx), "menu.hidden"),
+            "command with satisfied commandPalette when clause is missing"
+        );
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+
+        // Focus the editor, then open its context menu.
+        let vp = cx
+            .element_bounds(w, "editor-viewport")
+            .expect("editor viewport bounds");
+        cx.simulate_click(w, vp.origin.x + 100.0, vp.origin.y + 60.0);
+        cx.draw(w);
+        cx.simulate_button(w, vp.origin.x + 120.0, vp.origin.y + 80.0, MouseButton::Right);
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "context-menu").is_some());
+        let editor_item = cx
+            .element_bounds(w, "context-menu-ext-menu.editor")
+            .expect("contributed editor/context item");
+        let go_def = cx
+            .element_bounds(w, "context-menu-go.definition")
+            .expect("built-in editor/context item");
+        let copy_item = cx
+            .element_bounds(w, "context-menu-edit.copy")
+            .expect("built-in copy item");
+        assert!(
+            cx.element_bounds(w, "context-menu-ext-menu.rustOnly").is_none(),
+            "editor/context when clause did not filter Rust-only command"
+        );
+        assert!(
+            cx.element_bounds(w, "context-menu-ext-menu.enableHidden").is_none(),
+            "false editor/context when clause did not filter command"
+        );
+        // Groups are ordered lexicographically by their base name:
+        // 1_modification < 9_cutcopypaste < navigation.
+        assert!(
+            editor_item.origin.y < copy_item.origin.y && copy_item.origin.y < go_def.origin.y,
+            "context menu groups not sorted: editor={} copy={} go={}",
+            editor_item.origin.y,
+            copy_item.origin.y,
+            go_def.origin.y
+        );
+        cx.simulate_click(
+            w,
+            editor_item.origin.x + 20.0,
+            editor_item.origin.y + 12.0,
+        );
+        cx.draw(w);
+        let editor_ran = pump_until(cx, w, &h, timeout, |wb| {
+            wb.context_menu.is_none()
+                && wb
+                    .lsp_output
+                    .iter()
+                    .any(|line| line.contains("editor-ctx:") && line.contains("sample.py"))
+        });
+        assert!(
+            editor_ran,
+            "editor context command did not run with active URI; output={:?}",
+            wb(&h, cx).lsp_output
+        );
+
+        // Escape dismisses a context menu.
+        cx.simulate_button(w, vp.origin.x + 120.0, vp.origin.y + 80.0, MouseButton::Right);
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "context-menu").is_some());
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        assert!(wb(&h, cx).context_menu.is_none());
+        assert!(cx.element_bounds(w, "context-menu").is_none());
+
+        // Explorer file context menu filters by resource fields and passes a Uri.
+        let file_row = cx
+            .element_bounds(w, "tree-sample.py")
+            .expect("sample.py tree row");
+        cx.simulate_button(
+            w,
+            file_row.origin.x + 40.0,
+            file_row.origin.y + 10.0,
+            MouseButton::Right,
+        );
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "context-menu").is_some());
+        let explorer_item = cx
+            .element_bounds(w, "context-menu-ext-menu.explorer")
+            .expect("contributed explorer/context file item");
+        assert!(
+            cx.element_bounds(w, "context-menu-ext-menu.folderOnly").is_none(),
+            "folder-only explorer command shown for a file"
+        );
+        cx.simulate_click(
+            w,
+            explorer_item.origin.x + 20.0,
+            explorer_item.origin.y + 12.0,
+        );
+        cx.draw(w);
+        let explorer_ran = pump_until(cx, w, &h, timeout, |wb| {
+            wb.context_menu.is_none()
+                && wb.lsp_output.iter().any(|line| {
+                    line.contains("explorer-ctx:uri:") && line.contains("sample.py")
+                })
+        });
+        assert!(
+            explorer_ran,
+            "explorer context command did not receive revived Uri; output={:?}",
+            wb(&h, cx).lsp_output
+        );
+
+        // Explorer folder context menu uses folder-specific conditions.
+        let folder_row = cx
+            .element_bounds(w, "tree-sub")
+            .expect("sub folder tree row");
+        cx.simulate_button(
+            w,
+            folder_row.origin.x + 40.0,
+            folder_row.origin.y + 10.0,
+            MouseButton::Right,
+        );
+        cx.draw(w);
+        assert!(
+            cx.element_bounds(w, "context-menu-ext-menu.folderOnly").is_some(),
+            "folder explorer/context item missing"
+        );
+        assert!(
+            cx.element_bounds(w, "context-menu-ext-menu.explorer").is_none(),
+            "file-only explorer/context item shown for folder"
+        );
+        let folder_item = cx
+            .element_bounds(w, "context-menu-ext-menu.folderOnly")
+            .expect("folder item bounds");
+        cx.simulate_click(w, folder_item.origin.x + 20.0, folder_item.origin.y + 12.0);
+        cx.draw(w);
+        let folder_ran = pump_until(cx, w, &h, timeout, |wb| {
+            wb.lsp_output
+                .iter()
+                .any(|line| line.contains("folder-ctx:") && line.contains("sub"))
+        });
+        assert!(
+            folder_ran,
+            "folder context command did not run; output={:?}",
+            wb(&h, cx).lsp_output
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}

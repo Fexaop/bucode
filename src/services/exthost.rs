@@ -175,6 +175,9 @@ pub struct ExtensionInfo {
     /// `contributes.keybindings` entries.
     #[serde(default)]
     pub keybindings: Vec<KeybindingContribution>,
+    /// Flattened `contributes.menus` entries (one per location/item).
+    #[serde(default)]
+    pub menus: Vec<MenuContribution>,
     /// Whether the extension is enabled (false when disabled globally or in
     /// this workspace). Disabled extensions are listed but never activated.
     #[serde(default = "default_enabled")]
@@ -288,6 +291,27 @@ pub struct KeybindingContribution {
     pub linux: Option<String>,
     #[serde(default)]
     pub win: Option<String>,
+    #[serde(default)]
+    pub extension: Option<String>,
+}
+
+/// One entry from `contributes.menus.<location>`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MenuContribution {
+    /// Menu location, e.g. `commandPalette`, `editor/context`, `explorer/context`.
+    #[serde(default)]
+    pub location: String,
+    #[serde(default)]
+    pub command: String,
+    #[serde(default)]
+    pub when: Option<String>,
+    #[serde(default)]
+    pub group: Option<String>,
+    #[serde(default)]
+    pub alt: Option<String>,
+    #[serde(default)]
+    pub submenu: Option<String>,
     #[serde(default)]
     pub extension: Option<String>,
 }

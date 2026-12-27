@@ -2735,3 +2735,131 @@ exports.activate = async function () {
     let _ = fs::remove_dir_all(&root);
 }
 
+
+#[test]
+fn contributed_menus_and_uri_command_args_work() {
+    let root = temp_root("menus-uri");
+    let extensions_dir = root.join("extensions");
+    fs::create_dir_all(&extensions_dir).unwrap();
+
+    let manifest = json!({
+        "name": "menu-ext",
+        "publisher": "acme",
+        "version": "1.0.0",
+        "main": "index.js",
+        "activationEvents": ["onCommand:ext.ctx"],
+        "contributes": {
+            "commands": [
+                { "command": "ext.ctx", "title": "Context Command", "category": "Menu" }
+            ],
+            "menus": {
+                "editor/context": [
+                    { "command": "ext.ctx", "when": "resourceLangId == python", "group": "1_modification" },
+                    { "submenu": "ext.sub", "when": "editorTextFocus" }
+                ],
+                "commandPalette": [
+                    { "command": "ext.ctx", "when": "sample.enabled" }
+                ],
+                "explorer/context": [
+                    { "command": "ext.ctx", "group": "navigation" }
+                ]
+            }
+        }
+    });
+    let source = r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  vscode.commands.registerCommand('ext.ctx', function (uri) {
+    const isUri = uri instanceof vscode.Uri;
+    const value = isUri
+      ? `${uri.fsPath}:${uri.scheme}:${uri.query}:${uri.fragment}`
+      : String(uri);
+    return vscode.window.showInformationMessage(`ctx:${isUri ? 'uri' : 'plain'}:${value}`);
+  });
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "menu-ext",
+        &manifest,
+        "index.js",
+        source,
+    );
+
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    let (extensions, _commands) = h.wait_ready(timeout);
+    let menus = &extensions[0].menus;
+    assert_eq!(menus.len(), 4, "menus: {menus:?}");
+    let editor = menus
+        .iter()
+        .find(|m| m.location == "editor/context" && m.command == "ext.ctx")
+        .expect("editor/context command entry");
+    assert_eq!(editor.when.as_deref(), Some("resourceLangId == python"));
+    assert_eq!(editor.group.as_deref(), Some("1_modification"));
+    assert_eq!(editor.extension.as_deref(), Some("acme.menu-ext"));
+    let submenu = menus
+        .iter()
+        .find(|m| m.location == "editor/context" && m.submenu.as_deref() == Some("ext.sub"))
+        .expect("editor/context submenu entry");
+    assert_eq!(submenu.when.as_deref(), Some("editorTextFocus"));
+    let palette = menus
+        .iter()
+        .find(|m| m.location == "commandPalette")
+        .expect("commandPalette entry");
+    assert_eq!(palette.command, "ext.ctx");
+    assert_eq!(palette.when.as_deref(), Some("sample.enabled"));
+    let explorer = menus
+        .iter()
+        .find(|m| m.location == "explorer/context")
+        .expect("explorer/context entry");
+    assert_eq!(explorer.command, "ext.ctx");
+    assert_eq!(explorer.group.as_deref(), Some("navigation"));
+
+    assert!(h.host.execute_command_with_args(
+        "ext.ctx",
+        vec![json!({
+            "$bucodeUri": true,
+            "scheme": "file",
+            "authority": "",
+            "path": "/tmp/ctx/sample.py",
+            "query": "q=1",
+            "fragment": "frag"
+        })],
+        71
+    ));
+    let message = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::Message { .. }))
+        .unwrap_or_else(|| panic!("timed out waiting for message; buffered: {:?}", h.events));
+    match message {
+        ExtHostEvent::Message { text, .. } => {
+            assert_eq!(text, "ctx:uri:/tmp/ctx/sample.py:file:q=1:frag");
+        }
+        other => unreachable!("unexpected event: {other:?}"),
+    }
+    let result = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::CommandResult { request_id: 71, .. })
+        })
+        .expect("command result");
+    match result {
+        ExtHostEvent::CommandResult { ok, error, .. } => assert!(ok, "error: {error:?}"),
+        other => unreachable!("unexpected event: {other:?}"),
+    }
+
+    // A non-URI argument passes through untouched.
+    assert!(h.host.execute_command_with_args("ext.ctx", vec![json!("plain")], 72));
+    let message = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::Message { .. }))
+        .expect("plain message");
+    match message {
+        ExtHostEvent::Message { text, .. } => assert_eq!(text, "ctx:plain:plain"),
+        other => unreachable!("unexpected event: {other:?}"),
+    }
+
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let _ = fs::remove_dir_all(&root);
+}

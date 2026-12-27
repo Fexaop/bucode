@@ -20,8 +20,8 @@ use crate::services::{marketplace, vsix};
 use serde_json::Value;
 
 use super::{
-    ExtInputState, ExtNotification, ExtPickState, ExtProgressState, FocusArea, InputPurpose,
-    Overlay, SidebarView, Workbench,
+    ContextMenuTarget, ExtInputState, ExtNotification, ExtPickState, ExtProgressState, FocusArea,
+    InputPurpose, Overlay, SidebarView, Workbench,
 };
 
 fn extension_letter_icon(display_name: &str, id: &str) -> Div {
@@ -67,6 +67,7 @@ impl Workbench {
         self.ext_webviews.clear();
         self.ext_progress.clear();
         self.ext_notifications.clear();
+        self.context_menu = None;
         if matches!(self.overlay, Overlay::ExtPick(_) | Overlay::ExtInput(_)) {
             self.overlay = Overlay::None;
         }
@@ -114,6 +115,7 @@ impl Workbench {
         self.ext_webviews.clear();
         self.ext_progress.clear();
         self.ext_notifications.clear();
+        self.context_menu = None;
         if matches!(self.overlay, Overlay::ExtPick(_) | Overlay::ExtInput(_)) {
             self.overlay = Overlay::None;
         }
@@ -815,6 +817,7 @@ impl Workbench {
                 self.ext_webviews.clear();
                 self.ext_progress.clear();
                 self.ext_notifications.clear();
+                self.context_menu = None;
                 if matches!(self.overlay, Overlay::ExtPick(_) | Overlay::ExtInput(_)) {
                     self.overlay = Overlay::None;
                 }
@@ -2345,5 +2348,226 @@ impl Workbench {
             }
         }
         body
+    }
+}
+
+
+fn serialize_path_uri(path: &Path) -> Value {
+    serde_json::json!({
+        "$bucodeUri": true,
+        "scheme": "file",
+        "authority": "",
+        "path": path.to_string_lossy(),
+        "query": "",
+        "fragment": "",
+    })
+}
+
+fn context_group_parts(group: &str) -> (&str, i64) {
+    match group.split_once('@') {
+        Some((base, order)) => (base, order.trim().parse::<i64>().unwrap_or(0)),
+        None => (group, 0),
+    }
+}
+
+struct ContextMenuEntry {
+    command: String,
+    label: String,
+    key: String,
+    group: String,
+    order: usize,
+    is_extension: bool,
+}
+
+impl Workbench {
+    /// Whether `command` should be listed in the command palette after
+    /// applying `contributes.menus.commandPalette` entries.
+    pub(super) fn command_palette_visible(&self, command: &str) -> bool {
+        let ctx = self.key_context();
+        let mut has_entries = false;
+        for ext in self.extensions.iter().filter(|ext| ext.enabled) {
+            for menu in &ext.menus {
+                if menu.location != "commandPalette" || menu.command != command {
+                    continue;
+                }
+                has_entries = true;
+                let when = menu.when.as_deref().map(str::trim).unwrap_or("");
+                if when.is_empty() || ctx.eval(when) {
+                    return true;
+                }
+            }
+        }
+        !has_entries
+    }
+
+    pub(crate) fn render_context_menu_layer(&mut self, cx: &mut Context<Self>) -> Option<Div> {
+        let state = self.context_menu.clone()?;
+        let ctx = match &state.target {
+            ContextMenuTarget::Editor => {
+                let mut ctx = self.key_context();
+                ctx.editor_text_focus = true;
+                ctx.editor_focus = true;
+                ctx
+            }
+            ContextMenuTarget::Explorer { path, is_dir } => {
+                self.key_context_for_path(path, *is_dir)
+            }
+        };
+        let (location, builtin_defs): (&str, &[(&str, &str)]) = match &state.target {
+            ContextMenuTarget::Editor => (
+                "editor/context",
+                &[
+                    ("go.definition", "navigation@10"),
+                    ("editor.references", "navigation@20"),
+                    ("editor.rename", "1_modification@10"),
+                    ("editor.format", "1_modification@20"),
+                    ("editor.code_action", "1_modification@30"),
+                    ("edit.cut", "9_cutcopypaste@10"),
+                    ("edit.copy", "9_cutcopypaste@20"),
+                    ("edit.paste", "9_cutcopypaste@30"),
+                    ("selection.select_all", "9_cutcopypaste@40"),
+                ],
+            ),
+            ContextMenuTarget::Explorer { .. } => (
+                "explorer/context",
+                &[
+                    ("file.new", "1_modification@10"),
+                    ("file.open_folder", "9_cutcopypaste@10"),
+                ],
+            ),
+        };
+
+        let mut entries: Vec<ContextMenuEntry> = Vec::new();
+        for (order, (command, group)) in builtin_defs.iter().enumerate() {
+            if let Some(cmd) = crate::model::commands::find(command) {
+                entries.push(ContextMenuEntry {
+                    command: cmd.id.to_string(),
+                    label: cmd.title.to_string(),
+                    key: cmd.keybinding.unwrap_or("").to_string(),
+                    group: (*group).to_string(),
+                    order,
+                    is_extension: false,
+                });
+            }
+        }
+
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut extension_order = 1000usize;
+        for ext in self.extensions.iter().filter(|ext| ext.enabled) {
+            for menu in &ext.menus {
+                if menu.location != location || menu.command.is_empty() {
+                    continue;
+                }
+                let when = menu.when.as_deref().map(str::trim).unwrap_or("");
+                if !when.is_empty() && !ctx.eval(when) {
+                    continue;
+                }
+                if !seen.insert(menu.command.clone()) {
+                    continue;
+                }
+                let label = self
+                    .ext_commands
+                    .iter()
+                    .find(|cmd| cmd.command == menu.command)
+                    .map(|cmd| cmd.title.clone())
+                    .filter(|title| !title.is_empty())
+                    .unwrap_or_else(|| menu.command.clone());
+                let key = self
+                    .keymap
+                    .display_for(&menu.command)
+                    .unwrap_or("")
+                    .to_string();
+                entries.push(ContextMenuEntry {
+                    command: menu.command.clone(),
+                    label,
+                    key,
+                    group: menu.group.clone().unwrap_or_default(),
+                    order: extension_order,
+                    is_extension: true,
+                });
+                extension_order += 1;
+            }
+        }
+
+        entries.sort_by(|a, b| {
+            let (ga, oa) = context_group_parts(&a.group);
+            let (gb, ob) = context_group_parts(&b.group);
+            ga.cmp(gb)
+                .then(oa.cmp(&ob))
+                .then(a.order.cmp(&b.order))
+        });
+
+        let entry_count = entries.len();
+        let menu_w = 250.0;
+        let max_x = (self.geom.win_w - menu_w - 8.0).max(8.0);
+        let max_y = (self.geom.win_h - (entry_count as f32 * 24.0 + 24.0)).max(8.0);
+        let x = state.x.clamp(8.0, max_x);
+        let y = state.y.clamp(8.0, max_y);
+
+        let scrim = div().class("menu-scrim").on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.context_menu = None;
+                cx.notify();
+            }),
+        );
+        let mut dropdown = div()
+            .id("context-menu")
+            .class("menu-dropdown context-menu")
+            .left(px(x))
+            .top(px(y));
+        let mut last_group: Option<String> = None;
+        for entry in entries {
+            let ContextMenuEntry {
+                command,
+                label,
+                key,
+                group,
+                order: _,
+                is_extension,
+            } = entry;
+            let base_group = context_group_parts(&group).0.to_string();
+            if last_group
+                .as_deref()
+                .is_some_and(|prev| prev != base_group.as_str())
+            {
+                dropdown = dropdown.child(div().class("menu-sep"));
+            }
+            last_group = Some(base_group);
+            let row_id = if is_extension {
+                format!("context-menu-ext-{command}")
+            } else {
+                format!("context-menu-{command}")
+            };
+            let click_command = command.clone();
+            let click_target = state.target.clone();
+            let mut row = div()
+                .id(row_id)
+                .class("menu-row")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.context_menu = None;
+                    if is_extension {
+                        let args = match &click_target {
+                            ContextMenuTarget::Editor => this
+                                .active_doc()
+                                .and_then(|open| open.doc.path.clone())
+                                .map(|path| vec![serialize_path_uri(&path)])
+                                .unwrap_or_default(),
+                            ContextMenuTarget::Explorer { path, .. } => {
+                                vec![serialize_path_uri(path)]
+                            }
+                        };
+                        this.run_extension_command_with_args(&click_command, args, cx);
+                    } else {
+                        this.execute_command(&click_command, window, cx);
+                    }
+                }))
+                .child(span().child(label));
+            if !key.is_empty() {
+                row = row.child(span().class("mkey").child(key));
+            }
+            dropdown = dropdown.child(row);
+        }
+        Some(div().child(scrim).child(dropdown))
     }
 }

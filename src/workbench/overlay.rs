@@ -236,6 +236,9 @@ impl Workbench {
         match mode {
             PaletteMode::Command => {
                 for cmd in COMMANDS {
+                    if !self.command_palette_visible(cmd.id) {
+                        continue;
+                    }
                     let label = cmd.palette_label();
                     if query.is_empty() {
                         scored.push((
@@ -266,6 +269,9 @@ impl Workbench {
                 }
                 for cmd in &self.ext_commands {
                     if cmd.command.is_empty() || cmd.title.is_empty() {
+                        continue;
+                    }
+                    if !self.command_palette_visible(&cmd.command) {
                         continue;
                     }
                     let label = match &cmd.category {

@@ -406,6 +406,19 @@ pub enum Overlay {
     ExtInput(ExtInputState),
 }
 
+#[derive(Clone, Debug)]
+pub enum ContextMenuTarget {
+    Editor,
+    Explorer { path: PathBuf, is_dir: bool },
+}
+
+#[derive(Clone, Debug)]
+pub struct ContextMenuState {
+    pub x: f32,
+    pub y: f32,
+    pub target: ContextMenuTarget,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PanelTab {
     Problems,
@@ -602,6 +615,8 @@ pub struct Workbench {
     pub menu: Option<CommandGroup>,
     /// Editor group tab "..." menu: (group, x, y).
     pub editor_tab_menu: Option<(usize, f32, f32)>,
+    /// Editor/Explorer right-click context menu.
+    pub context_menu: Option<ContextMenuState>,
     pub find: FindState,
     pub dragging: bool,
 
@@ -745,6 +760,7 @@ impl Workbench {
             overlay: Overlay::None,
             menu: None,
             editor_tab_menu: None,
+            context_menu: None,
             find: FindState::default(),
             dragging: false,
             search_query: String::new(),
@@ -1153,6 +1169,7 @@ impl Workbench {
 
     fn tab_menu_reset(&mut self) {
         self.editor_tab_menu = None;
+        self.context_menu = None;
     }
 
     pub fn activate_doc(&mut self, idx: usize) {
@@ -1448,6 +1465,7 @@ impl Workbench {
     pub fn execute_command(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
         self.editor_tab_menu = None;
+        self.context_menu = None;
         match id {
             "file.new" => self.new_untitled(),
             "file.open_folder" => {
@@ -2350,6 +2368,45 @@ impl Workbench {
         }
     }
 
+    /// Context used for menu items attached to a concrete Explorer resource.
+    pub(crate) fn key_context_for_path(&self, path: &Path, is_dir: bool) -> KeyContext {
+        let mut ctx = self.key_context();
+        let filename = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let extname = path
+            .extension()
+            .map(|e| format!(".{}", e.to_string_lossy()))
+            .unwrap_or_default();
+        let dirname = path
+            .parent()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        ctx.explorer_focus = true;
+        ctx.sidebar_focus = true;
+        ctx.editor_focus = false;
+        ctx.editor_text_focus = false;
+        ctx.resource_scheme = "file".to_string();
+        ctx.resource_filename = filename;
+        ctx.resource_extname = extname;
+        ctx.resource_dirname = dirname;
+        ctx.resource_path = path.display().to_string();
+        ctx.resource_language = if is_dir {
+            String::new()
+        } else {
+            Language::from_path(path)
+                .lsp_id()
+                .unwrap_or("plaintext")
+                .to_string()
+        };
+        ctx.extra.insert(
+            "explorerResourceIsFolder".to_string(),
+            serde_json::Value::Bool(is_dir),
+        );
+        ctx
+    }
+
     /// Rebuild the keymap from defaults, enabled extension contributions and
     /// the user's keybindings.json (in increasing priority order).
     pub(super) fn rebuild_keymap(&mut self) -> Vec<String> {
@@ -3055,6 +3112,9 @@ impl Render for Workbench {
             root = root.child(layer);
         }
         if let Some(layer) = self.render_editor_tab_menu_layer(cx) {
+            root = root.child(layer);
+        }
+        if let Some(layer) = self.render_context_menu_layer(cx) {
             root = root.child(layer);
         }
         if let Some(layer) = self.render_ext_notifications(cx) {

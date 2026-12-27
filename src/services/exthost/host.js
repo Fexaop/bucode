@@ -1564,6 +1564,32 @@ function discoverExtensions() {
           keybindings.push(binding);
         }
       }
+      const menus = [];
+      if (enabled && manifest.contributes && typeof manifest.contributes === 'object') {
+        const rawMenus = manifest.contributes.menus;
+        if (rawMenus && typeof rawMenus === 'object' && !Array.isArray(rawMenus)) {
+          for (const [location, list] of Object.entries(rawMenus)) {
+            if (!Array.isArray(list)) continue;
+            for (const item of list) {
+              if (!item || typeof item !== 'object') continue;
+              const menu = { location: String(location), extension: id };
+              if (typeof item.command === 'string' && item.command.trim()) {
+                menu.command = item.command.trim();
+              }
+              if (typeof item.submenu === 'string' && item.submenu.trim()) {
+                menu.submenu = item.submenu.trim();
+              }
+              if (!menu.command && !menu.submenu) continue;
+              for (const field of ['when', 'group', 'alt']) {
+                if (typeof item[field] === 'string' && item[field].trim()) {
+                  menu[field] = item[field].trim();
+                }
+              }
+              menus.push(menu);
+            }
+          }
+        }
+      }
       state.extensions.push({
         id,
         name,
@@ -1585,6 +1611,7 @@ function discoverExtensions() {
         viewContainers,
         views,
         keybindings,
+        menus,
         enabled,
         disabled: !enabled,
         activated: false,
@@ -1977,6 +2004,7 @@ function handleInit(msg) {
     viewContainers: ext.viewContainers,
     views: ext.views,
     keybindings: ext.keybindings,
+    menus: ext.menus,
     enabled: ext.enabled,
   }));
   const commands = [];
@@ -1993,10 +2021,31 @@ function handleInit(msg) {
   setImmediate(activateWorkspaceContainsExtensions);
 }
 
+function reviveCommandArg(value) {
+  if (Array.isArray(value)) return value.map(reviveCommandArg);
+  if (!value || typeof value !== 'object') return value;
+  if (value.$bucodeUri === true) {
+    const components = { ...value };
+    delete components.$bucodeUri;
+    try {
+      const shim = require(SHIM_PATH);
+      if (shim && shim.Uri && typeof shim.Uri.from === 'function') {
+        return shim.Uri.from(components);
+      }
+    } catch (_err) {
+      // Fall through to a plain shape when the shim is unavailable.
+    }
+    return components;
+  }
+  const out = {};
+  for (const [key, entry] of Object.entries(value)) out[key] = reviveCommandArg(entry);
+  return out;
+}
+
 function handleExecuteCommand(msg) {
   const requestId = msg.id;
   const command = String(msg.command === undefined || msg.command === null ? '' : msg.command);
-  const args = Array.isArray(msg.args) ? msg.args : [];
+  const args = (Array.isArray(msg.args) ? msg.args : []).map(reviveCommandArg);
   resolveCommand(command)
     .then(async (entry) => {
       if (!entry) throw new Error(`command '${command}' not found`);
