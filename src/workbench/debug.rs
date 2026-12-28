@@ -8300,31 +8300,24 @@ impl Workbench {
         let Some(item) = state.items.get(item_index).cloned() else {
             return;
         };
-        let input: Vec<char> = self.debug.console_input.chars().collect();
-        let cursor = input.len();
-        let request_len = state.request_text.chars().count().min(cursor);
+        // The caret always sits at the end of the console input, so accepting a
+        // completion replaces from its (clamped) start offset through the end
+        // of the current input with the item's insert text.
+        let input = &self.debug.console_input;
+        let char_count = input.chars().count();
+        let request_len = state.request_text.chars().count().min(char_count);
         let start = item
             .start
             .unwrap_or_else(|| request_len.saturating_sub(item.length))
-            .min(cursor);
-        let mut end = if item.start.is_some() {
-            start.saturating_add(item.length)
-        } else {
-            request_len
-        }
-        .max(start)
-        .min(cursor);
-        // A completion usually targets text ending at the cursor; keep any
-        // suffix present in the input (currently none because the caret is
-        // always at the end, but this mirrors Monaco's edit range).
-        end = end.max(cursor);
-        let mut next: Vec<char> = Vec::new();
-        next.extend_from_slice(&input[..start]);
-        next.extend(item.text.chars());
-        if end < input.len() {
-            next.extend_from_slice(&input[end..]);
-        }
-        self.debug.console_input = next.into_iter().collect();
+            .min(char_count);
+        let prefix_bytes = input
+            .char_indices()
+            .nth(start)
+            .map_or(input.len(), |(byte, _)| byte);
+        let mut next = String::with_capacity(prefix_bytes + item.text.len());
+        next.push_str(&input[..prefix_bytes]);
+        next.push_str(&item.text);
+        self.debug.console_input = next;
         self.debug.console_completions = None;
         self.debug.console_completion_token = self.debug.console_completion_token.wrapping_add(1);
         self.debug_reset_console_history_nav();
