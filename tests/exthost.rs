@@ -494,6 +494,14 @@ exports.activate = function () {
       'changed:' + event.document.getText() + ':' + event.document.lineCount + ':' + event.document.languageId + ':' + event.document.version
     );
   });
+  const closedSub = vscode.workspace.onDidCloseTextDocument(function (doc) {
+    vscode.window.showInformationMessage(
+      'closed:' + doc.uri.fsPath + ':' + vscode.workspace.textDocuments.length
+    );
+  });
+  void openedSub;
+  void changedSub;
+  void closedSub;
 
   vscode.commands.registerCommand('sample.config', function () {
     const cfg = vscode.workspace.getConfiguration('sample');
@@ -620,6 +628,21 @@ exports.activate = function () {
     match changed_inc {
         ExtHostEvent::Message { text, .. } => {
             assert_eq!(text, "changed:a!\nX\n:3:rust:3");
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+
+    // Closing removes the document from workspace.textDocuments and fires
+    // onDidCloseTextDocument with the final snapshot.
+    assert!(h.host.did_close(&doc_path));
+    let closed = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::Message { text, .. } if text.starts_with("closed:"))
+        })
+        .expect("did_close should fire onDidCloseTextDocument");
+    match closed {
+        ExtHostEvent::Message { text, .. } => {
+            assert_eq!(text, format!("closed:{}:0", doc_path.display()));
         }
         other => unreachable!("unexpected: {other:?}"),
     }

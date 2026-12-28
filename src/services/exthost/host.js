@@ -1507,6 +1507,7 @@ const bridge = {
     documentOpened() {},
     documentChanged() {},
     documentSaved() {},
+    documentClosed() {},
     selectionChanged() {},
     progressCancel() {},
     themeChanged() {},
@@ -3086,6 +3087,19 @@ function handleDidSave(msg) {
   bridge.dispatch.documentSaved(doc);
 }
 
+function handleDidClose(msg) {
+  const key = keyFor(msg.path);
+  const existing = state.documents.get(key);
+  const snapshot = existing
+    ? snapshotOf(existing)
+    : { path: msg.path, languageId: 'plaintext', version: 1, text: '' };
+  state.documents.delete(key);
+  if (state.activeKey === key) {
+    state.activeKey = null;
+  }
+  bridge.dispatch.documentClosed(snapshot);
+}
+
 function handleSetActiveEditor(msg) {
   const editor = msg.editor;
   if (!editor || !editor.path) {
@@ -3286,6 +3300,9 @@ function handleLine(line) {
         break;
       case 'didSave':
         handleDidSave(msg);
+        break;
+      case 'didClose':
+        handleDidClose(msg);
         break;
       case 'setActiveEditor':
         handleSetActiveEditor(msg);

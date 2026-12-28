@@ -1432,6 +1432,21 @@ impl Workbench {
         let Some(host) = self.exthost.clone() else {
             return;
         };
+        let present: std::collections::HashSet<PathBuf> = self
+            .docs
+            .iter()
+            .filter_map(|open| open.doc.path.clone())
+            .collect();
+        let closed: Vec<PathBuf> = self
+            .ext_open_docs
+            .keys()
+            .filter(|path| !present.contains(*path))
+            .cloned()
+            .collect();
+        for path in closed {
+            host.did_close(path.clone());
+            self.ext_open_docs.remove(&path);
+        }
         for open in &self.docs {
             let Some(path) = open.doc.path.clone() else {
                 continue;

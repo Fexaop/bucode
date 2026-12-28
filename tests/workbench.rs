@@ -6549,3 +6549,72 @@ exports.activate = function () {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+#[test]
+fn extension_receives_document_close_events() {
+    let dir = temp_dir("ext-close");
+    let file = dir.join("sample.txt");
+    std::fs::write(&file, "hello\n").unwrap();
+    let cfg = temp_config("ext-close");
+    let ext_dir = cfg.join("extensions").join("close-ext");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("package.json"),
+        r#"{
+            "name": "close-ext",
+            "publisher": "acme",
+            "version": "1.0.0",
+            "main": "index.js",
+            "activationEvents": ["onStartupFinished"]
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("index.js"),
+        r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  vscode.workspace.onDidCloseTextDocument((doc) => {
+    vscode.window.showInformationMessage(
+      'closed-ui:' + doc.uri.fsPath + ':' + vscode.workspace.textDocuments.length
+    );
+  });
+};
+"#,
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        let ready = pump_until(cx, w, &h, timeout, |wb| wb.exthost_ready);
+        assert!(ready, "extension host did not become ready");
+        // Let didOpen sync before closing.
+        let opened = pump_until(cx, w, &h, timeout, |_wb| {
+            // The extension does not report opens; one sync frame is enough.
+            true
+        });
+        assert!(opened);
+        for _ in 0..3 {
+            cx.draw(w);
+            cx.run_pending();
+        }
+        assert_eq!(wb(&h, cx).docs.len(), 1);
+        cx.simulate_key_with(w, "", "w", true, false);
+        cx.draw(w);
+        let closed = pump_until(cx, w, &h, timeout, |wb| {
+            wb.docs.is_empty()
+                && wb
+                    .lsp_output
+                    .iter()
+                    .any(|line| line.contains(&format!("closed-ui:{}:0", file.display())))
+        });
+        assert!(
+            closed,
+            "onDidCloseTextDocument did not fire; output={:?}",
+            wb(&h, cx).lsp_output
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}

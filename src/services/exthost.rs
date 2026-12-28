@@ -692,6 +692,8 @@ pub enum ExtHostMessage {
     },
     #[serde(rename = "didSave")]
     DidSave { path: PathBuf },
+    #[serde(rename = "didClose")]
+    DidClose { path: PathBuf },
     #[serde(rename = "setActiveEditor")]
     SetActiveEditor {
         editor: Option<ActiveEditorSnapshot>,
@@ -1437,6 +1439,11 @@ impl ExtensionHost {
 
     pub fn did_save(&self, path: impl Into<PathBuf>) -> bool {
         self.send(ExtHostMessage::DidSave { path: path.into() })
+    }
+
+    /// Tell extensions that a document closed in the editor.
+    pub fn did_close(&self, path: impl Into<PathBuf>) -> bool {
+        self.send(ExtHostMessage::DidClose { path: path.into() })
     }
 
     pub fn set_active_editor(&self, editor: Option<ActiveEditorSnapshot>) -> bool {

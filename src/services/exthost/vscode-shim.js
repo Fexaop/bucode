@@ -1829,6 +1829,22 @@ bridge.dispatch = {
     const doc = documentFromSnapshot(snapshot);
     if (doc) onDidSaveTextDocumentEmitter.fire(doc);
   },
+  documentClosed(snapshot) {
+    if (!snapshot || !snapshot.path) return;
+    const key = documentCacheKey(snapshot);
+    const doc = documentCache.get(key) || documentFromSnapshot(snapshot);
+    if (cachedActiveKey && cachedActiveKey.startsWith(`${snapshot.path}\u0000`)) {
+      cachedActiveKey = null;
+      cachedEditor = null;
+    }
+    try {
+      if (doc) onDidCloseTextDocumentEmitter.fire(doc);
+    } finally {
+      for (const cachedKey of documentCache.keys()) {
+        if (cachedKey.startsWith(`${snapshot.path}\u0000`)) documentCache.delete(cachedKey);
+      }
+    }
+  },
   progressCancel(requestId) {
     const source = progressSources.get(Number(requestId));
     if (source) {
