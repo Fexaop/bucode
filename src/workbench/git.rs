@@ -140,9 +140,14 @@ impl Workbench {
         };
         // Startup only needs the branch/status header. Branch list, log and
         // stashes load once the Source Control panel is visible (its open,
-        // refresh and actions all call back here), keeping the initial worker
-        // to a single git process.
-        let include_extras = self.sidebar_visible && self.sidebar == SidebarView::SourceControl;
+        // refresh and actions all call back here) or while the branch palette
+        // is open, keeping the initial worker to a single git process.
+        let branch_palette_open = matches!(
+            &self.overlay,
+            Overlay::Palette(state) if state.mode == PaletteMode::Branches
+        );
+        let include_extras = (self.sidebar_visible && self.sidebar == SidebarView::SourceControl)
+            || branch_palette_open;
         let expected_root = root.clone();
         let sender = cx.ui_sender();
         let weak = cx.weak_entity();
@@ -169,13 +174,11 @@ impl Workbench {
                             && wb.workspace.root.as_deref() == Some(expected_root.as_path())
                         {
                             wb.workspace.git_branch = status.branch.clone();
-                            if status.is_repo {
-                                if include_extras {
-                                    wb.git_branches = branches;
-                                    if let Some(branch) = status.branch.clone() {
-                                        if !wb.git_branches.contains(&branch) {
-                                            wb.git_branches.insert(0, branch);
-                                        }
+                            if status.is_repo && include_extras {
+                                wb.git_branches = branches;
+                                if let Some(branch) = status.branch.clone() {
+                                    if !wb.git_branches.contains(&branch) {
+                                        wb.git_branches.insert(0, branch);
                                     }
                                 }
                             } else {
