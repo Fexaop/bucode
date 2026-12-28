@@ -22,7 +22,13 @@ struct Inner {
 }
 
 struct WriterState {
-    pending: Option<(PathBuf, String)>,
+    /// Latest snapshot per scheduled path, in scheduling order. Keeping
+    /// multiple paths means saving a second file cannot discard a pending
+    /// write for another one.
+    pending: Vec<(PathBuf, String)>,
+    /// Absolute instant when the pending batch may be written. Every
+    /// `schedule` pushes it forward so bursts of edits stay debounced.
+    deadline: Option<std::time::Instant>,
     handles: usize,
     shutdown: bool,
     worker: Option<thread::JoinHandle<()>>,
@@ -56,7 +62,8 @@ impl DebouncedWriter {
     pub fn new() -> Self {
         let inner = Arc::new(Inner {
             state: Mutex::new(WriterState {
-                pending: None,
+                pending: Vec::new(),
+                deadline: None,
                 handles: 1,
                 shutdown: false,
                 worker: None,
@@ -82,7 +89,12 @@ impl DebouncedWriter {
             }
             return;
         }
-        state.pending = Some((path, contents));
+        if let Some(existing) = state.pending.iter_mut().find(|(p, _)| *p == path) {
+            existing.1 = contents;
+        } else {
+            state.pending.push((path, contents));
+        }
+        state.deadline = Some(std::time::Instant::now() + DEBOUNCE);
         if state.worker.is_none() {
             let weak = Arc::downgrade(&self.inner);
             state.worker = thread::Builder::new()
@@ -108,9 +120,10 @@ impl DebouncedWriter {
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state.pending.take()
+            state.deadline = None;
+            std::mem::take(&mut state.pending)
         };
-        if let Some((path, contents)) = pending {
+        for (path, contents) in pending {
             if let Err(e) = write_atomic(&path, &contents) {
                 eprintln!("bucode: failed to write {}: {e}", path.display());
             }
@@ -143,14 +156,16 @@ impl Drop for DebouncedWriter {
             let _ = handle.join();
         }
         // If a worker failed to start or panicked with a queued write, flush it.
-        let pending = self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .pending
-            .take();
-        if let Some((path, contents)) = pending {
+        let pending = {
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.deadline = None;
+            std::mem::take(&mut state.pending)
+        };
+        for (path, contents) in pending {
             if let Err(e) = write_atomic(&path, &contents) {
                 eprintln!("bucode: failed to write {}: {e}", path.display());
             }
@@ -167,22 +182,26 @@ fn writer_loop(weak: std::sync::Weak<Inner>) {
         Err(poisoned) => poisoned.into_inner(),
     };
     loop {
-        while guard.pending.is_none() && !guard.shutdown {
+        while guard.pending.is_empty() && !guard.shutdown {
             guard = match inner.cv.wait(guard) {
                 Ok(g) => g,
                 Err(poisoned) => poisoned.into_inner(),
             };
         }
-        if guard.pending.is_none() && guard.shutdown {
+        if guard.pending.is_empty() && guard.shutdown {
             return;
         }
-        // Keep the pending snapshot in shared state during the debounce so a
+        // Keep the pending batch in shared state during the debounce so a
         // concurrent `flush_pending` can claim it and supersede this wait.
-        let deadline = std::time::Instant::now() + DEBOUNCE;
+        // Re-read the deadline after every wakeup so a new `schedule` extends
+        // the quiet period instead of only coalescing until the first one.
         loop {
-            if guard.shutdown {
+            if guard.shutdown || guard.pending.is_empty() {
                 break;
             }
+            let Some(deadline) = guard.deadline else {
+                break;
+            };
             let now = std::time::Instant::now();
             let Some(remaining) = deadline.checked_duration_since(now) else {
                 break;
@@ -192,9 +211,15 @@ fn writer_loop(weak: std::sync::Weak<Inner>) {
                 Err(poisoned) => poisoned.into_inner(),
             };
             guard = g;
-            if timeout.timed_out() || guard.shutdown {
+            if timeout.timed_out() || guard.shutdown || guard.pending.is_empty() {
                 break;
             }
+        }
+        if guard.pending.is_empty() {
+            if guard.shutdown {
+                return;
+            }
+            continue;
         }
         drop(guard);
 
@@ -207,9 +232,10 @@ fn writer_loop(weak: std::sync::Weak<Inner>) {
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            (state.pending.take(), state.shutdown)
+            state.deadline = None;
+            (std::mem::take(&mut state.pending), state.shutdown)
         };
-        if let Some((path, contents)) = pending {
+        for (path, contents) in pending {
             if let Err(e) = write_atomic(&path, &contents) {
                 eprintln!("bucode: failed to write {}: {e}", path.display());
             }
@@ -383,6 +409,28 @@ mod tests {
         thread::sleep(DEBOUNCE + Duration::from_millis(150));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "second");
         drop(writer);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn debounced_writer_keeps_pending_writes_for_multiple_paths() {
+        let dir = std::env::temp_dir().join(format!(
+            "bucode-persist-multi-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let a = dir.join("a.json");
+        let b = dir.join("b.json");
+        let writer = DebouncedWriter::new();
+        writer.schedule(a.clone(), "alpha".into());
+        writer.schedule(b.clone(), "beta".into());
+        drop(writer);
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "alpha");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "beta");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
