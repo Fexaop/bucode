@@ -1354,7 +1354,7 @@ pub struct SemanticTokenSpan {
 pub enum ConfirmAction {
     CloseTab(usize, usize),
     CloseAll,
-    DiscardFile { rel_path: String, untracked: bool },
+    DiscardFile { rel_path: std::path::PathBuf, untracked: bool },
 }
 
 #[derive(Debug)]

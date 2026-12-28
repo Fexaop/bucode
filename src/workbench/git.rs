@@ -1,7 +1,7 @@
 //! Sources Control panel: git status refresh (background), stage/unstage/
 //! discard/commit actions, commit-message input and the sidebar list.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread;
 
 use blenderui::prelude::*;
@@ -13,12 +13,12 @@ use super::{
 };
 
 pub(super) enum GitAction {
-    Stage(String),
+    Stage(PathBuf),
     Unstage {
-        path: String,
-        orig_path: Option<String>,
+        path: PathBuf,
+        orig_path: Option<PathBuf>,
     },
-    Discard { rel_path: String, untracked: bool },
+    Discard { rel_path: PathBuf, untracked: bool },
     Commit(String),
     AmendCommit(String),
     StageAll,
@@ -119,7 +119,9 @@ impl GitAction {
 
 /// Split a status path into the row's file name and parent directory label.
 /// Untracked directories arrive from git with a trailing slash (`dir/`).
-fn split_change_path(path: &str) -> (String, String) {
+/// Display is lossy; actions keep the original raw path bytes.
+fn split_change_path(path: &Path) -> (String, String) {
+    let path = path.to_string_lossy();
     let trimmed = path.trim_end_matches('/');
     match trimmed.rsplit_once('/') {
         Some((dir, name)) => (name.to_string(), format!("{dir}/")),
@@ -325,7 +327,7 @@ impl Workbench {
         cx.notify();
     }
 
-    fn open_git_file(&mut self, rel_path: &str) {
+    fn open_git_file(&mut self, rel_path: &Path) {
         let Some(root) = self.workspace.root.clone() else {
             return;
         };
@@ -336,7 +338,8 @@ impl Workbench {
         if full.exists() {
             self.load_file(&full);
         } else {
-            self.status_message = Some(format!("{rel_path} no longer exists"));
+            self.status_message =
+                Some(format!("{} no longer exists", rel_path.display()));
         }
     }
 
@@ -640,8 +643,8 @@ impl Workbench {
                 format!("scm-merge-{i}")
             };
             let status_label = if status == '?' { 'U' } else { status };
-            let lang = crate::model::syntax::Language::from_path(Path::new(&path));
-            let icon = self.file_icon_for(lang, Some(Path::new(&path)), &name);
+            let lang = crate::model::syntax::Language::from_path(&path);
+            let icon = self.file_icon_for(lang, Some(&path), &name);
             let mut row = div()
                 .id(row_id)
                 .class("scm-row")
@@ -719,7 +722,7 @@ impl Workbench {
                                 this.overlay = Overlay::Confirm(ConfirmState {
                                     message: format!(
                                         "Discard changes in {}? This cannot be undone.",
-                                        p_discard
+                                        p_discard.display()
                                     ),
                                     action: ConfirmAction::DiscardFile {
                                         rel_path: p_discard.clone(),
@@ -762,23 +765,24 @@ impl Workbench {
 #[cfg(test)]
 mod tests {
     use super::split_change_path;
+    use std::path::Path;
 
     #[test]
     fn splits_status_paths_including_untracked_directories() {
         assert_eq!(
-            split_change_path("src/model/git.rs"),
+            split_change_path(Path::new("src/model/git.rs")),
             ("git.rs".to_string(), "src/model/".to_string())
         );
         assert_eq!(
-            split_change_path("README.md"),
+            split_change_path(Path::new("README.md")),
             ("README.md".to_string(), String::new())
         );
         assert_eq!(
-            split_change_path("untracked-dir/"),
+            split_change_path(Path::new("untracked-dir/")),
             ("untracked-dir".to_string(), String::new())
         );
         assert_eq!(
-            split_change_path("src/new-dir/"),
+            split_change_path(Path::new("src/new-dir/")),
             ("new-dir".to_string(), "src/".to_string())
         );
     }

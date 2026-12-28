@@ -6,15 +6,17 @@
 //! threads by the workbench. Startup only queries status/branch in one
 //! process; log and stash lists load separately via [`query_extras`].
 
+use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GitChange {
-    /// Path relative to the repository root (as git reports it).
-    pub path: String,
+    /// Path relative to the repository root, preserving the raw bytes git
+    /// reported (filenames are not required to be valid UTF-8).
+    pub path: PathBuf,
     /// Previous path for renames/copies.
-    pub orig_path: Option<String>,
+    pub orig_path: Option<PathBuf>,
     /// Porcelain status letter: M, A, D, R, C, U (conflict), ? (untracked), ...
     pub status: char,
 }
@@ -43,13 +45,12 @@ impl GitStatus {
     }
 }
 
-fn run_git_command(root: &Path, args: &[&str], c_locale: bool) -> Result<String, String> {
+fn git_command(root: &Path, c_locale: bool) -> Command {
     let mut command = Command::new("git");
     // Pass paths through literally so filenames containing glob or pathspec
     // magic characters (for example `*` or `:`) act on exactly that path.
     command
         .arg("--literal-pathspecs")
-        .args(args)
         .current_dir(root)
         .env("GIT_OPTIONAL_LOCKS", "0")
         // Background UI commands must never wait on a terminal credential or
@@ -61,17 +62,40 @@ fn run_git_command(root: &Path, args: &[&str], c_locale: bool) -> Result<String,
         // stash lists) must not depend on the user's locale.
         command.env("LC_ALL", "C");
     }
+    command
+}
+
+/// Run git with arbitrary OS-string arguments and return raw stdout bytes.
+fn run_git_raw<I, S>(root: &Path, args: I, c_locale: bool) -> Result<Vec<u8>, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let mut command = git_command(root, c_locale);
+    let mut first: Option<String> = None;
+    for arg in args {
+        let arg = arg.as_ref();
+        if first.is_none() {
+            first = Some(arg.to_string_lossy().into_owned());
+        }
+        command.arg(arg);
+    }
     let output = command.output().map_err(|e| format!("git: {e}"))?;
     if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        Ok(output.stdout)
     } else {
         let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
         Err(if err.is_empty() {
-            format!("git {} failed", args.first().copied().unwrap_or(""))
+            format!("git {} failed", first.unwrap_or_default())
         } else {
             err
         })
     }
+}
+
+fn run_git_command(root: &Path, args: &[&str], c_locale: bool) -> Result<String, String> {
+    run_git_raw(root, args.iter().copied(), c_locale)
+        .map(|stdout| String::from_utf8_lossy(&stdout).into_owned())
 }
 
 fn run_git(root: &Path, args: &[&str]) -> Result<String, String> {
@@ -81,6 +105,17 @@ fn run_git(root: &Path, args: &[&str]) -> Result<String, String> {
 /// Run a read-only query whose output is parsed by this module.
 fn run_git_query(root: &Path, args: &[&str]) -> Result<String, String> {
     run_git_command(root, args, true)
+}
+
+#[cfg(unix)]
+fn git_path_from_bytes(bytes: &[u8]) -> PathBuf {
+    use std::os::unix::ffi::OsStringExt;
+    PathBuf::from(OsString::from_vec(bytes.to_vec()))
+}
+
+#[cfg(not(unix))]
+fn git_path_from_bytes(bytes: &[u8]) -> PathBuf {
+    PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
 }
 
 fn non_empty_lines(text: &str) -> Vec<String> {
@@ -99,12 +134,14 @@ fn is_conflict_xy(x: char, y: char) -> bool {
 }
 
 /// Parse `git status --porcelain=v1 -z` output into staged, unstaged and
-/// conflicted lists.
-pub fn parse_porcelain_z(input: &str) -> (Vec<GitChange>, Vec<GitChange>, Vec<GitChange>) {
+/// conflicted lists. Paths are kept as raw bytes so non-UTF-8 filenames round
+/// trip through stage/unstage/discard and open actions unchanged.
+pub fn parse_porcelain_z(input: impl AsRef<[u8]>) -> (Vec<GitChange>, Vec<GitChange>, Vec<GitChange>) {
+    let input = input.as_ref();
     let mut staged = Vec::new();
     let mut unstaged = Vec::new();
     let mut conflicts = Vec::new();
-    let tokens: Vec<&str> = input.split('\0').collect();
+    let tokens: Vec<&[u8]> = input.split(|b| *b == 0).collect();
     let mut i = 0usize;
     while i < tokens.len() {
         let entry = tokens[i];
@@ -112,15 +149,14 @@ pub fn parse_porcelain_z(input: &str) -> (Vec<GitChange>, Vec<GitChange>, Vec<Gi
         if entry.is_empty() {
             continue;
         }
-        let bytes = entry.as_bytes();
         // `XY PATH`: two ASCII status bytes, a space, then the raw path.
         // Ignore malformed entries instead of emitting empty paths.
-        if bytes.len() < 4 || bytes[2] != b' ' || !bytes[..3].is_ascii() {
+        if entry.len() < 4 || entry[2] != b' ' || !entry[..3].is_ascii() {
             continue;
         }
-        let x = bytes[0] as char;
-        let y = bytes[1] as char;
-        let path = &entry[3..];
+        let x = entry[0] as char;
+        let y = entry[1] as char;
+        let path = git_path_from_bytes(&entry[3..]);
         let is_rename = matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C');
         let orig_path = if is_rename {
             // With `-z` renames/copies emit the original path as the next
@@ -129,13 +165,14 @@ pub fn parse_porcelain_z(input: &str) -> (Vec<GitChange>, Vec<GitChange>, Vec<Gi
             if orig.is_some() {
                 i += 1;
             }
-            orig.filter(|s| !s.is_empty()).map(str::to_string)
+            orig.filter(|raw| !raw.is_empty())
+                .map(git_path_from_bytes)
         } else {
             None
         };
         if x == '?' && y == '?' {
             unstaged.push(GitChange {
-                path: path.to_string(),
+                path,
                 orig_path: None,
                 status: '?',
             });
@@ -146,7 +183,7 @@ pub fn parse_porcelain_z(input: &str) -> (Vec<GitChange>, Vec<GitChange>, Vec<Gi
         }
         if is_conflict_xy(x, y) {
             conflicts.push(GitChange {
-                path: path.to_string(),
+                path,
                 orig_path,
                 status: 'U',
             });
@@ -154,14 +191,14 @@ pub fn parse_porcelain_z(input: &str) -> (Vec<GitChange>, Vec<GitChange>, Vec<Gi
         }
         if x != ' ' {
             staged.push(GitChange {
-                path: path.to_string(),
+                path: path.clone(),
                 orig_path: orig_path.clone(),
                 status: x,
             });
         }
         if y != ' ' {
             unstaged.push(GitChange {
-                path: path.to_string(),
+                path,
                 orig_path,
                 status: y,
             });
@@ -222,15 +259,17 @@ fn parse_branch_header(header: &str) -> (Option<String>, Option<String>, usize, 
     (branch, upstream, ahead, behind)
 }
 
-fn parse_status_output(out: &str) -> Option<GitStatus> {
-    let (header, body) = match out.split_once('\0') {
-        Some((header, body)) => (header, body),
-        None => (out, ""),
+fn parse_status_output(out: impl AsRef<[u8]>) -> Option<GitStatus> {
+    let out = out.as_ref();
+    let (header, body) = match out.iter().position(|b| *b == 0) {
+        Some(pos) => (&out[..pos], &out[pos + 1..]),
+        None => (out, &[][..]),
     };
+    let header = String::from_utf8_lossy(header);
     if !header.starts_with("## ") {
         return None;
     }
-    let (branch, upstream, ahead, behind) = parse_branch_header(header);
+    let (branch, upstream, ahead, behind) = parse_branch_header(&header);
     let (staged, unstaged, conflicts) = parse_porcelain_z(body);
     Some(GitStatus {
         is_repo: true,
@@ -252,15 +291,16 @@ fn parse_status_output(out: &str) -> Option<GitStatus> {
 pub fn query_status_core(root: &Path) -> GitStatus {
     // One `git status --branch` supplies branch, upstream, ahead/behind and
     // the working-tree entries instead of five separate git processes.
-    let out = match run_git_query(
+    let out = match run_git_raw(
         root,
-        &[
+        [
             "status",
             "--porcelain=v1",
             "-z",
             "--branch",
             "--untracked-files=normal",
         ],
+        true,
     ) {
         Ok(out) => out,
         Err(_) => return GitStatus::default(),
@@ -317,21 +357,32 @@ pub fn query_status(root: &Path) -> GitStatus {
 
 /// Resolve the repository top-level directory containing `root`.
 fn repo_top_level(root: &Path) -> Result<PathBuf, String> {
-    let out = run_git(root, &["rev-parse", "--show-toplevel"])?;
+    let out = run_git_raw(root, ["rev-parse", "--show-toplevel"], false)?;
     // Strip only the line terminator so a repository path ending in whitespace
-    // is preserved.
-    let top = out.trim_end_matches(['\r', '\n']);
-    if top.is_empty() {
+    // (or containing non-UTF-8 bytes) is preserved.
+    let mut bytes = out.as_slice();
+    while let Some((last, rest)) = bytes.split_last() {
+        if *last == b'\n' || *last == b'\r' {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    if bytes.is_empty() {
         return Err("git: repository root not found".into());
     }
-    Ok(PathBuf::from(top))
+    Ok(git_path_from_bytes(bytes))
 }
 
 /// Resolve a repository-root-relative status path against the folder the
 /// workspace was opened at. Walks up to the nearest `.git` marker (directory
 /// or worktree file) without spawning git, so click handling stays cheap even
 /// when the workspace is a subdirectory of the repository.
-pub fn resolve_workspace_path(workspace_root: &Path, repo_relative: &str) -> PathBuf {
+pub fn resolve_workspace_path(
+    workspace_root: &Path,
+    repo_relative: impl AsRef<Path>,
+) -> PathBuf {
+    let repo_relative = repo_relative.as_ref();
     for ancestor in workspace_root.ancestors() {
         if ancestor.join(".git").exists() {
             return ancestor.join(repo_relative);
@@ -343,35 +394,41 @@ pub fn resolve_workspace_path(workspace_root: &Path, repo_relative: &str) -> Pat
 /// Join a repo-root-relative path onto the repository top-level, rejecting
 /// absolute paths and parent traversal so filesystem deletion stays inside
 /// the repository.
-fn repo_path(top: &Path, path: &str) -> Result<PathBuf, String> {
+fn repo_path(top: &Path, path: &Path) -> Result<PathBuf, String> {
     // Drop trailing slashes git uses for untracked directory entries; keeping
     // them on the joined path would make `symlink_metadata` follow a symlink.
-    let path = path.trim_end_matches('/');
-    if path.is_empty() {
+    // `components()` also normalizes them without touching raw bytes.
+    let rel: PathBuf = path.components().collect();
+    if rel.as_os_str().is_empty() {
         return Err("empty path".into());
     }
-    let rel = Path::new(path);
     if rel.is_absolute()
         || rel
             .components()
             .any(|part| matches!(part, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
     {
-        return Err(format!("path escapes repository: {path}"));
+        return Err(format!("path escapes repository: {}", path.display()));
     }
-    let full = top.join(rel);
+    let full = top.join(&rel);
     if full == top {
-        return Err(format!("invalid repository path: {path}"));
+        return Err(format!("invalid repository path: {}", path.display()));
     }
     Ok(full)
 }
 
-pub fn stage(root: &Path, path: &str) -> Result<String, String> {
+pub fn stage(root: &Path, path: impl AsRef<Path>) -> Result<String, String> {
+    let path = path.as_ref();
     let top = repo_top_level(root)?;
     repo_path(&top, path)?;
-    run_git(&top, &["add", "--", path]).map(|_| format!("Staged {path}"))
+    run_git_raw(
+        &top,
+        [OsStr::new("add"), OsStr::new("--"), path.as_os_str()],
+        false,
+    )
+    .map(|_| format!("Staged {}", path.display()))
 }
 
-pub fn unstage(root: &Path, path: &str) -> Result<String, String> {
+pub fn unstage(root: &Path, path: impl AsRef<Path>) -> Result<String, String> {
     unstage_change(root, path, None)
 }
 
@@ -380,33 +437,34 @@ pub fn unstage(root: &Path, path: &str) -> Result<String, String> {
 /// staged deletion behind.
 pub fn unstage_change(
     root: &Path,
-    path: &str,
-    orig_path: Option<&str>,
+    path: impl AsRef<Path>,
+    orig_path: Option<&Path>,
 ) -> Result<String, String> {
+    let path = path.as_ref();
     let top = repo_top_level(root)?;
     repo_path(&top, path)?;
     if let Some(orig) = orig_path {
         repo_path(&top, orig)?;
     }
-    let reset = |paths: &[&str], prefix: &[&str]| -> Result<(), String> {
-        let mut args = Vec::with_capacity(prefix.len() + 1 + paths.len());
-        args.extend_from_slice(prefix);
-        args.push("--");
-        args.extend_from_slice(paths);
-        run_git(&top, &args).map(|_| ())
+    let reset = |prefix: &[&str]| -> Result<(), String> {
+        let mut args: Vec<&OsStr> = prefix.iter().map(OsStr::new).collect();
+        args.push(OsStr::new("--"));
+        args.push(path.as_os_str());
+        if let Some(orig) = orig_path {
+            args.push(orig.as_os_str());
+        }
+        run_git_raw(&top, args, false).map(|_| ())
     };
-    let paths: Vec<&str> = match orig_path {
-        Some(orig) => vec![path, orig],
-        None => vec![path],
-    };
-    match reset(&paths, &["reset", "-q", "HEAD"]) {
-        Ok(()) => Ok(format!("Unstaged {path}")),
-        Err(_) => reset(&paths, &["rm", "--cached", "-q"])
-            .map(|_| format!("Unstaged {path}")),
+    match reset(&["reset", "-q", "HEAD"]) {
+        Ok(()) => Ok(format!("Unstaged {}", path.display())),
+        Err(_) => reset(&["rm", "--cached", "-q"])
+            .map(|_| format!("Unstaged {}", path.display())),
     }
 }
 
-pub fn discard(root: &Path, path: &str, untracked: bool) -> Result<String, String> {
+pub fn discard(root: &Path, path: impl AsRef<Path>, untracked: bool) -> Result<String, String> {
+    let path = path.as_ref();
+    let display = path.display().to_string();
     let top = repo_top_level(root)?;
     let full = repo_path(&top, path)?;
     if untracked {
@@ -417,34 +475,38 @@ pub fn discard(root: &Path, path: &str, untracked: bool) -> Result<String, Strin
             let parent = match parent.canonicalize() {
                 Ok(parent) => parent,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    return Err(format!("{path} does not exist"));
+                    return Err(format!("{display} does not exist"));
                 }
-                Err(e) => return Err(format!("inspect {path}: {e}")),
+                Err(e) => return Err(format!("inspect {display}: {e}")),
             };
             let top_canon = top
                 .canonicalize()
                 .map_err(|e| format!("inspect repository root: {e}"))?;
             if !parent.starts_with(&top_canon) {
-                return Err(format!("path escapes repository: {path}"));
+                return Err(format!("path escapes repository: {display}"));
             }
         }
         let meta = match std::fs::symlink_metadata(&full) {
             Ok(meta) => meta,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(format!("{path} does not exist"));
+                return Err(format!("{display} does not exist"));
             }
-            Err(e) => return Err(format!("inspect {path}: {e}")),
+            Err(e) => return Err(format!("inspect {display}: {e}")),
         };
         if meta.is_dir() {
             std::fs::remove_dir_all(&full)
-                .map_err(|e| format!("delete {path}: {e}"))?;
+                .map_err(|e| format!("delete {display}: {e}"))?;
         } else {
-            std::fs::remove_file(&full).map_err(|e| format!("delete {path}: {e}"))?;
+            std::fs::remove_file(&full).map_err(|e| format!("delete {display}: {e}"))?;
         }
-        Ok(format!("Deleted {path}"))
+        Ok(format!("Deleted {display}"))
     } else {
-        run_git(&top, &["checkout", "--", path])
-            .map(|_| format!("Discarded changes in {path}"))
+        run_git_raw(
+            &top,
+            [OsStr::new("checkout"), OsStr::new("--"), path.as_os_str()],
+            false,
+        )
+        .map(|_| format!("Discarded changes in {display}"))
     }
 }
 
@@ -652,19 +714,19 @@ mod tests {
         let input = " M src/a.rs\0MM src/b.rs\0A  new.rs\0?? untracked.txt\0R  newname.rs\0oldname.rs\0UU conflict.rs\0D  gone.rs\0";
         let (staged, unstaged, conflicts) = parse_porcelain_z(input);
         assert_eq!(staged.len(), 4, "{staged:?}");
-        assert!(staged.iter().any(|c| c.path == "new.rs" && c.status == 'A' && c.orig_path.is_none()));
-        assert!(staged.iter().any(|c| c.path == "src/b.rs" && c.status == 'M'));
+        assert!(staged.iter().any(|c| c.path == Path::new("new.rs") && c.status == 'A' && c.orig_path.is_none()));
+        assert!(staged.iter().any(|c| c.path == Path::new("src/b.rs") && c.status == 'M'));
         let renamed = staged.iter().find(|c| c.status == 'R').unwrap();
-        assert_eq!(renamed.path, "newname.rs");
-        assert_eq!(renamed.orig_path.as_deref(), Some("oldname.rs"));
-        assert!(staged.iter().any(|c| c.path == "gone.rs" && c.status == 'D'));
+        assert_eq!(renamed.path, Path::new("newname.rs"));
+        assert_eq!(renamed.orig_path.as_deref(), Some(Path::new("oldname.rs")));
+        assert!(staged.iter().any(|c| c.path == Path::new("gone.rs") && c.status == 'D'));
         assert_eq!(unstaged.len(), 3, "{unstaged:?}");
-        assert_eq!(unstaged[0], GitChange { path: "src/a.rs".into(), orig_path: None, status: 'M' });
-        assert!(unstaged.iter().any(|c| c.path == "src/b.rs" && c.status == 'M'));
-        assert!(unstaged.iter().any(|c| c.path == "untracked.txt" && c.status == '?'));
+        assert_eq!(unstaged[0], GitChange { path: PathBuf::from("src/a.rs"), orig_path: None, status: 'M' });
+        assert!(unstaged.iter().any(|c| c.path == Path::new("src/b.rs") && c.status == 'M'));
+        assert!(unstaged.iter().any(|c| c.path == Path::new("untracked.txt") && c.status == '?'));
         assert_eq!(conflicts.len(), 1);
         assert_eq!(conflicts[0].status, 'U');
-        assert!(conflicts[0].path == "conflict.rs");
+        assert!(conflicts[0].path == Path::new("conflict.rs"));
     }
 
     #[test]
@@ -783,7 +845,7 @@ mod tests {
         stage(&sub, "workspace/a.txt").unwrap();
         let st = query_status(&sub);
         assert_eq!(st.staged.len(), 1);
-        assert_eq!(st.staged[0].path, "workspace/a.txt");
+        assert_eq!(st.staged[0].path, Path::new("workspace/a.txt"));
         unstage(&sub, "workspace/a.txt").unwrap();
         assert!(query_status(&sub).staged.is_empty());
         // Commit baseline, modify and discard through the subdirectory.
@@ -792,7 +854,7 @@ mod tests {
         std::fs::write(sub.join("a.txt"), "two\n").unwrap();
         let st = query_status(&sub);
         assert_eq!(st.unstaged.len(), 1);
-        assert_eq!(st.unstaged[0].path, "workspace/a.txt");
+        assert_eq!(st.unstaged[0].path, Path::new("workspace/a.txt"));
         discard(&sub, "workspace/a.txt", false).unwrap();
         assert_eq!(std::fs::read_to_string(sub.join("a.txt")).unwrap(), "one\n");
         // Untracked directory is removed; missing path errors.
@@ -840,40 +902,40 @@ mod tests {
         assert_eq!(
             staged[0],
             GitChange {
-                path: "new name.rs".into(),
-                orig_path: Some("old name.rs".into()),
+                path: PathBuf::from("new name.rs"),
+                orig_path: Some(PathBuf::from("old name.rs")),
                 status: 'R',
             }
         );
         assert_eq!(
             staged[1],
             GitChange {
-                path: "copy.rs".into(),
-                orig_path: Some("source.rs".into()),
+                path: PathBuf::from("copy.rs"),
+                orig_path: Some(PathBuf::from("source.rs")),
                 status: 'C',
             }
         );
         assert_eq!(
             staged[2],
             GitChange {
-                path: "mod-rename.rs".into(),
-                orig_path: Some("mod-orig.rs".into()),
+                path: PathBuf::from("mod-rename.rs"),
+                orig_path: Some(PathBuf::from("mod-orig.rs")),
                 status: 'R',
             }
         );
         assert_eq!(unstaged.len(), 4, "{unstaged:?}");
-        assert_eq!(unstaged[0].path, "mod-rename.rs");
+        assert_eq!(unstaged[0].path, Path::new("mod-rename.rs"));
         assert_eq!(unstaged[0].status, 'M');
-        assert_eq!(unstaged[0].orig_path.as_deref(), Some("mod-orig.rs"));
-        assert_eq!(unstaged[1].path, "dir/");
+        assert_eq!(unstaged[0].orig_path.as_deref(), Some(Path::new("mod-orig.rs")));
+        assert_eq!(unstaged[1].path, Path::new("dir/"));
         assert_eq!(unstaged[1].status, '?');
-        assert_eq!(unstaged[2].path, "tab\tfile");
-        assert_eq!(unstaged[3].path, "plain.rs");
+        assert_eq!(unstaged[2].path, Path::new("tab\tfile"));
+        assert_eq!(unstaged[3].path, Path::new("plain.rs"));
         assert_eq!(conflicts.len(), 7, "{conflicts:?}");
         assert!(conflicts.iter().all(|c| c.status == 'U'));
         assert_eq!(
-            conflicts.iter().map(|c| c.path.as_str()).collect::<Vec<_>>(),
-            ["dd.rs", "au.rs", "ud.rs", "ua.rs", "du.rs", "aa.rs", "uu.rs"]
+            conflicts.iter().map(|c| c.path.as_path()).collect::<Vec<_>>(),
+            [Path::new("dd.rs"), Path::new("au.rs"), Path::new("ud.rs"), Path::new("ua.rs"), Path::new("du.rs"), Path::new("aa.rs"), Path::new("uu.rs")]
         );
         assert!(parse_porcelain_z("").0.is_empty());
     }
@@ -887,7 +949,7 @@ mod tests {
         assert_eq!(
             unstaged,
             vec![GitChange {
-                path: "good.txt".into(),
+                path: PathBuf::from("good.txt"),
                 orig_path: None,
                 status: 'M',
             }]
@@ -934,12 +996,12 @@ mod tests {
         stage(&root, "glob*.txt").unwrap();
         let st = query_status(&root);
         assert_eq!(st.staged.len(), 1, "{st:?}");
-        assert_eq!(st.staged[0].path, "glob*.txt");
-        assert!(st.unstaged.iter().any(|c| c.path == "glob-match.txt" && c.status == '?'));
+        assert_eq!(st.staged[0].path, Path::new("glob*.txt"));
+        assert!(st.unstaged.iter().any(|c| c.path == Path::new("glob-match.txt") && c.status == '?'));
         unstage(&root, "glob*.txt").unwrap();
         // Pathspec-magic colon filename.
         stage(&root, ":colon.txt").unwrap();
-        assert_eq!(query_status(&root).staged[0].path, ":colon.txt");
+        assert_eq!(query_status(&root).staged[0].path, Path::new(":colon.txt"));
         unstage(&root, ":colon.txt").unwrap();
 
         for path in ["glob*.txt", ":colon.txt", "glob-match.txt", "space name.txt"] {
@@ -952,7 +1014,7 @@ mod tests {
         std::fs::write(root.join("space name.txt"), "v2\n").unwrap();
         let st = query_status(&root);
         assert_eq!(st.unstaged.len(), 1);
-        assert_eq!(st.unstaged[0].path, "space name.txt");
+        assert_eq!(st.unstaged[0].path, Path::new("space name.txt"));
         assert_eq!(st.unstaged[0].status, 'M');
         discard(&root, "space name.txt", false).unwrap();
         assert_eq!(std::fs::read_to_string(root.join("space name.txt")).unwrap(), "v1\n");
@@ -966,19 +1028,19 @@ mod tests {
         assert!(mv.success());
         let st = query_status(&root);
         let renamed = st.staged.iter().find(|c| c.status == 'R').expect("rename");
-        assert_eq!(renamed.path, "renamed name.txt");
-        assert_eq!(renamed.orig_path.as_deref(), Some("space name.txt"));
-        unstage_change(&root, "renamed name.txt", Some("space name.txt")).unwrap();
+        assert_eq!(renamed.path, Path::new("renamed name.txt"));
+        assert_eq!(renamed.orig_path.as_deref(), Some(Path::new("space name.txt")));
+        unstage_change(&root, "renamed name.txt", Some(Path::new("space name.txt"))).unwrap();
         let st = query_status(&root);
         assert!(st.staged.is_empty(), "{st:?}");
         assert!(st
             .unstaged
             .iter()
-            .any(|c| c.path == "space name.txt" && c.status == 'D'));
+            .any(|c| c.path == Path::new("space name.txt") && c.status == 'D'));
         assert!(st
             .unstaged
             .iter()
-            .any(|c| c.path == "renamed name.txt" && c.status == '?'));
+            .any(|c| c.path == Path::new("renamed name.txt") && c.status == '?'));
         discard(&root, "space name.txt", false).unwrap();
         discard(&root, "renamed name.txt", true).unwrap();
 
@@ -988,13 +1050,13 @@ mod tests {
         assert!(st
             .unstaged
             .iter()
-            .any(|c| c.path == "space name.txt" && c.status == 'D'));
+            .any(|c| c.path == Path::new("space name.txt") && c.status == 'D'));
         discard(&root, "space name.txt", false).unwrap();
         assert_eq!(std::fs::read_to_string(root.join("space name.txt")).unwrap(), "v1\n");
         std::fs::remove_file(root.join("space name.txt")).unwrap();
         stage(&root, "space name.txt").unwrap();
         let st = query_status(&root);
-        assert!(st.staged.iter().any(|c| c.path == "space name.txt" && c.status == 'D'));
+        assert!(st.staged.iter().any(|c| c.path == Path::new("space name.txt") && c.status == 'D'));
         unstage(&root, "space name.txt").unwrap();
         discard(&root, "space name.txt", false).unwrap();
 
@@ -1006,13 +1068,13 @@ mod tests {
         assert!(st
             .unstaged
             .iter()
-            .any(|c| c.path == "untracked dir/" && c.status == '?'));
+            .any(|c| c.path == Path::new("untracked dir/") && c.status == '?'));
         stage(&root, "untracked dir/").unwrap();
         let st = query_status(&root);
         assert!(st
             .staged
             .iter()
-            .any(|c| c.path == "untracked dir/nested/x.txt" && c.status == 'A'));
+            .any(|c| c.path == Path::new("untracked dir/nested/x.txt") && c.status == 'A'));
         unstage(&root, "untracked dir/nested/x.txt").unwrap();
         discard(&root, "untracked dir/", true).unwrap();
         assert!(!root.join("untracked dir").exists());
@@ -1041,6 +1103,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_paths_survive_status_and_actions() {
+        use std::os::unix::ffi::OsStringExt;
+        if !git_available() {
+            return;
+        }
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let root = std::env::temp_dir().join(format!("bucode-git-raw-{}-{}", std::process::id(), n));
+        let _ = std::fs::remove_dir_all(&root);
+        init_test_repo(&root);
+        let raw_name = OsString::from_vec(vec![
+            b'n', b'o', b'n', b'u', b't', b'f', 0xff, b'-', b'8', b'.', b't', b'x', b't',
+        ]);
+        let raw_path = PathBuf::from(&raw_name);
+        std::fs::write(root.join(&raw_path), "x\n").unwrap();
+
+        let st = query_status(&root);
+        assert_eq!(st.unstaged.len(), 1, "{st:?}");
+        assert_eq!(st.unstaged[0].status, '?');
+        assert_eq!(st.unstaged[0].path.as_os_str(), raw_name.as_os_str());
+
+        stage(&root, &st.unstaged[0].path).unwrap();
+        let st = query_status(&root);
+        assert_eq!(st.staged.len(), 1);
+        assert_eq!(st.staged[0].path.as_os_str(), raw_name.as_os_str());
+        unstage(&root, st.staged[0].path.clone()).unwrap();
+        assert!(query_status(&root).staged.is_empty());
+
+        discard(&root, &raw_path, true).unwrap();
+        assert!(!root.join(&raw_path).exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn resolves_status_paths_for_subdirectory_workspaces() {
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
@@ -1055,7 +1151,7 @@ mod tests {
             sub.join("nested/a.txt")
         );
         assert_eq!(
-            resolve_workspace_path(&repo, "workspace/nested/a.txt"),
+            resolve_workspace_path(&repo, Path::new("workspace/nested/a.txt")),
             sub.join("nested/a.txt")
         );
         let _ = std::fs::remove_dir_all(&root);
