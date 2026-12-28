@@ -484,6 +484,43 @@ pub struct CompletionState {
     pub path: PathBuf,
 }
 
+#[derive(Clone, Debug)]
+pub struct InlineCompletionCommand {
+    pub command: String,
+    pub title: String,
+    pub arguments: Vec<Value>,
+}
+
+#[derive(Clone, Debug)]
+pub struct InlineCompletionItemState {
+    pub insert_text: String,
+    pub filter_text: Option<String>,
+    /// Replacement range (0-based document positions) when supplied by the
+    /// provider; `None` inserts at the cursor.
+    pub range: Option<(Position, Position)>,
+    pub snippet: bool,
+    pub command: Option<InlineCompletionCommand>,
+}
+
+#[derive(Clone, Debug)]
+pub struct InlineCompletionState {
+    pub items: Vec<InlineCompletionItemState>,
+    pub selected: usize,
+    pub pos: Position,
+    pub path: PathBuf,
+    pub version: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct InlineActivitySnapshot {
+    pub active: Option<usize>,
+    pub editor_focus: bool,
+    pub path: Option<PathBuf>,
+    pub version: Option<u64>,
+    pub cursor: Option<Position>,
+    pub selection: Option<(Position, Position)>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ExtStatusItem {
     pub text: String,
@@ -651,6 +688,10 @@ pub struct Workbench {
     lsp_failed: HashSet<Language>,
     pub diagnostics: HashMap<PathBuf, Vec<Diagnostic>>,
     pub completion: Option<CompletionState>,
+    pub inline_completion: Option<InlineCompletionState>,
+    inline_generation: u64,
+    inline_auto_pending: bool,
+    inline_activity: Option<InlineActivitySnapshot>,
     pub hover: Option<HoverState>,
     pub lsp_output: Vec<String>,
     formatting_before_save: bool,
@@ -717,6 +758,7 @@ pub struct Workbench {
     ext_request_counter: i64,
     ext_tree_request_counter: i64,
     pub(super) ext_lang_pending: HashMap<i64, crate::services::lsp::LspRequestTag>,
+    ext_inline_pending: HashMap<i64, extensions::ExtInlinePending>,
 
     /// Built-in and extension-contributed themes.
     pub builtin_color_themes: Vec<ColorTheme>,
@@ -799,6 +841,10 @@ impl Workbench {
             lsp_failed: HashSet::new(),
             diagnostics: HashMap::new(),
             completion: None,
+            inline_completion: None,
+            inline_generation: 0,
+            inline_auto_pending: false,
+            inline_activity: None,
             hover: None,
             lsp_output: Vec::new(),
             formatting_before_save: false,
@@ -860,6 +906,7 @@ impl Workbench {
             ext_request_counter: 0,
             ext_tree_request_counter: 0,
             ext_lang_pending: HashMap::new(),
+            ext_inline_pending: HashMap::new(),
             builtin_color_themes: crate::model::theme::builtin_color_themes(),
             extension_color_themes: Vec::new(),
             builtin_icon_themes: crate::model::theme::builtin_icon_themes(),
@@ -1683,6 +1730,7 @@ impl Workbench {
             "go.definition" => self.lsp_goto_definition(cx),
             "go.symbol" => self.lsp_request_symbols(cx),
             "editor.completion" => self.lsp_trigger_completion(cx),
+            "editor.action.inlineSuggest.trigger" => self.trigger_inline_completion(cx),
             "editor.hover" => self.lsp_request_hover(cx),
             "editor.format" => self.lsp_format_document(cx),
             "editor.rename" => self.lsp_rename_symbol(cx),
@@ -3018,6 +3066,8 @@ impl Render for Workbench {
         self.ensure_exthost(cx);
         self.flush_ext_clipboard(window);
         self.sync_exthost_documents();
+        self.sync_inline_completion_activity();
+        self.flush_inline_completion_request();
         self.autosave_after_render(cx);
         let sidebar_w = if self.sidebar_visible { self.sidebar_w } else { 0.0 };
         let resizer_w = if self.sidebar_visible { 4.0 } else { 0.0 };

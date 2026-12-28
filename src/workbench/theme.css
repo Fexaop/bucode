@@ -1012,6 +1012,19 @@ html, body {
   background: var(--cursor);
 }
 
+.inline-ghost {
+  position: absolute;
+  white-space: pre;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 13px;
+  line-height: 19px;
+  height: 19px;
+  font-style: italic;
+  color: var(--line-number);
+  opacity: 0.85;
+  pointer-events: none;
+}
+
 .cursor-extra {
   opacity: 0.85;
 }

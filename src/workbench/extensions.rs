@@ -23,7 +23,9 @@ use serde_json::Value;
 
 use super::{
     ContextMenuTarget, ExtClipboardOp, ExtInputState, ExtNotification, ExtPickState,
-    ExtProgressState, FocusArea, InputPurpose, Overlay, PanelTab, SidebarView, Workbench,
+    ExtProgressState, FocusArea, InlineActivitySnapshot, InlineCompletionCommand,
+    InlineCompletionItemState, InlineCompletionState, InputPurpose, Overlay, PanelTab,
+    SidebarView, Workbench,
 };
 
 /// Connection details for a terminal created by an extension
@@ -37,6 +39,72 @@ pub(super) struct ExtTerminalState {
     shell_path: Option<String>,
     shell_args: Vec<String>,
     env: Vec<(String, String)>,
+}
+
+/// A pending inline completion request, keyed by extension-host request id.
+/// The generation/version/position guard against stale responses after the
+/// user edits or moves the cursor.
+#[derive(Clone, Debug)]
+pub(super) struct ExtInlinePending {
+    generation: u64,
+    path: PathBuf,
+    pos: Position,
+    version: u64,
+}
+
+/// Expand the common snippet constructs (`${1:default}`, `$1`, `$0`, `\$`)
+/// into plain text. Full VS Code tab-stop editing is intentionally out of
+/// scope for the inline ghost preview.
+pub(super) fn expand_snippet(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '\\' && i + 1 < chars.len() && matches!(chars[i + 1], '$' | '}' | '\\')
+        {
+            out.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+        if chars[i] == '$' {
+            if i + 1 < chars.len() && chars[i + 1] == '{' {
+                let mut j = i + 2;
+                let mut depth = 1usize;
+                let mut colon = None;
+                while j < chars.len() && depth > 0 {
+                    match chars[j] {
+                        '{' => depth += 1,
+                        '}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        ':' if depth == 1 && colon.is_none() => colon = Some(j),
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                if j < chars.len() && chars[j] == '}' {
+                    if let Some(colon) = colon {
+                        let default: String = chars[colon + 1..j].iter().collect();
+                        out.push_str(&expand_snippet(&default));
+                    }
+                    i = j + 1;
+                    continue;
+                }
+            } else if i + 1 < chars.len() && chars[i + 1].is_ascii_digit() {
+                i += 2;
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
 }
 
 fn extension_letter_icon(display_name: &str, id: &str) -> Div {
@@ -172,6 +240,11 @@ impl Workbench {
         self.ext_terminal_active = None;
         self.ext_lang_pending.clear();
         self.reset_chat_state();
+        self.ext_inline_pending.clear();
+        self.inline_completion = None;
+        self.inline_auto_pending = false;
+        self.inline_generation = self.inline_generation.wrapping_add(1);
+        self.inline_activity = None;
         self.debug.exthost_session_sent = None;
         self.debug.exthost_breakpoints_sent = None;
         self.extension_color_themes.clear();
@@ -225,6 +298,11 @@ impl Workbench {
         self.ext_terminal_active = None;
         self.ext_lang_pending.clear();
         self.reset_chat_state();
+        self.ext_inline_pending.clear();
+        self.inline_completion = None;
+        self.inline_auto_pending = false;
+        self.inline_generation = self.inline_generation.wrapping_add(1);
+        self.inline_activity = None;
         self.debug.exthost_session_sent = None;
         self.debug.exthost_breakpoints_sent = None;
         self.extension_color_themes.clear();
@@ -821,6 +899,10 @@ impl Workbench {
                 result,
                 error,
             } => {
+                if let Some(pending) = self.ext_inline_pending.remove(&request_id) {
+                    self.on_inline_completion_response(pending, matched, ok, result, error);
+                    return;
+                }
                 let Some(tag) = self.ext_lang_pending.remove(&request_id) else {
                     return;
                 };
@@ -1184,6 +1266,10 @@ impl Workbench {
                 self.ext_terminal_active = None;
                 self.ext_lang_pending.clear();
                 self.reset_chat_state();
+                self.ext_inline_pending.clear();
+                self.inline_completion = None;
+                self.inline_auto_pending = false;
+                self.inline_generation = self.inline_generation.wrapping_add(1);
                 self.debug.exthost_session_sent = None;
                 self.debug.exthost_breakpoints_sent = None;
                 self.extension_color_themes.clear();
@@ -1908,6 +1994,378 @@ impl Workbench {
         } else {
             false
         }
+    }
+
+    fn inline_activity_snapshot(&self) -> InlineActivitySnapshot {
+        let open = self.active.and_then(|idx| self.docs.get(idx));
+        InlineActivitySnapshot {
+            active: self.active,
+            editor_focus: self.focus == FocusArea::Editor,
+            path: open.and_then(|o| o.doc.path.clone()),
+            version: open.map(|o| o.doc.version),
+            cursor: open.map(|o| o.doc.cursor()),
+            selection: open.and_then(|o| o.doc.selected_range()),
+        }
+    }
+
+    fn inline_target(&self) -> Option<(usize, PathBuf, String, Position, u64)> {
+        let idx = self.active?;
+        let open = self.docs.get(idx)?;
+        let path = open.doc.path.clone()?;
+        let language_id = open
+            .doc
+            .language
+            .lsp_id()
+            .unwrap_or("plaintext")
+            .to_string();
+        Some((idx, path, language_id, open.doc.cursor(), open.doc.version))
+    }
+
+    pub(super) fn invalidate_inline_completion(&mut self) {
+        self.inline_generation = self.inline_generation.wrapping_add(1);
+        self.inline_completion = None;
+        self.ext_inline_pending.clear();
+        self.inline_auto_pending = false;
+    }
+
+    /// Detect any editor activity (typing, cursor movement, tab switch) since
+    /// the last frame. A change dismisses the current ghost and schedules a
+    /// fresh automatic inline completion request.
+    pub(super) fn sync_inline_completion_activity(&mut self) {
+        let snapshot = self.inline_activity_snapshot();
+        if self.inline_activity.as_ref() == Some(&snapshot) {
+            return;
+        }
+        let was_initial = self.inline_activity.is_none();
+        self.inline_activity = Some(snapshot.clone());
+        if !was_initial
+            || self.inline_completion.is_some()
+            || !self.ext_inline_pending.is_empty()
+        {
+            self.invalidate_inline_completion();
+        }
+        if !was_initial && snapshot.editor_focus && snapshot.path.is_some() {
+            self.inline_auto_pending = true;
+        }
+    }
+
+    fn inline_completion_context(
+        &self,
+        idx: usize,
+        pos: Position,
+        trigger_kind: u32,
+    ) -> Value {
+        let mut context = serde_json::json!({ "triggerKind": trigger_kind });
+        if trigger_kind == 1 {
+            if let Some(completion) = &self.completion {
+                if completion.pos == pos {
+                    if let Some(item_idx) =
+                        completion.filtered.get(completion.selected).copied()
+                    {
+                        if let Some(item) = completion.items.get(item_idx) {
+                            if let Some(open) = self.docs.get(idx) {
+                                let start_line =
+                                    open.doc.line(completion.prefix_start.line).into_owned();
+                                let end_line =
+                                    open.doc.line(completion.pos.line).into_owned();
+                                context["selectedCompletionInfo"] = serde_json::json!({
+                                    "range": {
+                                        "start": {
+                                            "line": completion.prefix_start.line,
+                                            "character": utf16_col(&start_line, completion.prefix_start.col),
+                                        },
+                                        "end": {
+                                            "line": completion.pos.line,
+                                            "character": utf16_col(&end_line, completion.pos.col),
+                                        },
+                                    },
+                                    "text": item.label,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        context
+    }
+
+    fn send_inline_completion_request(
+        &mut self,
+        idx: usize,
+        path: PathBuf,
+        language_id: String,
+        pos: Position,
+        version: u64,
+        trigger_kind: u32,
+    ) {
+        if !self.exthost_ready {
+            return;
+        }
+        let Some(host) = self.exthost.clone() else {
+            return;
+        };
+        let line_text = self
+            .docs
+            .get(idx)
+            .map(|o| o.doc.line(pos.line).into_owned())
+            .unwrap_or_default();
+        let character = utf16_col(&line_text, pos.col);
+        let context = self.inline_completion_context(idx, pos, trigger_kind);
+        self.ext_request_counter += 1;
+        let request_id = self.ext_request_counter;
+        let generation = self.inline_generation;
+        if host.request_language(
+            request_id,
+            "inlineCompletion",
+            path.clone(),
+            &language_id,
+            pos.line as u32,
+            character,
+            None,
+            context,
+        ) {
+            self.ext_inline_pending.insert(
+                request_id,
+                ExtInlinePending {
+                    generation,
+                    path,
+                    pos,
+                    version,
+                },
+            );
+        }
+    }
+
+    /// Send the deferred automatic request after documents have been synced to
+    /// the extension host for this frame.
+    pub(super) fn flush_inline_completion_request(&mut self) {
+        if !self.inline_auto_pending {
+            return;
+        }
+        if !self.exthost_ready || self.exthost.is_none() {
+            return;
+        }
+        let Some((idx, path, language_id, pos, version)) = self.inline_target() else {
+            self.inline_auto_pending = false;
+            return;
+        };
+        self.inline_auto_pending = false;
+        self.send_inline_completion_request(idx, path, language_id, pos, version, 1);
+    }
+
+    /// Explicit `editor.action.inlineSuggest.trigger` command: sync immediately
+    /// and request with `InlineCompletionTriggerKind.Invoke` (0).
+    pub(super) fn trigger_inline_completion(&mut self, cx: &mut Context<Self>) {
+        if !self.exthost_ready || self.exthost.is_none() {
+            self.status_message = Some("No extension host inline completion provider".into());
+            cx.notify();
+            return;
+        }
+        self.sync_exthost_documents();
+        self.inline_activity = Some(self.inline_activity_snapshot());
+        self.invalidate_inline_completion();
+        let Some((idx, path, language_id, pos, version)) = self.inline_target() else {
+            return;
+        };
+        self.send_inline_completion_request(idx, path, language_id, pos, version, 0);
+        cx.notify();
+    }
+
+    fn parse_inline_range(value: &Value, doc: &TextDocument) -> Option<(Position, Position)> {
+        let parse_pos = |pos: &Value| -> Option<Position> {
+            let line = pos.get("line")?.as_u64()? as usize;
+            let character = pos.get("character")?.as_u64()? as usize;
+            let line = line.min(doc.line_count().saturating_sub(1));
+            let line_text = doc.line(line);
+            let col = char_col_from_utf16(&line_text, character as u32);
+            Some(Position::new(line, col))
+        };
+        Some((
+            parse_pos(value.get("start")?)?,
+            parse_pos(value.get("end")?)?,
+        ))
+    }
+
+    fn parse_inline_completion_items(
+        result: &Value,
+        doc: &TextDocument,
+    ) -> Vec<InlineCompletionItemState> {
+        let Some(items) = result.as_array() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for raw in items {
+            let Some(insert_text) = raw.get("insertText").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let filter_text = raw
+                .get("filterText")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let range = raw
+                .get("range")
+                .and_then(|r| Self::parse_inline_range(r, doc));
+            let snippet = raw
+                .get("snippet")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let command = raw.get("command").and_then(|cmd| {
+                let name = cmd.get("command")?.as_str()?.to_string();
+                let title = cmd
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let arguments = cmd
+                    .get("arguments")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                Some(InlineCompletionCommand {
+                    command: name,
+                    title,
+                    arguments,
+                })
+            });
+            out.push(InlineCompletionItemState {
+                insert_text: insert_text.to_string(),
+                filter_text,
+                range,
+                snippet,
+                command,
+            });
+        }
+        out
+    }
+
+    fn on_inline_completion_response(
+        &mut self,
+        pending: ExtInlinePending,
+        matched: bool,
+        ok: bool,
+        result: Value,
+        error: Option<String>,
+    ) {
+        if pending.generation != self.inline_generation {
+            return;
+        }
+        let Some(idx) = self.active else {
+            return;
+        };
+        let valid_doc = self.docs.get(idx).is_some_and(|open| {
+            open.doc.version == pending.version
+                && open.doc.cursor() == pending.pos
+                && open
+                    .doc
+                    .path
+                    .as_ref()
+                    .is_some_and(|p| Self::diag_key(p) == Self::diag_key(&pending.path))
+        });
+        if !valid_doc {
+            return;
+        }
+        if !ok {
+            let message =
+                error.unwrap_or_else(|| "extension inlineCompletion request failed".into());
+            self.status_message = Some("Inline completion request failed".into());
+            self.push_output(format!("[inline completion] {message}"));
+            self.inline_completion = None;
+            return;
+        }
+        if !matched {
+            self.inline_completion = None;
+            return;
+        }
+        let items = {
+            let doc = &self.docs[idx].doc;
+            Self::parse_inline_completion_items(&result, doc)
+        };
+        if items.is_empty() {
+            self.inline_completion = None;
+            return;
+        }
+        self.inline_completion = Some(InlineCompletionState {
+            items,
+            selected: 0,
+            pos: pending.pos,
+            path: pending.path,
+            version: pending.version,
+        });
+    }
+
+    pub(super) fn accept_inline_completion(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(state) = self.inline_completion.clone() else {
+            return false;
+        };
+        let Some(idx) = self.active else {
+            self.invalidate_inline_completion();
+            return false;
+        };
+        let valid_doc = self.docs.get(idx).is_some_and(|open| {
+            open.doc.version == state.version
+                && open
+                    .doc
+                    .path
+                    .as_ref()
+                    .is_some_and(|p| Self::diag_key(p) == Self::diag_key(&state.path))
+        });
+        if !valid_doc {
+            self.invalidate_inline_completion();
+            return false;
+        }
+        let Some(item) = state.items.get(state.selected).cloned() else {
+            self.invalidate_inline_completion();
+            return false;
+        };
+        let text = if item.snippet {
+            expand_snippet(&item.insert_text)
+        } else {
+            item.insert_text.clone()
+        };
+        let cursor = self.docs[idx].doc.cursor();
+        let (start, end) = match item.range {
+            Some((start, end)) => (
+                self.docs[idx].doc.clamp_pos(start),
+                self.docs[idx].doc.clamp_pos(end),
+            ),
+            None => (cursor, cursor),
+        };
+        self.docs[idx].doc.apply_edit(start, end, &text);
+        self.inline_generation = self.inline_generation.wrapping_add(1);
+        self.inline_completion = None;
+        self.ext_inline_pending.clear();
+        self.inline_auto_pending = false;
+        self.ensure_cursor_visible();
+        self.inline_activity = Some(self.inline_activity_snapshot());
+        if let Some(command) = item.command {
+            self.sync_exthost_documents();
+            self.run_extension_command_with_args(&command.command, command.arguments, cx);
+        }
+        cx.notify();
+        true
+    }
+
+    pub(super) fn reject_inline_completion(&mut self) -> bool {
+        if self.inline_completion.is_none() {
+            return false;
+        }
+        self.invalidate_inline_completion();
+        true
+    }
+
+    pub(super) fn cycle_inline_completion(&mut self, delta: isize) -> bool {
+        let Some(state) = self.inline_completion.as_mut() else {
+            return false;
+        };
+        if state.items.len() > 1 {
+            let len = state.items.len() as isize;
+            state.selected =
+                ((state.selected as isize + delta).rem_euclid(len)) as usize;
+        } else {
+            return false;
+        }
+        true
     }
 
     pub(super) fn run_extension_command(&mut self, command: &str, cx: &mut Context<Self>) {

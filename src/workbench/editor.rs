@@ -17,6 +17,7 @@ use crate::model::syntax::{Language, TokenKind};
 use crate::model::theme::ColorTheme;
 
 use super::LINE_H;
+use super::extensions::expand_snippet;
 use super::{
     FindCache, FocusArea, OpenDoc, Overlay, ScopeSymbolCache, SidebarView, TEXT_PAD, Workbench,
 };
@@ -442,6 +443,24 @@ impl Workbench {
         if self.completion.is_some() && self.completion_key(e, cx) {
             return;
         }
+        if self.focus == FocusArea::Editor && self.inline_completion.is_some() {
+            let mods = &e.keystroke.modifiers;
+            let plain = !mods.control && !mods.alt && !mods.shift;
+            match e.keystroke.key.as_str() {
+                "Tab" if plain => {
+                    if self.accept_inline_completion(cx) {
+                        return;
+                    }
+                }
+                "Escape" if plain => {
+                    if self.reject_inline_completion() {
+                        cx.notify();
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
         if self.focus == FocusArea::Terminal && terminal_preempts_keymap(e) {
             self.terminal_key(e, window, cx);
             return;
@@ -759,6 +778,16 @@ impl Workbench {
                 "Down" => {
                     self.scroll_editor(-1.0, 0.0);
                     cx.notify();
+                }
+                "]" | "bracketright" => {
+                    if self.cycle_inline_completion(1) {
+                        cx.notify();
+                    }
+                }
+                "[" | "bracketleft" => {
+                    if self.cycle_inline_completion(-1) {
+                        cx.notify();
+                    }
                 }
                 _ => {}
             }
@@ -2301,6 +2330,50 @@ impl Workbench {
             }
         }
         layers.extend(line_els);
+
+        // inline completion ghost text
+        let ghost_text = if focused && show_cursor {
+            self.inline_completion.as_ref().and_then(|state| {
+                let path_ok = doc_path.as_ref().is_some_and(|path| {
+                    Self::diag_key(path) == Self::diag_key(&state.path)
+                });
+                if !path_ok || state.pos != cursor || state.version != self.docs[idx].doc.version {
+                    return None;
+                }
+                let item = state.items.get(state.selected)?;
+                let text = if item.snippet {
+                    expand_snippet(&item.insert_text)
+                } else {
+                    item.insert_text.clone()
+                };
+                if text.is_empty() {
+                    None
+                } else {
+                    Some(text)
+                }
+            })
+        } else {
+            None
+        };
+        if let Some(text) = ghost_text {
+            if current_row >= first_row && current_row <= last_row {
+                let y = current_row as f32 * LINE_H - scroll_y;
+                let x = gutter_w + TEXT_PAD + cursor_disp as f32 * char_w - scroll_x;
+                let id = if group == 0 {
+                    "inline-ghost".to_string()
+                } else {
+                    format!("inline-ghost-{group}")
+                };
+                layers.push(
+                    div()
+                        .id(id)
+                        .class("inline-ghost")
+                        .left(px(x))
+                        .top(px(y))
+                        .child(text),
+                );
+            }
+        }
 
         // cursor
         if show_cursor && current_row >= first_row && current_row <= last_row {
