@@ -135,9 +135,11 @@ impl Workbench {
             self.git_status = Default::default();
             self.git_branches.clear();
             self.workspace.git_branch = None;
-            // Invalidate any in-flight query for the previous workspace even if
-            // the new state has no root (e.g. the folder was closed).
+            // Invalidate any in-flight query or action for the previous
+            // workspace even if the new state has no root (e.g. the folder was
+            // closed).
             self.git_generation += 1;
+            self.git_action_generation += 1;
             if root.is_some() {
                 self.refresh_git(cx);
             }
@@ -237,6 +239,8 @@ impl Workbench {
         let Some(root) = self.workspace.root.clone() else {
             return;
         };
+        self.git_action_generation += 1;
+        let action_generation = self.git_action_generation;
         let sender = cx.ui_sender();
         let weak = cx.weak_entity();
         let _ = thread::Builder::new()
@@ -245,9 +249,12 @@ impl Workbench {
                 let result = action.run(&root);
                 sender.send(move |app| {
                     weak.update(app, |wb, cx| {
-                        // Ignore actions that finish after the folder changed
-                        // or closed; their result belongs to the old workspace.
-                        if wb.workspace.root.as_deref() != Some(root.as_path()) {
+                        // Ignore actions that finish after the folder changed,
+                        // closed, or a newer action superseded them; their
+                        // result belongs to stale state.
+                        if wb.workspace.root.as_deref() != Some(root.as_path())
+                            || action_generation != wb.git_action_generation
+                        {
                             return;
                         }
                         match &result {

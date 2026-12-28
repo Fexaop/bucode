@@ -1623,6 +1623,7 @@ pub struct Workbench {
     pub scm_message: String,
     git_root: Option<PathBuf>,
     git_generation: u64,
+    git_action_generation: u64,
 
     pub exthost: Option<ExtensionHost>,
     exthost_root: Option<PathBuf>,
@@ -1854,6 +1855,7 @@ impl Workbench {
             scm_message: String::new(),
             git_root: None,
             git_generation: 0,
+            git_action_generation: 0,
             exthost: None,
             exthost_root: None,
             exthost_ready: false,
