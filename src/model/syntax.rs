@@ -187,7 +187,8 @@ fn intern_str(value: &str) -> &'static str {
 }
 
 fn read_language_configuration_value(path: &Path) -> Option<serde_json::Value> {
-    let raw = fs::read_to_string(path).ok()?;
+    // Extension-provided: reject non-regular/oversized files before parsing.
+    let raw = super::read_text_file_limited(path, super::MAX_WORKSPACE_TEXT_BYTES).ok()?;
     let value = super::settings::parse_jsonc_ast(&raw).ok()??;
     value.is_object().then_some(value)
 }
@@ -2399,6 +2400,27 @@ mod tests {
         h.set_language(Language::Rust, rope.line_count());
         assert!(h.tokens_for(&rope, 0).is_empty());
         assert!(!h.is_enabled_for(&rope));
+    }
+
+    #[test]
+    fn language_configuration_read_rejects_directories_and_oversized_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "bucode-syntax-config-read-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        assert!(read_language_configuration_value(&dir).is_none());
+
+        let big = dir.join("big-config.json");
+        let file = fs::File::create(&big).unwrap();
+        file.set_len(super::super::MAX_WORKSPACE_TEXT_BYTES + 1).unwrap();
+        assert!(read_language_configuration_value(&big).is_none());
+
+        let valid = dir.join("ok.json");
+        fs::write(&valid, r#"{"comments":{"lineComment":"//"}}"#).unwrap();
+        assert!(read_language_configuration_value(&valid).is_some());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

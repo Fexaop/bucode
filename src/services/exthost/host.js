@@ -219,6 +219,32 @@ function globToRegExp(pattern) {
   }
 }
 
+function resolveExtensionResource(extensionDir, rawPath) {
+  if (typeof rawPath !== 'string' || !rawPath.trim()) return null;
+  const base = nodePath.resolve(extensionDir);
+  const resolved = nodePath.resolve(base, rawPath.trim());
+  const rel = nodePath.relative(base, resolved);
+  if (!rel || rel === '..' || rel.startsWith(`..${nodePath.sep}`) || nodePath.isAbsolute(rel)) {
+    return null;
+  }
+  try {
+    const realBase = fs.realpathSync(base);
+    const realTarget = fs.realpathSync(resolved);
+    const realRel = nodePath.relative(realBase, realTarget);
+    if (
+      !realRel ||
+      realRel === '..' ||
+      realRel.startsWith(`..${nodePath.sep}`) ||
+      nodePath.isAbsolute(realRel)
+    ) {
+      return null;
+    }
+  } catch (_err) {
+    // Missing target: keep lexically contained path; Rust read will fail.
+  }
+  return resolved;
+}
+
 function normalizeWatcherPath(value) {
   let text = String(value === undefined || value === null ? '' : value).replace(/\\/g, '/');
   if (!text) return '';
@@ -3860,7 +3886,8 @@ function discoverExtensions() {
             if (values.length) language[field] = values;
           }
           if (typeof item.configuration === 'string' && item.configuration.trim()) {
-            language.configuration = nodePath.resolve(extensionDir, item.configuration.trim());
+            const configuration = resolveExtensionResource(extensionDir, item.configuration);
+            if (configuration) language.configuration = configuration;
           }
           languages.push(language);
         }
@@ -3871,9 +3898,11 @@ function discoverExtensions() {
           if (!item || typeof item !== 'object') continue;
           if (typeof item.path !== 'string' || !item.path.trim()) continue;
           if (typeof item.scopeName !== 'string' || !item.scopeName.trim()) continue;
+          const grammarPath = resolveExtensionResource(extensionDir, item.path);
+          if (!grammarPath) continue;
           const grammar = {
             scopeName: item.scopeName.trim(),
-            path: nodePath.resolve(extensionDir, item.path.trim()),
+            path: grammarPath,
             extension: id,
           };
           if (typeof item.language === 'string' && item.language.trim()) {
