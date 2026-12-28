@@ -3160,12 +3160,34 @@ const bridge = {
 
 globalThis.__bucodeBridge = bridge;
 
-let vscode;
-try {
-  vscode = require(SHIM_PATH);
-} catch (err) {
-  send({ type: 'log', message: `failed to load vscode shim: ${err && err.stack ? err.stack : err}` });
-  process.exit(1);
+let vscode = null;
+let vscodeLoadFailed = false;
+
+// Extensions and host-side API bridges need the shim only when something
+// actually activates or dispatches. Load it on demand and replay the latest
+// theme/log level state that init or later messages stored.
+function ensureVscode() {
+  if (vscode) return vscode;
+  if (vscodeLoadFailed) return null;
+  try {
+    vscode = require(SHIM_PATH);
+  } catch (err) {
+    vscodeLoadFailed = true;
+    send({ type: 'log', message: `failed to load vscode shim: ${err && err.stack ? err.stack : err}` });
+    process.exit(1);
+    return null;
+  }
+  if (
+    state.themeKind &&
+    bridge.dispatch &&
+    typeof bridge.dispatch.themeChanged === 'function'
+  ) {
+    bridge.dispatch.themeChanged(state.themeKind);
+  }
+  if (bridge.dispatch && typeof bridge.dispatch.logLevelChanged === 'function') {
+    bridge.dispatch.logLevelChanged(state.envLogLevel);
+  }
+  return vscode;
 }
 
 // ---------------------------------------------------------------------------
@@ -4141,12 +4163,7 @@ function makePersistentSecrets(filePath, shim) {
 }
 
 function makeExtensionContext(ext) {
-  let shim;
-  try {
-    shim = require(SHIM_PATH);
-  } catch (_err) {
-    shim = undefined;
-  }
+  const shim = ensureVscode();
   const Uri = shim && shim.Uri;
   const uriFor = (target) => (Uri && target ? Uri.file(target) : undefined);
   const root = extensionStorageRoot();
@@ -4220,6 +4237,7 @@ function activateExtension(ext) {
   if (ext.activated) return Promise.resolve(ext.api);
   if (ext.failed) return Promise.resolve(undefined);
   if (ext.activating) return ext.activating;
+  ensureVscode();
   ext.activating = (async () => {
     try {
       if (!fs.existsSync(ext.mainPath)) {
@@ -4979,12 +4997,6 @@ function handleInit(msg) {
   if (typeof msg.themeKind === 'string' && msg.themeKind) state.themeKind = msg.themeKind;
   state.workbench = msg.workbench === true;
   if (typeof msg.logLevel === 'number') state.envLogLevel = msg.logLevel;
-  if (state.themeKind && bridge.dispatch && typeof bridge.dispatch.themeChanged === 'function') {
-    bridge.dispatch.themeChanged(state.themeKind);
-  }
-  if (bridge.dispatch && typeof bridge.dispatch.logLevelChanged === 'function') {
-    bridge.dispatch.logLevelChanged(state.envLogLevel);
-  }
   state.disabledExtensions = new Set(
     (Array.isArray(msg.disabledExtensions) ? msg.disabledExtensions : [])
       .filter((id) => typeof id === 'string')
@@ -5035,13 +5047,13 @@ function reviveCommandArg(value) {
       if (key === '$bucodeUri' || isUnsafeKey(key)) continue;
       defineSafeKey(components, key, value[key]);
     }
-    try {
-      const shim = require(SHIM_PATH);
-      if (shim && shim.Uri && typeof shim.Uri.from === 'function') {
+    const shim = ensureVscode();
+    if (shim && shim.Uri && typeof shim.Uri.from === 'function') {
+      try {
         return shim.Uri.from(components);
+      } catch (_err) {
+        // Fall through to a plain shape when the URI cannot be constructed.
       }
-    } catch (_err) {
-      // Fall through to a plain shape when the shim is unavailable.
     }
     return components;
   }
@@ -5796,6 +5808,7 @@ function handleLine(line) {
     return;
   }
   try {
+    if (msg.type !== 'init' && msg.type !== 'shutdown') ensureVscode();
     switch (msg.type) {
       case 'init':
         handleInit(msg);
