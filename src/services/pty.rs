@@ -7,6 +7,7 @@
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -171,9 +172,13 @@ impl Drop for ChildGuard {
     }
 }
 
+/// Bound on queued PTY input writes. When a child stops draining the PTY,
+/// input is dropped instead of blocking the UI thread.
+const WRITE_QUEUE: usize = 256;
+
 struct Inner {
     master: Mutex<Box<dyn MasterPty + Send>>,
-    writer: Mutex<Box<dyn Write + Send>>,
+    writer_tx: SyncSender<Vec<u8>>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
     pid: Option<u32>,
     alive: Arc<AtomicBool>,
@@ -263,9 +268,26 @@ impl TerminalSession {
             .expect("child present")
             .clone_killer();
         let pid = child.pid;
+        // Writer thread: PTY input from the UI -> child. Keeping writes off
+        // the caller's thread prevents a child that stopped reading from
+        // blocking the UI once the PTY buffer fills.
+        let (writer_tx, writer_rx) = sync_channel::<Vec<u8>>(WRITE_QUEUE);
+        let writer_spawned = thread::Builder::new()
+            .name("bucode-pty-writer".into())
+            .spawn(move || {
+                let mut writer = writer;
+                while let Ok(bytes) = writer_rx.recv() {
+                    let _ = writer.write_all(&bytes);
+                    let _ = writer.flush();
+                }
+            });
+        if let Err(e) = writer_spawned {
+            drop(child);
+            return Err(format!("pty writer thread: {e}"));
+        }
         let inner = Arc::new(Inner {
             master: Mutex::new(pair.master),
-            writer: Mutex::new(writer),
+            writer_tx,
             killer: Mutex::new(killer),
             pid,
             alive,
@@ -322,9 +344,12 @@ impl TerminalSession {
     }
 
     pub fn write(&self, bytes: &[u8]) {
-        if let Ok(mut writer) = self.inner.writer.lock() {
-            let _ = writer.write_all(bytes);
-            let _ = writer.flush();
+        if bytes.is_empty() {
+            return;
+        }
+        // Never block the caller (normally the UI thread) on a stalled child.
+        match self.inner.writer_tx.try_send(bytes.to_vec()) {
+            Ok(()) | Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {}
         }
     }
 
@@ -453,6 +478,28 @@ mod tests {
         let text = String::from_utf8_lossy(&output);
         assert!(text.contains("READY"), "{text:?}");
         assert!(text.contains("GOT:abc"), "{text:?}");
+        session.kill();
+    }
+
+    #[test]
+    fn write_does_not_block_when_child_stops_reading() {
+        let cb: TerminalCallback = Arc::new(|_| {});
+        let spec = TerminalSpec {
+            command: vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()],
+            cwd: None,
+            env: Vec::new(),
+            env_remove: Vec::new(),
+            rows: 10,
+            cols: 40,
+        };
+        let session = TerminalSession::spawn(&spec, cb).unwrap();
+        let start = Instant::now();
+        session.write(&vec![b'a'; 128 * 1024]);
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "PTY write blocked caller for {:?}",
+            start.elapsed()
+        );
         session.kill();
     }
 
