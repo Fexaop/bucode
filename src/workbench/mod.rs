@@ -4160,6 +4160,18 @@ impl Workbench {
                 self.ensure_cursor_visible();
                 self.lsp_after_editor_edit(None, cx);
             }
+            "edit.join_lines" => {
+                let changed = self
+                    .active_doc_mut()
+                    .is_some_and(|open| open.doc.join_lines());
+                if changed {
+                    if let Some(open) = self.active_doc_mut() {
+                        open.refresh_max_line_cols();
+                    }
+                }
+                self.ensure_cursor_visible();
+                self.lsp_after_editor_edit(None, cx);
+            }
             "edit.redo" => {
                 if let Some(open) = self.active_doc_mut() {
                     open.doc.redo();

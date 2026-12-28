@@ -394,6 +394,12 @@ pub const COMMANDS: &[Command] = &[
         keybinding: None,
     },
     Command {
+        id: "edit.join_lines",
+        title: "Join Lines",
+        group: CommandGroup::Edit,
+        keybinding: None,
+    },
+    Command {
         id: "selection.select_all",
         title: "Select All",
         group: CommandGroup::Selection,

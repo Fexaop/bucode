@@ -402,6 +402,26 @@ fn outdent_indent(leading: &str) -> String {
     out
 }
 
+/// Characters matched by JavaScript's `\s` plus the explicit `\uFEFF` and
+/// `\u00A0` used by VS Code's Join Lines trailing-whitespace cleanup.
+fn is_join_whitespace(ch: char) -> bool {
+    ch == '\u{FEFF}' || ch.is_whitespace()
+}
+
+/// Replace a trailing whitespace run with a single space, matching VS Code's
+/// `/[\s\uFEFF\xA0]+$/` cleanup before appending the next joined line.
+fn collapse_trailing_whitespace_to_space(s: &mut String) {
+    let cut = s
+        .char_indices()
+        .rev()
+        .take_while(|(_, ch)| is_join_whitespace(*ch))
+        .map(|(idx, _)| idx)
+        .last()
+        .unwrap_or(s.len());
+    s.truncate(cut);
+    s.push(' ');
+}
+
 /// VS Code sorts lines with the default locale collator: case-insensitive
 /// primary order with lowercase before uppercase on ties for ASCII text.
 fn compare_sort_lines(a: &str, b: &str) -> std::cmp::Ordering {
@@ -2398,6 +2418,86 @@ impl TextDocument {
         self.apply_edits_atomic(&edits, selection_after)
     }
 
+    /// Join the selected lines or the current line with the following line,
+    /// matching VS Code's Join Lines command (`editor.action.joinLines`).
+    /// Returns true when the buffer changed.
+    pub fn join_lines(&mut self) -> bool {
+        let original = self.selection;
+        let (start, end) = original.normalized();
+        let start_line = start.line;
+        let end_line = end.line;
+        let line_count = self.line_count();
+
+        let (target_end_line, target_end_col) =
+            if original.is_empty() || start_line == end_line {
+                if start_line + 1 < line_count {
+                    (start_line + 1, self.line_len(start_line + 1))
+                } else {
+                    (start_line, self.line_len(start_line))
+                }
+            } else {
+                (end_line, self.line_len(end_line))
+            };
+
+        let mut trimmed = self.line_owned(start_line);
+        let mut column_delta_offset = 0usize;
+        for line_idx in start_line + 1..=target_end_line {
+            let line_text = self.line_owned(line_idx);
+            let first_non_ws = line_text
+                .char_indices()
+                .find(|(_, ch)| *ch != ' ' && *ch != '\t')
+                .map(|(idx, _)| idx);
+            if let Some(idx) = first_non_ws {
+                let mut insert_space = !trimmed.is_empty();
+                if insert_space && (trimmed.ends_with(' ') || trimmed.ends_with('\t')) {
+                    insert_space = false;
+                    collapse_trailing_whitespace_to_space(&mut trimmed);
+                }
+                let line_without_indent = &line_text[idx..];
+                let appended_chars = line_without_indent.chars().count();
+                if insert_space {
+                    trimmed.push(' ');
+                }
+                trimmed.push_str(line_without_indent);
+                column_delta_offset = appended_chars + usize::from(insert_space);
+            } else {
+                column_delta_offset = 0;
+            }
+        }
+
+        let trimmed_len = trimmed.chars().count();
+        let selection_after = if original.is_empty() {
+            let col = trimmed_len.saturating_sub(column_delta_offset);
+            Selection::new(Position::new(start_line, col))
+        } else if start_line == end_line {
+            Selection::between(start, end)
+        } else {
+            let end_line_len = self.line_len(end_line) as isize;
+            let end_col = (trimmed_len as isize - end_line_len + end.col as isize)
+                .clamp(0, trimmed_len as isize) as usize;
+            Selection::between(
+                Position::new(start_line, start.col),
+                Position::new(start_line, end_col),
+            )
+        };
+
+        // Joining at the last line only moves the cursor to the end of that
+        // line; do not mark the buffer dirty or push an empty undo entry.
+        if start_line == target_end_line {
+            if selection_after != self.selection {
+                self.set_selection(selection_after.anchor, selection_after.cursor);
+            }
+            return false;
+        }
+
+        let edits = [(
+            Position::new(start_line, 0),
+            Position::new(target_end_line, target_end_col),
+            trimmed.as_str(),
+        )];
+        self.apply_edits_atomic(&edits, selection_after)
+    }
+
     /// Remove duplicate lines in the selected line range. A single-line
     /// selection (including a collapsed cursor) applies to the whole document,
     /// matching VS Code's Delete Duplicate Lines command. Returns true when
@@ -3882,6 +3982,91 @@ mod tests {
         assert_eq!(d.selection, original);
         assert!(d.redo());
         assert_eq!(d.text(), "a\nb\nc");
+    }
+
+    #[test]
+    fn join_lines_matches_vscode_whitespace_and_selections() {
+        // Mirrors VS Code's JoinLinesAction whitespace/selection test.
+        let text = "hello\nworld\nhello \nworld\nhello\t\t\n\tworld\nhello   \n\tworld\n\n\nhello world";
+        let mut d = doc(text);
+
+        d.set_cursor(Position::new(0, 1), false);
+        assert!(d.join_lines());
+        assert_eq!(d.line_owned(0), "hello world");
+        assert_eq!(d.selection, Selection::new(Position::new(0, 5)));
+
+        d.set_cursor(Position::new(1, 1), false);
+        assert!(d.join_lines());
+        assert_eq!(d.line_owned(1), "hello world");
+        assert_eq!(d.selection, Selection::new(Position::new(1, 6)));
+
+        d.set_cursor(Position::new(2, 1), false);
+        assert!(d.join_lines());
+        assert_eq!(d.line_owned(2), "hello world");
+        assert_eq!(d.selection, Selection::new(Position::new(2, 6)));
+
+        d.set_selection(Position::new(3, 1), Position::new(4, 2));
+        assert!(d.join_lines());
+        assert_eq!(d.line_owned(3), "hello world");
+        assert_eq!(
+            d.selection,
+            Selection::between(Position::new(3, 1), Position::new(3, 7))
+        );
+
+        d.set_selection(Position::new(4, 0), Position::new(6, 2));
+        assert!(d.join_lines());
+        assert_eq!(d.line_owned(4), "hello world");
+        assert_eq!(
+            d.selection,
+            Selection::between(Position::new(4, 0), Position::new(4, 2))
+        );
+        assert_eq!(
+            d.text(),
+            "hello world\nhello world\nhello world\nhello world\nhello world"
+        );
+    }
+
+    #[test]
+    fn join_lines_single_line_selection_and_end_of_document() {
+        // A single-line selection joins the whole current line and keeps the
+        // selection columns.
+        let mut s = doc("alpha\nbeta\ngamma");
+        s.set_selection(Position::new(0, 1), Position::new(0, 3));
+        assert!(s.join_lines());
+        assert_eq!(s.text(), "alpha beta\ngamma");
+        assert_eq!(
+            s.selection,
+            Selection::between(Position::new(0, 1), Position::new(0, 3))
+        );
+
+        // Joining on the last line only moves the cursor to the end and does
+        // not dirty the buffer.
+        let mut end = doc("hello\nworld");
+        end.set_cursor(Position::new(1, 0), false);
+        assert!(!end.join_lines());
+        assert_eq!(end.text(), "hello\nworld");
+        assert_eq!(end.selection, Selection::new(Position::new(1, 5)));
+        assert!(!end.dirty);
+
+        let mut empty = doc("");
+        empty.set_cursor(Position::new(0, 0), false);
+        assert!(!empty.join_lines());
+        assert_eq!(empty.text(), "");
+        assert_eq!(empty.selection, Selection::new(Position::new(0, 0)));
+    }
+
+    #[test]
+    fn join_lines_pushes_undo_stop_and_is_one_undo_step() {
+        let mut d = doc("hello\nworld");
+        d.set_cursor(Position::new(0, 5), false);
+        d.insert_text(" my dear");
+        assert_eq!(d.text(), "hello my dear\nworld");
+        assert!(d.join_lines());
+        assert_eq!(d.text(), "hello my dear world");
+        assert_eq!(d.selection, Selection::new(Position::new(0, 13)));
+        assert!(d.undo());
+        assert_eq!(d.text(), "hello my dear\nworld");
+        assert_eq!(d.selection, Selection::new(Position::new(0, 13)));
     }
 
     #[test]

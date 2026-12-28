@@ -1490,6 +1490,32 @@ fn sort_lines_commands_update_buffer() {
 }
 
 #[test]
+fn join_lines_command_updates_buffer() {
+    let dir = temp_dir("join-lines");
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "hello\nworld\nfoo\n").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 1), false);
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.join_lines", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "hello world\nfoo\n");
+        assert_eq!(wb(&h, cx).docs[0].doc.cursor(), Position::new(0, 5));
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.undo", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "hello\nworld\nfoo\n");
+    });
+}
+
+#[test]
 fn settings_keybindings_and_theme_palette() {
     let dir = temp_dir("config");
     std::fs::write(dir.join("a.txt"), "hello\n").unwrap();
