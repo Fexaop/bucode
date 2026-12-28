@@ -223,6 +223,38 @@ impl OpenDoc {
         self.max_line_cols = compute_max_line_cols(&self.doc);
     }
 
+    /// Drop every version-keyed or position-dependent cache after the whole
+    /// buffer was replaced from disk.
+    pub(super) fn reset_caches_after_reload(&mut self) {
+        self.refresh_max_line_cols();
+        self.minimap = None;
+        self.find_cache = None;
+        self.scope_cache = None;
+        self.bracket_cache = None;
+        self.wrap = None;
+        self.wrap_key = None;
+        self.fold_ranges.clear();
+        self.fold_ranges_version = None;
+        self.extension_folds = None;
+        self.ext_folds_requested_version = None;
+        self.semantic_tokens = None;
+        self.semantic_tokens_requested_version = None;
+        self.semantic_tokens_by_line.clear();
+        self.inlay_hints = None;
+        self.inlay_hints_requested_version = None;
+        self.inlay_hints_by_line.clear();
+        self.code_lenses = None;
+        self.code_lenses_requested_version = None;
+        self.code_lenses_by_line.clear();
+        self.doc_highlights.clear();
+        self.doc_links.clear();
+        self.color_infos.clear();
+        self.provider_fold_ranges.clear();
+        self.provider_fold_ranges_version = None;
+        self.folds.clear();
+        self.extra_cursors.clear();
+    }
+
     pub(super) fn set_inlay_hints(&mut self, version: u64, hints: Vec<InlayHintSpan>) {
         let mut by_line: HashMap<usize, Vec<InlayHintSpan>> = HashMap::new();
         for hint in &hints {
@@ -1397,6 +1429,7 @@ pub enum ConfirmAction {
     CloseEditors { docs: Vec<usize>, group: Option<usize> },
     DiscardFile { rel_path: std::path::PathBuf, untracked: bool },
     DeletePath { path: PathBuf, is_dir: bool },
+    RevertFile(usize),
 }
 
 #[derive(Debug)]
@@ -3489,6 +3522,61 @@ impl Workbench {
         !failed
     }
 
+    /// File: Revert File. Prompts when the active buffer has unsaved edits,
+    /// otherwise reloads immediately from disk.
+    pub(crate) fn request_revert_file(&mut self) {
+        let Some(idx) = self.active else {
+            self.status_message = Some("No active editor to revert".into());
+            return;
+        };
+        if self
+            .docs
+            .get(idx)
+            .and_then(|open| open.doc.path.as_ref())
+            .is_none()
+        {
+            self.status_message = Some("Cannot revert an untitled editor".into());
+            return;
+        }
+        if self.docs.get(idx).is_some_and(|open| open.doc.dirty) {
+            let name = self.docs[idx].doc.name();
+            self.overlay = Overlay::Confirm(ConfirmState {
+                message: format!("Do you want to revert the changes made to {name}?"),
+                action: ConfirmAction::RevertFile(idx),
+            });
+        } else {
+            self.revert_doc_to_disk(idx);
+        }
+    }
+
+    /// Discard the buffer's in-memory contents and reload it from disk.
+    pub(super) fn revert_doc_to_disk(&mut self, idx: usize) {
+        if idx >= self.docs.len() || !self.ensure_doc_hydrated(idx) {
+            return;
+        }
+        let Some(path) = self.docs[idx].doc.path.clone() else {
+            self.status_message = Some("Cannot revert an untitled editor".into());
+            return;
+        };
+        let lang = self.docs[idx].doc.language;
+        match self.docs[idx].doc.revert_from_disk() {
+            Ok(true) => {
+                self.docs[idx].reset_caches_after_reload();
+                self.lsp_did_close(&path, lang);
+                self.lsp_did_open(idx);
+                self.find.index = 0;
+                let name = self.docs[idx].doc.name();
+                self.status_message = Some(format!("Reverted {name}"));
+                self.ensure_cursor_visible();
+                self.schedule_session_save();
+            }
+            Ok(false) => {}
+            Err(e) => {
+                self.status_message = Some(format!("Revert failed: {e}"));
+            }
+        }
+    }
+
     pub(crate) fn request_close_all(&mut self) {
         let dirty = self.docs.iter().filter(|open| open.doc.dirty).count();
         if dirty > 0 {
@@ -3929,6 +4017,7 @@ impl Workbench {
             "file.save" => self.save_active(),
             "file.save_as" => self.save_as_prompt(),
             "file.save_all" => self.save_all(),
+            "file.revert" => self.request_revert_file(),
             "file.close_editor" => {
                 if self.settings_open {
                     self.settings_open = false;
@@ -6053,6 +6142,7 @@ impl Workbench {
             }
             match self.docs[idx].doc.reload_from_disk() {
                 Ok(true) => {
+                    self.docs[idx].reset_caches_after_reload();
                     let lang = self.docs[idx].doc.language;
                     self.lsp_did_close(&path, lang);
                     self.lsp_did_open(idx);

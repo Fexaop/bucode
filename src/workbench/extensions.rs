@@ -6753,6 +6753,7 @@ impl Workbench {
                     ("view.split_editor_down", "1_layout@20"),
                     ("view.close_editor_group", "1_layout@30"),
                     ("file.reopen_closed_editor", "2_reopen@10"),
+                    ("file.revert", "2_reopen@20"),
                 ],
             ),
             ContextMenuTarget::Explorer { .. } => (

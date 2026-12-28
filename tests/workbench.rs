@@ -880,6 +880,99 @@ fn save_all_saves_dirty_files_and_prompts_untitled_buffers() {
 }
 
 #[test]
+fn revert_file_confirms_dirty_edits_and_reloads_from_disk() {
+    let dir = temp_dir("revert-file");
+    let file = dir.join("note.txt");
+    std::fs::write(&file, "disk\ncontent\n").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.insert_text("dirty ");
+            wb.docs[0].doc.set_cursor(Position::new(1, 50), false);
+        });
+        cx.draw(w);
+        assert!(wb(&h, cx).docs[0].doc.dirty);
+
+        // Reverting a dirty buffer asks first; Escape cancels.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("file.revert", window, cx);
+        });
+        cx.draw(w);
+        assert!(matches!(
+            &wb(&h, cx).overlay,
+            Overlay::Confirm(state)
+                if matches!(state.action, bucode::workbench::ConfirmAction::RevertFile(0))
+        ));
+        assert!(cx.element_bounds(w, "confirm-revert").is_some());
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.docs[0].doc.dirty);
+            assert_eq!(wb.docs[0].doc.text(), "dirty disk\ncontent\n");
+        }
+
+        // Confirming reloads the disk contents, clears dirty state, clamps
+        // the cursor, and resets undo history.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("file.revert", window, cx);
+        });
+        cx.draw(w);
+        let revert = cx
+            .element_bounds(w, "confirm-revert")
+            .expect("Revert button");
+        cx.simulate_click(
+            w,
+            revert.origin.x + 10.0,
+            revert.origin.y + revert.size.height / 2.0,
+        );
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.text(), "disk\ncontent\n");
+            assert!(!wb.docs[0].doc.dirty);
+            assert_eq!(wb.docs[0].doc.cursor(), Position::new(1, 7));
+            assert_eq!(wb.status_message.as_deref(), Some("Reverted note.txt"));
+        }
+
+        // A clean buffer reloads external disk changes without confirmation.
+        std::fs::write(&file, "external\n").unwrap();
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("file.revert", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(matches!(wb.overlay, Overlay::None));
+            assert_eq!(wb.docs[0].doc.text(), "external\n");
+            assert!(!wb.docs[0].doc.dirty);
+        }
+
+        // Untitled buffers have no disk backing and report a status message.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("file.new", window, cx);
+        });
+        cx.draw(w);
+        type_str(cx, w, "scratch");
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("file.revert", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(matches!(wb.overlay, Overlay::None));
+            assert_eq!(wb.docs[1].doc.text(), "scratch");
+            assert_eq!(
+                wb.status_message.as_deref(),
+                Some("Cannot revert an untitled editor")
+            );
+        }
+    });
+}
+
+#[test]
 fn tab_context_menu_targets_right_clicked_editor() {
     let dir = temp_dir("tab-context-menu");
     let a = dir.join("a.txt");
@@ -923,6 +1016,7 @@ fn tab_context_menu_targets_right_clicked_editor() {
             cx.element_bounds(w, "context-menu-file.reopen_closed_editor")
                 .is_some()
         );
+        assert!(cx.element_bounds(w, "context-menu-file.revert").is_some());
 
         // Choosing Close Other Editors runs against the right-clicked tab and
         // records the closed editor for reopen.

@@ -422,11 +422,21 @@ impl TextDocument {
     /// keeping the selection clamped. Used by the file watcher when a file
     /// changed on disk and the buffer has no unsaved edits.
     pub fn reload_from_disk(&mut self) -> std::io::Result<bool> {
+        self.reload_from_disk_inner(false)
+    }
+
+    /// Replace the buffer with fresh disk contents regardless of mtime,
+    /// discarding unsaved edits and clearing undo history. Used by Revert File.
+    pub fn revert_from_disk(&mut self) -> std::io::Result<bool> {
+        self.reload_from_disk_inner(true)
+    }
+
+    fn reload_from_disk_inner(&mut self, force: bool) -> std::io::Result<bool> {
         let Some(path) = self.path.clone() else {
             return Ok(false);
         };
         let mtime = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok());
-        if mtime.is_some() && mtime == self.disk_mtime {
+        if !force && mtime.is_some() && mtime == self.disk_mtime {
             return Ok(false);
         }
         let bytes = std::fs::read(&path)?;
@@ -3573,6 +3583,32 @@ mod tests {
         assert_eq!(d.cursor(), Position::new(1, 1));
         d.move_cursor(Motion::Down, false);
         assert_eq!(d.cursor(), Position::new(2, 1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn revert_from_disk_forces_reload_and_discards_edits() {
+        let dir = std::env::temp_dir().join(format!(
+            "bucode-revert-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.txt");
+        std::fs::write(&path, "old\n").unwrap();
+        let mut d = TextDocument::open(&path).unwrap();
+        d.insert_text("dirty ");
+        assert!(d.dirty);
+        std::fs::write(&path, "new\n").unwrap();
+        // Even when the recorded mtime matches the disk, the forced revert
+        // still reloads.
+        d.disk_mtime = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok());
+        assert_eq!(d.reload_from_disk().unwrap(), false);
+        assert!(d.dirty);
+        assert_eq!(d.revert_from_disk().unwrap(), true);
+        assert_eq!(d.text(), "new\n");
+        assert!(!d.dirty);
+        assert!(!d.undo());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

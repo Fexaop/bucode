@@ -1314,6 +1314,11 @@ impl Workbench {
                     self.delete_explorer_path(&path, is_dir, cx);
                 }
             }
+            ConfirmAction::RevertFile(idx) => {
+                if save {
+                    self.revert_doc_to_disk(idx);
+                }
+            }
         }
         cx.notify();
     }
@@ -1646,6 +1651,17 @@ impl Workbench {
                             this.confirm_choice(true, window, cx)
                         }))
                         .child("Delete"),
+                );
+            }
+            ConfirmAction::RevertFile(_) => {
+                buttons = buttons.child(
+                    div()
+                        .id("confirm-revert")
+                        .class("btn danger")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.confirm_choice(true, window, cx)
+                        }))
+                        .child("Revert"),
                 );
             }
         }

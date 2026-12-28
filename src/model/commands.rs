@@ -76,6 +76,12 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Ctrl+K S"),
     },
     Command {
+        id: "file.revert",
+        title: "Revert File",
+        group: CommandGroup::File,
+        keybinding: None,
+    },
+    Command {
         id: "file.close_editor",
         title: "Close Editor",
         group: CommandGroup::File,
