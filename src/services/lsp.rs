@@ -79,6 +79,15 @@ pub enum LspRequestTag {
         pos: LspPosition,
         version: u64,
     },
+    FoldingRange {
+        path: PathBuf,
+        version: u64,
+    },
+    SelectionRange {
+        path: PathBuf,
+        pos: LspPosition,
+        version: u64,
+    },
     ExecuteCommand {
         command: String,
     },

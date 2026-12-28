@@ -18,14 +18,17 @@ use crate::model::document::{
 };
 use crate::model::syntax::Language;
 use crate::services::lsp::{
-    CompletionItem, Diagnostic, LspCallback, LspClient, LspEvent, LspPosition, LspRequestTag,
-    ServerSpec, TextEdit, WorkspaceEdit, command_available, parse_code_actions, parse_code_lenses,
-    parse_completion, parse_document_highlights, parse_document_links, parse_hover,
-    parse_inlay_hints, parse_locations, parse_signature_help, parse_symbols, parse_text_edits,
-    parse_workspace_edit, uri_from_path,
+    CompletionItem, Diagnostic, LspCallback, LspClient, LspEvent, LspPosition, LspRange,
+    LspRequestTag, ServerSpec, TextEdit, WorkspaceEdit, command_available, parse_code_actions,
+    parse_code_lenses, parse_completion, parse_document_highlights, parse_document_links,
+    parse_folding_ranges, parse_hover, parse_inlay_hints, parse_locations, parse_selection_ranges,
+    parse_signature_help, parse_symbols, parse_text_edits, parse_workspace_edit, uri_from_path,
 };
 
-use super::{CompletionState, HoverState, LINE_H, TEXT_PAD, Workbench};
+use super::{
+    CompletionState, HoverState, LINE_H, SelectionChainState, SelectionDirection,
+    SelectionPendingState, TEXT_PAD, Workbench, merge_fold_ranges,
+};
 
 const MAX_COMPLETION_ROWS: usize = 12;
 
@@ -47,6 +50,43 @@ fn default_server_command(lang: Language) -> Option<Vec<String>> {
 
 fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
+}
+
+fn selection_range_positions(doc: &TextDocument, range: LspRange) -> (Position, Position) {
+    let max_line = doc.line_count().saturating_sub(1);
+    let start_line = (range.start.line as usize).min(max_line);
+    let end_line = (range.end.line as usize).min(max_line);
+    let start_text = doc.line(start_line);
+    let end_text = doc.line(end_line);
+    let start = Position::new(
+        start_line,
+        char_col_from_utf16(&start_text, range.start.character),
+    );
+    let end = Position::new(
+        end_line,
+        char_col_from_utf16(&end_text, range.end.character),
+    );
+    if start <= end {
+        (start, end)
+    } else {
+        (end, start)
+    }
+}
+
+fn range_strictly_contains(outer: (Position, Position), inner: (Position, Position)) -> bool {
+    outer != inner && outer.0 <= inner.0 && inner.1 <= outer.1
+}
+
+fn sort_selection_chain(chain: &mut Vec<LspRange>) {
+    chain.sort_by(|a, b| {
+        b.start
+            .line
+            .cmp(&a.start.line)
+            .then_with(|| b.start.character.cmp(&a.start.character))
+            .then_with(|| a.end.line.cmp(&b.end.line))
+            .then_with(|| a.end.character.cmp(&b.end.character))
+    });
+    chain.dedup();
 }
 
 impl Workbench {
@@ -303,12 +343,35 @@ impl Workbench {
         {
             self.on_type_pending = None;
         }
+        if self
+            .fold_ranges_requested
+            .as_ref()
+            .is_some_and(|(p, _)| *p == key)
+        {
+            self.fold_ranges_requested = None;
+        }
+        if self
+            .selection_chain
+            .as_ref()
+            .is_some_and(|s| s.path_key == key)
+        {
+            self.selection_chain = None;
+        }
+        if self
+            .selection_pending
+            .as_ref()
+            .is_some_and(|p| p.path_key == key)
+        {
+            self.selection_pending = None;
+        }
         if let Some(open) = self
             .docs
             .iter_mut()
             .find(|o| o.doc.path.as_ref().is_some_and(|p| Self::diag_key(p) == key))
         {
             open.inlay_hints.clear();
+            open.provider_fold_ranges.clear();
+            open.provider_fold_ranges_version = None;
             open.doc_highlights.clear();
             open.doc_links.clear();
             open.code_lenses.clear();
@@ -389,8 +452,13 @@ impl Workbench {
         self.link_requested = None;
         self.code_lens_requested = None;
         self.on_type_pending = None;
+        self.fold_ranges_requested = None;
+        self.selection_chain = None;
+        self.selection_pending = None;
         for open in &mut self.docs {
             open.inlay_hints.clear();
+            open.provider_fold_ranges.clear();
+            open.provider_fold_ranges_version = None;
             open.doc_highlights.clear();
             open.doc_links.clear();
             open.code_lenses.clear();
@@ -578,6 +646,65 @@ impl Workbench {
             if Self::diag_key(&pending_path) == key && pending_version == version {
                 self.send_on_type_formatting_request(idx, &path, lang, version, ch);
             }
+        }
+
+        self.poll_folding_ranges();
+    }
+
+    fn poll_folding_ranges(&mut self) {
+        let Some(idx) = self.active else { return };
+        let Some(path) = self.docs[idx].doc.path.clone() else {
+            return;
+        };
+        let version = self.docs[idx].doc.version;
+        let lang = self.docs[idx].doc.language;
+        let key = Self::diag_key(&path);
+        if self
+            .fold_ranges_requested
+            .as_ref()
+            .is_some_and(|(p, v)| *p == key && *v == version)
+        {
+            return;
+        }
+        // Drop provider ranges from an older document version before asking
+        // again so stale ranges never linger while the new request is in
+        // flight.
+        let stale = self.docs[idx]
+            .provider_fold_ranges_version
+            .is_some_and(|v| v != version)
+            || (self.docs[idx].provider_fold_ranges_version.is_none()
+                && !self.docs[idx].provider_fold_ranges.is_empty());
+        if stale {
+            let open = &mut self.docs[idx];
+            open.provider_fold_ranges.clear();
+            open.provider_fold_ranges_version = None;
+            open.fold_ranges_version = None;
+            open.wrap_key = None;
+        }
+        let tag = LspRequestTag::FoldingRange {
+            path: path.clone(),
+            version,
+        };
+        if let Some(client) = self.lsp_clients.get(&lang).cloned() {
+            client.request(
+                "textDocument/foldingRange",
+                json!({ "textDocument": { "uri": uri_from_path(&path) } }),
+                tag,
+            );
+            self.fold_ranges_requested = Some((key, version));
+            return;
+        }
+        if self.send_ext_language_request(
+            "foldingRange",
+            &path,
+            lang.lsp_id().unwrap_or("plaintext"),
+            0,
+            0,
+            None,
+            json!({}),
+            tag,
+        ) {
+            self.fold_ranges_requested = Some((key, version));
         }
     }
 
@@ -1639,10 +1766,291 @@ impl Workbench {
                 self.code_actions = actions;
                 self.open_palette(super::PaletteMode::CodeActions);
             }
+            LspRequestTag::FoldingRange { path, version } => {
+                let Ok(value) = result else {
+                    return;
+                };
+                let key = Self::diag_key(&path);
+                let Some(idx) = self
+                    .docs
+                    .iter()
+                    .position(|o| o.doc.path.as_ref().is_some_and(|p| Self::diag_key(p) == key))
+                else {
+                    return;
+                };
+                if self.docs[idx].doc.version != version {
+                    return;
+                }
+                let line_count = self.docs[idx].doc.line_count();
+                let max_line = line_count.saturating_sub(1);
+                let ranges = parse_folding_ranges(&value)
+                    .into_iter()
+                    .filter_map(|fr| {
+                        let start = fr.start_line.min(max_line);
+                        let end = fr.end_line.min(max_line);
+                        (end > start).then_some((start, end))
+                    })
+                    .collect();
+                let ranges = merge_fold_ranges(ranges);
+                {
+                    let open = &mut self.docs[idx];
+                    open.provider_fold_ranges = ranges;
+                    open.provider_fold_ranges_version = Some(version);
+                    open.fold_ranges_version = None;
+                    open.wrap_key = None;
+                }
+                if self.active == Some(idx) {
+                    self.refresh_active_wrap();
+                }
+            }
+            LspRequestTag::SelectionRange {
+                path,
+                pos,
+                version,
+            } => {
+                let key = Self::diag_key(&path);
+                let Ok(value) = result else {
+                    if self.selection_pending.as_ref().is_some_and(|pending| {
+                        pending.path_key == key
+                            && pending.version == version
+                            && pending.pos == pos
+                    }) {
+                        self.selection_pending = None;
+                        self.status_message = Some("Selection range request failed".into());
+                    }
+                    return;
+                };
+                let Some(pending) = self.selection_pending.as_ref() else {
+                    return;
+                };
+                if pending.path_key != key || pending.version != version || pending.pos != pos {
+                    return;
+                }
+                let pending = self.selection_pending.take().unwrap();
+                if !self.active_path_matches(&path) {
+                    return;
+                }
+                let Some(idx) = self
+                    .docs
+                    .iter()
+                    .position(|o| o.doc.path.as_ref().is_some_and(|p| Self::diag_key(p) == key))
+                else {
+                    return;
+                };
+                if self.docs[idx].doc.version != version {
+                    return;
+                }
+                let mut chains = parse_selection_ranges(&value);
+                let Some(mut chain) = chains.drain(..).next() else {
+                    self.status_message = Some("No selection range available".into());
+                    return;
+                };
+                sort_selection_chain(&mut chain);
+                if chain.is_empty() {
+                    self.status_message = Some("No selection range available".into());
+                    return;
+                }
+                let base = pending.base;
+                match pending.direction {
+                    SelectionDirection::Expand => {
+                        let candidate = chain.iter().position(|range| {
+                            let r = selection_range_positions(&self.docs[idx].doc, *range);
+                            range_strictly_contains(r, base)
+                        });
+                        if let Some(index) = candidate {
+                            self.apply_selection_range(idx, chain[index]);
+                            self.selection_chain = Some(SelectionChainState {
+                                path_key: key,
+                                version,
+                                chain,
+                                index,
+                                cursor: pending.cursor,
+                            });
+                            self.status_message = Some("Expanded selection".into());
+                        } else {
+                            self.status_message = Some("No larger selection".into());
+                        }
+                    }
+                    SelectionDirection::Shrink => {
+                        let mut candidate = None;
+                        for (index, range) in chain.iter().enumerate() {
+                            let r = selection_range_positions(&self.docs[idx].doc, *range);
+                            if r != base && range_strictly_contains(base, r) {
+                                candidate = Some(index);
+                            }
+                        }
+                        if let Some(index) = candidate {
+                            self.apply_selection_range(idx, chain[index]);
+                            self.selection_chain = Some(SelectionChainState {
+                                path_key: key,
+                                version,
+                                chain,
+                                index,
+                                cursor: pending.cursor,
+                            });
+                            self.status_message = Some("Shrank selection".into());
+                        } else if base.0 != base.1 {
+                            let cursor = self.docs[idx].doc.clamp_pos(pending.cursor);
+                            self.docs[idx].doc.set_cursor(cursor, false);
+                            self.selection_chain = None;
+                            self.ensure_cursor_visible();
+                            self.status_message = Some("Shrank selection".into());
+                        } else {
+                            self.status_message = Some("No smaller selection".into());
+                        }
+                    }
+                }
+            }
             LspRequestTag::ExecuteCommand { command } => match result {
                 Ok(_) => self.status_message = Some(format!("Command completed: {command}")),
                 Err(e) => self.status_message = Some(format!("Command failed: {e}")),
             },
+        }
+    }
+
+    fn apply_selection_range(&mut self, idx: usize, range: LspRange) {
+        {
+            let open = &mut self.docs[idx];
+            let (start, end) = selection_range_positions(&open.doc, range);
+            open.doc.set_selection(start, end);
+        }
+        self.ensure_cursor_visible();
+    }
+
+    pub(super) fn expand_selection_range(&mut self, cx: &mut Context<Self>) {
+        self.step_selection_range(SelectionDirection::Expand, cx);
+    }
+
+    pub(super) fn shrink_selection_range(&mut self, cx: &mut Context<Self>) {
+        self.step_selection_range(SelectionDirection::Shrink, cx);
+    }
+
+    fn step_selection_range(&mut self, direction: SelectionDirection, cx: &mut Context<Self>) {
+        self.ensure_lsp_services(cx);
+        let Some(idx) = self.active else { return };
+        let Some(path) = self.docs[idx].doc.path.clone() else {
+            self.status_message = Some("No language server for untitled document".into());
+            cx.notify();
+            return;
+        };
+        let version = self.docs[idx].doc.version;
+        let key = Self::diag_key(&path);
+        let selection = self.docs[idx].doc.selection;
+        let base = selection.normalized();
+        if let Some(state) = self.selection_chain.clone() {
+            let valid = state.path_key == key && state.version == version;
+            if valid {
+                if let Some(active_range) = state.chain.get(state.index).copied() {
+                    let active = selection_range_positions(&self.docs[idx].doc, active_range);
+                    if active == base {
+                        match direction {
+                            SelectionDirection::Expand => {
+                                let next = state
+                                    .chain
+                                    .iter()
+                                    .enumerate()
+                                    .skip(state.index + 1)
+                                    .find(|(_, range)| {
+                                        let r = selection_range_positions(
+                                            &self.docs[idx].doc,
+                                            **range,
+                                        );
+                                        range_strictly_contains(r, active)
+                                    })
+                                    .map(|(i, _)| i);
+                                if let Some(index) = next {
+                                    let range = state.chain[index];
+                                    self.apply_selection_range(idx, range);
+                                    if let Some(chain_state) = self.selection_chain.as_mut() {
+                                        chain_state.index = index;
+                                    }
+                                    self.status_message = Some("Expanded selection".into());
+                                } else {
+                                    self.status_message = Some("No larger selection".into());
+                                }
+                                cx.notify();
+                                return;
+                            }
+                            SelectionDirection::Shrink => {
+                                let prev = (0..state.index).rev().find(|&i| {
+                                    let r = selection_range_positions(
+                                        &self.docs[idx].doc,
+                                        state.chain[i],
+                                    );
+                                    range_strictly_contains(active, r)
+                                });
+                                if let Some(index) = prev {
+                                    let range = state.chain[index];
+                                    self.apply_selection_range(idx, range);
+                                    if let Some(chain_state) = self.selection_chain.as_mut() {
+                                        chain_state.index = index;
+                                    }
+                                    self.status_message = Some("Shrank selection".into());
+                                } else {
+                                    let cursor = self.docs[idx].doc.clamp_pos(state.cursor);
+                                    self.docs[idx].doc.set_cursor(cursor, false);
+                                    self.selection_chain = None;
+                                    self.ensure_cursor_visible();
+                                    self.status_message = Some("Shrank selection".into());
+                                }
+                                cx.notify();
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // No usable chain: ask the provider at the current cursor.
+        let cursor = self.docs[idx].doc.cursor();
+        let line_text = self.docs[idx].doc.line(cursor.line).into_owned();
+        let character = utf16_col(&line_text, cursor.col);
+        let lsp_pos = LspPosition {
+            line: cursor.line as u32,
+            character,
+        };
+        let tag = LspRequestTag::SelectionRange {
+            path: path.clone(),
+            pos: lsp_pos,
+            version,
+        };
+        self.selection_chain = None;
+        self.selection_pending = Some(SelectionPendingState {
+            path_key: key,
+            version,
+            pos: lsp_pos,
+            direction,
+            base,
+            cursor,
+        });
+        let lang = self.docs[idx].doc.language;
+        if let Some(client) = self.lsp_clients.get(&lang).cloned() {
+            client.request(
+                "textDocument/selectionRange",
+                json!({
+                    "textDocument": { "uri": uri_from_path(&path) },
+                    "positions": [{ "line": lsp_pos.line, "character": lsp_pos.character }],
+                }),
+                tag,
+            );
+            return;
+        }
+        let context = json!({
+            "positions": [{ "line": lsp_pos.line, "character": lsp_pos.character }],
+        });
+        if !self.send_ext_language_request(
+            "selectionRange",
+            &path,
+            lang.lsp_id().unwrap_or("plaintext"),
+            lsp_pos.line,
+            lsp_pos.character,
+            None,
+            context,
+            tag,
+        ) {
+            self.selection_pending = None;
+            self.status_message = Some(format!("No language server for {}", lang.name()));
+            cx.notify();
         }
     }
 

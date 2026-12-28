@@ -186,6 +186,11 @@ pub struct OpenDoc {
     pub folds: HashSet<usize>,
     /// Provider-computed inline annotations ("inlay hints") for this document.
     pub inlay_hints: Vec<crate::services::lsp::InlayHint>,
+    /// Provider-computed fold ranges `(start, end)` (inclusive hidden end)
+    /// converted to the workbench's fold-range convention.
+    pub provider_fold_ranges: Vec<(usize, usize)>,
+    /// Document version the provider fold ranges were computed for.
+    pub provider_fold_ranges_version: Option<u64>,
     /// Provider-computed document highlights for the active cursor position.
     pub doc_highlights: Vec<crate::services::lsp::DocumentHighlight>,
     /// Provider-computed document links (clickable ranges).
@@ -215,6 +220,27 @@ fn fold_edit_preserves_ranges(lang: Language, changes: &[DocumentChange]) -> boo
             && !has_fold_syntax(&change.removed)
             && !has_fold_syntax(&change.inserted)
     })
+}
+
+/// Sort, dedupe and merge fold ranges so each start line maps to the widest
+/// hidden end line (binary search by start relies on unique starts).
+pub(super) fn merge_fold_ranges(ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    let mut ranges = ranges;
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        if end <= start {
+            continue;
+        }
+        if let Some(last) = merged.last_mut() {
+            if last.0 == start {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    merged
 }
 
 fn has_fold_syntax(text: &str) -> bool {
@@ -583,6 +609,36 @@ pub struct SignatureHelpState {
     pub active_parameter: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectionDirection {
+    Expand,
+    Shrink,
+}
+
+#[derive(Clone, Debug)]
+pub struct SelectionPendingState {
+    pub path_key: PathBuf,
+    pub version: u64,
+    pub pos: crate::services::lsp::LspPosition,
+    pub direction: SelectionDirection,
+    /// Normalized selection at the time the request was issued.
+    pub base: (Position, Position),
+    /// Cursor at the time the request was issued (used for final collapse).
+    pub cursor: Position,
+}
+
+#[derive(Clone, Debug)]
+pub struct SelectionChainState {
+    pub path_key: PathBuf,
+    pub version: u64,
+    /// Selection ranges ordered from innermost to outermost.
+    pub chain: Vec<crate::services::lsp::LspRange>,
+    /// Index into `chain` for the currently applied selection range.
+    pub index: usize,
+    /// Cursor at the time the chain was requested.
+    pub cursor: Position,
+}
+
 #[derive(Debug, Default)]
 pub struct FindState {
     pub open: bool,
@@ -672,6 +728,9 @@ pub struct Workbench {
     code_lens_requested: Option<(PathBuf, u64)>,
     /// Pending on-type formatting trigger `(path, doc version, typed char)`.
     on_type_pending: Option<(PathBuf, u64, char)>,
+    fold_ranges_requested: Option<(PathBuf, u64)>,
+    pub(super) selection_chain: Option<SelectionChainState>,
+    selection_pending: Option<SelectionPendingState>,
     pub symbols: Vec<crate::services::lsp::SymbolItem>,
     pub references: Vec<crate::services::lsp::LspLocation>,
     pub code_actions: Vec<crate::services::lsp::CodeAction>,
@@ -824,6 +883,9 @@ impl Workbench {
             link_requested: None,
             code_lens_requested: None,
             on_type_pending: None,
+            fold_ranges_requested: None,
+            selection_chain: None,
+            selection_pending: None,
             symbols: Vec::new(),
             references: Vec::new(),
             code_actions: Vec::new(),
@@ -1003,6 +1065,8 @@ impl Workbench {
                     fold_ranges_version: None,
                     folds: HashSet::new(),
                     inlay_hints: Vec::new(),
+                    provider_fold_ranges: Vec::new(),
+                    provider_fold_ranges_version: None,
                     doc_highlights: Vec::new(),
                     doc_links: Vec::new(),
                     code_lenses: Vec::new(),
@@ -1047,6 +1111,8 @@ impl Workbench {
             fold_ranges_version: None,
             folds: HashSet::new(),
             inlay_hints: Vec::new(),
+            provider_fold_ranges: Vec::new(),
+            provider_fold_ranges_version: None,
             doc_highlights: Vec::new(),
             doc_links: Vec::new(),
             code_lenses: Vec::new(),
@@ -1734,6 +1800,8 @@ impl Workbench {
             "editor.toggle_fold" => self.toggle_fold_at_cursor(),
             "editor.fold_all" => self.fold_all(),
             "editor.unfold_all" => self.unfold_all(),
+            "editor.expand_selection_range" => self.expand_selection_range(cx),
+            "editor.shrink_selection_range" => self.shrink_selection_range(cx),
             "editor.add_cursor_above" => self.add_cursor_vertical(-1),
             "editor.add_cursor_below" => self.add_cursor_vertical(1),
             "go.to_line" => self.open_input(InputPurpose::GoToLine, "Go to Line/Column", ""),
@@ -1965,11 +2033,15 @@ impl Workbench {
             if can_reuse {
                 self.docs[idx].fold_ranges_version = Some(version);
             } else {
-                let ranges = if too_large {
+                let mut ranges = if too_large {
                     Vec::new()
                 } else {
                     crate::model::viewmap::detect_folds(&self.docs[idx].doc)
                 };
+                if !too_large && self.docs[idx].provider_fold_ranges_version == Some(version) {
+                    ranges.extend(self.docs[idx].provider_fold_ranges.iter().copied());
+                }
+                let ranges = merge_fold_ranges(ranges);
                 let open = &mut self.docs[idx];
                 open.fold_ranges = ranges;
                 open.fold_ranges_version = Some(version);
@@ -2655,6 +2727,8 @@ impl Workbench {
                             fold_ranges_version: None,
                             folds: HashSet::new(),
                             inlay_hints: Vec::new(),
+                            provider_fold_ranges: Vec::new(),
+                            provider_fold_ranges_version: None,
                             doc_highlights: Vec::new(),
                             doc_links: Vec::new(),
                             code_lenses: Vec::new(),
@@ -2692,6 +2766,8 @@ impl Workbench {
                     fold_ranges_version: None,
                     folds: HashSet::new(),
                     inlay_hints: Vec::new(),
+                    provider_fold_ranges: Vec::new(),
+                    provider_fold_ranges_version: None,
                     doc_highlights: Vec::new(),
                     doc_links: Vec::new(),
                     code_lenses: Vec::new(),

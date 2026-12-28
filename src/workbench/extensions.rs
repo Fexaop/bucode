@@ -129,6 +129,8 @@ impl Workbench {
                 self.docs[idx].fold_ranges.clear();
                 self.docs[idx].folds.clear();
                 self.docs[idx].fold_ranges_version = None;
+                self.docs[idx].provider_fold_ranges.clear();
+                self.docs[idx].provider_fold_ranges_version = None;
                 self.lsp_did_open(idx);
             } else {
                 // Same language id, but an extension may have contributed a

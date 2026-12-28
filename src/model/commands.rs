@@ -236,6 +236,18 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Ctrl+A"),
     },
     Command {
+        id: "editor.expand_selection_range",
+        title: "Expand Selection",
+        group: CommandGroup::Selection,
+        keybinding: Some("Shift+Alt+Right"),
+    },
+    Command {
+        id: "editor.shrink_selection_range",
+        title: "Shrink Selection",
+        group: CommandGroup::Selection,
+        keybinding: Some("Shift+Alt+Left"),
+    },
+    Command {
         id: "view.command_palette",
         title: "Show All Commands",
         group: CommandGroup::View,

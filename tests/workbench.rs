@@ -7002,3 +7002,197 @@ exports.activate = function () {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+#[test]
+fn extension_folding_ranges_merge_with_editor_folds() {
+    let dir = temp_dir("ext-fold");
+    let file = dir.join("sample.txt");
+    std::fs::write(&file, "one\ntwo\nthree\nfour").unwrap();
+    let cfg = temp_config("ext-fold");
+    let ext_dir = cfg.join("extensions").join("fold-ext");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("package.json"),
+        r#"{
+            "name": "fold-ext",
+            "version": "0.1.0",
+            "main": "./index.js",
+            "activationEvents": ["onLanguage:plaintext"]
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("index.js"),
+        r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  vscode.languages.registerFoldingRangeProvider('plaintext', {
+    provideFoldingRanges(document) {
+      if (document.lineAt(0).text.includes('x')) {
+        return [new vscode.FoldingRange(2, 3, vscode.FoldingRangeKind.Region)];
+      }
+      return [new vscode.FoldingRange(1, 2, vscode.FoldingRangeKind.Region)];
+    }
+  });
+};
+"#,
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        assert!(pump_until(cx, w, &h, timeout, |wb| wb.exthost_ready));
+        for _ in 0..3 {
+            cx.draw(w);
+            cx.run_pending();
+        }
+        assert!(
+            pump_until(cx, w, &h, timeout, |wb| {
+                wb.foldable_at_line(1) && !wb.foldable_at_line(0)
+            }),
+            "provider folding range did not arrive; status: {:?}",
+            wb(&h, cx).status_message
+        );
+        cx.draw(w);
+        assert!(
+            cx.element_bounds(w, "fold-toggle-1").is_some(),
+            "provider fold chevron did not render"
+        );
+        h.update(cx, |wb, _, _| wb.toggle_fold_at(1)).unwrap();
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.docs[0].folds.contains(&1));
+            assert_eq!(
+                wb.docs[0].wrap.as_ref().map(|layout| layout.row_count()),
+                Some(3),
+                "folding provider range should hide line 2"
+            );
+        }
+        h.update(cx, |wb, _, _| wb.unfold_all()).unwrap();
+        h.update(cx, |wb, _, _| wb.fold_all()).unwrap();
+        assert!(wb(&h, cx).docs[0].folds.contains(&1));
+
+        // A version-changing edit that preserves fold structure refreshes the
+        // provider ranges instead of reusing the stale ones.
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 0), false);
+        })
+        .unwrap();
+        type_str(cx, w, "x");
+        cx.draw(w);
+        assert!(
+            pump_until(cx, w, &h, timeout, |wb| {
+                wb.foldable_at_line(2) && !wb.foldable_at_line(1)
+            }),
+            "provider folding ranges did not refresh after edit; status: {:?}",
+            wb(&h, cx).status_message
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn extension_selection_range_expands_and_shrinks() {
+    let dir = temp_dir("ext-sel");
+    let file = dir.join("sample.txt");
+    std::fs::write(&file, "hello world\nsecond line\n").unwrap();
+    let cfg = temp_config("ext-sel");
+    let ext_dir = cfg.join("extensions").join("sel-ext");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("package.json"),
+        r#"{
+            "name": "sel-ext",
+            "version": "0.1.0",
+            "main": "./index.js",
+            "activationEvents": ["onLanguage:plaintext"]
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("index.js"),
+        r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  vscode.languages.registerSelectionRangeProvider('plaintext', {
+    provideSelectionRanges(document, positions) {
+      const line = positions[0].line;
+      const inner = new vscode.SelectionRange(new vscode.Range(line, 0, line, 5));
+      const outer = new vscode.SelectionRange(new vscode.Range(0, 0, 1, 3), inner);
+      return [outer];
+    }
+  });
+};
+"#,
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        assert!(pump_until(cx, w, &h, timeout, |wb| wb.exthost_ready));
+        for _ in 0..3 {
+            cx.draw(w);
+            cx.run_pending();
+        }
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 2), false);
+        })
+        .unwrap();
+        cx.draw(w);
+
+        trigger_palette_command(cx, w, "expand selection");
+        assert!(
+            pump_until(cx, w, &h, timeout, |wb| {
+                wb.docs[0].doc.selected_range()
+                    == Some((Position::new(0, 0), Position::new(0, 5)))
+            }),
+            "selection did not expand to the inner range; status: {:?}, selection: {:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).docs[0].doc.selection
+        );
+
+        trigger_palette_command(cx, w, "expand selection");
+        assert_eq!(
+            wb(&h, cx).docs[0].doc.selected_range(),
+            Some((Position::new(0, 0), Position::new(1, 3)))
+        );
+
+        trigger_palette_command(cx, w, "shrink selection");
+        assert_eq!(
+            wb(&h, cx).docs[0].doc.selected_range(),
+            Some((Position::new(0, 0), Position::new(0, 5)))
+        );
+
+        trigger_palette_command(cx, w, "shrink selection");
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.docs[0].doc.selection.is_empty());
+            assert_eq!(wb.docs[0].doc.cursor(), Position::new(0, 2));
+        }
+
+        // Shrinking a manual selection without a cached chain requests the
+        // provider and picks the largest range contained by the selection.
+        h.update(cx, |wb, _, _| {
+            wb.docs[0]
+                .doc
+                .set_selection(Position::new(1, 3), Position::new(0, 0));
+        })
+        .unwrap();
+        cx.draw(w);
+        trigger_palette_command(cx, w, "shrink selection");
+        assert!(
+            pump_until(cx, w, &h, timeout, |wb| {
+                wb.docs[0].doc.selected_range()
+                    == Some((Position::new(0, 0), Position::new(0, 5)))
+            }),
+            "selection did not shrink via a fresh provider chain; status: {:?}, selection: {:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).docs[0].doc.selection
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
