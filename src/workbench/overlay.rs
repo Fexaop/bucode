@@ -233,7 +233,7 @@ impl Workbench {
         }
     }
 
-    pub(crate) fn build_palette_items(&self, mode: PaletteMode, query: &str) -> Vec<PaletteItem> {
+    pub(crate) fn build_palette_items(&mut self, mode: PaletteMode, query: &str) -> Vec<PaletteItem> {
         let mut scored: Vec<(i64, PaletteItem)> = Vec::new();
         let mut palette_matcher = (!query.is_empty()).then(|| FuzzyMatcher::new(query));
         match mode {
@@ -504,7 +504,10 @@ impl Workbench {
             }
             PaletteMode::References => {
                 let root = self.workspace.root.clone();
-                for loc in &self.references {
+                // Score labels first; only materialize and read line previews
+                // for the capped rows that will actually be displayed.
+                let mut matched: Vec<(i64, usize, String, Vec<usize>)> = Vec::new();
+                for (idx, loc) in self.references.iter().enumerate() {
                     let rel = match &root {
                         Some(r) => loc
                             .path
@@ -519,36 +522,43 @@ impl Workbench {
                         line + 1,
                         loc.range.start.character as usize + 1
                     );
-                    let detail = self.line_preview(&loc.path, line);
-                    let payload = PalettePayload::Location {
-                        path: loc.path.clone(),
-                        line,
-                        utf16_col: loc.range.start.character,
-                    };
                     if query.is_empty() {
-                        scored.push((
-                            0,
-                            PaletteItem {
-                                label,
-                                detail,
-                                positions: Vec::new(),
-                                payload,
-                            },
-                        ));
+                        matched.push((0, idx, label, Vec::new()));
                     } else if let Some(m) = palette_matcher
                         .as_mut()
                         .and_then(|matcher| matcher.match_candidate(&label))
                     {
-                        scored.push((
-                            m.score,
-                            PaletteItem {
-                                label,
-                                detail,
-                                positions: m.positions,
-                                payload,
-                            },
-                        ));
+                        matched.push((m.score, idx, label, m.positions));
                     }
+                }
+                if !query.is_empty() {
+                    matched.sort_by(|a, b| b.0.cmp(&a.0));
+                }
+                for (score, ref_idx, label, positions) in
+                    matched.into_iter().take(MAX_FILE_ITEMS)
+                {
+                    let (path, line, utf16_col) = {
+                        let loc = &self.references[ref_idx];
+                        (
+                            loc.path.clone(),
+                            loc.range.start.line as usize,
+                            loc.range.start.character,
+                        )
+                    };
+                    let detail = self.line_preview(&path, line);
+                    scored.push((
+                        score,
+                        PaletteItem {
+                            label,
+                            detail,
+                            positions,
+                            payload: PalettePayload::Location {
+                                path,
+                                line,
+                                utf16_col,
+                            },
+                        },
+                    ));
                 }
             }
             PaletteMode::CodeActions => {
@@ -715,23 +725,71 @@ impl Workbench {
             .collect()
     }
 
-    fn line_preview(&self, path: &std::path::Path, line: usize) -> String {
-        let key = Self::diag_key(path);
+    fn line_preview(&mut self, path: &Path, line: usize) -> String {
         if let Some(open) = self
             .docs
             .iter()
-            .find(|o| o.doc.path.as_ref().is_some_and(|p| Self::diag_key(p) == key))
+            .find(|o| o.doc.path.as_deref() == Some(path))
         {
             if line < open.doc.line_count() {
                 return open.doc.line(line).trim().to_string();
             }
+            return String::new();
         }
-        if let Ok(text) = std::fs::read_to_string(path) {
-            if let Some(l) = text.split('\n').nth(line) {
-                return l.trim().to_string();
+        if let Some(entries) = self.line_preview_cache.get(path) {
+            if let Some((_, preview)) = entries.iter().find(|(l, _)| *l == line) {
+                return preview.clone();
             }
         }
-        String::new()
+        let preview = Self::read_line_preview(path, line);
+        if self.line_preview_cache.len() >= 256 {
+            self.line_preview_cache.clear();
+        }
+        self.line_preview_cache
+            .entry(path.to_path_buf())
+            .or_default()
+            .push((line, preview.clone()));
+        preview
+    }
+
+    /// Read one line with a bounded buffer so a large referenced file or a
+    /// pathological line cannot stall the UI thread or allocate file-sized
+    /// memory during palette filtering.
+    fn read_line_preview(path: &Path, line: usize) -> String {
+        use std::io::BufRead;
+        const MAX_LINE_BYTES: usize = 4096;
+        let Ok(file) = std::fs::File::open(path) else {
+            return String::new();
+        };
+        let mut reader = std::io::BufReader::new(file);
+        let mut current = 0usize;
+        let mut out: Vec<u8> = Vec::new();
+        loop {
+            let buf = match reader.fill_buf() {
+                Ok(buf) if !buf.is_empty() => buf,
+                _ => break,
+            };
+            let newline_pos = memchr::memchr(b'\n', buf);
+            if current == line {
+                let line_end = newline_pos.unwrap_or(buf.len());
+                let room = MAX_LINE_BYTES.saturating_sub(out.len());
+                let copy_end = line_end.min(room);
+                out.extend_from_slice(&buf[..copy_end]);
+                let done = newline_pos.is_some() || out.len() >= MAX_LINE_BYTES;
+                if done {
+                    break;
+                }
+                let chunk = buf.len();
+                reader.consume(chunk);
+            } else if let Some(pos) = newline_pos {
+                reader.consume(pos + 1);
+                current += 1;
+            } else {
+                let chunk = buf.len();
+                reader.consume(chunk);
+            }
+        }
+        String::from_utf8_lossy(&out).trim().to_string()
     }
 
     fn rebuild_palette(&mut self, query: &str) {
@@ -805,7 +863,14 @@ impl Workbench {
                     utf16_col,
                 } => {
                     self.load_file(&path);
-                    if let Some(idx) = self.active {
+                    let target_key = Self::diag_key(&path);
+                    let target_idx = self.active.filter(|&idx| {
+                        self.docs
+                            .get(idx)
+                            .and_then(|open| open.doc.path.as_deref())
+                            .is_some_and(|p| Self::diag_key(p) == target_key)
+                    });
+                    if let Some(idx) = target_idx {
                         let line_count = self.docs[idx].doc.line_count();
                         let line = line.min(line_count.saturating_sub(1));
                         let line_text = self.docs[idx].doc.line(line).into_owned();
@@ -1208,6 +1273,49 @@ impl Workbench {
                     self.close_tab_in_group_now(idx, group);
                 }
             }
+            ConfirmAction::CloseAll => {
+                if save {
+                    let mut failed = false;
+                    let mut untitled_dirty = None;
+                    for idx in 0..self.docs.len() {
+                        if !self.docs[idx].doc.dirty {
+                            continue;
+                        }
+                        if self.docs[idx].doc.path.is_none() {
+                            if untitled_dirty.is_none() {
+                                untitled_dirty = Some(idx);
+                            }
+                            continue;
+                        }
+                        match self.docs[idx].doc.save() {
+                            Ok(()) => {
+                                let name = self.docs[idx].doc.name().to_string();
+                                if let Some(path) = self.docs[idx].doc.path.clone() {
+                                    self.on_saved_path(&path);
+                                    self.lsp_did_save(&path);
+                                    self.exthost_did_save(&path);
+                                }
+                                self.status_message = Some(format!("Saved {name}"));
+                                self.schedule_session_save();
+                            }
+                            Err(e) => {
+                                self.status_message = Some(format!("Save failed: {e}"));
+                                failed = true;
+                            }
+                        }
+                    }
+                    if let Some(idx) = untitled_dirty {
+                        // Untitled buffers need a path before they can be
+                        // saved; keep the others open and prompt for this one.
+                        self.active = Some(idx);
+                        self.save_as_prompt();
+                    } else if !failed {
+                        self.close_all_now();
+                    }
+                } else {
+                    self.close_all_now();
+                }
+            }
             ConfirmAction::DiscardFile {
                 rel_path,
                 untracked,
@@ -1509,7 +1617,7 @@ impl Workbench {
                 .child("Cancel"),
         );
         match state.action {
-            ConfirmAction::CloseTab(..) => {
+            ConfirmAction::CloseTab(..) | ConfirmAction::CloseAll => {
                 buttons = buttons
                     .child(
                         div()
@@ -1602,6 +1710,109 @@ mod tests {
             });
         });
         let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn line_preview_is_bounded_and_cached() {
+        let dir = temp_dir("preview");
+        let file = dir.join("big.txt");
+        let long = "x".repeat(10_000);
+        std::fs::write(&file, format!("first\n{long}\nthird")).unwrap();
+        assert_eq!(Workbench::read_line_preview(&file, 0), "first");
+        assert_eq!(Workbench::read_line_preview(&file, 1).len(), 4096);
+        assert_eq!(Workbench::read_line_preview(&file, 2), "third");
+
+        let mut wb = Workbench::new_with_config(None, Some(dir.join("cfg")));
+        assert_eq!(wb.line_preview(&file, 0), "first");
+        assert_eq!(wb.line_preview(&file, 1).len(), 4096);
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(wb.line_preview(&file, 0), "first");
+        assert_eq!(wb.line_preview(&file, 1).len(), 4096);
+        drop(wb);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn location_activation_does_not_move_unrelated_document_on_open_failure() {
+        let dir = temp_dir("loc-guard");
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "line0\nline1").unwrap();
+        let missing = dir.join("missing.txt");
+        let cfg = dir.join("cfg");
+        Application::headless().run(|cx| {
+            let opts = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: point(px(0.0), px(0.0)),
+                    size: size(px(800.0), px(600.0)),
+                })),
+                ..Default::default()
+            };
+            let h = cx
+                .open_window(opts, |_, cx| {
+                    cx.new(|_| Workbench::new_with_config(None, Some(cfg.clone())))
+                })
+                .unwrap();
+            h.update(cx, |wb, window, cx| {
+                wb.load_file(&file);
+                let before = wb.docs[0].doc.cursor();
+                wb.overlay = Overlay::Palette(PaletteState {
+                    mode: PaletteMode::References,
+                    query: String::new(),
+                    selected: 0,
+                    items: vec![PaletteItem {
+                        label: "missing".to_string(),
+                        detail: String::new(),
+                        positions: Vec::new(),
+                        payload: PalettePayload::Location {
+                            path: missing.clone(),
+                            line: 1,
+                            utf16_col: 2,
+                        },
+                    }],
+                });
+                wb.accept_palette_item(0, window, cx);
+                assert_eq!(wb.active, Some(0));
+                assert_eq!(wb.docs[0].doc.cursor(), before);
+                assert_eq!(wb.docs[0].doc.text(), "line0\nline1");
+            });
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn close_all_confirmation_saves_dirty_document_and_closes() {
+        let dir = temp_dir("close-all-save");
+        let file = dir.join("doc.txt");
+        std::fs::write(&file, "hello").unwrap();
+        let cfg = dir.join("cfg");
+        Application::headless().run(|cx| {
+            let opts = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: point(px(0.0), px(0.0)),
+                    size: size(px(800.0), px(600.0)),
+                })),
+                ..Default::default()
+            };
+            let h = cx
+                .open_window(opts, |_, cx| {
+                    cx.new(|_| Workbench::new_with_config(None, Some(cfg.clone())))
+                })
+                .unwrap();
+            h.update(cx, |wb, window, cx| {
+                wb.load_file(&file);
+                wb.docs[0].doc.insert_text("!");
+                wb.request_close_all();
+                assert!(matches!(
+                    &wb.overlay,
+                    Overlay::Confirm(state) if matches!(state.action, ConfirmAction::CloseAll)
+                ));
+                wb.confirm_choice(true, window, cx);
+                assert!(wb.docs.is_empty());
+                assert!(matches!(wb.overlay, Overlay::None));
+            });
+        });
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "!hello");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

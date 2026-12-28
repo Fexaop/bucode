@@ -1081,6 +1081,7 @@ impl Workbench {
             open.provider_fold_ranges_version = None;
         }
         self.references.clear();
+        self.line_preview_cache.clear();
         self.code_actions.clear();
         self.rename_target = None;
         clear_lsp_thread_state(self.lsp_demand_key());
@@ -3144,10 +3145,12 @@ impl Workbench {
         }
         if locations.is_empty() {
             self.references.clear();
+            self.line_preview_cache.clear();
             self.status_message = Some("No references found".into());
             return;
         }
         self.references = locations;
+        self.line_preview_cache.clear();
         self.open_palette(super::PaletteMode::References);
     }
 

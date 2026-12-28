@@ -1353,6 +1353,7 @@ pub struct SemanticTokenSpan {
 #[derive(Clone, Debug)]
 pub enum ConfirmAction {
     CloseTab(usize, usize),
+    CloseAll,
     DiscardFile { rel_path: String, untracked: bool },
 }
 
@@ -1853,6 +1854,8 @@ pub struct Workbench {
     selection_pending: Option<SelectionPendingState>,
     pub symbols: Vec<crate::services::lsp::SymbolItem>,
     pub references: Vec<crate::services::lsp::LspLocation>,
+    /// Bounded cache of lazily read reference-line previews for the palette.
+    line_preview_cache: HashMap<PathBuf, Vec<(usize, String)>>,
     pub code_actions: Vec<crate::services::lsp::CodeAction>,
     rename_target: Option<(PathBuf, Language, crate::services::lsp::LspPosition)>,
     autosave_scheduler: Option<AutosaveScheduler>,
@@ -1883,6 +1886,9 @@ pub struct Workbench {
     watcher: Option<FileWatcher>,
     watcher_root: Option<PathBuf>,
     watcher_generation: u64,
+    watcher_failures: u32,
+    watcher_retry_root: Option<PathBuf>,
+    watcher_retry_after: Option<Instant>,
 
     pub git_status: GitStatus,
     pub git_branches: Vec<String>,
@@ -2097,6 +2103,7 @@ impl Workbench {
             selection_pending: None,
             symbols: Vec::new(),
             references: Vec::new(),
+            line_preview_cache: HashMap::new(),
             code_actions: Vec::new(),
             rename_target: None,
             autosave_scheduler: None,
@@ -2120,6 +2127,9 @@ impl Workbench {
             watcher: None,
             watcher_root: None,
             watcher_generation: 0,
+            watcher_failures: 0,
+            watcher_retry_root: None,
+            watcher_retry_after: None,
             git_status: GitStatus::default(),
             git_branches: Vec::new(),
             scm_amend: false,
@@ -2966,6 +2976,13 @@ impl Workbench {
                 self.lsp_did_close(&path, lang);
             }
         }
+        if self.split.is_some() {
+            // Split groups index into `docs`; remove the document through the
+            // split-aware path so every group is remapped and empty groups
+            // collapse instead of retaining stale or shifted tab indices.
+            self.remove_doc_everywhere(idx);
+            return;
+        }
         self.forget_deferred_doc(idx);
         self.docs.remove(idx);
         self.active = match self.active {
@@ -3127,6 +3144,48 @@ impl Workbench {
         self.schedule_session_save();
     }
 
+    pub(crate) fn request_close_all(&mut self) {
+        let dirty = self.docs.iter().filter(|open| open.doc.dirty).count();
+        if dirty > 0 {
+            let message = if dirty == 1 {
+                "Do you want to save the changes you made to 1 file?".to_string()
+            } else {
+                format!("Do you want to save the changes you made to {dirty} files?")
+            };
+            self.overlay = Overlay::Confirm(ConfirmState {
+                message,
+                action: ConfirmAction::CloseAll,
+            });
+        } else {
+            self.close_all_now();
+        }
+    }
+
+    pub(crate) fn close_all_now(&mut self) {
+        let open_docs: Vec<(PathBuf, Language)> = self
+            .docs
+            .iter()
+            .filter_map(|o| o.doc.path.clone().map(|p| (p, o.doc.language)))
+            .collect();
+        for (path, lang) in open_docs {
+            self.lsp_did_close(&path, lang);
+        }
+        self.docs.clear();
+        self.deferred_docs.clear();
+        self.active = None;
+        self.split = None;
+        self.editor_tab_menu = None;
+        self.completion = None;
+        self.hover = None;
+        self.signature_help = None;
+        self.signature_help_pending = false;
+        self.references.clear();
+        self.code_actions.clear();
+        self.symbols.clear();
+        self.rename_target = None;
+        self.schedule_session_save();
+    }
+
     fn request_close_tab(&mut self, idx: usize) {
         let group = self
             .split
@@ -3265,26 +3324,7 @@ impl Workbench {
                     self.request_close_tab(idx);
                 }
             }
-            "file.close_all" => {
-                let open_docs: Vec<(PathBuf, Language)> = self
-                    .docs
-                    .iter()
-                    .filter_map(|o| o.doc.path.clone().map(|p| (p, o.doc.language)))
-                    .collect();
-                for (path, lang) in open_docs {
-                    self.lsp_did_close(&path, lang);
-                }
-                self.docs.clear();
-                self.deferred_docs.clear();
-                self.active = None;
-                self.split = None;
-                self.editor_tab_menu = None;
-                self.completion = None;
-                self.hover = None;
-                self.signature_help = None;
-                self.signature_help_pending = false;
-                self.schedule_session_save();
-            }
+            "file.close_all" => self.request_close_all(),
             "edit.undo" => {
                 if let Some(open) = self.active_doc_mut() {
                     open.doc.undo();
@@ -3575,11 +3615,22 @@ impl Workbench {
                     return;
                 }
                 let path = expand_home(&value);
+                // Flush the outgoing workspace's session before changing roots
+                // so its tabs and breakpoints stay associated with it.
+                if self.session_dirty {
+                    self.save_session_now();
+                }
                 self.lsp_shutdown_all();
                 match self.workspace.open(path.clone()) {
                     Ok(()) => {
+                        self.close_all_now();
+                        // `close_all_now` schedules a save; the root already
+                        // changed, so suppress that until the new session is
+                        // restored or its initial save is scheduled below.
+                        self.session_dirty = false;
                         self.sidebar = SidebarView::Explorer;
                         self.sidebar_visible = true;
+                        self.focus = FocusArea::Editor;
                         self.status_message =
                             Some(format!("Opened folder {}", self.workspace.root_name));
                         self.find = FindState::default();
@@ -3589,11 +3640,16 @@ impl Workbench {
                         self.scm_amend = false;
                         self.scm_more_open = false;
                         self.scm_message.clear();
+                        self.active_webview = None;
+                        self.settings_open = false;
                         self.reset_exthost_for_workspace();
                         self.reload_config();
                         self.debug_stop(cx);
+                        let state = load_session(&self.config_dir, self.workspace.root.as_deref());
+                        self.restore_session(state.as_ref());
+                        self.restore_debug_breakpoints_from(state.as_ref());
                         self.refresh_launch_configs();
-                        self.restore_debug_breakpoints();
+                        self.session_dirty = false;
                         self.schedule_session_save();
                     }
                     Err(e) => {
@@ -4608,7 +4664,6 @@ impl Workbench {
             "Run" => SidebarView::Run,
             "Extensions" => SidebarView::Extensions,
             "ExtensionView" => SidebarView::ExtensionView,
-            "Settings" => SidebarView::Settings,
             _ => SidebarView::Explorer,
         }
     }
@@ -4945,7 +5000,14 @@ impl Workbench {
             }
         }
         if let Some(sb) = &state.sidebar {
-            self.sidebar = Self::sidebar_from_name(sb);
+            if sb == "Settings" {
+                // Settings is an editor page now; migrate legacy sessions to
+                // the explorer sidebar and open the page once.
+                self.sidebar = SidebarView::Explorer;
+                self.settings_open = true;
+            } else {
+                self.sidebar = Self::sidebar_from_name(sb);
+            }
         }
         self.sidebar_visible = state.sidebar_visible;
         if let Some(panel) = &state.panel {
@@ -5098,9 +5160,22 @@ impl Workbench {
                 self.watcher_root = None;
                 self.watcher_generation = self.watcher_generation.wrapping_add(1);
             }
+            self.watcher_retry_root = None;
+            self.watcher_retry_after = None;
+            self.watcher_failures = 0;
             return;
         };
         if self.watcher_root.as_deref() == Some(root.as_path()) {
+            return;
+        }
+        if self.watcher_retry_root.as_deref() != Some(root.as_path()) {
+            self.watcher_retry_root = None;
+            self.watcher_retry_after = None;
+            self.watcher_failures = 0;
+        } else if self
+            .watcher_retry_after
+            .is_some_and(|deadline| Instant::now() < deadline)
+        {
             return;
         }
         // Retire any watcher for the previous root and invalidate callbacks
@@ -5138,6 +5213,9 @@ impl Workbench {
                     }
                     match result {
                         Ok(()) => {
+                            wb.watcher_failures = 0;
+                            wb.watcher_retry_root = None;
+                            wb.watcher_retry_after = None;
                             // Catch changes that landed between the startup
                             // snapshot and the watcher becoming ready.
                             let now_mtime = std::fs::metadata(&ready_root)
@@ -5151,6 +5229,8 @@ impl Workbench {
                         }
                         Err(e) => {
                             wb.watcher = None;
+                            wb.watcher_root = None;
+                            wb.schedule_watcher_retry(&ready_root);
                             wb.push_output(format!(
                                 "File watcher failed for {}: {e}",
                                 ready_root.display()
@@ -5165,9 +5245,19 @@ impl Workbench {
             Ok(watcher) => self.watcher = Some(watcher),
             Err(e) => {
                 self.watcher = None;
+                self.watcher_root = None;
+                self.schedule_watcher_retry(&root);
                 self.push_output(format!("File watcher failed for {}: {e}", root.display()));
             }
         }
+    }
+
+    fn schedule_watcher_retry(&mut self, root: &Path) {
+        self.watcher_failures = self.watcher_failures.saturating_add(1);
+        let shift = self.watcher_failures.saturating_sub(1).min(5);
+        let delay = Duration::from_millis(500u64.saturating_mul(1u64 << shift));
+        self.watcher_retry_root = Some(root.to_path_buf());
+        self.watcher_retry_after = Some(Instant::now() + delay);
     }
 
     fn on_watch_event(
@@ -5278,11 +5368,9 @@ impl Workbench {
             return;
         }
         self.session_dirty = false;
-        let Some(root) = self.workspace.root.clone() else {
-            return;
-        };
-        let state = self.build_session_state(Some(&root));
-        let path = session_path(&self.config_dir, Some(&root));
+        let root = self.workspace.root.clone();
+        let state = self.build_session_state(root.as_deref());
+        let path = session_path(&self.config_dir, root.as_deref());
         // Encode JSON on the writer thread after the debounce window; the UI
         // thread only snapshots the session state.
         self.session_saver
@@ -5702,6 +5790,184 @@ mod tests {
         assert_eq!(split.heights, vec![0.5, 0.5, 0.5]);
         assert_eq!(split.layout.group_edges(1), (false, true));
         assert_eq!(split.layout.group_edges(2), (true, true));
+    }
+
+    #[test]
+    fn no_workspace_session_is_persisted() {
+        let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!(
+            "bucode-wb-nows-{}-{id}",
+            std::process::id()
+        ));
+        let cfg = base.join("cfg");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&cfg).unwrap();
+
+        let mut wb = Workbench::new_with_config(None, Some(cfg.clone()));
+        assert!(wb.workspace.root.is_none());
+        wb.new_untitled();
+        wb.docs[0].doc.insert_text("scratch");
+        wb.flush_session_if_dirty();
+        wb.session_saver.flush_pending();
+
+        let loaded = load_session(&cfg, None).expect("no-workspace session");
+        assert_eq!(loaded.files.len(), 1);
+        assert_eq!(loaded.files[0].untitled.as_deref(), Some("Untitled-1"));
+        assert_eq!(loaded.files[0].text.as_deref(), Some("scratch"));
+
+        drop(wb);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn close_tab_now_remaps_split_groups_and_clears_empty_split() {
+        let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let cfg = std::env::temp_dir().join(format!(
+            "bucode-wb-close-split-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&cfg);
+        let mut wb = Workbench::new_with_config(None, Some(cfg.clone()));
+        for _ in 0..3 {
+            wb.new_untitled();
+        }
+        let mut split = EditorSplit::single(vec![0, 1, 2], Some(0));
+        split.split_group(0, Some(1), SplitOrientation::Horizontal);
+        wb.split = Some(split);
+        wb.active = Some(0);
+
+        wb.close_tab_now(0);
+        assert_eq!(wb.docs.len(), 2);
+        let split = wb.split.as_ref().expect("split remains with two groups");
+        for group in &split.groups {
+            for &tab in &group.tabs {
+                assert!(tab < wb.docs.len(), "stale tab index {tab}");
+            }
+            if let Some(active) = group.active {
+                assert!(active < wb.docs.len(), "stale active index {active}");
+            }
+        }
+
+        // Closing the remaining documents through the same path must drop the
+        // split instead of leaving dangling indices.
+        wb.close_tab_now(1);
+        wb.close_tab_now(0);
+        assert!(wb.docs.is_empty());
+        assert!(wb.split.is_none());
+        assert_eq!(wb.active, None);
+        drop(wb);
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn restore_legacy_settings_sidebar_migrates_to_editor_page() {
+        let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let cfg = std::env::temp_dir().join(format!(
+            "bucode-wb-settings-sidebar-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&cfg);
+        let mut wb = Workbench::new_with_config(None, Some(cfg.clone()));
+        let state = SessionState {
+            sidebar: Some("Settings".to_string()),
+            ..Default::default()
+        };
+        wb.restore_session(Some(&state));
+        assert_eq!(wb.sidebar, SidebarView::Explorer);
+        assert!(wb.settings_open);
+        drop(wb);
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn close_all_prompts_for_dirty_buffers() {
+        let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let cfg = std::env::temp_dir().join(format!(
+            "bucode-wb-close-all-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&cfg);
+        let mut wb = Workbench::new_with_config(None, Some(cfg.clone()));
+        wb.new_untitled();
+        wb.docs[0].doc.insert_text("unsaved");
+        wb.request_close_all();
+        assert!(matches!(
+            &wb.overlay,
+            Overlay::Confirm(state) if matches!(state.action, ConfirmAction::CloseAll)
+        ));
+        assert_eq!(wb.docs.len(), 1);
+        wb.close_all_now();
+        assert!(wb.docs.is_empty());
+        assert_eq!(wb.active, None);
+        drop(wb);
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn open_folder_flushes_old_session_and_restores_new_one() {
+        let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!(
+            "bucode-wb-openfolder-{}-{id}",
+            std::process::id()
+        ));
+        let root_a = base.join("a");
+        let root_b = base.join("b");
+        let cfg = base.join("cfg");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&root_a).unwrap();
+        std::fs::create_dir_all(&root_b).unwrap();
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(root_a.join("a.txt"), "A").unwrap();
+        std::fs::write(root_b.join("b.txt"), "B").unwrap();
+        let canonical_a = root_a.canonicalize().unwrap();
+        let canonical_b = root_b.canonicalize().unwrap();
+        let b_state = SessionState {
+            files: vec![session_file("b.txt")],
+            active: Some(0),
+            ..Default::default()
+        };
+        let b_path = session_path(&cfg, Some(&canonical_b));
+        std::fs::create_dir_all(b_path.parent().unwrap()).unwrap();
+        std::fs::write(&b_path, encode_session(&b_state).unwrap()).unwrap();
+
+        Application::headless().run(|cx| {
+            let opts = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: point(px(0.0), px(0.0)),
+                    size: size(px(800.0), px(600.0)),
+                })),
+                ..Default::default()
+            };
+            let cfg = cfg.clone();
+            let root_a = canonical_a.clone();
+            let h = cx
+                .open_window(opts, |_, cx| {
+                    cx.new(move |_| Workbench::new_with_config(Some(&root_a), Some(cfg)))
+                })
+                .unwrap();
+            h.update(cx, |wb, window, cx| {
+                wb.load_file(&canonical_a.join("a.txt"));
+                assert_eq!(wb.docs.len(), 1);
+                wb.open_input(
+                    InputPurpose::OpenFolder,
+                    "Open Folder",
+                    &root_b.to_string_lossy(),
+                );
+                wb.submit_input(window, cx);
+                assert_eq!(wb.workspace.root.as_deref(), Some(canonical_b.as_path()));
+                assert_eq!(wb.docs.len(), 1);
+                assert_eq!(
+                    wb.docs[0].doc.path.as_deref(),
+                    Some(canonical_b.join("b.txt").as_path())
+                );
+                assert_eq!(wb.docs[0].doc.text(), "B");
+            });
+        });
+
+        let old = load_session(&cfg, Some(&canonical_a)).expect("old session saved");
+        assert_eq!(old.files.len(), 1);
+        assert_eq!(old.files[0].path.as_deref(), Some("a.txt"));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

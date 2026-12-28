@@ -539,8 +539,7 @@ impl Workbench {
     }
 
     /// Legacy sidebar hook (Settings now opens as an editor page).
-    pub(super) fn render_settings_body(&mut self, cx: &mut Context<Self>) -> Div {
-        self.open_settings_view(cx);
+    pub(super) fn render_settings_body(&mut self, _cx: &mut Context<Self>) -> Div {
         div()
             .class("sidebar-empty")
             .child("Settings opened in the editor.")
