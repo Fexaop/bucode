@@ -3716,7 +3716,10 @@ impl Workbench {
             .path
             .as_deref()
             .is_some_and(|p| Self::same_path(p, &state.path));
-        if !path_ok {
+        if !path_ok || self.docs[active].doc.version != state.version {
+            // The document changed after the completion list was computed
+            // (reload, format, workspace edit); applying its range would edit
+            // the wrong text.
             self.completion = None;
             return;
         }
