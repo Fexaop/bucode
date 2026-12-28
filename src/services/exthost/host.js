@@ -3151,7 +3151,74 @@ try {
 // Discovery and activation
 // ---------------------------------------------------------------------------
 
-function readManifest(extensionDir) {
+// Standard VS Code extension folders are named
+// `<publisher>.<name>-<semver>[-<targetPlatform>]`. Recognizing the shape lets
+// discovery skip obsolete versions before reading/parsing their manifests.
+const EXTENSION_FOLDER_RE =
+  /^(.+)-(\d+\.\d+\.\d+(?:-(?!(?:linux|alpine|darwin|win32|web|freebsd|openbsd|sunos)(?:-[A-Za-z0-9]+)*$)[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?)(?:-((?:linux|alpine|darwin|win32|web|freebsd|openbsd|sunos)(?:-[A-Za-z0-9]+)*))?$/;
+
+function parseExtensionFolderName(name) {
+  const match = EXTENSION_FOLDER_RE.exec(name);
+  if (!match) return null;
+  return { folderId: match[1], version: match[2] };
+}
+
+function parseVersionForCompare(version) {
+  const text = String(version === undefined || version === null ? '' : version).trim();
+  let core = text;
+  const plus = core.indexOf('+');
+  if (plus >= 0) core = core.slice(0, plus);
+  const dash = core.indexOf('-');
+  const prerelease = dash >= 0 ? core.slice(dash + 1) : '';
+  if (dash >= 0) core = core.slice(0, dash);
+  const numbers = core.split('.');
+  let major = 0;
+  let minor = 0;
+  let patch = 0;
+  if (numbers.length > 0) major = parseInt(numbers[0], 10) || 0;
+  if (numbers.length > 1) minor = parseInt(numbers[1], 10) || 0;
+  if (numbers.length > 2) patch = parseInt(numbers[2], 10) || 0;
+  return { major, minor, patch, prerelease: prerelease ? prerelease.split('.') : null };
+}
+
+function compareVersions(a, b) {
+  const left = parseVersionForCompare(a);
+  const right = parseVersionForCompare(b);
+  if (left.major !== right.major) return left.major < right.major ? -1 : 1;
+  if (left.minor !== right.minor) return left.minor < right.minor ? -1 : 1;
+  if (left.patch !== right.patch) return left.patch < right.patch ? -1 : 1;
+  if (!left.prerelease && !right.prerelease) return 0;
+  if (!left.prerelease) return 1;
+  if (!right.prerelease) return -1;
+  const length = Math.max(left.prerelease.length, right.prerelease.length);
+  for (let i = 0; i < length; i++) {
+    const l = left.prerelease[i];
+    const r = right.prerelease[i];
+    if (l === undefined) return -1;
+    if (r === undefined) return 1;
+    if (l === r) continue;
+    const ln = /^\d+$/.test(l);
+    const rn = /^\d+$/.test(r);
+    if (ln && rn) {
+      const lv = parseInt(l, 10);
+      const rv = parseInt(r, 10);
+      if (lv !== rv) return lv < rv ? -1 : 1;
+      continue;
+    }
+    if (ln !== rn) return ln ? -1 : 1;
+    return l < r ? -1 : 1;
+  }
+  return 0;
+}
+
+function manifestIdentity(manifest, fallbackName) {
+  const name =
+    typeof manifest.name === 'string' && manifest.name ? manifest.name : fallbackName;
+  const publisher = typeof manifest.publisher === 'string' ? manifest.publisher : '';
+  return { name, publisher, id: publisher ? `${publisher}.${name}` : name };
+}
+
+function readManifestFile(extensionDir) {
   const packagePath = nodePath.join(extensionDir, 'package.json');
   let raw;
   try {
@@ -3168,59 +3235,96 @@ function readManifest(extensionDir) {
     return null;
   }
   if (!manifest || typeof manifest !== 'object') return null;
+  return { manifest, raw };
+}
+
+function localizeManifest(manifest, extensionDir, raw) {
+  // Nearly all manifests have no `%key%` placeholders. Avoid probing/reading
+  // package.nls.json unless the raw JSON can contain one.
+  if (
+    !raw ||
+    !(raw.includes('"%') || raw.includes('\\u0025'))
+  ) {
+    return;
+  }
   // VS Code packages localize labels through package.nls.json (`%key%`).
   try {
     const nlsPath = nodePath.join(extensionDir, 'package.nls.json');
-    if (fs.existsSync(nlsPath)) {
-      const nlsRaw = fs.readFileSync(nlsPath, 'utf8').replace(/^\uFEFF/, '');
-      const nls = JSON.parse(nlsRaw);
-      if (nls && typeof nls === 'object') {
-        const localize = (value) => {
-          if (typeof value !== 'string') return value;
-          const match = /^%(.+)%$/.exec(value);
-          return match && typeof nls[match[1]] === 'string' ? nls[match[1]] : value;
-        };
-        if (manifest.contributes) {
-          for (const list of ['commands', 'themes', 'iconThemes']) {
-            if (Array.isArray(manifest.contributes[list])) {
-              for (const item of manifest.contributes[list]) {
-                if (item && typeof item.label === 'string') item.label = localize(item.label);
-                if (item && typeof item.title === 'string') item.title = localize(item.title);
-                if (item && typeof item.category === 'string') item.category = localize(item.category);
-              }
+    const nlsRaw = fs.readFileSync(nlsPath, 'utf8').replace(/^\uFEFF/, '');
+    const nls = JSON.parse(nlsRaw);
+    if (nls && typeof nls === 'object') {
+      const localize = (value) => {
+        if (typeof value !== 'string') return value;
+        const match = /^%(.+)%$/.exec(value);
+        return match && typeof nls[match[1]] === 'string' ? nls[match[1]] : value;
+      };
+      if (manifest.contributes) {
+        for (const list of ['commands', 'themes', 'iconThemes']) {
+          if (Array.isArray(manifest.contributes[list])) {
+            for (const item of manifest.contributes[list]) {
+              if (item && typeof item.label === 'string') item.label = localize(item.label);
+              if (item && typeof item.title === 'string') item.title = localize(item.title);
+              if (item && typeof item.category === 'string') item.category = localize(item.category);
             }
-          }
-          const localizeConfigurationPart = (part) => {
-            if (!part || typeof part !== 'object') return;
-            if (typeof part.title === 'string') part.title = localize(part.title);
-            if (!part.properties || typeof part.properties !== 'object') return;
-            for (const schema of Object.values(part.properties)) {
-              if (!schema || typeof schema !== 'object') continue;
-              for (const field of ['description', 'markdownDescription', 'deprecationMessage']) {
-                if (typeof schema[field] === 'string') schema[field] = localize(schema[field]);
-              }
-              for (const field of ['enumDescriptions', 'markdownEnumDescriptions']) {
-                if (Array.isArray(schema[field])) {
-                  schema[field] = schema[field].map((entry) => localize(entry));
-                }
-              }
-            }
-          };
-          const rawConfiguration = manifest.contributes.configuration;
-          if (Array.isArray(rawConfiguration)) {
-            for (const part of rawConfiguration) localizeConfigurationPart(part);
-          } else {
-            localizeConfigurationPart(rawConfiguration);
           }
         }
-        if (typeof manifest.displayName === 'string') manifest.displayName = localize(manifest.displayName);
-        if (typeof manifest.description === 'string') manifest.description = localize(manifest.description);
+        const localizeConfigurationPart = (part) => {
+          if (!part || typeof part !== 'object') return;
+          if (typeof part.title === 'string') part.title = localize(part.title);
+          if (!part.properties || typeof part.properties !== 'object') return;
+          for (const schema of Object.values(part.properties)) {
+            if (!schema || typeof schema !== 'object') continue;
+            for (const field of ['description', 'markdownDescription', 'deprecationMessage']) {
+              if (typeof schema[field] === 'string') schema[field] = localize(schema[field]);
+            }
+            for (const field of ['enumDescriptions', 'markdownEnumDescriptions']) {
+              if (Array.isArray(schema[field])) {
+                schema[field] = schema[field].map((entry) => localize(entry));
+              }
+            }
+          }
+        };
+        const rawConfiguration = manifest.contributes.configuration;
+        if (Array.isArray(rawConfiguration)) {
+          for (const part of rawConfiguration) localizeConfigurationPart(part);
+        } else {
+          localizeConfigurationPart(rawConfiguration);
+        }
       }
+      if (typeof manifest.displayName === 'string') manifest.displayName = localize(manifest.displayName);
+      if (typeof manifest.description === 'string') manifest.description = localize(manifest.description);
     }
   } catch (_err) {
     // Localization is best-effort; raw labels still work.
   }
-  return manifest;
+}
+
+function resolveExtensionGroup(group) {
+  let fallback = null;
+  while (group.next < group.tryOrder.length) {
+    const candidate = group.tryOrder[group.next++];
+    const parsed = readManifestFile(candidate.extensionDir);
+    if (!parsed) continue;
+    const identity = manifestIdentity(parsed.manifest, candidate.entryName);
+    const record = {
+      ...candidate,
+      manifest: parsed.manifest,
+      raw: parsed.raw,
+      name: identity.name,
+      publisher: identity.publisher,
+      id: identity.id,
+      version:
+        typeof parsed.manifest.version === 'string' ? parsed.manifest.version : '0.0.0',
+    };
+    if (!fallback) fallback = record;
+    if (
+      identity.id.toLowerCase() === group.folderId.toLowerCase() &&
+      parsed.manifest.version === candidate.version
+    ) {
+      return record;
+    }
+  }
+  return fallback;
 }
 
 function deleteSettingKey(settings, key) {
@@ -3318,9 +3422,10 @@ function recordConfigurationContributions(manifest, extensionId) {
 
 function discoverExtensions() {
   const seenDirs = new Set();
-  const seenIds = new Set();
   const matcherRegistry = new Map();
   const patternRegistry = new Map();
+  const selectedById = new Map();
+  let orderCounter = 0;
   for (const dir of state.extensionsDirs) {
     if (!dir) continue;
     let resolvedDir;
@@ -3337,9 +3442,16 @@ function discoverExtensions() {
     } catch (_err) {
       continue; // Optional extensions directory that does not exist yet.
     }
-    entries.sort((a, b) => String(a.name).localeCompare(String(b.name)));
+    entries.sort((a, b) => {
+      const left = String(a.name);
+      const right = String(b.name);
+      return left < right ? -1 : left > right ? 1 : 0;
+    });
+    const standardGroups = new Map();
+    const candidates = [];
     for (const entry of entries) {
-      const extensionDir = nodePath.join(resolvedDir, entry.name);
+      const entryName = String(entry.name);
+      const extensionDir = nodePath.join(resolvedDir, entryName);
       let isDir = entry.isDirectory();
       if (!isDir && entry.isSymbolicLink()) {
         try {
@@ -3349,13 +3461,77 @@ function discoverExtensions() {
         }
       }
       if (!isDir) continue;
-      const manifest = readManifest(extensionDir);
-      if (!manifest) continue;
-      const name = typeof manifest.name === 'string' && manifest.name ? manifest.name : entry.name;
-      const publisher = typeof manifest.publisher === 'string' ? manifest.publisher : '';
-      const id = publisher ? `${publisher}.${name}` : name;
-      if (seenIds.has(id)) continue;
-      seenIds.add(id);
+      const order = orderCounter++;
+      const folder = parseExtensionFolderName(entryName);
+      if (folder) {
+        const key = folder.folderId.toLowerCase();
+        let group = standardGroups.get(key);
+        if (!group) {
+          group = { folderId: folder.folderId, candidates: [] };
+          standardGroups.set(key, group);
+        }
+        const candidate = { entryName, extensionDir, version: folder.version, order };
+        group.candidates.push(candidate);
+        candidates.push({ standard: true, candidate, group });
+      } else {
+        candidates.push({
+          standard: false,
+          candidate: { entryName, extensionDir, order },
+          group: null,
+        });
+      }
+    }
+    for (const group of standardGroups.values()) {
+      let winner = group.candidates[0];
+      for (let i = 1; i < group.candidates.length; i++) {
+        const candidate = group.candidates[i];
+        if (compareVersions(candidate.version, winner.version) > 0) winner = candidate;
+      }
+      const rest = group.candidates.filter((candidate) => candidate !== winner);
+      rest.sort((a, b) => compareVersions(b.version, a.version) || a.order - b.order);
+      group.winner = winner;
+      group.tryOrder = [winner, ...rest];
+      group.next = 0;
+    }
+    for (const item of candidates) {
+      let record;
+      if (item.standard) {
+        if (item.candidate !== item.group.winner) continue;
+        record = resolveExtensionGroup(item.group);
+        if (!record) continue;
+      } else {
+        const parsed = readManifestFile(item.candidate.extensionDir);
+        if (!parsed) continue;
+        const identity = manifestIdentity(parsed.manifest, item.candidate.entryName);
+        record = {
+          ...item.candidate,
+          manifest: parsed.manifest,
+          raw: parsed.raw,
+          name: identity.name,
+          publisher: identity.publisher,
+          id: identity.id,
+          version:
+            typeof parsed.manifest.version === 'string'
+              ? parsed.manifest.version
+              : '0.0.0',
+        };
+      }
+      const existing = selectedById.get(record.id);
+      if (!existing || compareVersions(record.version, existing.version) > 0) {
+        selectedById.set(record.id, record);
+      }
+    }
+  }
+  {
+    const selected = Array.from(selectedById.values()).sort((a, b) => a.order - b.order);
+    for (const record of selected) {
+      const manifest = record.manifest;
+      const extensionDir = record.extensionDir;
+      const name = record.name;
+      const publisher = record.publisher;
+      const id = record.id;
+      localizeManifest(manifest, extensionDir, record.raw);
+      record.raw = null;
       const version = typeof manifest.version === 'string' ? manifest.version : '0.0.0';
       const displayName =
         typeof manifest.displayName === 'string' && manifest.displayName
