@@ -10,29 +10,32 @@ use crate::model::settings::{
 
 use super::{FocusArea, InputPurpose, Overlay, PaletteMode, SettingsScope, Workbench};
 
-fn contains_ignore_ascii_case(haystack: &str, needle_lower: &str) -> bool {
+fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
     if needle_lower.is_empty() {
         return true;
     }
-    let hay = haystack.as_bytes();
-    let needle = needle_lower.as_bytes();
-    if needle.len() > hay.len() {
-        return false;
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let hay = haystack.as_bytes();
+        let needle = needle_lower.as_bytes();
+        if needle.len() > hay.len() {
+            return false;
+        }
+        return hay.windows(needle.len()).any(|window| {
+            window
+                .iter()
+                .zip(needle)
+                .all(|(byte, expected)| byte.to_ascii_lowercase() == *expected)
+        });
     }
-    hay.windows(needle.len()).any(|window| {
-        window
-            .iter()
-            .zip(needle)
-            .all(|(byte, expected)| byte.to_ascii_lowercase() == *expected)
-    })
+    haystack.to_lowercase().contains(needle_lower)
 }
 
 /// `query` must already be trimmed and lowercased once per frame.
 fn setting_matches(query: &str, label: &str, desc: &str, key: &str) -> bool {
     query.is_empty()
-        || contains_ignore_ascii_case(label, query)
-        || contains_ignore_ascii_case(desc, query)
-        || contains_ignore_ascii_case(key, query)
+        || contains_ignore_case(label, query)
+        || contains_ignore_case(desc, query)
+        || contains_ignore_case(key, query)
 }
 
 impl Workbench {
@@ -631,5 +634,9 @@ mod tests {
             "Controls how the editor wraps long lines.",
             "editor.wordWrap"
         ));
+        let unicode = "Über".trim().to_lowercase();
+        assert!(setting_matches(&unicode, "ÜBERSICHT", "", ""));
+        assert!(setting_matches(&unicode, "über", "", ""));
+        assert!(!setting_matches(&unicode, "other", "", ""));
     }
 }
