@@ -87,25 +87,47 @@ impl ActiveSnippet {
         }
     }
 
+    /// Effective document span of a stop. A collapsed point stop represents
+    /// the current text of its value immediately before the point, so deleting
+    /// or editing inside a value that has been typed into a point stop still
+    /// finds the stop.
+    pub fn stop_span(&self, ordinal: usize) -> Option<(usize, usize)> {
+        let stop = self.stops.get(ordinal)?;
+        if stop.start == stop.end {
+            let value_chars = self
+                .values
+                .get(&stop.index)
+                .map(|value| value.chars().count())
+                .unwrap_or(0);
+            Some((stop.end.saturating_sub(value_chars), stop.end))
+        } else {
+            Some((stop.start, stop.end))
+        }
+    }
+
     /// The tab-stop edit target containing `[start, end)`. Prefers the
     /// currently selected occurrence, then any other occurrence.
     pub fn edit_target(&self, start: usize, end: usize) -> Option<(usize, usize)> {
-        let contains = |stop: &SnippetStop| -> bool {
-            if stop.start == stop.end {
-                start == stop.start && end == stop.end
+        let contains = |ordinal: usize| -> bool {
+            if let Some((s, e)) = self.stop_span(ordinal) {
+                if s == e {
+                    start == s && end == e
+                } else {
+                    start >= s && end <= e
+                }
             } else {
-                start >= stop.start && end <= stop.end
+                false
             }
         };
         if let Some(stop) = self.stops.get(self.current) {
-            if contains(stop) {
+            if contains(self.current) {
                 return Some((self.current, stop.index));
             }
         }
         self.stops
             .iter()
             .enumerate()
-            .find(|(_, stop)| contains(stop))
+            .find(|(ordinal, _)| contains(*ordinal))
             .map(|(ordinal, stop)| (ordinal, stop.index))
     }
 }
@@ -123,7 +145,7 @@ pub fn parse_snippet(input: &str, file_path: Option<&Path>) -> Snippet {
         first_values: HashMap::new(),
         file_path,
     };
-    parser.parse_until(false);
+    parser.parse_until(false, 0);
     if !parser.seen.contains(&0) {
         let end = parser.char_count;
         parser.record_point_stop(0);
@@ -150,6 +172,11 @@ pub fn parse_snippet(input: &str, file_path: Option<&Path>) -> Snippet {
         values: parser.first_values,
     }
 }
+
+/// Nesting limit for placeholders inside placeholders. Very deep (or
+/// malicious) snippets are expanded iteratively as literal text past this
+/// point instead of overflowing the parser's stack.
+const MAX_SNIPPET_DEPTH: usize = 64;
 
 struct Parser<'a> {
     chars: Vec<char>,
@@ -227,7 +254,11 @@ impl Parser<'_> {
         }
     }
 
-    fn parse_until(&mut self, stop_at_brace: bool) {
+    fn parse_until(&mut self, stop_at_brace: bool, depth: usize) {
+        if depth >= MAX_SNIPPET_DEPTH {
+            self.consume_deep_literal(stop_at_brace);
+            return;
+        }
         while let Some(ch) = self.peek() {
             if stop_at_brace && ch == '}' {
                 self.pos += 1;
@@ -242,17 +273,52 @@ impl Parser<'_> {
                         self.push_char('\\');
                     }
                 }
-                '$' => self.parse_dollar(),
+                '$' => self.parse_dollar(depth),
                 _ => self.push_char(ch),
             }
         }
     }
 
-    fn parse_dollar(&mut self) {
+    /// Past `MAX_SNIPPET_DEPTH`, copy the remaining placeholder content
+    /// literally (respecting nested braces so the enclosing stop closes at
+    /// the right `}`) without recursing.
+    fn consume_deep_literal(&mut self, stop_at_brace: bool) {
+        if !stop_at_brace {
+            while let Some(ch) = self.bump() {
+                self.push_char(ch);
+            }
+            return;
+        }
+        let mut braces = 1usize;
+        while let Some(ch) = self.bump() {
+            match ch {
+                '\\' => {
+                    self.push_char(ch);
+                    if let Some(next) = self.bump() {
+                        self.push_char(next);
+                    }
+                }
+                '{' => {
+                    braces += 1;
+                    self.push_char(ch);
+                }
+                '}' => {
+                    braces -= 1;
+                    if braces == 0 {
+                        return;
+                    }
+                    self.push_char(ch);
+                }
+                _ => self.push_char(ch),
+            }
+        }
+    }
+
+    fn parse_dollar(&mut self, depth: usize) {
         match self.peek() {
             Some('{') => {
                 self.pos += 1;
-                self.parse_braced();
+                self.parse_braced(depth);
             }
             Some(ch) if ch.is_ascii_digit() => {
                 let index = self.parse_number();
@@ -293,13 +359,13 @@ impl Parser<'_> {
         name
     }
 
-    fn parse_braced(&mut self) {
+    fn parse_braced(&mut self, depth: usize) {
         if self.peek().is_some_and(|ch| ch.is_ascii_digit()) {
             let index = self.parse_number();
             match self.peek() {
                 Some(':') => {
                     self.pos += 1;
-                    self.parse_placeholder(index);
+                    self.parse_placeholder(index, depth);
                 }
                 Some('|') => {
                     self.pos += 1;
@@ -355,7 +421,7 @@ impl Parser<'_> {
                 self.pos += 1;
                 let value = variable_value(&raw_name, self.file_path);
                 if value.is_empty() {
-                    self.parse_until(true);
+                    self.parse_until(true, depth + 1);
                 } else {
                     self.skip_braced_content();
                     self.push_str(&value);
@@ -371,7 +437,7 @@ impl Parser<'_> {
         }
     }
 
-    fn parse_placeholder(&mut self, index: usize) {
+    fn parse_placeholder(&mut self, index: usize, depth: usize) {
         if let Some(value) = self.first_values.get(&index).cloned() {
             self.skip_braced_content();
             let start = self.char_count;
@@ -380,7 +446,7 @@ impl Parser<'_> {
             return;
         }
         let start = self.char_count;
-        self.parse_until(true);
+        self.parse_until(true, depth + 1);
         let end = self.char_count;
         self.seen.insert(index);
         self.first_values.insert(index, self.output_slice(start, end));
@@ -525,12 +591,29 @@ impl Parser<'_> {
     }
 }
 
+/// Current UTC year from the system clock (civil-from-days conversion).
+fn current_year() -> i64 {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let z = secs.div_euclid(86_400) + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    if m <= 2 { y + 1 } else { y }
+}
+
 fn variable_value(name: &str, file_path: Option<&Path>) -> String {
+    if name == "CURRENT_YEAR" {
+        return current_year().to_string();
+    }
     let Some(path) = file_path else {
-        return match name {
-            "CURRENT_YEAR" => "2026".to_string(),
-            _ => String::new(),
-        };
+        return String::new();
     };
     match name {
         "TM_FILENAME" => path
@@ -546,7 +629,6 @@ fn variable_value(name: &str, file_path: Option<&Path>) -> String {
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default(),
         "TM_FILEPATH" => path.to_string_lossy().into_owned(),
-        "CURRENT_YEAR" => "2026".to_string(),
         _ => String::new(),
     }
 }
@@ -831,6 +913,24 @@ mod tests {
         assert_eq!(indexes, vec![1, 1, 0]);
         assert_eq!((snippet.stops[0].start, snippet.stops[0].end), (0, 4));
         assert_eq!((snippet.stops[1].start, snippet.stops[1].end), (7, 11));
+    }
+
+    #[test]
+    fn current_year_comes_from_clock_and_deep_nesting_is_bounded() {
+        let snippet = parse_snippet("${CURRENT_YEAR}", None);
+        assert_eq!(snippet.text, current_year().to_string());
+        assert!(snippet.text.len() == 4);
+
+        let mut deep = String::new();
+        for _ in 0..300 {
+            deep.push_str("${1:");
+        }
+        deep.push('x');
+        for _ in 0..300 {
+            deep.push('}');
+        }
+        let parsed = parse_snippet(&deep, None);
+        assert!(parsed.text.contains('x'));
     }
 
     #[test]
