@@ -4,7 +4,8 @@
 //! Minimal VS Code-compatible extension host backed by a Bun subprocess.
 //!
 //! `ExtensionHost::start` extracts the embedded host (`host.js`) and
-//! `vscode` shim (`vscode-shim.js` plus a tiny `node_modules/vscode` package)
+//! `vscode` shim (`vscode-shim.js`, its lazily loaded feature modules, plus a
+//! tiny `node_modules/vscode` package)
 //! into a content-addressed cache directory, spawns `bun <host.js>` and speaks
 //! newline-delimited JSON over its stdin/stdout:
 //!
@@ -49,6 +50,8 @@ use serde_json::{Value, json};
 
 const HOST_JS: &str = include_str!("exthost/host.js");
 const SHIM_JS: &str = include_str!("exthost/vscode-shim.js");
+const SHIM_DEBUG_JS: &str = include_str!("exthost/vscode-shim-debug.js");
+const SHIM_LM_JS: &str = include_str!("exthost/vscode-shim-lm.js");
 const SHIM_PACKAGE_JSON: &str =
     "{\n  \"name\": \"vscode\",\n  \"version\": \"0.0.0\",\n  \"main\": \"index.js\"\n}\n";
 const SHIM_INDEX_JS: &str = "module.exports = require('../../vscode-shim.js');\n";
@@ -2399,6 +2402,8 @@ fn scripts_hash() -> String {
     fnv1a64(&mut hash, b"bucode-exthost-v1");
     fnv1a64(&mut hash, HOST_JS.as_bytes());
     fnv1a64(&mut hash, SHIM_JS.as_bytes());
+    fnv1a64(&mut hash, SHIM_DEBUG_JS.as_bytes());
+    fnv1a64(&mut hash, SHIM_LM_JS.as_bytes());
     fnv1a64(&mut hash, SHIM_PACKAGE_JSON.as_bytes());
     fnv1a64(&mut hash, SHIM_INDEX_JS.as_bytes());
     format!("{hash:016x}")
@@ -2622,6 +2627,8 @@ fn extract_scripts(cache_override: Option<&Path>) -> Result<ExtractedScripts, St
     ensure_private_dir(&shim_pkg)?;
     write_if_changed(&dir.join("host.js"), HOST_JS)?;
     write_if_changed(&dir.join("vscode-shim.js"), SHIM_JS)?;
+    write_if_changed(&dir.join("vscode-shim-debug.js"), SHIM_DEBUG_JS)?;
+    write_if_changed(&dir.join("vscode-shim-lm.js"), SHIM_LM_JS)?;
     write_if_changed(&shim_pkg.join("package.json"), SHIM_PACKAGE_JSON)?;
     write_if_changed(&shim_pkg.join("index.js"), SHIM_INDEX_JS)?;
     Ok(ExtractedScripts {
