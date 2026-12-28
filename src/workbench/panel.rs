@@ -906,12 +906,17 @@ impl Workbench {
             },
         });
         if self.task_terminals.len() > 8 {
-            if let Some(index) = self
+            // Prefer evicting an exited terminal, but always enforce the hard
+            // cap even when every background task is still running so PTYs and
+            // reader threads cannot grow without bound.
+            let index = self
                 .task_terminals
                 .iter()
                 .position(|terminal| terminal.closed)
-            {
-                self.task_terminals.remove(index);
+                .unwrap_or(0);
+            let mut removed = self.task_terminals.remove(index);
+            if let Some(session) = removed.view.session.take() {
+                session.kill();
             }
         }
         self.panel_visible = true;
