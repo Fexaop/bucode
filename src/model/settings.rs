@@ -141,6 +141,9 @@ pub struct Settings {
     pub breadcrumbs: bool,
     /// `workbench.statusBar.visible`: show the bottom status bar.
     pub status_bar_visible: bool,
+    /// `workbench.activityBar.visible` (or `workbench.activityBar.location`
+    /// not equal to `"hidden"`): show the left activity bar.
+    pub activity_bar_visible: bool,
     /// `files.autoSave`: "off" | "afterDelay" | "onFocusChange".
     pub auto_save: String,
     /// `files.autoSaveDelay` in milliseconds.
@@ -181,6 +184,7 @@ impl Default for Settings {
             line_numbers: true,
             breadcrumbs: true,
             status_bar_visible: true,
+            activity_bar_visible: true,
             auto_save: "off".to_string(),
             auto_save_delay_ms: 1000,
             format_on_save: false,
@@ -420,6 +424,20 @@ impl Settings {
                 s.status_bar_visible = b;
             }
         }
+        // VS Code migrated from the legacy boolean to
+        // `workbench.activityBar.location`, but still lets the old boolean win
+        // when both are present.
+        if let Some(val) =
+            Self::lookup(v, &["workbench.activityBar.visible", "activityBar.visible"])
+        {
+            if let Some(b) = val.as_bool() {
+                s.activity_bar_visible = b;
+            }
+        } else if let Some(val) = Self::lookup(v, &["workbench.activityBar.location"]) {
+            if let Some(location) = val.as_str() {
+                s.activity_bar_visible = !location.trim().eq_ignore_ascii_case("hidden");
+            }
+        }
         if let Some(val) = Self::lookup(v, &["files.autoSave", "autoSave", "auto_save"]) {
             if let Some(t) = val.as_str() {
                 s.auto_save = t.to_string();
@@ -515,6 +533,7 @@ fn normalize_alias_keys(value: &mut Value) {
         &["editor.minimap.enabled", "minimap"],
         &["editor.lineNumbers", "lineNumbers", "line_numbers"],
         &["breadcrumbs.enabled", "breadcrumbs"],
+        &["workbench.activityBar.visible", "activityBar.visible"],
         &["files.autoSave", "autoSave", "auto_save"],
         &["files.autoSaveDelay", "autoSaveDelay"],
         &["editor.formatOnSave", "formatOnSave"],
@@ -885,6 +904,42 @@ mod tests {
         assert!(s.word_wrap);
         assert!(s.line_numbers);
         assert_eq!(s.auto_save_delay_ms, 100);
+    }
+
+    #[test]
+    fn activity_bar_visibility_reads_legacy_boolean_and_location() {
+        let mut warnings = Vec::new();
+        let s = Settings::from_value(
+            &serde_json::json!({ "workbench.activityBar.location": "hidden" }),
+            &mut warnings,
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(!s.activity_bar_visible);
+
+        let s = Settings::from_value(
+            &serde_json::json!({ "workbench.activityBar.location": "top" }),
+            &mut warnings,
+        );
+        assert!(s.activity_bar_visible);
+
+        // The legacy boolean overrides location when both are set, matching
+        // VS Code's migration behavior.
+        let s = Settings::from_value(
+            &serde_json::json!({
+                "workbench.activityBar.location": "hidden",
+                "workbench.activityBar.visible": true
+            }),
+            &mut warnings,
+        );
+        assert!(s.activity_bar_visible);
+        let s = Settings::from_value(
+            &serde_json::json!({
+                "workbench.activityBar.location": "top",
+                "workbench.activityBar.visible": false
+            }),
+            &mut warnings,
+        );
+        assert!(!s.activity_bar_visible);
     }
 
     #[test]

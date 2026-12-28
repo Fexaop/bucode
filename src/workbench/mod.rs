@@ -4519,6 +4519,12 @@ impl Workbench {
                     self.clamp_scroll();
                 }
             }
+            "workbench.action.toggleActivityBarVisibility" => {
+                let next = !self.settings.activity_bar_visible;
+                if self.persist_user_setting("workbench.activityBar.visible", Value::Bool(next)) {
+                    self.settings.activity_bar_visible = next;
+                }
+            }
             "workbench.action.toggleStatusbarVisibility" => {
                 let next = !self.settings.status_bar_visible;
                 if self.persist_user_setting("workbench.statusBar.visible", Value::Bool(next)) {
@@ -5012,6 +5018,14 @@ impl Workbench {
     fn status_bar_height(&self) -> f32 {
         if self.settings.status_bar_visible {
             STATUS_H
+        } else {
+            0.0
+        }
+    }
+
+    fn activity_bar_width(&self) -> f32 {
+        if self.settings.activity_bar_visible {
+            ACTIVITY_W
         } else {
             0.0
         }
@@ -6804,7 +6818,7 @@ impl Workbench {
         match self.resize_drag {
             Some(ResizeDrag::Sidebar) => {
                 let max = (self.geom.win_w * 0.55).max(260.0);
-                self.sidebar_w = (x - ACTIVITY_W).clamp(160.0, max);
+                self.sidebar_w = (x - self.activity_bar_width()).clamp(160.0, max);
                 self.schedule_session_save();
             }
             Some(ResizeDrag::EditorSplit { node_id, boundary }) => {
@@ -6909,7 +6923,7 @@ impl Render for Workbench {
         self.autosave_after_render(cx);
         let sidebar_w = if self.sidebar_visible { self.sidebar_w } else { 0.0 };
         let resizer_w = if self.sidebar_visible { 4.0 } else { 0.0 };
-        let vp_x = ACTIVITY_W + sidebar_w + resizer_w;
+        let vp_x = self.activity_bar_width() + sidebar_w + resizer_w;
         let breadcrumb_h = if self.settings.breadcrumbs {
             BREADCRUMB_H
         } else {
@@ -6971,7 +6985,10 @@ impl Render for Workbench {
         };
         self.refresh_active_wrap();
 
-        let mut main = div().class("main").child(self.render_activity(cx));
+        let mut main = div().class("main");
+        if self.settings.activity_bar_visible {
+            main = main.child(self.render_activity(cx));
+        }
         if self.sidebar_visible {
             main = main
                 .child(self.render_sidebar(cx))

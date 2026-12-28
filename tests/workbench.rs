@@ -10170,6 +10170,58 @@ fn toggle_minimap_persists_and_rerenders() {
 }
 
 #[test]
+fn toggle_activity_bar_visibility_persists_and_resizes_viewport() {
+    let dir = temp_dir("toggle-activitybar");
+    std::fs::write(dir.join("a.txt"), "alpha\nbeta\n").unwrap();
+    let cfg = temp_config("toggle-activitybar");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&dir), &cfg);
+        let w = h.id;
+        assert!(wb(&h, cx).settings.activity_bar_visible);
+        assert!(cx.element_bounds(w, "activity-Explorer").is_some());
+        let vp_x_shown = wb(&h, cx).geom.vp_x;
+
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("workbench.action.toggleActivityBarVisibility", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(!wb.settings.activity_bar_visible);
+            assert!(wb.status_message.is_none(), "{:?}", wb.status_message);
+            assert!(
+                (wb.geom.vp_x - (vp_x_shown - 48.0)).abs() < 0.01,
+                "viewport should reclaim activity bar width: {} vs {}",
+                wb.geom.vp_x,
+                vp_x_shown
+            );
+        }
+        assert!(cx.element_bounds(w, "activity-Explorer").is_none());
+        assert!(cx.element_bounds(w, "sidebar-resizer").is_some());
+        let disk = std::fs::read_to_string(cfg.join("User/settings.json")).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&disk).unwrap();
+        assert_eq!(json["workbench.activityBar.visible"], false);
+
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("workbench.action.toggleActivityBarVisibility", window, cx);
+        });
+        cx.draw(w);
+        assert!(wb(&h, cx).settings.activity_bar_visible);
+        assert!(cx.element_bounds(w, "activity-Explorer").is_some());
+        assert!((wb(&h, cx).geom.vp_x - vp_x_shown).abs() < 0.01);
+
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("workbench.action.toggleActivityBarVisibility", window, cx);
+        });
+        let h2 = open_with_config(cx, Some(&dir), &cfg);
+        let w2 = h2.id;
+        assert!(!wb(&h2, cx).settings.activity_bar_visible);
+        assert!(cx.element_bounds(w2, "activity-Explorer").is_none());
+        assert!(cx.element_bounds(w2, "sidebar-resizer").is_some());
+    });
+}
+
+#[test]
 fn toggle_status_bar_visibility_persists_and_resizes_viewport() {
     let dir = temp_dir("toggle-statusbar");
     let file = dir.join("a.txt");

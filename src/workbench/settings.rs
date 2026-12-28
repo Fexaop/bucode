@@ -292,6 +292,23 @@ impl Workbench {
         }
         if setting_matches(
             &query,
+            "Activity Bar Visibility",
+            "Controls whether the activity bar is visible.",
+            "workbench.activityBar.visible",
+        ) {
+            rows.push(self.bool_setting_row(
+                scope,
+                "settings-row-activity-bar",
+                "Activity Bar Visibility",
+                "Controls whether the activity bar is visible.",
+                "workbench.activityBar.visible",
+                s.activity_bar_visible,
+                false,
+                cx,
+            ));
+        }
+        if setting_matches(
+            &query,
             "Status Bar Visibility",
             "Controls whether the status bar is visible.",
             "workbench.statusBar.visible",
@@ -621,6 +638,7 @@ impl Workbench {
                     "editor.minimap.enabled" => this.settings.minimap,
                     "editor.lineNumbers" => this.settings.line_numbers,
                     "breadcrumbs.enabled" => this.settings.breadcrumbs,
+                    "workbench.activityBar.visible" => this.settings.activity_bar_visible,
                     "workbench.statusBar.visible" => this.settings.status_bar_visible,
                     "editor.formatOnSave" => this.settings.format_on_save,
                     "files.trimTrailingWhitespace" => this.settings.trim_trailing_whitespace,
