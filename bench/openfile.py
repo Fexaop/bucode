@@ -7,7 +7,7 @@ Launches each editor directly on a synthetic Rust file (500 lines, ~1 MiB or
 Zed runs clean because it has no VS Code extension API). Measures launch to
 first window, CPU-settled ready, extension first answer, CPU at ready, process
 tree memory, and quit time. Raw rows and per-scenario medians are written to
-TSV; metadata goes to `<out>.meta.json`.
+TSV; metadata goes to the sibling `.meta.json`.
 """
 import argparse
 import json
@@ -265,6 +265,7 @@ def main():
             data_dirs[app.name] = harness.prepare_data_dir(
                 app, os.path.join(scratch, app.name), settings=harness.SETTINGS)
         rng = random.Random(args.seed)
+        load_before_run = harness.load1()
         for scenario in scenarios:
             log(f'=== {scenario} ({sample_info[scenario]["lines"]} lines, '
                 f'{sample_info[scenario]["bytes"]} bytes) ===')
@@ -316,17 +317,22 @@ def main():
             'display': f'Xvfb {display} 1600x1000x24' if xvfb else f'existing {display}',
             'runs': args.runs,
             'warmup': args.warmup,
+            'seed': args.seed,
+            'max_load': args.max_load,
+            'load_wait': args.load_wait,
             'scenarios': {name: sample_info[name] for name in scenarios},
             'settings': harness.SETTINGS,
             'configuration': 'matched: no bundled extensions, same test extension for bucode/rscode/VS Code; '
                              'Zed has no VS Code extension API so it runs clean without the fixture',
-            'load_before_run': harness.load1(),
-            'apps': {app.name: {'version': app.version, 'binary': app.binary, 'flags': app.flags}
-                     for app in apps},
+            'load_before_run': load_before_run,
+            'apps': harness.build_app_meta(apps),
             'python': platform.python_version(),
         }
-        with open(out.replace('.tsv', '.meta.json'), 'w') as file:
+        meta_out = harness.meta_path(out)
+        tmp_meta = meta_out + '.tmp'
+        with open(tmp_meta, 'w') as file:
             json.dump(meta, file, indent=2)
+        os.replace(tmp_meta, meta_out)
         log(f'wrote {out}')
     finally:
         if xvfb is not None:

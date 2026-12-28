@@ -91,6 +91,19 @@ def meta_path(out):
     return os.path.splitext(out)[0] + '.meta.json'
 
 
+def build_app_meta(apps):
+    """Metadata identifying every editor binary used by a benchmark run."""
+    return {
+        app.name: {
+            'version': app.version,
+            'binary': app.binary,
+            'flags': app.flags,
+            'sha256': file_sha256(app.binary),
+        }
+        for app in apps
+    }
+
+
 def read_text(path):
     try:
         with open(path) as file:
@@ -831,9 +844,7 @@ def main():
             'fixture': os.path.relpath(FIXTURE, REPO),
             'configuration': 'matched: no bundled extensions, same test extension in bucode/rscode/VS Code; '
                              'Zed has no VS Code extension API so it runs clean without the fixture',
-            'apps': {app.name: {'version': app.version, 'binary': app.binary, 'flags': app.flags,
-                                'sha256': file_sha256(app.binary)}
-                     for app in apps},
+            'apps': build_app_meta(apps),
             'python': platform.python_version(),
         }
         cpuinfo = read_text('/proc/cpuinfo')

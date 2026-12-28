@@ -238,6 +238,7 @@ def main():
             data_dirs[app.name] = harness.prepare_data_dir(
                 app, os.path.join(scratch, app.name), settings=SETTINGS)
         rng = random.Random(args.seed)
+        load_before_run = harness.load1()
         total = args.warmup + args.runs
         for index in range(total):
             warmup = index < args.warmup
@@ -282,16 +283,23 @@ def main():
             'display': f'Xvfb {display} 1600x1000x24' if xvfb else f'existing {display}',
             'runs': args.runs,
             'warmup': args.warmup,
+            'seed': args.seed,
+            'max_load': args.max_load,
+            'load_wait': args.load_wait,
             'scrolls_per_run': args.scrolls,
             'scenario': 'rust-500-lines',
             'settings': SETTINGS,
-            'load_before_run': harness.load1(),
-            'apps': {app.name: {'version': app.version, 'binary': app.binary, 'flags': app.flags}
-                     for app in apps},
+            'configuration': 'matched: no bundled extensions, same test extension, sample file opened; '
+                             'Zed has no VS Code extension API so it runs clean without the fixture',
+            'load_before_run': load_before_run,
+            'apps': harness.build_app_meta(apps),
             'python': platform.python_version(),
         }
-        with open(out.replace('.tsv', '.meta.json'), 'w') as file:
+        meta_out = harness.meta_path(out)
+        tmp_meta = meta_out + '.tmp'
+        with open(tmp_meta, 'w') as file:
             json.dump(meta, file, indent=2)
+        os.replace(tmp_meta, meta_out)
         log(f'wrote {out}')
     finally:
         if xvfb is not None:
