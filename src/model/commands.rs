@@ -98,6 +98,12 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Ctrl+\\"),
     },
     Command {
+        id: "view.split_editor_down",
+        title: "Split Editor Down",
+        group: CommandGroup::View,
+        keybinding: Some("Ctrl+K Ctrl+\\"),
+    },
+    Command {
         id: "view.close_editor_group",
         title: "Close Editor Group",
         group: CommandGroup::View,
@@ -152,10 +158,22 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Ctrl+K Ctrl+I"),
     },
     Command {
+        id: "editor.signature_help",
+        title: "Trigger Parameter Hints",
+        group: CommandGroup::Edit,
+        keybinding: Some("Ctrl+Shift+Space"),
+    },
+    Command {
         id: "editor.format",
         title: "Format Document",
         group: CommandGroup::Edit,
         keybinding: Some("Shift+Alt+F"),
+    },
+    Command {
+        id: "editor.format_selection",
+        title: "Format Selection",
+        group: CommandGroup::Edit,
+        keybinding: Some("Ctrl+K Ctrl+F"),
     },
     Command {
         id: "editor.rename",
@@ -334,6 +352,12 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "debug.create_launch",
         title: "Create launch.json",
+        group: CommandGroup::Run,
+        keybinding: None,
+    },
+    Command {
+        id: "debug.add_inline_breakpoint",
+        title: "Add Inline Breakpoint",
         group: CommandGroup::Run,
         keybinding: None,
     },

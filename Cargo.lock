@@ -172,6 +172,7 @@ name = "bucode"
 version = "0.2.1"
 dependencies = [
  "blenderui",
+ "fancy-regex",
  "memchr",
  "notify",
  "plist",

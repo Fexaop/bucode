@@ -387,7 +387,9 @@ impl Workbench {
                     this.overlay = Overlay::Input(super::InputState {
                         title: "Create Branch".to_string(),
                         value: String::new(),
+                        placeholder: "Type a branch name and press Enter".to_string(),
                         purpose: super::InputPurpose::NewBranch,
+                        password: false,
                     });
                     this.focus = FocusArea::Input;
                     cx.notify();

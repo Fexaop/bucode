@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use super::rope::Rope;
+use super::snippet::{ActiveSnippet, apply_snippet_transform, parse_snippet};
 use super::syntax::{Language, SyntaxHighlighter, Token};
 
 pub const TAB_WIDTH: usize = 4;
@@ -144,6 +145,8 @@ pub struct TextDocument {
     saved_revision: u64,
     next_revision: u64,
     changes: Vec<DocumentChange>,
+    /// Active snippet tab stops, if a snippet is currently being edited.
+    snippet: Option<ActiveSnippet>,
 }
 
 fn normalize_newlines_cow(text: &str) -> Cow<'_, str> {
@@ -310,6 +313,7 @@ impl TextDocument {
             saved_revision: 0,
             next_revision: 1,
             changes: Vec::new(),
+            snippet: None,
         }
     }
 
@@ -345,6 +349,7 @@ impl TextDocument {
         self.undo.clear();
         self.redo.clear();
         self.changes.clear();
+        self.snippet = None;
         self.version = self.version.wrapping_add(1);
         self.syntax
             .set_language(self.language, self.rope.line_count());
@@ -1021,6 +1026,37 @@ impl TextDocument {
             )
         };
         let (start, end) = design;
+        let edit_start_offset = self.offset_of(start);
+        let edit_end_offset = self.offset_of(end);
+        let inserted_chars = text.chars().count();
+        let snippet_target = self.snippet.as_ref().and_then(|session| {
+            let (ordinal, index) = session.edit_target(edit_start_offset, edit_end_offset)?;
+            if index == 0 {
+                return None;
+            }
+            let stop = session.stops.get(ordinal)?;
+            let old_value = session.values.get(&index).cloned().unwrap_or_default();
+            let new_value = if stop.start == stop.end {
+                if edit_start_offset == stop.start && edit_end_offset == stop.end {
+                    format!("{old_value}{text}")
+                } else {
+                    old_value.clone()
+                }
+            } else if edit_start_offset == stop.start && edit_end_offset == stop.end {
+                text.to_string()
+            } else if edit_start_offset >= stop.start && edit_end_offset <= stop.end {
+                let old_chars: Vec<char> = old_value.chars().collect();
+                let rel_start = (edit_start_offset - stop.start).min(old_chars.len());
+                let rel_end = (edit_end_offset - stop.start).min(old_chars.len());
+                let mut value: String = old_chars.iter().take(rel_start).collect();
+                value.push_str(text);
+                value.extend(old_chars.iter().skip(rel_end));
+                value
+            } else {
+                old_value.clone()
+            };
+            Some((ordinal, index, new_value))
+        });
         let before = self.selection;
         let old_text = self.replace_span_valid(start, end, text);
         let before_rev = self.revision;
@@ -1088,6 +1124,81 @@ impl TextDocument {
             self.clamp_pos(selection_after.anchor),
             self.clamp_pos(selection_after.cursor),
         );
+        if let Some(snippet) = self.snippet.as_mut() {
+            snippet.after_edit(edit_start_offset, edit_end_offset, inserted_chars);
+            if let Some((ordinal, index, new_value)) = &snippet_target {
+                snippet.values.insert(*index, new_value.clone());
+                snippet.current = *ordinal;
+            }
+        }
+        if let Some((edited_ordinal, index, new_value)) = snippet_target {
+            let jobs: Vec<(usize, usize, String, Option<usize>)> = self
+                .snippet
+                .as_ref()
+                .map(|session| {
+                    let mut jobs: Vec<(usize, usize, String, Option<usize>)> = session
+                        .stops
+                        .iter()
+                        .enumerate()
+                        .filter(|(ordinal, stop)| {
+                            *ordinal != edited_ordinal && stop.index == index
+                        })
+                        .map(|(_, stop)| (stop.start, stop.end, text.to_string(), None))
+                        .collect();
+                    for (mirror_index, mirror) in session.mirrors.iter().enumerate() {
+                        if mirror.index == index {
+                            let transformed = apply_snippet_transform(
+                                &new_value,
+                                &mirror.regex,
+                                &mirror.format,
+                                &mirror.options,
+                            );
+                            jobs.push((
+                                mirror.start,
+                                mirror.end,
+                                transformed,
+                                Some(mirror_index),
+                            ));
+                        }
+                    }
+                    jobs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+                    jobs
+                })
+                .unwrap_or_default();
+            let mut anchor_offset = self.offset_of(self.selection.anchor);
+            let mut cursor_offset = self.offset_of(self.selection.cursor);
+            for (old_start, old_end, replacement, _) in &jobs {
+                let delta = replacement.chars().count() as isize
+                    - (old_end.saturating_sub(*old_start)) as isize;
+                if *old_end <= anchor_offset && delta != 0 {
+                    anchor_offset = (anchor_offset as isize + delta).max(0) as usize;
+                }
+                if *old_end <= cursor_offset && delta != 0 {
+                    cursor_offset = (cursor_offset as isize + delta).max(0) as usize;
+                }
+            }
+            for (old_start, old_end, replacement, mirror_index) in jobs {
+                let start_pos = self.position_of_offset(old_start);
+                let end_pos = self.position_of_offset(old_end);
+                self.replace_span(start_pos, end_pos, &replacement);
+                let inserted = replacement.chars().count();
+                if let Some(session) = self.snippet.as_mut() {
+                    session.after_edit(old_start, old_end, inserted);
+                    if let Some(mirror_index) = mirror_index {
+                        if let Some(mirror) = session.mirrors.get_mut(mirror_index) {
+                            mirror.start = old_start;
+                            mirror.end = old_start + inserted;
+                        }
+                    }
+                }
+            }
+            if !self.snippet.as_ref().is_some_and(|s| s.stops.is_empty()) {
+                let anchor = self.position_of_offset(anchor_offset);
+                let cursor = self.position_of_offset(cursor_offset);
+                self.selection = Selection::between(anchor, cursor);
+            }
+            self.refresh_dirty();
+        }
         self.goal_col = None;
     }
 
@@ -1130,6 +1241,148 @@ impl TextDocument {
         let start = self.clamp_pos(start);
         let after = Self::end_of_text(start, &text);
         self.commit(start, end, &text, Selection::new(after), Coalesce::None);
+    }
+
+    /// Expand a VS Code snippet at the cursor/selection, insert its text as a
+    /// single edit, and activate its tab stops. Returns false only when the
+    /// snippet has no valid stops to install.
+    pub fn insert_snippet(&mut self, snippet_text: &str, file_path: Option<&Path>) -> bool {
+        let snippet = parse_snippet(snippet_text, file_path);
+        self.snippet = None;
+        let (start, end) = match self.selected_range() {
+            Some(range) => range,
+            None => {
+                let cursor = self.cursor();
+                (cursor, cursor)
+            }
+        };
+        let base = self.offset_of(start);
+        if snippet.text.is_empty() {
+            self.set_cursor(start, false);
+        } else {
+            self.apply_edit(start, end, &snippet.text);
+        }
+        let mut stops = snippet.stops;
+        let mut mirrors = snippet.mirrors;
+        let char_len = self.char_len();
+        for stop in &mut stops {
+            stop.start = base.saturating_add(stop.start).min(char_len);
+            stop.end = base.saturating_add(stop.end).min(char_len);
+        }
+        for mirror in &mut mirrors {
+            mirror.start = base.saturating_add(mirror.start).min(char_len);
+            mirror.end = base.saturating_add(mirror.end).min(char_len);
+        }
+        if stops.is_empty() {
+            self.snippet = None;
+            return false;
+        }
+        // Only an implicit/explicit final $0 means there is nothing to fill
+        // in: place the cursor there and leave snippet mode inactive.
+        if stops[0].index == 0 {
+            let pos = self.position_of_offset(stops[0].start);
+            self.set_cursor(pos, false);
+            self.snippet = None;
+            return true;
+        }
+        self.snippet = Some(ActiveSnippet {
+            stops,
+            current: 0,
+            mirrors,
+            values: snippet.values,
+        });
+        self.select_snippet_stop(0);
+        true
+    }
+
+    pub fn snippet_active(&self) -> bool {
+        self.snippet.is_some()
+    }
+
+    /// Cancel snippet mode without reverting already inserted text.
+    pub fn cancel_snippet(&mut self) -> bool {
+        if self.snippet.take().is_none() {
+            return false;
+        }
+        let cursor = self.cursor();
+        self.set_cursor(cursor, false);
+        true
+    }
+
+    fn select_snippet_stop(&mut self, index: usize) {
+        let Some(stop) = self
+            .snippet
+            .as_ref()
+            .and_then(|snippet| snippet.stops.get(index))
+            .cloned()
+        else {
+            return;
+        };
+        let start = self.position_of_offset(stop.start);
+        let end = self.position_of_offset(stop.end);
+        if start == end {
+            self.set_cursor(start, false);
+        } else {
+            self.set_selection(start, end);
+        }
+    }
+
+    /// Navigate to the next/previous snippet tab stop. Tab on the final stop
+    /// exits snippet mode; Shift+Tab on the first stop is consumed without
+    /// indenting the document.
+    pub fn snippet_tab(&mut self, forward: bool) -> bool {
+        let Some(session) = self.snippet.as_ref() else {
+            return false;
+        };
+        let Some(current_stop) = session.stops.get(session.current) else {
+            return false;
+        };
+        let current_index = current_stop.index;
+        let target = if forward {
+            session
+                .stops
+                .iter()
+                .enumerate()
+                .skip(session.current + 1)
+                .find(|(_, stop)| stop.index != current_index)
+                .map(|(index, _)| index)
+        } else {
+            let first_current = session
+                .stops
+                .iter()
+                .position(|stop| stop.index == current_index)
+                .unwrap_or(session.current);
+            session.stops[..first_current]
+                .iter()
+                .rev()
+                .map(|stop| stop.index)
+                .find(|index| *index != current_index)
+                .and_then(|previous_index| {
+                    session
+                        .stops
+                        .iter()
+                        .position(|stop| stop.index == previous_index)
+                })
+        };
+        let Some(target) = target else {
+            if forward {
+                self.cancel_snippet();
+            }
+            return true;
+        };
+        if let Some(stop) = session.stops.get(target).cloned() {
+            if stop.index == 0 {
+                self.snippet = None;
+                let pos = self.position_of_offset(stop.start);
+                self.set_cursor(pos, false);
+                return true;
+            }
+        }
+        if let Some(session) = self.snippet.as_mut() {
+            session.current = target;
+        }
+        self.select_snippet_stop(target);
+        true
     }
 
     fn matching_close(ch: char) -> Option<char> {
@@ -1553,6 +1806,7 @@ impl TextDocument {
         let Some(entry) = self.undo.pop() else {
             return false;
         };
+        self.snippet = None;
         let end_new = Self::end_of_text(entry.start, &entry.new_text);
         self.replace_span(entry.start, end_new, &entry.old_text);
         self.selection = Selection::between(
@@ -1574,6 +1828,7 @@ impl TextDocument {
         let Some(entry) = self.redo.pop() else {
             return false;
         };
+        self.snippet = None;
         let end_old = Self::end_of_text(entry.start, &entry.old_text);
         self.replace_span(entry.start, end_old, &entry.new_text);
         self.selection = Selection::between(
@@ -1718,6 +1973,85 @@ mod tests {
         d.insert_newline();
         assert_eq!(d.text(), "let\n x = 1;");
         assert_eq!(d.cursor(), Position::new(1, 0));
+    }
+
+    #[test]
+    fn insert_snippet_placeholders_tab_stops_and_cancel() {
+        let mut d = doc("");
+        assert!(d.insert_snippet("${1:name}(${2:arg})", None));
+        assert_eq!(d.text(), "name(arg)");
+        assert!(d.snippet_active());
+        assert_eq!(d.selected_text(), "name");
+        // Typing replaces the selected placeholder, then inserts inside the
+        // now-point stop without reopening the placeholder.
+        d.type_char('f');
+        d.type_char('n');
+        assert_eq!(d.text(), "fn(arg)");
+        assert!(d.snippet_tab(true));
+        assert_eq!(d.selected_text(), "arg");
+        d.type_char('x');
+        assert_eq!(d.text(), "fn(x)");
+        assert!(d.snippet_tab(true));
+        assert_eq!(d.cursor(), Position::new(0, 5));
+        assert!(!d.snippet_active());
+        assert!(!d.snippet_tab(true));
+
+        // Escape/cancel leaves inserted text intact but ends snippet mode.
+        assert!(d.insert_snippet("[$1-$2]", None));
+        assert_eq!(d.text(), "fn(x)[-]");
+        assert!(d.snippet_active());
+        assert!(d.cancel_snippet());
+        assert!(!d.snippet_active());
+        assert!(!d.snippet_tab(true));
+        assert_eq!(d.text(), "fn(x)[-]");
+
+        // Shift+Tab navigates back to the previous active tab stop.
+        let mut back = doc("");
+        assert!(back.insert_snippet("$1-$2", None));
+        back.type_char('a');
+        assert!(back.snippet_tab(true));
+        back.type_char('b');
+        assert!(back.snippet_tab(false));
+        assert!(back.snippet_active());
+        assert_eq!(back.cursor(), Position::new(0, 1));
+        assert_eq!(back.text(), "a-b");
+    }
+
+    #[test]
+    fn insert_snippet_mirrors_repeated_stops_and_updates_transforms() {
+        let mut d = doc("");
+        assert!(d.insert_snippet("${1:name} = $1;", None));
+        assert_eq!(d.text(), "name = name;");
+        d.type_char('f');
+        assert_eq!(d.text(), "f = f;");
+        d.type_char('n');
+        assert_eq!(d.text(), "fn = fn;");
+        assert_eq!(d.selected_text(), "");
+        assert!(d.snippet_tab(true));
+        assert!(!d.snippet_active());
+        assert_eq!(d.text(), "fn = fn;");
+
+        let mut t = doc("");
+        assert!(t.insert_snippet("${1:foo} ${1/(.*)/${1:/upcase}/}", None));
+        assert_eq!(t.text(), "foo FOO");
+        t.type_char('b');
+        assert_eq!(t.text(), "b B");
+        t.type_char('a');
+        assert_eq!(t.text(), "ba BA");
+        assert!(t.snippet_tab(true));
+        assert_eq!(t.text(), "ba BA");
+        assert!(!t.snippet_active());
+
+        let mut n = doc("");
+        assert!(n.insert_snippet("${1:${2:name}}(${3:arg})", None));
+        assert_eq!(n.text(), "name(arg)");
+        assert_eq!(n.selected_text(), "name");
+        assert!(n.snippet_tab(true));
+        assert_eq!(n.selected_text(), "name");
+        assert!(n.snippet_tab(true));
+        assert_eq!(n.selected_text(), "arg");
+        n.type_char('x');
+        assert_eq!(n.text(), "name(x)");
     }
 
     #[test]

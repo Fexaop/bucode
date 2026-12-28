@@ -24,7 +24,10 @@ pub type TerminalCallback = Arc<dyn Fn(TerminalEvent) + Send + Sync>;
 pub struct TerminalSpec {
     pub command: Vec<String>,
     pub cwd: Option<PathBuf>,
+    /// Variables to set in the child environment.
     pub env: Vec<(String, String)>,
+    /// Inherited variables to remove from the child environment.
+    pub env_remove: Vec<String>,
     pub rows: u16,
     pub cols: u16,
 }
@@ -55,6 +58,7 @@ impl TerminalSpec {
             command,
             cwd,
             env: Vec::new(),
+            env_remove: Vec::new(),
             rows,
             cols,
         }
@@ -174,6 +178,9 @@ impl TerminalSession {
         }
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
+        for key in &spec.env_remove {
+            cmd.env_remove(key);
+        }
         for (k, v) in &spec.env {
             cmd.env(k, v);
         }
@@ -298,6 +305,7 @@ mod tests {
             ],
             cwd: None,
             env: Vec::new(),
+            env_remove: Vec::new(),
             rows: 10,
             cols: 40,
         };
@@ -337,6 +345,7 @@ mod tests {
             ],
             cwd: None,
             env: Vec::new(),
+            env_remove: Vec::new(),
             rows: 10,
             cols: 40,
         };

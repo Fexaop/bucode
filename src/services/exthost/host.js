@@ -80,6 +80,8 @@ const state = {
   configMeta: {}, // full setting key -> contributed schema/metadata
   languageConfigDefaults: {}, // languageId -> { full key -> default }
   contextKeys: {}, // dynamically set context keys (setContext command)
+  problemMatchers: new Map(),
+  problemPatterns: new Map(),
   disabledExtensions: new Set(),
   documents: new Map(), // key -> { path, languageId, version, text }
   activeKey: null,
@@ -90,6 +92,7 @@ const state = {
   pendingSettingUpdates: new Map(), // requestId -> { resolve, timer, previousSettings }
   pendingDebug: new Map(), // requestId -> { kind, resolve, reject, timer }
   pendingUi: new Map(), // requestId -> { resolve }
+  pendingTasks: new Map(), // requestId -> resolve({ok, error})
   treeProviders: new Map(), // viewId -> { provider, token, elements, nextHandle }
   webviews: new Map(), // panelId -> { fireMessage, fireDispose }
   languageProviders: new Map(), // providerId -> { id, kind, selector, provider, token, extra }
@@ -103,6 +106,7 @@ const state = {
   storageDir: null,
   ephemeralStorageDir: null,
   secretEmitters: new Map(), // secrets file path -> Set<EventEmitter>
+  startupActivation: null,
 };
 
 const LANGUAGE_PROVIDER_TIMEOUT_MS = 8000;
@@ -592,6 +596,101 @@ function handleDisposeWebview(msg) {
   disposeWebviewInternal(String(msg.panelId === undefined || msg.panelId === null ? '' : msg.panelId), false);
 }
 
+function taskCaptureIndex(value) {
+  const n = Number(value);
+  return Number.isInteger(n) && n > 0 ? n : undefined;
+}
+
+function normalizeTaskProblemPattern(raw) {
+  if (!raw || typeof raw !== 'object' || typeof raw.regexp !== 'string' || !raw.regexp) {
+    return null;
+  }
+  const pattern = { regexp: raw.regexp };
+  for (const key of ['file', 'line', 'column', 'severity', 'message']) {
+    const index = taskCaptureIndex(raw[key]);
+    if (index !== undefined) pattern[key] = index;
+  }
+  if (typeof raw.code === 'number') {
+    const index = taskCaptureIndex(raw.code);
+    if (index !== undefined) pattern.codeIndex = index;
+  } else if (typeof raw.code === 'string' && raw.code) {
+    pattern.codeLiteral = raw.code;
+  }
+  if (raw.loop) pattern.loop = true;
+  return pattern;
+}
+
+function resolveTaskProblemPattern(value) {
+  if (typeof value === 'string') {
+    const key = value.replace(/^\$/, '').trim();
+    const raw = state.problemPatterns.get(key);
+    return raw ? normalizeTaskProblemPattern(raw) : null;
+  }
+  if (Array.isArray(value)) {
+    const out = [];
+    for (const item of value) {
+      const resolved = resolveTaskProblemPattern(item);
+      if (Array.isArray(resolved)) out.push(...resolved);
+      else if (resolved) out.push(resolved);
+    }
+    return out;
+  }
+  return normalizeTaskProblemPattern(value);
+}
+
+function normalizeTaskFileLocation(raw, cwd) {
+  const root = state.workspaceRoot || '';
+  const cwdValue = cwd || root;
+  let kind = 'autoDetect';
+  let base = root || cwdValue;
+  if (typeof raw === 'string' && raw) {
+    kind = raw;
+  } else if (Array.isArray(raw) && raw.length > 0) {
+    kind = typeof raw[0] === 'string' && raw[0] ? raw[0] : 'autoDetect';
+    if (typeof raw[1] === 'string' && raw[1]) base = raw[1];
+  }
+  base = String(base || '')
+    .replace(/\$\{(?:workspaceRoot|workspaceFolder)\}/g, root)
+    .replace(/\$\{cwd\}/g, cwdValue);
+  const out = { kind: String(kind).toLowerCase() };
+  if (base) out.base = base;
+  return out;
+}
+
+function normalizeTaskProblemMatcher(raw, cwd) {
+  if (!raw || typeof raw !== 'object') return null;
+  const resolved = resolveTaskProblemPattern(raw.pattern);
+  const patterns = Array.isArray(resolved) ? resolved : resolved ? [resolved] : [];
+  if (patterns.length === 0) return null;
+  const name = typeof raw.name === 'string' ? raw.name.replace(/^\$/, '').trim() : '';
+  const owner =
+    typeof raw.owner === 'string' && raw.owner
+      ? raw.owner
+      : typeof raw.source === 'string' && raw.source
+        ? raw.source
+        : name || 'task';
+  const out = {
+    name: name || owner,
+    owner,
+    fileLocation: normalizeTaskFileLocation(raw.fileLocation, cwd),
+    pattern: patterns,
+  };
+  if (typeof raw.source === 'string' && raw.source) out.source = raw.source;
+  if (typeof raw.severity === 'string' && raw.severity) out.severity = raw.severity;
+  if (raw.background && typeof raw.background === 'object') {
+    const begins = typeof raw.background.beginsPattern === 'string' ? raw.background.beginsPattern : '';
+    const ends = typeof raw.background.endsPattern === 'string' ? raw.background.endsPattern : '';
+    if (begins || ends) {
+      out.background = {
+        beginsPattern: begins,
+        endsPattern: ends,
+        activeOnStart: Boolean(raw.background.activeOnStart),
+      };
+    }
+  }
+  return out;
+}
+
 // ---------------------------------------------------------------------------
 // Language feature providers
 // ---------------------------------------------------------------------------
@@ -789,6 +888,155 @@ function normalizeCodeAction(action) {
   return out;
 }
 
+function normalizeProviderContents(value) {
+  if (value === undefined || value === null) return '';
+  if (typeof value === 'string') return value;
+  if (typeof value === 'object' && typeof value.value === 'string') return value.value;
+  return markdownText(value);
+}
+
+function normalizeSignatureHelpResult(value) {
+  if (!value || typeof value !== 'object' || !Array.isArray(value.signatures)) return null;
+  const signatures = [];
+  for (const item of value.signatures) {
+    if (!item || typeof item !== 'object') continue;
+    const label = item.label === undefined || item.label === null ? '' : String(item.label);
+    if (!label) continue;
+    const parameters = [];
+    if (Array.isArray(item.parameters)) {
+      for (const param of item.parameters) {
+        if (param === undefined || param === null) continue;
+        const rawLabel = typeof param === 'object' ? param.label : param;
+        const labelValue = Array.isArray(rawLabel)
+          ? [Number(rawLabel[0]) || 0, Number(rawLabel[1]) || 0]
+          : rawLabel === undefined || rawLabel === null ? '' : String(rawLabel);
+        parameters.push({
+          label: labelValue,
+          documentation: normalizeProviderContents(
+            typeof param === 'object' ? param.documentation : undefined
+          ),
+        });
+      }
+    }
+    const signature = {
+      label,
+      documentation: normalizeProviderContents(item.documentation),
+      parameters,
+    };
+    if (typeof item.activeParameter === 'number') signature.activeParameter = item.activeParameter;
+    signatures.push(signature);
+  }
+  if (signatures.length === 0) return null;
+  let activeSignature = Number(value.activeSignature);
+  if (!Number.isFinite(activeSignature) || activeSignature < 0 || activeSignature >= signatures.length) {
+    activeSignature = 0;
+  }
+  let activeParameter = Number(value.activeParameter);
+  if (!Number.isFinite(activeParameter) || activeParameter < 0) activeParameter = 0;
+  return {
+    signatures,
+    activeSignature: Math.trunc(activeSignature),
+    activeParameter: Math.trunc(activeParameter),
+  };
+}
+
+function normalizeInlayHintLabel(label) {
+  if (typeof label === 'string') return label;
+  if (Array.isArray(label)) {
+    return label
+      .map((part) => {
+        if (typeof part === 'string') return part;
+        if (part && typeof part === 'object' && part.value !== undefined) return String(part.value);
+        return '';
+      })
+      .join('');
+  }
+  if (label && typeof label === 'object' && label.value !== undefined) return String(label.value);
+  return label === undefined || label === null ? '' : String(label);
+}
+
+function normalizeInlayHintsResult(value) {
+  let raw = value;
+  if (raw && typeof raw === 'object' && !Array.isArray(raw) && Array.isArray(raw.hints)) {
+    raw = raw.hints;
+  }
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || !item.position) continue;
+    const label = normalizeInlayHintLabel(item.label);
+    if (!label) continue;
+    const line = Number(item.position.line);
+    const character = Number(item.position.character);
+    if (!Number.isFinite(line) || !Number.isFinite(character) || line < 0 || character < 0) continue;
+    const hint = { position: { line: Math.trunc(line), character: Math.trunc(character) }, label };
+    if (typeof item.kind === 'number') hint.kind = item.kind;
+    if (item.paddingLeft !== undefined) hint.paddingLeft = Boolean(item.paddingLeft);
+    if (item.paddingRight !== undefined) hint.paddingRight = Boolean(item.paddingRight);
+    if (item.tooltip !== undefined && item.tooltip !== null) {
+      const tooltip = normalizeProviderContents(item.tooltip);
+      if (tooltip) hint.tooltip = tooltip;
+    }
+    out.push(hint);
+    if (out.length >= 10000) break;
+  }
+  return out;
+}
+
+function normalizeCodeLensItem(item) {
+  if (!item || typeof item !== 'object' || !item.range) return null;
+  let command = item.command;
+  if (typeof command === 'string') command = { title: command, command };
+  if (!command || typeof command !== 'object') return null;
+  if (command.command === undefined || command.command === null || String(command.command) === '') {
+    return null;
+  }
+  const id = String(command.command);
+  const title =
+    command.title === undefined || command.title === null || String(command.title) === ''
+      ? id
+      : String(command.title);
+  const args = Array.isArray(command.arguments) ? command.arguments.slice() : [];
+  return {
+    range: lspRange(item.range),
+    command: { title, command: id, arguments: args },
+  };
+}
+
+function decodeSemanticTokensResult(result, legend) {
+  const tokenTypes = legend && Array.isArray(legend.tokenTypes) ? legend.tokenTypes : [];
+  const tokenModifiers = legend && Array.isArray(legend.tokenModifiers) ? legend.tokenModifiers : [];
+  const source = result && typeof result === 'object' && result.data !== undefined ? result.data : result;
+  let data;
+  if (Array.isArray(source)) data = source;
+  else if (ArrayBuffer.isView(source)) data = Array.from(source);
+  else if (source && typeof source.length === 'number' && typeof source !== 'string') data = Array.from(source);
+  else return [];
+  const out = [];
+  let line = 0;
+  let start = 0;
+  const max = data.length - (data.length % 5);
+  for (let i = 0; i < max; i += 5) {
+    const deltaLine = Number(data[i]) || 0;
+    const deltaStart = Number(data[i + 1]) || 0;
+    const length = Number(data[i + 2]) || 0;
+    const typeIndex = Number(data[i + 3]) || 0;
+    const modifierMask = Number(data[i + 4]) >>> 0;
+    line += deltaLine;
+    start = deltaLine === 0 ? start + deltaStart : deltaStart;
+    const tokenType =
+      tokenTypes[typeIndex] !== undefined ? String(tokenTypes[typeIndex]) : undefined;
+    if (!tokenType || length <= 0) continue;
+    const modifiers = [];
+    for (let bit = 0; bit < tokenModifiers.length && bit < 31; bit++) {
+      if ((modifierMask & (1 << bit)) !== 0) modifiers.push(String(tokenModifiers[bit]));
+    }
+    out.push({ line, start, length, type: tokenType, modifiers });
+    if (out.length >= 100000) break;
+  }
+  return out;
+}
+
 function normalizeLanguageResult(kind, results) {
   const flat = flattenResults(results);
   switch (kind) {
@@ -828,6 +1076,70 @@ function normalizeLanguageResult(kind, results) {
         if (edit) return edit;
       }
       return { changes: {} };
+    case 'foldingRange': {
+      const out = [];
+      for (const result of results) {
+        if (!Array.isArray(result)) continue;
+        for (const item of result) {
+          if (!item || typeof item !== 'object') continue;
+          const start = Number(item.start);
+          const end = Number(item.end);
+          if (!Number.isFinite(start) || !Number.isFinite(end)) continue;
+          const normalized = { start: Math.trunc(start), end: Math.trunc(end) };
+          if (item.kind !== undefined && item.kind !== null) {
+            normalized.kind =
+              typeof item.kind === 'object' && item.kind.value !== undefined
+                ? String(item.kind.value)
+                : String(item.kind);
+          }
+          if (item.collapsedText !== undefined && item.collapsedText !== null) {
+            normalized.collapsedText = String(item.collapsedText);
+          }
+          out.push(normalized);
+        }
+      }
+      return out;
+    }
+    case 'signatureHelp':
+      for (const result of results) {
+        const normalized = normalizeSignatureHelpResult(result);
+        if (normalized) return normalized;
+      }
+      return null;
+    case 'inlayHint': {
+      const hints = [];
+      for (const result of results) {
+        for (const hint of normalizeInlayHintsResult(result)) {
+          hints.push(hint);
+          if (hints.length >= 10000) break;
+        }
+      }
+      return { hints };
+    }
+    case 'codeLens': {
+      const lenses = [];
+      for (const result of results) {
+        const list = Array.isArray(result) ? result : result && Array.isArray(result.lenses) ? result.lenses : [];
+        for (const item of list) {
+          const normalized = normalizeCodeLensItem(item);
+          if (normalized) lenses.push(normalized);
+          if (lenses.length >= 5000) break;
+        }
+      }
+      return { lenses };
+    }
+    case 'semanticTokens': {
+      const tokens = [];
+      for (const result of results) {
+        const list = Array.isArray(result) ? result : result && Array.isArray(result.tokens) ? result.tokens : [];
+        for (const token of list) {
+          if (!token || typeof token !== 'object') continue;
+          tokens.push(token);
+          if (tokens.length >= 100000) break;
+        }
+      }
+      return { tokens };
+    }
     default:
       return null;
   }
@@ -836,11 +1148,17 @@ function normalizeLanguageResult(kind, results) {
 function callLanguageProvider(reg, vscode, document, position, range, msg, token) {
   const provider = reg.provider;
   switch (reg.kind) {
-    case 'completion':
-      return provider.provideCompletionItem(document, position, token, {
+    case 'completion': {
+      const provide =
+        typeof provider.provideCompletionItem === 'function'
+          ? provider.provideCompletionItem
+          : provider.provideCompletionItems;
+      if (typeof provide !== 'function') return undefined;
+      return provide.call(provider, document, position, token, {
         triggerKind: typeof msg.triggerKind === 'number' ? msg.triggerKind : 0,
         triggerCharacter: msg.triggerCharacter,
       });
+    }
     case 'hover':
       return provider.provideHover(document, position, token);
     case 'definition':
@@ -871,6 +1189,63 @@ function callLanguageProvider(reg, vscode, document, position, range, msg, token
     }
     case 'rename':
       return provider.provideRenameEdits(document, position, String(msg.newName || ''), token);
+    case 'foldingRange':
+      return provider.provideFoldingRanges
+        ? provider.provideFoldingRanges(document, { rangeLimit: 5000 }, token)
+        : undefined;
+    case 'signatureHelp': {
+      const context = {
+        triggerKind: typeof msg.triggerKind === 'number' ? msg.triggerKind : 1,
+        triggerCharacter: msg.triggerCharacter,
+        isRetrigger: Boolean(msg.context && msg.context.isRetrigger),
+      };
+      return provider.provideSignatureHelp(document, position, token, context);
+    }
+    case 'inlayHint': {
+      const lastLine = Math.max(0, document.lineCount - 1);
+      const fullRange = new vscode.Range(0, 0, lastLine, document.lineAt(lastLine).text.length);
+      return provider.provideInlayHints
+        ? provider.provideInlayHints(document, fullRange, token)
+        : undefined;
+    }
+    case 'codeLens':
+      return (async () => {
+        if (typeof provider.provideCodeLenses !== 'function') return [];
+        const list = await provider.provideCodeLenses(document, token);
+        if (!Array.isArray(list)) return [];
+        const out = [];
+        for (let item of list) {
+          if (typeof provider.resolveCodeLens === 'function') {
+            try {
+              if (item && (!item.command || item.command.command === undefined)) {
+                const resolved = await provider.resolveCodeLens(item, token);
+                if (resolved) item = resolved;
+              }
+            } catch (err) {
+              log(`code lens resolve failed: ${err && err.message ? err.message : err}`);
+            }
+          }
+          out.push(item);
+          if (out.length >= 5000) break;
+        }
+        return out;
+      })();
+    case 'semanticTokens': {
+      const legend = reg.extra && reg.extra.legend ? reg.extra.legend : {};
+      const lastLine = Math.max(0, document.lineCount - 1);
+      const fullRange = new vscode.Range(0, 0, lastLine, document.lineAt(lastLine).text.length);
+      return (async () => {
+        let result;
+        if (!(reg.extra && reg.extra.range) && typeof provider.provideDocumentSemanticTokens === 'function') {
+          result = await provider.provideDocumentSemanticTokens(document, token);
+        } else if (typeof provider.provideDocumentRangeSemanticTokens === 'function') {
+          result = await provider.provideDocumentRangeSemanticTokens(document, fullRange, token);
+        } else {
+          return [];
+        }
+        return decodeSemanticTokensResult(result, legend);
+      })();
+    }
     default:
       return undefined;
   }
@@ -1146,6 +1521,108 @@ const bridge = {
     if (ext.disabled) return Promise.reject(new Error(`extension '${extensionId}' is disabled`));
     return activateExtension(ext);
   },
+  requestMessage(level, text, items) {
+    const requestId = state.nextId++;
+    if (!Array.isArray(items) || items.length === 0) {
+      send({ type: 'message', level: String(level), text: String(text) });
+      return Promise.resolve(undefined);
+    }
+    return new Promise((resolve) => {
+      state.pendingUi.set(requestId, resolve);
+      send({
+        type: 'notification',
+        requestId,
+        level: String(level),
+        text: String(text),
+        items: items.map((item) => String(item)),
+      });
+    });
+  },
+  requestQuickPick(payload) {
+    const requestId = state.nextId++;
+    return new Promise((resolve) => {
+      state.pendingUi.set(requestId, resolve);
+      send({ ...payload, type: 'showQuickPick', requestId });
+    });
+  },
+  requestInputBox(payload) {
+    const requestId = state.nextId++;
+    return new Promise((resolve) => {
+      state.pendingUi.set(requestId, resolve);
+      send({ ...payload, type: 'showInputBox', requestId });
+    });
+  },
+  requestTask(executionId, task) {
+    const requestId = state.nextId++;
+    send({ type: 'executeTask', requestId, executionId: String(executionId), task });
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        if (state.pendingTasks.delete(requestId)) {
+          resolve({ ok: false, error: 'task start timed out' });
+        }
+      }, 5000);
+      if (timer && typeof timer.unref === 'function') timer.unref();
+      state.pendingTasks.set(requestId, (result) => {
+        clearTimeout(timer);
+        state.pendingTasks.delete(requestId);
+        resolve(result);
+      });
+    });
+  },
+  resolveProblemMatchers(names, cwd) {
+    if (!Array.isArray(names)) return [];
+    const out = [];
+    for (const rawName of names) {
+      if (typeof rawName !== 'string' || !rawName.trim()) continue;
+      const key = rawName.replace(/^\$/, '').trim();
+      const raw = state.problemMatchers.get(key);
+      if (!raw) continue;
+      const normalized = normalizeTaskProblemMatcher(raw, cwd);
+      if (normalized) out.push(normalized);
+    }
+    return out;
+  },
+  taskOutput(executionId, text) {
+    send({ type: 'taskOutput', executionId: String(executionId), text: String(text) });
+  },
+  taskClose(executionId, exitCode) {
+    send({
+      type: 'taskClose',
+      executionId: String(executionId),
+      exitCode: typeof exitCode === 'number' ? exitCode : undefined,
+    });
+  },
+  taskTerminate(executionId) {
+    send({ type: 'taskTerminate', executionId: String(executionId) });
+  },
+  debugConsoleAppend(sessionId, text, newline) {
+    send({
+      type: 'debugConsoleAppend',
+      sessionId: sessionId === undefined || sessionId === null ? undefined : String(sessionId),
+      text: String(text === undefined || text === null ? '' : text),
+      newline: Boolean(newline),
+    });
+  },
+  createTerminal(payload) {
+    send({ ...payload, type: 'createTerminal' });
+  },
+  terminalSendText(id, text, addNewLine) {
+    send({
+      type: 'terminalSendText',
+      id: String(id),
+      text: String(text),
+      addNewLine: addNewLine !== false,
+    });
+  },
+  terminalShow(id, preserveFocus) {
+    send({ type: 'terminalShow', id: String(id), preserveFocus: Boolean(preserveFocus) });
+  },
+  terminalHide(id) {
+    send({ type: 'terminalHide', id: String(id) });
+  },
+  terminalDispose(id) {
+    send({ type: 'terminalDispose', id: String(id) });
+  },
   updateSetting(key, value, target) {
     const settingKey = String(key);
     const isRemove = value === undefined || value === null;
@@ -1314,6 +1791,25 @@ const bridge = {
   },
   requestEdit(requestId, pathValue, edits) {
     send({ type: 'applyEdits', requestId, path: String(pathValue), edits });
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        if (state.pendingEdits.delete(requestId)) resolve(true);
+      }, 500);
+      if (timer && typeof timer.unref === 'function') timer.unref();
+      state.pendingEdits.set(requestId, (ok) => {
+        clearTimeout(timer);
+        state.pendingEdits.delete(requestId);
+        resolve(Boolean(ok));
+      });
+    });
+  },
+  requestSnippet(requestId, pathValue, snippet) {
+    send({
+      type: 'applySnippet',
+      requestId,
+      path: String(pathValue),
+      snippet: String(snippet),
+    });
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
         if (state.pendingEdits.delete(requestId)) resolve(true);
@@ -1586,6 +2082,8 @@ function recordConfigurationContributions(manifest, extensionId) {
 function discoverExtensions() {
   const seenDirs = new Set();
   const seenIds = new Set();
+  const matcherRegistry = new Map();
+  const patternRegistry = new Map();
   for (const dir of state.extensionsDirs) {
     if (!dir) continue;
     let resolvedDir;
@@ -1863,6 +2361,29 @@ function discoverExtensions() {
           }
         }
       }
+      if (enabled && manifest.contributes && typeof manifest.contributes === 'object') {
+        const rawPatterns = Array.isArray(manifest.contributes.problemPatterns)
+          ? manifest.contributes.problemPatterns
+          : [];
+        for (const item of rawPatterns) {
+          if (!item || typeof item !== 'object' || typeof item.name !== 'string') continue;
+          const key = item.name.replace(/^\$/, '').trim();
+          if (key) patternRegistry.set(key, item);
+        }
+        const rawMatchers = Array.isArray(manifest.contributes.problemMatchers)
+          ? manifest.contributes.problemMatchers
+          : [];
+        for (const item of rawMatchers) {
+          if (typeof item === 'string') {
+            const key = item.replace(/^\$/, '').trim();
+            if (key) matcherRegistry.set(key, { name: item });
+            continue;
+          }
+          if (!item || typeof item !== 'object' || typeof item.name !== 'string') continue;
+          const key = item.name.replace(/^\$/, '').trim();
+          if (key) matcherRegistry.set(key, item);
+        }
+      }
       state.extensions.push({
         id,
         name,
@@ -1896,6 +2417,8 @@ function discoverExtensions() {
       });
     }
   }
+  state.problemMatchers = matcherRegistry;
+  state.problemPatterns = patternRegistry;
 }
 
 async function loadExtensionModule(mainPath) {
@@ -2243,13 +2766,19 @@ async function resolveCommand(command) {
 }
 
 function activateStartupExtensions() {
+  const running = [];
   for (const ext of state.extensions) {
     if (ext.disabled) continue;
     const eager = ext.activationEvents.includes('*') || ext.activationEvents.includes('onStartupFinished');
     if (eager) {
-      activateExtension(ext).catch((err) => log(`startup activation error: ${err && err.stack ? err.stack : err}`));
+      running.push(
+        activateExtension(ext).catch((err) =>
+          log(`startup activation error: ${err && err.stack ? err.stack : err}`)
+        )
+      );
     }
   }
+  return Promise.all(running);
 }
 
 // ---------------------------------------------------------------------------
@@ -2311,9 +2840,7 @@ function handleInit(msg) {
 
   // Eager activation runs after Ready so a broken startup extension can never
   // delay or prevent discovery/command contributions.
-  setImmediate(() => {
-    activateStartupExtensions();
-  });
+  state.startupActivation = Promise.resolve().then(activateStartupExtensions);
   setImmediate(activateWorkspaceContainsExtensions);
 }
 
@@ -2505,6 +3032,121 @@ function handleAckSettingUpdate(msg) {
   entry.resolve(msg);
 }
 
+function handleUiResponse(msg) {
+  const requestId = typeof msg.id === 'number' ? msg.id : Number(msg.id);
+  if (!Number.isFinite(requestId)) return;
+  const entry = state.pendingUi.get(requestId);
+  if (!entry) return;
+  state.pendingUi.delete(requestId);
+  if (typeof entry === 'function') {
+    entry(msg.value === undefined || msg.value === null ? undefined : msg.value);
+  } else if (typeof entry.resolve === 'function') {
+    entry.resolve(msg.value === undefined ? null : msg.value);
+  }
+}
+
+function handleAckTask(msg) {
+  const requestId = typeof msg.id === 'number' ? msg.id : Number(msg.id);
+  const resolve = state.pendingTasks.get(requestId);
+  if (!resolve) return;
+  state.pendingTasks.delete(requestId);
+  resolve({
+    ok: msg.ok !== false,
+    error: msg.error === undefined || msg.error === null ? undefined : String(msg.error),
+  });
+}
+
+function handleTaskEnded(msg) {
+  if (bridge.dispatch && typeof bridge.dispatch.taskEnded === 'function') {
+    bridge.dispatch.taskEnded(msg.executionId, msg.exitCode);
+  }
+}
+
+async function handleExecuteTaskByName(msg) {
+  const requestId = typeof msg.id === 'number' ? msg.id : Number(msg.id) || 0;
+  const name = String(msg.name === undefined || msg.name === null ? '' : msg.name);
+  try {
+    if (state.startupActivation) await state.startupActivation;
+    const tasks = await vscode.tasks.fetchTasks();
+    const task = (Array.isArray(tasks) ? tasks : []).find(
+      (entry) => entry && String(entry.name === undefined || entry.name === null ? '' : entry.name) === name
+    );
+    if (!task) throw new Error(`task '${name}' not found`);
+    await vscode.tasks.executeTask(task);
+    send({ type: 'taskByNameResult', requestId, ok: true });
+  } catch (err) {
+    send({
+      type: 'taskByNameResult',
+      requestId,
+      ok: false,
+      error: err && err.message ? err.message : String(err === undefined ? 'error' : err),
+    });
+  }
+}
+
+async function handleDebugAdapterDescriptor(msg) {
+  const requestId = typeof msg.id === 'number' ? msg.id : Number(msg.id) || 0;
+  let descriptor = null;
+  let error;
+  try {
+    if (state.startupActivation) await state.startupActivation;
+    if (bridge.dispatch && typeof bridge.dispatch.debugAdapterDescriptor === 'function') {
+      const result = await bridge.dispatch.debugAdapterDescriptor(msg);
+      descriptor = result === undefined ? null : result;
+    }
+  } catch (err) {
+    error = err && err.message ? err.message : String(err === undefined ? 'error' : err);
+  }
+  send({
+    type: 'debugAdapterDescriptorResult',
+    requestId,
+    descriptor,
+    error,
+  });
+}
+
+async function handleDebugResolveConfiguration(msg) {
+  const requestId = typeof msg.id === 'number' ? msg.id : Number(msg.id) || 0;
+  let configuration = null;
+  let error;
+  try {
+    if (state.startupActivation) await state.startupActivation;
+    if (bridge.dispatch && typeof bridge.dispatch.debugResolveConfiguration === 'function') {
+      const result = await bridge.dispatch.debugResolveConfiguration(msg);
+      configuration = result === undefined ? null : result;
+    }
+  } catch (err) {
+    error = err && err.message ? err.message : String(err === undefined ? 'error' : err);
+  }
+  send({
+    type: 'debugResolveConfigurationResult',
+    requestId,
+    configuration,
+    error,
+  });
+}
+
+async function handleDebugProvideConfigurations(msg) {
+  const requestId = typeof msg.id === 'number' ? msg.id : Number(msg.id) || 0;
+  let configurations = null;
+  let error;
+  try {
+    if (state.startupActivation) await state.startupActivation;
+    if (bridge.dispatch && typeof bridge.dispatch.debugProvideConfigurations === 'function') {
+      const result = await bridge.dispatch.debugProvideConfigurations(msg);
+      if (Array.isArray(result)) configurations = result;
+    }
+  } catch (err) {
+    error = err && err.message ? err.message : String(err === undefined ? 'error' : err);
+  }
+  send({
+    type: 'debugProvideConfigurationsResult',
+    requestId,
+    configurations,
+    error,
+  });
+}
+
 function handleDebugState(msg) {
   if (!bridge.dispatch || typeof bridge.dispatch.debugState !== 'function') return;
   const session = msg.activeSession && typeof msg.activeSession === 'object' ? msg.activeSession : null;
@@ -2521,13 +3163,6 @@ function handleDebugState(msg) {
   afterActivation(events, apply);
 }
 
-function handleUiResponse(msg) {
-  const id = typeof msg.id === 'number' ? msg.id : Number(msg.id);
-  const entry = state.pendingUi.get(id);
-  if (!entry) return;
-  state.pendingUi.delete(id);
-  entry.resolve(msg.value === undefined ? null : msg.value);
-}
 
 function handleProgressCancel(msg) {
   if (!bridge.dispatch || typeof bridge.dispatch.progressCancel !== 'function') return;
@@ -2645,14 +3280,72 @@ function handleLine(line) {
       case 'ackSettingUpdate':
         handleAckSettingUpdate(msg);
         break;
+      case 'uiResponse':
+        handleUiResponse(msg);
+        break;
+      case 'ackTask':
+        handleAckTask(msg);
+        break;
+      case 'taskEnded':
+        handleTaskEnded(msg);
+        break;
+      case 'executeTaskByName':
+        handleExecuteTaskByName(msg);
+        break;
+      case 'taskInput':
+        if (bridge.dispatch && typeof bridge.dispatch.taskInput === 'function') {
+          bridge.dispatch.taskInput(String(msg.executionId || ''), String(msg.data || ''));
+        }
+        break;
+      case 'debugTrackerMessage':
+        if (bridge.dispatch && typeof bridge.dispatch.debugTrackerMessage === 'function') {
+          bridge.dispatch.debugTrackerMessage(
+            String(msg.sessionId === undefined || msg.sessionId === null ? '' : msg.sessionId),
+            String(msg.direction === undefined || msg.direction === null ? '' : msg.direction),
+            msg.message
+          );
+        }
+        break;
+      case 'debugTrackerExit':
+        if (bridge.dispatch && typeof bridge.dispatch.debugTrackerExit === 'function') {
+          bridge.dispatch.debugTrackerExit(
+            String(msg.sessionId === undefined || msg.sessionId === null ? '' : msg.sessionId),
+            typeof msg.code === 'number' ? msg.code : undefined
+          );
+        }
+        break;
+      case 'debugCustomEvent':
+        if (bridge.dispatch && typeof bridge.dispatch.debugCustomEvent === 'function') {
+          bridge.dispatch.debugCustomEvent(
+            String(msg.sessionId === undefined || msg.sessionId === null ? '' : msg.sessionId),
+            String(msg.event === undefined || msg.event === null ? '' : msg.event),
+            msg.body
+          );
+        }
+        break;
+      case 'debugConsoleAppend':
+        if (bridge.dispatch && typeof bridge.dispatch.debugConsoleAppend === 'function') {
+          bridge.dispatch.debugConsoleAppend(
+            msg.sessionId === undefined || msg.sessionId === null ? undefined : String(msg.sessionId),
+            String(msg.text === undefined || msg.text === null ? '' : msg.text),
+            Boolean(msg.newline)
+          );
+        }
+        break;
+      case 'debugProvideConfigurations':
+        handleDebugProvideConfigurations(msg);
+        break;
+      case 'debugResolveConfiguration':
+        handleDebugResolveConfiguration(msg);
+        break;
+      case 'debugAdapterDescriptor':
+        handleDebugAdapterDescriptor(msg);
+        break;
       case 'debugState':
         handleDebugState(msg);
         break;
       case 'ackDebug':
         handleAckDebug(msg);
-        break;
-      case 'uiResponse':
-        handleUiResponse(msg);
         break;
       case 'progressCancel':
         handleProgressCancel(msg);

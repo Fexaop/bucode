@@ -9,11 +9,11 @@ use blenderui::prelude::*;
 
 use crate::model::debug::normalize_debug_path;
 use crate::model::document::{Position, TextDocument, char_col_from_utf16, utf16_col};
-use crate::model::launch::parse_launch_json;
+use crate::model::launch::parse_configuration_value;
 use crate::model::syntax::{GrammarSpec, Language, LanguageSpec};
 use crate::services::exthost::{
     ActiveEditorSnapshot, ExtDebugBreakpoint, ExtDebugSession, ExtEdit, ExtFileOperation,
-    ExtHostEvent, ExtHostEventCallback, ExtHostMessage, ExtPosition, ExtSelection,
+    ExtHostEvent, ExtHostEventCallback, ExtHostMessage, ExtPosition, ExtRange, ExtSelection,
     ExtTextChange, ExtWorkspaceTextEdit, ExtensionHost, ExtensionHostOptions, ExtTreeItem,
     ViewContainerContribution, ViewContribution,
 };
@@ -22,22 +22,10 @@ use crate::services::{marketplace, vsix};
 use serde_json::Value;
 
 use super::{
-    ContextMenuTarget, ExtClipboardOp, ExtInputState, ExtNotification, ExtPickState,
-    ExtProgressState, FocusArea, InputPurpose, Overlay, PanelTab, SidebarView, Workbench,
+    ContextMenuTarget, ExtClipboardOp, ExtInputState, ExtLanguagePending, ExtNotification,
+    ExtPickState, ExtProgressState, ExtQuickPickRequest, ExtToastNotification, FocusArea,
+    InputPurpose, InputState, Overlay, PaletteMode, PanelTab, SidebarView, Workbench,
 };
-
-/// Connection details for a terminal created by an extension
-/// (`window.createTerminal`). The workbench has one visible terminal view;
-/// switching between extension terminals restarts the PTY with the matching
-/// configuration.
-#[derive(Clone, Debug)]
-pub(super) struct ExtTerminalState {
-    name: String,
-    cwd: Option<PathBuf>,
-    shell_path: Option<String>,
-    shell_args: Vec<String>,
-    env: Vec<(String, String)>,
-}
 
 fn extension_letter_icon(display_name: &str, id: &str) -> Div {
     let letter = display_name
@@ -141,6 +129,173 @@ impl Workbench {
         }
     }
 
+    pub(crate) fn respond_ext_ui(&mut self, request_id: i64, value: Value) {
+        if let Some(host) = self.exthost.clone() {
+            host.respond_ui(request_id, value);
+        }
+    }
+
+    /// Cancel any in-flight extension QuickPick/InputBox prompts. The host
+    /// resolves their promises with `undefined`/`null`.
+    pub(crate) fn cancel_ext_ui_prompts(&mut self) {
+        if let Some(request) = self.ext_quick_pick.take() {
+            self.respond_ext_ui(request.request_id, Value::Null);
+        }
+        if let Some(request_id) = self.ext_input_request.take() {
+            self.respond_ext_ui(request_id, Value::Null);
+        }
+    }
+
+    fn push_ext_notification(
+        &mut self,
+        request_id: Option<i64>,
+        level: &str,
+        text: &str,
+        actions: Vec<String>,
+    ) {
+        self.notification_counter = self.notification_counter.wrapping_add(1);
+        self.notifications.push(ExtToastNotification {
+            id: self.notification_counter,
+            request_id,
+            level: level.to_string(),
+            text: text.to_string(),
+            actions,
+        });
+        while self.notifications.len() > 20 {
+            let dropped = self.notifications.remove(0);
+            if let Some(request_id) = dropped.request_id {
+                self.respond_ext_ui(request_id, Value::Null);
+            }
+        }
+    }
+
+    fn open_ext_quick_pick(
+        &mut self,
+        request_id: i64,
+        items: Vec<crate::services::exthost::ExtQuickPickItem>,
+        title: String,
+        place_holder: String,
+        can_pick_many: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_ext_ui_prompts();
+        self.ext_quick_pick = Some(ExtQuickPickRequest {
+            request_id,
+            items,
+            title,
+            place_holder,
+            can_pick_many,
+        });
+        self.open_palette(PaletteMode::QuickPick);
+        cx.notify();
+    }
+
+    fn open_ext_input_box(
+        &mut self,
+        request_id: i64,
+        title: String,
+        prompt: String,
+        place_holder: String,
+        value: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_ext_ui_prompts();
+        self.ext_input_request = Some(request_id);
+        let title = if !prompt.is_empty() {
+            prompt
+        } else if !title.is_empty() {
+            title
+        } else {
+            "Input".to_string()
+        };
+        let placeholder = if place_holder.is_empty() {
+            "Type a value and press Enter".to_string()
+        } else {
+            place_holder
+        };
+        self.overlay = Overlay::Input(InputState {
+            title,
+            value,
+            placeholder,
+            purpose: InputPurpose::ExtensionInput,
+            password: false,
+        });
+        self.focus = FocusArea::Input;
+        cx.notify();
+    }
+
+    pub(crate) fn resolve_ext_quick_pick(&mut self, index: Option<usize>) {
+        let Some(request) = self.ext_quick_pick.take() else {
+            return;
+        };
+        let value = match index {
+            Some(index) if request.can_pick_many => serde_json::json!([index]),
+            Some(index) => serde_json::json!(index),
+            None => Value::Null,
+        };
+        self.respond_ext_ui(request.request_id, value);
+    }
+
+    pub(crate) fn render_notifications(&mut self, cx: &mut Context<Self>) -> Option<Div> {
+        if self.notifications.is_empty() {
+            return None;
+        }
+        let notifications = self.notifications.clone();
+        let mut stack = div().class("notifications");
+        for note in notifications {
+            let id = note.id;
+            let request_id = note.request_id;
+            let level_class = match note.level.as_str() {
+                "error" => "error",
+                "warning" => "warning",
+                _ => "info",
+            };
+            let mut toast = div()
+                .id(format!("notification-{id}"))
+                .class(format!("notification {level_class}"))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(span().class("notification-text").child(note.text.clone()));
+            if !note.actions.is_empty() {
+                let mut actions = div().class("notification-actions");
+                for (ai, action) in note.actions.iter().enumerate() {
+                    let label = action.clone();
+                    actions = actions.child(
+                        div()
+                            .id(format!("notification-action-{id}-{ai}"))
+                            .class("notification-action")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.notifications.retain(|n| n.id != id);
+                                if let Some(request_id) = request_id {
+                                    this.respond_ext_ui(
+                                        request_id,
+                                        Value::String(label.clone()),
+                                    );
+                                }
+                                cx.notify();
+                            }))
+                            .child(action.clone()),
+                    );
+                }
+                toast = toast.child(actions);
+            }
+            toast = toast.child(
+                div()
+                    .id(format!("notification-close-{id}"))
+                    .class("notification-close")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.notifications.retain(|n| n.id != id);
+                        if let Some(request_id) = request_id {
+                            this.respond_ext_ui(request_id, Value::Null);
+                        }
+                        cx.notify();
+                    }))
+                    .child("×"),
+            );
+            stack = stack.child(toast);
+        }
+        Some(stack)
+    }
+
     pub(super) fn reset_exthost_for_workspace(&mut self) {
         if let Some(host) = &self.exthost {
             host.shutdown();
@@ -169,8 +324,11 @@ impl Workbench {
         self.ext_active_selection = None;
         self.ext_clipboard.clear();
         self.ext_terminals.clear();
-        self.ext_terminal_active = None;
+        self.ext_terminal_id = None;
+        self.ext_terminal_name = None;
         self.ext_lang_pending.clear();
+        self.ext_language_pending.clear();
+        self.reset_extension_folds();
         self.debug.exthost_session_sent = None;
         self.debug.exthost_breakpoints_sent = None;
         self.extension_color_themes.clear();
@@ -221,8 +379,11 @@ impl Workbench {
         self.ext_active_selection = None;
         self.ext_clipboard.clear();
         self.ext_terminals.clear();
-        self.ext_terminal_active = None;
+        self.ext_terminal_id = None;
+        self.ext_terminal_name = None;
         self.ext_lang_pending.clear();
+        self.ext_language_pending.clear();
+        self.reset_extension_folds();
         self.debug.exthost_session_sent = None;
         self.debug.exthost_breakpoints_sent = None;
         self.extension_color_themes.clear();
@@ -235,9 +396,11 @@ impl Workbench {
             root.join(".bucode").join("extensions"),
             root.join(".vscode").join("extensions"),
         ];
-        for dir in crate::services::exthost::vscode_extensions_dirs() {
-            if !candidates.contains(&dir) {
-                candidates.push(dir);
+        if self.config_dir == crate::model::settings::config_dir() {
+            for dir in crate::services::exthost::vscode_extensions_dirs() {
+                if !candidates.contains(&dir) {
+                    candidates.push(dir);
+                }
             }
         }
         let has_extension = candidates.iter().any(|dir| {
@@ -403,7 +566,9 @@ impl Workbench {
                 self.ext_active_selection = None;
                 self.ext_clipboard.clear();
                 self.ext_terminals.clear();
-                self.ext_terminal_active = None;
+                self.ext_terminal_id = None;
+                self.ext_terminal_name = None;
+                self.reset_extension_folds();
                 self.load_extension_themes();
                 self.sync_exthost_documents();
             }
@@ -413,6 +578,43 @@ impl Workbench {
             ExtHostEvent::Message { level, text } => {
                 self.status_message = Some(format!("{level}: {text}"));
                 self.push_output(format!("[{level}] {text}"));
+                self.push_ext_notification(None, &level, &text, Vec::new());
+            }
+            ExtHostEvent::Notification {
+                request_id,
+                level,
+                text,
+                items,
+            } => {
+                self.status_message = Some(format!("{level}: {text}"));
+                self.push_output(format!("[{level}] {text}"));
+                self.push_ext_notification(Some(request_id), &level, &text, items);
+            }
+            ExtHostEvent::ShowQuickPick {
+                request_id,
+                items,
+                title,
+                place_holder,
+                can_pick_many,
+            } => {
+                self.open_ext_quick_pick(
+                    request_id,
+                    items,
+                    title,
+                    place_holder,
+                    can_pick_many,
+                    cx,
+                );
+            }
+            ExtHostEvent::ShowInputBox {
+                request_id,
+                title,
+                prompt,
+                place_holder,
+                value,
+                password: _,
+            } => {
+                self.open_ext_input_box(request_id, title, prompt, place_holder, value, cx);
             }
             ExtHostEvent::UiRequest {
                 request_id,
@@ -603,6 +805,63 @@ impl Workbench {
                     self.ext_status_items.remove(&id);
                 }
             }
+            ExtHostEvent::CreateTerminal {
+                id,
+                name,
+                shell_path,
+                shell_args,
+                cwd,
+                env,
+            } => {
+                self.ext_terminal_create(
+                    id,
+                    name,
+                    shell_path,
+                    shell_args,
+                    cwd,
+                    env,
+                    cx,
+                );
+            }
+            ExtHostEvent::TerminalCreate {
+                id,
+                name,
+                shell_path,
+                shell_args,
+                cwd,
+                env,
+            } => {
+                self.ext_terminal_create(
+                    format!("ext-terminal-{id}"),
+                    name,
+                    shell_path,
+                    shell_args,
+                    cwd,
+                    env.into_iter().collect(),
+                    cx,
+                );
+            }
+            ExtHostEvent::TerminalSendText {
+                id,
+                text,
+                add_newline,
+            } => {
+                self.ext_terminal_send_text(
+                    &format!("ext-terminal-{id}"),
+                    &text,
+                    add_newline,
+                    cx,
+                );
+            }
+            ExtHostEvent::TerminalShow { id, preserve_focus } => {
+                self.ext_terminal_show(&format!("ext-terminal-{id}"), preserve_focus, cx);
+            }
+            ExtHostEvent::TerminalHide { id } => {
+                self.ext_terminal_hide(&format!("ext-terminal-{id}"), cx);
+            }
+            ExtHostEvent::TerminalDispose { id } => {
+                self.ext_terminal_dispose(&format!("ext-terminal-{id}"), cx);
+            }
             ExtHostEvent::ApplyEdits {
                 request_id,
                 path,
@@ -622,12 +881,107 @@ impl Workbench {
                     ));
                 }
             }
-            ExtHostEvent::CommandResult {
+            ExtHostEvent::InsertSnippet {
+                request_id,
+                path,
+                snippet,
+            } => {
+                let ok = self.insert_extension_snippet(&path, &snippet);
+                if let Some(host) = &self.exthost {
+                    host.ack_edit(request_id, ok);
+                }
+                if ok {
+                    self.ensure_cursor_visible();
+                    self.status_message = Some(format!(
+                        "Extension inserted snippet in {}",
+                        path.file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string())
+                    ));
+                }
+            }
+            ExtHostEvent::ExecuteTask {
+                request_id,
+                execution_id,
+                task,
+            } => {
+                let task_name = task.name.clone();
+                let execution_id_for_prelaunch = execution_id.clone();
+                let is_background = task.is_background;
+                let is_prelaunch = self
+                    .debug
+                    .pending_prelaunch
+                    .as_ref()
+                    .is_some_and(|pending| pending.task_name == task_name);
+                let (ok, error) = match self.start_extension_task(execution_id, task, cx) {
+                    Ok(()) => (true, None),
+                    Err(error) => {
+                        self.push_output(format!("[task] start failed: {error}"));
+                        (false, Some(error))
+                    }
+                };
+                let error_for_log = error.clone();
+                if let Some(host) = &self.exthost {
+                    host.ack_task(request_id, ok, error);
+                }
+                if ok {
+                    self.status_message = Some(if is_background {
+                        format!("Started background task: {task_name}")
+                    } else {
+                        format!("Started task: {task_name}")
+                    });
+                    if is_prelaunch {
+                        if is_background {
+                            self.debug_prelaunch_task_succeeded(cx);
+                        } else if let Some(pending) = self.debug.pending_prelaunch.as_mut() {
+                            pending.waiting_exit = true;
+                            pending.provider_execution_id =
+                                Some(execution_id_for_prelaunch);
+                        }
+                    }
+                } else if is_prelaunch {
+                    self.debug_prelaunch_task_failed(
+                        format!(
+                            "preLaunchTask '{task_name}' failed to start: {}",
+                            error_for_log.unwrap_or_else(|| "unknown error".into())
+                        ),
+                        cx,
+                    );
+                }
+                cx.notify();
+            }
+            ExtHostEvent::TaskOutput { execution_id, text } => {
+                self.on_custom_task_output(&execution_id, &text);
+                cx.notify();
+            }
+            ExtHostEvent::TaskClose {
+                execution_id,
+                exit_code,
+            } => {
+                self.on_task_close(&execution_id, exit_code, cx);
+                cx.notify();
+            }
+            ExtHostEvent::TaskTerminate { execution_id } => {
+                self.on_task_terminate(&execution_id, cx);
+                cx.notify();
+            }
+            ExtHostEvent::TaskByNameResult {
                 request_id,
                 ok,
                 error,
             } => {
-                let _ = request_id;
+                self.debug_prelaunch_task_lookup_result(request_id, ok, error, cx);
+                cx.notify();
+            }
+            ExtHostEvent::CommandResult {
+                request_id,
+                ok,
+                error,
+                result,
+            } => {
+                if self.debug_command_input_result(request_id, ok, error.clone(), result, cx) {
+                    return;
+                }
                 if !ok {
                     let msg = error.unwrap_or_else(|| "unknown error".into());
                     self.status_message = Some(format!("Extension command failed: {msg}"));
@@ -818,6 +1172,22 @@ impl Workbench {
                 result,
                 error,
             } => {
+                if let Some(pending) = self.ext_language_pending.remove(&request_id) {
+                    let value = if ok && matched {
+                        result
+                    } else {
+                        match kind.as_str() {
+                            "completion" => {
+                                serde_json::json!({ "items": [], "isIncomplete": false })
+                            }
+                            "definition" | "references" | "documentSymbol" | "formatting"
+                            | "rangeFormatting" => serde_json::json!([]),
+                            _ => Value::Null,
+                        }
+                    };
+                    self.on_ext_language_response(pending, value);
+                    return;
+                }
                 let Some(tag) = self.ext_lang_pending.remove(&request_id) else {
                     return;
                 };
@@ -998,81 +1368,6 @@ impl Workbench {
                     self.focus = FocusArea::Editor;
                 }
             }
-            ExtHostEvent::TerminalCreate {
-                id,
-                name,
-                cwd,
-                shell_path,
-                shell_args,
-                env,
-            } => {
-                let cwd = cwd.map(|p| self.ext_resolved_path(&p));
-                self.ext_terminals.insert(
-                    id,
-                    ExtTerminalState {
-                        name,
-                        cwd,
-                        shell_path,
-                        shell_args,
-                        env: env.into_iter().collect(),
-                    },
-                );
-            }
-            ExtHostEvent::TerminalSendText {
-                id,
-                text,
-                add_newline,
-            } => {
-                if self.ensure_ext_terminal_started(id, cx) {
-                    let mut payload = text;
-                    if add_newline {
-                        payload.push('\r');
-                    }
-                    if let Some(view) = self.terminal.as_mut() {
-                        if let Some(session) = &view.session {
-                            session.write(payload.as_bytes());
-                        }
-                        view.scroll_back = 0;
-                    }
-                }
-            }
-            ExtHostEvent::TerminalShow { id, preserve_focus } => {
-                if self.ensure_ext_terminal_started(id, cx) {
-                    self.panel_visible = true;
-                    self.panel_tab = PanelTab::Terminal;
-                    if !preserve_focus {
-                        self.focus = FocusArea::Terminal;
-                    }
-                }
-            }
-            ExtHostEvent::TerminalHide { id } => {
-                if self.ext_terminal_active == Some(id)
-                    && self.panel_visible
-                    && self.panel_tab == PanelTab::Terminal
-                {
-                    self.panel_visible = false;
-                    if self.focus == FocusArea::Terminal {
-                        self.focus = FocusArea::Editor;
-                    }
-                }
-            }
-            ExtHostEvent::TerminalDispose { id } => {
-                self.ext_terminals.remove(&id);
-                if self.ext_terminal_active == Some(id) {
-                    self.ext_terminal_active = None;
-                    if let Some(view) = self.terminal.take() {
-                        if let Some(session) = view.session {
-                            session.kill();
-                        }
-                    }
-                    if self.panel_visible && self.panel_tab == PanelTab::Terminal {
-                        self.panel_visible = false;
-                        if self.focus == FocusArea::Terminal {
-                            self.focus = FocusArea::Editor;
-                        }
-                    }
-                }
-            }
             ExtHostEvent::DebugStart {
                 request_id,
                 name,
@@ -1080,23 +1375,30 @@ impl Workbench {
                 folder: _,
             } => {
                 let result = self.handle_ext_debug_start(name, configuration, cx);
-                let (ok, error) = match result {
-                    Ok(true) => (true, None),
-                    Ok(false) => (
-                        false,
-                        Some(
-                            self.status_message
-                                .clone()
-                                .unwrap_or_else(|| "debug session did not start".into()),
-                        ),
-                    ),
+                match result {
+                    Ok(Some(true)) => {
+                        self.sync_exthost_debug();
+                        self.send_debug_ack(request_id, true, None, None);
+                    }
+                    Ok(Some(false)) => {
+                        let error = self.status_message.clone().unwrap_or_else(|| {
+                            "debug session did not start".into()
+                        });
+                        self.sync_exthost_debug();
+                        self.send_debug_ack(request_id, false, Some(error), None);
+                    }
+                    Ok(None) => {
+                        if let Some(pending) = self.debug.pending_descriptor.as_mut() {
+                            pending.ext_start_request = Some(request_id);
+                        }
+                        self.sync_exthost_debug();
+                    }
                     Err(error) => {
                         self.push_output(format!("[extension] startDebugging failed: {error}"));
-                        (false, Some(error))
+                        self.sync_exthost_debug();
+                        self.send_debug_ack(request_id, false, Some(error), None);
                     }
-                };
-                self.sync_exthost_debug();
-                self.send_debug_ack(request_id, ok, error, None);
+                }
             }
             ExtHostEvent::DebugStop {
                 request_id,
@@ -1114,7 +1416,7 @@ impl Workbench {
             ExtHostEvent::DebugAddBreakpoints {
                 request_id,
                 breakpoints,
-            } => match self.handle_ext_debug_add_breakpoints(&breakpoints) {
+            } => match self.handle_ext_debug_add_breakpoints(&breakpoints, cx) {
                 Ok(list) => {
                     self.sync_exthost_debug();
                     self.send_debug_ack(request_id, true, None, Some(list));
@@ -1128,7 +1430,7 @@ impl Workbench {
             ExtHostEvent::DebugRemoveBreakpoints {
                 request_id,
                 breakpoints,
-            } => match self.handle_ext_debug_remove_breakpoints(&breakpoints) {
+            } => match self.handle_ext_debug_remove_breakpoints(&breakpoints, cx) {
                 Ok(list) => {
                     self.sync_exthost_debug();
                     self.send_debug_ack(request_id, true, None, Some(list));
@@ -1139,9 +1441,63 @@ impl Workbench {
                     self.send_debug_ack(request_id, false, Some(error), Some(list));
                 }
             },
+            ExtHostEvent::DebugConsoleAppend {
+                session_id,
+                text,
+                newline,
+            } => {
+                let matches_session = session_id.as_deref().is_none_or(|id| {
+                    self.current_ext_debug_session()
+                        .is_some_and(|session| session.id == id)
+                });
+                if matches_session {
+                    self.debug.push_console_append(&text, newline);
+                    cx.notify();
+                }
+            }
+            ExtHostEvent::DebugProvideConfigurationsResult {
+                request_id,
+                configurations,
+                error,
+            } => {
+                self.debug_provide_configurations_result(
+                    request_id,
+                    configurations,
+                    error,
+                    cx,
+                );
+            }
+            ExtHostEvent::DebugResolveConfigurationResult {
+                request_id,
+                configuration,
+                error,
+            } => {
+                self.debug_provider_resolve_result(
+                    request_id,
+                    configuration,
+                    error,
+                    cx,
+                );
+            }
+            ExtHostEvent::DebugAdapterDescriptorResult {
+                request_id,
+                descriptor,
+                error,
+            } => {
+                self.debug_adapter_descriptor_result(
+                    request_id,
+                    descriptor,
+                    error,
+                    cx,
+                );
+            }
             ExtHostEvent::Exited { code } => {
                 self.exthost = None;
                 self.exthost_ready = false;
+                self.ext_terminal_id = None;
+                self.ext_terminal_name = None;
+                self.ext_debug_config_request = None;
+                self.ext_language_pending.clear();
                 self.extensions.clear();
                 self.ext_commands.clear();
                 self.ext_status_items.clear();
@@ -1163,7 +1519,6 @@ impl Workbench {
                 self.ext_active_selection = None;
                 self.ext_clipboard.clear();
                 self.ext_terminals.clear();
-                self.ext_terminal_active = None;
                 self.ext_lang_pending.clear();
                 self.debug.exthost_session_sent = None;
                 self.debug.exthost_breakpoints_sent = None;
@@ -1590,7 +1945,11 @@ impl Workbench {
         if !self.debug.is_active() {
             return None;
         }
-        let config = self.debug.config();
+        let config = self
+            .debug
+            .active_config
+            .as_ref()
+            .or_else(|| self.debug.config());
         let name = self
             .debug
             .session_name
@@ -1612,21 +1971,47 @@ impl Workbench {
     }
 
     fn current_ext_debug_breakpoints(&self) -> Vec<ExtDebugBreakpoint> {
-        self.debug
+        let mut list: Vec<ExtDebugBreakpoint> = self
+            .debug
             .breakpoints
             .all()
             .into_iter()
             .map(|bp| ExtDebugBreakpoint {
-                id: format!("{}:{}", bp.path.to_string_lossy(), bp.line),
+                id: match bp.column {
+                    Some(column) => format!(
+                        "{}:{}:{}",
+                        bp.path.to_string_lossy(),
+                        bp.line,
+                        column
+                    ),
+                    None => format!("{}:{}", bp.path.to_string_lossy(), bp.line),
+                },
                 path: bp.path,
                 line: bp.line,
+                column: bp.column,
+                function_name: None,
                 enabled: bp.enabled,
                 verified: bp.verified,
-                condition: None,
-                hit_condition: None,
-                log_message: None,
+                condition: bp.condition,
+                hit_condition: bp.hit_condition,
+                log_message: bp.log_message,
             })
-            .collect()
+            .collect();
+        list.extend(self.debug.function_breakpoints.iter().map(|bp| {
+            ExtDebugBreakpoint {
+                id: format!("function:{}", bp.name),
+                path: PathBuf::new(),
+                line: 0,
+                column: None,
+                function_name: Some(bp.name.clone()),
+                enabled: bp.enabled,
+                verified: bp.verified,
+                condition: bp.condition.clone(),
+                hit_condition: bp.hit_condition.clone(),
+                log_message: None,
+            }
+        }));
+        list
     }
 
     /// Send the active debug session and breakpoint snapshot to the extension
@@ -1655,7 +2040,7 @@ impl Workbench {
         });
     }
 
-    fn send_debug_ack(
+    pub(crate) fn send_debug_ack(
         &self,
         request_id: i64,
         ok: bool,
@@ -1677,67 +2062,91 @@ impl Workbench {
         name: Option<String>,
         configuration: Option<Value>,
         cx: &mut Context<Self>,
-    ) -> Result<bool, String> {
+    ) -> Result<Option<bool>, String> {
         self.refresh_launch_configs();
-        let mut target_name = name
+        let name = name
             .map(|name| name.trim().to_string())
             .filter(|name| !name.is_empty());
-        if target_name.is_none() {
-            target_name = configuration
-                .as_ref()
-                .and_then(|cfg| cfg.get("name"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|name| !name.is_empty())
-                .map(str::to_string);
-        }
+        // A configuration object produced by debug configuration providers (or
+        // passed directly by an extension) takes precedence over launch.json
+        // entries with the same name.
+        let config_from_obj = if let Some(Value::Object(map)) = configuration.as_ref() {
+            if map.contains_key("type") || map.contains_key("configurations") {
+                let mut raw_map = map.clone();
+                if !raw_map.contains_key("request") {
+                    raw_map.insert("request".into(), Value::String("launch".into()));
+                }
+                if !raw_map.contains_key("name") {
+                    raw_map.insert("name".into(), Value::String("Adapter Session".into()));
+                }
+                Some(
+                    parse_configuration_value(&Value::Object(raw_map), None)
+                        .ok_or_else(|| "startDebugging: invalid configuration".to_string())?,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let target_name = name
+            .or_else(|| config_from_obj.as_ref().map(|config| config.name.clone()))
+            .or_else(|| {
+                configuration
+                    .as_ref()
+                    .and_then(|cfg| cfg.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_string)
+            });
         let Some(target_name) = target_name else {
             return Err("startDebugging: configuration is missing a name".into());
         };
-        let mut idx = self
+        let idx = if let Some(config) = config_from_obj {
+            if let Some(pos) = self
+                .debug
+                .configs
+                .iter()
+                .position(|existing| existing.name == config.name)
+            {
+                self.debug.configs[pos] = config;
+                pos
+            } else {
+                self.debug.configs.push(config);
+                self.debug.configs.len() - 1
+            }
+        } else if let Some(pos) = self
             .debug
             .configs
             .iter()
-            .position(|config| config.name == target_name);
-        if idx.is_none() {
-            let Some(config) = configuration.as_ref() else {
-                return Err(format!(
-                    "startDebugging: no launch configuration named '{target_name}'"
-                ));
-            };
-            let Some(map) = config.as_object() else {
-                return Err("startDebugging: configuration must be an object".into());
-            };
-            map.get("type")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .ok_or_else(|| {
-                    format!("startDebugging: configuration '{target_name}' is missing a type")
-                })?;
-            let mut raw_map = map.clone();
-            if !raw_map.contains_key("request") {
-                raw_map.insert("request".into(), Value::String("launch".into()));
-            }
-            let transient = parse_launch_json(
-                &serde_json::json!({ "configurations": [Value::Object(raw_map)] }).to_string(),
-                None,
-            )?;
-            if let Some(config) = transient.into_iter().next() {
-                self.debug.configs.push(config);
-                idx = Some(self.debug.configs.len() - 1);
-            }
-        }
-        let Some(idx) = idx else {
-            return Err("startDebugging: could not resolve configuration".into());
+            .position(|config| config.name == target_name)
+        {
+            pos
+        } else if configuration.as_ref().is_some_and(|value| value.is_object()) {
+            return Err(format!(
+                "startDebugging: configuration '{target_name}' is missing a type"
+            ));
+        } else {
+            return Err(format!(
+                "startDebugging: no launch configuration named '{target_name}'"
+            ));
         };
         self.debug.selected = idx;
         if self.debug.is_paused() {
             self.debug_continue(cx);
         } else if !self.debug.is_active() {
-            self.start_debugging_selected(false, cx);
+            if let Some(config) = self.debug.config().cloned() {
+                self.debug_begin_extension_resolved(config, false, cx);
+            }
         }
-        Ok(self.debug.is_active())
+        if self.debug.is_active() {
+            Ok(Some(true))
+        } else if self.debug.pending_descriptor.is_some() {
+            Ok(None)
+        } else {
+            Ok(Some(false))
+        }
     }
 
     fn handle_ext_debug_stop(
@@ -1756,34 +2165,64 @@ impl Workbench {
         Ok(())
     }
 
+    fn ext_function_breakpoint_name(bp: &ExtDebugBreakpoint) -> Option<&str> {
+        bp.function_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .or_else(|| bp.id.strip_prefix("function:").map(str::trim))
+    }
+
     fn handle_ext_debug_add_breakpoints(
         &mut self,
         breakpoints: &[ExtDebugBreakpoint],
+        cx: &mut Context<Self>,
     ) -> Result<Vec<ExtDebugBreakpoint>, String> {
         for bp in breakpoints {
-            if bp.path.as_os_str().is_empty() {
+            if bp.function_name.is_some() {
+                if Self::ext_function_breakpoint_name(bp).is_none() {
+                    return Err(
+                        "addBreakpoints: function breakpoint is missing a function name".into(),
+                    );
+                }
+            } else if bp.path.as_os_str().is_empty() {
                 return Err("addBreakpoints: breakpoint is missing a file path".into());
             }
         }
         let mut affected = std::collections::BTreeSet::new();
         for bp in breakpoints {
-            let path = &bp.path;
-            let line = bp.line;
-            match self.debug.breakpoints.state_for(path, line) {
-                Some(enabled) => {
-                    if enabled != bp.enabled {
-                        self.debug.breakpoints.set_enabled(path, line, bp.enabled);
-                        affected.insert(normalize_debug_path(path));
-                    }
-                }
-                None => {
-                    self.debug.breakpoints.toggle(path, line);
-                    if !bp.enabled {
-                        self.debug.breakpoints.set_enabled(path, line, false);
-                    }
-                    affected.insert(normalize_debug_path(path));
-                }
+            if let Some(name) = bp.function_name.as_ref() {
+                self.debug_ext_upsert_function_breakpoint(
+                    name,
+                    bp.enabled,
+                    bp.condition.clone(),
+                    bp.hit_condition.clone(),
+                )?;
+                continue;
             }
+            let path = normalize_debug_path(&bp.path);
+            let line = bp.line;
+            let column = bp.column;
+            if self
+                .debug
+                .breakpoints
+                .state_for_at(&path, line, column)
+                .is_none()
+            {
+                self.debug.breakpoints.add_at(&path, line, column);
+            }
+            self.debug
+                .breakpoints
+                .set_enabled_at(&path, line, column, bp.enabled);
+            self.debug.breakpoints.set_metadata_at(
+                &path,
+                line,
+                column,
+                bp.condition.clone(),
+                bp.hit_condition.clone(),
+                bp.log_message.clone(),
+            );
+            affected.insert(path);
         }
         if self.debug.is_active() && self.debug.breakpoints_ready() {
             for path in affected {
@@ -1795,6 +2234,8 @@ impl Workbench {
                 "Extension added {} breakpoint(s)",
                 breakpoints.len()
             ));
+            self.schedule_session_save();
+            cx.notify();
         }
         Ok(self.current_ext_debug_breakpoints())
     }
@@ -1802,15 +2243,33 @@ impl Workbench {
     fn handle_ext_debug_remove_breakpoints(
         &mut self,
         breakpoints: &[ExtDebugBreakpoint],
+        cx: &mut Context<Self>,
     ) -> Result<Vec<ExtDebugBreakpoint>, String> {
         for bp in breakpoints {
-            if bp.path.as_os_str().is_empty() {
+            if bp.function_name.is_some() || bp.id.starts_with("function:") {
+                if Self::ext_function_breakpoint_name(bp).is_none() {
+                    return Err(
+                        "removeBreakpoints: function breakpoint is missing a function name"
+                            .into(),
+                    );
+                }
+            } else if bp.path.as_os_str().is_empty() {
                 return Err("removeBreakpoints: breakpoint is missing a file path".into());
             }
         }
         let mut affected = std::collections::BTreeSet::new();
         for bp in breakpoints {
-            if self.debug.breakpoints.remove(&bp.path, bp.line) {
+            if bp.function_name.is_some() || bp.id.starts_with("function:") {
+                if let Some(name) = Self::ext_function_breakpoint_name(bp) {
+                    self.debug_ext_remove_function_breakpoint(name);
+                }
+                continue;
+            }
+            if self
+                .debug
+                .breakpoints
+                .remove_at(&bp.path, bp.line, bp.column)
+            {
                 affected.insert(normalize_debug_path(&bp.path));
             }
         }
@@ -1824,6 +2283,8 @@ impl Workbench {
                 "Extension removed {} breakpoint(s)",
                 breakpoints.len()
             ));
+            self.schedule_session_save();
+            cx.notify();
         }
         Ok(self.current_ext_debug_breakpoints())
     }
@@ -1880,6 +2341,26 @@ impl Workbench {
         self.run_extension_command_with_args(command, Vec::new(), cx);
     }
 
+    /// Request an extension command and return its request id so the caller
+    /// can consume the `CommandResult` value (used by launch `command` inputs).
+    pub(super) fn request_extension_command_value(
+        &mut self,
+        command: &str,
+        args: Vec<Value>,
+    ) -> Option<i64> {
+        if !self.exthost_ready {
+            return None;
+        }
+        let host = self.exthost.clone()?;
+        self.ext_request_counter += 1;
+        let request_id = self.ext_request_counter;
+        if host.execute_command_with_args(command, args, request_id) {
+            Some(request_id)
+        } else {
+            None
+        }
+    }
+
     pub(super) fn run_extension_command_with_args(
         &mut self,
         command: &str,
@@ -1898,28 +2379,6 @@ impl Workbench {
             self.status_message = Some("Extension host is not running".into());
         }
         cx.notify();
-    }
-
-    fn ensure_ext_terminal_started(&mut self, id: i64, cx: &mut Context<Self>) -> bool {
-        let Some(state) = self.ext_terminals.get(&id).cloned() else {
-            return false;
-        };
-        let running = self
-            .terminal
-            .as_ref()
-            .is_some_and(|view| view.exited.is_none() && view.session.is_some());
-        if self.ext_terminal_active != Some(id) || !running {
-            self.start_extension_terminal(
-                state.shell_path.as_deref(),
-                &state.shell_args,
-                state.cwd,
-                state.env,
-                cx,
-            );
-            self.ext_terminal_active = Some(id);
-        }
-        let _ = &state.name;
-        true
     }
 
     fn apply_ext_workspace_edit(
@@ -2106,6 +2565,87 @@ impl Workbench {
             self.docs[idx].doc.apply_edit(start, end, &text);
         }
         true
+    }
+
+    fn insert_extension_snippet(&mut self, path: &Path, snippet: &str) -> bool {
+        let key = Self::diag_key(path);
+        let Some(idx) = self.docs.iter().position(|o| {
+            o.doc
+                .path
+                .as_ref()
+                .is_some_and(|p| Self::diag_key(p) == key)
+        }) else {
+            return false;
+        };
+        let file_path = self.docs[idx].doc.path.clone();
+        self.docs[idx]
+            .doc
+            .insert_snippet(snippet, file_path.as_deref())
+    }
+
+    pub(super) fn request_ext_language(
+        &mut self,
+        kind: &str,
+        path: &Path,
+        pos: Option<Position>,
+        pending: ExtLanguagePending,
+    ) -> bool {
+        self.request_ext_language_in_range(kind, path, pos, None, pending)
+    }
+
+    pub(super) fn request_ext_language_in_range(
+        &mut self,
+        kind: &str,
+        path: &Path,
+        pos: Option<Position>,
+        range: Option<(Position, Position)>,
+        pending: ExtLanguagePending,
+    ) -> bool {
+        if !self.exthost_ready {
+            return false;
+        }
+        let Some(host) = self.exthost.clone() else {
+            return false;
+        };
+        let key = Self::diag_key(path);
+        let Some(open) = self.docs.iter().find(|o| {
+            o.doc
+                .path
+                .as_ref()
+                .is_some_and(|p| Self::diag_key(p) == key)
+        }) else {
+            return false;
+        };
+        let language_id = open.doc.language.lsp_id().unwrap_or("plaintext");
+        let version = open.doc.version as i64;
+        let ext_pos = pos.map(|p| {
+            let line = open.doc.line(p.line).into_owned();
+            ExtPosition::new(p.line as u32, utf16_col(&line, p.col))
+        });
+        let ext_range = range.map(|(start, end)| {
+            let start_line = open.doc.line(start.line).into_owned();
+            let end_line = open.doc.line(end.line).into_owned();
+            ExtRange {
+                start: ExtPosition::new(start.line as u32, utf16_col(&start_line, start.col)),
+                end: ExtPosition::new(end.line as u32, utf16_col(&end_line, end.col)),
+            }
+        });
+        self.ext_request_counter += 1;
+        let request_id = self.ext_request_counter;
+        if host.request_language_in_range(
+            request_id,
+            kind,
+            &key,
+            language_id,
+            version,
+            ext_pos,
+            ext_range,
+        ) {
+            self.ext_language_pending.insert(request_id, pending);
+            true
+        } else {
+            false
+        }
     }
 
     fn toggle_extension_global(&mut self, id: &str, cx: &mut Context<Self>) {

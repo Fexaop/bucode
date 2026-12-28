@@ -436,7 +436,9 @@ impl Workbench {
                         this.overlay = Overlay::Input(super::InputState {
                             title: "Terminal Shell".to_string(),
                             value,
+                            placeholder: "Type a shell command and press Enter".to_string(),
                             purpose: InputPurpose::TerminalShell,
+                            password: false,
                         });
                         this.focus = FocusArea::Input;
                         cx.notify();

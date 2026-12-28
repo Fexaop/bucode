@@ -34,6 +34,7 @@
 //! timeout if the parent never acknowledges), and to `false` when acknowledged
 //! with `ok = false`.
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -496,6 +497,13 @@ impl ExtPosition {
     }
 }
 
+/// Serialized 0-based line/UTF-16 character range.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtRange {
+    pub start: ExtPosition,
+    pub end: ExtPosition,
+}
+
 /// One edit operation produced by `TextEditorEdit` (`insert`, `replace` or
 /// `delete`). `insert` is represented as an empty range.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -595,15 +603,26 @@ pub struct ExtDebugSession {
     pub workspace_folder: Option<PathBuf>,
 }
 
+fn path_is_empty(path: &PathBuf) -> bool {
+    path.as_os_str().is_empty()
+}
+
 /// One breakpoint mirrored between the core debugger and `vscode.debug`.
-/// `line` is zero-based.
+/// Source breakpoints use `path`/`line` (zero-based); function breakpoints set
+/// `functionName` and leave `path` empty.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExtDebugBreakpoint {
     pub id: String,
+    #[serde(default, skip_serializing_if = "path_is_empty")]
     pub path: PathBuf,
     #[serde(default)]
     pub line: usize,
+    /// Zero-based column for inline source breakpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub function_name: Option<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default)]
@@ -622,25 +641,22 @@ fn default_true() -> bool {
 
 /// Messages sent from Rust to the Bun extension host.
 #[derive(Clone, Debug, Serialize)]
-#[serde(tag = "type")]
+#[serde(tag = "type", rename_all = "camelCase")]
 pub enum ExtHostMessage {
-    #[serde(rename = "executeCommand")]
-    ExecuteCommand {
+ExecuteCommand {
         id: i64,
         command: String,
         #[serde(default)]
         args: Vec<Value>,
     },
-    #[serde(rename = "didOpen")]
-    DidOpen {
+DidOpen {
         path: PathBuf,
         #[serde(rename = "languageId")]
         language_id: String,
         text: String,
         version: i64,
     },
-    #[serde(rename = "didChange")]
-    DidChange {
+DidChange {
         path: PathBuf,
         text: String,
         version: i64,
@@ -648,27 +664,21 @@ pub enum ExtHostMessage {
     /// Incremental document change: the host applies the sequential UTF-16
     /// ranges to its existing copy. Avoids serializing a whole large document
     /// over the pipe on every keystroke.
-    #[serde(rename = "didChangeIncremental")]
-    DidChangeIncremental {
+DidChangeIncremental {
         path: PathBuf,
         changes: Vec<ExtTextChange>,
         version: i64,
     },
-    #[serde(rename = "didSave")]
-    DidSave { path: PathBuf },
-    #[serde(rename = "setActiveEditor")]
-    SetActiveEditor {
+DidSave { path: PathBuf },
+SetActiveEditor {
         editor: Option<ActiveEditorSnapshot>,
     },
-    #[serde(rename = "updateSettings")]
-    UpdateSettings { settings: Value },
-    #[serde(rename = "ackEdit")]
-    AckEdit { id: i64, ok: bool },
+UpdateSettings { settings: Value },
+AckEdit { id: i64, ok: bool },
     /// Generic acknowledgement for host -> parent requests (show document,
     /// save, workspace edits, clipboard, terminal/output). `value` carries
     /// read results such as clipboard text.
-    #[serde(rename = "ack")]
-    Ack {
+Ack {
         id: i64,
         ok: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -676,8 +686,7 @@ pub enum ExtHostMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         value: Option<Value>,
     },
-    #[serde(rename = "ackSettingUpdate")]
-    AckSettingUpdate {
+AckSettingUpdate {
         id: i64,
         ok: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -685,8 +694,7 @@ pub enum ExtHostMessage {
     },
     /// Active debug session and breakpoint snapshot. The host diffs this
     /// against its local state to fire `vscode.debug` events.
-    #[serde(rename = "debugState")]
-    DebugState {
+DebugState {
         #[serde(rename = "activeSession")]
         active_session: Option<ExtDebugSession>,
         breakpoints: Vec<ExtDebugBreakpoint>,
@@ -694,8 +702,7 @@ pub enum ExtHostMessage {
     /// Result for a host -> parent debug request (`startDebugging`,
     /// `stopDebugging`, `addBreakpoints`, `removeBreakpoints`). `breakpoints`
     /// carries the authoritative list for breakpoint mutations.
-    #[serde(rename = "ackDebug")]
-    AckDebug {
+AckDebug {
         id: i64,
         ok: bool,
         #[serde(default)]
@@ -703,30 +710,23 @@ pub enum ExtHostMessage {
         #[serde(default)]
         breakpoints: Option<Vec<ExtDebugBreakpoint>>,
     },
-    #[serde(rename = "getTreeChildren")]
-    GetTreeChildren {
+GetTreeChildren {
         id: i64,
         #[serde(rename = "viewId")]
         view_id: String,
         #[serde(default)]
         parent: Option<String>,
     },
-    #[serde(rename = "uiResponse")]
-    UiResponse { id: i64, value: Value },
-    #[serde(rename = "progressCancel")]
-    ProgressCancel { id: i64 },
-    #[serde(rename = "setThemeKind")]
-    SetThemeKind { kind: String },
-    #[serde(rename = "setLogLevel")]
-    SetLogLevel { level: u32 },
-    #[serde(rename = "webviewMessage")]
-    WebviewMessage {
+UiResponse { id: i64, value: Value },
+ProgressCancel { id: i64 },
+SetThemeKind { kind: String },
+SetLogLevel { level: u32 },
+WebviewMessage {
         #[serde(rename = "panelId")]
         panel_id: String,
         message: Value,
     },
-    #[serde(rename = "disposeWebview")]
-    DisposeWebview {
+DisposeWebview {
         #[serde(rename = "panelId")]
         panel_id: String,
     },
@@ -734,8 +734,7 @@ pub enum ExtHostMessage {
     /// to answer a request for an open document. `kind` selects the provider
     /// family (completion, hover, definition, documentSymbol, formatting,
     /// rangeFormatting, codeAction, references, rename).
-    #[serde(rename = "languageRequest")]
-    LanguageRequest {
+LanguageRequest {
         id: i64,
         kind: String,
         path: PathBuf,
@@ -776,8 +775,134 @@ pub enum ExtHostMessage {
         #[serde(default)]
         context: Value,
     },
-    #[serde(rename = "shutdown")]
-    Shutdown,
+AckTask {
+        id: i64,
+        ok: bool,
+        #[serde(default)]
+        error: Option<String>,
+    },
+TaskEnded {
+        #[serde(rename = "executionId")]
+        execution_id: String,
+        #[serde(rename = "exitCode", default)]
+        exit_code: Option<i32>,
+    },
+TaskInput {
+        #[serde(rename = "executionId")]
+        execution_id: String,
+        data: String,
+    },
+    /// Ask the extension host to fetch its task providers and execute the
+    /// named task (used for `preLaunchTask` resolution).
+ExecuteTaskByName {
+        id: i64,
+        name: String,
+    },
+    /// Raw DAP message observed by the workbench, forwarded to registered
+    /// `vscode.debug.registerDebugAdapterTrackerFactory` trackers.
+DebugTrackerMessage {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        /// `toAdapter` or `fromAdapter`.
+        direction: String,
+        message: Value,
+    },
+    /// Debug adapter process exited; forwarded to tracker `onExit`.
+DebugTrackerExit {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        #[serde(default)]
+        code: Option<i32>,
+    },
+    /// Custom DAP event forwarded to `onDidReceiveDebugSessionCustomEvent`.
+DebugCustomEvent {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        event: String,
+        body: Value,
+    },
+    /// Ask registered debug configuration providers for initial
+    /// configurations (used when creating launch.json).
+DebugProvideConfigurations {
+        id: i64,
+        #[serde(default)]
+        folder: Option<PathBuf>,
+        #[serde(rename = "triggerKind", default)]
+        trigger_kind: Option<u8>,
+    },
+    /// Resolve one launch configuration through extension providers.
+    /// `substituted` selects
+    /// `resolveDebugConfigurationWithSubstitutedVariables` instead of
+    /// `resolveDebugConfiguration`.
+DebugResolveConfiguration {
+        id: i64,
+        configuration: Value,
+        #[serde(default)]
+        folder: Option<PathBuf>,
+        #[serde(default)]
+        substituted: bool,
+    },
+    /// Ask registered debug adapter descriptor factories for an executable
+    /// descriptor for a session. `executable` is the fallback adapter command
+    /// derived from launch config/settings when available.
+DebugAdapterDescriptor {
+        id: i64,
+        session: ExtDebugSession,
+        #[serde(default)]
+        executable: Option<Value>,
+    },
+Shutdown,
+}
+
+/// One serialized extension task execution request (`vscode.tasks.executeTask`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtTaskExecution {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub source: String,
+    /// `shell` or `process`.
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub command_line: Option<String>,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub process: Option<String>,
+    #[serde(default)]
+    pub cwd: Option<PathBuf>,
+    #[serde(default)]
+    pub env: HashMap<String, String>,
+    #[serde(default)]
+    pub shell_path: Option<String>,
+    #[serde(default)]
+    pub shell_args: Vec<String>,
+    #[serde(default)]
+    pub is_background: bool,
+    #[serde(default)]
+    pub problem_matchers: Vec<String>,
+    #[serde(default)]
+    pub problem_matcher_defs: Vec<crate::model::task::ProblemMatcherDef>,
+}
+
+/// One lightweight QuickPick row sent from the extension host.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtQuickPickItem {
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub kind: i64,
+    #[serde(default)]
+    pub picked: bool,
 }
 
 /// Events emitted by the Bun extension host (plus `Exited`, generated when
@@ -786,18 +911,18 @@ pub enum ExtHostMessage {
 pub enum ExtHostEvent {
     /// Manifest discovery finished. `Ready` is always emitted once, before
     /// eager (`*` / `onStartupFinished`) activation runs.
-    Ready {
+Ready {
         extensions: Vec<ExtensionInfo>,
         commands: Vec<CommandContribution>,
     },
     /// Host logs and extension stderr output.
-    Log { message: String },
+Log { message: String },
     /// `window.showInformationMessage` / warning / error.
-    Message { level: String, text: String },
+Message { level: String, text: String },
     /// Interactive UI request that needs a response via
     /// [`ExtensionHost::send_ui_response`]. `kind` is `quickPick`, `message`,
     /// `inputBox`, `openDialog`, `saveDialog`, or `workspaceFolderPick`.
-    UiRequest {
+UiRequest {
         request_id: i64,
         kind: String,
         title: String,
@@ -813,23 +938,23 @@ pub enum ExtHostEvent {
         options: Value,
     },
     /// A `window.withProgress` task started.
-    ProgressStart {
+ProgressStart {
         request_id: i64,
         title: String,
         location: String,
         cancellable: bool,
     },
     /// Progress task reported a message and/or percentage.
-    ProgressUpdate {
+ProgressUpdate {
         request_id: i64,
         message: String,
         value: Option<f64>,
     },
     /// A `window.withProgress` task finished.
-    ProgressEnd { request_id: i64 },
+ProgressEnd { request_id: i64 },
     /// Status bar item creation/update (`visible == false` when hidden or
     /// disposed).
-    StatusBar {
+StatusBar {
         id: String,
         text: String,
         tooltip: Option<String>,
@@ -838,7 +963,7 @@ pub enum ExtHostEvent {
     },
     /// Edits requested by `activeTextEditor.edit(...)`. Positions are 0-based
     /// line/character; `insert` has `start == end`.
-    ApplyEdits {
+ApplyEdits {
         request_id: i64,
         path: PathBuf,
         edits: Vec<ExtEdit>,
@@ -848,12 +973,13 @@ pub enum ExtHostEvent {
         request_id: i64,
         ok: bool,
         error: Option<String>,
+        result: Option<Value>,
     },
     /// Output channel text (also used for extension `console.*` output).
-    Output { channel: String, text: String },
+Output { channel: String, text: String },
     /// Diagnostics published for a file through a `DiagnosticCollection`.
     /// An empty list clears the file's extension diagnostics.
-    Diagnostics {
+Diagnostics {
         path: PathBuf,
         diagnostics: Vec<ExtDiagnostic>,
     },
@@ -862,19 +988,19 @@ pub enum ExtHostEvent {
     /// workbench acknowledges it with [`ExtensionHost::ack_setting_update`]
     /// after persisting the setting and sending the refreshed settings
     /// snapshot back to the host.
-    SettingUpdate {
+SettingUpdate {
         request_id: i64,
         key: String,
         value: Value,
         target: Option<u8>,
     },
     /// `vscode.commands.executeCommand('setContext', key, value)`.
-    ContextKey { key: String, value: Value },
+ContextKey { key: String, value: Value },
     /// The extension asked to open a document (`vscode.open`, `vscode.openWith`).
-    OpenDocument { path: PathBuf },
+OpenDocument { path: PathBuf },
     /// `window.showTextDocument(...)`; the parent should activate the editor
     /// (optionally setting the selection/focus) and acknowledge with `ack`.
-    ShowDocument {
+ShowDocument {
         request_id: i64,
         path: PathBuf,
         selection: Option<ExtSelection>,
@@ -882,32 +1008,32 @@ pub enum ExtHostEvent {
         preview: bool,
     },
     /// `TextDocument.save()` request.
-    SaveDocument { request_id: i64, path: PathBuf },
+SaveDocument { request_id: i64, path: PathBuf },
     /// `workspace.saveAll()` request for the listed paths.
-    SaveAll {
+SaveAll {
         request_id: i64,
         paths: Vec<PathBuf>,
     },
     /// `workspace.applyEdit(...)` request (text edits + file operations).
-    ApplyWorkspaceEdit {
+ApplyWorkspaceEdit {
         request_id: i64,
         edits: Vec<ExtWorkspaceTextEdit>,
         file_operations: Vec<ExtFileOperation>,
     },
     /// `env.clipboard.readText()`.
-    ClipboardRead { request_id: i64 },
+ClipboardRead { request_id: i64 },
     /// `env.clipboard.writeText(text)`.
-    ClipboardWrite { request_id: i64, text: String },
+ClipboardWrite { request_id: i64, text: String },
     /// `env.openExternal(uri)`; the parent opens the URI with the OS default
     /// application (or a file document inside bucode) and acknowledges.
-    OpenExternal { request_id: i64, uri: String },
+OpenExternal { request_id: i64, uri: String },
     /// Output channel `show()` / `hide()`.
-    OutputShow {
+OutputShow {
         channel: String,
         preserve_focus: bool,
     },
     /// `window.createTerminal(...)`.
-    TerminalCreate {
+TerminalCreate {
         id: i64,
         name: String,
         cwd: Option<PathBuf>,
@@ -916,42 +1042,42 @@ pub enum ExtHostEvent {
         env: std::collections::BTreeMap<String, String>,
     },
     /// `terminal.sendText(text, addNewline)`.
-    TerminalSendText {
+TerminalSendText {
         id: i64,
         text: String,
         add_newline: bool,
     },
-    TerminalShow { id: i64, preserve_focus: bool },
-    TerminalHide { id: i64 },
-    TerminalDispose { id: i64 },
+TerminalShow { id: i64, preserve_focus: bool },
+TerminalHide { id: i64 },
+TerminalDispose { id: i64 },
     /// `vscode.debug.startDebugging(folder, nameOrConfiguration)`.
-    DebugStart {
+DebugStart {
         request_id: i64,
         name: Option<String>,
         configuration: Option<Value>,
         folder: Option<PathBuf>,
     },
     /// `vscode.debug.stopDebugging(session?)`.
-    DebugStop {
+DebugStop {
         request_id: i64,
         session_id: Option<String>,
     },
     /// `vscode.debug.addBreakpoints(breakpoints)`.
-    DebugAddBreakpoints {
+DebugAddBreakpoints {
         request_id: i64,
         breakpoints: Vec<ExtDebugBreakpoint>,
     },
     /// `vscode.debug.removeBreakpoints(breakpoints)`.
-    DebugRemoveBreakpoints {
+DebugRemoveBreakpoints {
         request_id: i64,
         breakpoints: Vec<ExtDebugBreakpoint>,
     },
     /// A `TreeDataProvider` registered for a contributed view.
-    TreeProvider { view_id: String },
+TreeProvider { view_id: String },
     /// Tree data changed and the view should reload its roots.
-    TreeRefresh { view_id: String },
+TreeRefresh { view_id: String },
     /// Reply to `GetTreeChildren`.
-    TreeChildren {
+TreeChildren {
         request_id: i64,
         view_id: String,
         parent: Option<String>,
@@ -959,24 +1085,24 @@ pub enum ExtHostEvent {
         error: Option<String>,
     },
     /// A `window.createWebviewPanel` call.
-    WebviewCreated {
+WebviewCreated {
         panel_id: String,
         view_type: String,
         title: String,
     },
     /// `webview.html = ...` update.
-    WebviewUpdate { panel_id: String, html: String },
+WebviewUpdate { panel_id: String, html: String },
     /// `webview.postMessage(...)` delivered to the workbench.
-    WebviewPostMessage { panel_id: String, message: Value },
+WebviewPostMessage { panel_id: String, message: Value },
     /// `panel.reveal(...)`.
-    WebviewReveal { panel_id: String },
+WebviewReveal { panel_id: String },
     /// Extension disposed its panel via `panel.dispose()`.
-    WebviewDispose { panel_id: String },
+WebviewDispose { panel_id: String },
     /// Reply to a `LanguageRequest`. `result` is normalized to the LSP JSON
     /// shape the workbench already parses (so LSP and extension providers
     /// share code). `matched` is false when no registered provider matched the
     /// document selector.
-    LanguageResponse {
+LanguageResponse {
         request_id: i64,
         kind: String,
         matched: bool,
@@ -984,8 +1110,95 @@ pub enum ExtHostEvent {
         result: Value,
         error: Option<String>,
     },
+    /// `window.showInformationMessage` with action items; the parent resolves
+    /// the extension's promise by sending [`ExtHostMessage::UiResponse`].
+Notification {
+        request_id: i64,
+        level: String,
+        text: String,
+        items: Vec<String>,
+    },
+    /// `window.showQuickPick` request.
+ShowQuickPick {
+        request_id: i64,
+        items: Vec<ExtQuickPickItem>,
+        title: String,
+        place_holder: String,
+        can_pick_many: bool,
+    },
+    /// `window.showInputBox` request.
+ShowInputBox {
+        request_id: i64,
+        title: String,
+        prompt: String,
+        place_holder: String,
+        value: String,
+        password: bool,
+    },
+    /// `window.createTerminal(...)` from an extension.
+CreateTerminal {
+        id: String,
+        name: String,
+        shell_path: Option<String>,
+        shell_args: Vec<String>,
+        cwd: Option<PathBuf>,
+        env: HashMap<String, String>,
+    },
+    /// Snippet requested by `TextEditor.insertSnippet(...)`; expanded by the
+    /// editor with active tab stops.
+InsertSnippet {
+        request_id: i64,
+        path: PathBuf,
+        snippet: String,
+    },
+    /// `vscode.tasks.executeTask(...)` request.
+ExecuteTask {
+        request_id: i64,
+        execution_id: String,
+        task: ExtTaskExecution,
+    },
+    /// Pseudo-terminal output from a `CustomExecution` task.
+TaskOutput { execution_id: String, text: String },
+    /// A `CustomExecution` pseudo-terminal fired `onDidClose`.
+TaskClose {
+        execution_id: String,
+        exit_code: Option<i32>,
+    },
+    /// `TaskExecution.terminate()` requested by an extension.
+TaskTerminate { execution_id: String },
+    /// Result of an `executeTaskByName` request.
+TaskByNameResult {
+        request_id: i64,
+        ok: bool,
+        error: Option<String>,
+    },
+    /// `vscode.debug.activeDebugConsole.append`/`appendLine`.
+DebugConsoleAppend {
+        session_id: Option<String>,
+        text: String,
+        newline: bool,
+    },
+    /// Result of `ExtHostMessage::DebugProvideConfigurations`.
+DebugProvideConfigurationsResult {
+        request_id: i64,
+        configurations: Option<Vec<Value>>,
+        error: Option<String>,
+    },
+    /// Result of `ExtHostMessage::DebugResolveConfiguration` (`configuration`
+    /// is `None` when a provider cancels the launch).
+DebugResolveConfigurationResult {
+        request_id: i64,
+        configuration: Option<Value>,
+        error: Option<String>,
+    },
+    /// Result of `ExtHostMessage::DebugAdapterDescriptor`.
+DebugAdapterDescriptorResult {
+        request_id: i64,
+        descriptor: Option<Value>,
+        error: Option<String>,
+    },
     /// The Bun process exited (stdout closed and the child was reaped).
-    Exited { code: Option<i32> },
+Exited { code: Option<i32> },
 }
 
 /// Standard VS Code extension directories on Linux/macOS, including
@@ -1451,6 +1664,49 @@ impl ExtensionHost {
         })
     }
 
+    /// Resolve a host UI request (`showInformationMessage` action selection,
+    /// QuickPick index, InputBox text, or null on cancel).
+    pub fn respond_ui(&self, request_id: i64, value: Value) -> bool {
+        self.send(ExtHostMessage::UiResponse {
+            id: request_id,
+            value,
+        })
+    }
+
+    /// Acknowledge an [`ExtHostEvent::ExecuteTask`] request.
+    pub fn ack_task(&self, request_id: i64, ok: bool, error: Option<String>) -> bool {
+        self.send(ExtHostMessage::AckTask {
+            id: request_id,
+            ok,
+            error,
+        })
+    }
+
+    /// Tell the extension host that a task process finished.
+    pub fn notify_task_ended(&self, execution_id: &str, exit_code: Option<i32>) -> bool {
+        self.send(ExtHostMessage::TaskEnded {
+            execution_id: execution_id.to_string(),
+            exit_code,
+        })
+    }
+
+    /// Forward terminal input to a `CustomExecution` pseudo-terminal.
+    pub fn notify_task_input(&self, execution_id: &str, data: &str) -> bool {
+        self.send(ExtHostMessage::TaskInput {
+            execution_id: execution_id.to_string(),
+            data: data.to_string(),
+        })
+    }
+
+    /// Ask the extension host to execute a task provided by an extension task
+    /// provider, matching by task label/name.
+    pub fn execute_task_by_name(&self, name: &str, request_id: i64) -> bool {
+        self.send(ExtHostMessage::ExecuteTaskByName {
+            id: request_id,
+            name: name.to_string(),
+        })
+    }
+
     /// Ask extension language providers for a document request. Positions are
     /// 0-based lines and UTF-16 character offsets. The reply arrives as
     /// [`ExtHostEvent::LanguageResponse`] with the same `id`.
@@ -1493,6 +1749,36 @@ impl ExtensionHost {
             new_name,
             context,
         })
+    }
+
+    /// Like [`ExtensionHost::request_language`] with a document position and
+    /// optional range for providers such as range formatting, signature help,
+    /// inlay hints, folding ranges, code lenses and semantic tokens.
+    pub fn request_language_in_range(
+        &self,
+        request_id: i64,
+        kind: &str,
+        path: &Path,
+        language_id: &str,
+        _version: i64,
+        position: Option<ExtPosition>,
+        range: Option<ExtRange>,
+    ) -> bool {
+        let (line, character) = position
+            .map(|p| (p.line, p.character))
+            .or_else(|| range.map(|r| (r.start.line, r.start.character)))
+            .unwrap_or((0, 0));
+        let end = range.map(|r| (r.end.line, r.end.character));
+        self.request_language(
+            request_id,
+            kind,
+            path.to_path_buf(),
+            language_id,
+            line,
+            character,
+            end,
+            serde_json::json!({}),
+        )
     }
 
     /// OS process id of the Bun host, if it was spawned.
@@ -1760,6 +2046,51 @@ struct RawMessage {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct RawNotification {
+    #[serde(default)]
+    request_id: i64,
+    #[serde(default)]
+    level: String,
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    items: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawShowQuickPick {
+    #[serde(default)]
+    request_id: i64,
+    #[serde(default)]
+    items: Vec<ExtQuickPickItem>,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    place_holder: String,
+    #[serde(default)]
+    can_pick_many: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawShowInputBox {
+    #[serde(default)]
+    request_id: i64,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    prompt: String,
+    #[serde(default)]
+    place_holder: String,
+    #[serde(default)]
+    value: String,
+    #[serde(default)]
+    password: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RawStatusBar {
     #[serde(default)]
     id: String,
@@ -1775,6 +2106,23 @@ struct RawStatusBar {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct RawCreateTerminal {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    shell_path: Option<String>,
+    #[serde(default)]
+    shell_args: Vec<String>,
+    #[serde(default)]
+    cwd: Option<PathBuf>,
+    #[serde(default)]
+    env: HashMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RawApplyEdits {
     #[serde(default)]
     request_id: i64,
@@ -1786,6 +2134,64 @@ struct RawApplyEdits {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct RawApplySnippet {
+    #[serde(default)]
+    request_id: i64,
+    #[serde(default)]
+    path: PathBuf,
+    #[serde(default)]
+    snippet: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawExecuteTask {
+    #[serde(default)]
+    request_id: i64,
+    #[serde(default)]
+    execution_id: String,
+    #[serde(default)]
+    task: ExtTaskExecution,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawTaskOutput {
+    #[serde(default)]
+    execution_id: String,
+    #[serde(default)]
+    text: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawTaskClose {
+    #[serde(default)]
+    execution_id: String,
+    #[serde(default)]
+    exit_code: Option<i32>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawTaskTerminate {
+    #[serde(default)]
+    execution_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawTaskByNameResult {
+    #[serde(default)]
+    request_id: i64,
+    #[serde(default)]
+    ok: bool,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RawCommandResult {
     #[serde(default)]
     request_id: i64,
@@ -1793,6 +2199,8 @@ struct RawCommandResult {
     ok: bool,
     #[serde(default)]
     error: Option<String>,
+    #[serde(default)]
+    result: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -1979,6 +2387,50 @@ struct RawDebugStop {
     request_id: i64,
     #[serde(default)]
     session_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawDebugConsoleAppend {
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    newline: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawDebugProvideConfigurationsResult {
+    #[serde(default)]
+    request_id: i64,
+    #[serde(default)]
+    configurations: Option<Vec<Value>>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawDebugResolveConfigurationResult {
+    #[serde(default)]
+    request_id: i64,
+    #[serde(default)]
+    configuration: Option<Value>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawDebugAdapterDescriptorResult {
+    #[serde(default)]
+    request_id: i64,
+    #[serde(default)]
+    descriptor: Option<Value>,
+    #[serde(default)]
+    error: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2209,6 +2661,39 @@ fn parse_event(value: Value) -> Result<Option<ExtHostEvent>, String> {
                 request_id: raw.request_id,
             }
         }
+        "notification" => {
+            let raw: RawNotification = serde_json::from_value(value)
+                .map_err(|e| format!("bad notification event: {e}"))?;
+            ExtHostEvent::Notification {
+                request_id: raw.request_id,
+                level: raw.level,
+                text: raw.text,
+                items: raw.items,
+            }
+        }
+        "showQuickPick" => {
+            let raw: RawShowQuickPick = serde_json::from_value(value)
+                .map_err(|e| format!("bad showQuickPick event: {e}"))?;
+            ExtHostEvent::ShowQuickPick {
+                request_id: raw.request_id,
+                items: raw.items,
+                title: raw.title,
+                place_holder: raw.place_holder,
+                can_pick_many: raw.can_pick_many,
+            }
+        }
+        "showInputBox" => {
+            let raw: RawShowInputBox = serde_json::from_value(value)
+                .map_err(|e| format!("bad showInputBox event: {e}"))?;
+            ExtHostEvent::ShowInputBox {
+                request_id: raw.request_id,
+                title: raw.title,
+                prompt: raw.prompt,
+                place_holder: raw.place_holder,
+                value: raw.value,
+                password: raw.password,
+            }
+        }
         "statusBar" => {
             let raw: RawStatusBar =
                 serde_json::from_value(value).map_err(|e| format!("bad statusBar event: {e}"))?;
@@ -2220,6 +2705,18 @@ fn parse_event(value: Value) -> Result<Option<ExtHostEvent>, String> {
                 visible: raw.visible,
             }
         }
+        "createTerminal" => {
+            let raw: RawCreateTerminal = serde_json::from_value(value)
+                .map_err(|e| format!("bad createTerminal event: {e}"))?;
+            ExtHostEvent::CreateTerminal {
+                id: raw.id,
+                name: raw.name,
+                shell_path: raw.shell_path,
+                shell_args: raw.shell_args,
+                cwd: raw.cwd,
+                env: raw.env,
+            }
+        }
         "applyEdits" => {
             let raw: RawApplyEdits =
                 serde_json::from_value(value).map_err(|e| format!("bad applyEdits event: {e}"))?;
@@ -2229,6 +2726,56 @@ fn parse_event(value: Value) -> Result<Option<ExtHostEvent>, String> {
                 edits: raw.edits,
             }
         }
+        "applySnippet" => {
+            let raw: RawApplySnippet = serde_json::from_value(value)
+                .map_err(|e| format!("bad applySnippet event: {e}"))?;
+            ExtHostEvent::InsertSnippet {
+                request_id: raw.request_id,
+                path: raw.path,
+                snippet: raw.snippet,
+            }
+        }
+        "executeTask" => {
+            let raw: RawExecuteTask = serde_json::from_value(value)
+                .map_err(|e| format!("bad executeTask event: {e}"))?;
+            ExtHostEvent::ExecuteTask {
+                request_id: raw.request_id,
+                execution_id: raw.execution_id,
+                task: raw.task,
+            }
+        }
+        "taskOutput" => {
+            let raw: RawTaskOutput = serde_json::from_value(value)
+                .map_err(|e| format!("bad taskOutput event: {e}"))?;
+            ExtHostEvent::TaskOutput {
+                execution_id: raw.execution_id,
+                text: raw.text,
+            }
+        }
+        "taskClose" => {
+            let raw: RawTaskClose = serde_json::from_value(value)
+                .map_err(|e| format!("bad taskClose event: {e}"))?;
+            ExtHostEvent::TaskClose {
+                execution_id: raw.execution_id,
+                exit_code: raw.exit_code,
+            }
+        }
+        "taskTerminate" => {
+            let raw: RawTaskTerminate = serde_json::from_value(value)
+                .map_err(|e| format!("bad taskTerminate event: {e}"))?;
+            ExtHostEvent::TaskTerminate {
+                execution_id: raw.execution_id,
+            }
+        }
+        "taskByNameResult" => {
+            let raw: RawTaskByNameResult = serde_json::from_value(value)
+                .map_err(|e| format!("bad taskByNameResult event: {e}"))?;
+            ExtHostEvent::TaskByNameResult {
+                request_id: raw.request_id,
+                ok: raw.ok,
+                error: raw.error,
+            }
+        }
         "commandResult" => {
             let raw: RawCommandResult = serde_json::from_value(value)
                 .map_err(|e| format!("bad commandResult event: {e}"))?;
@@ -2236,6 +2783,7 @@ fn parse_event(value: Value) -> Result<Option<ExtHostEvent>, String> {
                 request_id: raw.request_id,
                 ok: raw.ok,
                 error: raw.error,
+                result: raw.result,
             }
         }
         "output" => {
@@ -2407,6 +2955,42 @@ fn parse_event(value: Value) -> Result<Option<ExtHostEvent>, String> {
             ExtHostEvent::DebugRemoveBreakpoints {
                 request_id: raw.request_id,
                 breakpoints: raw.breakpoints,
+            }
+        }
+        "debugConsoleAppend" => {
+            let raw: RawDebugConsoleAppend = serde_json::from_value(value)
+                .map_err(|e| format!("bad debugConsoleAppend event: {e}"))?;
+            ExtHostEvent::DebugConsoleAppend {
+                session_id: raw.session_id,
+                text: raw.text,
+                newline: raw.newline,
+            }
+        }
+        "debugProvideConfigurationsResult" => {
+            let raw: RawDebugProvideConfigurationsResult = serde_json::from_value(value)
+                .map_err(|e| format!("bad debugProvideConfigurationsResult event: {e}"))?;
+            ExtHostEvent::DebugProvideConfigurationsResult {
+                request_id: raw.request_id,
+                configurations: raw.configurations,
+                error: raw.error,
+            }
+        }
+        "debugResolveConfigurationResult" => {
+            let raw: RawDebugResolveConfigurationResult = serde_json::from_value(value)
+                .map_err(|e| format!("bad debugResolveConfigurationResult event: {e}"))?;
+            ExtHostEvent::DebugResolveConfigurationResult {
+                request_id: raw.request_id,
+                configuration: raw.configuration,
+                error: raw.error,
+            }
+        }
+        "debugAdapterDescriptorResult" => {
+            let raw: RawDebugAdapterDescriptorResult = serde_json::from_value(value)
+                .map_err(|e| format!("bad debugAdapterDescriptorResult event: {e}"))?;
+            ExtHostEvent::DebugAdapterDescriptorResult {
+                request_id: raw.request_id,
+                descriptor: raw.descriptor,
+                error: raw.error,
             }
         }
         "treeProvider" => {
@@ -2595,16 +3179,32 @@ mod tests {
                 configuration: json!({ "name": "Mock Debug", "type": "mock" }),
                 workspace_folder: Some(PathBuf::from("/tmp/ws")),
             }),
-            breakpoints: vec![ExtDebugBreakpoint {
-                id: "/tmp/ws/main.rs:2".into(),
-                path: PathBuf::from("/tmp/ws/main.rs"),
-                line: 2,
-                enabled: true,
-                verified: false,
-                condition: Some("x".into()),
-                hit_condition: None,
-                log_message: None,
-            }],
+            breakpoints: vec![
+                ExtDebugBreakpoint {
+                    id: "/tmp/ws/main.rs:2".into(),
+                    path: PathBuf::from("/tmp/ws/main.rs"),
+                    line: 2,
+                    column: None,
+                    function_name: None,
+                    enabled: true,
+                    verified: false,
+                    condition: Some("x".into()),
+                    hit_condition: None,
+                    log_message: None,
+                },
+                ExtDebugBreakpoint {
+                    id: "function:main".into(),
+                    path: PathBuf::new(),
+                    line: 0,
+                    column: None,
+                    function_name: Some("main".into()),
+                    enabled: true,
+                    verified: true,
+                    condition: None,
+                    hit_condition: Some("2".into()),
+                    log_message: None,
+                },
+            ],
         };
         let value = serde_json::to_value(&msg).unwrap();
         assert_eq!(value["type"], "debugState");
@@ -2613,6 +3213,9 @@ mod tests {
         assert_eq!(value["activeSession"]["workspaceFolder"], "/tmp/ws");
         assert_eq!(value["breakpoints"][0]["hitCondition"], serde_json::Value::Null);
         assert_eq!(value["breakpoints"][0]["enabled"], true);
+        assert_eq!(value["breakpoints"][1]["functionName"], "main");
+        assert_eq!(value["breakpoints"][1]["verified"], true);
+        assert!(value["breakpoints"][1].get("path").is_none());
 
         let ack = serde_json::to_value(ExtHostMessage::AckDebug {
             id: 9,
@@ -2651,7 +3254,11 @@ mod tests {
         let add = parse_event(json!({
             "type": "addBreakpoints",
             "requestId": 5,
-            "breakpoints": [{ "id": "a:1", "path": "/tmp/a.rs", "line": 1, "enabled": true, "verified": false }]
+            "breakpoints": [
+                { "id": "a:1", "path": "/tmp/a.rs", "line": 1, "enabled": true, "verified": false },
+                { "id": "a.rs:4:6", "path": "/tmp/a.rs", "line": 4, "column": 6, "enabled": true, "verified": false },
+                { "id": "function:helper", "functionName": "helper", "enabled": true, "verified": false, "condition": "x > 1" }
+            ]
         }))
         .unwrap()
         .unwrap();
@@ -2661,10 +3268,17 @@ mod tests {
                 breakpoints,
             } => {
                 assert_eq!(request_id, 5);
-                assert_eq!(breakpoints.len(), 1);
+                assert_eq!(breakpoints.len(), 3);
                 assert_eq!(breakpoints[0].id, "a:1");
                 assert_eq!(breakpoints[0].path, PathBuf::from("/tmp/a.rs"));
+                assert_eq!(breakpoints[0].function_name, None);
                 assert!(breakpoints[0].enabled);
+                assert_eq!(breakpoints[1].id, "a.rs:4:6");
+                assert_eq!(breakpoints[1].column, Some(6));
+                assert_eq!(breakpoints[2].id, "function:helper");
+                assert!(breakpoints[2].path.as_os_str().is_empty());
+                assert_eq!(breakpoints[2].function_name.as_deref(), Some("helper"));
+                assert_eq!(breakpoints[2].condition.as_deref(), Some("x > 1"));
             }
             other => panic!("unexpected event: {other:?}"),
         }
