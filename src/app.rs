@@ -131,6 +131,14 @@ pub fn run() {
         println!("{APP_NAME} {VERSION}");
         return;
     }
+    // bucode's stylesheet defines every class it uses; Tailwind's utility
+    // scanner only adds startup/first-use cost.
+    blenderui::set_tailwind(false);
+    // Warm the embedded TextMate grammar set off the UI thread while the
+    // window and workspace are being created.
+    let _ = std::thread::Builder::new()
+        .name("bucode-syntax-warm".into())
+        .spawn(crate::model::syntax::prewarm);
     load_fonts();
     if let Some(out) = cli.screenshot.clone() {
         screenshot_mode(&cli, &out);
@@ -189,7 +197,7 @@ fn screenshot_mode(cli: &Cli, out: &std::path::Path) {
             .unwrap();
         let w = handle.id;
         // A few frames let the hidden text probe settle the measured advance.
-        for _ in 0..4 {
+        for _ in 0..3 {
             cx.draw(w);
         }
         match state.as_str() {
