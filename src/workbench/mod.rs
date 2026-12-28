@@ -4521,6 +4521,24 @@ impl Workbench {
                     self.clamp_scroll();
                 }
             }
+            "workbench.action.toggleMenuBar" => {
+                // Custom titlebars toggle between classic and compact; compact
+                // hides the menu labels while keeping the title bar.
+                let next = if self.settings.menu_bar_visible() {
+                    "compact"
+                } else {
+                    "classic"
+                };
+                if self.persist_user_setting(
+                    "window.menuBarVisibility",
+                    Value::String(next.to_string()),
+                ) {
+                    self.settings.menu_bar_visibility = next.to_string();
+                    if !self.settings.menu_bar_visible() {
+                        self.menu = None;
+                    }
+                }
+            }
             "workbench.action.toggleActivityBarVisibility" => {
                 let next = !self.settings.activity_bar_visible;
                 if self.persist_user_setting("workbench.activityBar.visible", Value::Bool(next)) {

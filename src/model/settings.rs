@@ -144,6 +144,9 @@ pub struct Settings {
     /// `workbench.activityBar.visible` (or `workbench.activityBar.location`
     /// not equal to `"hidden"`): show the left activity bar.
     pub activity_bar_visible: bool,
+    /// `window.menuBarVisibility`: "classic" | "visible" | "compact" |
+    /// "hidden" | "toggle".
+    pub menu_bar_visibility: String,
     /// `files.autoSave`: "off" | "afterDelay" | "onFocusChange".
     pub auto_save: String,
     /// `files.autoSaveDelay` in milliseconds.
@@ -185,6 +188,7 @@ impl Default for Settings {
             breadcrumbs: true,
             status_bar_visible: true,
             activity_bar_visible: true,
+            menu_bar_visibility: "classic".to_string(),
             auto_save: "off".to_string(),
             auto_save_delay_ms: 1000,
             format_on_save: false,
@@ -438,6 +442,16 @@ impl Settings {
                 s.activity_bar_visible = !location.trim().eq_ignore_ascii_case("hidden");
             }
         }
+        if let Some(val) = Self::lookup(v, &["window.menuBarVisibility"]) {
+            if let Some(raw) = val.as_str() {
+                let visibility = raw.trim().to_ascii_lowercase();
+                s.menu_bar_visibility = match visibility.as_str() {
+                    "default" | "classic" => "classic".to_string(),
+                    "visible" | "toggle" | "hidden" | "compact" => visibility,
+                    _ => s.menu_bar_visibility,
+                };
+            }
+        }
         if let Some(val) = Self::lookup(v, &["files.autoSave", "autoSave", "auto_save"]) {
             if let Some(t) = val.as_str() {
                 s.auto_save = t.to_string();
@@ -520,6 +534,15 @@ impl Settings {
             }
         }
         s
+    }
+
+    /// Whether the titlebar menu bar is shown. VS Code hides it in compact,
+    /// hidden, and toggle (until Alt is held) modes.
+    pub fn menu_bar_visible(&self) -> bool {
+        !matches!(
+            self.menu_bar_visibility.as_str(),
+            "hidden" | "compact" | "toggle"
+        )
     }
 }
 
@@ -904,6 +927,30 @@ mod tests {
         assert!(s.word_wrap);
         assert!(s.line_numbers);
         assert_eq!(s.auto_save_delay_ms, 100);
+    }
+
+    #[test]
+    fn menu_bar_visibility_reads_window_setting() {
+        let mut warnings = Vec::new();
+        for (raw, expected) in [
+            ("default", true),
+            ("classic", true),
+            ("visible", true),
+            ("compact", false),
+            ("hidden", false),
+            ("toggle", false),
+        ] {
+            let s = Settings::from_value(
+                &serde_json::json!({ "window.menuBarVisibility": raw }),
+                &mut warnings,
+            );
+            assert_eq!(s.menu_bar_visible(), expected, "visibility {raw}");
+            assert_eq!(s.menu_bar_visibility, if raw == "default" { "classic" } else { raw });
+        }
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let s = Settings::from_value(&serde_json::json!({}), &mut warnings);
+        assert!(s.menu_bar_visible());
+        assert_eq!(s.menu_bar_visibility, "classic");
     }
 
     #[test]

@@ -37,8 +37,9 @@ const MENUS: &[(CommandGroup, &str, &str, f32)] = &[
 
 impl Workbench {
     pub(crate) fn render_titlebar(&mut self, cx: &mut Context<Self>) -> Div {
+        let menu_bar_visible = self.settings.menu_bar_visible();
         let mut menubar = div().class("menubar");
-        for (group, label, id, _) in MENUS {
+        for (group, label, id, _) in MENUS.iter().filter(|_| menu_bar_visible) {
             let group = *group;
             let open = self.menu == Some(group);
             let classes = if open {
@@ -146,21 +147,26 @@ impl Workbench {
             None => img().src(TITLEBAR_LOGO_SRC),
         };
 
-        div()
+        let mut titlebar = div()
             .class("titlebar")
             .window_control_area(WindowControlArea::Drag)
             .child(
                 div()
                     .class("app-icon")
                     .child(logo.w(px(16.0)).h(px(19.0))),
-            )
-            .child(menubar)
-            .child(center)
-            .child(controls)
+            );
+        if menu_bar_visible {
+            titlebar = titlebar.child(menubar);
+        }
+        titlebar.child(center).child(controls)
     }
 
     /// The dropdown for the open menu, with a click-catching scrim beneath it.
     pub(crate) fn render_menu_layer(&mut self, cx: &mut Context<Self>) -> Option<Div> {
+        if !self.settings.menu_bar_visible() {
+            self.menu = None;
+            return None;
+        }
         let group = self.menu?;
         let x = MENUS
             .iter()

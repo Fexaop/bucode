@@ -582,6 +582,12 @@ pub const COMMANDS: &[Command] = &[
         keybinding: None,
     },
     Command {
+        id: "workbench.action.toggleMenuBar",
+        title: "Toggle Menu Bar",
+        group: CommandGroup::View,
+        keybinding: None,
+    },
+    Command {
         id: "workbench.action.toggleActivityBarVisibility",
         title: "Toggle Activity Bar Visibility",
         group: CommandGroup::View,

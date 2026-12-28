@@ -10170,6 +10170,67 @@ fn toggle_minimap_persists_and_rerenders() {
 }
 
 #[test]
+fn toggle_menu_bar_hides_menus_persists_and_reloads() {
+    let dir = temp_dir("toggle-menubar");
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "alpha\nbeta\n").unwrap();
+    let cfg = temp_config("toggle-menubar");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.draw(w);
+        assert!(wb(&h, cx).settings.menu_bar_visible());
+        assert!(cx.element_bounds(w, "menu-File").is_some());
+
+        // Opening a menu then toggling the menu bar away closes the dropdown.
+        let b = cx.element_bounds(w, "menu-File").unwrap();
+        cx.simulate_click(w, b.origin.x + 10.0, b.origin.y + 10.0);
+        cx.draw(w);
+        assert!(wb(&h, cx).menu.is_some());
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("workbench.action.toggleMenuBar", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(!wb.settings.menu_bar_visible());
+            assert_eq!(wb.settings.menu_bar_visibility, "compact");
+            assert!(wb.menu.is_none());
+            assert!(wb.status_message.is_none(), "{:?}", wb.status_message);
+        }
+        assert!(cx.element_bounds(w, "menu-File").is_none());
+        assert!(
+            cx.element_bounds(w, "title-center").is_some(),
+            "compact mode keeps the title bar"
+        );
+        let disk = std::fs::read_to_string(cfg.join("User/settings.json")).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&disk).unwrap();
+        assert_eq!(json["window.menuBarVisibility"], "compact");
+
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("workbench.action.toggleMenuBar", window, cx);
+        });
+        cx.draw(w);
+        assert!(wb(&h, cx).settings.menu_bar_visible());
+        assert_eq!(wb(&h, cx).settings.menu_bar_visibility, "classic");
+        assert!(cx.element_bounds(w, "menu-File").is_some());
+
+        // Hidden menus survive a fresh workbench load.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("workbench.action.toggleMenuBar", window, cx);
+        });
+        assert_eq!(wb(&h, cx).settings.menu_bar_visibility, "compact");
+        let h2 = open_with_config(cx, Some(&file), &cfg);
+        let w2 = h2.id;
+        cx.draw(w2);
+        assert!(!wb(&h2, cx).settings.menu_bar_visible());
+        assert!(cx.element_bounds(w2, "menu-File").is_none());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn toggle_activity_bar_visibility_persists_and_resizes_viewport() {
     let dir = temp_dir("toggle-activitybar");
     std::fs::write(dir.join("a.txt"), "alpha\nbeta\n").unwrap();

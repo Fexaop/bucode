@@ -292,6 +292,23 @@ impl Workbench {
         }
         if setting_matches(
             &query,
+            "Menu Bar Visibility",
+            "Controls the visibility of the menu bar.",
+            "window.menuBarVisibility",
+        ) {
+            rows.push(self.bool_setting_row(
+                scope,
+                "settings-row-menu-bar",
+                "Menu Bar Visibility",
+                "Controls the visibility of the menu bar.",
+                "window.menuBarVisibility",
+                s.menu_bar_visible(),
+                false,
+                cx,
+            ));
+        }
+        if setting_matches(
+            &query,
             "Activity Bar Visibility",
             "Controls whether the activity bar is visible.",
             "workbench.activityBar.visible",
@@ -638,6 +655,7 @@ impl Workbench {
                     "editor.minimap.enabled" => this.settings.minimap,
                     "editor.lineNumbers" => this.settings.line_numbers,
                     "breadcrumbs.enabled" => this.settings.breadcrumbs,
+                    "window.menuBarVisibility" => this.settings.menu_bar_visible(),
                     "workbench.activityBar.visible" => this.settings.activity_bar_visible,
                     "workbench.statusBar.visible" => this.settings.status_bar_visible,
                     "editor.formatOnSave" => this.settings.format_on_save,
@@ -647,7 +665,9 @@ impl Workbench {
                     }
                     _ => value,
                 };
-                let next = if string_value {
+                let next = if key == "window.menuBarVisibility" {
+                    json!(if current { "compact" } else { "classic" })
+                } else if string_value {
                     json!(if current { "off" } else { "on" })
                 } else {
                     json!(!current)
