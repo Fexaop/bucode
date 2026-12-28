@@ -910,15 +910,32 @@ impl Workbench {
         if self.task_terminals.len() > 8 {
             // Prefer evicting an exited terminal, but always enforce the hard
             // cap even when every background task is still running so PTYs and
-            // reader threads cannot grow without bound.
+            // reader threads cannot grow without bound. Run the same lifecycle
+            // cleanup as a natural exit so matchers, the extension host, and
+            // debug prelaunch waiters do not leak state.
             let index = self
                 .task_terminals
                 .iter()
                 .position(|terminal| terminal.closed)
                 .unwrap_or(0);
             let mut removed = self.task_terminals.remove(index);
+            let was_closed = removed.closed;
             if let Some(session) = removed.view.session.take() {
                 session.kill();
+            }
+            let problems = removed
+                .problem_matcher
+                .as_mut()
+                .map(|matcher| matcher.finish())
+                .unwrap_or_default();
+            removed.problem_matcher = None;
+            self.apply_task_problems(problems);
+            if !was_closed {
+                let execution_id = removed.execution_id.clone();
+                if let Some(host) = &self.exthost {
+                    host.notify_task_ended(&execution_id, None);
+                }
+                self.debug_prelaunch_task_exited(&execution_id, None, cx);
             }
         }
         self.panel_visible = true;
