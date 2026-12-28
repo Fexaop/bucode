@@ -14,22 +14,45 @@ use std::time::Instant;
 use blenderui::prelude::*;
 use bucode::workbench::Workbench;
 
-fn arg_value(args: &[String], name: &str, default: &str) -> String {
-    args.windows(2)
-        .find(|w| w[0] == name)
-        .map(|w| w[1].clone())
-        .unwrap_or_else(|| default.to_string())
+fn positive_arg(args: &[String], name: &str, default: usize) -> usize {
+    let Some(index) = args.iter().position(|arg| arg == name) else {
+        return default;
+    };
+    let Some(raw) = args.get(index + 1) else {
+        eprintln!("scroll-bench: {name} requires a value");
+        std::process::exit(2);
+    };
+    match raw.parse::<usize>() {
+        Ok(value) if value > 0 => value,
+        _ => {
+            eprintln!("scroll-bench: {name} must be a positive integer, got {raw:?}");
+            std::process::exit(2);
+        }
+    }
+}
+
+struct TempDirGuard {
+    path: std::path::PathBuf,
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let mb: usize = arg_value(&args, "--mb", "5").parse().unwrap_or(5);
-    let frames: usize = arg_value(&args, "--frames", "60").parse().unwrap_or(60);
+    let mb = positive_arg(&args, "--mb", 5);
+    let frames = positive_arg(&args, "--frames", 60);
     let json = args.iter().any(|a| a == "--json");
 
     // Generate a source-like file (~55 bytes/line).
-    let target_bytes = mb * 1024 * 1024;
-    let mut text = String::with_capacity(target_bytes + 128);
+    let target_bytes = mb.checked_mul(1024 * 1024).unwrap_or_else(|| {
+        eprintln!("scroll-bench: --mb is too large");
+        std::process::exit(2);
+    });
+    let mut text = String::with_capacity(target_bytes.saturating_add(128));
     let mut i = 0usize;
     while text.len() < target_bytes {
         text.push_str(&format!(
@@ -37,8 +60,10 @@ fn main() {
         ));
         i += 1;
     }
+    let generated_bytes = text.len();
     let dir = std::env::temp_dir().join(format!("bucode-scroll-bench-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
+    let _temp_guard = TempDirGuard { path: dir.clone() };
     let file = dir.join("big.rs");
     std::fs::write(&file, &text).unwrap();
     drop(text);
@@ -73,13 +98,11 @@ fn main() {
             .unwrap();
         let x = geom.0 + geom.2 * 0.5;
         let y = geom.1 + geom.3 * 0.5;
-        let stats = h
-            .update(cx, |wb, _, _| {
-                (wb.docs[0].doc.line_count(), wb.docs[0].doc.char_len())
-            })
+        let line_count = h
+            .update(cx, |wb, _, _| wb.docs[0].doc.line_count())
             .unwrap();
-        lines = stats.0;
-        bytes = stats.1;
+        lines = line_count;
+        bytes = generated_bytes;
         // Scroll down and back up several times; each simulate + draw is one
         // user-visible frame.
         for f in 0..frames {
@@ -126,5 +149,4 @@ fn main() {
             slowest
         );
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }

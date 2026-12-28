@@ -99,11 +99,35 @@ fn parse_args() -> Args {
         eprintln!("pass exactly one of --mb <n> or --lines <n>");
         usage();
     }
+    if let Some(mb) = args.mb {
+        if !mb.is_finite() || mb <= 0.0 {
+            eprintln!("--mb must be a positive finite number");
+            usage();
+        }
+    } else if args.lines == Some(0) {
+        eprintln!("--lines must be > 0");
+        usage();
+    }
     if args.edits == 0 {
         eprintln!("--edits must be > 0");
         usage();
     }
     args
+}
+
+/// Remove the temporary document on every exit path, including panics;
+/// `--keep` disarms the guard.
+struct TempFileGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 }
 
 // ---- /proc memory ---------------------------------------------------------
@@ -535,6 +559,10 @@ fn main() {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let temp_path = std::env::temp_dir().join(format!("bucode-largefile-bench-{pid}-{nonce}.rs"));
+    let _temp_guard = TempFileGuard {
+        path: temp_path.clone(),
+        active: !args.keep,
+    };
 
     // ---- 1. generate + construct ----
     let gen_start = Instant::now();
@@ -670,6 +698,10 @@ fn main() {
     let save_mb_s = mib_per_s(input_bytes, save_ms);
     let saved_meta = std::fs::metadata(&temp_path).ok();
     let saved_bytes = saved_meta.as_ref().map(|m| m.len() as usize).unwrap_or(0);
+    assert_eq!(
+        saved_bytes, input_bytes,
+        "save() wrote unexpected byte count"
+    );
     let dirty_after_save = doc.dirty;
     let rss_after_save = rss_mib();
     let hwm_after_save = hwm_mib();
@@ -717,9 +749,6 @@ fn main() {
     let reopen_dirty = reopened.dirty;
     drop(reopened);
 
-    if !args.keep {
-        let _ = std::fs::remove_file(&temp_path);
-    }
     let hwm_final = hwm_mib();
     let rss_final = rss_mib();
 
