@@ -93,6 +93,7 @@ const state = {
   treeProviders: new Map(), // viewId -> { provider, token, elements, nextHandle }
   webviews: new Map(), // panelId -> { fireMessage, fireDispose }
   languageProviders: new Map(), // providerId -> { id, kind, selector, provider, token, extra }
+  languageConfigurations: new Map(), // languageId -> { configuration, token }
   themeKind: 'dark',
   envLogLevel: 3,
   sessionId: `bucode-${process.pid}-${Date.now()}`,
@@ -1476,6 +1477,138 @@ async function handleLanguageRequest(msg) {
 }
 
 // ---------------------------------------------------------------------------
+// Language configuration serialization (RegExp/object values -> JSON)
+// ---------------------------------------------------------------------------
+
+function regexJson(value) {
+  if (value instanceof RegExp) return { source: value.source, flags: value.flags || '' };
+  if (typeof value === 'string') return { source: value, flags: '' };
+  return undefined;
+}
+
+function bracketsJson(value) {
+  if (!Array.isArray(value)) return undefined;
+  const out = [];
+  for (const item of value) {
+    if (Array.isArray(item) && item.length >= 2) {
+      out.push([String(item[0]), String(item[1])]);
+    }
+  }
+  return out;
+}
+
+function pairListJson(value) {
+  if (!Array.isArray(value)) return undefined;
+  const out = [];
+  for (const item of value) {
+    if (Array.isArray(item) && item.length >= 2) {
+      out.push({ open: String(item[0]), close: String(item[1]) });
+    } else if (
+      item &&
+      typeof item === 'object' &&
+      item.open !== undefined &&
+      item.close !== undefined
+    ) {
+      const pair = { open: String(item.open), close: String(item.close) };
+      if (Array.isArray(item.notIn)) pair.notIn = item.notIn.map(String);
+      out.push(pair);
+    }
+  }
+  return out;
+}
+
+function serializeLanguageConfiguration(configuration) {
+  if (!configuration || typeof configuration !== 'object') return null;
+  const out = {};
+  if (configuration.comments && typeof configuration.comments === 'object') {
+    const comments = {};
+    if (typeof configuration.comments.lineComment === 'string') {
+      comments.lineComment = configuration.comments.lineComment;
+    }
+    if (
+      Array.isArray(configuration.comments.blockComment) &&
+      configuration.comments.blockComment.length >= 2
+    ) {
+      comments.blockComment = [
+        String(configuration.comments.blockComment[0]),
+        String(configuration.comments.blockComment[1]),
+      ];
+    }
+    if (Object.keys(comments).length > 0) out.comments = comments;
+  }
+  const brackets = bracketsJson(configuration.brackets);
+  if (brackets && brackets.length > 0) out.brackets = brackets;
+  const autoClosingPairs = pairListJson(configuration.autoClosingPairs);
+  if (autoClosingPairs && autoClosingPairs.length > 0) {
+    out.autoClosingPairs = autoClosingPairs;
+  }
+  const surroundingPairs = pairListJson(configuration.surroundingPairs);
+  if (surroundingPairs && surroundingPairs.length > 0) {
+    out.surroundingPairs = surroundingPairs;
+  }
+  const wordPattern = regexJson(configuration.wordPattern);
+  if (wordPattern) out.wordPattern = wordPattern;
+  if (configuration.indentationRules && typeof configuration.indentationRules === 'object') {
+    const rules = {};
+    for (const key of [
+      'increaseIndentPattern',
+      'decreaseIndentPattern',
+      'indentNextLinePattern',
+      'disableIndentNextLinePattern',
+      'unIndentedLinePattern',
+    ]) {
+      const regex = regexJson(configuration.indentationRules[key]);
+      if (regex) rules[key] = regex;
+    }
+    if (Object.keys(rules).length > 0) out.indentationRules = rules;
+  }
+  if (configuration.folding && typeof configuration.folding === 'object') {
+    const folding = {};
+    if (typeof configuration.folding.offSide === 'boolean') {
+      folding.offSide = configuration.folding.offSide;
+    }
+    if (configuration.folding.markers && typeof configuration.folding.markers === 'object') {
+      const markers = {};
+      const start = regexJson(configuration.folding.markers.start);
+      const end = regexJson(configuration.folding.markers.end);
+      if (start) markers.start = start;
+      if (end) markers.end = end;
+      if (Object.keys(markers).length > 0) folding.markers = markers;
+    }
+    if (Object.keys(folding).length > 0) out.folding = folding;
+  }
+  const colorizedBracketPairs = bracketsJson(configuration.colorizedBracketPairs);
+  if (colorizedBracketPairs && colorizedBracketPairs.length > 0) {
+    out.colorizedBracketPairs = colorizedBracketPairs;
+  }
+  if (Array.isArray(configuration.onEnterRules) && configuration.onEnterRules.length > 0) {
+    const rules = [];
+    for (const raw of configuration.onEnterRules) {
+      if (!raw || typeof raw !== 'object') continue;
+      const rule = {};
+      for (const key of ['beforeText', 'previousLineText', 'afterText']) {
+        const regex = regexJson(raw[key]);
+        if (regex) rule[key] = regex;
+      }
+      if (raw.action && typeof raw.action === 'object') {
+        const action = {};
+        if (typeof raw.action.indent === 'string') action.indent = raw.action.indent;
+        if (raw.action.appendText !== undefined && raw.action.appendText !== null) {
+          action.appendText = String(raw.action.appendText);
+        }
+        if (typeof raw.action.removeText === 'number') {
+          action.removeText = raw.action.removeText;
+        }
+        if (Object.keys(action).length > 0) rule.action = action;
+      }
+      if (Object.keys(rule).length > 0) rules.push(rule);
+    }
+    if (rules.length > 0) out.onEnterRules = rules;
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
 // Bridge installed before the shim/extension code runs
 // ---------------------------------------------------------------------------
 
@@ -1911,6 +2044,22 @@ const bridge = {
     if (!existing) return;
     if (token && existing.token && existing.token !== token) return;
     state.languageProviders.delete(key);
+  },
+  setLanguageConfiguration(languageId, configuration, token) {
+    const language = String(languageId === undefined || languageId === null ? '' : languageId);
+    if (!language) return;
+    const serialized = serializeLanguageConfiguration(configuration);
+    if (!serialized) return;
+    state.languageConfigurations.set(language, { configuration: serialized, token });
+    send({ type: 'languageConfiguration', language, configuration: serialized });
+  },
+  disposeLanguageConfiguration(languageId, token) {
+    const language = String(languageId === undefined || languageId === null ? '' : languageId);
+    const existing = state.languageConfigurations.get(language);
+    if (!existing) return;
+    if (token && existing.token && existing.token !== token) return;
+    state.languageConfigurations.delete(language);
+    send({ type: 'languageConfiguration', language, configuration: null });
   },
   dispatch: {
     activeEditorChanged() {},

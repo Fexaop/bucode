@@ -984,6 +984,13 @@ pub enum ExtHostEvent {
         result: Value,
         error: Option<String>,
     },
+    /// `vscode.languages.setLanguageConfiguration(...)` was called for a
+    /// language id. `configuration` is the normalized JSON shape; `Null`
+    /// means the extension disposed its registration.
+    LanguageConfiguration {
+        language_id: String,
+        configuration: Value,
+    },
     /// The Bun process exited (stdout closed and the child was reaped).
     Exited { code: Option<i32> },
 }
@@ -2131,6 +2138,14 @@ struct RawLanguageResponse {
     error: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct RawLanguageConfiguration {
+    #[serde(default)]
+    language: String,
+    #[serde(default)]
+    configuration: Value,
+}
+
 fn default_output_channel() -> String {
     "Extension Host".to_string()
 }
@@ -2502,6 +2517,14 @@ fn parse_event(value: Value) -> Result<Option<ExtHostEvent>, String> {
                 ok: raw.ok,
                 result: raw.result,
                 error: raw.error,
+            }
+        }
+        "languageConfiguration" => {
+            let raw: RawLanguageConfiguration = serde_json::from_value(value)
+                .map_err(|e| format!("bad languageConfiguration event: {e}"))?;
+            ExtHostEvent::LanguageConfiguration {
+                language_id: raw.language,
+                configuration: raw.configuration,
             }
         }
         _ => return Ok(None),

@@ -155,6 +155,7 @@ impl Workbench {
         self.ext_view_containers.clear();
         self.ext_sidebar_container.clear();
         self.ext_context_keys.clear();
+        self.ext_language_configurations.clear();
         self.ext_tree.clear();
         self.ext_webviews.clear();
         self.ext_progress.clear();
@@ -207,6 +208,7 @@ impl Workbench {
         self.ext_view_containers.clear();
         self.ext_sidebar_container.clear();
         self.ext_context_keys.clear();
+        self.ext_language_configurations.clear();
         self.ext_tree.clear();
         self.ext_webviews.clear();
         self.ext_progress.clear();
@@ -370,6 +372,7 @@ impl Workbench {
             } => {
                 self.extensions = extensions;
                 self.ext_context_keys.clear();
+                self.ext_language_configurations.clear();
                 let key_warnings = self.rebuild_keymap();
                 if !key_warnings.is_empty() {
                     self.push_output(format!("Keybindings: {}", key_warnings.join("; ")));
@@ -1143,6 +1146,17 @@ impl Workbench {
                     self.send_debug_ack(request_id, false, Some(error), Some(list));
                 }
             },
+            ExtHostEvent::LanguageConfiguration {
+                language_id,
+                configuration,
+            } => {
+                if configuration.is_null() {
+                    self.ext_language_configurations.remove(&language_id);
+                } else {
+                    self.ext_language_configurations
+                        .insert(language_id, configuration);
+                }
+            }
             ExtHostEvent::Exited { code } => {
                 self.exthost = None;
                 self.exthost_ready = false;
@@ -1153,6 +1167,7 @@ impl Workbench {
                 self.ext_view_containers.clear();
                 self.ext_sidebar_container.clear();
                 self.ext_context_keys.clear();
+                self.ext_language_configurations.clear();
                 self.ext_tree.clear();
                 self.ext_webviews.clear();
                 self.ext_progress.clear();

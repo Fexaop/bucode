@@ -706,6 +706,8 @@ pub struct Workbench {
     pub ext_sidebar_container: String,
     /// Dynamic context keys set by extensions through `setContext`.
     pub ext_context_keys: HashMap<String, Value>,
+    /// Language configurations registered through `languages.setLanguageConfiguration`.
+    pub ext_language_configurations: HashMap<String, Value>,
     pub ext_progress: BTreeMap<i64, ExtProgressState>,
     pub ext_notifications: Vec<ExtNotification>,
     pub ext_tree: BTreeMap<String, ExtTreeViewState>,
@@ -847,6 +849,7 @@ impl Workbench {
             ext_view_containers: Vec::new(),
             ext_sidebar_container: String::new(),
             ext_context_keys: HashMap::new(),
+            ext_language_configurations: HashMap::new(),
             ext_progress: BTreeMap::new(),
             ext_notifications: Vec::new(),
             ext_tree: BTreeMap::new(),

@@ -4672,3 +4672,113 @@ exports.activate = function (context) {
     assert_eq!(code, Some(0));
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn language_configuration_is_bridged_and_disposed() {
+    let root = temp_root("language-config");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    let source = r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  const disposable = vscode.languages.setLanguageConfiguration('langtest', {
+    comments: { lineComment: '//', blockComment: ['/*', '*/'] },
+    brackets: [['{', '}'], ['(', ')']],
+    autoClosingPairs: [{ open: '(', close: ')', notIn: ['string'] }, { open: '"', close: '"' }],
+    surroundingPairs: [['[', ']']],
+    wordPattern: /[A-Za-z]+/i,
+    indentationRules: { increaseIndentPattern: /\{$/ },
+    folding: { offSide: true, markers: { start: /#region/, end: /#endregion/ } },
+    colorizedBracketPairs: [['{', '}']],
+    onEnterRules: [{ beforeText: /\{$/, action: { indent: 'indent' } }]
+  });
+  vscode.commands.registerCommand('config.dispose', function () {
+    disposable.dispose();
+  });
+  vscode.window.showInformationMessage('config-set');
+  return { disposable };
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "lang-config",
+        &json!({
+            "name": "lang-config",
+            "version": "0.1.0",
+            "main": "index.js",
+            "activationEvents": ["onStartupFinished"]
+        }),
+        "index.js",
+        source,
+    );
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace.clone()),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    h.wait_ready(timeout);
+    wait_info_message(&mut h, timeout, "config-set");
+    let event = h
+        .wait_for(timeout, |event| {
+            matches!(event, ExtHostEvent::LanguageConfiguration { .. })
+        })
+        .expect("languageConfiguration event");
+    match event {
+        ExtHostEvent::LanguageConfiguration {
+            language_id,
+            configuration,
+        } => {
+            assert_eq!(language_id, "langtest");
+            assert_eq!(
+                configuration,
+                json!({
+                    "comments": { "lineComment": "//", "blockComment": ["/*", "*/"] },
+                    "brackets": [["{", "}"], ["(", ")"]],
+                    "autoClosingPairs": [
+                        { "open": "(", "close": ")", "notIn": ["string"] },
+                        { "open": "\"", "close": "\"" }
+                    ],
+                    "surroundingPairs": [{ "open": "[", "close": "]" }],
+                    "wordPattern": { "source": "[A-Za-z]+", "flags": "i" },
+                    "indentationRules": {
+                        "increaseIndentPattern": { "source": "\\{$", "flags": "" }
+                    },
+                    "folding": {
+                        "offSide": true,
+                        "markers": {
+                            "start": { "source": "#region", "flags": "" },
+                            "end": { "source": "#endregion", "flags": "" }
+                        }
+                    },
+                    "colorizedBracketPairs": [["{", "}"]],
+                    "onEnterRules": [{
+                        "beforeText": { "source": "\\{$", "flags": "" },
+                        "action": { "indent": "indent" }
+                    }]
+                })
+            );
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    assert!(h.host.execute_command("config.dispose", 1));
+    let removed = h
+        .wait_for(timeout, |event| {
+            matches!(event, ExtHostEvent::LanguageConfiguration { .. })
+        })
+        .expect("languageConfiguration removal event");
+    match removed {
+        ExtHostEvent::LanguageConfiguration {
+            language_id,
+            configuration,
+        } => {
+            assert_eq!(language_id, "langtest");
+            assert!(configuration.is_null(), "expected null, got {configuration}");
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let _ = fs::remove_dir_all(&root);
+}

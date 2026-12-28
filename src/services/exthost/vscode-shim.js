@@ -5420,7 +5420,18 @@ const languages = {
     return createLanguageStatusItem(id, selector);
   },
   createDiagnosticCollection: diagnosticCollection,
-  setLanguageConfiguration: () => noopDisposable(),
+  setLanguageConfiguration(language, configuration) {
+    const id = String(language === undefined || language === null ? '' : language);
+    const token = {};
+    if (typeof bridge.setLanguageConfiguration === 'function') {
+      bridge.setLanguageConfiguration(id, configuration, token);
+    }
+    return new Disposable(() => {
+      if (typeof bridge.disposeLanguageConfiguration === 'function') {
+        bridge.disposeLanguageConfiguration(id, token);
+      }
+    });
+  },
   setTextDocumentLanguage(document, languageId) {
     if (document) document.languageId = languageId;
     return Promise.resolve(document);
