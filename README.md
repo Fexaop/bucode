@@ -1,5 +1,5 @@
 <h1 align="center">
-  <img src="docs/branding/bucode-icon.svg" alt="bucode logo" width="88">
+  <img src="assets/icons/bucode-logo.svg" alt="bucode logo" width="76">
 </h1>
 
 <p align="center">
