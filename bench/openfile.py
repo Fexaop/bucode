@@ -119,6 +119,8 @@ def run_once(app, data_dir, scenario, env, args, scratch, round_index):
             proc.wait(timeout=2)
         except subprocess.TimeoutExpired:
             pass
+        if app.name == 'vscode':
+            harness.apply_exthost_log_pid(metrics, app_log_path, info['_processes_detail'])
         return metrics
     except Exception as exc:  # noqa: BLE001 - report the failed run in the table
         metrics['error'] = f'{type(exc).__name__}: {exc}'

@@ -275,6 +275,24 @@ def quit_app(win_id, root_pid, pids, timeout=30.0):
         time.sleep(0.005)
 
 
+def apply_exthost_log_pid(metrics, app_log_path, process_details):
+    """Recover VS Code's extension-host pid from the line it logs on exit.
+
+    Electron overwrites /proc/<pid>/cmdline on Linux, so the command-line
+    matcher in sampler.py cannot identify the extension host; the main log
+    prints its pid only when it exits, after the sampler has finished.
+    """
+    found = re.findall(r'Extension host with pid (\d+)', read_text(app_log_path))
+    if not found:
+        return
+    target = int(found[-1])
+    for pid, pss, _ in process_details:
+        if pid == target:
+            metrics['exthost_pss_mib'] = pss
+            metrics['exthost_processes'] = 1
+            return
+
+
 def shutdown_app(proc, pids=(), win_id=None, timeout=10.0):
     """Ask the app to quit, wait for its tree, then force-kill leftovers."""
     tracked = set(pids) | {proc.pid}
@@ -587,16 +605,7 @@ def run_once(app, data_dir, folder, env, long_run, args, scratch, round_index):
         except subprocess.TimeoutExpired:
             pass
         if long_run and app.name == 'vscode':
-            # VS Code overwrites its process argv on Linux, so its extension host
-            # can miss the command-line match. Its main log names the pid on exit.
-            found_pids = re.findall(r'Extension host with pid (\d+)', read_text(app_log_path))
-            if found_pids:
-                target = int(found_pids[-1])
-                for pid, pss, _ in info['_processes_detail']:
-                    if pid == target:
-                        metrics['exthost_pss_mib'] = pss
-                        metrics['exthost_processes'] = 1
-                        break
+            apply_exthost_log_pid(metrics, app_log_path, info['_processes_detail'])
         return metrics
     except Exception as exc:  # noqa: BLE001 - benchmark harness reports the failure
         metrics['error'] = f'{type(exc).__name__}: {exc}'
