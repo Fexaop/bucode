@@ -1,73 +1,254 @@
 //! Theme state for the workbench: built-in and extension-contributed color
 //! themes and icon themes, plus the small helpers that resolve and apply them.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use blenderui::prelude::*;
 
 use crate::model::settings::Theme;
 use crate::model::syntax::Language;
 use crate::model::theme::{
-    ColorTheme, IconDefinition, IconTheme, find_color_theme, find_icon_theme,
-    load_color_theme_file, load_icon_theme_file,
+    ColorTheme, IconDefinition, IconTheme, find_color_theme, find_color_theme_index,
+    find_icon_theme, find_icon_theme_index, load_color_theme_file, load_icon_theme_file,
+    theme_kind_for_ui_theme,
 };
 
 use super::{PalettePayload, Workbench};
 
+const THEME_DECL_CACHE_LIMIT: usize = 64;
+
+#[derive(Default)]
+struct ThemeDeclCache {
+    entries: HashMap<String, Arc<[blenderui::css::Decl]>>,
+}
+
+impl ThemeDeclCache {
+    fn shared(&mut self, css: &str) -> Arc<[blenderui::css::Decl]> {
+        if let Some(decls) = self.entries.get(css) {
+            return Arc::clone(decls);
+        }
+        use blenderui::css::{Value, parse_declarations};
+        let decls: Arc<[blenderui::css::Decl]> = parse_declarations(css)
+            .into_iter()
+            .map(|mut decl| {
+                let tokens: Vec<_> = decl.value.iter().cloned().collect();
+                decl.value = Value::Shared(tokens.into());
+                decl
+            })
+            .collect::<Vec<_>>()
+            .into();
+        if self.entries.len() >= THEME_DECL_CACHE_LIMIT {
+            self.entries.clear();
+        }
+        self.entries.insert(css.to_owned(), Arc::clone(&decls));
+        decls
+    }
+}
+
+thread_local! {
+    static THEME_DECL_CACHE: RefCell<ThemeDeclCache> = RefCell::new(ThemeDeclCache::default());
+}
+
 /// Parse a theme declaration block into BUI `Decl`s whose token values are
 /// shared `Arc`s; cloning them into the element style each frame is cheap
-/// (only refcount bumps) instead of reparsing CSS on every render.
-pub(super) fn shared_theme_decls(css: &str) -> Vec<blenderui::css::Decl> {
-    use blenderui::css::{Value, parse_declarations};
-    parse_declarations(css)
-        .into_iter()
-        .map(|mut decl| {
-            let tokens: Vec<_> = decl.value.iter().cloned().collect();
-            decl.value = Value::Shared(tokens.into());
-            decl
-        })
-        .collect()
+/// (only refcount bumps) instead of reparsing CSS on every render. Parsed
+/// blocks are cached by content (bounded) so theme previews and glyph styles
+/// reuse `Decl`s too.
+pub(super) fn shared_theme_decls(css: &str) -> Arc<[blenderui::css::Decl]> {
+    THEME_DECL_CACHE.with(|cache| {
+        if let Some(decls) = cache.borrow().entries.get(css) {
+            return Arc::clone(decls);
+        }
+        cache.borrow_mut().shared(css)
+    })
 }
 
 impl Workbench {
     /// Re-resolve the active color and icon theme from settings. Called after
     /// settings load, palette selection and extension theme discovery.
     pub(super) fn apply_theme_state(&mut self) {
-        let active = find_color_theme(&self.builtin_color_themes, &self.settings.color_theme)
-            .or_else(|| find_color_theme(&self.extension_color_themes, &self.settings.color_theme))
-            .cloned()
-            .or_else(|| self.builtin_color_themes.first().cloned())
-            .unwrap_or_else(|| {
-                find_color_theme(&crate::model::theme::builtin_color_themes(), "Dark Modern")
-                    .cloned()
-                    .expect("Dark Modern built-in theme")
-            });
-        self.settings.theme = active.kind;
-        self.theme_css = active.css();
-        self.theme_decls = shared_theme_decls(&self.theme_css);
-        self.active_color_theme = active;
+        let color_name = self.settings.color_theme.clone();
+        self.ensure_color_theme_loaded(&color_name);
+        let icon_name = self.settings.icon_theme.clone();
+        self.ensure_icon_theme_loaded(&icon_name);
 
-        let icon = find_icon_theme(&self.builtin_icon_themes, &self.settings.icon_theme)
+        let active_color = find_color_theme(&self.builtin_color_themes, &self.settings.color_theme)
+            .or_else(|| find_color_theme(&self.extension_color_themes, &self.settings.color_theme))
+            .or_else(|| self.builtin_color_themes.first())
+            .or_else(|| {
+                find_color_theme(crate::model::theme::builtin_color_themes_ref(), "Dark Modern")
+            })
+            .expect("Dark Modern built-in theme");
+        let kind = active_color.kind;
+        let color_changed = self.theme_css.is_empty() || self.active_color_theme != *active_color;
+        let new_color = color_changed.then(|| active_color.clone());
+        self.settings.theme = kind;
+        if let Some(active) = new_color {
+            let decls = shared_theme_decls(active.css());
+            self.theme_css = active.css().to_owned();
+            self.theme_decls = decls.as_ref().to_vec();
+            self.active_color_theme = active;
+        }
+
+        let active_icon = find_icon_theme(&self.builtin_icon_themes, &self.settings.icon_theme)
             .or_else(|| find_icon_theme(&self.extension_icon_themes, &self.settings.icon_theme))
-            .cloned()
-            .or_else(|| self.builtin_icon_themes.first().cloned())
-            .unwrap_or_else(|| {
-                find_icon_theme(&crate::model::theme::builtin_icon_themes(), "Bucode Classic")
-                    .cloned()
-                    .expect("Bucode Classic built-in icon theme")
-            });
-        self.active_icon_theme = icon;
+            .or_else(|| self.builtin_icon_themes.first())
+            .or_else(|| {
+                find_icon_theme(crate::model::theme::builtin_icon_themes_ref(), "Bucode Classic")
+            })
+            .expect("Bucode Classic built-in icon theme");
+        let new_icon = (self.active_icon_theme != *active_icon).then(|| active_icon.clone());
+        if let Some(icon) = new_icon {
+            self.active_icon_theme = icon;
+        }
         self.sync_exthost_theme();
     }
 
-    /// Load `contributes.themes` and `contributes.iconThemes` from discovered
-    /// extension manifests. This is filesystem-only: extensions do not need to
-    /// activate for their themes to be available.
+    fn hydrate_extension_color_theme(&mut self, index: usize) -> bool {
+        let Some(theme) = self.extension_color_themes.get(index) else {
+            return false;
+        };
+        if !theme.is_unloaded() {
+            return true;
+        }
+        let Some(meta) = theme.lazy_meta().cloned() else {
+            return true;
+        };
+        let Some(path) = theme.path.clone() else {
+            return true;
+        };
+        let id = theme.id.clone();
+        match load_color_theme_file(&path, &id, &meta.fallback_label) {
+            Ok(theme) => {
+                let theme = theme.apply_contribution(&meta);
+                let label = theme.label.clone();
+                self.extension_color_themes[index] = theme;
+                self.push_output(format!(
+                    "Loaded color theme '{label}' from {}",
+                    meta.extension_id
+                ));
+                true
+            }
+            Err(err) => {
+                self.push_output(format!(
+                    "Color theme '{}' failed: {err}",
+                    meta.contribution_label
+                ));
+                self.extension_color_themes.remove(index);
+                false
+            }
+        }
+    }
+
+    fn hydrate_extension_icon_theme(&mut self, index: usize) -> bool {
+        let Some(theme) = self.extension_icon_themes.get(index) else {
+            return false;
+        };
+        if !theme.is_unloaded() {
+            return true;
+        }
+        let Some(meta) = theme.lazy_meta().cloned() else {
+            return true;
+        };
+        let id = theme.id.clone();
+        match load_icon_theme_file(&meta.path, &id, &meta.fallback_label) {
+            Ok(theme) => {
+                let theme = theme.apply_contribution(&meta);
+                let label = theme.label.clone();
+                self.extension_icon_themes[index] = theme;
+                self.push_output(format!(
+                    "Loaded icon theme '{label}' from {}",
+                    meta.extension_id
+                ));
+                true
+            }
+            Err(err) => {
+                self.push_output(format!(
+                    "Icon theme '{}' failed: {err}",
+                    meta.contribution_label
+                ));
+                self.extension_icon_themes.remove(index);
+                false
+            }
+        }
+    }
+
+    /// Ensure the color theme `name` is hydrated if it is a pending extension
+    /// contribution. Built-ins need no load; themes whose manifest labels are
+    /// localized (`%...`) or missing are loaded until one matches the name.
+    fn ensure_color_theme_loaded(&mut self, name: &str) {
+        if find_color_theme(&self.builtin_color_themes, name).is_some() {
+            return;
+        }
+        if let Some(index) = find_color_theme_index(&self.extension_color_themes, name) {
+            self.hydrate_extension_color_theme(index);
+            return;
+        }
+        let mut index = 0;
+        while index < self.extension_color_themes.len() {
+            let unknown_label = {
+                let theme = &self.extension_color_themes[index];
+                theme.is_unloaded()
+                    && theme.lazy_meta().is_some_and(|meta| {
+                        meta.contribution_label.is_empty()
+                            || meta.contribution_label.starts_with('%')
+                    })
+            };
+            if unknown_label {
+                if !self.hydrate_extension_color_theme(index) {
+                    continue;
+                }
+                if find_color_theme(&self.extension_color_themes, name).is_some() {
+                    return;
+                }
+            }
+            index += 1;
+        }
+    }
+
+    fn ensure_icon_theme_loaded(&mut self, name: &str) {
+        if find_icon_theme(&self.builtin_icon_themes, name).is_some() {
+            return;
+        }
+        if let Some(index) = find_icon_theme_index(&self.extension_icon_themes, name) {
+            self.hydrate_extension_icon_theme(index);
+            return;
+        }
+        let mut index = 0;
+        while index < self.extension_icon_themes.len() {
+            let unknown_label = {
+                let theme = &self.extension_icon_themes[index];
+                theme.is_unloaded()
+                    && theme.lazy_meta().is_some_and(|meta| {
+                        meta.contribution_label.is_empty()
+                            || meta.contribution_label.starts_with('%')
+                    })
+            };
+            if unknown_label {
+                if !self.hydrate_extension_icon_theme(index) {
+                    continue;
+                }
+                if find_icon_theme(&self.extension_icon_themes, name).is_some() {
+                    return;
+                }
+            }
+            index += 1;
+        }
+    }
+
+    /// Register `contributes.themes` and `contributes.iconThemes` from
+    /// discovered extension manifests as lightweight placeholders. JSON files
+    /// are read only when a theme is applied or previewed; extensions do not
+    /// need to activate for their themes to be listed.
     pub(super) fn load_extension_themes(&mut self) {
-        self.extension_color_themes.clear();
-        self.extension_icon_themes.clear();
-        let extensions = self.extensions.clone();
-        for ext in &extensions {
+        let had_entries = !self.extension_color_themes.is_empty()
+            || !self.extension_icon_themes.is_empty();
+        let mut color_themes = Vec::new();
+        let mut icon_themes = Vec::new();
+        for ext in &self.extensions {
             if !ext.enabled {
                 continue;
             }
@@ -85,34 +266,23 @@ impl Workbench {
                 } else {
                     contribution.label.clone()
                 };
-                match load_color_theme_file(&contribution.path, &id, &fallback) {
-                    Ok(mut theme) => {
-                        // The manifest `uiTheme` hint wins over a missing type.
-                        let lower = contribution
-                            .ui_theme
-                            .as_deref()
-                            .unwrap_or("")
-                            .to_ascii_lowercase();
-                        if lower == "vs" || lower == "vs-light" || lower == "hc-light" {
-                            theme.kind = Theme::Light;
-                        } else if lower.starts_with("hc") {
-                            theme.kind = Theme::HighContrast;
-                        } else if lower == "vs-dark" {
-                            theme.kind = Theme::Dark;
-                        }
-                        // Prefer the localized manifest label (what VS Code shows in its
-                        // picker) over a raw theme-file `name`.
-                        if !contribution.label.is_empty() && !contribution.label.starts_with('%') {
-                            theme.label = contribution.label.clone();
-                        }
-                        let label = theme.label.clone();
-                        self.extension_color_themes.push(theme);
-                        self.push_output(format!("Loaded color theme '{label}' from {}", ext.id));
-                    }
-                    Err(err) => {
-                        self.push_output(format!("Color theme '{}' failed: {err}", contribution.label));
-                    }
-                }
+                let label = if !contribution.label.is_empty() && !contribution.label.starts_with('%') {
+                    contribution.label.clone()
+                } else {
+                    fallback.clone()
+                };
+                let kind = theme_kind_for_ui_theme(contribution.ui_theme.as_deref())
+                    .unwrap_or(Theme::Dark);
+                color_themes.push(ColorTheme::unloaded(
+                    id,
+                    label,
+                    kind,
+                    contribution.path.clone(),
+                    ext.id.clone(),
+                    contribution.label.clone(),
+                    fallback,
+                    contribution.ui_theme.clone(),
+                ));
             }
             for contribution in &ext.icon_themes {
                 if contribution.path.as_os_str().is_empty() {
@@ -128,22 +298,27 @@ impl Workbench {
                 } else {
                     contribution.label.clone()
                 };
-                match load_icon_theme_file(&contribution.path, &id, &fallback) {
-                    Ok(mut theme) => {
-                        if !contribution.label.is_empty() && !contribution.label.starts_with('%') {
-                            theme.label = contribution.label.clone();
-                        }
-                        let label = theme.label.clone();
-                        self.extension_icon_themes.push(theme);
-                        self.push_output(format!("Loaded icon theme '{label}' from {}", ext.id));
-                    }
-                    Err(err) => {
-                        self.push_output(format!("Icon theme '{}' failed: {err}", contribution.label));
-                    }
-                }
+                let label = if !contribution.label.is_empty() && !contribution.label.starts_with('%') {
+                    contribution.label.clone()
+                } else {
+                    fallback.clone()
+                };
+                icon_themes.push(IconTheme::unloaded(
+                    id,
+                    label,
+                    contribution.path.clone(),
+                    ext.id.clone(),
+                    contribution.label.clone(),
+                    fallback,
+                ));
             }
         }
-        self.apply_theme_state();
+        let added = !color_themes.is_empty() || !icon_themes.is_empty();
+        self.extension_color_themes = color_themes;
+        self.extension_icon_themes = icon_themes;
+        if added || had_entries {
+            self.apply_theme_state();
+        }
     }
 
     /// All selectable color themes: built-ins first, then extension themes.
@@ -166,6 +341,7 @@ impl Workbench {
 
     /// Select a color theme by id or label, persisting `workbench.colorTheme`.
     pub fn select_color_theme(&mut self, name: &str) -> bool {
+        self.ensure_color_theme_loaded(name);
         let resolved = find_color_theme(&self.builtin_color_themes, name)
             .or_else(|| find_color_theme(&self.extension_color_themes, name))
             .cloned();
@@ -188,6 +364,7 @@ impl Workbench {
 
     /// Select an icon theme by id or label, persisting `workbench.iconTheme`.
     pub fn select_icon_theme(&mut self, name: &str) -> bool {
+        self.ensure_icon_theme_loaded(name);
         let resolved = find_icon_theme(&self.builtin_icon_themes, name)
             .or_else(|| find_icon_theme(&self.extension_icon_themes, name))
             .cloned();
@@ -225,15 +402,33 @@ impl Workbench {
                 self.preview_icon_theme = None;
             }
             PalettePayload::NamedColorTheme(id) => {
-                self.preview_color_theme = find_color_theme(&self.builtin_color_themes, id)
-                    .or_else(|| find_color_theme(&self.extension_color_themes, id))
-                    .cloned();
+                let builtin = find_color_theme(&self.builtin_color_themes, id).cloned();
+                self.preview_color_theme = if builtin.is_some() {
+                    builtin
+                } else if let Some(index) = find_color_theme_index(&self.extension_color_themes, id) {
+                    if self.hydrate_extension_color_theme(index) {
+                        self.extension_color_themes.get(index).cloned()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 self.preview_icon_theme = None;
             }
             PalettePayload::IconTheme(id) => {
-                self.preview_icon_theme = find_icon_theme(&self.builtin_icon_themes, id)
-                    .or_else(|| find_icon_theme(&self.extension_icon_themes, id))
-                    .cloned();
+                let builtin = find_icon_theme(&self.builtin_icon_themes, id).cloned();
+                self.preview_icon_theme = if builtin.is_some() {
+                    builtin
+                } else if let Some(index) = find_icon_theme_index(&self.extension_icon_themes, id) {
+                    if self.hydrate_extension_icon_theme(index) {
+                        self.extension_icon_themes.get(index).cloned()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 self.preview_color_theme = None;
             }
             _ => self.clear_theme_preview(),
@@ -255,7 +450,7 @@ impl Workbench {
     /// CSS declaration block for the effective color theme.
     pub fn rendered_theme_css(&self) -> String {
         if let Some(theme) = &self.preview_color_theme {
-            theme.css()
+            theme.css().to_owned()
         } else {
             self.theme_css.clone()
         }
@@ -299,48 +494,54 @@ impl Workbench {
 }
 
 fn icon_definition_element(def: &IconDefinition) -> Option<Div> {
-    if let Some(path) = &def.icon_path {
-        if path.exists() {
+    if let Some(src) = &def.icon_path_css {
+        return Some(div().class("icon").child(img().src(src.clone())));
+    }
+    if let Some(style) = &def.glyph_style {
+        if let Some(glyph) = &def.font_character {
+            let decls = shared_theme_decls(style);
             return Some(
                 div()
-                    .class("icon")
-                    .child(img().src(path.to_string_lossy().into_owned())),
+                    .class("icon icon-glyph")
+                    .style(decls.as_ref())
+                    .child(glyph.clone()),
             );
         }
     }
-    if let Some(glyph) = &def.font_character {
-        if glyph.is_empty() {
-            return None;
-        }
-        // Custom icon fonts (VS Code's codicon/Seti `.woff`) are not loaded
-        // into BUI; private-use glyphs from such a font would render as
-        // missing boxes, so fall back to the built-in language badges instead.
-        if def.font_family.is_some()
-            || glyph
-                .chars()
-                .all(|c| ('\u{e000}'..='\u{f8ff}').contains(&c) || c.is_control())
-        {
-            return None;
-        }
-        let mut style = String::from("color: ");
-        style.push_str(def.font_color.as_deref().unwrap_or("#cccccc"));
-        style.push(';');
-        if let Some(size) = &def.font_size {
-            style.push_str("font-size: ");
-            style.push_str(size);
-            style.push(';');
-        }
-        if let Some(family) = &def.font_family {
-            style.push_str("font-family: ");
-            style.push_str(family);
-            style.push(';');
-        }
-        return Some(
-            div()
-                .class("icon icon-glyph")
-                .style(style)
-                .child(glyph.clone()),
-        );
-    }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_theme_decls_are_cached_by_content_with_shared_tokens() {
+        let css = "--bg: #010203; --fg: #fefefe;";
+        let first = shared_theme_decls(css);
+        let second = shared_theme_decls(css);
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(first.len(), 2);
+        assert!(first
+            .iter()
+            .all(|decl| matches!(decl.value, blenderui::css::Value::Shared(_))));
+        let other = shared_theme_decls("--bg: #ffffff;");
+        assert!(!Arc::ptr_eq(&first, &other));
+        assert_eq!(other.len(), 1);
+    }
+
+    #[test]
+    fn theme_decl_cache_is_bounded() {
+        for index in 0..(THEME_DECL_CACHE_LIMIT + 8) {
+            let css = format!("--bg: {index}px;");
+            let decls = shared_theme_decls(&css);
+            assert_eq!(decls.len(), 1);
+        }
+        let cache_len = THEME_DECL_CACHE.with(|cache| cache.borrow().entries.len());
+        assert!(cache_len <= THEME_DECL_CACHE_LIMIT);
+        let css = "--bg: 0px;";
+        let first = shared_theme_decls(css);
+        let second = shared_theme_decls(css);
+        assert!(Arc::ptr_eq(&first, &second));
+    }
 }

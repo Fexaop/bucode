@@ -13,6 +13,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use serde_json::Value;
 
@@ -21,6 +22,14 @@ use super::settings::Theme;
 /// A resolved color theme: base class, display label and CSS variable values
 /// (keys are custom-property names without the leading `--`).
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LazyColorTheme {
+    pub(crate) extension_id: String,
+    pub(crate) contribution_label: String,
+    pub(crate) fallback_label: String,
+    pub(crate) ui_theme: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ColorTheme {
     pub id: String,
     pub label: String,
@@ -28,21 +37,89 @@ pub struct ColorTheme {
     pub vars: BTreeMap<String, String>,
     pub path: Option<PathBuf>,
     pub is_builtin: bool,
+    /// CSS declaration block built once from `vars`; clones share the string.
+    css_cache: Arc<str>,
+    /// Metadata kept by extension placeholders until their JSON file is read.
+    lazy: Option<LazyColorTheme>,
 }
 
 impl ColorTheme {
+    fn with_vars(
+        id: String,
+        label: String,
+        kind: Theme,
+        vars: BTreeMap<String, String>,
+        path: Option<PathBuf>,
+        is_builtin: bool,
+    ) -> Self {
+        let css_cache = render_theme_css(&vars);
+        Self {
+            id,
+            label,
+            kind,
+            vars,
+            path,
+            is_builtin,
+            css_cache,
+            lazy: None,
+        }
+    }
+
+    /// A contribution placeholder shown in theme pickers without reading its
+    /// JSON file until it is applied or previewed.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn unloaded(
+        id: String,
+        label: String,
+        kind: Theme,
+        path: PathBuf,
+        extension_id: String,
+        contribution_label: String,
+        fallback_label: String,
+        ui_theme: Option<String>,
+    ) -> Self {
+        Self {
+            id,
+            label,
+            kind,
+            vars: BTreeMap::new(),
+            path: Some(path),
+            is_builtin: false,
+            css_cache: Arc::from(""),
+            lazy: Some(LazyColorTheme {
+                extension_id,
+                contribution_label,
+                fallback_label,
+                ui_theme,
+            }),
+        }
+    }
+
+    pub(crate) fn is_unloaded(&self) -> bool {
+        self.lazy.is_some()
+    }
+
+    pub(crate) fn lazy_meta(&self) -> Option<&LazyColorTheme> {
+        self.lazy.as_ref()
+    }
+
+    /// Apply manifest metadata (uiTheme hint and display label) to a theme
+    /// loaded from a contributed file.
+    pub(crate) fn apply_contribution(mut self, meta: &LazyColorTheme) -> Self {
+        if let Some(kind) = theme_kind_for_ui_theme(meta.ui_theme.as_deref()) {
+            self.kind = kind;
+        }
+        if !meta.contribution_label.is_empty() && !meta.contribution_label.starts_with('%') {
+            self.label = meta.contribution_label.clone();
+        }
+        self.lazy = None;
+        self
+    }
+
     /// CSS declaration block for this theme, suitable for `.style(...)` on
     /// the workbench root element.
-    pub fn css(&self) -> String {
-        let mut css = String::new();
-        for (key, value) in &self.vars {
-            css.push_str("--");
-            css.push_str(key);
-            css.push_str(": ");
-            css.push_str(value);
-            css.push_str("; ");
-        }
-        css
+    pub fn css(&self) -> &str {
+        &self.css_cache
     }
 
     /// CSS-safe class suffix for the theme.
@@ -59,12 +136,167 @@ pub struct IconDefinition {
     pub font_color: Option<String>,
     pub font_size: Option<String>,
     pub font_family: Option<String>,
+    /// Validated icon path string for the UI, populated once when the theme
+    /// loads so rendering does not stat the file per frame.
+    pub(crate) icon_path_css: Option<String>,
+    /// Precomputed CSS declaration text for a renderable glyph; `None` when
+    /// the glyph needs a custom icon font or is empty.
+    pub(crate) glyph_style: Option<String>,
 }
 
 impl IconDefinition {
     pub fn has_visual(&self) -> bool {
         self.icon_path.is_some() || self.font_character.is_some()
     }
+}
+
+fn build_icon_definition(
+    icon_path: Option<PathBuf>,
+    font_character: Option<String>,
+    font_color: Option<String>,
+    font_size: Option<String>,
+    font_family: Option<String>,
+) -> IconDefinition {
+    let icon_path_css = icon_path
+        .as_ref()
+        .filter(|path| path.exists())
+        .map(|path| path.to_string_lossy().into_owned());
+    let glyph_style = font_character.as_deref().and_then(|glyph| {
+        if glyph.is_empty()
+            || font_family.is_some()
+            || glyph
+                .chars()
+                .all(|c| ('\u{e000}'..='\u{f8ff}').contains(&c) || c.is_control())
+        {
+            return None;
+        }
+        let mut style = String::from("color: ");
+        style.push_str(font_color.as_deref().unwrap_or("#cccccc"));
+        style.push(';');
+        if let Some(size) = font_size.as_deref() {
+            style.push_str("font-size: ");
+            style.push_str(size);
+            style.push(';');
+        }
+        Some(style)
+    });
+    IconDefinition {
+        icon_path,
+        font_character,
+        font_color,
+        font_size,
+        font_family,
+        icon_path_css,
+        glyph_style,
+    }
+}
+
+const ICON_FILE_CACHE_SLOTS: usize = 128;
+
+struct FileLookupEntry {
+    name: Box<str>,
+    language_id: Option<Box<str>>,
+    definition_id: Option<Box<str>>,
+}
+
+/// Small direct-mapped cache for `IconTheme::file_definition` keyed by exact
+/// file name and language id. Allocated lazily and bounded to one slot per
+/// hash bucket; cloned themes start with an empty cache.
+struct FileLookupCache {
+    slots: Mutex<Option<Box<[Option<FileLookupEntry>; ICON_FILE_CACHE_SLOTS]>>>,
+}
+
+impl Default for FileLookupCache {
+    fn default() -> Self {
+        Self {
+            slots: Mutex::new(None),
+        }
+    }
+}
+
+impl std::fmt::Debug for FileLookupCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FileLookupCache")
+    }
+}
+
+impl Clone for FileLookupCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for FileLookupCache {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for FileLookupCache {}
+
+impl FileLookupCache {
+    fn slot_index(name: &str, language_id: Option<&str>) -> usize {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for &byte in name.as_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        if let Some(language) = language_id {
+            for &byte in language.as_bytes() {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        (hash as usize) & (ICON_FILE_CACHE_SLOTS - 1)
+    }
+
+    fn lookup<'a>(
+        &self,
+        name: &str,
+        language_id: Option<&str>,
+        definitions: &'a BTreeMap<String, IconDefinition>,
+    ) -> Option<Option<&'a IconDefinition>> {
+        let slots = self
+            .slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entries = slots.as_ref()?;
+        let entry = entries[Self::slot_index(name, language_id)].as_ref()?;
+        if entry.name.as_ref() != name || entry.language_id.as_deref() != language_id {
+            return None;
+        }
+        Some(
+            entry
+                .definition_id
+                .as_deref()
+                .and_then(|id| definitions.get(id))
+                .filter(|definition| definition.has_visual()),
+        )
+    }
+
+    fn store(&self, name: &str, language_id: Option<&str>, definition_id: Option<&str>) {
+        let mut slots = self
+            .slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entries = slots.get_or_insert_with(|| Box::new(std::array::from_fn(|_| None)));
+        let index = Self::slot_index(name, language_id);
+        entries[index] = Some(FileLookupEntry {
+            name: name.into(),
+            language_id: language_id.map(Into::into),
+            definition_id: definition_id.map(Into::into),
+        });
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LazyIconTheme {
+    pub(crate) path: PathBuf,
+    pub(crate) extension_id: String,
+    pub(crate) contribution_label: String,
+    pub(crate) fallback_label: String,
 }
 
 /// Resolved icon theme. Association maps store icon definition ids.
@@ -84,9 +316,52 @@ pub struct IconTheme {
     pub language_ids: BTreeMap<String, String>,
     pub folder_names: BTreeMap<String, String>,
     pub folder_names_expanded: BTreeMap<String, String>,
+    file_cache: FileLookupCache,
+    /// Metadata kept by extension placeholders until their JSON file is read.
+    lazy: Option<LazyIconTheme>,
 }
 
 impl IconTheme {
+    /// A contribution placeholder shown in theme pickers without reading its
+    /// JSON file until it is applied or previewed.
+    pub(crate) fn unloaded(
+        id: String,
+        label: String,
+        path: PathBuf,
+        extension_id: String,
+        contribution_label: String,
+        fallback_label: String,
+    ) -> Self {
+        Self {
+            id,
+            label,
+            is_builtin: false,
+            lazy: Some(LazyIconTheme {
+                path,
+                extension_id,
+                contribution_label,
+                fallback_label,
+            }),
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn is_unloaded(&self) -> bool {
+        self.lazy.is_some()
+    }
+
+    pub(crate) fn lazy_meta(&self) -> Option<&LazyIconTheme> {
+        self.lazy.as_ref()
+    }
+
+    pub(crate) fn apply_contribution(mut self, meta: &LazyIconTheme) -> Self {
+        if !meta.contribution_label.is_empty() && !meta.contribution_label.starts_with('%') {
+            self.label = meta.contribution_label.clone();
+        }
+        self.lazy = None;
+        self
+    }
+
     pub fn definition(&self, id: &str) -> Option<&IconDefinition> {
         self.definitions.get(id).filter(|d| d.has_visual())
     }
@@ -97,41 +372,57 @@ impl IconTheme {
         if self.builtin_badges {
             return None;
         }
+        if let Some(cached) = self.file_cache.lookup(name, language_id, &self.definitions) {
+            return cached;
+        }
+        let mut matched_id: Option<&str> = None;
         if let Some(id) = self.file_names.get(name) {
-            if let Some(def) = self.definition(id) {
-                return Some(def);
+            if self.definition(id).is_some() {
+                matched_id = Some(id);
             }
         }
-        let lower = name.to_ascii_lowercase();
-        let mut best: Option<(usize, &str)> = None;
-        for (ext, id) in &self.file_extensions {
-            if ext.is_empty() || !lower.ends_with(ext.as_str()) {
-                continue;
+        if matched_id.is_none() {
+            let lower = name.to_ascii_lowercase();
+            let mut extension_id = if lower.is_empty() {
+                None
+            } else {
+                self.file_extensions.get(lower.as_str()).map(String::as_str)
+            };
+            if extension_id.is_none() {
+                for (index, byte) in lower.bytes().enumerate() {
+                    if byte != b'.' || index + 1 >= lower.len() {
+                        continue;
+                    }
+                    if let Some(id) = self.file_extensions.get(&lower[index + 1..]) {
+                        extension_id = Some(id);
+                        break;
+                    }
+                }
             }
-            let boundary = lower.len() == ext.len()
-                || lower.as_bytes()[lower.len() - ext.len() - 1] == b'.';
-            if !boundary {
-                continue;
-            }
-            if best.is_none_or(|(len, _)| ext.len() > len) {
-                best = Some((ext.len(), id));
-            }
-        }
-        if let Some((_, id)) = best {
-            if let Some(def) = self.definition(id) {
-                return Some(def);
-            }
-        }
-        if let Some(lang) = language_id {
-            if let Some(id) = self.language_ids.get(lang) {
-                if let Some(def) = self.definition(id) {
-                    return Some(def);
+            if let Some(id) = extension_id {
+                if self.definition(id).is_some() {
+                    matched_id = Some(id);
                 }
             }
         }
-        self.file
-            .as_deref()
-            .and_then(|id| self.definition(id))
+        if matched_id.is_none() {
+            if let Some(language) = language_id {
+                if let Some(id) = self.language_ids.get(language) {
+                    if self.definition(id).is_some() {
+                        matched_id = Some(id);
+                    }
+                }
+            }
+        }
+        if matched_id.is_none() {
+            if let Some(id) = self.file.as_deref() {
+                if self.definition(id).is_some() {
+                    matched_id = Some(id);
+                }
+            }
+        }
+        self.file_cache.store(name, language_id, matched_id);
+        matched_id.and_then(|id| self.definition(id))
     }
 
     /// Icon definition for a folder, preferring expanded/folder-name specific
@@ -420,14 +711,19 @@ fn theme_with_overrides(
     if !explicit("panel-header-bg") {
         vars.insert("panel-header-bg".to_string(), alt);
     }
-    ColorTheme {
-        id: id.to_string(),
-        label: label.to_string(),
-        kind,
-        vars,
-        path: None,
-        is_builtin: true,
+    ColorTheme::with_vars(id.to_string(), label.to_string(), kind, vars, None, true)
+}
+
+fn render_theme_css(vars: &BTreeMap<String, String>) -> Arc<str> {
+    let mut css = String::with_capacity(vars.len() * 24);
+    for (key, value) in vars {
+        css.push_str("--");
+        css.push_str(key);
+        css.push_str(": ");
+        css.push_str(value);
+        css.push_str("; ");
     }
+    Arc::from(css)
 }
 
 const MONOKAI: &[(&str, &str)] = &[
@@ -691,8 +987,41 @@ const GRUVBOX_DARK: &[(&str, &str)] = &[
     ("tk-plain", "#ebdbb2"),
 ];
 
-/// Built-in color themes, with the original three first.
-pub fn builtin_color_themes() -> Vec<ColorTheme> {
+/// Metadata for built-in color themes, kept separate so name lookups (for
+/// example while parsing settings) do not build the theme maps.
+const BUILTIN_COLOR_THEME_META: &[(&str, &str, Theme)] = &[
+    ("dark-modern", "Dark Modern", Theme::Dark),
+    ("light-modern", "Light Modern", Theme::Light),
+    ("high-contrast", "High Contrast", Theme::HighContrast),
+    ("monokai", "Monokai", Theme::Dark),
+    ("dracula", "Dracula", Theme::Dark),
+    ("nord", "Nord", Theme::Dark),
+    ("one-dark", "One Dark", Theme::Dark),
+    ("gruvbox-dark", "Gruvbox Dark", Theme::Dark),
+    ("solarized-light", "Solarized Light", Theme::Light),
+];
+
+/// VS Code default-theme aliases mapped to built-in theme ids.
+fn color_theme_alias(name: &str) -> Option<&'static str> {
+    const ALIASES: &[(&str, &str)] = &[
+        ("dark+", "dark-modern"),
+        ("default dark+", "dark-modern"),
+        ("dark modern", "dark-modern"),
+        ("light+", "light-modern"),
+        ("default light+", "light-modern"),
+        ("light modern", "light-modern"),
+        ("hc", "high-contrast"),
+        ("highcontrast", "high-contrast"),
+        ("default high contrast", "high-contrast"),
+        ("high contrast", "high-contrast"),
+    ];
+    ALIASES
+        .iter()
+        .find(|(alias, _)| name.eq_ignore_ascii_case(alias))
+        .map(|(_, id)| *id)
+}
+
+static BUILTIN_COLOR_THEMES: LazyLock<Vec<ColorTheme>> = LazyLock::new(|| {
     vec![
         theme_with_overrides("dark-modern", Theme::Dark.name(), Theme::Dark, &[]),
         theme_with_overrides("light-modern", Theme::Light.name(), Theme::Light, &[]),
@@ -704,34 +1033,66 @@ pub fn builtin_color_themes() -> Vec<ColorTheme> {
         theme_with_overrides("gruvbox-dark", "Gruvbox Dark", Theme::Dark, GRUVBOX_DARK),
         theme_with_overrides("solarized-light", "Solarized Light", Theme::Light, SOLARIZED_LIGHT),
     ]
+});
+
+/// Borrow the cached built-in color themes without rebuilding them.
+pub fn builtin_color_themes_ref() -> &'static [ColorTheme] {
+    &BUILTIN_COLOR_THEMES
+}
+
+/// Built-in color themes, with the original three first.
+pub fn builtin_color_themes() -> Vec<ColorTheme> {
+    builtin_color_themes_ref().to_vec()
 }
 
 /// Find a color theme by id or display label (case-insensitive), with a few
 /// VS Code default-theme aliases.
 pub fn find_color_theme<'a>(themes: &'a [ColorTheme], name: &str) -> Option<&'a ColorTheme> {
+    find_color_theme_index(themes, name).map(|index| &themes[index])
+}
+
+/// Index of the color theme [`find_color_theme`] would select.
+pub fn find_color_theme_index(themes: &[ColorTheme], name: &str) -> Option<usize> {
     let wanted = name.trim();
     if wanted.is_empty() {
         return None;
     }
-    let alias = match wanted.to_ascii_lowercase().as_str() {
-        "dark+" | "default dark+" | "dark modern" => Some("dark-modern"),
-        "light+" | "default light+" | "light modern" => Some("light-modern"),
-        "hc" | "highcontrast" | "default high contrast" | "high contrast" => Some("high-contrast"),
-        _ => None,
-    };
-    let check = |theme: &&'a ColorTheme| {
+    let alias = color_theme_alias(wanted);
+    themes.iter().position(|theme| {
         theme.id.eq_ignore_ascii_case(wanted)
             || theme.label.eq_ignore_ascii_case(wanted)
             || alias.is_some_and(|a| theme.id == a)
-    };
-    themes.iter().find(|t| check(t))
+    })
+}
+
+/// Theme class implied by a VS Code manifest `uiTheme` hint, if any.
+pub(crate) fn theme_kind_for_ui_theme(ui_theme: Option<&str>) -> Option<Theme> {
+    let lower = ui_theme?.to_ascii_lowercase();
+    if lower == "vs" || lower == "vs-light" || lower == "hc-light" {
+        Some(Theme::Light)
+    } else if lower.starts_with("hc") {
+        Some(Theme::HighContrast)
+    } else if lower == "vs-dark" {
+        Some(Theme::Dark)
+    } else {
+        None
+    }
 }
 
 /// Base [`Theme`] class for a built-in color theme name (extension themes fall
 /// back to `Theme::from_name`).
 pub fn builtin_theme_kind(name: &str) -> Option<Theme> {
-    let builtins = builtin_color_themes();
-    find_color_theme(&builtins, name).map(|t| t.kind)
+    let wanted = name.trim();
+    if wanted.is_empty() {
+        return None;
+    }
+    let alias = color_theme_alias(wanted);
+    BUILTIN_COLOR_THEME_META.iter().find_map(|&(id, label, kind)| {
+        (id.eq_ignore_ascii_case(wanted)
+            || label.eq_ignore_ascii_case(wanted)
+            || alias == Some(id))
+        .then_some(kind)
+    })
 }
 
 // ===========================================================================
@@ -1088,14 +1449,14 @@ pub fn parse_color_theme_json(
         }
         _ => {}
     }
-    Ok(ColorTheme {
-        id: id.to_string(),
+    Ok(ColorTheme::with_vars(
+        id.to_string(),
         label,
         kind,
         vars,
         path,
-        is_builtin: false,
-    })
+        false,
+    ))
 }
 
 /// Load a color theme from a JSON file path.
@@ -1135,13 +1496,7 @@ fn parse_icon_definitions(value: &Value, base_dir: &Path) -> BTreeMap<String, Ic
         let font_family = obj.get("fontFamily").and_then(Value::as_str).map(str::to_string);
         out.insert(
             id.clone(),
-            IconDefinition {
-                icon_path,
-                font_character,
-                font_color,
-                font_size,
-                font_family,
-            },
+            build_icon_definition(icon_path, font_character, font_color, font_size, font_family),
         );
     }
     out
@@ -1214,6 +1569,8 @@ pub fn parse_icon_theme_json(
         language_ids: string_map(value, "languageIds", false),
         folder_names: string_map(value, "folderNames", false),
         folder_names_expanded: string_map(value, "folderNamesExpanded", false),
+        file_cache: FileLookupCache::default(),
+        lazy: None,
     })
 }
 
@@ -1245,13 +1602,13 @@ fn glyph_icon_theme(
             .unwrap_or("#cccccc");
         defs.insert(
             def_id.to_string(),
-            IconDefinition {
-                icon_path: None,
-                font_character: Some(glyph.to_string()),
-                font_color: Some(color.to_string()),
-                font_size: Some("11px".to_string()),
-                font_family: None,
-            },
+            build_icon_definition(
+                None,
+                Some(glyph.to_string()),
+                Some(color.to_string()),
+                Some("11px".to_string()),
+                None,
+            ),
         );
         for ext in extensions.split_whitespace() {
             file_extensions.insert(ext.to_ascii_lowercase(), def_id.to_string());
@@ -1277,11 +1634,12 @@ fn glyph_icon_theme(
         language_ids,
         folder_names: BTreeMap::new(),
         folder_names_expanded: BTreeMap::new(),
+        file_cache: FileLookupCache::default(),
+        lazy: None,
     }
 }
 
-/// Built-in file icon themes.
-pub fn builtin_icon_themes() -> Vec<IconTheme> {
+static BUILTIN_ICON_THEMES: LazyLock<Vec<IconTheme>> = LazyLock::new(|| {
     let classic = IconTheme {
         id: "bucode-classic".to_string(),
         label: "Bucode Classic".to_string(),
@@ -1342,15 +1700,30 @@ pub fn builtin_icon_themes() -> Vec<IconTheme> {
         glyph_icon_theme("bucode-glyphs", "Bucode Glyphs", glyphs),
         glyph_icon_theme("bucode-pastel", "Bucode Pastel", pastel),
     ]
+});
+
+/// Borrow the cached built-in icon themes without rebuilding them.
+pub fn builtin_icon_themes_ref() -> &'static [IconTheme] {
+    &BUILTIN_ICON_THEMES
+}
+
+/// Built-in file icon themes.
+pub fn builtin_icon_themes() -> Vec<IconTheme> {
+    builtin_icon_themes_ref().to_vec()
 }
 
 /// Find an icon theme by id or label (case-insensitive).
 pub fn find_icon_theme<'a>(themes: &'a [IconTheme], name: &str) -> Option<&'a IconTheme> {
+    find_icon_theme_index(themes, name).map(|index| &themes[index])
+}
+
+/// Index of the icon theme [`find_icon_theme`] would select.
+pub fn find_icon_theme_index(themes: &[IconTheme], name: &str) -> Option<usize> {
     let wanted = name.trim();
     if wanted.is_empty() {
         return None;
     }
-    themes.iter().find(|t| {
+    themes.iter().position(|t| {
         t.id.eq_ignore_ascii_case(wanted) || t.label.eq_ignore_ascii_case(wanted)
     })
 }
@@ -1420,6 +1793,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("bucode-icon-theme-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("rust.svg"), "<svg/>").unwrap();
         let value = serde_json::json!({
             "iconDefinitions": {
                 "rust": { "iconPath": "./rust.svg" },
@@ -1435,17 +1809,225 @@ mod tests {
         });
         let theme = parse_icon_theme_json(&value, &dir, "ext.icons", "Fallback").unwrap();
         assert_eq!(theme.label, "Fallback");
+        let rust = theme.file_definition("main.rs", None).unwrap();
+        assert_eq!(rust.icon_path.as_deref(), Some(dir.join("rust.svg").as_path()));
         assert_eq!(
-            theme.file_definition("main.rs", None).unwrap().icon_path.as_deref(),
-            Some(dir.join("rust.svg").as_path())
+            rust.icon_path_css.as_deref(),
+            Some(dir.join("./rust.svg").to_string_lossy().as_ref())
         );
+        assert!(rust.glyph_style.is_none());
         let main_ts = theme.file_definition("main.ts", Some("typescript")).unwrap();
         assert_eq!(main_ts.font_character.as_deref(), Some("T"));
+        assert_eq!(main_ts.glyph_style.as_deref(), Some("color: #3178c6;"));
         assert_eq!(theme.file_definition("types.d.ts", None).unwrap().font_character.as_deref(), Some("T"));
-        assert_eq!(theme.file_definition("Cargo.toml", Some("toml")).unwrap().font_character.as_deref(), Some("\u{E001}"));
+        let cargo = theme.file_definition("Cargo.toml", Some("toml")).unwrap();
+        assert_eq!(cargo.font_character.as_deref(), Some("\u{E001}"));
+        // Private-use glyphs need an unloaded icon font and render no CSS.
+        assert!(cargo.glyph_style.is_none());
         assert_eq!(theme.file_definition("unknown.xyz", Some("rust")).unwrap().icon_path.as_deref(), Some(dir.join("rust.svg").as_path()));
         assert_eq!(theme.folder_definition("src", false).unwrap().icon_path.as_deref(), Some(Path::new("/abs/folder.svg")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn builtin_theme_metadata_matches_cached_themes_and_aliases() {
+        let themes = builtin_color_themes_ref();
+        assert_eq!(BUILTIN_COLOR_THEME_META.len(), themes.len());
+        for (index, &(id, label, kind)) in BUILTIN_COLOR_THEME_META.iter().enumerate() {
+            assert_eq!(themes[index].id, id);
+            assert_eq!(themes[index].label, label);
+            assert_eq!(themes[index].kind, kind);
+            assert_eq!(builtin_theme_kind(id), Some(kind));
+            assert_eq!(builtin_theme_kind(label), Some(kind));
+            assert_eq!(find_color_theme_index(themes, id), Some(index));
+        }
+        assert!(std::ptr::eq(
+            builtin_color_themes_ref().as_ptr(),
+            builtin_color_themes_ref().as_ptr()
+        ));
+        let cloned = builtin_color_themes();
+        assert!(Arc::ptr_eq(&themes[0].css_cache, &cloned[0].css_cache));
+        assert_eq!(builtin_theme_kind("dark+"), Some(Theme::Dark));
+        assert_eq!(builtin_theme_kind("  DEFAULT LIGHT+ "), Some(Theme::Light));
+        assert_eq!(builtin_theme_kind("hc"), Some(Theme::HighContrast));
+        assert_eq!(builtin_theme_kind(""), None);
+        assert_eq!(builtin_theme_kind("not-a-theme"), None);
+        assert_eq!(
+            find_color_theme(&cloned, "Dark+").map(|theme| theme.id.as_str()),
+            Some("dark-modern")
+        );
+        assert_eq!(find_color_theme_index(&cloned, " "), None);
+        assert_eq!(theme_kind_for_ui_theme(Some("vs")), Some(Theme::Light));
+        assert_eq!(theme_kind_for_ui_theme(Some("VS-LIGHT")), Some(Theme::Light));
+        assert_eq!(theme_kind_for_ui_theme(Some("hc-light")), Some(Theme::Light));
+        assert_eq!(theme_kind_for_ui_theme(Some("hc-black")), Some(Theme::HighContrast));
+        assert_eq!(theme_kind_for_ui_theme(Some("vs-dark")), Some(Theme::Dark));
+        assert_eq!(theme_kind_for_ui_theme(Some("other")), None);
+        assert_eq!(theme_kind_for_ui_theme(None), None);
+    }
+
+    #[test]
+    fn color_theme_caches_css_and_extension_placeholders() {
+        let mut vars = BTreeMap::new();
+        vars.insert("bg".to_string(), "#010203".to_string());
+        vars.insert("fg".to_string(), "#fefefe".to_string());
+        let theme = ColorTheme::with_vars(
+            "test".to_string(),
+            "Test".to_string(),
+            Theme::Dark,
+            vars,
+            None,
+            false,
+        );
+        assert_eq!(theme.css(), "--bg: #010203; --fg: #fefefe; ");
+        assert!(Arc::ptr_eq(&theme.css_cache, &theme.clone().css_cache));
+
+        let placeholder = ColorTheme::unloaded(
+            "ext.theme".to_string(),
+            "%theme%".to_string(),
+            Theme::Dark,
+            PathBuf::from("/missing/theme.json"),
+            "ext".to_string(),
+            "%theme%".to_string(),
+            "%theme%".to_string(),
+            Some("vs-light".to_string()),
+        );
+        assert!(placeholder.is_unloaded());
+        assert!(placeholder.css().is_empty());
+        let meta = placeholder.lazy_meta().unwrap().clone();
+        let loaded = parse_color_theme_json(
+            &serde_json::json!({
+                "name": "File Theme",
+                "type": "dark",
+                "colors": { "editor.background": "#abcdef" }
+            }),
+            Path::new("/tmp"),
+            "ext.theme",
+            "%theme%",
+            None,
+        )
+        .unwrap();
+        let applied = loaded.apply_contribution(&meta);
+        assert!(!applied.is_unloaded());
+        assert_eq!(applied.label, "File Theme");
+        assert_eq!(applied.kind, Theme::Light);
+        assert_eq!(applied.vars.get("bg").map(String::as_str), Some("#abcdef"));
+        assert_eq!(applied.css(), render_theme_css(&applied.vars).as_ref());
+
+        let explicit = LazyColorTheme {
+            contribution_label: "Manifest Theme".to_string(),
+            fallback_label: "Manifest Theme".to_string(),
+            ..meta
+        };
+        let applied = applied.apply_contribution(&explicit);
+        assert_eq!(applied.label, "Manifest Theme");
+    }
+
+    #[test]
+    fn icon_theme_lazy_placeholder_and_contribution_metadata() {
+        let meta_theme = IconTheme::unloaded(
+            "ext.icons".to_string(),
+            "%icons%".to_string(),
+            PathBuf::from("/missing/icons.json"),
+            "ext".to_string(),
+            "%icons%".to_string(),
+            "%icons%".to_string(),
+        );
+        assert!(meta_theme.is_unloaded());
+        assert!(meta_theme.definitions.is_empty());
+        let meta = meta_theme.lazy_meta().unwrap().clone();
+        let loaded = parse_icon_theme_json(
+            &serde_json::json!({
+                "label": "File Icons",
+                "iconDefinitions": { "a": { "fontCharacter": "A" } }
+            }),
+            Path::new("/tmp"),
+            "ext.icons",
+            "%icons%",
+        )
+        .unwrap();
+        let applied = loaded.clone().apply_contribution(&meta);
+        assert!(!applied.is_unloaded());
+        assert_eq!(applied.label, "File Icons");
+        let explicit = LazyIconTheme {
+            contribution_label: "Manifest Icons".to_string(),
+            fallback_label: "Manifest Icons".to_string(),
+            ..meta
+        };
+        assert_eq!(loaded.apply_contribution(&explicit).label, "Manifest Icons");
+    }
+
+    #[test]
+    fn icon_theme_file_lookup_prefers_longest_suffix_and_caches() {
+        let theme = parse_icon_theme_json(
+            &serde_json::json!({
+                "iconDefinitions": {
+                    "rust": { "fontCharacter": "R" },
+                    "ts": { "fontCharacter": "T" },
+                    "dts": { "fontCharacter": "D" },
+                    "gzip": { "fontCharacter": "G" },
+                    "tarball": { "fontCharacter": "A" },
+                    "broken": {},
+                    "lang": { "fontCharacter": "L" },
+                    "fallback": { "fontCharacter": "F" }
+                },
+                "file": "fallback",
+                "fileExtensions": {
+                    "rs": "rust",
+                    "ts": "ts",
+                    "d.ts": "dts",
+                    "gz": "gzip",
+                    "tar.gz": "tarball",
+                    "broken": "broken"
+                },
+                "fileNames": { "special.rs": "broken" },
+                "languageIds": { "rust": "lang" }
+            }),
+            Path::new("/tmp"),
+            "ext.icons",
+            "Fallback",
+        )
+        .unwrap();
+        let first = theme.file_definition("main.rs", None).unwrap();
+        let second = theme.file_definition("main.rs", None).unwrap();
+        assert!(std::ptr::eq(first, second));
+        assert_eq!(first.font_character.as_deref(), Some("R"));
+        assert_eq!(
+            theme.file_definition("TYPES.D.TS", None).unwrap().font_character.as_deref(),
+            Some("D")
+        );
+        assert_eq!(
+            theme.file_definition("archive.tar.gz", None).unwrap().font_character.as_deref(),
+            Some("A")
+        );
+        assert_eq!(
+            theme.file_definition("archive.gz", None).unwrap().font_character.as_deref(),
+            Some("G")
+        );
+        // A nonvisual exact-file match must fall through to the extension.
+        assert_eq!(
+            theme.file_definition("special.rs", None).unwrap().font_character.as_deref(),
+            Some("R")
+        );
+        assert_eq!(
+            theme.file_definition("unknown.xyz", Some("rust")).unwrap().font_character.as_deref(),
+            Some("L")
+        );
+        assert_eq!(
+            theme.file_definition("unknown.xyz", Some("other")).unwrap().font_character.as_deref(),
+            Some("F")
+        );
+        assert!(theme.definition("broken").is_none());
+        assert!(theme.file_definition("no-extension", None).is_some());
+        assert!(theme.file_definition("", None).is_some());
+        assert!(theme.file_definition("no-extension", Some("unknown-lang")).is_some());
+    }
+
+    #[test]
+    fn theme_caches_keep_theme_types_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync + 'static>() {}
+        assert_send_sync::<ColorTheme>();
+        assert_send_sync::<IconTheme>();
     }
 
     #[test]
