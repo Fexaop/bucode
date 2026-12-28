@@ -161,7 +161,7 @@ pub fn session_path(config: &Path, root: Option<&Path>) -> PathBuf {
 
 pub fn load_session(config: &Path, root: Option<&Path>) -> Option<SessionState> {
     let path = session_path(config, root);
-    let text = std::fs::read_to_string(&path).ok()?;
+    let text = super::read_text_file_limited(&path, super::MAX_WORKSPACE_TEXT_BYTES).ok()?;
     serde_json::from_str::<SessionState>(&text).ok()
 }
 

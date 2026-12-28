@@ -508,7 +508,7 @@ pub fn parse_launch_configs(text: &str) -> Result<Vec<LaunchConfig>, String> {
 /// error, so the Run and Debug view can offer to create one.
 pub fn load_launch_configs(root: &Path) -> Result<Vec<LaunchConfig>, String> {
     let path = launch_json_path(root);
-    match std::fs::read_to_string(&path) {
+    match super::read_text_file_limited(&path, super::MAX_WORKSPACE_TEXT_BYTES) {
         Ok(text) => parse_launch_configs(&text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(format!("{}: {e}", path.display())),
