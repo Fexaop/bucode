@@ -276,6 +276,15 @@ impl Shared {
     }
 }
 
+impl Drop for Shared {
+    fn drop(&mut self) {
+        // Threads only hold `Weak<Shared>` references, so dropping the last
+        // `DapClient` (without calling `shutdown`) still terminates the
+        // adapter and closes its pipes.
+        self.stop();
+    }
+}
+
 /// Handle to a running debug adapter.
 #[derive(Clone)]
 pub struct DapClient {
@@ -385,26 +394,33 @@ impl DapClient {
             callback: on_event.clone(),
         });
 
-        // Writer thread owns the adapter input stream.
+        // Writer thread owns the adapter input stream. It keeps only a weak
+        // reference so the last `DapClient` drop can close the transport.
         {
             let mut writer = writer;
-            let writer_shared = shared.clone();
+            let writer_shared = Arc::downgrade(&shared);
             let spawn_result = thread::Builder::new()
                 .name("bucode-dap-writer".into())
                 .spawn(move || {
                     let mut failed = false;
                     while let Ok(msg) = rx.recv() {
-                        if writer_shared.is_closed() {
+                        let Some(shared) = writer_shared.upgrade() else {
+                            break;
+                        };
+                        if shared.is_closed() {
                             break;
                         }
+                        drop(shared);
                         if write_frame(&mut writer, &msg).is_err() {
                             failed = true;
                             break;
                         }
                     }
                     if failed {
-                        writer_shared.transport_closed.store(true, Ordering::SeqCst);
-                        writer_shared.stop();
+                        if let Some(shared) = writer_shared.upgrade() {
+                            shared.transport_closed.store(true, Ordering::SeqCst);
+                            shared.stop();
+                        }
                     }
                     let _ = writer.flush();
                 });
@@ -417,14 +433,17 @@ impl DapClient {
         // Stderr thread forwards adapter diagnostics (stdio adapters only).
         if let Some(stderr) = stderr {
             let callback = on_event.clone();
-            let stderr_shared = shared.clone();
+            let stderr_shared = Arc::downgrade(&shared);
             let spawn_result = thread::Builder::new()
                 .name("bucode-dap-stderr".into())
                 .spawn(move || {
                     let mut reader = BufReader::new(stderr);
                     let mut lines_seen = 0usize;
                     loop {
-                        if stderr_shared.is_closed() {
+                        let alive = stderr_shared
+                            .upgrade()
+                            .is_some_and(|shared| !shared.is_closed());
+                        if !alive {
                             break;
                         }
                         match read_bounded_line(&mut reader, MAX_STDERR_LINE, true) {
@@ -433,7 +452,10 @@ impl DapClient {
                                     lines_seen += 1;
                                     let text = String::from_utf8_lossy(&line);
                                     let text = text.trim_end_matches(['\r', '\n']);
-                                    if !text.trim().is_empty() && !stderr_shared.is_closed() {
+                                    let alive = stderr_shared
+                                        .upgrade()
+                                        .is_some_and(|shared| !shared.is_closed());
+                                    if !text.trim().is_empty() && alive {
                                         callback(DapEvent::Log(text.to_string()));
                                     }
                                 }
@@ -449,36 +471,49 @@ impl DapClient {
             }
         }
 
-        // Reader thread parses DAP frames and forwards reverse requests.
+        // Reader thread parses DAP frames and forwards reverse requests. It
+        // must not hold a strong reference across the blocking read or the
+        // last `DapClient` drop could never close the transport.
         {
-            let shared_reader = shared.clone();
+            let shared_reader = Arc::downgrade(&shared);
             let callback = on_event;
             let spawn_result = thread::Builder::new()
                 .name("bucode-dap-reader".into())
                 .spawn(move || {
                     let mut reader = BufReader::new(reader);
                     loop {
-                        if shared_reader.is_closed() {
-                            break;
+                        match shared_reader.upgrade() {
+                            Some(shared) => {
+                                if shared.is_closed() {
+                                    break;
+                                }
+                            }
+                            None => return,
                         }
                         match read_frame(&mut reader) {
                             Ok(Some(msg)) => {
-                                if shared_reader.is_closed() {
+                                let Some(shared) = shared_reader.upgrade() else {
+                                    return;
+                                };
+                                if shared.is_closed() {
                                     break;
                                 }
                                 callback(DapEvent::Protocol {
                                     outgoing: false,
                                     message: msg.clone(),
                                 });
-                                if shared_reader.is_closed() {
+                                if shared.is_closed() {
                                     break;
                                 }
-                                handle_incoming(msg, &callback);
+                                handle_incoming(msg, &shared.callback);
                             }
                             Ok(None) => break,
                             Err(_) => break,
                         }
                     }
+                    let Some(shared_reader) = shared_reader.upgrade() else {
+                        return;
+                    };
                     let shutdown_requested = shared_reader.explicit_shutdown.load(Ordering::SeqCst);
                     shared_reader.transport_closed.store(true, Ordering::SeqCst);
                     let code = if shutdown_requested {
@@ -856,6 +891,22 @@ mod tests {
         let args = serde_json::from_value::<dapts::EvaluateArguments>(request.arguments).unwrap();
         assert_eq!(args.expression, "x");
         assert_eq!(args.frame_id, Some(7));
+    }
+
+    #[test]
+    fn dropping_last_client_stops_adapter_and_releases_shared() {
+        let spec = DapSpec {
+            command: vec!["sh".into(), "-c".into(), "exec sleep 30".into()],
+            cwd: None,
+            env: Vec::new(),
+            env_remove: Vec::new(),
+            server: None,
+        };
+        let callback: DapCallback = Arc::new(|_| {});
+        let client = DapClient::start(&spec, callback).unwrap();
+        let weak = Arc::downgrade(&client.shared);
+        drop(client);
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]
