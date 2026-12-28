@@ -123,6 +123,35 @@ fn push_text(stack: &mut [HtmlElement], root: &mut HtmlElement, text: &str) {
 
 const MAX_WEBVIEW_DEPTH: usize = 64;
 const MAX_WEBVIEW_NODES: usize = 10_000;
+/// Upper bound on HTML accepted from an extension and parsed/rendered.
+pub(super) const MAX_WEBVIEW_HTML_BYTES: usize = 1024 * 1024;
+const HTML_TRUNCATION_NOTICE: &str = "<p><em>Webview HTML truncated.</em></p>";
+
+/// Truncate extension-provided HTML on a UTF-8 boundary before storing it.
+pub(super) fn bound_webview_html(html: String) -> String {
+    if html.len() <= MAX_WEBVIEW_HTML_BYTES {
+        return html;
+    }
+    let mut out = html;
+    let mut end = MAX_WEBVIEW_HTML_BYTES.saturating_sub(HTML_TRUNCATION_NOTICE.len());
+    while end > 0 && !out.is_char_boundary(end) {
+        end -= 1;
+    }
+    out.truncate(end);
+    out.push_str(HTML_TRUNCATION_NOTICE);
+    out
+}
+
+fn bound_html_for_parse(html: &str) -> std::borrow::Cow<'_, str> {
+    if html.len() <= MAX_WEBVIEW_HTML_BYTES {
+        return std::borrow::Cow::Borrowed(html);
+    }
+    let mut end = MAX_WEBVIEW_HTML_BYTES;
+    while end > 0 && !html.is_char_boundary(end) {
+        end -= 1;
+    }
+    std::borrow::Cow::Borrowed(&html[..end])
+}
 
 fn find_closing_raw_tag(bytes: &[u8], mut i: usize, tag: &str) -> Option<(usize, usize)> {
     let tag_bytes = tag.as_bytes();
@@ -343,7 +372,8 @@ fn parse_html(html: &str) -> HtmlElement {
         attrs: Vec::new(),
         children: Vec::new(),
     };
-    let sanitized = sanitize_html_for_tl(html);
+    let bounded = bound_html_for_parse(html);
+    let sanitized = sanitize_html_for_tl(&bounded);
     let Ok(dom) = tl::parse(&sanitized, tl::ParserOptions::default()) else {
         return root;
     };
@@ -1102,6 +1132,18 @@ mod tests {
         let status = webview_status_text(&small);
         assert!(status.contains("ready: "));
         assert!(status.contains("\"value\":3"));
+    }
+
+    #[test]
+    fn oversized_html_is_truncated_for_storage_and_parsing() {
+        let huge = "x".repeat(MAX_WEBVIEW_HTML_BYTES + 4096);
+        let stored = bound_webview_html(huge.clone());
+        assert!(stored.len() <= MAX_WEBVIEW_HTML_BYTES + HTML_TRUNCATION_NOTICE.len());
+        assert!(stored.ends_with(HTML_TRUNCATION_NOTICE));
+
+        let root = parse_html(&format!("<div>{huge}</div>"));
+        let text = node_text(&HtmlNode::Element(root));
+        assert!(text.len() <= MAX_WEBVIEW_HTML_BYTES);
     }
 
     #[test]

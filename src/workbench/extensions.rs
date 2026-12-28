@@ -1199,30 +1199,160 @@ struct PlannedDiskWrite {
 
 const MAX_EXT_TREE_DEPTH: usize = 64;
 const MAX_EXT_TREE_ROWS: usize = 2048;
+const MAX_EXT_TREE_ITEMS_PER_LEVEL: usize = 512;
+const MAX_EXT_TREE_STRING_BYTES: usize = 1024;
+const MAX_EXT_TREE_COMMAND_ARGS_BYTES: usize = 4096;
 const MAX_WEBVIEW_MESSAGE_HISTORY: usize = 64;
 const MAX_WEBVIEW_MESSAGE_LOG_BYTES: usize = 512;
+const MAX_WEBVIEW_MESSAGE_BYTES: usize = 64 * 1024;
+const WEBVIEW_LOG_MARKER: &str = "… [truncated]";
+
+fn truncate_utf8_bytes(mut text: String, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    const MARKER: &str = "…";
+    let mut end = max_bytes.saturating_sub(MARKER.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    text.push_str(MARKER);
+    text
+}
+
+fn bound_ext_tree_string(value: String) -> String {
+    truncate_utf8_bytes(value, MAX_EXT_TREE_STRING_BYTES)
+}
+
+fn bound_ext_tree_items(items: Vec<ExtTreeItem>) -> Vec<ExtTreeItem> {
+    items
+        .into_iter()
+        .take(MAX_EXT_TREE_ITEMS_PER_LEVEL)
+        .map(|mut item| {
+            item.handle = bound_ext_tree_string(item.handle);
+            item.label = bound_ext_tree_string(item.label);
+            item.description = item.description.map(bound_ext_tree_string);
+            item.tooltip = item.tooltip.map(bound_ext_tree_string);
+            item.icon = item.icon.map(bound_ext_tree_string);
+            item.id = item.id.map(bound_ext_tree_string);
+            item.context_value = item.context_value.map(bound_ext_tree_string);
+            item.resource_uri = item.resource_uri.map(bound_ext_tree_string);
+            if let Some(command) = item.command.take() {
+                let mut kept = Vec::new();
+                let mut bytes = 0usize;
+                for arg in command.arguments.into_iter().take(64) {
+                    let len = serde_json::to_string(&arg)
+                        .map(|text| text.len())
+                        .unwrap_or(usize::MAX);
+                    if bytes.saturating_add(len) > MAX_EXT_TREE_COMMAND_ARGS_BYTES {
+                        break;
+                    }
+                    bytes = bytes.saturating_add(len);
+                    kept.push(arg);
+                }
+                item.command = Some(crate::services::exthost::ExtTreeCommand {
+                    command: bound_ext_tree_string(command.command),
+                    title: bound_ext_tree_string(command.title),
+                    arguments: kept,
+                });
+            }
+            item
+        })
+        .collect()
+}
+
+struct LimitedJsonWriter {
+    written: usize,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl std::io::Write for LimitedJsonWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.written.saturating_add(data.len()) > self.limit {
+            self.exceeded = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "payload exceeds limit",
+            ));
+        }
+        self.written += data.len();
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_within_limit(value: &Value, limit: usize) -> bool {
+    let mut writer = LimitedJsonWriter {
+        written: 0,
+        limit,
+        exceeded: false,
+    };
+    if serde_json::to_writer(&mut writer, value).is_err() || writer.exceeded {
+        return false;
+    }
+    true
+}
 
 fn push_bounded_webview_history(queue: &mut Vec<Value>, message: Value) {
     if queue.len() >= MAX_WEBVIEW_MESSAGE_HISTORY {
         let drop = queue.len() + 1 - MAX_WEBVIEW_MESSAGE_HISTORY;
         queue.drain(..drop);
     }
+    let message = if json_within_limit(&message, MAX_WEBVIEW_MESSAGE_BYTES) {
+        message
+    } else {
+        Value::String(bound_webview_message_log(&message))
+    };
     queue.push(message);
 }
 
 fn bound_webview_message_log(message: &Value) -> String {
-    let text = message.to_string();
-    if text.len() <= MAX_WEBVIEW_MESSAGE_LOG_BYTES {
-        return text;
+    struct LogWriter {
+        buf: Vec<u8>,
+        limit: usize,
+        exceeded: bool,
     }
-    const MARKER: &str = "… [truncated]";
-    let mut end = MAX_WEBVIEW_MESSAGE_LOG_BYTES.saturating_sub(MARKER.len());
-    while end > 0 && !text.is_char_boundary(end) {
+    impl std::io::Write for LogWriter {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            if self.buf.len() + data.len() > self.limit {
+                let room = self.limit.saturating_sub(self.buf.len());
+                self.buf.extend_from_slice(&data[..room.min(data.len())]);
+                self.exceeded = true;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "log preview limit",
+                ));
+            }
+            self.buf.extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = LogWriter {
+        buf: Vec::with_capacity(MAX_WEBVIEW_MESSAGE_LOG_BYTES.min(256)),
+        limit: MAX_WEBVIEW_MESSAGE_LOG_BYTES,
+        exceeded: false,
+    };
+    let _ = serde_json::to_writer(&mut writer, message);
+    if !writer.exceeded {
+        return String::from_utf8_lossy(&writer.buf).into_owned();
+    }
+    let mut end = writer
+        .buf
+        .len()
+        .min(MAX_WEBVIEW_MESSAGE_LOG_BYTES.saturating_sub(WEBVIEW_LOG_MARKER.len()));
+    while end > 0 && std::str::from_utf8(&writer.buf[..end]).is_err() {
         end -= 1;
     }
-    let mut out = String::with_capacity(end + MARKER.len());
-    out.push_str(&text[..end]);
-    out.push_str(MARKER);
+    let mut out = String::from_utf8_lossy(&writer.buf[..end]).into_owned();
+    out.push_str(WEBVIEW_LOG_MARKER);
     out
 }
 
@@ -2940,6 +3070,14 @@ impl Workbench {
                 self.push_output(format!("[webview {panel_id}] created '{title}'"));
             }
             ExtHostEvent::WebviewUpdate { panel_id, html } => {
+                let had_more = html.len() > super::webview::MAX_WEBVIEW_HTML_BYTES;
+                let html = super::webview::bound_webview_html(html);
+                if had_more {
+                    self.push_output(format!(
+                        "[webview {panel_id}] HTML exceeded {} bytes and was truncated",
+                        super::webview::MAX_WEBVIEW_HTML_BYTES
+                    ));
+                }
                 if let Some(panel) = self.ext_webviews.get_mut(&panel_id) {
                     panel.html = html;
                 } else {
@@ -2976,6 +3114,14 @@ impl Workbench {
                 }
             }
             ExtHostEvent::WebviewViewUpdate { view_id, html } => {
+                let had_more = html.len() > super::webview::MAX_WEBVIEW_HTML_BYTES;
+                let html = super::webview::bound_webview_html(html);
+                if had_more {
+                    self.push_output(format!(
+                        "[webview view {view_id}] HTML exceeded {} bytes and was truncated",
+                        super::webview::MAX_WEBVIEW_HTML_BYTES
+                    ));
+                }
                 let view = self
                     .ext_webview_views
                     .entry(view_id.clone())
@@ -3487,7 +3633,7 @@ impl Workbench {
         let mut auto_requests: Vec<String> = Vec::new();
         if let Some(state) = self.ext_tree.get_mut(view_id) {
             state.error = error;
-            let nodes: Vec<super::ExtTreeItemNode> = items
+            let nodes: Vec<super::ExtTreeItemNode> = bound_ext_tree_items(items)
                 .into_iter()
                 .map(super::ExtTreeItemNode::from_contribution)
                 .collect();
@@ -7061,6 +7207,63 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tree_items_and_webview_messages_are_bounded() {
+        use crate::services::exthost::{ExtTreeCommand, ExtTreeItem};
+        use serde_json::json;
+
+        let items: Vec<ExtTreeItem> = (0..(MAX_EXT_TREE_ITEMS_PER_LEVEL + 50))
+            .map(|i| ExtTreeItem {
+                handle: format!("h{i}"),
+                label: "x".repeat(MAX_EXT_TREE_STRING_BYTES * 2),
+                description: Some("y".repeat(MAX_EXT_TREE_STRING_BYTES + 5)),
+                tooltip: Some("z".repeat(MAX_EXT_TREE_STRING_BYTES * 4)),
+                command: Some(ExtTreeCommand {
+                    command: "cmd".to_string(),
+                    title: "title".to_string(),
+                    arguments: vec![json!("a".repeat(MAX_EXT_TREE_COMMAND_ARGS_BYTES))],
+                }),
+                ..Default::default()
+            })
+            .collect();
+        let bounded = bound_ext_tree_items(items);
+        assert_eq!(bounded.len(), MAX_EXT_TREE_ITEMS_PER_LEVEL);
+        assert!(bounded[0].label.len() <= MAX_EXT_TREE_STRING_BYTES);
+        assert!(
+            bounded[0]
+                .description
+                .as_ref()
+                .unwrap()
+                .len()
+                <= MAX_EXT_TREE_STRING_BYTES
+        );
+        assert!(
+            bounded[0]
+                .tooltip
+                .as_ref()
+                .unwrap()
+                .len()
+                <= MAX_EXT_TREE_STRING_BYTES
+        );
+        assert!(bounded[0]
+            .command
+            .as_ref()
+            .unwrap()
+            .arguments
+            .is_empty());
+
+        let mut history = Vec::new();
+        let huge = json!({ "type": "pong", "data": "x".repeat(MAX_WEBVIEW_MESSAGE_BYTES * 2) });
+        push_bounded_webview_history(&mut history, huge);
+        assert_eq!(history.len(), 1);
+        let stored = history[0].as_str().expect("oversized message replaced with preview");
+        assert!(stored.len() <= MAX_WEBVIEW_MESSAGE_LOG_BYTES);
+        assert!(stored.ends_with(WEBVIEW_LOG_MARKER));
+        let log = bound_webview_message_log(&json!({ "data": "q".repeat(10_000) }));
+        assert!(log.len() <= MAX_WEBVIEW_MESSAGE_LOG_BYTES);
+        assert!(log.ends_with(WEBVIEW_LOG_MARKER));
     }
 
     #[test]
