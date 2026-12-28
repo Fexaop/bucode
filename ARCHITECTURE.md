@@ -284,7 +284,14 @@ render through the same row mapping as the primary.
   and a reader thread delivers responses/notifications through `UiSender`.
   Cleanup calls `lsp_shutdown_all` on folder close/reload. Format-on-save
   requests formatting and writes in the response handler when the save was
-  deferred (`formatting_before_save`).
+  deferred (`formatting_before_save`). `poll_language_features` runs once per
+  frame after document sync and requests document-scoped provider results
+  (inlay hints, document highlights, links, code lenses, folding ranges,
+  document colors) keyed by document version; `extensions.rs` bridges VS Code
+  language providers into the same LSP-shaped response path used by language
+  servers. Expensive results (hints, highlights, lenses, links, folds, color
+  swatches, signature popup) render in `editor.rs`; selection expand/shrink
+  and workspace symbols are driven from `model/commands.rs`.
 - **Terminal**: `services/pty.rs` reader thread feeds `model/terminal.rs`
   through `UiSender`; the model replies to terminal queries (DA1/DSR/window
   size/OSC color), which the panel writes back to the PTY. Key input writes
@@ -404,9 +411,9 @@ render through the same row mapping as the primary.
   scrolling or horizontal scrollbar thumb dragging.
 - Find is single-line, capped at 2,000 matches; workspace search skips files
   over 512 KiB / >20,000 files and returns limited hits per file.
-- Extension shim is a focused subset: `vscode.debug` mirrors the active core
+-- Extension shim is a focused subset: `vscode.debug` mirrors the active core
   session and source breakpoints but exposes no console/tracker APIs, and
-  there are no language providers or task/terminal APIs. Tree views, native
+  task/terminal APIs are limited to pseudoterminals/custom execution. Tree views, native
   webview panels (HTML subset, no extension scripts) and Open VSX marketplace/
   VSIX installs are implemented with the limits described in README.md. It
   scans standard VS Code extension directories so installed

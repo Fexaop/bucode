@@ -40,9 +40,17 @@ process only when VS Code-style extensions are used.
 - Rope-backed documents, TextMate syntax highlighting, minimap, breadcrumbs,
   word wrap, folding, multi-cursor, find/replace, bracket matching, undo/redo,
   auto-indent, and save/auto-save.
-- LSP completion, hover, diagnostics, go-to-definition, document symbols, and
-  formatting. Rust, C/C++, Go, and TypeScript/JavaScript servers are detected
-  on `PATH`; configure others with `bucode.lspServers`.
+- LSP completion, hover, signature help, diagnostics, go-to-definition,
+  references, rename, code actions, document symbols, and formatting. Rust,
+  C/C++, Go, and TypeScript/JavaScript servers are detected on `PATH`;
+  configure others with `bucode.lspServers`.
+- VS Code language extension providers are bridged end to end: completion,
+  hover, signature help, formatting/range/on-type formatting, definition,
+  references, rename, code actions, document/workspace symbols, document
+  highlights, code lenses, document links (Ctrl+Click), folding ranges,
+  selection range expand/shrink, inlay hints, and color swatches. Language
+  configuration (`comments`, `brackets`, etc.) from extensions drives line
+  comments and related editor behavior.
 - Split editor groups, per-workspace session restore, and configurable
   keybindings/settings.
 
@@ -196,9 +204,9 @@ Code clone. Current limitations include:
   native HTML subset and do not execute extension JavaScript.
 - Debugging supports one stdio session; breakpoint conditions/logpoints,
   variable editing/expansion, and several adapter features are not implemented.
-- Editor groups are limited to two; no code actions, rename/references, or
-  snippet engine. Folding and syntax resynchronization are heuristic in some
-  cases.
+- Editor groups are limited to two; no snippet engine, semantic-token
+  highlighting, or call-hierarchy UI (provider bridge is present). Folding and
+  syntax resynchronization are heuristic in some cases.
 - Git is CLI-based; workspace search has file/result limits; the terminal is a
   focused VT100 implementation.
 - Linux/X11 is the primary tested platform. macOS is experimental, Windows is
