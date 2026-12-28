@@ -9882,6 +9882,187 @@ fn toggle_word_wrap_inverts_enabled_setting_temporarily() {
 }
 
 #[test]
+fn close_folder_menu_prompt_resets_workspace_and_saves_session() {
+    let dir = temp_dir("close-folder");
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "alpha\n").unwrap();
+    std::fs::write(dir.join("ignored.log"), "log\n").unwrap();
+    std::fs::create_dir_all(dir.join(".vscode")).unwrap();
+    std::fs::write(
+        dir.join(".vscode/settings.json"),
+        r#"{ "editor.wordWrap": "on" }"#,
+    )
+    .unwrap();
+    let cfg = temp_config("close-folder");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        r#"{ "files.exclude": ["*.log"] }"#,
+    )
+    .unwrap();
+    let canonical = dir.canonicalize().unwrap();
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&dir), &cfg);
+        let w = h.id;
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.workspace.root.as_deref(), Some(canonical.as_path()));
+            assert!(wb.settings.word_wrap, "workspace setting loaded");
+            assert_eq!(wb.workspace.excludes, vec!["*.log".to_string()]);
+        }
+
+        // Load a file, dirty it, and run File > Close Folder from the menu.
+        h.update(cx, |wb, _, cx| {
+            wb.load_file(&file);
+            wb.docs[0].doc.insert_text("dirty");
+            wb.schedule_session_save();
+            cx.notify();
+        });
+        cx.draw(w);
+        let file_menu = cx.element_bounds(w, "menu-File").expect("File menu");
+        cx.simulate_click(
+            w,
+            file_menu.origin.x + 5.0,
+            file_menu.origin.y + file_menu.size.height / 2.0,
+        );
+        cx.draw(w);
+        let item = cx
+            .element_bounds(w, "menu-item-workbench.action.closeFolder")
+            .expect("Close Folder menu item");
+        cx.simulate_click(
+            w,
+            item.origin.x + 20.0,
+            item.origin.y + item.size.height / 2.0,
+        );
+        cx.draw(w);
+        assert!(matches!(
+            &wb(&h, cx).overlay,
+            Overlay::Confirm(state)
+                if matches!(
+                    state.action,
+                    bucode::workbench::ConfirmAction::CloseFolder
+                )
+        ));
+        assert_eq!(wb(&h, cx).workspace.root.as_deref(), Some(canonical.as_path()));
+
+        // Don't Save closes the folder, discards the edit, and leaves the file.
+        let dont = cx
+            .element_bounds(w, "confirm-dont-save")
+            .expect("Don't Save button");
+        cx.simulate_click(
+            w,
+            dont.origin.x + 10.0,
+            dont.origin.y + dont.size.height / 2.0,
+        );
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.workspace.root.is_none());
+            assert!(wb.workspace.root_name.is_empty());
+            assert!(wb.workspace.tree.is_none());
+            assert!(wb.workspace.file_index.is_empty());
+            assert!(wb.docs.is_empty());
+            assert_eq!(wb.active, None);
+            assert!(wb.sidebar_visible);
+            assert_eq!(wb.sidebar, SidebarView::Explorer);
+            assert!(!wb.settings.word_wrap, "workspace setting dropped");
+            assert_eq!(
+                wb.workspace.excludes,
+                vec!["*.log".to_string()],
+                "user excludes kept"
+            );
+            assert_eq!(wb.settings.files_exclude, vec!["*.log".to_string()]);
+            assert!(!wb.key_context().can_navigate_back);
+            assert_eq!(wb.title_text(), "bucode");
+            assert_eq!(wb.status_message.as_deref(), Some("Closed folder"));
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "alpha\n");
+
+        // With no folder open the command is hidden from File and palette
+        // and executing it directly is a no-op.
+        let file_menu = cx.element_bounds(w, "menu-File").expect("File menu");
+        cx.simulate_click(
+            w,
+            file_menu.origin.x + 5.0,
+            file_menu.origin.y + file_menu.size.height / 2.0,
+        );
+        cx.draw(w);
+        assert!(
+            cx.element_bounds(w, "menu-item-workbench.action.closeFolder")
+                .is_none(),
+            "Close Folder hidden without a folder"
+        );
+        let file_menu = cx.element_bounds(w, "menu-File").expect("File menu");
+        cx.simulate_click(
+            w,
+            file_menu.origin.x + 5.0,
+            file_menu.origin.y + file_menu.size.height / 2.0,
+        );
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("workbench.action.closeFolder", window, cx);
+        });
+        cx.draw(w);
+        assert!(matches!(wb(&h, cx).overlay, Overlay::None));
+        assert!(wb(&h, cx).workspace.root.is_none());
+    });
+    // The outgoing workspace session was flushed with its open tab.
+    let old_session = bucode::model::session::load_session(&cfg, Some(&canonical))
+        .expect("old workspace session saved");
+    assert_eq!(old_session.files.len(), 1);
+    assert_eq!(old_session.files[0].path.as_deref(), Some("a.txt"));
+}
+
+#[test]
+fn close_folder_save_prompt_saves_dirty_buffers_via_chord() {
+    let dir = temp_dir("close-folder-save");
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "alpha\n").unwrap();
+    let cfg = temp_config("close-folder-save");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, _, cx| {
+            wb.docs[0].doc.insert_text("x");
+            cx.notify();
+        });
+        cx.draw(w);
+        assert!(wb(&h, cx).docs[0].doc.dirty);
+
+        // Ctrl+K F opens the close-folder prompt.
+        cx.simulate_key_with(w, "", "k", true, false);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).pending_chords.len(), 1);
+        cx.simulate_key_with(w, "", "f", false, false);
+        cx.draw(w);
+        assert!(matches!(
+            &wb(&h, cx).overlay,
+            Overlay::Confirm(state)
+                if matches!(
+                    state.action,
+                    bucode::workbench::ConfirmAction::CloseFolder
+                )
+        ));
+
+        // Save writes the dirty buffer before closing the folder.
+        let save = cx.element_bounds(w, "confirm-save").expect("Save button");
+        cx.simulate_click(
+            w,
+            save.origin.x + 10.0,
+            save.origin.y + save.size.height / 2.0,
+        );
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.workspace.root.is_none());
+            assert!(wb.docs.is_empty());
+            assert_eq!(wb.status_message.as_deref(), Some("Closed folder"));
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "xalpha\n");
+    });
+}
+
+#[test]
 fn toggle_auto_save_flips_between_off_and_after_delay() {
     let dir = temp_dir("toggle-autosave");
     let file = dir.join("a.txt");

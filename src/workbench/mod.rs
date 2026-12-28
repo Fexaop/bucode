@@ -1431,6 +1431,8 @@ pub struct SemanticTokenSpan {
 pub enum ConfirmAction {
     CloseTab(usize, usize),
     CloseAll,
+    /// Close the opened folder after resolving dirty buffers.
+    CloseFolder,
     /// Close a batch of documents, either everywhere (`group == None`) or
     /// only tabs in one editor group (`group == Some(group)`).
     CloseEditors { docs: Vec<usize>, group: Option<usize> },
@@ -3616,6 +3618,69 @@ impl Workbench {
         }
     }
 
+    /// File: Close Folder. Prompts when buffers have unsaved edits, otherwise
+    /// resets the workbench to the empty (no-folder) state.
+    pub(crate) fn request_close_folder(&mut self, cx: &mut Context<Self>) {
+        if self.workspace.root.is_none() {
+            return;
+        }
+        let dirty = self.docs.iter().filter(|open| open.doc.dirty).count();
+        if dirty > 0 {
+            let message = if dirty == 1 {
+                "Do you want to save the changes you made to 1 file?".to_string()
+            } else {
+                format!("Do you want to save the changes you made to {dirty} files?")
+            };
+            self.overlay = Overlay::Confirm(ConfirmState {
+                message,
+                action: ConfirmAction::CloseFolder,
+            });
+        } else {
+            self.close_folder_now(cx);
+        }
+    }
+
+    pub(crate) fn close_folder_now(&mut self, cx: &mut Context<Self>) {
+        if self.workspace.root.is_none() {
+            return;
+        }
+        // Flush the outgoing workspace's session before clearing the root so
+        // its tabs and breakpoints stay associated with it.
+        if self.session_dirty {
+            self.save_session_now();
+        }
+        self.lsp_shutdown_all();
+        self.workspace.close();
+        self.ensure_watcher(cx);
+        self.close_all_now();
+        // `close_all_now` schedules a save; suppress that until the empty
+        // no-workspace state is written below.
+        self.session_dirty = false;
+        self.sidebar = SidebarView::Explorer;
+        self.sidebar_visible = true;
+        self.focus = FocusArea::Editor;
+        self.find = FindState::default();
+        self.git_root = None;
+        self.git_status = GitStatus::default();
+        self.git_branches.clear();
+        self.scm_amend = false;
+        self.scm_more_open = false;
+        self.scm_message.clear();
+        self.active_webview = None;
+        self.settings_open = false;
+        self.reset_exthost_for_workspace();
+        self.closed_editors.clear();
+        self.navigation.clear();
+        self.pending_save_all = false;
+        self.reload_config();
+        self.debug_stop(cx);
+        self.restore_debug_breakpoints_from(None);
+        self.refresh_launch_configs();
+        self.status_message = Some("Closed folder".into());
+        self.session_dirty = false;
+        self.schedule_session_save();
+    }
+
     pub(crate) fn request_close_all(&mut self) {
         let dirty = self.docs.iter().filter(|open| open.doc.dirty).count();
         if dirty > 0 {
@@ -4127,6 +4192,7 @@ impl Workbench {
                     }
                 }
             }
+            "workbench.action.closeFolder" => self.request_close_folder(cx),
             "file.revert" => self.request_revert_file(),
             "file.close_editor" => {
                 if self.settings_open {

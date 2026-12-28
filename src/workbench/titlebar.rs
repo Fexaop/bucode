@@ -175,7 +175,10 @@ impl Workbench {
             }),
         );
         let mut dropdown = div().class("menu-dropdown").left(px(x));
-        for cmd in COMMANDS.iter().filter(|c| c.group == group) {
+        for cmd in COMMANDS.iter().filter(|c| c.menu_group() == group) {
+            if cmd.id == "workbench.action.closeFolder" && self.workspace.root.is_none() {
+                continue;
+            }
             let id = cmd.id;
             let mut row = div()
                 .id(format!("menu-item-{}", cmd.id))
@@ -183,7 +186,7 @@ impl Workbench {
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.execute_command(id, window, cx);
                 }))
-                .child(span().child(cmd.title));
+                .child(span().child(cmd.menu_title()));
             if let Some(k) = cmd.keybinding {
                 row = row.child(span().class("mkey").child(k));
             }

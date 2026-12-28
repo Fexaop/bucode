@@ -1397,6 +1397,26 @@ mod tests {
     }
 
     #[test]
+    fn close_folder_chord_is_bound() {
+        let km = Keymap::with_defaults();
+        let seq = parse_sequence("ctrl+k f").unwrap();
+        let ctx = KeyContext::default();
+        assert_eq!(km.lookup(&seq[..1], &ctx), Lookup::Prefix);
+        assert_eq!(
+            km.lookup(&seq, &ctx),
+            Lookup::Exact("workbench.action.closeFolder".into())
+        );
+        assert_eq!(
+            km.lookup(&seq, &ctx_editor()),
+            Lookup::Exact("workbench.action.closeFolder".into())
+        );
+        assert_eq!(
+            km.display_for("workbench.action.closeFolder"),
+            Some("Ctrl+K F")
+        );
+    }
+
+    #[test]
     fn default_save_all_chord_is_bound() {
         let km = Keymap::with_defaults();
         let seq = parse_sequence("ctrl+k s").unwrap();

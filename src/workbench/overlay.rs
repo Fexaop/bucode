@@ -1300,6 +1300,16 @@ impl Workbench {
                     self.close_all_now();
                 }
             }
+            ConfirmAction::CloseFolder => {
+                if save {
+                    let all: Vec<usize> = (0..self.docs.len()).collect();
+                    if self.save_docs_for_close(&all) {
+                        self.close_folder_now(cx);
+                    }
+                } else {
+                    self.close_folder_now(cx);
+                }
+            }
             ConfirmAction::CloseEditors { docs, group } => {
                 if !save || self.save_docs_for_close(&docs) {
                     self.close_editors_now(&docs, group);
@@ -1620,6 +1630,7 @@ impl Workbench {
         match state.action {
             ConfirmAction::CloseTab(..)
             | ConfirmAction::CloseAll
+            | ConfirmAction::CloseFolder
             | ConfirmAction::CloseEditors { .. } => {
                 buttons = buttons
                     .child(

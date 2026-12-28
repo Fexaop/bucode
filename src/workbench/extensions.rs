@@ -6692,6 +6692,9 @@ impl Workbench {
     /// Whether `command` should be listed in the command palette after
     /// applying `contributes.menus.commandPalette` entries.
     pub(super) fn command_palette_visible(&self, command: &str) -> bool {
+        if command == "workbench.action.closeFolder" && self.workspace.root.is_none() {
+            return false;
+        }
         let ctx = self.key_context();
         let mut has_entries = false;
         for ext in self

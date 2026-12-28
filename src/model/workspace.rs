@@ -126,6 +126,20 @@ impl Workspace {
         Ok(())
     }
 
+    /// Close the open folder while keeping configured exclude globs so they
+    /// still apply to the file index and any folder opened later.
+    pub fn close(&mut self) {
+        self.root = None;
+        self.root_name.clear();
+        self.tree = None;
+        self.expanded.clear();
+        self.selected = None;
+        self.file_index.clear();
+        self.file_index_generation = self.file_index_generation.wrapping_add(1);
+        self.git_branch = None;
+        self.rows_cache.get_mut().take();
+    }
+
     /// Replace the exclude globs; returns true when they changed.
     pub fn set_excludes(&mut self, patterns: &[String]) -> bool {
         if self.excludes == patterns {

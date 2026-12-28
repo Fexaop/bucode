@@ -13,6 +13,7 @@ pub enum CommandGroup {
     Explorer,
     Extensions,
     Preferences,
+    Workspaces,
     Help,
 }
 
@@ -38,9 +39,28 @@ impl Command {
             CommandGroup::Explorer => "Explorer",
             CommandGroup::Extensions => "Extensions",
             CommandGroup::Preferences => "Preferences",
+            CommandGroup::Workspaces => "Workspaces",
             CommandGroup::Help => "Help",
         };
         format!("{cat}: {}", self.title)
+    }
+
+    /// Menu bar group this command belongs to. Most commands match their
+    /// palette group; Workspaces actions live under the File menu in VS Code.
+    pub fn menu_group(&self) -> CommandGroup {
+        match self.id {
+            "workbench.action.closeFolder" => CommandGroup::File,
+            _ => self.group,
+        }
+    }
+
+    /// Label shown in titlebar menus (VS Code overrides some palette titles
+    /// per menu, e.g. File > Close Folder for Close Workspace).
+    pub fn menu_title(&self) -> &'static str {
+        match self.id {
+            "workbench.action.closeFolder" => "Close Folder",
+            _ => self.title,
+        }
     }
 }
 
@@ -128,6 +148,12 @@ pub const COMMANDS: &[Command] = &[
         title: "Toggle Auto Save",
         group: CommandGroup::File,
         keybinding: None,
+    },
+    Command {
+        id: "workbench.action.closeFolder",
+        title: "Close Workspace",
+        group: CommandGroup::Workspaces,
+        keybinding: Some("Ctrl+K F"),
     },
     Command {
         id: "explorer.new_file",
@@ -842,5 +868,14 @@ mod tests {
     fn palette_label_has_category() {
         let c = find("file.save").unwrap();
         assert_eq!(c.palette_label(), "File: Save");
+    }
+
+    #[test]
+    fn close_folder_uses_workspaces_palette_label_and_file_menu() {
+        let c = find("workbench.action.closeFolder").unwrap();
+        assert_eq!(c.palette_label(), "Workspaces: Close Workspace");
+        assert_eq!(c.menu_title(), "Close Folder");
+        assert_eq!(c.menu_group(), CommandGroup::File);
+        assert_eq!(c.keybinding, Some("Ctrl+K F"));
     }
 }
