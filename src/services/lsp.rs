@@ -1380,6 +1380,105 @@ fn documentation_value_text(documentation: lsp_types::Documentation) -> String {
     }
 }
 
+const LSP_TRUNCATION_MARKER: &str = "… [truncated]";
+pub(crate) const MAX_COMPLETION_ITEMS: usize = 4096;
+const MAX_COMPLETION_LABEL_BYTES: usize = 1024;
+const MAX_COMPLETION_DETAIL_BYTES: usize = 8 * 1024;
+const MAX_COMPLETION_TEXT_BYTES: usize = 64 * 1024;
+const MAX_COMPLETION_EDIT_COUNT: usize = 64;
+const MAX_COMPLETION_COMMAND_TEXT_BYTES: usize = 4096;
+const MAX_COMPLETION_COMMAND_ARGS: usize = 64;
+const MAX_COMPLETION_COMMAND_ARGS_BYTES: usize = 16 * 1024;
+const MAX_HOVER_BYTES: usize = 64 * 1024;
+const MAX_HOVER_PARTS: usize = 64;
+const MAX_SYMBOLS: usize = 4096;
+const MAX_SYMBOL_NAME_BYTES: usize = 1024;
+const MAX_SYMBOL_DETAIL_BYTES: usize = 1024;
+
+/// Truncate untrusted server text to a byte budget on a UTF-8 boundary.
+fn truncate_lsp_string(mut text: String, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let marker = LSP_TRUNCATION_MARKER;
+    if max_bytes <= marker.len() {
+        text.truncate(
+            text.char_indices()
+                .take_while(|(idx, ch)| idx + ch.len_utf8() <= max_bytes)
+                .last()
+                .map(|(idx, ch)| idx + ch.len_utf8())
+                .unwrap_or(0),
+        );
+        return text;
+    }
+    let mut end = max_bytes.saturating_sub(marker.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    text.push_str(marker);
+    text
+}
+
+fn bound_json_arguments(
+    args: Vec<Value>,
+    max_items: usize,
+    max_bytes: usize,
+) -> Vec<Value> {
+    let mut kept = Vec::new();
+    let mut bytes = 0usize;
+    for arg in args.into_iter().take(max_items) {
+        let len = serde_json::to_string(&arg)
+            .map(|text| text.len())
+            .unwrap_or(usize::MAX);
+        if bytes.saturating_add(len) > max_bytes {
+            break;
+        }
+        bytes = bytes.saturating_add(len);
+        kept.push(arg);
+    }
+    kept
+}
+
+fn bound_text_edit(mut edit: TextEdit) -> TextEdit {
+    edit.new_text = truncate_lsp_string(edit.new_text, MAX_COMPLETION_TEXT_BYTES);
+    edit
+}
+
+fn bound_completion_item(mut item: CompletionItem) -> CompletionItem {
+    item.label = truncate_lsp_string(item.label, MAX_COMPLETION_LABEL_BYTES);
+    item.detail = truncate_lsp_string(item.detail, MAX_COMPLETION_DETAIL_BYTES);
+    item.insert_text = truncate_lsp_string(item.insert_text, MAX_COMPLETION_TEXT_BYTES);
+    item.filter_text = truncate_lsp_string(item.filter_text, MAX_COMPLETION_TEXT_BYTES);
+    item.documentation =
+        truncate_lsp_string(item.documentation, MAX_COMPLETION_TEXT_BYTES);
+    if let Some((range, text)) = item.text_edit.take() {
+        item.text_edit = Some((
+            range,
+            truncate_lsp_string(text, MAX_COMPLETION_TEXT_BYTES),
+        ));
+    }
+    item.additional_text_edits = item
+        .additional_text_edits
+        .into_iter()
+        .take(MAX_COMPLETION_EDIT_COUNT)
+        .map(bound_text_edit)
+        .collect();
+    if let Some(mut command) = item.command.take() {
+        command.title =
+            truncate_lsp_string(command.title, MAX_COMPLETION_COMMAND_TEXT_BYTES);
+        command.command =
+            truncate_lsp_string(command.command, MAX_COMPLETION_COMMAND_TEXT_BYTES);
+        command.arguments = bound_json_arguments(
+            command.arguments,
+            MAX_COMPLETION_COMMAND_ARGS,
+            MAX_COMPLETION_COMMAND_ARGS_BYTES,
+        );
+        item.command = Some(command);
+    }
+    item
+}
+
 fn completion_command_from_lsp(command: lsp_types::Command) -> Option<CompletionCommand> {
     if command.command.is_empty() {
         return None;
@@ -1569,7 +1668,9 @@ pub fn parse_completion_list(result: &Value) -> (Vec<CompletionItem>, bool) {
                 return (
                     list.items
                         .into_iter()
+                        .take(MAX_COMPLETION_ITEMS)
                         .map(completion_item_from_lsp)
+                        .map(bound_completion_item)
                         .collect(),
                     list.is_incomplete,
                 );
@@ -1577,7 +1678,7 @@ pub fn parse_completion_list(result: &Value) -> (Vec<CompletionItem>, bool) {
             (
                 map.get("items")
                     .and_then(Value::as_array)
-                    .map(|items| items.iter().collect())
+                    .map(|items| items.iter().take(MAX_COMPLETION_ITEMS).collect())
                     .unwrap_or_default(),
                 map.get("isIncomplete")
                     .and_then(Value::as_bool)
@@ -1587,21 +1688,26 @@ pub fn parse_completion_list(result: &Value) -> (Vec<CompletionItem>, bool) {
         Value::Array(items) => {
             if let Some(parsed) = deserialize_lsp::<Vec<lsp_types::CompletionItem>>(result) {
                 return (
-                    parsed.into_iter().map(completion_item_from_lsp).collect(),
+                    parsed
+                        .into_iter()
+                        .take(MAX_COMPLETION_ITEMS)
+                        .map(completion_item_from_lsp)
+                        .map(bound_completion_item)
+                        .collect(),
                     false,
                 );
             }
-            (items.iter().collect(), false)
+            (items.iter().take(MAX_COMPLETION_ITEMS).collect(), false)
         }
         _ => return (Vec::new(), false),
     };
-    let mut out = Vec::with_capacity(raw_items.len());
+    let mut out = Vec::with_capacity(raw_items.len().min(MAX_COMPLETION_ITEMS));
     for raw in raw_items {
         let normalized = normalize_completion_item_value(raw);
         if let Some(item) = deserialize_lsp::<lsp_types::CompletionItem>(&normalized) {
-            out.push(completion_item_from_lsp(item));
+            out.push(bound_completion_item(completion_item_from_lsp(item)));
         } else if let Some(item) = parse_completion_item_fallback(raw) {
-            out.push(item);
+            out.push(bound_completion_item(item));
         }
     }
     (out, incomplete)
@@ -1615,19 +1721,62 @@ fn marked_string_text(marked: lsp_types::MarkedString) -> String {
 }
 
 pub fn parse_hover(result: &Value) -> Option<String> {
+    if let Some(text) = result.as_str() {
+        if text.trim().is_empty() {
+            return None;
+        }
+        return Some(truncate_lsp_string(text.to_string(), MAX_HOVER_BYTES));
+    }
     let hover = deserialize_lsp::<lsp_types::Hover>(result)?;
     let parts: Vec<String> = match hover.contents {
         lsp_types::HoverContents::Scalar(marked) => vec![marked_string_text(marked)],
-        lsp_types::HoverContents::Array(items) => {
-            items.into_iter().map(marked_string_text).collect()
-        }
+        lsp_types::HoverContents::Array(items) => items
+            .into_iter()
+            .take(MAX_HOVER_PARTS)
+            .map(marked_string_text)
+            .collect(),
         lsp_types::HoverContents::Markup(content) => vec![content.value],
     };
-    let text = parts
-        .into_iter()
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n");
+    let limit = MAX_HOVER_BYTES.saturating_sub(LSP_TRUNCATION_MARKER.len());
+    let mut text = String::new();
+    let mut truncated = false;
+    let mut parts = parts.into_iter().filter(|part| !part.is_empty());
+    let mut count = 0usize;
+    while let Some(part) = parts.next() {
+        count += 1;
+        if count > MAX_HOVER_PARTS {
+            truncated = true;
+            break;
+        }
+        if !text.is_empty() {
+            let sep = "\n\n";
+            if text.len() + sep.len() > limit {
+                truncated = true;
+                break;
+            }
+            text.push_str(sep);
+        }
+        let room = limit.saturating_sub(text.len());
+        if part.len() <= room {
+            text.push_str(&part);
+        } else {
+            let mut end = room;
+            while end > 0 && !part.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.push_str(&part[..end]);
+            truncated = true;
+            break;
+        }
+    }
+    if truncated {
+        let mut keep = text.len().min(limit);
+        while keep > 0 && !text.is_char_boundary(keep) {
+            keep -= 1;
+        }
+        text.truncate(keep);
+        text.push_str(LSP_TRUNCATION_MARKER);
+    }
     if text.trim().is_empty() {
         None
     } else {
@@ -1774,11 +1923,15 @@ fn push_document_symbol(
     container: Option<&str>,
     out: &mut Vec<SymbolItem>,
 ) {
-    let name = symbol.name;
+    if out.len() >= MAX_SYMBOLS {
+        return;
+    }
+    let name = truncate_lsp_string(symbol.name, MAX_SYMBOL_NAME_BYTES);
     let kind = enum_u32(&symbol.kind).unwrap_or(0);
     let detail = container
         .map(str::to_string)
         .unwrap_or_else(|| symbol_kind_label(kind).to_string());
+    let detail = truncate_lsp_string(detail, MAX_SYMBOL_DETAIL_BYTES);
     out.push(SymbolItem {
         name: name.clone(),
         detail,
@@ -1789,12 +1942,18 @@ fn push_document_symbol(
     });
     if let Some(children) = symbol.children {
         for child in children {
+            if out.len() >= MAX_SYMBOLS {
+                break;
+            }
             push_document_symbol(child, path, Some(&name), out);
         }
     }
 }
 
 fn push_symbol_information(info: lsp_types::SymbolInformation, out: &mut Vec<SymbolItem>) {
+    if out.len() >= MAX_SYMBOLS {
+        return;
+    }
     let Some(path) = path_from_lsp_uri(&info.location.uri) else {
         return;
     };
@@ -1803,8 +1962,8 @@ fn push_symbol_information(info: lsp_types::SymbolInformation, out: &mut Vec<Sym
         .container_name
         .unwrap_or_else(|| symbol_kind_label(kind).to_string());
     out.push(SymbolItem {
-        name: info.name,
-        detail,
+        name: truncate_lsp_string(info.name, MAX_SYMBOL_NAME_BYTES),
+        detail: truncate_lsp_string(detail, MAX_SYMBOL_DETAIL_BYTES),
         kind,
         path,
         range: info.location.range,
@@ -1813,6 +1972,9 @@ fn push_symbol_information(info: lsp_types::SymbolInformation, out: &mut Vec<Sym
 }
 
 fn push_workspace_symbol(symbol: lsp_types::WorkspaceSymbol, out: &mut Vec<SymbolItem>) {
+    if out.len() >= MAX_SYMBOLS {
+        return;
+    }
     let lsp_types::OneOf::Left(location) = symbol.location else {
         return;
     };
@@ -1824,8 +1986,8 @@ fn push_workspace_symbol(symbol: lsp_types::WorkspaceSymbol, out: &mut Vec<Symbo
         .container_name
         .unwrap_or_else(|| symbol_kind_label(kind).to_string());
     out.push(SymbolItem {
-        name: symbol.name,
-        detail,
+        name: truncate_lsp_string(symbol.name, MAX_SYMBOL_NAME_BYTES),
+        detail: truncate_lsp_string(detail, MAX_SYMBOL_DETAIL_BYTES),
         kind,
         path,
         range: location.range,
@@ -1845,12 +2007,18 @@ pub fn parse_symbols(result: &Value, default_uri: Option<&str>) -> Vec<SymbolIte
         match response {
             lsp_types::DocumentSymbolResponse::Flat(symbols) => {
                 for info in symbols {
+                    if out.len() >= MAX_SYMBOLS {
+                        break;
+                    }
                     push_symbol_information(info, &mut out);
                 }
             }
             lsp_types::DocumentSymbolResponse::Nested(symbols) => {
                 if let Some(path) = &default_path {
                     for symbol in symbols {
+                        if out.len() >= MAX_SYMBOLS {
+                            break;
+                        }
                         push_document_symbol(symbol, path, None, &mut out);
                     }
                 }
@@ -1859,6 +2027,9 @@ pub fn parse_symbols(result: &Value, default_uri: Option<&str>) -> Vec<SymbolIte
         return out;
     }
     for item in items {
+        if out.len() >= MAX_SYMBOLS {
+            break;
+        }
         if let Some(symbol) = deserialize_lsp::<lsp_types::DocumentSymbol>(item) {
             if let Some(path) = &default_path {
                 push_document_symbol(symbol, path, None, &mut out);
@@ -3811,6 +3982,81 @@ mod tests {
         assert_eq!(syms[2].name, "Foo");
         assert_eq!(syms[2].path, PathBuf::from("/tmp/other.rs"));
         assert_eq!(syms[2].detail, "struct");
+    }
+
+    #[test]
+    fn bounds_completion_hover_and_symbol_payloads() {
+        let items: Vec<Value> = (0..MAX_COMPLETION_ITEMS + 8)
+            .map(|i| json!({"label": format!("item{i}")}))
+            .collect();
+        let (parsed, incomplete) =
+            parse_completion_list(&json!({"items": items, "isIncomplete": true}));
+        assert!(incomplete);
+        assert_eq!(parsed.len(), MAX_COMPLETION_ITEMS);
+
+        let huge_command = "c".repeat(MAX_COMPLETION_COMMAND_TEXT_BYTES * 2);
+        let huge_arg = "a".repeat(MAX_COMPLETION_COMMAND_ARGS_BYTES * 2);
+        let (parsed, _) = parse_completion_list(&json!([{
+            "label": "x".repeat(MAX_COMPLETION_LABEL_BYTES * 2),
+            "detail": "d".repeat(MAX_COMPLETION_DETAIL_BYTES * 2),
+            "insertText": "i".repeat(MAX_COMPLETION_TEXT_BYTES * 2),
+            "filterText": "f".repeat(MAX_COMPLETION_TEXT_BYTES * 2),
+            "documentation": "m".repeat(MAX_COMPLETION_TEXT_BYTES * 2),
+            "command": {
+                "title": huge_command,
+                "command": huge_command,
+                "arguments": [huge_arg, 1]
+            }
+        }]));
+        assert_eq!(parsed.len(), 1);
+        assert!(parsed[0].label.len() <= MAX_COMPLETION_LABEL_BYTES);
+        assert!(parsed[0].detail.len() <= MAX_COMPLETION_DETAIL_BYTES);
+        assert!(parsed[0].insert_text.len() <= MAX_COMPLETION_TEXT_BYTES);
+        assert!(parsed[0].filter_text.len() <= MAX_COMPLETION_TEXT_BYTES);
+        assert!(parsed[0].documentation.len() <= MAX_COMPLETION_TEXT_BYTES);
+        let command = parsed[0].command.as_ref().unwrap();
+        assert!(command.title.len() <= MAX_COMPLETION_COMMAND_TEXT_BYTES);
+        assert!(command.command.len() <= MAX_COMPLETION_COMMAND_TEXT_BYTES);
+        assert!(command.arguments.is_empty());
+
+        let hover = parse_hover(&json!({
+            "contents": {"kind": "markdown", "value": "h".repeat(MAX_HOVER_BYTES * 2)}
+        }))
+        .unwrap();
+        assert!(hover.len() <= MAX_HOVER_BYTES);
+        assert!(hover.ends_with(LSP_TRUNCATION_MARKER));
+        let hover_string = parse_hover(&json!("s".repeat(MAX_HOVER_BYTES * 2))).unwrap();
+        assert!(hover_string.len() <= MAX_HOVER_BYTES);
+
+        let symbols: Vec<Value> = (0..MAX_SYMBOLS + 8)
+            .map(|i| {
+                json!({
+                    "name": format!("sym{i}"),
+                    "kind": 12,
+                    "location": {
+                        "uri": "file:///tmp/a.rs",
+                        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}
+                    }
+                })
+            })
+            .collect();
+        let syms = parse_symbols(&json!(symbols), Some("file:///tmp/main.rs"));
+        assert_eq!(syms.len(), MAX_SYMBOLS);
+
+        let syms = parse_symbols(
+            &json!([{
+                "name": "n".repeat(MAX_SYMBOL_NAME_BYTES * 2),
+                "kind": 12,
+                "location": {
+                    "uri": "file:///tmp/a.rs",
+                    "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}
+                },
+                "containerName": "d".repeat(MAX_SYMBOL_DETAIL_BYTES * 2)
+            }]),
+            Some("file:///tmp/main.rs"),
+        );
+        assert!(syms[0].name.len() <= MAX_SYMBOL_NAME_BYTES);
+        assert!(syms[0].detail.len() <= MAX_SYMBOL_DETAIL_BYTES);
     }
 
     #[test]

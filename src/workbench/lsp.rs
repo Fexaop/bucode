@@ -23,9 +23,10 @@ use crate::model::syntax::{Language, TokenKind};
 use crate::model::viewmap::WrapLayout;
 use crate::services::lsp::{
     CompletionItem, Diagnostic, LspCallback, LspClient, LspEvent, LspLocation, LspPosition,
-    LspRange, LspRequestTag, ResourceOperationKind, ServerSpec, SignatureHelpData, TextEdit,
-    WorkspaceEdit, command_available, parse_code_actions, parse_color_informations, parse_color_presentations,
-    parse_completion_list, parse_document_highlights, parse_document_links, parse_folding_ranges,
+    LspRange, LspRequestTag, ResourceOperationKind, ServerSpec,
+    SignatureHelpData, TextEdit, WorkspaceEdit, command_available, parse_code_actions,
+    parse_color_informations, parse_color_presentations, parse_completion_list,
+    parse_document_highlights, parse_document_links, parse_folding_ranges,
     parse_hover, parse_locations, parse_selection_ranges, parse_signature_help, parse_symbols,
     parse_text_edits, parse_workspace_edit, uri_from_path,
 };
@@ -42,6 +43,14 @@ use super::{
 };
 
 const MAX_COMPLETION_ROWS: usize = 12;
+const MAX_CODE_LENSES: usize = 5000;
+const MAX_CODE_LENS_TITLE_BYTES: usize = 1024;
+const MAX_CODE_LENS_COMMAND_BYTES: usize = 4096;
+const MAX_CODE_LENS_ARGS: usize = 64;
+const MAX_CODE_LENS_ARGS_BYTES: usize = 16 * 1024;
+const MAX_INLAY_HINTS: usize = 10_000;
+const MAX_INLAY_LABEL_BYTES: usize = 4096;
+const MAX_INLAY_TOOLTIP_BYTES: usize = 16 * 1024;
 const HOVER_DEBOUNCE_MS: u64 = 300;
 const SCROLLBAR_W: f32 = 14.0;
 const MINIMAP_W: f32 = 70.0;
@@ -3204,12 +3213,7 @@ impl Workbench {
                 pos,
                 version,
             } => {
-                let text = parse_hover(&result).or_else(|| {
-                    result
-                        .as_str()
-                        .filter(|s| !s.trim().is_empty())
-                        .map(str::to_string)
-                });
+                let text = parse_hover(&result);
                 self.apply_hover_text(path, pos, version, text);
             }
             ExtLanguagePending::Definition {
@@ -4481,6 +4485,22 @@ fn semantic_token_kind(name: &str) -> Option<TokenKind> {
     }
 }
 
+/// Truncate untrusted extension payload text on a UTF-8 boundary.
+fn truncate_feature_string(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    const MARKER: &str = "… [truncated]";
+    let mut out = String::with_capacity(max_bytes);
+    let mut end = max_bytes.saturating_sub(MARKER.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    out.push_str(&text[..end]);
+    out.push_str(MARKER);
+    out
+}
+
 /// Decode normalized code lenses into line/character spans clipped to the
 /// document. Lenses without a command target are ignored.
 pub(super) fn parse_code_lenses(
@@ -4497,7 +4517,7 @@ pub(super) fn parse_code_lenses(
     let line_count = doc.line_count();
     let mut lenses = Vec::with_capacity(items.len().min(1024));
     for item in items {
-        if lenses.len() >= 5000 {
+        if lenses.len() >= MAX_CODE_LENSES {
             break;
         }
         let Some(range) = item.get("range") else {
@@ -4532,12 +4552,27 @@ pub(super) fn parse_code_lenses(
             .get("title")
             .and_then(serde_json::Value::as_str)
             .filter(|title| !title.is_empty())
-            .unwrap_or(command_id)
-            .to_string();
+            .unwrap_or(command_id);
+        let title = truncate_feature_string(title, MAX_CODE_LENS_TITLE_BYTES);
+        let command_id = truncate_feature_string(command_id, MAX_CODE_LENS_COMMAND_BYTES);
         let arguments = command
             .get("arguments")
             .and_then(serde_json::Value::as_array)
-            .cloned()
+            .map(|args| {
+                let mut kept = Vec::new();
+                let mut bytes = 0usize;
+                for arg in args.iter().take(MAX_CODE_LENS_ARGS) {
+                    let len = serde_json::to_string(arg)
+                        .map(|text| text.len())
+                        .unwrap_or(usize::MAX);
+                    if bytes.saturating_add(len) > MAX_CODE_LENS_ARGS_BYTES {
+                        break;
+                    }
+                    bytes = bytes.saturating_add(len);
+                    kept.push(arg.clone());
+                }
+                kept
+            })
             .unwrap_or_default();
         let line = line as usize;
         if line >= line_count {
@@ -4565,7 +4600,7 @@ pub(super) fn parse_code_lenses(
             end_line,
             end_col,
             title,
-            command: command_id.to_string(),
+            command: command_id,
             arguments,
         });
     }
@@ -4589,7 +4624,7 @@ pub(super) fn parse_inlay_hints(
     let line_count = doc.line_count();
     let mut hints = Vec::with_capacity(items.len().min(4096));
     for item in items {
-        if hints.len() >= 10_000 {
+        if hints.len() >= MAX_INLAY_HINTS {
             break;
         }
         let Some(position) = item.get("position") else {
@@ -4640,11 +4675,11 @@ pub(super) fn parse_inlay_hints(
         hints.push(InlayHintSpan {
             line,
             col,
-            label: label.to_string(),
+            label: truncate_feature_string(label, MAX_INLAY_LABEL_BYTES),
             kind,
             padding_left,
             padding_right,
-            tooltip,
+            tooltip: truncate_feature_string(&tooltip, MAX_INLAY_TOOLTIP_BYTES),
         });
     }
     hints.sort_by_key(|hint| (hint.line, hint.col));
@@ -5143,6 +5178,71 @@ mod tests {
         assert_eq!(hints[1].kind, Some(2));
         assert!(hints[1].padding_right);
         assert!(parse_inlay_hints(&json!(null), &doc).is_empty());
+    }
+
+    #[test]
+    fn bounds_code_lenses_and_inlay_hints_payloads() {
+        let doc = TextDocument::from_text(None, "a😀bc\nsecond\n");
+        let huge_title = "t".repeat(MAX_CODE_LENS_TITLE_BYTES * 2);
+        let huge_command = "c".repeat(MAX_CODE_LENS_COMMAND_BYTES * 2);
+        let huge_arg = "a".repeat(MAX_CODE_LENS_ARGS_BYTES * 2);
+        let huge_label = "l".repeat(MAX_INLAY_LABEL_BYTES * 2);
+        let huge_tooltip = "q".repeat(MAX_INLAY_TOOLTIP_BYTES * 2);
+        let range = json!({
+            "start": {"line": 0, "character": 0},
+            "end": {"line": 0, "character": 1}
+        });
+        let many_lenses: Vec<_> = (0..MAX_CODE_LENSES + 8)
+            .map(|_| {
+                json!({
+                    "range": range,
+                    "command": {"title": "t", "command": "c"}
+                })
+            })
+            .collect();
+        let lenses = parse_code_lenses(&json!({ "lenses": many_lenses }), &doc);
+        assert_eq!(lenses.len(), MAX_CODE_LENSES);
+
+        let lens = parse_code_lenses(
+            &json!([{
+                "range": range,
+                "command": {
+                    "title": huge_title,
+                    "command": huge_command,
+                    "arguments": [huge_arg, 1, 2]
+                }
+            }]),
+            &doc,
+        );
+        assert_eq!(lens.len(), 1);
+        assert!(lens[0].title.len() <= MAX_CODE_LENS_TITLE_BYTES);
+        assert!(lens[0].command.len() <= MAX_CODE_LENS_COMMAND_BYTES);
+        assert!(lens[0].arguments.is_empty());
+
+        let many_hints: Vec<_> = (0..MAX_INLAY_HINTS + 8)
+            .map(|_| {
+                json!({
+                    "position": {"line": 0, "character": 0},
+                    "label": "l"
+                })
+            })
+            .collect();
+        let hints = parse_inlay_hints(&json!({ "hints": many_hints }), &doc);
+        assert_eq!(hints.len(), MAX_INLAY_HINTS);
+
+        let bounded = parse_inlay_hints(
+            &json!({
+                "hints": [{
+                    "position": {"line": 0, "character": 0},
+                    "label": huge_label,
+                    "tooltip": huge_tooltip
+                }]
+            }),
+            &doc,
+        );
+        assert_eq!(bounded.len(), 1);
+        assert!(bounded[0].label.len() <= MAX_INLAY_LABEL_BYTES);
+        assert!(bounded[0].tooltip.len() <= MAX_INLAY_TOOLTIP_BYTES);
     }
 
     #[test]
