@@ -1530,7 +1530,7 @@ class TextDocument {
     this.isUntitled = this.uri.scheme === 'untitled';
     this.isClosed = typeof snapshot.isClosed === 'boolean' ? snapshot.isClosed : false;
     if (typeof snapshot.eol === 'number') this.eol = snapshot.eol;
-    else this.eol = this._text.includes('\r\n') ? 1 : 2; // CRLF when present, otherwise LF.
+    else this.eol = this._text.includes('\r\n') ? 2 : 1; // EndOfLine.CRLF when present, otherwise LF.
     this.encoding = typeof snapshot.encoding === 'string' && snapshot.encoding ? snapshot.encoding : 'utf8';
     this._linesCache = null;
   }
@@ -1656,29 +1656,33 @@ function documentSnapshotBase(snapshot) {
   return String(snapshot && snapshot.path !== undefined && snapshot.path !== null ? snapshot.path : '');
 }
 
-function documentCacheKey(snapshot) {
-  return `${documentSnapshotBase(snapshot)}\u0000${snapshot.languageId || ''}\u0000${snapshot.version || 0}\u0000${
-    snapshot.text === undefined || snapshot.text === null ? '' : snapshot.text
-  }`;
-}
+const documentCache = new Map(); // base -> { languageId, version, text, doc }
 
-const documentCache = new Map();
+function documentSnapshotText(snapshot) {
+  return snapshot.text === undefined || snapshot.text === null ? '' : String(snapshot.text);
+}
 
 function documentFromSnapshot(snapshot) {
   if (!snapshot) return undefined;
   const hasPath = snapshot.path !== undefined && snapshot.path !== null && snapshot.path !== '';
   const hasUri = snapshot.uri && typeof snapshot.uri === 'object' && typeof snapshot.uri.scheme === 'string';
   if (!hasPath && !hasUri) return undefined;
-  const key = documentCacheKey(snapshot);
-  const hit = documentCache.get(key);
-  if (hit) return hit;
-  // Drop the previous cached entry for this document.
   const base = documentSnapshotBase(snapshot);
-  for (const cachedKey of documentCache.keys()) {
-    if (cachedKey.startsWith(`${base}\u0000`)) documentCache.delete(cachedKey);
+  const languageId = String(snapshot.languageId || '');
+  const version = String(snapshot.version || 0);
+  const text = documentSnapshotText(snapshot);
+  const cached = documentCache.get(base);
+  if (
+    cached &&
+    cached.languageId === languageId &&
+    cached.version === version &&
+    cached.text === text
+  ) {
+    return cached.doc;
   }
+  // Replacing the entry drops the previous cached document for this path.
   const doc = new TextDocument(snapshot);
-  documentCache.set(key, doc);
+  documentCache.set(base, { languageId, version, text, doc });
   return doc;
 }
 
@@ -1743,24 +1747,46 @@ class TextEditor {
   }
 }
 
-let cachedActiveKey = null;
+let cachedActiveBase = null;
+let cachedActiveLanguageId = null;
+let cachedActiveVersion = null;
+let cachedActiveText = null;
 let cachedEditor = null;
+
+function clearActiveEditorCache() {
+  cachedActiveBase = null;
+  cachedActiveLanguageId = null;
+  cachedActiveVersion = null;
+  cachedActiveText = null;
+  cachedEditor = null;
+}
 
 function activeEditor() {
   const snapshot = bridge.getActiveSnapshot ? bridge.getActiveSnapshot() : null;
   if (!snapshot || !snapshot.path) {
-    cachedActiveKey = null;
-    cachedEditor = null;
+    clearActiveEditorCache();
     return undefined;
   }
-  const key = documentCacheKey(snapshot);
-  if (cachedActiveKey === key && cachedEditor) {
+  const base = documentSnapshotBase(snapshot);
+  const languageId = String(snapshot.languageId || '');
+  const version = String(snapshot.version || 0);
+  const text = documentSnapshotText(snapshot);
+  if (
+    cachedEditor &&
+    cachedActiveBase === base &&
+    cachedActiveLanguageId === languageId &&
+    cachedActiveVersion === version &&
+    cachedActiveText === text
+  ) {
     cachedEditor._applySnapshotSelection(snapshot);
     return cachedEditor;
   }
   const doc = documentFromSnapshot(snapshot);
   if (!doc) return undefined;
-  cachedActiveKey = key;
+  cachedActiveBase = base;
+  cachedActiveLanguageId = languageId;
+  cachedActiveVersion = version;
+  cachedActiveText = text;
   cachedEditor = new TextEditor(doc, snapshot);
   return cachedEditor;
 }
@@ -1865,15 +1891,13 @@ bridge.dispatch = {
     return loadDebugShim().dispatch.debugAdapterDescriptor(msg);
   },
   activeEditorChanged(snapshot) {
-    cachedActiveKey = null;
-    cachedEditor = null;
+    clearActiveEditorCache();
     const editor = snapshot ? activeEditor() : undefined;
     onDidChangeActiveTextEditorEmitter.fire(editor);
     onDidChangeVisibleTextEditorsEmitter.fire(editor ? [editor] : []);
   },
   selectionChanged(snapshot) {
-    cachedActiveKey = null;
-    cachedEditor = null;
+    clearActiveEditorCache();
     const editor = activeEditor();
     if (!editor) return;
     if (snapshot) editor._applySnapshotSelection(snapshot);
@@ -1884,7 +1908,7 @@ bridge.dispatch = {
     });
   },
   configurationChanged(section) {
-    cachedActiveKey = null;
+    clearActiveEditorCache();
     onDidChangeConfigurationEmitter.fire({
       affectsConfiguration(requested) {
         if (!section || !requested) return true;
@@ -1899,14 +1923,8 @@ bridge.dispatch = {
   documentChanged(snapshot) {
     if (!snapshot) return;
     const base = documentSnapshotBase(snapshot);
-    let previousText;
-    let previousDoc;
-    for (const [cachedKey, cachedDoc] of documentCache) {
-      if (cachedKey.startsWith(`${base}\u0000`)) {
-        previousDoc = cachedDoc;
-        previousText = cachedDoc._text;
-      }
-    }
+    const previous = documentCache.get(base);
+    const previousText = previous ? previous.doc._text : undefined;
     const doc = documentFromSnapshot(snapshot);
     if (!doc) return;
     let contentChanges = [];
@@ -1939,20 +1957,14 @@ bridge.dispatch = {
   },
   documentClosed(snapshot) {
     if (!snapshot || !snapshot.path) return;
-    const key = documentCacheKey(snapshot);
     const base = documentSnapshotBase(snapshot);
-    const doc = documentCache.get(key) || documentFromSnapshot(snapshot);
-    if (cachedActiveKey && cachedActiveKey.startsWith(`${base}\u0000`)) {
-      cachedActiveKey = null;
-      cachedEditor = null;
-    }
+    const doc = documentFromSnapshot(snapshot);
+    if (cachedActiveBase === base) clearActiveEditorCache();
     if (doc) doc.isClosed = true;
     try {
       if (doc) onDidCloseTextDocumentEmitter.fire(doc);
     } finally {
-      for (const cachedKey of documentCache.keys()) {
-        if (cachedKey.startsWith(`${base}\u0000`)) documentCache.delete(cachedKey);
-      }
+      documentCache.delete(base);
     }
   },
   progressCancel(requestId) {
@@ -5727,13 +5739,17 @@ const workspace = {
     }
     return Promise.resolve(true);
   },
-  asRelativePath(pathOrUri, _includeWorkspaceFolder) {
+  asRelativePath(pathOrUri, includeWorkspaceFolder) {
     const p = pathOfUriOrPath(pathOrUri) || '';
-    const root = bridge.getWorkspaceRoot ? bridge.getWorkspaceRoot() : null;
-    if (root && p.startsWith(root)) {
-      return p.slice(root.length).replace(/^[\\/]/, '');
+    const folder = p ? this.getWorkspaceFolder(pathOrUri) : undefined;
+    if (!folder) return p;
+    const root = folder.uri.fsPath;
+    const relative = p === root ? '' : p.slice(root.length).replace(/^[\\/]/, '');
+    const folders = this.workspaceFolders;
+    if (includeWorkspaceFolder && Array.isArray(folders) && folders.length > 1 && relative) {
+      return `${folder.name}/${relative}`;
     }
-    return p;
+    return relative;
   },
   getWorkspaceFolder(uri) {
     const root = bridge.getWorkspaceRoot ? bridge.getWorkspaceRoot() : null;
@@ -6590,7 +6606,7 @@ const ViewColumn = {
   Nine: 9,
 };
 
-const EndOfLine = { LF: 2, CRLF: 1 };
+const EndOfLine = { LF: 1, CRLF: 2 };
 const IndentAction = { None: 0, Indent: 1, IndentOutdent: 2, Outdent: 3 };
 const SyntaxTokenType = { Other: 0, Comment: 1, String: 2, RegEx: 3 };
 const TextEditorRevealType = { Default: 0, InCenter: 1, InCenterIfOutsideViewport: 2, AtTop: 3 };

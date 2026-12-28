@@ -860,7 +860,7 @@ function dispatchDebugCustomEvent(sessionId, event, body) {
   const session =
     activeDebugSession && String(activeDebugSession.id) === String(sessionId)
       ? activeDebugSession
-      : activeDebugSession;
+      : undefined;
   if (!session && (!sessionId || !String(sessionId).startsWith('bucode-debug-'))) return;
   const debugSession = session || new DebugSession(String(sessionId || ''), '', '', {});
   onDidReceiveDebugSessionCustomEventEmitter.fire({

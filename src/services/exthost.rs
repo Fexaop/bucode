@@ -36,7 +36,7 @@
 //! with `ok = false`.
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -60,6 +60,12 @@ const SHIM_INDEX_JS: &str = "module.exports = require('../../vscode-shim.js');\n
 /// Sends never block the UI thread: when the queue is full the message is
 /// dropped and `send` returns `false`.
 const OUTBOUND_QUEUE_CAPACITY: usize = 1024;
+/// Maximum bytes buffered from one extension-host stdout line. A buggy or
+/// hostile host cannot make the parent allocate an unbounded line; oversized
+/// lines are drained through the next newline and reported as a protocol error.
+const MAX_HOST_LINE_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum bytes kept from one extension-host stderr log line.
+const MAX_STDERR_LINE_BYTES: usize = 64 * 1024;
 
 /// Callback receiving events from the extension host.
 pub type ExtHostEventCallback = Arc<dyn Fn(ExtHostEvent) + Send + Sync>;
@@ -1438,6 +1444,62 @@ pub fn vscode_extensions_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+/// Read one newline-delimited line from `reader`, keeping at most `limit`
+/// bytes. Oversized lines are drained through the next newline without
+/// growing the buffer and reported as truncated so the byte stream stays in
+/// sync. Returns `Ok(None)` at EOF with no pending bytes. Invalid UTF-8 is
+/// replaced lossily instead of ending the read loop.
+fn read_bounded_line(
+    reader: &mut impl BufRead,
+    limit: usize,
+) -> io::Result<Option<(String, bool)>> {
+    let mut bytes = Vec::new();
+    let mut saw_any = false;
+    let mut truncated = false;
+    loop {
+        let (consume, found_newline) = {
+            let available = match reader.fill_buf() {
+                Ok([]) => break,
+                Ok(buf) => buf,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            };
+            saw_any = true;
+            let newline = available.iter().position(|&byte| byte == b'\n');
+            let chunk_end = newline.unwrap_or(available.len());
+            let chunk = &available[..chunk_end];
+            if !truncated {
+                let capacity = limit.saturating_sub(bytes.len());
+                if chunk.len() > capacity {
+                    bytes.extend_from_slice(&chunk[..capacity]);
+                    truncated = true;
+                } else {
+                    bytes.extend_from_slice(chunk);
+                }
+            }
+            (newline.map_or(available.len(), |pos| pos + 1), newline.is_some())
+        };
+        reader.consume(consume);
+        if found_newline {
+            break;
+        }
+        if consume == 0 {
+            break;
+        }
+    }
+    if !saw_any {
+        return Ok(None);
+    }
+    if bytes.last() == Some(&b'\r') {
+        bytes.pop();
+    }
+    let line = match String::from_utf8(bytes) {
+        Ok(line) => line,
+        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+    };
+    Ok(Some((line, truncated)))
+}
+
 /// Cloneable handle to a running extension host. All clones share one Bun
 /// process; dropping the last clone kills and reaps it.
 #[derive(Clone)]
@@ -1529,17 +1591,25 @@ impl Drop for HostInner {
             }
         }
         if !self.proc.has_exited() {
-            self.proc.kill();
             let proc = self.proc.clone();
             if thread::Builder::new()
                 .name("bucode-exthost-drop-reaper".into())
                 .spawn(move || {
-                    let _ = proc.reap();
+                    // Let the writer flush shutdown and close stdin first,
+                    // then force-kill any host that did not exit promptly.
+                    if !proc.wait_exited(Duration::from_millis(1500)) {
+                        proc.kill();
+                        if !proc.wait_exited(Duration::from_millis(2000)) {
+                            let _ = proc.reap();
+                        }
+                    }
                 })
                 .is_err()
             {
-                // If a thread cannot be spawned, ProcessState::drop makes a
-                // final best-effort attempt when the last Arc is released.
+                // If no waiter thread can be spawned, kill immediately;
+                // ProcessState::drop makes a final best-effort attempt when
+                // the last Arc is released.
+                self.proc.kill();
             }
         }
     }
@@ -1680,10 +1750,8 @@ impl ExtensionHost {
                 .name("bucode-exthost-writer".into())
                 .spawn(move || {
                     for line in rx {
-                        if stdin.write_all(line.as_bytes()).is_err()
-                            || stdin.write_all(b"\n").is_err()
-                            || stdin.flush().is_err()
-                        {
+                        // Messages are serialized with their trailing newline.
+                        if stdin.write_all(line.as_bytes()).is_err() || stdin.flush().is_err() {
                             break;
                         }
                     }
@@ -1700,12 +1768,26 @@ impl ExtensionHost {
             let _ = thread::Builder::new()
                 .name("bucode-exthost-stderr".into())
                 .spawn(move || {
-                    let reader = BufReader::new(stderr);
-                    for line in reader.lines().map_while(Result::ok) {
-                        if line.trim().is_empty() {
-                            continue;
+                    let mut reader = BufReader::new(stderr);
+                    loop {
+                        match read_bounded_line(&mut reader, MAX_STDERR_LINE_BYTES) {
+                            Ok(Some((mut line, truncated))) => {
+                                if truncated {
+                                    line.push_str(" ... [truncated]");
+                                }
+                                if line.trim().is_empty() {
+                                    continue;
+                                }
+                                callback(ExtHostEvent::Log { message: line });
+                            }
+                            Ok(None) => break,
+                            Err(err) => {
+                                callback(ExtHostEvent::Log {
+                                    message: format!("extension host stderr read error: {err}"),
+                                });
+                                break;
+                            }
                         }
-                        callback(ExtHostEvent::Log { message: line });
                     }
                 });
         }
@@ -1717,25 +1799,46 @@ impl ExtensionHost {
             thread::Builder::new()
                 .name("bucode-exthost-reader".into())
                 .spawn(move || {
-                    let reader = BufReader::new(stdout);
-                    for line in reader.lines().map_while(Result::ok) {
-                        let trimmed = line.trim();
-                        if trimmed.is_empty() {
-                            continue;
-                        }
-                        let value: Value = match serde_json::from_str(trimmed) {
-                            Ok(value) => value,
+                    let mut reader = BufReader::new(stdout);
+                    loop {
+                        match read_bounded_line(&mut reader, MAX_HOST_LINE_BYTES) {
+                            Ok(Some((line, truncated))) => {
+                                if truncated {
+                                    callback(ExtHostEvent::Log {
+                                        message: format!(
+                                            "dropped oversized extension host event line (limit {MAX_HOST_LINE_BYTES} bytes)"
+                                        ),
+                                    });
+                                    continue;
+                                }
+                                let trimmed = line.trim();
+                                if trimmed.is_empty() {
+                                    continue;
+                                }
+                                let value: Value = match serde_json::from_str(trimmed) {
+                                    Ok(value) => value,
+                                    Err(err) => {
+                                        callback(ExtHostEvent::Log {
+                                            message: format!(
+                                                "invalid event from extension host: {err}: {trimmed}"
+                                            ),
+                                        });
+                                        continue;
+                                    }
+                                };
+                                match parse_event(value) {
+                                    Ok(Some(event)) => callback(event),
+                                    Ok(None) => {}
+                                    Err(err) => callback(ExtHostEvent::Log { message: err }),
+                                }
+                            }
+                            Ok(None) => break,
                             Err(err) => {
                                 callback(ExtHostEvent::Log {
-                                    message: format!("invalid event from extension host: {err}: {trimmed}"),
+                                    message: format!("extension host stdout read error: {err}"),
                                 });
-                                continue;
+                                break;
                             }
-                        };
-                        match parse_event(value) {
-                            Ok(Some(event)) => callback(event),
-                            Ok(None) => {}
-                            Err(err) => callback(ExtHostEvent::Log { message: err }),
                         }
                     }
                     let code = proc_reader.reap();
@@ -2871,6 +2974,16 @@ struct RawSettingUpdate {
     target: Option<u8>,
 }
 
+impl RawSettingUpdate {
+    fn validated_target(&self) -> Result<Option<u8>, u8> {
+        match self.target {
+            None => Ok(None),
+            Some(target) if (1..=3).contains(&target) => Ok(Some(target)),
+            Some(target) => Err(target),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct RawOpenDocument {
     #[serde(default)]
@@ -3523,11 +3636,14 @@ fn parse_event(value: Value) -> Result<Option<ExtHostEvent>, String> {
         "settingUpdate" => {
             let raw: RawSettingUpdate =
                 serde_json::from_value(value).map_err(|e| format!("bad settingUpdate event: {e}"))?;
+            let target = raw.validated_target().map_err(|target| {
+                format!("bad settingUpdate event: invalid configuration target {target}")
+            })?;
             ExtHostEvent::SettingUpdate {
                 request_id: raw.request_id,
                 key: raw.key,
                 value: raw.value,
-                target: raw.target,
+                target,
             }
         }
         "openDocument" => {
@@ -4022,6 +4138,79 @@ mod tests {
             }
             other => panic!("expected SettingUpdate, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn parse_setting_update_rejects_out_of_range_target() {
+        for target in [0u8, 4, 255] {
+            let err = parse_event(json!({
+                "type": "settingUpdate",
+                "requestId": 14,
+                "key": "editor.fontSize",
+                "value": 14,
+                "target": target,
+            }))
+            .unwrap_err();
+            assert!(
+                err.contains("bad settingUpdate event"),
+                "unexpected error for target {target}: {err}"
+            );
+        }
+        // Out-of-range numeric values that do not fit u8 are also rejected.
+        for target in [json!(256), json!(-1), json!(1.5)] {
+            let err = parse_event(json!({
+                "type": "settingUpdate",
+                "key": "editor.fontSize",
+                "value": 14,
+                "target": target,
+            }))
+            .unwrap_err();
+            assert!(
+                err.contains("bad settingUpdate event"),
+                "unexpected error for target {target}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_bounded_line_handles_crlf_invalid_utf8_truncation_and_eof() {
+        let input = b"first\r\nsecond\n\xff\xfeok\nthis line is definitely too long\nnext\nlast";
+        let mut reader = BufReader::new(&input[..]);
+        assert_eq!(
+            read_bounded_line(&mut reader, 16).unwrap(),
+            Some(("first".to_string(), false))
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 16).unwrap(),
+            Some(("second".to_string(), false))
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 16).unwrap(),
+            Some(("\u{fffd}\u{fffd}ok".to_string(), false))
+        );
+        // Oversized lines are drained through the next newline and truncated.
+        assert_eq!(
+            read_bounded_line(&mut reader, 8).unwrap(),
+            Some(("this lin".to_string(), true))
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 8).unwrap(),
+            Some(("next".to_string(), false))
+        );
+        // Final line without a trailing newline.
+        assert_eq!(
+            read_bounded_line(&mut reader, 8).unwrap(),
+            Some(("last".to_string(), false))
+        );
+        assert_eq!(read_bounded_line(&mut reader, 8).unwrap(), None);
+
+        // Oversized final line without a newline at EOF.
+        let mut reader = BufReader::new(&b"abcdefgh"[..]);
+        assert_eq!(
+            read_bounded_line(&mut reader, 3).unwrap(),
+            Some(("abc".to_string(), true))
+        );
+        assert_eq!(read_bounded_line(&mut reader, 3).unwrap(), None);
     }
 
     #[test]
