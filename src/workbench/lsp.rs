@@ -7,21 +7,23 @@
 //! from `on_lsp_event`. Rendering reads only model state.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::thread;
+use std::time::Duration;
 
 use blenderui::prelude::*;
 use serde_json::json;
 
 use crate::model::document::{
-    Position, TextDocument, byte_of_col, char_col_from_utf16, display_col, utf16_col,
+    Position, TAB_WIDTH, TextDocument, byte_of_col, char_col_from_utf16, display_col, utf16_col,
 };
 use crate::model::syntax::{Language, TokenKind};
+use crate::model::viewmap::WrapLayout;
 use crate::services::lsp::{
     CompletionItem, Diagnostic, LspCallback, LspClient, LspEvent, LspLocation, LspPosition,
     LspRange, LspRequestTag, ServerSpec, SignatureHelpData, TextEdit, WorkspaceEdit,
     command_available, parse_code_actions, parse_color_informations, parse_color_presentations,
-    parse_completion, parse_document_highlights, parse_document_links, parse_folding_ranges,
+    parse_completion_list, parse_document_highlights, parse_document_links, parse_folding_ranges,
     parse_hover, parse_locations, parse_selection_ranges, parse_signature_help, parse_symbols,
     parse_text_edits, parse_workspace_edit, uri_from_path,
 };
@@ -33,6 +35,9 @@ use super::{
 };
 
 const MAX_COMPLETION_ROWS: usize = 12;
+const HOVER_DEBOUNCE_MS: u64 = 300;
+const SCROLLBAR_W: f32 = 14.0;
+const MINIMAP_W: f32 = 70.0;
 
 fn default_server_command(lang: Language) -> Option<Vec<String>> {
     let cmd: &[&str] = match lang {
@@ -52,6 +57,196 @@ fn default_server_command(lang: Language) -> Option<Vec<String>> {
 
 fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
+}
+
+/// Start column of the identifier prefix ending at `col`.
+fn completion_prefix_start(line: &str, col: usize) -> usize {
+    let mut start = 0usize;
+    let mut count = 0usize;
+    for (i, ch) in line.chars().enumerate() {
+        if i >= col {
+            break;
+        }
+        if !is_word_char(ch) {
+            start = i + 1;
+        }
+        count = i + 1;
+    }
+    if col > count {
+        count
+    } else {
+        start
+    }
+}
+
+/// Query string to filter an auto-completion list with. Returns `None` when
+/// the cursor is not after an identifier or immediately after `.`.
+fn completion_prefix_query(line: &str, prefix_start: usize, cursor: usize) -> Option<String> {
+    let mut prefix = String::new();
+    let mut count = 0usize;
+    for (i, ch) in line.chars().enumerate() {
+        if i >= cursor {
+            break;
+        }
+        if i >= prefix_start {
+            if !is_word_char(ch) {
+                return None;
+            }
+            prefix.push(ch);
+        }
+        count = i + 1;
+    }
+    if count < cursor && prefix_start < cursor {
+        return None;
+    }
+    if !prefix.is_empty() {
+        Some(prefix)
+    } else if prefix_start > 0 && line.chars().nth(prefix_start - 1) == Some('.') {
+        Some(String::new())
+    } else {
+        None
+    }
+}
+
+fn auto_completion_trigger_char(c: char) -> bool {
+    is_word_char(c) || c == '.'
+}
+
+fn completion_response_is_stale(
+    path_matches: bool,
+    req_version: u64,
+    cur_version: u64,
+    req_pos: Position,
+    cur_pos: Position,
+) -> bool {
+    !path_matches || req_version != cur_version || req_pos != cur_pos
+}
+
+/// Raw character column for `target_disp` within a character span. Tabs snap
+/// to the next stop when clicked in their right half. Returns `None` past the
+/// end of the span (hover only targets actual characters).
+fn raw_col_in_span(
+    line: &str,
+    start_col: usize,
+    end_col: usize,
+    target_disp: usize,
+) -> Option<usize> {
+    let mut disp = 0usize;
+    for (local, ch) in line
+        .chars()
+        .skip(start_col)
+        .take(end_col.saturating_sub(start_col))
+        .enumerate()
+    {
+        let w = if ch == '\t' {
+            TAB_WIDTH - (disp % TAB_WIDTH)
+        } else {
+            1
+        };
+        if target_disp < disp + w {
+            let col = start_col + local;
+            return Some(if ch == '\t' && target_disp >= disp + w / 2 {
+                col + 1
+            } else {
+                col
+            });
+        }
+        disp += w;
+    }
+    None
+}
+
+#[derive(Clone, Copy, Debug)]
+struct HoverHitbox {
+    vp_x: f32,
+    vp_y: f32,
+    vp_w: f32,
+    vp_h: f32,
+    gutter_w: f32,
+    scroll_x: f32,
+    scroll_y: f32,
+    char_w: f32,
+    minimap: bool,
+}
+
+impl HoverHitbox {
+    fn hit_test(
+        &self,
+        doc: &TextDocument,
+        wrap: Option<&WrapLayout>,
+        x: f32,
+        y: f32,
+    ) -> Option<Position> {
+        if ![
+            self.vp_x,
+            self.vp_y,
+            self.vp_w,
+            self.vp_h,
+            self.gutter_w,
+            self.scroll_x,
+            self.scroll_y,
+            self.char_w,
+            x,
+            y,
+        ]
+        .iter()
+        .all(|v| v.is_finite())
+        {
+            return None;
+        }
+        if self.vp_w <= 0.0
+            || self.vp_h <= 0.0
+            || self.char_w <= 0.0
+            || self.gutter_w < 0.0
+            || self.scroll_x < 0.0
+            || self.scroll_y < 0.0
+        {
+            return None;
+        }
+        let rel_x = x - self.vp_x;
+        let rel_y = y - self.vp_y;
+        if rel_x < 0.0 || rel_y < 0.0 || rel_x >= self.vp_w || rel_y >= self.vp_h {
+            return None;
+        }
+        let text_left = self.gutter_w + TEXT_PAD;
+        if rel_x < text_left {
+            return None;
+        }
+        let right_reserved = SCROLLBAR_W + if self.minimap { MINIMAP_W } else { 0.0 };
+        if rel_x >= self.vp_w - right_reserved {
+            return None;
+        }
+        let text_x = rel_x - text_left + self.scroll_x;
+        if !text_x.is_finite() || text_x < 0.0 {
+            return None;
+        }
+        let target_disp_f = (text_x / self.char_w).floor();
+        if target_disp_f < 0.0 || target_disp_f > usize::MAX as f32 {
+            return None;
+        }
+        let target_disp = target_disp_f as usize;
+        let raw_row_f = ((rel_y + self.scroll_y) / LINE_H).floor();
+        if !raw_row_f.is_finite() || raw_row_f < 0.0 || raw_row_f > usize::MAX as f32 {
+            return None;
+        }
+        let raw_row = raw_row_f as usize;
+
+        if let Some(wrap) = wrap {
+            if raw_row >= wrap.row_count() {
+                return None;
+            }
+            let row = wrap.row(raw_row)?;
+            let line_text = doc.line(row.line);
+            let col = raw_col_in_span(&line_text, row.start_col, row.end_col, target_disp)?;
+            return Some(Position::new(row.line, col));
+        }
+        if raw_row >= doc.line_count() {
+            return None;
+        }
+        let line_text = doc.line(raw_row);
+        let col = raw_col_in_span(&line_text, 0, usize::MAX, target_disp)?;
+        Some(Position::new(raw_row, col))
+    }
 }
 
 fn selection_range_positions(doc: &TextDocument, range: LspRange) -> (Position, Position) {
@@ -460,9 +655,41 @@ impl Workbench {
         if !self.auto_completion_pending && !self.completion_refresh_pending {
             return;
         }
+        let auto_pending = self.auto_completion_pending;
+        let refresh_pending = self.completion_refresh_pending;
         self.auto_completion_pending = false;
         self.completion_refresh_pending = false;
-        self.lsp_trigger_completion(cx);
+        // Explicit popups own the key flow; never inject an auto request while
+        // one is open.
+        if self.completion.as_ref().is_some_and(|c| !c.auto) {
+            return;
+        }
+        if refresh_pending
+            && !auto_pending
+            && !self.completion.as_ref().is_some_and(|c| c.auto)
+        {
+            return;
+        }
+        let Some(idx) = self.active else { return };
+        let open = &self.docs[idx];
+        let Some(path) = open.doc.path.clone() else {
+            return;
+        };
+        if !open.extra_cursors.is_empty() {
+            return;
+        }
+        let lang = open.doc.language;
+        let pos = open.doc.cursor();
+        let version = open.doc.version;
+        if let Some(state) = self.completion.as_ref() {
+            let key = Self::diag_key(&path);
+            let matches = state.auto && Self::diag_key(&state.path) == key;
+            if !matches {
+                return;
+            }
+        }
+        self.ensure_lsp_services(cx);
+        let _ = self.send_completion_request(idx, path, lang, pos, version, true);
     }
 
     pub(super) fn lsp_shutdown_all(&mut self) {
@@ -867,15 +1094,23 @@ impl Workbench {
         }
     }
 
-    pub(super) fn lsp_trigger_completion(&mut self, cx: &mut Context<Self>) {
-        self.ensure_lsp_services(cx);
-        let Some((idx, path, lang, pos)) = self.active_doc_lsp_target() else {
-            return;
+    fn send_completion_request(
+        &mut self,
+        idx: usize,
+        path: PathBuf,
+        lang: Language,
+        pos: Position,
+        version: u64,
+        auto: bool,
+    ) -> bool {
+        let Some(open) = self.docs.get(idx) else {
+            return false;
         };
-        let version = self.docs[idx].doc.version;
-        let line_text = self.docs[idx].doc.line(pos.line).into_owned();
+        if open.doc.version != version {
+            return false;
+        }
+        let line_text = open.doc.line(pos.line).into_owned();
         let character = utf16_col(&line_text, pos.col);
-        self.completion = None;
         let sent_lsp = if let Some(client) = self.lsp_clients.get(&lang).cloned() {
             client.request(
                 "textDocument/completion",
@@ -887,7 +1122,7 @@ impl Workbench {
                     path: path.clone(),
                     pos,
                     version,
-                    auto: false,
+                    auto,
                 },
             );
             true
@@ -902,22 +1137,57 @@ impl Workbench {
                 path: path.clone(),
                 pos,
                 version,
-                auto: false,
+                auto,
             },
         );
-        if !sent_lsp && !sent_ext {
-            self.status_message = Some(format!("No language server for {}", lang.name()));
-        }
+        sent_lsp || sent_ext
     }
 
-    pub(super) fn lsp_request_hover(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn lsp_trigger_completion(&mut self, cx: &mut Context<Self>) {
         self.ensure_lsp_services(cx);
         let Some((idx, path, lang, pos)) = self.active_doc_lsp_target() else {
             return;
         };
         let version = self.docs[idx].doc.version;
-        let line_text = self.docs[idx].doc.line(pos.line).into_owned();
-        let character = utf16_col(&line_text, pos.col);
+        self.dismiss_auto_completion();
+        self.completion = None;
+        let sent = self.send_completion_request(idx, path, lang, pos, version, false);
+        if !sent {
+            self.status_message = Some(format!("No language server for {}", lang.name()));
+        }
+    }
+
+    fn dispatch_hover_request(
+        &mut self,
+        idx: usize,
+        path: PathBuf,
+        lang: Language,
+        pos: Position,
+        version: u64,
+        explicit: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_lsp_services(cx);
+        if self.active != Some(idx) {
+            return;
+        }
+        let character = {
+            let Some(open) = self.docs.get(idx) else {
+                return;
+            };
+            let Some(active_path) = open.doc.path.as_ref() else {
+                return;
+            };
+            let key = Self::diag_key(&path);
+            if active_path != &path && Self::diag_key(active_path) != key {
+                return;
+            }
+            if open.doc.version != version {
+                return;
+            }
+            let line_text = open.doc.line(pos.line).into_owned();
+            utf16_col(&line_text, pos.col)
+        };
         let sent_lsp = if let Some(client) = self.lsp_clients.get(&lang).cloned() {
             client.request(
                 "textDocument/hover",
@@ -945,8 +1215,253 @@ impl Workbench {
                 version,
             },
         );
-        if !sent_lsp && !sent_ext {
-            self.status_message = Some(format!("No language server for {}", lang.name()));
+        if sent_lsp || sent_ext {
+            self.hover_requested = Some((path, pos));
+        } else {
+            self.hover_requested = None;
+            if explicit {
+                self.status_message = Some(format!("No language server for {}", lang.name()));
+            }
+        }
+    }
+
+    pub(super) fn lsp_request_hover(&mut self, cx: &mut Context<Self>) {
+        self.lsp_cancel_hover();
+        let Some((idx, path, lang, pos)) = self.active_doc_lsp_target() else {
+            return;
+        };
+        let version = self.docs[idx].doc.version;
+        self.dispatch_hover_request(idx, path, lang, pos, version, true, cx);
+    }
+
+    /// Cancel hover popup, pending debounce and in-flight response tracking.
+    /// Returns true if a hover popup was visible before the cancel.
+    pub(super) fn lsp_cancel_hover(&mut self) -> bool {
+        self.hover_generation = self.hover_generation.wrapping_add(1);
+        self.hover_pending = None;
+        self.hover_requested = None;
+        self.hover.take().is_some()
+    }
+
+    /// Mouse down / scroll activity dismisses hover and auto-completion state
+    /// without disturbing an explicit completion filter popup.
+    pub(super) fn lsp_pointer_activity(&mut self) {
+        let _ = self.lsp_cancel_hover();
+        self.dismiss_auto_completion();
+    }
+
+    pub(super) fn lsp_mouse_hover_leave(&mut self, cx: &mut Context<Self>) {
+        if self.lsp_cancel_hover() {
+            cx.notify();
+        }
+    }
+
+    fn hover_target_at(&self, x: f32, y: f32) -> Option<(usize, PathBuf, Position, Language, u64)> {
+        let idx = self.active?;
+        let open = self.docs.get(idx)?;
+        let path = open.doc.path.clone()?;
+        let wrap_valid = open.wrap_key.as_ref().map(|k| k.0) == Some(open.doc.version);
+        let wrap = if wrap_valid {
+            open.wrap.as_ref().filter(|w| w.row_count() > 0)
+        } else {
+            None
+        };
+        let hitbox = HoverHitbox {
+            vp_x: self.geom.vp_x,
+            vp_y: self.geom.vp_y,
+            vp_w: self.geom.vp_w,
+            vp_h: self.geom.vp_h,
+            gutter_w: self.gutter_w,
+            scroll_x: open.scroll_x,
+            scroll_y: open.scroll_y,
+            char_w: self.char_w,
+            minimap: self.settings.minimap,
+        };
+        let pos = hitbox.hit_test(&open.doc, wrap, x, y)?;
+        Some((idx, path, pos, open.doc.language, open.doc.version))
+    }
+
+    pub(super) fn lsp_mouse_hover_move(&mut self, x: f32, y: f32, cx: &mut Context<Self>) {
+        let Some((_idx, path, pos, _lang, version)) = self.hover_target_at(x, y) else {
+            self.lsp_mouse_hover_leave(cx);
+            return;
+        };
+        let key = Self::diag_key(&path);
+        if let Some(hover) = self.hover.as_ref() {
+            let same = hover.pos == pos
+                && hover.version == version
+                && (hover.path == path || Self::diag_key(&hover.path) == key);
+            if same {
+                if self.hover_pending.take().is_some() {
+                    self.hover_generation = self.hover_generation.wrapping_add(1);
+                }
+                self.hover_requested = None;
+                return;
+            }
+        }
+        if self.hover_pending.as_ref().is_some_and(|(pp, ppos)| {
+            *ppos == pos && (*pp == path || Self::diag_key(pp) == key)
+        }) {
+            return;
+        }
+        if self.hover_requested.as_ref().is_some_and(|(rp, rpos)| {
+            *rpos == pos && (*rp == path || Self::diag_key(rp) == key)
+        }) {
+            return;
+        }
+        let had_visible = self.hover.take().is_some();
+        self.hover_generation = self.hover_generation.wrapping_add(1);
+        self.hover_requested = None;
+        let generation = self.hover_generation;
+        let was_pending = self.hover_pending.is_some();
+        self.hover_pending = Some((path, pos));
+        if had_visible {
+            cx.notify();
+        }
+        if was_pending {
+            return;
+        }
+        let sender = cx.ui_sender();
+        let weak = cx.weak_entity();
+        let spawned = thread::Builder::new()
+            .name("bucode-hover-debounce".into())
+            .spawn(move || {
+                let mut generation = generation;
+                loop {
+                    thread::sleep(Duration::from_millis(HOVER_DEBOUNCE_MS));
+                    let (reply_tx, reply_rx) = mpsc::channel();
+                    let sender = sender.clone();
+                    let weak = weak.clone();
+                    let sent = sender.send(move |app| {
+                        let result = weak
+                            .update(app, |wb, cx| -> Option<u64> {
+                                if wb.hover_generation != generation {
+                                    if wb.hover_pending.is_none() {
+                                        return None;
+                                    }
+                                    return Some(wb.hover_generation);
+                                }
+                                let Some((path, pos)) = wb.hover_pending.take() else {
+                                    return None;
+                                };
+                                let key = Self::diag_key(&path);
+                                let Some(idx) = wb.active.filter(|&i| {
+                                    wb.docs
+                                        .get(i)
+                                        .and_then(|o| o.doc.path.as_ref())
+                                        .is_some_and(|p| Self::diag_key(p) == key)
+                                }) else {
+                                    return None;
+                                };
+                                let lang = wb.docs[idx].doc.language;
+                                let version = wb.docs[idx].doc.version;
+                                wb.dispatch_hover_request(
+                                    idx, path, lang, pos, version, false, cx,
+                                );
+                                None
+                            })
+                            .flatten();
+                        let _ = reply_tx.send(result);
+                    });
+                    if !sent {
+                        return;
+                    }
+                    match reply_rx.recv() {
+                        Ok(Some(next)) => generation = next,
+                        _ => return,
+                    }
+                }
+            });
+        if spawned.is_err() {
+            self.hover_pending = None;
+        }
+    }
+
+    fn dismiss_auto_completion(&mut self) {
+        if self.completion.as_ref().is_some_and(|c| c.auto) {
+            self.completion = None;
+        }
+        self.auto_completion_pending = false;
+        self.completion_refresh_pending = false;
+    }
+
+    pub(super) fn lsp_after_editor_edit(
+        &mut self,
+        typed: Option<char>,
+        _cx: &mut Context<Self>,
+    ) {
+        let _ = self.lsp_cancel_hover();
+        // Explicit completion popups filter in place and leave the document
+        // untouched, so post-edit sync must not disturb them.
+        if self.completion.as_ref().is_some_and(|c| !c.auto) {
+            return;
+        }
+        let active = self.active.and_then(|idx| {
+            let open = self.docs.get(idx)?;
+            let path = open.doc.path.clone()?;
+            Some((
+                idx,
+                path,
+                open.doc.cursor(),
+                open.doc.version,
+                open.extra_cursors.is_empty(),
+            ))
+        });
+        let Some((idx, path, cursor, version, no_extra)) = active else {
+            self.dismiss_auto_completion();
+            return;
+        };
+        if typed == Some('.') {
+            self.dismiss_auto_completion();
+            if no_extra {
+                self.auto_completion_pending = true;
+            }
+            return;
+        }
+        if let Some(c) = typed {
+            if !auto_completion_trigger_char(c) {
+                self.dismiss_auto_completion();
+                return;
+            }
+        }
+        let key = Self::diag_key(&path);
+        let auto_popup_valid = self.completion.as_ref().is_some_and(|c| {
+            c.auto
+                && (c.path == path || Self::diag_key(&c.path) == key)
+                && c.pos.line == cursor.line
+                && no_extra
+        });
+        if auto_popup_valid {
+            let line_text = {
+                let doc = &self.docs[idx].doc;
+                doc.line(cursor.line).into_owned()
+            };
+            let prefix_start = completion_prefix_start(&line_text, cursor.col);
+            let query = completion_prefix_query(&line_text, prefix_start, cursor.col);
+            let Some(query) = query else {
+                self.dismiss_auto_completion();
+                if no_extra && matches!(typed, Some(c) if auto_completion_trigger_char(c)) {
+                    self.auto_completion_pending = true;
+                }
+                return;
+            };
+            let mut refresh = false;
+            if let Some(state) = self.completion.as_mut() {
+                let stale = state.version != version;
+                state.prefix_start = Position::new(cursor.line, prefix_start);
+                state.pos = cursor;
+                state.query = query;
+                state.version = version;
+                Self::refilter_completion(state);
+                refresh = state.is_incomplete || stale;
+            }
+            self.auto_completion_pending = false;
+            self.completion_refresh_pending = refresh;
+            return;
+        }
+        self.dismiss_auto_completion();
+        if no_extra && matches!(typed, Some(c) if auto_completion_trigger_char(c)) {
+            self.auto_completion_pending = true;
         }
     }
 
@@ -1793,61 +2308,175 @@ impl Workbench {
         stats
     }
 
-    fn show_completion_items(&mut self, items: Vec<CompletionItem>, path: PathBuf, pos: Position) {
+    fn apply_completion_response(
+        &mut self,
+        path: PathBuf,
+        pos: Position,
+        version: u64,
+        auto: bool,
+        is_incomplete: bool,
+        items: Vec<CompletionItem>,
+    ) {
         let key = Self::diag_key(&path);
-        let matches_active = self
-            .active_doc()
-            .and_then(|o| o.doc.path.as_ref())
-            .is_some_and(|p| Self::diag_key(p) == key);
-        if !matches_active {
+        let Some(idx) = self.active else { return };
+        let (path_matches, cur_version, cur_cursor) = {
+            let open = &self.docs[idx];
+            (
+                open.doc
+                    .path
+                    .as_ref()
+                    .is_some_and(|p| Self::diag_key(p) == key),
+                open.doc.version,
+                open.doc.cursor(),
+            )
+        };
+        if completion_response_is_stale(path_matches, version, cur_version, pos, cur_cursor) {
             return;
         }
         if items.is_empty() {
-            if self.completion.is_none() {
+            if auto {
+                if self.completion.as_ref().is_some_and(|c| {
+                    c.auto && Self::diag_key(&c.path) == key && c.pos == pos
+                }) {
+                    self.completion = None;
+                }
+                self.auto_completion_pending = false;
+                self.completion_refresh_pending = false;
+                return;
+            }
+            let existing_matching = self
+                .completion
+                .as_ref()
+                .is_some_and(|c| Self::diag_key(&c.path) == key && c.pos == pos);
+            if !existing_matching {
                 self.status_message = Some("No suggestions".into());
             }
             return;
         }
-        let Some(idx) = self.active else { return };
-        let line_text = self.docs[idx].doc.line(pos.line).into_owned();
-        let mut col = pos.col.min(line_text.chars().count());
-        while col > 0 && is_word_char(line_text.chars().nth(col - 1).unwrap_or(' ')) {
-            col -= 1;
+        if auto && self.completion.as_ref().is_some_and(|c| !c.auto) {
+            return;
         }
-        let mut merged = items;
-        if let Some(existing) = self.completion.take() {
-            if Self::diag_key(&existing.path) == key && existing.pos == pos {
-                let mut all = existing.items;
-                all.extend(merged);
-                merged = all;
+        let line_text = self.docs[idx].doc.line(cur_cursor.line).into_owned();
+        let prefix_start_col = completion_prefix_start(&line_text, cur_cursor.col);
+        let prefix_start = Position::new(cur_cursor.line, prefix_start_col);
+        let auto_query = completion_prefix_query(&line_text, prefix_start_col, cur_cursor.col);
+        if auto && auto_query.is_none() {
+            if self.completion.as_ref().is_some_and(|c| {
+                c.auto && Self::diag_key(&c.path) == key && c.pos == pos
+            }) {
+                self.completion = None;
             }
+            return;
+        }
+        let same_popup = self.completion.as_ref().is_some_and(|c| {
+            c.auto == auto && Self::diag_key(&c.path) == key && c.pos == pos
+        });
+        if same_popup {
+            if let Some(state) = self.completion.as_mut() {
+                let mut seen: std::collections::HashSet<(String, String, String)> = state
+                    .items
+                    .iter()
+                    .map(|it| (it.label.clone(), it.detail.clone(), it.insert_text.clone()))
+                    .collect();
+                for item in items {
+                    if seen.insert((
+                        item.label.clone(),
+                        item.detail.clone(),
+                        item.insert_text.clone(),
+                    )) {
+                        state.items.push(item);
+                    }
+                }
+                state.version = version;
+                state.is_incomplete = is_incomplete;
+                if state.auto {
+                    state.prefix_start = prefix_start;
+                    state.pos = cur_cursor;
+                    if let Some(query) = auto_query {
+                        state.query = query;
+                    }
+                }
+                if state.query.is_empty() {
+                    state.filtered = (0..state.items.len()).collect();
+                    state.selected = 0;
+                } else {
+                    Self::refilter_completion(state);
+                }
+            }
+            if auto {
+                self.auto_completion_pending = false;
+            }
+            return;
         }
         let mut seen = std::collections::HashSet::new();
-        merged.retain(|item| seen.insert((item.label.clone(), item.insert_text.clone())));
-        let filtered: Vec<usize> = (0..merged.len()).collect();
-        let version = self.active_doc().map(|o| o.doc.version).unwrap_or(0);
-        self.completion = Some(CompletionState {
-            items: merged,
-            filtered,
+        let mut deduped = Vec::with_capacity(items.len());
+        for item in items {
+            if seen.insert((item.label.clone(), item.insert_text.clone())) {
+                deduped.push(item);
+            }
+        }
+        let query = if auto {
+            auto_query.unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let mut state = CompletionState {
+            items: deduped,
+            filtered: Vec::new(),
             selected: 0,
-            query: String::new(),
-            prefix_start: Position::new(pos.line, col),
-            pos,
+            query,
+            prefix_start,
+            pos: cur_cursor,
             path,
-            auto: false,
+            auto,
             version,
-            is_incomplete: false,
-        });
+            is_incomplete,
+        };
+        Self::refilter_completion(&mut state);
+        self.completion = Some(state);
+        if auto {
+            self.auto_completion_pending = false;
+        }
     }
 
-    fn show_hover_text(&mut self, path: PathBuf, pos: Position, text: String) {
-        let version = self.active_doc().map(|o| o.doc.version).unwrap_or(0);
-        self.hover = Some(HoverState {
-            text,
-            pos,
-            path,
-            version,
-        });
+    fn hover_response_is_current(&self, path: &Path, pos: Position, version: u64) -> bool {
+        let Some(idx) = self.active else { return false };
+        let Some(open) = self.docs.get(idx) else {
+            return false;
+        };
+        let path_ok = open
+            .doc
+            .path
+            .as_ref()
+            .is_some_and(|p| p == path || (Self::diag_key(p) == Self::diag_key(path)));
+        if !path_ok || open.doc.version != version {
+            return false;
+        }
+        let key = Self::diag_key(path);
+        self.hover_requested.as_ref().is_some_and(|(rp, rpos)| {
+            *rpos == pos && (*rp == path || Self::diag_key(rp) == key)
+        })
+    }
+
+    fn apply_hover_text(&mut self, path: PathBuf, pos: Position, version: u64, text: Option<String>) {
+        if !self.hover_response_is_current(&path, pos, version) {
+            return;
+        }
+        match text {
+            Some(text) => {
+                self.hover = Some(HoverState {
+                    text,
+                    pos,
+                    path,
+                    version,
+                });
+            }
+            None => {
+                if self.hover.is_none() {
+                    self.status_message = Some("No hover information".into());
+                }
+            }
+        }
     }
 
     fn apply_definition_locations(&mut self, locations: Vec<LspLocation>) {
@@ -1921,31 +2550,31 @@ impl Workbench {
     ) {
         use super::ExtLanguagePending;
         match pending {
-            ExtLanguagePending::Completion { path, pos, .. } => {
-                if result.is_null() {
-                    if self.completion.is_none() {
-                        self.status_message = Some("No suggestions".into());
-                    }
-                    return;
-                }
-                let items = parse_completion(&result);
-                self.show_completion_items(items, path, pos);
+            ExtLanguagePending::Completion {
+                path,
+                pos,
+                version,
+                auto,
+            } => {
+                let (items, is_incomplete) = if result.is_null() {
+                    (Vec::new(), false)
+                } else {
+                    parse_completion_list(&result)
+                };
+                self.apply_completion_response(path, pos, version, auto, is_incomplete, items);
             }
-            ExtLanguagePending::Hover { path, pos, .. } => {
+            ExtLanguagePending::Hover {
+                path,
+                pos,
+                version,
+            } => {
                 let text = parse_hover(&result).or_else(|| {
                     result
                         .as_str()
                         .filter(|s| !s.trim().is_empty())
                         .map(str::to_string)
                 });
-                match text {
-                    Some(text) => self.show_hover_text(path, pos, text),
-                    None => {
-                        if self.hover.is_none() {
-                            self.status_message = Some("No hover information".into());
-                        }
-                    }
-                }
+                self.apply_hover_text(path, pos, version, text);
             }
             ExtLanguagePending::Definition { .. } => {
                 let locations = parse_locations(&result);
@@ -2098,90 +2727,39 @@ impl Workbench {
 
     pub(super) fn on_lsp_response(&mut self, tag: LspRequestTag, result: Result<serde_json::Value, String>) {
         match tag {
-            LspRequestTag::Completion { path, pos, .. } => {
-                let Ok(value) = result else {
-                    self.status_message = Some("Completion request failed".into());
-                    return;
+            LspRequestTag::Completion {
+                path,
+                pos,
+                version,
+                auto,
+            } => {
+                let (items, is_incomplete) = match result {
+                    Ok(value) => parse_completion_list(&value),
+                    Err(_) => {
+                        if !auto && self.active_path_matches(&path) {
+                            self.status_message = Some("Completion request failed".into());
+                        }
+                        return;
+                    }
                 };
-                let items = parse_completion(&value);
-                let key = Self::diag_key(&path);
-                let matches_active = self
-                    .active_doc()
-                    .and_then(|o| o.doc.path.as_ref())
-                    .is_some_and(|p| Self::diag_key(p) == key);
-                if !matches_active {
-                    return;
-                }
-                let same_popup = self.completion.as_ref().is_some_and(|existing| {
-                    Self::diag_key(&existing.path) == key && existing.pos == pos
-                });
-                if items.is_empty() {
-                    if !same_popup {
-                        self.status_message = Some("No suggestions".into());
-                    }
-                    return;
-                }
-                if same_popup {
-                    if let Some(existing) = self.completion.as_mut() {
-                        for item in items {
-                            let duplicate = existing.items.iter().any(|have| {
-                                have.label == item.label
-                                    && have.detail == item.detail
-                                    && have.insert_text == item.insert_text
-                            });
-                            if !duplicate {
-                                existing.items.push(item);
-                            }
-                        }
-                        if existing.query.is_empty() {
-                            existing.filtered = (0..existing.items.len()).collect();
-                        } else {
-                            Self::refilter_completion(existing);
-                        }
-                    }
-                    return;
-                }
-                let Some(idx) = self.active else { return };
-                let line_text = self.docs[idx].doc.line(pos.line).into_owned();
-                let mut col = pos.col.min(line_text.chars().count());
-                while col > 0 && is_word_char(line_text.chars().nth(col - 1).unwrap_or(' ')) {
-                    col -= 1;
-                }
-                let filtered: Vec<usize> = (0..items.len()).collect();
-                let version = self.docs[idx].doc.version;
-                self.completion = Some(CompletionState {
-                    items,
-                    filtered,
-                    selected: 0,
-                    query: String::new(),
-                    prefix_start: Position::new(pos.line, col),
-                    pos,
-                    path,
-                    auto: false,
-                    version,
-                    is_incomplete: false,
-                });
+                self.apply_completion_response(path, pos, version, auto, is_incomplete, items);
             }
             LspRequestTag::Hover {
                 path,
                 pos,
                 version,
             } => {
-                let Ok(value) = result else {
-                    self.status_message = Some("Hover request failed".into());
-                    return;
-                };
-                match parse_hover(&value) {
-                    Some(text) => {
-                        self.hover = Some(HoverState {
-                            text,
-                            pos,
-                            path,
-                            version,
-                        })
+                let value = match result {
+                    Ok(value) => value,
+                    Err(_) => {
+                        if self.hover_response_is_current(&path, pos, version) {
+                            self.status_message = Some("Hover request failed".into());
+                        }
+                        return;
                     }
-                    None => self.status_message = Some("No hover information".into()),
-                }
+                };
+                let text = parse_hover(&value);
+                self.apply_hover_text(path, pos, version, text);
             }
             LspRequestTag::SignatureHelp { path, pos, .. } => {
                 let Ok(value) = result else {
@@ -2673,8 +3251,88 @@ impl Workbench {
         };
         self.docs[active].doc.apply_edit(start, end, &text);
         self.completion = None;
+        self.auto_completion_pending = false;
+        self.completion_refresh_pending = false;
         self.ensure_cursor_visible();
         cx.notify();
+    }
+
+    fn move_completion_selection(&mut self, up: bool) -> bool {
+        let Some(state) = self.completion.as_mut() else {
+            return false;
+        };
+        if state.filtered.is_empty() {
+            return false;
+        }
+        if up {
+            state.selected = if state.selected == 0 {
+                state.filtered.len() - 1
+            } else {
+                state.selected - 1
+            };
+        } else {
+            state.selected = (state.selected + 1) % state.filtered.len();
+        }
+        true
+    }
+
+    /// Keys for an auto-triggered popup. Printable characters, Backspace,
+    /// Space and Return pass through to the editor and sync afterwards in
+    /// `lsp_after_editor_edit`; navigation/Tab/Escape are consumed.
+    fn auto_completion_key(&mut self, e: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        let key = e.keystroke.key.as_str();
+        let mods = &e.keystroke.modifiers;
+        let plain = !mods.control && !mods.alt && !mods.shift;
+        match key {
+            "Escape" => {
+                self.dismiss_auto_completion();
+                cx.notify();
+                true
+            }
+            "Up" | "Prior" | "Page_Up" if plain => {
+                self.move_completion_selection(true);
+                cx.notify();
+                true
+            }
+            "Down" | "Next" | "Page_Down" if plain => {
+                self.move_completion_selection(false);
+                cx.notify();
+                true
+            }
+            "Tab" if plain => {
+                let item_idx = self
+                    .completion
+                    .as_ref()
+                    .and_then(|s| s.filtered.get(s.selected).copied());
+                if let Some(item_idx) = item_idx {
+                    self.accept_completion_at(item_idx, cx);
+                } else {
+                    self.dismiss_auto_completion();
+                    cx.notify();
+                }
+                true
+            }
+            "Return" | "KP_Enter" if plain => {
+                self.dismiss_auto_completion();
+                false
+            }
+            "BackSpace" if plain => false,
+            "space" if !mods.control && !mods.alt => {
+                self.dismiss_auto_completion();
+                false
+            }
+            _ => {
+                if !mods.control && !mods.alt {
+                    if let Some(ch) = e.keystroke.key_char.as_deref() {
+                        if !ch.is_empty() && ch.chars().all(|c| !c.is_control()) {
+                            return false;
+                        }
+                    }
+                }
+                self.dismiss_auto_completion();
+                false
+            }
+        }
     }
 
     /// Keys while the completion popup is open. Returns true when consumed.
@@ -2683,33 +3341,26 @@ impl Workbench {
         e: &KeyDownEvent,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.completion.as_ref().is_some_and(|c| c.auto) {
+            return self.auto_completion_key(e, cx);
+        }
         let key = e.keystroke.key.as_str();
         let mods = e.keystroke.modifiers.clone();
         match key {
             "Escape" => {
                 self.completion = None;
+                self.auto_completion_pending = false;
+                self.completion_refresh_pending = false;
                 cx.notify();
                 true
             }
             "Up" | "Prior" | "Page_Up" => {
-                if let Some(state) = self.completion.as_mut() {
-                    if !state.filtered.is_empty() {
-                        state.selected = if state.selected == 0 {
-                            state.filtered.len() - 1
-                        } else {
-                            state.selected - 1
-                        };
-                    }
-                }
+                self.move_completion_selection(true);
                 cx.notify();
                 true
             }
             "Down" | "Next" | "Page_Down" => {
-                if let Some(state) = self.completion.as_mut() {
-                    if !state.filtered.is_empty() {
-                        state.selected = (state.selected + 1) % state.filtered.len();
-                    }
-                }
+                self.move_completion_selection(false);
                 cx.notify();
                 true
             }
@@ -2722,6 +3373,8 @@ impl Workbench {
                     self.accept_completion_at(item_idx, cx);
                 } else {
                     self.completion = None;
+                    self.auto_completion_pending = false;
+                    self.completion_refresh_pending = false;
                 }
                 cx.notify();
                 true
@@ -2767,6 +3420,8 @@ impl Workbench {
                 // Any other key (navigation, shortcuts) dismisses the popup
                 // and is handled normally.
                 self.completion = None;
+                self.auto_completion_pending = false;
+                self.completion_refresh_pending = false;
                 false
             }
         }
@@ -2859,7 +3514,21 @@ impl Workbench {
 
     pub(super) fn render_hover_popup(&mut self, cx: &mut Context<Self>) -> Option<Div> {
         let hover = self.hover.clone()?;
-        let idx = self.active?;
+        let Some(idx) = self.active else {
+            self.hover = None;
+            return None;
+        };
+        let valid = {
+            let open = &self.docs[idx];
+            open.doc.version == hover.version
+                && open.doc.path.as_ref().is_some_and(|p| {
+                    p == &hover.path || Self::diag_key(p) == Self::diag_key(&hover.path)
+                })
+        };
+        if !valid {
+            self.hover = None;
+            return None;
+        }
         let open = &self.docs[idx];
         let vp_w = self.geom.vp_w;
         let vp_h = self.geom.vp_h;
