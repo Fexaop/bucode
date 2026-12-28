@@ -158,6 +158,10 @@ struct LanguageRegistry {
     manifest_configurations: HashMap<String, serde_json::Value>,
     runtime_configurations: HashMap<String, serde_json::Value>,
     compiled_configurations: HashMap<String, LanguageConfiguration>,
+    /// Exact conflict diagnostics already emitted in this run. Re-registering
+    /// extensions (host restart, repeated Ready/reload) must not flood stderr
+    /// with identical warnings while still reporting every distinct conflict.
+    reported_conflicts: HashSet<String>,
 }
 
 static LANGUAGE_REGISTRY: LazyLock<RwLock<LanguageRegistry>> =
@@ -498,6 +502,15 @@ fn collect_included_scopes(value: &serde_json::Value, out: &mut Vec<String>) {
 }
 
 impl LanguageRegistry {
+    /// Print a conflict diagnostic once per run; distinct messages still print.
+    fn warn_conflict_once(&mut self, message: String) -> bool {
+        if !self.reported_conflicts.insert(message.clone()) {
+            return false;
+        }
+        eprintln!("{message}");
+        true
+    }
+
     fn register_language(&mut self, spec: &LanguageSpec) {
         let id = spec.id.trim();
         if id.is_empty() {
@@ -539,11 +552,11 @@ impl LanguageRegistry {
         }
         self.compiled_configurations.remove(&key);
         if let Some(builtin) = Language::builtin_from_id(id) {
-            eprintln!(
+            self.warn_conflict_once(format!(
                 "bucode: contributed language '{}' conflicts with built-in language '{}'; built-in takes precedence",
                 id,
                 builtin.name()
-            );
+            ));
         }
         self.custom[idx as usize] = CustomLanguageInfo {
             id: id.to_string(),
@@ -558,24 +571,25 @@ impl LanguageRegistry {
             let ext = raw.trim().trim_start_matches('.').to_lowercase();
             if !ext.is_empty() {
                 if let Some(builtin) = Language::builtin_from_extension(&ext) {
-                    eprintln!(
+                    self.warn_conflict_once(format!(
                         "bucode: contributed language '{}' extension '.{}' conflicts with built-in language '{}'; built-in takes precedence",
                         id,
                         ext,
                         builtin.name()
-                    );
+                    ));
                 }
                 if let Some(&owner) = self.by_ext.get(&ext) {
                     if owner != idx {
-                        eprintln!(
+                        let owner_id = self
+                            .custom
+                            .get(owner as usize)
+                            .map(|info| info.id.as_str())
+                            .unwrap_or("?")
+                            .to_string();
+                        self.warn_conflict_once(format!(
                             "bucode: contributed language '{}' extension '.{}' conflicts with language '{}'",
-                            id,
-                            ext,
-                            self.custom
-                                .get(owner as usize)
-                                .map(|info| info.id.as_str())
-                                .unwrap_or("?")
-                        );
+                            id, ext, owner_id
+                        ));
                     }
                 }
                 self.by_ext.insert(ext, idx);
@@ -586,15 +600,16 @@ impl LanguageRegistry {
             if !filename.is_empty() {
                 if let Some(&owner) = self.by_filename.get(&filename) {
                     if owner != idx {
-                        eprintln!(
+                        let owner_id = self
+                            .custom
+                            .get(owner as usize)
+                            .map(|info| info.id.as_str())
+                            .unwrap_or("?")
+                            .to_string();
+                        self.warn_conflict_once(format!(
                             "bucode: contributed language '{}' filename '{}' conflicts with language '{}'",
-                            id,
-                            filename,
-                            self.custom
-                                .get(owner as usize)
-                                .map(|info| info.id.as_str())
-                                .unwrap_or("?")
-                        );
+                            id, filename, owner_id
+                        ));
                     }
                 }
                 self.by_filename.insert(filename, idx);
@@ -2347,6 +2362,35 @@ mod tests {
         assert_eq!(second.name().as_ptr(), name_ptr);
         assert_eq!(second.badge().as_ptr(), badge_ptr);
         assert_eq!(second.lsp_id().expect("id").as_ptr(), id_ptr);
+    }
+
+    #[test]
+    fn repeated_language_conflicts_warn_once_per_distinct_message() {
+        let mut reg = LanguageRegistry::default();
+        assert!(reg.warn_conflict_once("bucode: test conflict alpha".into()));
+        assert!(!reg.warn_conflict_once("bucode: test conflict alpha".into()));
+        assert!(reg.warn_conflict_once("bucode: test conflict beta".into()));
+        assert!(!reg.warn_conflict_once("bucode: test conflict beta".into()));
+        assert_eq!(reg.reported_conflicts.len(), 2);
+
+        let first = LanguageSpec {
+            id: "bucode-warn-dedupe-a".into(),
+            extensions: vec!["bwarn".into()],
+            ..Default::default()
+        };
+        let second = LanguageSpec {
+            id: "bucode-warn-dedupe-b".into(),
+            extensions: vec!["bwarn".into()],
+            ..Default::default()
+        };
+        let mut reg = LanguageRegistry::default();
+        reg.register_language(&first);
+        reg.register_language(&second);
+        reg.register_language(&second);
+        assert!(reg.reported_conflicts.contains(
+            "bucode: contributed language 'bucode-warn-dedupe-b' extension '.bwarn' conflicts with language 'bucode-warn-dedupe-a'"
+        ));
+        assert_eq!(reg.reported_conflicts.len(), 1);
     }
 
     #[test]
