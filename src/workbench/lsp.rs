@@ -1774,11 +1774,12 @@ impl Workbench {
         let query = String::new();
         self.workspace_symbol_generation = self.workspace_symbol_generation.wrapping_add(1);
         let generation = self.workspace_symbol_generation;
+        self.workspace_symbol_results.clear();
+        self.workspace_symbol_pending = 0;
         let tag = LspRequestTag::WorkspaceSymbol {
             query: query.clone(),
             generation,
         };
-        let mut sent = false;
         let clients: Vec<LspClient> = self.lsp_clients.values().cloned().collect();
         for client in clients {
             client.request(
@@ -1786,7 +1787,7 @@ impl Workbench {
                 json!({ "query": query }),
                 tag.clone(),
             );
-            sent = true;
+            self.workspace_symbol_pending += 1;
         }
         if self.send_ext_language_request(
             "workspaceSymbol",
@@ -1798,9 +1799,9 @@ impl Workbench {
             json!({ "query": query }),
             tag,
         ) {
-            sent = true;
+            self.workspace_symbol_pending += 1;
         }
-        if !sent {
+        if self.workspace_symbol_pending == 0 {
             self.status_message =
                 Some("No language server available for workspace symbols".into());
         }
@@ -3203,12 +3204,19 @@ impl Workbench {
                     }
                 }
             }
-            LspRequestTag::WorkspaceSymbol { .. } => {
-                let Ok(value) = result else {
-                    self.status_message = Some("Workspace symbols request failed".into());
+            LspRequestTag::WorkspaceSymbol { generation, .. } => {
+                if generation != self.workspace_symbol_generation {
                     return;
-                };
-                let syms = parse_symbols(&value, None);
+                }
+                if let Ok(value) = result {
+                    let syms = parse_symbols(&value, None);
+                    self.workspace_symbol_results.extend(syms);
+                }
+                self.workspace_symbol_pending = self.workspace_symbol_pending.saturating_sub(1);
+                if self.workspace_symbol_pending > 0 {
+                    return;
+                }
+                let syms = std::mem::take(&mut self.workspace_symbol_results);
                 if syms.is_empty() {
                     self.status_message = Some("No workspace symbols found".into());
                     return;
