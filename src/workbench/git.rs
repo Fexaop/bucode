@@ -14,7 +14,10 @@ use super::{
 
 pub(super) enum GitAction {
     Stage(String),
-    Unstage(String),
+    Unstage {
+        path: String,
+        orig_path: Option<String>,
+    },
     Discard { rel_path: String, untracked: bool },
     Commit(String),
     AmendCommit(String),
@@ -41,10 +44,14 @@ impl GitAction {
                 message,
                 clear_message: false,
             }),
-            GitAction::Unstage(path) => git::unstage(root, &path).map(|message| ActionResult {
-                message,
-                clear_message: false,
-            }),
+            GitAction::Unstage { path, orig_path } => {
+                git::unstage_change(root, &path, orig_path.as_deref()).map(|message| {
+                    ActionResult {
+                        message,
+                        clear_message: false,
+                    }
+                })
+            }
             GitAction::Discard {
                 rel_path,
                 untracked,
@@ -110,6 +117,16 @@ impl GitAction {
     }
 }
 
+/// Split a status path into the row's file name and parent directory label.
+/// Untracked directories arrive from git with a trailing slash (`dir/`).
+fn split_change_path(path: &str) -> (String, String) {
+    let trimmed = path.trim_end_matches('/');
+    match trimmed.rsplit_once('/') {
+        Some((dir, name)) => (name.to_string(), format!("{dir}/")),
+        None => (trimmed.to_string(), String::new()),
+    }
+}
+
 impl Workbench {
     pub(super) fn ensure_git_status(&mut self, cx: &mut Context<Self>) {
         let root = self.workspace.root.clone();
@@ -138,6 +155,10 @@ impl Workbench {
             cx.notify();
             return;
         };
+        // Keep the render-time workspace check (`ensure_git_status`) aligned
+        // with the root being refreshed, including manual refreshes of a
+        // non-repository folder.
+        self.git_root = Some(root.clone());
         // Startup only needs the branch/status header. Branch list, log and
         // stashes load once the Source Control panel is visible (its open,
         // refresh and actions all call back here) or while the branch palette
@@ -170,23 +191,24 @@ impl Workbench {
                 status.stashes = extras.stashes;
                 sender.send(move |app| {
                     weak.update(app, |wb, cx| {
-                        if generation == wb.git_generation
-                            && wb.workspace.root.as_deref() == Some(expected_root.as_path())
+                        if generation != wb.git_generation
+                            || wb.workspace.root.as_deref() != Some(expected_root.as_path())
                         {
-                            wb.workspace.git_branch = status.branch.clone();
-                            if status.is_repo && include_extras {
-                                wb.git_branches = branches;
-                                if let Some(branch) = status.branch.clone() {
-                                    if !wb.git_branches.contains(&branch) {
-                                        wb.git_branches.insert(0, branch);
-                                    }
-                                }
-                            } else {
-                                wb.git_branches.clear();
-                            }
-                            wb.git_status = status;
-                            wb.refresh_branch_palette_items();
+                            return;
                         }
+                        wb.workspace.git_branch = status.branch.clone();
+                        if status.is_repo && include_extras {
+                            wb.git_branches = branches;
+                            if let Some(branch) = status.branch.clone() {
+                                if !wb.git_branches.contains(&branch) {
+                                    wb.git_branches.insert(0, branch);
+                                }
+                            }
+                        } else {
+                            wb.git_branches.clear();
+                        }
+                        wb.git_status = status;
+                        wb.refresh_branch_palette_items();
                         cx.notify();
                     });
                 });
@@ -223,6 +245,11 @@ impl Workbench {
                 let result = action.run(&root);
                 sender.send(move |app| {
                     weak.update(app, |wb, cx| {
+                        // Ignore actions that finish after the folder changed
+                        // or closed; their result belongs to the old workspace.
+                        if wb.workspace.root.as_deref() != Some(root.as_path()) {
+                            return;
+                        }
                         match &result {
                             Ok(res) => {
                                 wb.status_message = Some(res.message.clone());
@@ -295,7 +322,10 @@ impl Workbench {
         let Some(root) = self.workspace.root.clone() else {
             return;
         };
-        let full = root.join(rel_path);
+        let full = git::resolve_workspace_path(&root, rel_path);
+        if full.is_dir() {
+            return;
+        }
         if full.exists() {
             self.load_file(&full);
         } else {
@@ -324,7 +354,6 @@ impl Workbench {
                         .id("scm-refresh")
                         .class("btn secondary")
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.git_root = None;
                             this.refresh_git(cx);
                             cx.notify();
                         }))
@@ -594,10 +623,7 @@ impl Workbench {
             let path = change.path.clone();
             let status = change.status;
             let is_untracked = status == '?';
-            let (name, dir) = match path.rsplit_once('/') {
-                Some((d, n)) => (n.to_string(), format!("{d}/")),
-                None => (path.clone(), String::new()),
-            };
+            let (name, dir) = split_change_path(&path);
             let is_changes = title == "Changes";
             let row_id = if staged {
                 format!("scm-staged-{i}")
@@ -627,6 +653,7 @@ impl Workbench {
             row = row.child(div().class("scm-row-spacer"));
             if staged {
                 let p = change.path.clone();
+                let p_orig = change.orig_path.clone();
                 row = row.child(
                     div()
                         .id(format!("scm-unstage-{i}"))
@@ -635,7 +662,13 @@ impl Workbench {
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                this.run_git_action(GitAction::Unstage(p.clone()), cx);
+                                this.run_git_action(
+                                    GitAction::Unstage {
+                                        path: p.clone(),
+                                        orig_path: p_orig.clone(),
+                                    },
+                                    cx,
+                                );
                                 cx.notify();
                             }),
                         )
@@ -716,5 +749,30 @@ impl Workbench {
         self.sidebar_visible = true;
         self.refresh_git(cx);
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_change_path;
+
+    #[test]
+    fn splits_status_paths_including_untracked_directories() {
+        assert_eq!(
+            split_change_path("src/model/git.rs"),
+            ("git.rs".to_string(), "src/model/".to_string())
+        );
+        assert_eq!(
+            split_change_path("README.md"),
+            ("README.md".to_string(), String::new())
+        );
+        assert_eq!(
+            split_change_path("untracked-dir/"),
+            ("untracked-dir".to_string(), String::new())
+        );
+        assert_eq!(
+            split_change_path("src/new-dir/"),
+            ("new-dir".to_string(), "src/".to_string())
+        );
     }
 }
