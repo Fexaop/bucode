@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use notify::event::ModifyKind;
 use notify::{Event, EventKind, RecursiveMode, Watcher};
@@ -81,78 +81,139 @@ impl std::fmt::Debug for FileWatcher {
 }
 
 impl FileWatcher {
-    pub fn start(root: &Path, callback: WatchCallback) -> Result<FileWatcher, String> {
-        if !root.is_dir() {
-            return Err(format!("not a directory: {}", root.display()));
-        }
+    /// Start a watcher without blocking the caller for directory validation or
+    /// `notify` setup. The returned handle owns the stop channel immediately;
+    /// `ready` is called from the watcher thread once setup succeeds or fails.
+    /// Callers that need to marshal back to the UI should use that callback.
+    pub fn start_async<F>(
+        root: &Path,
+        callback: WatchCallback,
+        ready: F,
+    ) -> Result<FileWatcher, String>
+    where
+        F: FnOnce(Result<(), String>) + Send + 'static,
+    {
         let root = root.to_path_buf();
-        let (ready_tx, ready_rx) = channel::<Result<(), String>>();
         let (stop_tx, stop_rx) = channel::<()>();
-        let _ = thread::Builder::new()
+        thread::Builder::new()
             .name("bucode-watcher".into())
-            .spawn(move || {
-                let (ev_tx, ev_rx) = channel::<notify::Result<Event>>();
-                let mut watcher = match notify::recommended_watcher(move |res| {
-                    let _ = ev_tx.send(res);
-                }) {
-                    Ok(w) => w,
-                    Err(e) => {
-                        let _ = ready_tx.send(Err(e.to_string()));
-                        return;
-                    }
-                };
-                if let Err(e) = watcher.watch(&root, RecursiveMode::Recursive) {
-                    let _ = ready_tx.send(Err(e.to_string()));
-                    return;
-                }
-                let _ = ready_tx.send(Ok(()));
-                let mut pending: std::collections::BTreeMap<PathBuf, WatchEventKind> =
-                    std::collections::BTreeMap::new();
-                loop {
-                    match stop_rx.try_recv() {
-                        Ok(()) | Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
-                        Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                    }
-                    match ev_rx.recv_timeout(DEBOUNCE) {
-                        Ok(Ok(event)) => {
-                            if matches!(event.kind, EventKind::Access(_)) {
-                                continue;
-                            }
-                            for path in &event.paths {
-                                let Some(kind) = classify_event(&event, path) else {
-                                    continue;
-                                };
-                                pending
-                                    .entry(path.clone())
-                                    .and_modify(|existing| {
-                                        *existing = merge_kind(*existing, kind);
-                                    })
-                                    .or_insert(kind);
-                            }
-                        }
-                        Ok(Err(_)) => {}
-                        Err(RecvTimeoutError::Timeout) => {
-                            if !pending.is_empty() {
-                                let events: Vec<WatchEvent> = std::mem::take(&mut pending)
-                                    .into_iter()
-                                    .map(|(path, kind)| WatchEvent { path, kind })
-                                    .collect();
-                                callback(events);
-                            }
-                        }
-                        Err(RecvTimeoutError::Disconnected) => break,
-                    }
-                }
-                drop(watcher);
-            });
+            .spawn(move || run_watcher(root, callback, ready, stop_rx))
+            .map_err(|e| e.to_string())?;
+        Ok(FileWatcher {
+            stop: Some(stop_tx),
+        })
+    }
+
+    /// Synchronous wrapper for tests and callers that need setup confirmed
+    /// before continuing.
+    pub fn start(root: &Path, callback: WatchCallback) -> Result<FileWatcher, String> {
+        let (ready_tx, ready_rx) = channel::<Result<(), String>>();
+        let watcher = Self::start_async(root, callback, move |result| {
+            let _ = ready_tx.send(result);
+        })?;
         match ready_rx.recv_timeout(Duration::from_secs(5)) {
-            Ok(Ok(())) => Ok(FileWatcher {
-                stop: Some(stop_tx),
-            }),
+            Ok(Ok(())) => Ok(watcher),
             Ok(Err(e)) => Err(e),
             Err(_) => Err("watcher did not start".into()),
         }
     }
+}
+
+fn run_watcher<F>(
+    root: PathBuf,
+    callback: WatchCallback,
+    ready: F,
+    stop_rx: std::sync::mpsc::Receiver<()>,
+) where
+    F: FnOnce(Result<(), String>),
+{
+    if !root.is_dir() {
+        ready(Err(format!("not a directory: {}", root.display())));
+        return;
+    }
+    let (ev_tx, ev_rx) = channel::<notify::Result<Event>>();
+    let mut watcher = match notify::recommended_watcher(move |res| {
+        let _ = ev_tx.send(res);
+    }) {
+        Ok(w) => w,
+        Err(e) => {
+            ready(Err(e.to_string()));
+            return;
+        }
+    };
+    if let Err(e) = watcher.watch(&root, RecursiveMode::Recursive) {
+        ready(Err(e.to_string()));
+        return;
+    }
+    ready(Ok(()));
+    const MAX_PENDING: usize = 4096;
+    let mut pending: std::collections::BTreeMap<PathBuf, WatchEventKind> =
+        std::collections::BTreeMap::new();
+    let mut deadline: Option<Instant> = None;
+    let flush = |pending: &mut std::collections::BTreeMap<PathBuf, WatchEventKind>| {
+        if !pending.is_empty() {
+            let events: Vec<WatchEvent> = std::mem::take(pending)
+                .into_iter()
+                .map(|(path, kind)| WatchEvent { path, kind })
+                .collect();
+            callback(events);
+        }
+    };
+    loop {
+        match stop_rx.try_recv() {
+            Ok(()) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                flush(&mut pending);
+                break;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+        let wait = match deadline {
+            Some(d) => d.saturating_duration_since(Instant::now()),
+            None => DEBOUNCE,
+        };
+        if deadline.is_some() && wait.is_zero() {
+            flush(&mut pending);
+            deadline = None;
+            continue;
+        }
+        match ev_rx.recv_timeout(wait) {
+            Ok(Ok(event)) => {
+                if matches!(event.kind, EventKind::Access(_)) {
+                    continue;
+                }
+                for path in &event.paths {
+                    let Some(kind) = classify_event(&event, path) else {
+                        continue;
+                    };
+                    if !pending.contains_key(path) && pending.len() >= MAX_PENDING {
+                        flush(&mut pending);
+                        deadline = None;
+                    }
+                    pending
+                        .entry(path.clone())
+                        .and_modify(|existing| {
+                            *existing = merge_kind(*existing, kind);
+                        })
+                        .or_insert(kind);
+                    if deadline.is_none() {
+                        deadline = Some(Instant::now() + DEBOUNCE);
+                    }
+                }
+            }
+            Ok(Err(_)) => {}
+            Err(RecvTimeoutError::Timeout) => {
+                if deadline.is_some_and(|d| Instant::now() >= d) {
+                    flush(&mut pending);
+                    deadline = None;
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                flush(&mut pending);
+                break;
+            }
+        }
+    }
+    drop(watcher);
 }
 
 impl Drop for FileWatcher {
@@ -198,5 +259,14 @@ mod tests {
         assert!(seen, "watcher did not report new.txt");
         drop(watcher);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_kind_prefers_net_effect() {
+        use WatchEventKind::*;
+        assert_eq!(merge_kind(Created, Changed), Created);
+        assert_eq!(merge_kind(Changed, Deleted), Deleted);
+        assert_eq!(merge_kind(Deleted, Created), Created);
+        assert_eq!(merge_kind(Created, Deleted), Deleted);
     }
 }
