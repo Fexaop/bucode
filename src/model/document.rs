@@ -123,6 +123,19 @@ pub struct FindMatch {
     pub end: Position,
 }
 
+/// Target case for `TextDocument::transform_case`, matching VS Code's
+/// `editor.action.transformTo*` actions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaseTransform {
+    Upper,
+    Lower,
+    Title,
+    Snake,
+    Kebab,
+    Camel,
+    Pascal,
+}
+
 /// A motion of the cursor. `extend` keeps the selection anchor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Motion {
@@ -441,6 +454,127 @@ fn compare_sort_lines(a: &str, b: &str) -> std::cmp::Ordering {
         }
     }
     b.cmp(a)
+}
+
+/// Default VS Code `editor.wordSeparators`.
+const USUAL_WORD_SEPARATORS: &str = "`~!@#$%^&*()-=+[{]}\\|;:'\",.<>/?";
+
+fn is_transform_word_char(ch: char) -> bool {
+    !ch.is_whitespace() && !USUAL_WORD_SEPARATORS.contains(ch)
+}
+
+static TITLE_CASE_BOUNDARY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)(^|[^\p{L}\p{N}']|((^|\P{L})'))\p{L}").expect("valid title regex")
+});
+static SNAKE_CASE_BOUNDARY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(\p{Ll})(\p{Lu})").expect("valid snake boundary regex"));
+static SNAKE_SINGLE_LETTERS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(\p{Lu}|\p{N})(\p{Lu})(\p{Ll})").expect("valid snake single-letter regex")
+});
+static KEBAB_CASE_BOUNDARY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(\p{Ll})(\p{Lu})").expect("valid kebab boundary regex"));
+static KEBAB_SINGLE_LETTERS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(\p{Lu}|\p{N})(\p{Lu}\p{Ll})").expect("valid kebab single-letter regex")
+});
+static KEBAB_UNDERSCORE_BOUNDARY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(\S)(_)(\S)").expect("valid kebab underscore regex"));
+static CAMEL_SINGLE_LINE_BOUNDARY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[_\s-]+").expect("valid camel boundary regex"));
+static CAMEL_MULTI_LINE_BOUNDARY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[_-]+").expect("valid camel multiline regex"));
+static CAMEL_VALID_WORD_START: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^(\p{Lu}[^\p{Lu}])").expect("valid camel word start regex"));
+static PASCAL_UPPER_CASE_WORD: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^\p{Lu}+$").expect("valid pascal upper regex"));
+
+fn transform_case_text(kind: CaseTransform, text: &str) -> String {
+    match kind {
+        CaseTransform::Upper => text.to_uppercase(),
+        CaseTransform::Lower => text.to_lowercase(),
+        CaseTransform::Title => {
+            let lower = text.to_lowercase();
+            TITLE_CASE_BOUNDARY
+                .replace_all(&lower, |caps: &regex::Captures<'_>| {
+                    caps[0].to_uppercase()
+                })
+                .into_owned()
+        }
+        CaseTransform::Snake => {
+            let first = SNAKE_CASE_BOUNDARY.replace_all(text, "${1}_${2}");
+            let second = SNAKE_SINGLE_LETTERS.replace_all(&first, "${1}_${2}${3}");
+            second.to_lowercase()
+        }
+        CaseTransform::Kebab => {
+            let first = KEBAB_UNDERSCORE_BOUNDARY.replace_all(text, "$1-$3");
+            let second = KEBAB_CASE_BOUNDARY.replace_all(&first, "$1-$2");
+            let third = KEBAB_SINGLE_LETTERS.replace_all(&second, "$1-$2");
+            third.to_lowercase()
+        }
+        CaseTransform::Camel => {
+            let boundary = if text.contains('\n') || text.contains('\r') {
+                &*CAMEL_MULTI_LINE_BOUNDARY
+            } else {
+                &*CAMEL_SINGLE_LINE_BOUNDARY
+            };
+            let mut words = boundary.split(text);
+            let first = words.next().unwrap_or("");
+            let first = CAMEL_VALID_WORD_START
+                .replace_all(first, |caps: &regex::Captures<'_>| {
+                    caps[0].to_lowercase()
+                })
+                .into_owned();
+            let mut out = first;
+            for word in words {
+                let mut chars = word.chars();
+                if let Some(ch) = chars.next() {
+                    out.extend(ch.to_uppercase());
+                    out.push_str(chars.as_str());
+                }
+            }
+            out
+        }
+        CaseTransform::Pascal => {
+            let mut out = String::with_capacity(text.len());
+            let push_word = |word: &str, out: &mut String| {
+                let mut chars = word.chars();
+                let Some(first) = chars.next() else {
+                    return;
+                };
+                let rest = chars.as_str();
+                let mut normalized = String::with_capacity(word.len() + 3);
+                normalized.extend(first.to_uppercase());
+                normalized.push_str(rest);
+                if normalized.chars().count() > 1 && PASCAL_UPPER_CASE_WORD.is_match(&normalized)
+                {
+                    let mut chars = normalized.chars();
+                    if let Some(ch) = chars.next() {
+                        out.extend(ch.to_uppercase());
+                        out.push_str(&chars.as_str().to_lowercase());
+                    }
+                } else {
+                    out.push_str(&normalized);
+                }
+            };
+            // Upstream splits at zero-width lookbehind after each '.', keeping
+            // the period attached to the preceding segment.
+            let mut segment_start = 0usize;
+            for (idx, ch) in text.char_indices() {
+                if ch == '.' {
+                    let end = idx + ch.len_utf8();
+                    for word in text[segment_start..end].split(|c| matches!(c, '_' | ' ' | '\t' | '-')) {
+                        push_word(word, &mut out);
+                    }
+                    segment_start = end;
+                }
+            }
+            if segment_start < text.len() {
+                for word in text[segment_start..].split(|c| matches!(c, '_' | ' ' | '\t' | '-')) {
+                    push_word(word, &mut out);
+                }
+            }
+            out
+        }
+    }
 }
 
 fn trim_indent_chars(mut indent: String, count: usize) -> String {
@@ -2649,6 +2783,90 @@ impl TextDocument {
         self.apply_edits_atomic(&edits, selection_after)
     }
 
+    /// Range of the usual-separator word at the collapsed cursor, matching
+    /// VS Code's `getConfiguredWordAtPosition` with default word separators.
+    fn transform_word_at_cursor(&self) -> Option<(usize, usize, usize)> {
+        let line_idx = self.cursor().line.min(self.line_count().saturating_sub(1));
+        let line = self.line_owned(line_idx);
+        let chars: Vec<char> = line.chars().collect();
+        let col = self.cursor().col.min(chars.len());
+        let find_start = |end: usize| -> usize {
+            let mut start = end;
+            while start > 0 && is_transform_word_char(chars[start - 1]) {
+                start -= 1;
+            }
+            start
+        };
+        let (word_start, word_end) = if col > 0 && is_transform_word_char(chars[col - 1]) {
+            let start = find_start(col);
+            let mut end = col;
+            while end < chars.len() && is_transform_word_char(chars[end]) {
+                end += 1;
+            }
+            (start, end)
+        } else if col < chars.len() && is_transform_word_char(chars[col]) {
+            let start = find_start(col + 1);
+            let mut end = col + 1;
+            while end < chars.len() && is_transform_word_char(chars[end]) {
+                end += 1;
+            }
+            (start, end)
+        } else {
+            return None;
+        };
+        Some((line_idx, word_start, word_end))
+    }
+
+    /// Transform the selected text or the word at a collapsed cursor,
+    /// matching VS Code's `editor.action.transformTo*` case actions. Returns
+    /// true when the buffer changed.
+    pub fn transform_case(&mut self, kind: CaseTransform) -> bool {
+        let original = self.selection;
+        let (edit_start, edit_end, source_text, is_collapsed, cursor_col) =
+            if let Some((start, end)) = original.range() {
+                (start, end, self.slice(start, end), false, 0usize)
+            } else {
+                let Some((line, word_start, word_end)) = self.transform_word_at_cursor() else {
+                    return false;
+                };
+                let source = self.slice(
+                    Position::new(line, word_start),
+                    Position::new(line, word_end),
+                );
+                (
+                    Position::new(line, word_start),
+                    Position::new(line, word_end),
+                    source,
+                    true,
+                    self.cursor().col,
+                )
+            };
+        let transformed = transform_case_text(kind, &source_text);
+        if transformed == source_text {
+            return false;
+        }
+        let selection_after = if is_collapsed {
+            let new_len = transformed.chars().count();
+            let old_len = edit_end.col.saturating_sub(edit_start.col);
+            let offset = cursor_col.saturating_sub(edit_start.col);
+            let new_col = if offset >= old_len {
+                edit_start.col + new_len
+            } else {
+                edit_start.col + offset.min(new_len)
+            };
+            Selection::new(Position::new(edit_start.line, new_col))
+        } else {
+            let new_end = Self::end_of_text(edit_start, &transformed);
+            if original.anchor <= original.cursor {
+                Selection::between(edit_start, new_end)
+            } else {
+                Selection::between(new_end, edit_start)
+            }
+        };
+        let edits = [(edit_start, edit_end, transformed.as_str())];
+        self.apply_edits_atomic(&edits, selection_after)
+    }
+
     /// Remove duplicate lines in the selected line range. A single-line
     /// selection (including a collapsed cursor) applies to the whole document,
     /// matching VS Code's Delete Duplicate Lines command. Returns true when
@@ -4347,6 +4565,162 @@ mod tests {
         let mut all = TextDocument::from_text(Some(PathBuf::from("a.py")), source);
         assert!(all.trim_trailing_whitespace(&[], true));
         assert_eq!(all.text(), "s = \"\"\"hello\n\n\"\"\"\nx = 1");
+    }
+
+    #[test]
+    fn transform_case_matches_vscode() {
+        let mut d = doc("hello world");
+        d.set_selection(Position::new(0, 0), Position::new(0, 11));
+        assert!(d.transform_case(CaseTransform::Upper));
+        assert_eq!(d.text(), "HELLO WORLD");
+        assert_eq!(
+            d.selection,
+            Selection::between(Position::new(0, 0), Position::new(0, 11))
+        );
+        assert!(d.transform_case(CaseTransform::Lower));
+        assert_eq!(d.text(), "hello world");
+
+        // Collapsed cursor transforms the word at the cursor and keeps the
+        // cursor column.
+        d.set_cursor(Position::new(0, 2), false);
+        assert!(d.transform_case(CaseTransform::Upper));
+        assert_eq!(d.text(), "HELLO world");
+        assert_eq!(d.selection, Selection::new(Position::new(0, 2)));
+        d.set_cursor(Position::new(0, 3), false);
+        assert!(d.transform_case(CaseTransform::Lower));
+        assert_eq!(d.text(), "hello world");
+
+        // Empty and whitespace-only lines have no word and are a no-op.
+        let mut ws = doc("   ");
+        ws.set_cursor(Position::new(0, 1), false);
+        assert!(!ws.transform_case(CaseTransform::Upper));
+        assert_eq!(ws.text(), "   ");
+        assert_eq!(ws.selection, Selection::new(Position::new(0, 1)));
+
+        // Title case matches VS Code's boundary regex.
+        for (input, expected) in [
+            ("hello world", "Hello World"),
+            ("foO'baR'BaZ", "Foo'bar'baz"),
+            ("foO[baR]BaZ", "Foo[Bar]Baz"),
+            ("foO`baR~BaZ", "Foo`Bar~Baz"),
+            ("foO^baR%BaZ", "Foo^Bar%Baz"),
+            ("foO$baR!BaZ", "Foo$Bar!Baz"),
+            ("'physician's assistant'", "'Physician's Assistant'"),
+        ] {
+            let mut t = doc(input);
+            t.set_selection(Position::new(0, 0), Position::new(0, input.chars().count()));
+            assert!(t.transform_case(CaseTransform::Title));
+            assert_eq!(t.text(), expected, "title {input}");
+        }
+
+        // Snake case expands camel humps and updates the selection to cover
+        // the transformed text.
+        let mut snake = doc("parseHTMLString");
+        snake.set_selection(Position::new(0, 0), Position::new(0, 15));
+        assert!(snake.transform_case(CaseTransform::Snake));
+        assert_eq!(snake.text(), "parse_html_string");
+        assert_eq!(
+            snake.selection,
+            Selection::between(Position::new(0, 0), Position::new(0, 17))
+        );
+        for (input, expected) in [
+            ("getElementById", "get_element_by_id"),
+            ("PascalCase", "pascal_case"),
+            ("parseHTML4String", "parse_html4_string"),
+            ("Capital_Snake_Case", "capital_snake_case"),
+            ("iD", "i_d"),
+            ("tEst", "t_est"),
+        ] {
+            let mut t = doc(input);
+            t.set_selection(Position::new(0, 0), Position::new(0, input.chars().count()));
+            assert!(t.transform_case(CaseTransform::Snake));
+            assert_eq!(t.text(), expected, "snake {input}");
+        }
+
+        // Kebab case matches VS Code including underscore and mixed humps.
+        for (input, expected) in [
+            ("parseHTMLString", "parse-html-string"),
+            ("getElementById", "get-element-by-id"),
+            ("PascalCase", "pascal-case"),
+            ("Capital_Snake_Case", "capital-snake-case"),
+            ("parseHTML4String", "parse-html4-string"),
+            ("_accessor: ServicesAccessor", "_accessor: services-accessor"),
+            ("Kebab-Case", "kebab-case"),
+        ] {
+            let mut t = doc(input);
+            t.set_selection(Position::new(0, 0), Position::new(0, input.chars().count()));
+            assert!(t.transform_case(CaseTransform::Kebab));
+            assert_eq!(t.text(), expected, "kebab {input}");
+        }
+
+        // Camel case.
+        for (input, expected) in [
+            ("camel from words", "camelFromWords"),
+            ("from_snake_case", "fromSnakeCase"),
+            ("from-kebab-case", "fromKebabCase"),
+            ("alreadyCamel", "alreadyCamel"),
+            ("ReTain_some_CAPitalization", "reTainSomeCAPitalization"),
+            ("my_var.test_function()", "myVar.testFunction()"),
+            ("öçş_öç_şğü_ğü", "öçşÖçŞğüĞü"),
+            ("XMLHttpRequest", "XMLHttpRequest"),
+        ] {
+            let mut t = doc(input);
+            t.set_selection(Position::new(0, 0), Position::new(0, input.chars().count()));
+            let changed = t.transform_case(CaseTransform::Camel);
+            assert_eq!(changed, input != expected, "camel changed {input}");
+            assert_eq!(t.text(), expected, "camel {input}");
+        }
+        let mut multiline = doc("\tfunction hello_world() {\n\t\treturn some_global_object;\n\t}");
+        multiline.set_selection(Position::new(0, 0), Position::new(2, 1));
+        assert!(multiline.transform_case(CaseTransform::Camel));
+        assert_eq!(
+            multiline.text(),
+            "\tfunction helloWorld() {\n\t\treturn someGlobalObject;\n\t}"
+        );
+
+        // Pascal case preserves capitalization inside words and splits at dots.
+        for (input, expected) in [
+            ("hello world", "HelloWorld"),
+            ("parseHTMLString", "ParseHTMLString"),
+            ("getElementById", "GetElementById"),
+            ("PascalCase", "PascalCase"),
+            ("audioConverter.convertM4AToMP3();", "AudioConverter.ConvertM4AToMP3();"),
+            ("Capital_Snake_Case", "CapitalSnakeCase"),
+            ("parseHTML4String", "ParseHTML4String"),
+            ("Kebab-Case", "KebabCase"),
+            ("FOO_BAR", "FooBar"),
+            ("FOO BAR A", "FooBarA"),
+            ("xML_HTTP-reQUEsT", "XmlHttpReQUEsT"),
+            ("ÉCOLE", "École"),
+            ("ΩMEGA_CASE", "ΩmegaCase"),
+            ("ДОМ_ТЕСТ", "ДомТест"),
+        ] {
+            let mut t = doc(input);
+            t.set_selection(Position::new(0, 0), Position::new(0, input.chars().count()));
+            let changed = t.transform_case(CaseTransform::Pascal);
+            assert_eq!(changed, input != expected, "pascal changed {input}");
+            assert_eq!(t.text(), expected, "pascal {input}");
+        }
+
+        // A collapsed cursor at the end of a camel word stays at the end of
+        // the transformed word.
+        let mut end = doc("parseHTMLString");
+        end.set_cursor(Position::new(0, 15), false);
+        assert!(end.transform_case(CaseTransform::Snake));
+        assert_eq!(end.text(), "parse_html_string");
+        assert_eq!(end.selection, Selection::new(Position::new(0, 17)));
+
+        // Transform is a single undo step.
+        let mut undo = doc("hello_world");
+        undo.set_selection(Position::new(0, 0), Position::new(0, 11));
+        assert!(undo.transform_case(CaseTransform::Camel));
+        assert_eq!(undo.text(), "helloWorld");
+        assert!(undo.undo());
+        assert_eq!(undo.text(), "hello_world");
+        assert_eq!(
+            undo.selection,
+            Selection::between(Position::new(0, 0), Position::new(0, 11))
+        );
     }
 
     #[test]

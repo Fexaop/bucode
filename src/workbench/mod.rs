@@ -29,7 +29,8 @@ use blenderui::prelude::*;
 
 use crate::model::commands::CommandGroup;
 use crate::model::document::{
-    DocumentChange, FindMatch, Position, TextDocument, display_col, raw_col_for_display,
+    CaseTransform, DocumentChange, FindMatch, Position, TextDocument, display_col,
+    raw_col_for_display,
 };
 use crate::model::extension_state::ExtensionState;
 use crate::model::git::GitStatus;
@@ -4239,6 +4240,13 @@ impl Workbench {
                 self.ensure_cursor_visible();
                 self.lsp_after_editor_edit(None, cx);
             }
+            "edit.transform_to_uppercase" => self.transform_case(CaseTransform::Upper, cx),
+            "edit.transform_to_lowercase" => self.transform_case(CaseTransform::Lower, cx),
+            "edit.transform_to_title_case" => self.transform_case(CaseTransform::Title, cx),
+            "edit.transform_to_snake_case" => self.transform_case(CaseTransform::Snake, cx),
+            "edit.transform_to_kebab_case" => self.transform_case(CaseTransform::Kebab, cx),
+            "edit.transform_to_camel_case" => self.transform_case(CaseTransform::Camel, cx),
+            "edit.transform_to_pascal_case" => self.transform_case(CaseTransform::Pascal, cx),
             "edit.redo" => {
                 if let Some(open) = self.active_doc_mut() {
                     open.doc.redo();
@@ -4473,6 +4481,19 @@ impl Workbench {
             }
         }
         cx.notify();
+    }
+
+    fn transform_case(&mut self, kind: CaseTransform, cx: &mut Context<Self>) {
+        let changed = self
+            .active_doc_mut()
+            .is_some_and(|open| open.doc.transform_case(kind));
+        if changed {
+            if let Some(open) = self.active_doc_mut() {
+                open.refresh_max_line_cols();
+            }
+            self.ensure_cursor_visible();
+            self.lsp_after_editor_edit(None, cx);
+        }
     }
 
     // ---- input prompts ----------------------------------------------------

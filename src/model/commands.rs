@@ -412,6 +412,48 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Ctrl+K Ctrl+X"),
     },
     Command {
+        id: "edit.transform_to_uppercase",
+        title: "Transform to Uppercase",
+        group: CommandGroup::Edit,
+        keybinding: None,
+    },
+    Command {
+        id: "edit.transform_to_lowercase",
+        title: "Transform to Lowercase",
+        group: CommandGroup::Edit,
+        keybinding: None,
+    },
+    Command {
+        id: "edit.transform_to_title_case",
+        title: "Transform to Title Case",
+        group: CommandGroup::Edit,
+        keybinding: None,
+    },
+    Command {
+        id: "edit.transform_to_snake_case",
+        title: "Transform to Snake Case",
+        group: CommandGroup::Edit,
+        keybinding: None,
+    },
+    Command {
+        id: "edit.transform_to_kebab_case",
+        title: "Transform to Kebab Case",
+        group: CommandGroup::Edit,
+        keybinding: None,
+    },
+    Command {
+        id: "edit.transform_to_camel_case",
+        title: "Transform to Camel Case",
+        group: CommandGroup::Edit,
+        keybinding: None,
+    },
+    Command {
+        id: "edit.transform_to_pascal_case",
+        title: "Transform to Pascal Case",
+        group: CommandGroup::Edit,
+        keybinding: None,
+    },
+    Command {
         id: "selection.select_all",
         title: "Select All",
         group: CommandGroup::Selection,

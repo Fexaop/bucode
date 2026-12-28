@@ -1564,6 +1564,51 @@ fn trim_trailing_whitespace_command_updates_buffer() {
 }
 
 #[test]
+fn transform_case_commands_update_buffer() {
+    let dir = temp_dir("transform-case");
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "parseHTMLString\nhello world").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            wb.docs[0]
+                .doc
+                .set_selection(Position::new(0, 0), Position::new(0, 15));
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.transform_to_snake_case", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "parse_html_string\nhello world");
+        assert_eq!(
+            wb(&h, cx).docs[0].doc.selection,
+            bucode::model::document::Selection::between(
+                Position::new(0, 0),
+                Position::new(0, 17)
+            )
+        );
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(1, 2), false);
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.transform_to_uppercase", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "parse_html_string\nHELLO world");
+        assert_eq!(wb(&h, cx).docs[0].doc.cursor(), Position::new(1, 2));
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.undo", window, cx);
+            wb.execute_command("edit.undo", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "parseHTMLString\nhello world");
+    });
+}
+
+#[test]
 fn save_trims_trailing_whitespace_when_enabled() {
     let dir = temp_dir("save-trim");
     let file = dir.join("a.txt");
