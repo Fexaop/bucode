@@ -60,6 +60,9 @@ pub use debug::{
 pub use chat::{ChatFollowup, ChatMessage, ChatPart, ChatParticipantEntry, ChatRole};
 use crate::services::watcher::{FileWatcher, WatchCallback, WatchEvent};
 use std::sync::Arc;
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 use serde_json::Value;
 use crate::model::terminal::TerminalModel;
 
@@ -258,8 +261,6 @@ struct UserKeybindingRaw {
     when: Option<String>,
 }
 
-/// Owned key snapshot for the window title. Compared by borrowing so steady
-/// frames never allocate a title string or clone paths/names.
 /// Restored session metadata for a document whose contents are still loading
 /// on the background hydration thread.
 #[derive(Clone, Debug)]
@@ -271,6 +272,136 @@ struct DeferredDoc {
     scroll_y: f32,
 }
 
+enum AutosaveCommand {
+    Schedule {
+        path: PathBuf,
+        version: u64,
+        deadline: Instant,
+    },
+}
+
+/// One lazy scheduler thread per workbench coalesces afterDelay autosave
+/// timers for all dirty documents instead of spawning a sleeping thread per
+/// edit.
+struct AutosaveScheduler {
+    tx: Option<Sender<AutosaveCommand>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl AutosaveScheduler {
+    fn new(tx: Sender<AutosaveCommand>, thread: JoinHandle<()>) -> Self {
+        Self {
+            tx: Some(tx),
+            thread: Some(thread),
+        }
+    }
+
+    fn schedule(&self, command: AutosaveCommand) -> bool {
+        self.tx
+            .as_ref()
+            .is_some_and(|tx| tx.send(command).is_ok())
+    }
+
+    fn shutdown(&mut self) {
+        self.tx.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for AutosaveScheduler {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn send_autosave_due(ui: &UiSender, weak: WeakEntity<Workbench>, target: PathBuf, version: u64) {
+    let _ = ui.send(move |app| {
+        weak.update(app, |wb, cx| {
+            if wb.settings.auto_save != "afterDelay" {
+                return;
+            }
+            if wb.autosave_seen.get(&target) != Some(&version) {
+                // A newer edit scheduled its own timer.
+                return;
+            }
+            let Some(idx) = wb
+                .docs
+                .iter()
+                .position(|o| o.doc.path.as_ref() == Some(&target))
+            else {
+                wb.autosave_seen.remove(&target);
+                return;
+            };
+            let (dirty, current) = {
+                let open = &wb.docs[idx];
+                (open.doc.dirty, open.doc.version)
+            };
+            if !dirty {
+                wb.autosave_seen.remove(&target);
+                return;
+            }
+            if current != version {
+                return;
+            }
+            wb.autosave_seen.remove(&target);
+            wb.save_doc(idx);
+            cx.notify();
+        });
+    });
+}
+
+fn autosave_worker(
+    rx: mpsc::Receiver<AutosaveCommand>,
+    ui: UiSender,
+    weak: WeakEntity<Workbench>,
+) {
+    let mut pending: BTreeMap<PathBuf, (Instant, u64)> = BTreeMap::new();
+    loop {
+        let next = pending.values().map(|&(deadline, _)| deadline).min();
+        if let Some(next) = next {
+            let now = Instant::now();
+            if next <= now {
+                let due: Vec<(PathBuf, u64)> = pending
+                    .iter()
+                    .filter(|(_, (deadline, _))| *deadline <= now)
+                    .map(|(path, &(_, version))| (path.clone(), version))
+                    .collect();
+                for (path, version) in due {
+                    pending.remove(&path);
+                    send_autosave_due(&ui, weak, path, version);
+                }
+                continue;
+            }
+            match rx.recv_timeout(next.saturating_duration_since(now)) {
+                Ok(AutosaveCommand::Schedule {
+                    path,
+                    version,
+                    deadline,
+                }) => {
+                    pending.insert(path, (deadline, version));
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match rx.recv() {
+                Ok(AutosaveCommand::Schedule {
+                    path,
+                    version,
+                    deadline,
+                }) => {
+                    pending.insert(path, (deadline, version));
+                }
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+/// Owned key snapshot for the window title. Compared by borrowing so steady
+/// frames never allocate a title string or clone paths/names.
 #[derive(Default)]
 struct WindowTitleCache {
     title: String,
@@ -1452,6 +1583,7 @@ pub struct Workbench {
     pub references: Vec<crate::services::lsp::LspLocation>,
     pub code_actions: Vec<crate::services::lsp::CodeAction>,
     rename_target: Option<(PathBuf, Language, crate::services::lsp::LspPosition)>,
+    autosave_scheduler: Option<AutosaveScheduler>,
     autosave_seen: HashMap<PathBuf, u64>,
     focus_was_editor: bool,
 
@@ -1685,6 +1817,7 @@ impl Workbench {
             references: Vec::new(),
             code_actions: Vec::new(),
             rename_target: None,
+            autosave_scheduler: None,
             autosave_seen: HashMap::new(),
             focus_was_editor: true,
             panel_visible: false,
@@ -1923,7 +2056,6 @@ impl Workbench {
         if lsp_active {
             self.lsp_did_open(idx);
         }
-        self.schedule_session_save();
     }
 
     fn drop_placeholder_doc(
@@ -2326,7 +2458,7 @@ impl Workbench {
         self.status_message = Some("Closed editor group".into());
     }
 
-    pub(crate) fn focus_editor_group(&mut self, group: usize) {
+    pub(crate) fn focus_editor_group(&mut self, mut group: usize) {
         let target = {
             let Some(split) = self.split.as_ref() else {
                 return;
@@ -2352,7 +2484,31 @@ impl Workbench {
                 .get(idx)
                 .is_some_and(|o| o.restore_token.is_some())
             {
-                let _ = self.ensure_doc_hydrated(idx);
+                let sibling = self.split.as_ref().and_then(|split| {
+                    split.groups.get(group).and_then(|g| {
+                        g.tabs
+                            .iter()
+                            .copied()
+                            .find(|&tab| tab != idx && tab < self.docs.len())
+                    })
+                });
+                if !self.ensure_doc_hydrated(idx) {
+                    // Dropping an unreadable placeholder can collapse groups
+                    // and shift document indices. Find the requested group
+                    // again through a surviving sibling tab rather than using
+                    // the stale pre-hydration indices.
+                    let Some(sibling) = sibling else {
+                        return;
+                    };
+                    let sibling = if sibling > idx { sibling - 1 } else { sibling };
+                    let Some(found) = self.split.as_ref().and_then(|split| {
+                        (0..split.groups.len())
+                            .find(|&g| split.groups[g].tabs.contains(&sibling))
+                    }) else {
+                        return;
+                    };
+                    group = found;
+                }
             }
         }
         let Some(split) = self.split.as_mut() else {
@@ -4367,12 +4523,13 @@ impl Workbench {
             return;
         };
         struct RestoreEntry<'a> {
+            source_idx: usize,
             file: &'a SessionFile,
             path: Option<PathBuf>,
         }
         let root_dir = self.workspace.root.clone().unwrap_or_default();
         let mut entries: Vec<RestoreEntry<'_>> = Vec::new();
-        for file in &state.files {
+        for (source_idx, file) in state.files.iter().enumerate() {
             if let Some(p) = &file.path {
                 let path = if Path::new(p).is_absolute() {
                     PathBuf::from(p)
@@ -4381,16 +4538,34 @@ impl Workbench {
                 };
                 if path.is_file() {
                     entries.push(RestoreEntry {
+                        source_idx,
                         file,
                         path: Some(path),
                     });
                 }
             } else if file.untitled.is_some() {
-                entries.push(RestoreEntry { file, path: None });
+                entries.push(RestoreEntry {
+                    source_idx,
+                    file,
+                    path: None,
+                });
             }
         }
         if !entries.is_empty() {
-            let mut active = state.active.unwrap_or(0).min(entries.len() - 1);
+            // `state.active` indexes the unfiltered session file list. Map it
+            // by original position so a vanished earlier tab does not shift
+            // the active tab onto a different document. If the active file
+            // vanished, prefer the next surviving tab, then the last one.
+            let requested_active = state.active.unwrap_or(0);
+            let mut active = entries
+                .iter()
+                .position(|entry| entry.source_idx == requested_active)
+                .or_else(|| {
+                    entries
+                        .iter()
+                        .position(|entry| entry.source_idx > requested_active)
+                })
+                .unwrap_or(entries.len() - 1);
             let mut active_doc: Option<TextDocument> = None;
             while let Some(entry) = entries.get(active) {
                 let Some(path) = entry.path.clone() else {
@@ -4486,62 +4661,106 @@ impl Workbench {
         }
     }
 
+    fn start_autosave_scheduler(&mut self, cx: &mut Context<Self>) {
+        if self.autosave_scheduler.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel::<AutosaveCommand>();
+        let ui = cx.ui_sender();
+        let weak = cx.weak_entity();
+        match std::thread::Builder::new()
+            .name("bucode-autosave".into())
+            .spawn(move || autosave_worker(rx, ui, weak))
+        {
+            Ok(thread) => {
+                self.autosave_scheduler = Some(AutosaveScheduler::new(tx, thread));
+            }
+            Err(e) => {
+                self.push_output(format!("Autosave scheduler failed: {e}"));
+            }
+        }
+    }
+
     /// Auto-save support: `files.autoSave: afterDelay` schedules a timer per
     /// dirty buffer when its version changes; `onFocusChange` saves dirty
     /// buffers when focus leaves the editor.
     fn autosave_after_render(&mut self, cx: &mut Context<Self>) {
+        // Pending afterDelay timers become stale when auto-save is switched
+        // away; their callbacks bail on the setting check, so drop the seen
+        // versions here or switching back could suppress rescheduling.
+        if self.settings.auto_save != "afterDelay" && !self.autosave_seen.is_empty() {
+            self.autosave_seen.clear();
+        }
         match self.settings.auto_save.as_str() {
             "afterDelay" => {
                 let delay_ms = self.settings.auto_save_delay_ms.max(100);
                 let mut to_schedule: Vec<(PathBuf, u64)> = Vec::new();
+                let mut no_longer_dirty: Vec<PathBuf> = Vec::new();
                 for open in &self.docs {
-                    let Some(path) = open.doc.path.clone() else {
+                    let Some(path) = open.doc.path.as_deref() else {
                         continue;
                     };
                     if !open.doc.dirty {
-                        self.autosave_seen.remove(&path);
+                        if self.autosave_seen.contains_key(path) {
+                            no_longer_dirty.push(path.to_path_buf());
+                        }
                         continue;
                     }
                     let version = open.doc.version;
-                    if self.autosave_seen.get(&path) == Some(&version) {
+                    if self.autosave_seen.get(path) == Some(&version) {
                         continue;
                     }
-                    self.autosave_seen.insert(path.clone(), version);
-                    to_schedule.push((path, version));
+                    to_schedule.push((path.to_path_buf(), version));
                 }
-                for (path, version) in to_schedule {
-                    let sender = cx.ui_sender();
-                    let weak = cx.weak_entity();
-                    let target = path.clone();
-                    let _ = std::thread::Builder::new()
-                        .name("bucode-autosave".into())
-                        .spawn(move || {
-                            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-                            sender.send(move |app| {
-                                weak.update(app, |wb, cx| {
-                                    if wb.settings.auto_save != "afterDelay" {
-                                        return;
-                                    }
-                                    if wb.autosave_seen.get(&target) != Some(&version) {
-                                        // A newer edit scheduled its own timer.
-                                        return;
-                                    }
-                                    if let Some(idx) = wb
-                                        .docs
-                                        .iter()
-                                        .position(|o| o.doc.path.as_ref() == Some(&target))
-                                    {
-                                        if wb.docs[idx].doc.dirty
-                                            && wb.docs[idx].doc.version == version
-                                        {
-                                            wb.autosave_seen.remove(&target);
-                                            wb.save_doc(idx);
-                                            cx.notify();
-                                        }
-                                    }
-                                });
-                            });
-                        });
+                for path in no_longer_dirty {
+                    self.autosave_seen.remove(&path);
+                }
+                if !to_schedule.is_empty() {
+                    if self.autosave_scheduler.is_none() {
+                        self.start_autosave_scheduler(cx);
+                    }
+                    let deadline = Instant::now() + Duration::from_millis(delay_ms);
+                    let mut scheduled: Vec<(PathBuf, u64)> = Vec::new();
+                    let mut send_failed = false;
+                    if let Some(scheduler) = self.autosave_scheduler.as_ref() {
+                        for (path, version) in &to_schedule {
+                            let command = AutosaveCommand::Schedule {
+                                path: path.clone(),
+                                version: *version,
+                                deadline,
+                            };
+                            if scheduler.schedule(command) {
+                                scheduled.push((path.clone(), *version));
+                            } else {
+                                send_failed = true;
+                                break;
+                            }
+                        }
+                    } else {
+                        send_failed = true;
+                    }
+                    for (path, version) in scheduled {
+                        self.autosave_seen.insert(path, version);
+                    }
+                    if send_failed {
+                        if let Some(mut scheduler) = self.autosave_scheduler.take() {
+                            scheduler.shutdown();
+                        }
+                        // A dead scheduler must not silently drop edits: save
+                        // the due dirty versions immediately instead.
+                        for (path, version) in to_schedule {
+                            let Some(idx) = self.docs.iter().position(|o| {
+                                o.doc.path.as_ref() == Some(&path)
+                            }) else {
+                                continue;
+                            };
+                            if self.docs[idx].doc.dirty
+                                && self.docs[idx].doc.version == version
+                            {
+                                self.save_doc(idx);
+                            }
+                        }
+                    }
                 }
                 self.focus_was_editor = self.focus == FocusArea::Editor;
             }
@@ -4569,29 +4788,75 @@ impl Workbench {
 
     pub(super) fn ensure_watcher(&mut self, cx: &mut Context<Self>) {
         let Some(root) = self.workspace.root.clone() else {
-            self.watcher = None;
-            self.watcher_root = None;
+            if self.watcher.is_some() || self.watcher_root.is_some() {
+                self.watcher = None;
+                self.watcher_root = None;
+                self.watcher_generation = self.watcher_generation.wrapping_add(1);
+            }
             return;
         };
         if self.watcher_root.as_deref() == Some(root.as_path()) {
             return;
         }
+        // Retire any watcher for the previous root and invalidate callbacks
+        // that were already queued for the UI thread.
         self.watcher = None;
-        self.watcher_generation += 1;
+        self.watcher_root = None;
+        self.watcher_generation = self.watcher_generation.wrapping_add(1);
         let generation = self.watcher_generation;
+        let root_mtime = std::fs::metadata(&root).and_then(|m| m.modified()).ok();
+        let callback_root = root.clone();
         let sender = cx.ui_sender();
         let weak = cx.weak_entity();
         let callback: WatchCallback = Arc::new(move |events| {
             let sender = sender.clone();
+            let root = callback_root.clone();
             sender.send(move |app| {
                 weak.update(app, |wb, cx| {
-                    wb.on_watch_event(generation, events, cx);
+                    wb.on_watch_event(generation, &root, events, cx);
                     cx.notify();
                 });
             });
         });
+        let ready_sender = cx.ui_sender();
+        let ready_weak = cx.weak_entity();
+        let ready_root = root.clone();
         self.watcher_root = Some(root.clone());
-        match FileWatcher::start(&root, callback) {
+        let started = FileWatcher::start_async(&root, callback, move |result| {
+            ready_sender.send(move |app| {
+                ready_weak.update(app, |wb, cx| {
+                    if wb.watcher_generation != generation
+                        || wb.watcher_root.as_deref() != Some(ready_root.as_path())
+                        || wb.workspace.root.as_deref() != Some(ready_root.as_path())
+                    {
+                        return;
+                    }
+                    match result {
+                        Ok(()) => {
+                            // Catch changes that landed between the startup
+                            // snapshot and the watcher becoming ready.
+                            let now_mtime = std::fs::metadata(&ready_root)
+                                .and_then(|m| m.modified())
+                                .ok();
+                            if root_mtime.is_some() && now_mtime != root_mtime {
+                                wb.workspace.reload();
+                                wb.refresh_git(cx);
+                                cx.notify();
+                            }
+                        }
+                        Err(e) => {
+                            wb.watcher = None;
+                            wb.push_output(format!(
+                                "File watcher failed for {}: {e}",
+                                ready_root.display()
+                            ));
+                            cx.notify();
+                        }
+                    }
+                });
+            });
+        });
+        match started {
             Ok(watcher) => self.watcher = Some(watcher),
             Err(e) => {
                 self.watcher = None;
@@ -4603,15 +4868,16 @@ impl Workbench {
     fn on_watch_event(
         &mut self,
         generation: u64,
+        root: &Path,
         events: Vec<WatchEvent>,
         cx: &mut Context<Self>,
     ) {
-        if generation != self.watcher_generation {
+        if generation != self.watcher_generation
+            || self.workspace.root.as_deref() != Some(root)
+        {
             return;
         }
-        let Some(root) = self.workspace.root.clone() else {
-            return;
-        };
+        let root = root.to_path_buf();
         if let Some(host) = &self.exthost {
             for event in &events {
                 host.file_system_event(event.kind.as_str(), &event.path);
@@ -4880,7 +5146,9 @@ impl Render for Workbench {
             self.ensure_lsp_services(cx);
         }
         self.lsp_sync_changes();
-        self.ensure_watcher(cx);
+        if hydration_done {
+            self.ensure_watcher(cx);
+        }
         self.ensure_git_status(cx);
         if hydration_done {
             self.ensure_exthost(cx);
@@ -5061,6 +5329,9 @@ impl Render for Workbench {
 
 impl Drop for Workbench {
     fn drop(&mut self) {
+        if let Some(mut scheduler) = self.autosave_scheduler.take() {
+            scheduler.shutdown();
+        }
         if self.session_dirty {
             self.save_session_now();
         }
@@ -5074,5 +5345,171 @@ impl Drop for Workbench {
                 session.kill();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn session_file(path: &str) -> SessionFile {
+        SessionFile {
+            path: Some(path.to_string()),
+            untitled: None,
+            text: None,
+            cursor_line: 0,
+            cursor_col: 0,
+            anchor_line: 0,
+            anchor_col: 0,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+        }
+    }
+
+    #[test]
+    fn restore_session_maps_active_across_missing_tabs() {
+        let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!(
+            "bucode-wb-restore-{}-{id}",
+            std::process::id()
+        ));
+        let root = base.join("ws");
+        let cfg = base.join("cfg");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(root.join("a.txt"), "A").unwrap();
+        std::fs::write(root.join("c.txt"), "C").unwrap();
+
+        let mut wb = Workbench::new_with_config(None, Some(cfg));
+        wb.workspace.open(root).unwrap();
+
+        // The missing middle tab must not shift the active tab onto a.txt.
+        let state = SessionState {
+            files: vec![
+                session_file("a.txt"),
+                session_file("missing.txt"),
+                session_file("c.txt"),
+            ],
+            active: Some(2),
+            ..Default::default()
+        };
+        wb.restore_session(Some(&state));
+        assert_eq!(wb.docs.len(), 2);
+        assert_eq!(wb.active, Some(1));
+        assert_eq!(wb.docs[1].doc.text(), "C");
+        assert!(
+            wb.docs[0].restore_token.is_some(),
+            "inactive restored tab should be deferred"
+        );
+
+        // If the active file itself vanished, activate the next surviving tab.
+        let state = SessionState {
+            files: vec![
+                session_file("a.txt"),
+                session_file("gone.txt"),
+                session_file("c.txt"),
+            ],
+            active: Some(1),
+            ..Default::default()
+        };
+        wb.restore_session(Some(&state));
+        assert_eq!(wb.docs.len(), 2);
+        assert_eq!(wb.active, Some(1));
+        assert_eq!(wb.docs[1].doc.text(), "C");
+
+        drop(wb);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn deferred_session_hydration_restores_inactive_tab_and_services() {
+        let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!(
+            "bucode-wb-hydrate-{}-{id}",
+            std::process::id()
+        ));
+        let root = base.join("ws");
+        let cfg = base.join("cfg");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(root.join("inactive.txt"), "alpha\nbeta").unwrap();
+        std::fs::write(root.join("active.txt"), "active").unwrap();
+
+        let mut inactive = session_file("inactive.txt");
+        inactive.anchor_line = 0;
+        inactive.anchor_col = 1;
+        inactive.cursor_line = 1;
+        inactive.cursor_col = 2;
+        inactive.scroll_y = 42.0;
+        let state = SessionState {
+            files: vec![inactive, session_file("active.txt")],
+            active: Some(1),
+            ..Default::default()
+        };
+        let canonical_root = root.canonicalize().unwrap();
+        let path = session_path(&cfg, Some(&canonical_root));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, encode_session(&state).unwrap()).unwrap();
+
+        Application::headless().run(|cx| {
+            let opts = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: point(px(0.0), px(0.0)),
+                    size: size(px(800.0), px(600.0)),
+                })),
+                ..Default::default()
+            };
+            let h = cx
+                .open_window(opts, |_, cx| {
+                    cx.new(|_| Workbench::new_with_config(Some(&root), Some(cfg.clone())))
+                })
+                .unwrap();
+            let w = h.id;
+            {
+                let wb = h.root().read(cx);
+                assert_eq!(wb.docs.len(), 2);
+                assert_eq!(wb.active, Some(1));
+                assert!(wb.docs[0].restore_token.is_some());
+                assert_eq!(wb.deferred_docs.len(), 1);
+                assert!(!wb.first_paint_done);
+                assert!(wb.watcher.is_none());
+                assert!(wb.exthost.is_none());
+            }
+            let start = std::time::Instant::now();
+            loop {
+                cx.run_pending();
+                cx.draw(w);
+                if h.root().read(cx).deferred_docs.is_empty() {
+                    break;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(5),
+                    "deferred hydration timed out"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // Next frame observes hydration completion and starts gated
+            // services such as the file watcher.
+            cx.draw(w);
+            {
+                let wb = h.root().read(cx);
+                assert_eq!(wb.docs.len(), 2);
+                assert!(wb.docs[0].restore_token.is_none());
+                assert_eq!(wb.docs[0].doc.text(), "alpha\nbeta");
+                assert_eq!(wb.docs[0].doc.cursor(), Position::new(1, 2));
+                assert_eq!(wb.docs[0].doc.selection.anchor, Position::new(0, 1));
+                assert_eq!(wb.docs[0].scroll_y, 42.0);
+                assert!(wb.first_paint_done);
+                assert!(wb.watcher.is_some());
+                assert!(wb.exthost.is_none());
+                assert!(wb.lsp_clients.is_empty());
+            }
+        });
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
