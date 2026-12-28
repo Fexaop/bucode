@@ -11,13 +11,18 @@ const MAX_CHAT_MESSAGES: usize = 200;
 const MAX_CHAT_PARTS: usize = 256;
 const MAX_CHAT_FOLLOWUPS: usize = 16;
 const MAX_CHAT_PART_TEXT_BYTES: usize = 256 * 1024;
+const MAX_CHAT_FIELD_BYTES: usize = 4 * 1024;
+const MAX_CHAT_ARGS: usize = 64;
+const MAX_CHAT_ARGS_BYTES: usize = 16 * 1024;
+const MAX_CHAT_INPUT_BYTES: usize = 64 * 1024;
+const MAX_CHAT_ERROR_BYTES: usize = 4 * 1024;
 
-fn bound_chat_text(text: &str) -> String {
-    if text.len() <= MAX_CHAT_PART_TEXT_BYTES {
+fn bound_chat_bytes(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
         return text.to_string();
     }
     const MARKER: &str = "… [truncated]";
-    let mut end = MAX_CHAT_PART_TEXT_BYTES.saturating_sub(MARKER.len());
+    let mut end = max_bytes.saturating_sub(MARKER.len());
     while end > 0 && !text.is_char_boundary(end) {
         end -= 1;
     }
@@ -25,6 +30,48 @@ fn bound_chat_text(text: &str) -> String {
     out.push_str(&text[..end]);
     out.push_str(MARKER);
     out
+}
+
+fn bound_chat_text(text: &str) -> String {
+    bound_chat_bytes(text, MAX_CHAT_PART_TEXT_BYTES)
+}
+
+fn bound_chat_field(text: &str) -> String {
+    bound_chat_bytes(text, MAX_CHAT_FIELD_BYTES)
+}
+
+fn bound_chat_field_opt(text: Option<String>) -> Option<String> {
+    text.map(|value| bound_chat_field(&value))
+}
+
+fn bound_chat_args(args: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
+    let mut kept = Vec::new();
+    let mut bytes = 0usize;
+    for arg in args.into_iter().take(MAX_CHAT_ARGS) {
+        let len = serde_json::to_string(&arg)
+            .map(|text| text.len())
+            .unwrap_or(usize::MAX);
+        if bytes.saturating_add(len) > MAX_CHAT_ARGS_BYTES {
+            break;
+        }
+        bytes = bytes.saturating_add(len);
+        kept.push(arg);
+    }
+    kept
+}
+
+fn push_bounded_chat_input(input: &mut String, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    if input.len() >= MAX_CHAT_INPUT_BYTES {
+        return;
+    }
+    let mut room = (MAX_CHAT_INPUT_BYTES - input.len()).min(text.len());
+    while room > 0 && !text.is_char_boundary(room) {
+        room -= 1;
+    }
+    input.push_str(&text[..room]);
 }
 
 fn append_bounded_chat_text(target: &mut String, text: &str) {
@@ -79,12 +126,12 @@ pub struct ChatPart {
 impl From<ExtChatPart> for ChatPart {
     fn from(part: ExtChatPart) -> Self {
         ChatPart {
-            kind: part.kind,
+            kind: bound_chat_field(&part.kind),
             text: bound_chat_text(&part.text),
-            uri: part.uri,
-            language: part.language,
-            command: part.command,
-            args: part.args.into_iter().take(64).collect(),
+            uri: bound_chat_field_opt(part.uri),
+            language: bound_chat_field_opt(part.language),
+            command: bound_chat_field_opt(part.command),
+            args: bound_chat_args(part.args),
         }
     }
 }
@@ -100,10 +147,10 @@ pub struct ChatFollowup {
 impl From<ExtChatFollowup> for ChatFollowup {
     fn from(item: ExtChatFollowup) -> Self {
         ChatFollowup {
-            prompt: item.prompt,
-            title: item.title,
-            participant: item.participant,
-            command: item.command,
+            prompt: bound_chat_text(&item.prompt),
+            title: bound_chat_field(&item.title),
+            participant: bound_chat_field_opt(item.participant),
+            command: bound_chat_field_opt(item.command),
         }
     }
 }
@@ -125,10 +172,10 @@ impl ChatMessage {
         ChatMessage {
             role: ChatRole::User,
             participant: None,
-            command,
+            command: bound_chat_field_opt(command),
             parts: vec![ChatPart {
                 kind: "markdown".to_string(),
-                text: prompt.to_string(),
+                text: bound_chat_text(prompt),
                 ..Default::default()
             }],
             pending: false,
@@ -141,8 +188,8 @@ impl ChatMessage {
     fn assistant(participant: String, command: Option<String>, request_id: i64) -> ChatMessage {
         ChatMessage {
             role: ChatRole::Assistant,
-            participant: Some(participant),
-            command,
+            participant: Some(bound_chat_field(&participant)),
+            command: bound_chat_field_opt(command),
             parts: Vec::new(),
             pending: true,
             request_id: Some(request_id),
@@ -457,7 +504,8 @@ impl Workbench {
                 }
                 msg.followups.clear();
             } else if !ok {
-                msg.error = Some(error.unwrap_or_else(|| "Chat request failed".to_string()));
+                let error = error.unwrap_or_else(|| "Chat request failed".to_string());
+                msg.error = Some(bound_chat_bytes(&error, MAX_CHAT_ERROR_BYTES));
                 msg.followups.clear();
             }
         }
@@ -483,7 +531,7 @@ impl Workbench {
             }
             "Return" | "KP_Enter" => {
                 if mods.shift {
-                    self.chat_input.push('\n');
+                    push_bounded_chat_input(&mut self.chat_input, "\n");
                 } else {
                     self.submit_chat_input(cx);
                 }
@@ -500,14 +548,14 @@ impl Workbench {
             }
             "space" => {
                 if !mods.control && !mods.alt {
-                    self.chat_input.push(' ');
+                    push_bounded_chat_input(&mut self.chat_input, " ");
                 }
             }
             _ => {
                 if !mods.control && !mods.alt {
                     if let Some(ch) = e.keystroke.key_char.as_deref() {
                         if !ch.is_empty() && ch.chars().all(|c| !c.is_control()) {
-                            self.chat_input.push_str(ch);
+                            push_bounded_chat_input(&mut self.chat_input, ch);
                         }
                     }
                 }
@@ -859,6 +907,53 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn chat_bounds_untrusted_parts_followups_and_input() {
+        let huge = "x".repeat(MAX_CHAT_PART_TEXT_BYTES * 2);
+        let huge_field = "f".repeat(MAX_CHAT_FIELD_BYTES * 2);
+        let huge_arg = "a".repeat(MAX_CHAT_ARGS_BYTES * 2);
+        let part = ChatPart::from(ExtChatPart {
+            kind: huge_field.clone(),
+            text: huge.clone(),
+            uri: Some(huge_field.clone()),
+            language: Some(huge_field.clone()),
+            command: Some(huge_field.clone()),
+            args: vec![serde_json::json!(huge_arg), serde_json::json!(1)],
+        });
+        assert!(part.kind.len() <= MAX_CHAT_FIELD_BYTES);
+        assert!(part.text.len() <= MAX_CHAT_PART_TEXT_BYTES);
+        assert!(part.uri.as_ref().unwrap().len() <= MAX_CHAT_FIELD_BYTES);
+        assert!(part.language.as_ref().unwrap().len() <= MAX_CHAT_FIELD_BYTES);
+        assert!(part.command.as_ref().unwrap().len() <= MAX_CHAT_FIELD_BYTES);
+        assert!(part.args.is_empty());
+
+        let followup = ChatFollowup::from(ExtChatFollowup {
+            prompt: huge.clone(),
+            title: huge_field.clone(),
+            participant: Some(huge_field.clone()),
+            command: Some(huge_field.clone()),
+        });
+        assert!(followup.prompt.len() <= MAX_CHAT_PART_TEXT_BYTES);
+        assert!(followup.title.len() <= MAX_CHAT_FIELD_BYTES);
+        assert!(followup.participant.as_ref().unwrap().len() <= MAX_CHAT_FIELD_BYTES);
+        assert!(followup.command.as_ref().unwrap().len() <= MAX_CHAT_FIELD_BYTES);
+
+        let user = ChatMessage::user(&huge, Some(huge_field.clone()));
+        assert!(user.parts[0].text.len() <= MAX_CHAT_PART_TEXT_BYTES);
+        assert!(user.command.as_ref().unwrap().len() <= MAX_CHAT_FIELD_BYTES);
+        let assistant = ChatMessage::assistant(huge_field.clone(), None, 1);
+        assert!(assistant.participant.as_ref().unwrap().len() <= MAX_CHAT_FIELD_BYTES);
+
+        let mut input = String::new();
+        push_bounded_chat_input(&mut input, &huge);
+        assert_eq!(input.len(), MAX_CHAT_INPUT_BYTES);
+        // A multi-byte boundary is never split.
+        let mut input = "a".repeat(MAX_CHAT_INPUT_BYTES - 1);
+        push_bounded_chat_input(&mut input, "é");
+        assert_eq!(input.len(), MAX_CHAT_INPUT_BYTES - 1);
+        assert!("a".repeat(MAX_CHAT_INPUT_BYTES - 1) == input);
     }
 
     #[test]
