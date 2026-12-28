@@ -186,6 +186,8 @@ impl Workbench {
                 self.docs[idx].fold_ranges.clear();
                 self.docs[idx].folds.clear();
                 self.docs[idx].fold_ranges_version = None;
+                self.docs[idx].provider_fold_ranges.clear();
+                self.docs[idx].provider_fold_ranges_version = None;
                 self.lsp_did_open(idx);
             } else {
                 // Same language id, but an extension may have contributed a
@@ -2926,6 +2928,7 @@ impl Workbench {
         };
         let valid_doc = self.docs.get(idx).is_some_and(|open| {
             open.doc.version == state.version
+                && open.doc.cursor() == state.pos
                 && open
                     .doc
                     .path
@@ -3244,6 +3247,58 @@ impl Workbench {
         pending: ExtLanguagePending,
     ) -> bool {
         self.request_ext_language_in_range(kind, path, pos, None, pending)
+    }
+
+    /// Like `request_ext_language`, but forwards a provider-specific JSON
+    /// context (e.g. signature help trigger kind/character) to the host.
+    pub(super) fn request_ext_language_with_context(
+        &mut self,
+        kind: &str,
+        path: &Path,
+        pos: Option<Position>,
+        context: Value,
+        pending: ExtLanguagePending,
+    ) -> bool {
+        if !self.exthost_ready {
+            return false;
+        }
+        let Some(host) = self.exthost.clone() else {
+            return false;
+        };
+        let key = Self::diag_key(path);
+        let Some(open) = self.docs.iter().find(|o| {
+            o.doc
+                .path
+                .as_ref()
+                .is_some_and(|p| Self::diag_key(p) == key)
+        }) else {
+            return false;
+        };
+        let language_id = open.doc.language.lsp_id().unwrap_or("plaintext");
+        let (line, character) = match pos {
+            Some(p) => {
+                let text = open.doc.line(p.line).into_owned();
+                (p.line as u32, utf16_col(&text, p.col))
+            }
+            None => (0, 0),
+        };
+        self.ext_request_counter += 1;
+        let request_id = self.ext_request_counter;
+        if host.request_language(
+            request_id,
+            kind,
+            key.clone(),
+            language_id,
+            line,
+            character,
+            None,
+            context,
+        ) {
+            self.ext_language_pending.insert(request_id, pending);
+            true
+        } else {
+            false
+        }
     }
 
     pub(super) fn request_ext_language_in_range(

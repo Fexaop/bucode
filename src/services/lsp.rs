@@ -21,7 +21,7 @@ use std::thread;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::model::document::Position;
+use crate::model::document::{Position, char_col_from_utf16};
 
 pub type LspCallback = Arc<dyn Fn(LspEvent) + Send + Sync>;
 
@@ -54,6 +54,37 @@ pub enum LspRequestTag {
     CodeAction {
         path: PathBuf,
         pos: LspPosition,
+    },
+    DocumentHighlight {
+        path: PathBuf,
+        version: u64,
+        pos: Position,
+    },
+    DocumentLink {
+        path: PathBuf,
+        version: u64,
+    },
+    OnTypeFormatting {
+        path: PathBuf,
+        pos: LspPosition,
+        version: u64,
+    },
+    SelectionRange {
+        path: PathBuf,
+        pos: LspPosition,
+        version: u64,
+    },
+    WorkspaceSymbol {
+        query: String,
+    },
+    DocumentColor {
+        path: PathBuf,
+        version: u64,
+    },
+    ColorPresentation {
+        path: PathBuf,
+        range: LspRange,
+        version: u64,
     },
     ExecuteCommand {
         command: String,
@@ -184,6 +215,8 @@ pub struct LspLocation {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignatureParameter {
     pub label: String,
+    /// Character range of the label inside the signature label, when known.
+    pub label_range: Option<(usize, usize)>,
     pub documentation: String,
 }
 
@@ -589,14 +622,17 @@ pub fn parse_signature_help(result: &Value) -> Option<SignatureHelpData> {
         if let Some(list) = item.get("parameters").and_then(Value::as_array) {
             for param in list {
                 let raw_label = param.get("label").unwrap_or(&Value::Null);
-                let label_text = match raw_label {
-                    Value::String(text) => text.clone(),
+                let (label_text, label_range) = match raw_label {
+                    Value::String(text) => (text.clone(), None),
                     Value::Array(pair) if pair.len() >= 2 => {
                         let start = pair[0].as_u64().unwrap_or(0);
                         let end = pair[1].as_u64().unwrap_or(0);
-                        utf16_slice(&label, start, end)
+                        let sc = char_col_from_utf16(&label, start as u32);
+                        let ec = char_col_from_utf16(&label, end as u32);
+                        let text: String = label.chars().skip(sc).take(ec.saturating_sub(sc)).collect();
+                        (text, Some((sc, ec)))
                     }
-                    _ => raw_label.as_str().unwrap_or("").to_string(),
+                    _ => (raw_label.as_str().unwrap_or("").to_string(), None),
                 };
                 let documentation = param
                     .get("documentation")
@@ -604,6 +640,7 @@ pub fn parse_signature_help(result: &Value) -> Option<SignatureHelpData> {
                     .unwrap_or_default();
                 parameters.push(SignatureParameter {
                     label: label_text,
+                    label_range,
                     documentation,
                 });
             }
@@ -770,6 +807,187 @@ pub fn parse_text_edits(result: &Value) -> Vec<TextEdit> {
     items
         .iter()
         .filter_map(|v| serde_json::from_value::<TextEdit>(v.clone()).ok())
+        .collect()
+}
+
+// --------------------------------------------------------------------------
+// Extended language feature results (document/workspace providers)
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DocumentHighlight {
+    pub range: LspRange,
+    /// 1 = text, 2 = read, 3 = write (LSP numbering).
+    pub kind: u32,
+}
+
+pub fn parse_document_highlights(result: &Value) -> Vec<DocumentHighlight> {
+    let Some(items) = result.as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let range = serde_json::from_value::<LspRange>(item.get("range")?.clone()).ok()?;
+            let kind = item.get("kind").and_then(|v| v.as_u64()).unwrap_or(1).max(1) as u32;
+            Some(DocumentHighlight { range, kind })
+        })
+        .collect()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DocumentLink {
+    pub range: LspRange,
+    /// Raw target URI (file:// or external).
+    pub target: Option<String>,
+    /// Resolved filesystem path for `file://` targets.
+    pub path: Option<PathBuf>,
+    pub tooltip: String,
+}
+
+pub fn parse_document_links(result: &Value) -> Vec<DocumentLink> {
+    let Some(items) = result.as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let range = serde_json::from_value::<LspRange>(item.get("range")?.clone()).ok()?;
+            let target = item
+                .get("target")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let path = target.as_deref().and_then(path_from_uri);
+            let tooltip = item
+                .get("tooltip")
+                .map(documentation_text)
+                .unwrap_or_default();
+            Some(DocumentLink {
+                range,
+                target,
+                path,
+                tooltip,
+            })
+        })
+        .collect()
+}
+
+/// Parse `textDocument/selectionRange` results into per-position chains,
+/// innermost range first, outermost range last.
+pub fn parse_selection_ranges(result: &Value) -> Vec<Vec<LspRange>> {
+    fn collect(node: &Value, chain: &mut Vec<LspRange>) {
+        let Some(range_val) = node.get("range") else {
+            return;
+        };
+        let Ok(range) = serde_json::from_value::<LspRange>(range_val.clone()) else {
+            return;
+        };
+        chain.push(range);
+        if let Some(parent) = node.get("parent") {
+            collect(parent, chain);
+        }
+    }
+    let Some(items) = result.as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .map(|item| {
+            let mut chain = Vec::new();
+            collect(item, &mut chain);
+            chain
+        })
+        .filter(|chain| !chain.is_empty())
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ColorValue {
+    pub red: f32,
+    pub green: f32,
+    pub blue: f32,
+    pub alpha: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColorInformation {
+    pub range: LspRange,
+    pub color: ColorValue,
+}
+
+pub fn parse_color_informations(result: &Value) -> Vec<ColorInformation> {
+    let Some(items) = result.as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let range = serde_json::from_value::<LspRange>(item.get("range")?.clone()).ok()?;
+            let color = item.get("color")?.as_object()?;
+            let channel = |key: &str, default: f32| {
+                color
+                    .get(key)
+                    .and_then(|v| v.as_f64())
+                    .map(|v| v as f32)
+                    .unwrap_or(default)
+            };
+            Some(ColorInformation {
+                range,
+                color: ColorValue {
+                    red: channel("red", 0.0),
+                    green: channel("green", 0.0),
+                    blue: channel("blue", 0.0),
+                    alpha: channel("alpha", 1.0),
+                },
+            })
+        })
+        .collect()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ColorPresentation {
+    pub label: String,
+    pub text_edit: Option<TextEdit>,
+    pub additional_text_edits: Vec<TextEdit>,
+}
+
+pub fn parse_color_presentations(result: &Value) -> Vec<ColorPresentation> {
+    let Some(items) = result.as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            if !item.is_object() {
+                return None;
+            }
+            let label = item
+                .get("label")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let text_edit = item
+                .get("textEdit")
+                .and_then(|v| serde_json::from_value::<TextEdit>(v.clone()).ok());
+            let additional_text_edits = item
+                .get("additionalTextEdits")
+                .and_then(|v| v.as_array())
+                .map(|edits| {
+                    edits
+                        .iter()
+                        .filter_map(|v| serde_json::from_value::<TextEdit>(v.clone()).ok())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            if label.is_empty() && text_edit.is_none() && additional_text_edits.is_empty() {
+                return None;
+            }
+            Some(ColorPresentation {
+                label,
+                text_edit,
+                additional_text_edits,
+            })
+        })
         .collect()
 }
 

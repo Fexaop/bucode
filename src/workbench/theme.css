@@ -1043,6 +1043,22 @@ html, body {
   border: 1px solid var(--find-current-border);
 }
 
+.doc-highlight {
+  position: absolute;
+  background: rgba(255, 215, 0, 0.16);
+  border-radius: 2px;
+}
+
+.doc-highlight-write {
+  background: rgba(255, 215, 0, 0.28);
+}
+
+.doc-link {
+  position: absolute;
+  background: var(--info);
+  opacity: 0.85;
+}
+
 .code {
   font-family: 'JetBrains Mono', monospace;
   font-size: 13px;
@@ -1131,6 +1147,16 @@ html, body {
 .fold-ellipsis {
   opacity: 0.45;
   padding-left: 4px;
+}
+
+.color-swatch {
+  position: absolute;
+  box-sizing: border-box;
+  border: 1px solid var(--popup-border);
+  border-radius: 2px;
+  cursor: pointer;
+  /* Above editor decorations; below the find widget and popups. */
+  z-index: 9;
 }
 
 .probe {
@@ -2002,6 +2028,13 @@ html, body {
 
 .signature-doc-line {
   line-height: 16px;
+}
+
+.signature-count {
+  margin-top: 2px;
+  font-size: 10px;
+  color: var(--fg-dim);
+  text-align: right;
 }
 
 .inlay-hint {

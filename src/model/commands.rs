@@ -254,6 +254,18 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Ctrl+A"),
     },
     Command {
+        id: "editor.expand_selection_range",
+        title: "Expand Selection",
+        group: CommandGroup::Selection,
+        keybinding: Some("Shift+Alt+Right"),
+    },
+    Command {
+        id: "editor.shrink_selection_range",
+        title: "Shrink Selection",
+        group: CommandGroup::Selection,
+        keybinding: Some("Shift+Alt+Left"),
+    },
+    Command {
         id: "view.command_palette",
         title: "Show All Commands",
         group: CommandGroup::View,
@@ -306,6 +318,12 @@ pub const COMMANDS: &[Command] = &[
         title: "Go to Symbol in Editor...",
         group: CommandGroup::Go,
         keybinding: Some("Ctrl+Shift+O"),
+    },
+    Command {
+        id: "go.workspace_symbol",
+        title: "Go to Symbol in Workspace...",
+        group: CommandGroup::Go,
+        keybinding: Some("Ctrl+T"),
     },
     Command {
         id: "go.to_line",

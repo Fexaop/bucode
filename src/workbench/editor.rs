@@ -613,6 +613,9 @@ impl Workbench {
         if self.completion.is_some() && self.completion_key(e, cx) {
             return;
         }
+        if self.signature_help.is_some() && self.signature_help_key(e, cx) {
+            return;
+        }
         if self.focus == FocusArea::Editor && self.inline_completion.is_some() {
             let mods = &e.keystroke.modifiers;
             let plain = !mods.control && !mods.alt && !mods.shift;
@@ -747,6 +750,8 @@ impl Workbench {
         if let Some(open) = self.active_doc_mut() {
             open.doc.move_cursor(motion, extend);
         }
+        self.signature_help = None;
+        self.signature_help_pending = false;
         self.ensure_cursor_visible();
     }
 
@@ -921,6 +926,8 @@ impl Workbench {
         let alt = mods.alt;
 
         if !ctrl && !alt && !shift && self.multi_move_key(key) {
+            self.signature_help = None;
+            self.signature_help_pending = false;
             self.ensure_cursor_visible();
             cx.notify();
             return;
@@ -1006,6 +1013,8 @@ impl Workbench {
                 self.editor_motion(Motion::PageDown(n), shift);
             }
             "Return" | "KP_Enter" => {
+                self.signature_help = None;
+                self.signature_help_pending = false;
                 if self
                     .active_doc()
                     .map(|o| !o.extra_cursors.is_empty())
@@ -1030,6 +1039,8 @@ impl Workbench {
                 self.ensure_cursor_visible();
             }
             "Tab" => {
+                self.signature_help = None;
+                self.signature_help_pending = false;
                 if let Some(open) = self.active_doc_mut() {
                     if shift {
                         open.doc.outdent();
@@ -1040,6 +1051,8 @@ impl Workbench {
                 self.ensure_cursor_visible();
             }
             "ISO_Left_Tab" | "BackTab" => {
+                self.signature_help = None;
+                self.signature_help_pending = false;
                 if let Some(open) = self.active_doc_mut() {
                     open.doc.outdent();
                 }
@@ -1054,15 +1067,28 @@ impl Workbench {
                 }
             }
             "space" => {
+                self.signature_help = None;
+                self.signature_help_pending = false;
                 self.multi_insert_text(" ");
+                self.lsp_trigger_on_type_formatting(' ');
                 self.ensure_cursor_visible();
             }
             _ => {
                 let mut typed: Option<String> = None;
                 if let Some(ch) = e.keystroke.key_char.as_deref() {
                     if !ch.is_empty() && ch.chars().all(|c| !c.is_control()) {
+                        let mut chars = ch.chars();
+                        let single = match (chars.next(), chars.next()) {
+                            (Some(c), None) => Some(c),
+                            _ => None,
+                        };
                         let ch = ch.to_string();
+                        self.signature_help = None;
+                        self.signature_help_pending = false;
                         self.multi_insert_text(&ch);
+                        if let Some(c) = single {
+                            self.lsp_trigger_on_type_formatting(c);
+                        }
                         self.ensure_cursor_visible();
                         typed = Some(ch);
                     }
@@ -2224,6 +2250,9 @@ impl Workbench {
         // The wrap layout is moved out for the frame so the document can be
         // borrowed mutably for syntax highlighting while row data is read.
         let wrap = self.docs[idx].wrap.take();
+        let doc_highlights = std::mem::take(&mut self.docs[idx].doc_highlights);
+        let doc_links = std::mem::take(&mut self.docs[idx].doc_links);
+        let color_infos = std::mem::take(&mut self.docs[idx].color_infos);
         let row_count = wrap.as_ref().map(|w| w.row_count()).unwrap_or(line_count);
         let first_row =
             ((scroll_y / LINE_H).floor().max(0.0) as usize).min(row_count.saturating_sub(1));
@@ -2492,6 +2521,127 @@ impl Workbench {
                             .h(px(LINE_H)),
                     );
                 }
+            }
+        }
+        // Provider document highlights (background fills under the text) and
+        // document-link underlines. Wrapped rows intersect the range the same
+        // way selection and find rects do.
+        let mut highlight_seen: HashMap<usize, usize> = HashMap::new();
+        let mut link_seen: HashMap<usize, usize> = HashMap::new();
+        for rv in &rows {
+            let y = rv.row as f32 * LINE_H - scroll_y;
+            let hints = inlay_by_line
+                .get(&rv.line)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let lenses = code_lens_by_line
+                .get(&rv.line)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            for (hi, hl) in doc_highlights.iter().enumerate() {
+                let sl = hl.range.start.line as usize;
+                let el = hl.range.end.line as usize;
+                if rv.line < sl || rv.line > el {
+                    continue;
+                }
+                let sc_raw = if rv.line == sl {
+                    char_col_from_utf16(&rv.text, hl.range.start.character)
+                } else {
+                    0
+                };
+                let ec_raw = if rv.line == el {
+                    char_col_from_utf16(&rv.text, hl.range.end.character)
+                } else {
+                    rv.line_len
+                };
+                if ec_raw <= rv.start_col || sc_raw >= rv.end_col {
+                    continue;
+                }
+                let sc = sc_raw.max(rv.start_col);
+                let ec = ec_raw.min(rv.end_col);
+                if ec <= sc {
+                    continue;
+                }
+                let d0 = segment_disp(rv, sc)
+                    + inlay_shift_before(hints, rv.start_col, sc)
+                    + code_lens_shift(lenses, rv);
+                let d1 = segment_disp(rv, ec)
+                    + inlay_shift_before(hints, rv.start_col, ec)
+                    + code_lens_shift(lenses, rv);
+                let d1 = d1.max(d0 + 1);
+                let x = gutter_w + TEXT_PAD + d0 as f32 * char_w - scroll_x;
+                let w = (d1 - d0) as f32 * char_w;
+                let seen = highlight_seen.entry(hi).or_insert(0);
+                let id = if *seen == 0 {
+                    format!("doc-highlight-{hi}")
+                } else {
+                    format!("doc-highlight-{hi}-{}", rv.row)
+                };
+                *seen += 1;
+                let class = if hl.kind == 3 {
+                    "doc-highlight doc-highlight-write"
+                } else {
+                    "doc-highlight"
+                };
+                rects.push(
+                    div()
+                        .id(id)
+                        .class(class)
+                        .left(px(x))
+                        .top(px(y))
+                        .w(px(w))
+                        .h(px(LINE_H)),
+                );
+            }
+            for (li, link) in doc_links.iter().enumerate() {
+                let sl = link.range.start.line as usize;
+                let el = link.range.end.line as usize;
+                if rv.line < sl || rv.line > el {
+                    continue;
+                }
+                let sc_raw = if rv.line == sl {
+                    char_col_from_utf16(&rv.text, link.range.start.character)
+                } else {
+                    0
+                };
+                let ec_raw = if rv.line == el {
+                    char_col_from_utf16(&rv.text, link.range.end.character)
+                } else {
+                    rv.line_len
+                };
+                if ec_raw <= rv.start_col || sc_raw >= rv.end_col {
+                    continue;
+                }
+                let sc = sc_raw.max(rv.start_col);
+                let ec = ec_raw.min(rv.end_col);
+                if ec <= sc {
+                    continue;
+                }
+                let d0 = segment_disp(rv, sc)
+                    + inlay_shift_before(hints, rv.start_col, sc)
+                    + code_lens_shift(lenses, rv);
+                let d1 = segment_disp(rv, ec)
+                    + inlay_shift_before(hints, rv.start_col, ec)
+                    + code_lens_shift(lenses, rv);
+                let d1 = d1.max(d0 + 1);
+                let x = gutter_w + TEXT_PAD + d0 as f32 * char_w - scroll_x;
+                let w = (d1 - d0) as f32 * char_w;
+                let seen = link_seen.entry(li).or_insert(0);
+                let id = if *seen == 0 {
+                    format!("doc-link-{li}")
+                } else {
+                    format!("doc-link-{li}-{}", rv.row)
+                };
+                *seen += 1;
+                rects.push(
+                    div()
+                        .id(id)
+                        .class("doc-link")
+                        .left(px(x))
+                        .top(px(y + LINE_H - 2.0))
+                        .w(px(w))
+                        .h(px(2.0)),
+                );
             }
         }
         let diag_list = self
@@ -2912,6 +3062,52 @@ impl Workbench {
         layers.extend(line_els);
         layers.extend(lens_els);
 
+        // Provider-reported color decorators: clickable swatches at the start
+        // of each color range on visible rows.
+        let swatch_size = (LINE_H - 5.0).min(12.0);
+        for (ci, info) in color_infos.iter().enumerate() {
+            let line = info.range.start.line as usize;
+            let Some(rv) = rows.iter().find(|rv| {
+                if rv.line != line {
+                    return false;
+                }
+                let col =
+                    char_col_from_utf16(&rv.text, info.range.start.character).min(rv.line_len);
+                (col >= rv.start_col && col < rv.end_col)
+                    || (col == rv.end_col && rv.end_col == rv.line_len)
+            }) else {
+                continue;
+            };
+            let col = char_col_from_utf16(&rv.text, info.range.start.character).min(rv.line_len);
+            let dcol = segment_disp(rv, col);
+            let x = gutter_w + TEXT_PAD + dcol as f32 * char_w - scroll_x;
+            let y = rv.row as f32 * LINE_H - scroll_y;
+            let c = info.color;
+            layers.push(
+                div()
+                    .id(format!("color-swatch-{ci}"))
+                    .class("color-swatch")
+                    .left(px(x))
+                    .top(px(y + (LINE_H - swatch_size) / 2.0))
+                    .w(px(swatch_size))
+                    .h(px(swatch_size))
+                    .bg(Rgba {
+                        r: c.red.clamp(0.0, 1.0),
+                        g: c.green.clamp(0.0, 1.0),
+                        b: c.blue.clamp(0.0, 1.0),
+                        a: c.alpha.clamp(0.0, 1.0),
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.lsp_request_color_presentation(idx, ci);
+                            cx.notify();
+                        }),
+                    ),
+            );
+        }
+
         // inline breakpoints (column-specific)
         for bp in &debug_breakpoints {
             let Some(column) = bp.column else {
@@ -3138,6 +3334,12 @@ impl Workbench {
                     this.signature_help = None;
                     this.signature_help_pending = false;
                     if let Some(pos) = this.position_from_point(e.position.x.0, e.position.y.0) {
+                        if e.modifiers.control && this.open_document_link_at(pos) {
+                            this.dragging = false;
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
                         if e.modifiers.alt {
                             this.add_extra_cursor_at(pos);
                             this.dragging = false;
@@ -3226,6 +3428,9 @@ impl Workbench {
         }
         // Put the wrap layout back after the frame's layer building.
         self.docs[idx].wrap = wrap;
+        self.docs[idx].doc_highlights = doc_highlights;
+        self.docs[idx].doc_links = doc_links;
+        self.docs[idx].color_infos = color_infos;
         if self.settings.minimap {
             let minimap = self.render_minimap(idx, group, cx);
             viewport = viewport.child(minimap);

@@ -220,6 +220,15 @@ pub struct OpenDoc {
     /// Code lenses returned by an extension provider, cached by document version.
     pub code_lenses: Option<(u64, Vec<CodeLensSpan>)>,
     code_lenses_requested_version: Option<u64>,
+    /// Provider-computed document highlights for the active cursor position.
+    pub doc_highlights: Vec<crate::services::lsp::DocumentHighlight>,
+    /// Provider-computed document links (clickable ranges).
+    pub doc_links: Vec<crate::services::lsp::DocumentLink>,
+    /// Provider-computed color decorators for this document.
+    pub color_infos: Vec<crate::services::lsp::ColorInformation>,
+    /// Extra provider fold ranges merged with built-in folds.
+    pub provider_fold_ranges: Vec<(usize, usize)>,
+    pub provider_fold_ranges_version: Option<u64>,
     /// Starts of range-folded logical lines.
     pub folds: HashSet<usize>,
     /// Additional cursor positions for multi-cursor editing (the document's
@@ -245,6 +254,26 @@ fn fold_edit_preserves_ranges(lang: Language, changes: &[DocumentChange]) -> boo
             && !has_fold_syntax(&change.removed)
             && !has_fold_syntax(&change.inserted)
     })
+}
+
+/// Sort, dedupe and merge fold ranges so each start line maps to the widest
+/// hidden end line (binary search by start relies on unique starts).
+pub(super) fn merge_fold_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        if end <= start {
+            continue;
+        }
+        if let Some(last) = merged.last_mut() {
+            if last.0 == start {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    merged
 }
 
 fn has_fold_syntax(text: &str) -> bool {
@@ -1137,8 +1166,36 @@ pub struct HoverState {
 #[derive(Clone, Debug)]
 pub struct SignatureHelpState {
     pub data: SignatureHelpData,
+    pub help: SignatureHelpData,
     pub pos: Position,
     pub path: PathBuf,
+    pub selected_signature: usize,
+    pub active_parameter: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectionDirection {
+    Expand,
+    Shrink,
+}
+
+#[derive(Clone, Debug)]
+pub struct SelectionPendingState {
+    pub path_key: PathBuf,
+    pub version: u64,
+    pub pos: crate::services::lsp::LspPosition,
+    pub direction: SelectionDirection,
+    pub base: (Position, Position),
+    pub cursor: Position,
+}
+
+#[derive(Clone, Debug)]
+pub struct SelectionChainState {
+    pub path_key: PathBuf,
+    pub version: u64,
+    pub chain: Vec<crate::services::lsp::LspRange>,
+    pub index: usize,
+    pub cursor: Position,
 }
 
 #[derive(Debug, Default)]
@@ -1236,8 +1293,16 @@ pub struct Workbench {
     pub hover: Option<HoverState>,
     pub signature_help: Option<SignatureHelpState>,
     signature_help_pending: bool,
+    signature_help_pending_trigger: Option<(u32, Option<char>)>,
     pub lsp_output: Vec<String>,
     formatting_before_save: bool,
+    highlight_requested: Option<(PathBuf, u64, Position)>,
+    link_requested: Option<(PathBuf, u64)>,
+    on_type_pending: Option<(PathBuf, u64, char)>,
+    color_requested: Option<(PathBuf, u64)>,
+    fold_ranges_requested: Option<(PathBuf, u64)>,
+    pub(super) selection_chain: Option<SelectionChainState>,
+    selection_pending: Option<SelectionPendingState>,
     pub symbols: Vec<crate::services::lsp::SymbolItem>,
     pub references: Vec<crate::services::lsp::LspLocation>,
     pub code_actions: Vec<crate::services::lsp::CodeAction>,
@@ -1411,8 +1476,16 @@ impl Workbench {
             hover: None,
             signature_help: None,
             signature_help_pending: false,
+            signature_help_pending_trigger: None,
             lsp_output: Vec::new(),
             formatting_before_save: false,
+            highlight_requested: None,
+            link_requested: None,
+            on_type_pending: None,
+            color_requested: None,
+            fold_ranges_requested: None,
+            selection_chain: None,
+            selection_pending: None,
             symbols: Vec::new(),
             references: Vec::new(),
             code_actions: Vec::new(),
@@ -1616,6 +1689,11 @@ impl Workbench {
                     inlay_hints: None,
                     inlay_hints_requested_version: None,
                     code_lenses: None,
+                    doc_highlights: Vec::new(),
+                    doc_links: Vec::new(),
+                    color_infos: Vec::new(),
+                    provider_fold_ranges: Vec::new(),
+                    provider_fold_ranges_version: None,
                     code_lenses_requested_version: None,
                     folds: HashSet::new(),
                     extra_cursors: Vec::new(),
@@ -1664,6 +1742,11 @@ impl Workbench {
             inlay_hints: None,
             inlay_hints_requested_version: None,
             code_lenses: None,
+                    doc_highlights: Vec::new(),
+                    doc_links: Vec::new(),
+                    color_infos: Vec::new(),
+                    provider_fold_ranges: Vec::new(),
+                    provider_fold_ranges_version: None,
             code_lenses_requested_version: None,
             folds: HashSet::new(),
             extra_cursors: Vec::new(),
@@ -2409,10 +2492,11 @@ impl Workbench {
             "debug.step_out" => self.debug_step_out(cx),
             "go.definition" => self.lsp_goto_definition(cx),
             "go.symbol" => self.lsp_request_symbols(cx),
+            "go.workspace_symbol" => self.lsp_request_workspace_symbols(cx),
             "editor.completion" => self.lsp_trigger_completion(cx),
             "editor.action.inlineSuggest.trigger" => self.trigger_inline_completion(cx),
             "editor.hover" => self.lsp_request_hover(cx),
-            "editor.signature_help" => self.lsp_request_signature_help(cx),
+            "editor.signature_help" => self.lsp_trigger_signature_help(1, None, cx),
             "editor.format" => self.lsp_format_document(cx),
             "editor.format_selection" => self.lsp_format_selection(cx),
             "editor.rename" => self.lsp_rename_symbol(cx),
@@ -2421,6 +2505,8 @@ impl Workbench {
             "editor.toggle_fold" => self.toggle_fold_at_cursor(),
             "editor.fold_all" => self.fold_all(),
             "editor.unfold_all" => self.unfold_all(),
+            "editor.expand_selection_range" => self.expand_selection_range(cx),
+            "editor.shrink_selection_range" => self.shrink_selection_range(cx),
             "editor.add_cursor_above" => self.add_cursor_vertical(-1),
             "editor.add_cursor_below" => self.add_cursor_vertical(1),
             "go.to_line" => self.open_input(InputPurpose::GoToLine, "Go to Line/Column", ""),
@@ -2754,12 +2840,20 @@ impl Workbench {
                     .as_ref()
                     .filter(|(cached_version, _)| *cached_version == version)
                     .map(|(_, ranges)| ranges.clone());
+                let provider_ranges = if self.docs[idx].provider_fold_ranges_version == Some(version) {
+                    self.docs[idx].provider_fold_ranges.clone()
+                } else {
+                    Vec::new()
+                };
                 let ranges = if too_large {
                     Vec::new()
-                } else if let Some(ranges) = ext_ranges {
-                    ranges
                 } else {
-                    crate::model::viewmap::detect_folds(&self.docs[idx].doc)
+                    let mut base = crate::model::viewmap::detect_folds(&self.docs[idx].doc);
+                    if let Some(ranges) = ext_ranges {
+                        base.extend(ranges);
+                    }
+                    base.extend(provider_ranges);
+                    merge_fold_ranges(base)
                 };
                 let open = &mut self.docs[idx];
                 open.fold_ranges = ranges;
@@ -2837,6 +2931,10 @@ impl Workbench {
     /// Drop cached extension language-provider data so the next render
     /// re-requests it (used when the extension host starts, restarts or exits).
     pub(super) fn reset_extension_folds(&mut self) {
+        self.highlight_requested = None;
+        self.link_requested = None;
+        self.color_requested = None;
+        self.fold_ranges_requested = None;
         for open in &mut self.docs {
             open.extension_folds = None;
             open.ext_folds_requested_version = None;
@@ -2846,6 +2944,11 @@ impl Workbench {
             open.inlay_hints_requested_version = None;
             open.code_lenses = None;
             open.code_lenses_requested_version = None;
+            open.doc_highlights.clear();
+            open.doc_links.clear();
+            open.color_infos.clear();
+            open.provider_fold_ranges.clear();
+            open.provider_fold_ranges_version = None;
             open.fold_ranges_version = None;
             open.wrap_key = None;
         }
@@ -3621,6 +3724,11 @@ impl Workbench {
                             inlay_hints: None,
                             inlay_hints_requested_version: None,
                             code_lenses: None,
+                    doc_highlights: Vec::new(),
+                    doc_links: Vec::new(),
+                    color_infos: Vec::new(),
+                    provider_fold_ranges: Vec::new(),
+                    provider_fold_ranges_version: None,
                             code_lenses_requested_version: None,
                             folds: HashSet::new(),
                             extra_cursors: Vec::new(),
@@ -3662,6 +3770,11 @@ impl Workbench {
                     inlay_hints: None,
                     inlay_hints_requested_version: None,
                     code_lenses: None,
+                    doc_highlights: Vec::new(),
+                    doc_links: Vec::new(),
+                    color_infos: Vec::new(),
+                    provider_fold_ranges: Vec::new(),
+                    provider_fold_ranges_version: None,
                     code_lenses_requested_version: None,
                     folds: HashSet::new(),
                     extra_cursors: Vec::new(),
@@ -4082,6 +4195,8 @@ impl Render for Workbench {
         self.sync_inline_completion_activity();
         self.flush_inline_completion_request();
         self.flush_pending_signature_help(cx);
+        self.poll_document_language_features();
+        self.flush_pending_on_type_formatting();
         self.autosave_after_render(cx);
         let sidebar_w = if self.sidebar_visible { self.sidebar_w } else { 0.0 };
         let resizer_w = if self.sidebar_visible { 4.0 } else { 0.0 };
