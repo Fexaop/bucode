@@ -51,16 +51,6 @@ impl Cell {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum State {
-    Normal,
-    Escape,
-    Csi,
-    Osc { esc: bool },
-    Charset,
-}
-
-#[derive(Clone, Debug)]
 pub struct TerminalModel {
     rows: usize,
     cols: usize,
@@ -75,14 +65,52 @@ pub struct TerminalModel {
     italic: bool,
     underline: bool,
     inverse: bool,
-    csi: String,
-    csi_prefix: Option<char>,
-    osc: String,
     responses: Vec<u8>,
     /// DECSET 2004 bracketed-paste mode.
     pub bracketed_paste: bool,
-    state: State,
-    pending_utf8: Vec<u8>,
+    parser: vte::Parser,
+}
+
+impl Clone for TerminalModel {
+    fn clone(&self) -> Self {
+        TerminalModel {
+            rows: self.rows,
+            cols: self.cols,
+            screen: self.screen.clone(),
+            scrollback: self.scrollback.clone(),
+            cursor_row: self.cursor_row,
+            cursor_col: self.cursor_col,
+            saved_cursor: self.saved_cursor,
+            fg: self.fg,
+            bg: self.bg,
+            bold: self.bold,
+            italic: self.italic,
+            underline: self.underline,
+            inverse: self.inverse,
+            responses: self.responses.clone(),
+            bracketed_paste: self.bracketed_paste,
+            parser: vte::Parser::new(),
+        }
+    }
+}
+
+impl std::fmt::Debug for TerminalModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TerminalModel")
+            .field("rows", &self.rows)
+            .field("cols", &self.cols)
+            .field("cursor_row", &self.cursor_row)
+            .field("cursor_col", &self.cursor_col)
+            .field("saved_cursor", &self.saved_cursor)
+            .field("fg", &self.fg)
+            .field("bg", &self.bg)
+            .field("bold", &self.bold)
+            .field("italic", &self.italic)
+            .field("underline", &self.underline)
+            .field("inverse", &self.inverse)
+            .field("bracketed_paste", &self.bracketed_paste)
+            .finish_non_exhaustive()
+    }
 }
 
 impl TerminalModel {
@@ -103,13 +131,9 @@ impl TerminalModel {
             italic: false,
             underline: false,
             inverse: false,
-            csi: String::new(),
-            csi_prefix: None,
-            osc: String::new(),
             responses: Vec::new(),
             bracketed_paste: false,
-            state: State::Normal,
-            pending_utf8: Vec::new(),
+            parser: vte::Parser::new(),
         }
     }
 
@@ -209,164 +233,28 @@ impl TerminalModel {
         if bytes.is_empty() {
             return;
         }
-        if self.pending_utf8.is_empty() {
-            self.feed_bytes(bytes);
-        } else {
-            let mut combined = std::mem::take(&mut self.pending_utf8);
-            combined.extend_from_slice(bytes);
-            self.feed_bytes(&combined);
-        }
-    }
-
-    fn feed_bytes(&mut self, data: &[u8]) {
-        let mut i = 0usize;
-        while i < data.len() {
-            let b = data[i];
-            match self.state {
-                State::Normal => {
-                    if b == 0x1b {
-                        self.state = State::Escape;
-                        i += 1;
-                        continue;
-                    }
-                    if b < 0x20 || b == 0x7f {
-                        self.control(b);
-                        i += 1;
-                        continue;
-                    }
-                    if b < 0x80 {
-                        self.put_char(b as char);
-                        i += 1;
-                        continue;
-                    }
-                    // Multi-byte UTF-8. Decode from the full remaining slice so
-                    // consecutive multi-byte chars (fish/powerline prompts) are
-                    // not mistaken for an incomplete sequence.
-                    let remaining = &data[i..];
-                    match std::str::from_utf8(remaining) {
-                        Ok(s) => {
-                            if let Some(ch) = s.chars().next() {
-                                self.put_char(ch);
-                                i += ch.len_utf8();
-                            } else {
-                                i += 1;
-                            }
-                        }
-                        Err(err) => {
-                            let valid = err.valid_up_to();
-                            if valid > 0 {
-                                if let Ok(s) = std::str::from_utf8(&remaining[..valid]) {
-                                    if let Some(ch) = s.chars().next() {
-                                        self.put_char(ch);
-                                        i += ch.len_utf8();
-                                        continue;
-                                    }
-                                }
-                                i += 1;
-                            } else if err.error_len().is_none() {
-                                // Incomplete sequence at the end of this chunk.
-                                self.pending_utf8 = remaining.to_vec();
-                                break;
-                            } else {
-                                i += 1;
-                            }
-                        }
-                    }
-                }
-                State::Escape => {
-                    self.state = State::Normal;
-                    match b {
-                        b'[' => {
-                            self.state = State::Csi;
-                            self.csi.clear();
-                            self.csi_prefix = None;
-                        }
-                        b']' => {
-                            self.osc.clear();
-                            self.state = State::Osc { esc: false };
-                        }
-                        b'(' | b')' | b'*' | b'+' => {
-                            self.state = State::Charset;
-                        }
-                        b'7' => self.saved_cursor = (self.cursor_row, self.cursor_col),
-                        b'8' => {
-                            self.cursor_row = self.saved_cursor.0.min(self.rows - 1);
-                            self.cursor_col = self.saved_cursor.1.min(self.cols - 1);
-                        }
-                        b'D' => self.linefeed(),
-                        b'E' => {
-                            self.linefeed();
-                            self.cursor_col = 0;
-                        }
-                        b'M' => {
-                            if self.cursor_row == 0 {
-                                self.scroll_down(1);
-                            } else {
-                                self.cursor_row -= 1;
-                            }
-                        }
-                        b'c' => {
-                            *self = TerminalModel::new(self.rows, self.cols);
-                        }
-                        _ => {}
-                    }
-                    i += 1;
-                }
-                State::Charset => {
-                    self.state = State::Normal;
-                    i += 1;
-                }
-                State::Osc { mut esc } => {
-                    if b == 0x07 || (esc && b == b'\\') {
-                        self.finish_osc();
-                        self.state = State::Normal;
-                    } else {
-                        if !esc && b != 0x1b && self.osc.len() < 256 {
-                            self.osc.push(b as char);
-                        }
-                        esc = b == 0x1b;
-                        self.state = State::Osc { esc };
-                    }
-                    i += 1;
-                }
-                State::Csi => {
-                    if (0x40..=0x7e).contains(&b) {
-                        self.execute_csi(b as char);
-                        self.state = State::Normal;
-                    } else if b == b'?' || b == b'>' || b == b'!' || b == b'<' {
-                        if self.csi.is_empty() {
-                            self.csi_prefix = Some(b as char);
-                        }
-                    } else if b.is_ascii_digit() || b == b';' || b == b':' || b == b' ' {
-                        if self.csi.len() < 64 {
-                            self.csi.push(b as char);
-                        }
-                    } else if b == 0x1b {
-                        self.state = State::Escape;
-                    }
-                    i += 1;
-                }
-            }
-        }
+        // Move the parser out so `self` can be borrowed as the `Perform`
+        // implementation while the parser advances. This is a cheap struct
+        // move with no allocation.
+        let mut parser = std::mem::take(&mut self.parser);
+        parser.advance(self, bytes);
+        self.parser = parser;
     }
 
     /// Answer terminal queries (OSC 10/11/12 color queries) so interactive
     /// shells such as fish do not stall waiting for a reply.
-    fn finish_osc(&mut self) {
-        let query = self.osc.as_str();
-        for code in ["10", "11", "12"] {
-            if query == format!("{code};?") || query.starts_with(&format!("{code};?;")) {
-                let color = match code {
-                    "10" => "rgb:cccc/cccc/cccc",
-                    "12" => "rgb:aeae/afaf/adad",
-                    _ => "rgb:1f1f/1f1f/1f1f",
-                };
-                self.responses
-                    .extend_from_slice(format!("\x1b]{code};{color}\x1b\\").as_bytes());
-                break;
-            }
+    fn finish_osc(&mut self, params: &[&[u8]]) {
+        if params.len() < 2 || params[1] != b"?" {
+            return;
         }
-        self.osc.clear();
+        let (code, color) = match params[0] {
+            b"10" => ("10", "rgb:cccc/cccc/cccc"),
+            b"11" => ("11", "rgb:1f1f/1f1f/1f1f"),
+            b"12" => ("12", "rgb:aeae/afaf/adad"),
+            _ => return,
+        };
+        self.responses
+            .extend_from_slice(format!("\x1b]{code};{color}\x1b\\").as_bytes());
     }
 
     fn control(&mut self, b: u8) {
@@ -485,23 +373,28 @@ impl TerminalModel {
         }
     }
 
-    fn execute_csi(&mut self, final_byte: char) {
-        let prefix = self.csi_prefix;
+    fn execute_csi(&mut self, params: &vte::Params, intermediates: &[u8], final_byte: char) {
+        let prefix = intermediates
+            .first()
+            .copied()
+            .filter(|b| matches!(b, b'?' | b'>' | b'!' | b'<'))
+            .map(char::from);
         let private = prefix.is_some();
-        let raw = self.csi.clone();
-        let nums: Vec<i64> = raw
-            .split(';')
-            .map(|part| {
-                let clean: String = part.chars().filter(|c| c.is_ascii_digit()).collect();
-                clean.parse::<i64>().unwrap_or(0)
-            })
-            .collect();
+        // Primary parameters (ignoring colon subparameters) by index.
+        let main = |idx: usize| -> u16 {
+            params
+                .iter()
+                .nth(idx)
+                .and_then(|param| param.first())
+                .copied()
+                .unwrap_or(0)
+        };
         let n = |idx: usize, default: i64| -> usize {
-            let v = nums.get(idx).copied().unwrap_or(default);
+            let v = main(idx) as i64;
             if v <= 0 { default.max(1) as usize } else { v as usize }
         };
         match final_byte {
-            'm' if !private => self.sgr(&nums),
+            'm' if !private => self.sgr(params),
             'A' => self.cursor_row = self.cursor_row.saturating_sub(n(0, 1)),
             'B' => self.cursor_row = (self.cursor_row + n(0, 1)).min(self.rows - 1),
             'C' => self.cursor_col = (self.cursor_col + n(0, 1)).min(self.cols - 1),
@@ -522,8 +415,8 @@ impl TerminalModel {
                 self.cursor_row = row;
                 self.cursor_col = col;
             }
-            'J' if !private => self.erase_display(nums.first().copied().unwrap_or(0) as usize),
-            'K' if !private => self.erase_line(nums.first().copied().unwrap_or(0) as usize),
+            'J' if !private => self.erase_display(main(0) as usize),
+            'K' if !private => self.erase_line(main(0) as usize),
             'X' => {
                 let count = n(0, 1);
                 let end = (self.cursor_col + count).min(self.cols);
@@ -587,7 +480,7 @@ impl TerminalModel {
                 Some('>') => self.responses.extend_from_slice(b"\x1b[>0;0;0c"),
                 _ => {}
             },
-            'n' => match (prefix, nums.first().copied().unwrap_or(0)) {
+            'n' => match (prefix, main(0)) {
                 (None, 5) => self.responses.extend_from_slice(b"\x1b[0n"),
                 (None, 6) => {
                     let reply = format!("\x1b[{};{}R", self.cursor_row + 1, self.cursor_col + 1);
@@ -599,7 +492,7 @@ impl TerminalModel {
                 }
                 _ => {}
             },
-            't' => match nums.first().copied().unwrap_or(0) {
+            't' => match main(0) {
                 18 => {
                     let reply = format!("\x1b[8;{};{}t", self.rows, self.cols);
                     self.responses.extend_from_slice(reply.as_bytes());
@@ -611,7 +504,10 @@ impl TerminalModel {
                 _ => {}
             },
             'h' | 'l' if prefix == Some('?') => {
-                if raw.split(';').any(|part| part.trim() == "2004") {
+                if params
+                    .iter()
+                    .any(|param| param.first().copied().unwrap_or(0) == 2004)
+                {
                     self.bracketed_paste = final_byte == 'h';
                 }
             }
@@ -620,19 +516,24 @@ impl TerminalModel {
         }
     }
 
-    fn sgr(&mut self, nums: &[i64]) {
-        if nums.is_empty() {
+    fn sgr(&mut self, params: &vte::Params) {
+        if params.is_empty() {
             self.reset_sgr();
             return;
         }
-        let mut i = 0usize;
-        while i < nums.len() {
-            let code = nums[i];
+        let mut iter = params.iter().peekable();
+        while let Some(param) = iter.next() {
+            let code = param.first().copied().unwrap_or(0);
             match code {
                 0 => self.reset_sgr(),
                 1 => self.bold = true,
                 3 => self.italic = true,
-                4 => self.underline = true,
+                4 => {
+                    // `4:0` disables underline; colon styles (4:1..5) are
+                    // all represented by our single underline flag.
+                    let style = param.get(1).copied().unwrap_or(1);
+                    self.underline = style != 0;
+                }
                 7 => self.inverse = true,
                 22 => self.bold = false,
                 23 => self.italic = false,
@@ -646,30 +547,86 @@ impl TerminalModel {
                 100..=107 => self.bg = TermColor::Indexed((code - 100 + 8) as u8),
                 38 | 48 => {
                     let is_fg = code == 38;
-                    let mode = nums.get(i + 1).copied().unwrap_or(0);
-                    if mode == 5 {
-                        let idx = nums.get(i + 2).copied().unwrap_or(0).clamp(0, 255) as u8;
-                        if is_fg {
-                            self.fg = TermColor::Indexed(idx);
-                        } else {
-                            self.bg = TermColor::Indexed(idx);
+                    if param.len() > 1 {
+                        // Colon-separated forms: `38:5:N` and
+                        // `38:2:colorspace:R:G:B` (colorspace may be empty).
+                        let mode = param.get(1).copied().unwrap_or(0);
+                        if mode == 5 {
+                            let idx = param.get(2).copied().unwrap_or(0).min(255) as u8;
+                            if is_fg {
+                                self.fg = TermColor::Indexed(idx);
+                            } else {
+                                self.bg = TermColor::Indexed(idx);
+                            }
+                        } else if mode == 2 {
+                            let rgb = if param.len() >= 6 {
+                                (
+                                    param[param.len() - 3],
+                                    param[param.len() - 2],
+                                    param[param.len() - 1],
+                                )
+                            } else {
+                                (
+                                    param.get(2).copied().unwrap_or(0),
+                                    param.get(3).copied().unwrap_or(0),
+                                    param.get(4).copied().unwrap_or(0),
+                                )
+                            };
+                            let (r, g, b) = (
+                                rgb.0.min(255) as u8,
+                                rgb.1.min(255) as u8,
+                                rgb.2.min(255) as u8,
+                            );
+                            if is_fg {
+                                self.fg = TermColor::Rgb(r, g, b);
+                            } else {
+                                self.bg = TermColor::Rgb(r, g, b);
+                            }
                         }
-                        i += 2;
-                    } else if mode == 2 {
-                        let r = nums.get(i + 2).copied().unwrap_or(0).clamp(0, 255) as u8;
-                        let g = nums.get(i + 3).copied().unwrap_or(0).clamp(0, 255) as u8;
-                        let b = nums.get(i + 4).copied().unwrap_or(0).clamp(0, 255) as u8;
-                        if is_fg {
-                            self.fg = TermColor::Rgb(r, g, b);
-                        } else {
-                            self.bg = TermColor::Rgb(r, g, b);
+                    } else {
+                        let mode = iter
+                            .peek()
+                            .and_then(|next| next.first().copied())
+                            .unwrap_or(0);
+                        if mode == 5 {
+                            iter.next();
+                            let idx = iter
+                                .next()
+                                .and_then(|next| next.first().copied())
+                                .unwrap_or(0)
+                                .min(255) as u8;
+                            if is_fg {
+                                self.fg = TermColor::Indexed(idx);
+                            } else {
+                                self.bg = TermColor::Indexed(idx);
+                            }
+                        } else if mode == 2 {
+                            iter.next();
+                            let r = iter
+                                .next()
+                                .and_then(|next| next.first().copied())
+                                .unwrap_or(0)
+                                .min(255) as u8;
+                            let g = iter
+                                .next()
+                                .and_then(|next| next.first().copied())
+                                .unwrap_or(0)
+                                .min(255) as u8;
+                            let b = iter
+                                .next()
+                                .and_then(|next| next.first().copied())
+                                .unwrap_or(0)
+                                .min(255) as u8;
+                            if is_fg {
+                                self.fg = TermColor::Rgb(r, g, b);
+                            } else {
+                                self.bg = TermColor::Rgb(r, g, b);
+                            }
                         }
-                        i += 4;
                     }
                 }
                 _ => {}
             }
-            i += 1;
         }
     }
 
@@ -734,6 +691,65 @@ impl TerminalModel {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+}
+
+impl vte::Perform for TerminalModel {
+    fn print(&mut self, c: char) {
+        // DEL is ignored, matching both the old parser and standard terminals.
+        if c != '\x7f' {
+            self.put_char(c);
+        }
+    }
+
+    fn execute(&mut self, byte: u8) {
+        self.control(byte);
+    }
+
+    fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
+        self.finish_osc(params);
+    }
+
+    fn csi_dispatch(
+        &mut self,
+        params: &vte::Params,
+        intermediates: &[u8],
+        _ignore: bool,
+        action: char,
+    ) {
+        self.execute_csi(params, intermediates, action);
+    }
+
+    fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, byte: u8) {
+        // Charset designations (`ESC ( B` etc.) and other intermediate
+        // escapes are ignored, matching the previous parser.
+        if !intermediates.is_empty() {
+            return;
+        }
+        match byte {
+            b'7' => self.saved_cursor = (self.cursor_row, self.cursor_col),
+            b'8' => {
+                self.cursor_row = self.saved_cursor.0.min(self.rows - 1);
+                self.cursor_col = self.saved_cursor.1.min(self.cols - 1);
+            }
+            b'D' => self.linefeed(),
+            b'E' => {
+                self.linefeed();
+                self.cursor_col = 0;
+            }
+            b'M' => {
+                if self.cursor_row == 0 {
+                    self.scroll_down(1);
+                } else {
+                    self.cursor_row -= 1;
+                }
+            }
+            b'c' => {
+                let (rows, cols) = (self.rows, self.cols);
+                *self = TerminalModel::new(rows, cols);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -842,6 +858,31 @@ mod tests {
         assert_eq!(vis.len(), 3);
         let last: String = vis[2].iter().map(|c| c.ch).collect();
         assert!(last.starts_with('4'));
+    }
+
+    #[test]
+    fn colon_subparams_do_not_glue_sgr_codes_together() {
+        let mut t = TerminalModel::new(2, 20);
+        // `4:3` is a curly underline style, not SGR 43 (yellow background).
+        t.feed(b"\x1b[4:3mA");
+        let cell = &t.screen()[0][0];
+        assert!(cell.underline);
+        assert_eq!(cell.bg, TermColor::Default);
+        assert_eq!(cell.fg, TermColor::Default);
+        t.feed(b"\x1b[4:0mB");
+        let cell = &t.screen()[0][1];
+        assert!(!cell.underline);
+        assert_eq!(cell.bg, TermColor::Default);
+        // Colon truecolor and indexed forms.
+        t.feed(b"\x1b[38:2::1:2:3;48:5:200mC");
+        let cell = &t.screen()[0][2];
+        assert_eq!(cell.fg, TermColor::Rgb(1, 2, 3));
+        assert_eq!(cell.bg, TermColor::Indexed(200));
+        t.feed(b"\x1b[m");
+        t.feed(b"D");
+        let cell = &t.screen()[0][3];
+        assert_eq!(cell.fg, TermColor::Default);
+        assert_eq!(cell.bg, TermColor::Default);
     }
 
     #[test]
