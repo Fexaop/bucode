@@ -275,20 +275,27 @@ class App:
 
     def environment(self, data_dir, base):
         env = dict(base)
+        # Never inherit an editor's IPC/extension environment when a benchmark
+        # is launched from inside an editor terminal.
+        for key in list(env):
+            if key == 'VSCODE_EXTENSIONS' or key.startswith((
+                'VSCODE_IPC_', 'VSCODE_CWD', 'VSCODE_AMD_ENTRYPOINT', 'VSCODE_NLS_CONFIG',
+                'VSCODE_CODE_CACHE_PATH', 'VSCODE_PID', 'VSCODE_HANDLES_',
+            )) or key == 'ELECTRON_RUN_AS_NODE':
+                env.pop(key, None)
+        # Isolate config, data, caches and state for every editor, not only
+        # bucode/Zed: bucode discovers ~/.vscode/extensions through HOME, and
+        # rscode/VS Code must not pick up host caches or personal extensions.
+        env['HOME'] = f'{data_dir}/home'
+        env['XDG_CONFIG_HOME'] = f'{data_dir}/config'
+        env['XDG_DATA_HOME'] = f'{data_dir}/data'
+        env['XDG_CACHE_HOME'] = f'{data_dir}/cache'
+        env['XDG_STATE_HOME'] = f'{data_dir}/state'
+        env['ELECTRON_OZONE_PLATFORM_HINT'] = 'x11'
         if self.name == 'bucode':
             env['BUCODE_CONFIG_DIR'] = f'{data_dir}/user-data'
-            # bucode discovers extensions from the user's ~/.vscode/extensions;
-            # isolate HOME so the matched "no bundled extensions" profile does
-            # not pick up the host's personal VS Code extensions.
-            env['HOME'] = f'{data_dir}/home'
         elif self.name == 'rscode':
             env['VSCODE_GPUI_EXTENSIONS'] = f'{data_dir}/builtin-extensions'
-        elif self.name == 'zed':
-            # Keep config, state, caches and logs entirely inside the scratch dir.
-            env['HOME'] = f'{data_dir}/home'
-            env['XDG_CONFIG_HOME'] = f'{data_dir}/config'
-            env['XDG_DATA_HOME'] = f'{data_dir}/data'
-            env['XDG_CACHE_HOME'] = f'{data_dir}/cache'
         return env
 
 
@@ -301,7 +308,8 @@ def prepare_data_dir(app, data, settings=None):
     os.makedirs(extensions, exist_ok=True)
     os.makedirs(builtins, exist_ok=True)
     os.makedirs(os.path.join(data, 'shared-data'), exist_ok=True)
-    os.makedirs(os.path.join(data, 'home'), exist_ok=True)
+    for sub in ('home', 'config', 'data', 'cache', 'state'):
+        os.makedirs(os.path.join(data, sub), exist_ok=True)
     with open(os.path.join(user_data, 'User', 'settings.json'), 'w') as file:
         json.dump(SETTINGS if settings is None else settings, file)
     if app.name == 'zed':
@@ -312,9 +320,6 @@ def prepare_data_dir(app, data, settings=None):
         # solid-caret setting to Zed's own key and pre-trust workspaces so the
         # first-run restricted-mode prompt does not block the editor.
         os.makedirs(os.path.join(user_data, 'config'), exist_ok=True)
-        os.makedirs(os.path.join(data, 'config'), exist_ok=True)
-        for sub in ('data', 'cache'):
-            os.makedirs(os.path.join(data, sub), exist_ok=True)
         zed_settings = {
             'disable_ai': True,
             'auto_update': False,
