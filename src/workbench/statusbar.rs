@@ -165,7 +165,7 @@ impl Workbench {
                     }))
                     .child(format!("Ln {}, Col {}", cursor.line + 1, cursor.col + 1)),
             );
-            right = right.child(div().class("status-item").child("Spaces: 4"));
+            right = right.child(div().class("status-item").child(indent_label(&open.doc)));
             right = right.child(div().class("status-item").child("UTF-8"));
             right = right.child(div().class("status-item").child("LF"));
             right = right.child(
@@ -178,12 +178,58 @@ impl Workbench {
                     }))
                     .child(open.doc.language.name()),
             );
-        } else if self.workspace.root.is_some() {
-            right = right.child(div().class("status-item").child("Spaces: 4"));
-            right = right.child(div().class("status-item").child("UTF-8"));
-            right = right.child(div().class("status-item").child("LF"));
         }
 
         div().class("statusbar").child(left).child(right)
+    }
+}
+
+/// Infer the active document's indentation style from its contents. The
+/// editor inserts `INDENT` spaces for new indentation; files dominated by
+/// tab-indented lines are labelled accordingly.
+fn indent_label(doc: &crate::model::document::TextDocument) -> String {
+    let mut tab_lines = 0usize;
+    let mut space_lines = 0usize;
+    let limit = doc.line_count().min(2000);
+    for i in 0..limit {
+        let line = doc.line(i);
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let leading_len = line.len().saturating_sub(trimmed.len());
+        if leading_len == 0 {
+            continue;
+        }
+        let prefix = &line.as_bytes()[..leading_len];
+        if prefix.contains(&b'\t') {
+            tab_lines += 1;
+        } else if prefix.contains(&b' ') {
+            space_lines += 1;
+        }
+    }
+    if tab_lines > space_lines {
+        "Tabs".to_string()
+    } else {
+        format!("Spaces: {}", crate::model::document::INDENT.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn indent_label_reflects_document_content() {
+        let spaces = crate::model::document::TextDocument::from_text(
+            None,
+            "fn a() {\n    let x = 1;\n}\n",
+        );
+        assert_eq!(indent_label(&spaces), "Spaces: 4");
+        let tabs =
+            crate::model::document::TextDocument::from_text(None, "fn a() {\n\tlet x = 1;\n}\n");
+        assert_eq!(indent_label(&tabs), "Tabs");
+        let empty = crate::model::document::TextDocument::from_text(None, "");
+        assert_eq!(indent_label(&empty), "Spaces: 4");
     }
 }
