@@ -167,6 +167,8 @@ function standaloneBridge() {
     unregisterUriHandler() {},
     registerWebviewPanelSerializer() {},
     unregisterWebviewPanelSerializer() {},
+    registerTerminalProfileProvider() {},
+    unregisterTerminalProfileProvider() {},
   };
 }
 
@@ -2029,6 +2031,9 @@ bridge.dispatch = {
   },
   restoreWebviewPanel(panelId, viewType, title, state) {
     return restoreWebviewPanelApi(panelId, viewType, title, state);
+  },
+  launchTerminalProfile(id) {
+    return launchTerminalProfileImpl(id);
   },
   activeEditorChanged(snapshot) {
     cachedActiveKey = null;
@@ -5344,6 +5349,9 @@ const window = {
     }
     return new Terminal(options);
   },
+  registerTerminalProfileProvider(id, provider) {
+    return registerTerminalProfileProviderImpl(id, provider);
+  },
   withProgress(options, task) {
     const opts = options && typeof options === 'object' ? options : {};
     const requestId = bridge.nextId();
@@ -5907,6 +5915,59 @@ const tasks = {
   onDidStartTaskProcess: onDidStartTaskProcessEmitter.event,
   onDidEndTaskProcess: onDidEndTaskProcessEmitter.event,
 };
+
+const terminalProfileProviders = new Map(); // id -> { provider, token }
+
+function registerTerminalProfileProviderImpl(id, provider) {
+  const key = String(id === undefined || id === null ? '' : id);
+  if (!key) throw new Error('registerTerminalProfileProvider requires a profile id');
+  if (!provider || typeof provider !== 'object' || typeof provider.provideTerminalProfile !== 'function') {
+    throw new Error('registerTerminalProfileProvider requires a provider with provideTerminalProfile');
+  }
+  const entry = { provider, token: {} };
+  terminalProfileProviders.set(key, entry);
+  if (typeof bridge.registerTerminalProfileProvider === 'function') {
+    bridge.registerTerminalProfileProvider(key, entry.token);
+  }
+  return new Disposable(() => {
+    const current = terminalProfileProviders.get(key);
+    if (current && current.token === entry.token) terminalProfileProviders.delete(key);
+    if (typeof bridge.unregisterTerminalProfileProvider === 'function') {
+      bridge.unregisterTerminalProfileProvider(key, entry.token);
+    }
+  });
+}
+
+async function launchTerminalProfileImpl(id) {
+  const key = String(id === undefined || id === null ? '' : id);
+  const entry = terminalProfileProviders.get(key);
+  if (!entry || !entry.provider || typeof entry.provider.provideTerminalProfile !== 'function') {
+    return false;
+  }
+  const source = new CancellationTokenSource();
+  try {
+    const profile = await Promise.resolve(entry.provider.provideTerminalProfile(source.token));
+    const options =
+      profile && typeof profile === 'object' && profile.options ? profile.options : profile;
+    if (!options || typeof options !== 'object') return false;
+    const terminal = window.createTerminal(options);
+    terminal.show();
+    return true;
+  } catch (err) {
+    try {
+      bridge.log(`terminal profile '${key}' failed: ${err && err.stack ? err.stack : err}`);
+    } catch (_err) {
+      // ignore
+    }
+    return false;
+  } finally {
+    try {
+      source.dispose();
+    } catch (_err) {
+      // ignore
+    }
+  }
+}
 
 const workspace = {
   isTrusted: true,

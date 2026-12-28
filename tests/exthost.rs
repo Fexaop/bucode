@@ -1820,6 +1820,159 @@ exports.activate = function () {
 }
 
 #[test]
+fn terminal_profile_providers_launch_lazily_and_can_be_disposed() {
+    let root = temp_root("terminal-profile");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    let provider_source = r#"
+const vscode = require('vscode');
+let registration;
+exports.activate = function () {
+  registration = vscode.window.registerTerminalProfileProvider('acme.shell', {
+    async provideTerminalProfile(token) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      vscode.window.showInformationMessage(
+        'profile-request:' + token.isCancellationRequested
+      );
+      return new vscode.TerminalProfile({
+        name: 'Demo Profile',
+        shellPath: '/bin/sh',
+        shellArgs: ['-l'],
+        cwd: vscode.workspace.workspaceFolders[0].uri,
+        env: { PROFILE_MARK: 'ok' },
+      });
+    },
+  });
+  vscode.commands.registerCommand('provider.disposeProfile', () => registration.dispose());
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "profile-demo",
+        &json!({
+            "name": "profile-demo",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "index.js",
+            "activationEvents": ["onTerminalProfile:acme.shell"],
+            "contributes": {
+                "commands": [
+                    { "command": "provider.disposeProfile", "title": "Dispose Profile" }
+                ]
+            }
+        }),
+        "index.js",
+        provider_source,
+    );
+    let observer_source = r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  vscode.commands.registerCommand('demo.profileActive', () => {
+    const ext = vscode.extensions.getExtension('acme.profile-demo');
+    vscode.window.showInformationMessage('profile-active:' + ext.isActive);
+  });
+  vscode.commands.registerCommand('demo.disposeProfile', async () => {
+    await vscode.commands.executeCommand('provider.disposeProfile');
+    vscode.window.showInformationMessage('profile-disposed');
+  });
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "profile-observer",
+        &json!({
+            "name": "profile-observer",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "index.js",
+            "activationEvents": [
+                "onCommand:demo.profileActive",
+                "onCommand:demo.disposeProfile"
+            ],
+            "contributes": {
+                "commands": [
+                    { "command": "demo.profileActive", "title": "Profile Active" },
+                    { "command": "demo.disposeProfile", "title": "Dispose Profile" }
+                ]
+            }
+        }),
+        "index.js",
+        observer_source,
+    );
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace.clone()),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    let _ = h.wait_ready(timeout);
+
+    assert!(h.host.execute_command("demo.profileActive", 81));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "profile-active:false")
+    })
+    .expect("profile provider extension should start inactive");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::CommandResult { request_id: 81, ok: true, .. })
+    });
+
+    assert!(h.host.launch_terminal_profile("acme.shell"));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "profile-request:false")
+    })
+    .expect("profile provider should resolve");
+    h.wait_for(timeout, |e| {
+        matches!(
+            e,
+            ExtHostEvent::TerminalCreate {
+                name,
+                cwd,
+                shell_path,
+                shell_args,
+                env,
+                ..
+            } if name == "Demo Profile"
+                && cwd.as_deref() == Some(workspace.as_path())
+                && shell_path.as_deref() == Some("/bin/sh")
+                && shell_args == &vec!["-l".to_string()]
+                && env.get("PROFILE_MARK").map(String::as_str) == Some("ok")
+        )
+    })
+    .expect("terminal profile should create a terminal with provider options");
+    h.wait_for(timeout, |e| matches!(e, ExtHostEvent::TerminalShow { .. }))
+        .expect("launched profile terminal should be shown");
+
+    assert!(h.host.execute_command("demo.profileActive", 82));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "profile-active:true")
+    })
+    .expect("launching a profile should activate its extension");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::CommandResult { request_id: 82, ok: true, .. })
+    });
+
+    assert!(h.host.execute_command("demo.disposeProfile", 83));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "profile-disposed")
+    })
+    .expect("observer should dispose the provider registration");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::CommandResult { request_id: 83, ok: true, .. })
+    });
+    assert!(h.host.launch_terminal_profile("acme.shell"));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Log { message }
+            if message.contains("no terminal profile provider registered for acme.shell"))
+    })
+    .expect("disposed profile provider should log a missing-provider error");
+
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn debug_shim_breakpoints_sessions_and_promises() {
     let root = temp_root("debug-shim");
     let extensions_dir = root.join("extensions");

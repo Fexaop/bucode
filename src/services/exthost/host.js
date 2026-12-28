@@ -95,6 +95,7 @@ const state = {
   webviewViewProviders: new Map(), // viewId -> { provider, token, options }
   webviewViews: new Map(), // viewId -> { view, tokenSource, resolved, resolving }
   webviewPanelSerializers: new Map(), // viewType -> token
+  terminalProfileProviders: new Map(), // profile id -> token
   languageProviders: new Map(), // providerId -> { id, kind, selector, provider, token, extra }
   chatParticipants: new Map(), // participantId -> { id, participant, token }
   uriHandlerTokens: new Set(), // tokens from window.registerUriHandler
@@ -2117,6 +2118,15 @@ const bridge = {
       state.webviewPanelSerializers.delete(id);
     }
   },
+  registerTerminalProfileProvider(id, token) {
+    state.terminalProfileProviders.set(String(id), token);
+  },
+  unregisterTerminalProfileProvider(id, token) {
+    const key = String(id);
+    if (state.terminalProfileProviders.get(key) === token) {
+      state.terminalProfileProviders.delete(key);
+    }
+  },
   updateWebview(panelId, html) {
     send({
       type: 'webviewUpdate',
@@ -2231,6 +2241,9 @@ const bridge = {
       return false;
     },
     restoreWebviewPanel() {
+      return false;
+    },
+    launchTerminalProfile() {
       return false;
     },
     progressCancel() {},
@@ -3690,6 +3703,29 @@ async function handleRestoreWebviewPanel(msg) {
   }
 }
 
+async function handleLaunchTerminalProfile(msg) {
+  const id = String(msg.id === undefined || msg.id === null ? '' : msg.id);
+  if (!id) return;
+  const activationEvent = `onTerminalProfile:${id}`;
+  const candidates = state.extensions.filter(
+    (ext) =>
+      !ext.disabled &&
+      !ext.activated &&
+      !ext.failed &&
+      ext.activationEvents.includes(activationEvent)
+  );
+  for (const ext of candidates) {
+    await activateExtension(ext);
+  }
+  let launched = false;
+  if (bridge.dispatch && typeof bridge.dispatch.launchTerminalProfile === 'function') {
+    launched = Boolean(await bridge.dispatch.launchTerminalProfile(id));
+  }
+  if (!launched) {
+    log(`no terminal profile provider registered for ${id}`);
+  }
+}
+
 function handleInit(msg) {
   if (state.initialized) return;
   state.initialized = true;
@@ -4152,6 +4188,9 @@ function handleLine(line) {
         break;
       case 'restoreWebviewPanel':
         handleRestoreWebviewPanel(msg);
+        break;
+      case 'launchTerminalProfile':
+        handleLaunchTerminalProfile(msg);
         break;
       case 'languageRequest':
         handleLanguageRequest(msg);

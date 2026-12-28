@@ -1615,6 +1615,22 @@ impl Workbench {
         cx.notify();
     }
 
+    /// Launch a contributed terminal profile through its registered
+    /// `window.registerTerminalProfileProvider` provider. The extension host
+    /// lazily activates `onTerminalProfile:<id>` extensions; terminal creation
+    /// arrives as the usual `TerminalCreate` / `TerminalShow` events.
+    pub fn launch_terminal_profile(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(host) = self.exthost.clone() else {
+            self.status_message = Some("Extension host is not running".into());
+            cx.notify();
+            return;
+        };
+        if !host.launch_terminal_profile(id) {
+            self.status_message = Some("Extension host is not running".into());
+        }
+        cx.notify();
+    }
+
     pub(crate) fn close_ext_webview(&mut self, panel_id: &str, cx: &mut Context<Self>) {
         self.ext_webviews.remove(panel_id);
         if self.active_webview.as_deref() == Some(panel_id) {

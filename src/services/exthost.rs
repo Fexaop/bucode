@@ -803,6 +803,11 @@ pub enum ExtHostMessage {
         title: String,
         state: Value,
     },
+    /// Launch a contributed terminal profile through its registered
+    /// `window.registerTerminalProfileProvider` provider (lazily activating
+    /// `onTerminalProfile:<id>` extensions).
+    #[serde(rename = "launchTerminalProfile")]
+    LaunchTerminalProfile { id: String },
     /// Ask extension language providers (`vscode.languages.register*Provider`)
     /// to answer a request for an open document. `kind` selects the provider
     /// family (completion, hover, definition, documentSymbol, formatting,
@@ -1667,6 +1672,13 @@ impl ExtensionHost {
             view_type: view_type.to_string(),
             title: title.to_string(),
             state,
+        })
+    }
+
+    /// Launch a terminal profile through its registered provider.
+    pub fn launch_terminal_profile(&self, id: &str) -> bool {
+        self.send(ExtHostMessage::LaunchTerminalProfile {
+            id: id.to_string(),
         })
     }
 
