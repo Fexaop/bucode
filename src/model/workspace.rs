@@ -233,6 +233,144 @@ impl Workspace {
             self.selected = selected;
         }
     }
+
+    /// Collapse every expanded folder except the workspace root.
+    pub fn collapse_all(&mut self) {
+        self.expanded.clear();
+        if let Some(root) = &self.root {
+            self.expanded.insert(root.clone());
+        }
+        self.rows_cache.get_mut().take();
+    }
+
+    fn workspace_root(&self) -> std::io::Result<&Path> {
+        self.root.as_deref().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "no workspace folder is open",
+            )
+        })
+    }
+
+    /// Resolve a directory inside the workspace for a new child entry.
+    fn resolve_parent(&self, parent: &Path) -> std::io::Result<PathBuf> {
+        let root = self.workspace_root()?;
+        let parent = parent.canonicalize()?;
+        if !parent.starts_with(root) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "path is outside the workspace",
+            ));
+        }
+        let meta = std::fs::symlink_metadata(&parent)?;
+        if !meta.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotADirectory,
+                "parent is not a directory",
+            ));
+        }
+        Ok(parent)
+    }
+
+    /// Resolve an existing entry inside the workspace without following a
+    /// symlink at the final component.
+    fn resolve_existing(&self, path: &Path) -> std::io::Result<PathBuf> {
+        let root = self.workspace_root()?;
+        let name = path.file_name().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cannot modify the workspace root",
+            )
+        })?;
+        let parent = path.parent().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid workspace path",
+            )
+        })?;
+        let parent = self.resolve_parent(parent)?;
+        let resolved = parent.join(name);
+        if resolved == root {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cannot modify the workspace root",
+            ));
+        }
+        Ok(resolved)
+    }
+
+    /// Create an empty file under `parent` inside the workspace.
+    pub fn create_file(&self, parent: &Path, name: &str) -> std::io::Result<PathBuf> {
+        validate_entry_name(name)?;
+        let parent = self.resolve_parent(parent)?;
+        let path = parent.join(name);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        Ok(path)
+    }
+
+    /// Create a directory under `parent` inside the workspace.
+    pub fn create_dir(&self, parent: &Path, name: &str) -> std::io::Result<PathBuf> {
+        validate_entry_name(name)?;
+        let parent = self.resolve_parent(parent)?;
+        let path = parent.join(name);
+        std::fs::create_dir(&path)?;
+        Ok(path)
+    }
+
+    /// Rename an existing file or directory inside the workspace without
+    /// overwriting an existing sibling entry.
+    pub fn rename_entry(&self, path: &Path, new_name: &str) -> std::io::Result<PathBuf> {
+        validate_entry_name(new_name)?;
+        let source = self.resolve_existing(path)?;
+        let parent = source.parent().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid workspace path")
+        })?;
+        // Ensure the entry still exists and is not the root.
+        std::fs::symlink_metadata(&source)?;
+        if source.file_name().and_then(|n| n.to_str()) == Some(new_name) {
+            return Ok(source);
+        }
+        let destination = parent.join(new_name);
+        if std::fs::symlink_metadata(&destination).is_ok() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("an entry named {new_name:?} already exists"),
+            ));
+        }
+        std::fs::rename(&source, &destination)?;
+        Ok(destination)
+    }
+
+    /// Delete a file, symlink, or directory tree inside the workspace. The
+    /// workspace root itself cannot be deleted.
+    pub fn delete_entry(&self, path: &Path) -> std::io::Result<()> {
+        let target = self.resolve_existing(path)?;
+        let meta = std::fs::symlink_metadata(&target)?;
+        if meta.file_type().is_dir() {
+            std::fs::remove_dir_all(&target)
+        } else {
+            std::fs::remove_file(&target)
+        }
+    }
+}
+
+/// Validate a single file or folder name entered in the Explorer.
+pub fn validate_entry_name(name: &str) -> std::io::Result<()> {
+    let invalid = name.is_empty()
+        || name.trim().is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains(['/', '\\', '\0']);
+    if invalid {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid file or folder name",
+        ));
+    }
+    Ok(())
 }
 
 fn push_rows(node: &TreeNode, depth: usize, expanded: &HashSet<PathBuf>, out: &mut Vec<TreeRow>) {
@@ -1287,6 +1425,87 @@ mod tests {
         )
         .unwrap_err()
         .contains("Invalid regular expression"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_rename_and_delete_entries_are_confined_to_workspace() {
+        let dir = temp_workspace("file-ops");
+        let root = dir.canonicalize().unwrap();
+        let mut ws = Workspace::new();
+        ws.open(root.clone()).unwrap();
+
+        // Create file and folder.
+        let file = ws.create_file(&root.join("src"), "new.rs").unwrap();
+        assert_eq!(file, root.join("src/new.rs"));
+        assert!(file.is_file());
+        let folder = ws.create_dir(&root, "docs").unwrap();
+        assert!(folder.is_dir());
+        assert!(ws.create_file(&root, "new.rs").unwrap().is_file());
+        assert!(ws.create_file(&root, "new.rs").is_err());
+        assert!(ws.create_dir(&root, "docs").is_err());
+
+        // Invalid names and paths outside the workspace are rejected.
+        for bad in ["", " ", ".", "..", "a/b", "a\\b", "a\0b"] {
+            assert!(ws.create_file(&root, bad).is_err(), "accepted {bad:?}");
+            assert!(ws.create_dir(&root, bad).is_err(), "accepted {bad:?}");
+            assert!(ws.rename_entry(&file, bad).is_err(), "accepted {bad:?}");
+        }
+        let outside = std::env::temp_dir();
+        assert!(ws.create_file(&outside, "escape.txt").is_err());
+        assert!(ws.create_dir(&outside, "escape-dir").is_err());
+        assert!(ws.rename_entry(&outside.join("nope"), "x").is_err());
+        assert!(ws.delete_entry(&outside).is_err());
+
+        // Symlinked parents that escape the workspace are rejected.
+        #[cfg(unix)]
+        {
+            let link = root.join("link");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert!(ws.create_file(&link, "escape.txt").is_err());
+            std::fs::remove_file(&link).unwrap();
+        }
+
+        // Rename files, folders, and refuse overwrites.
+        let renamed = ws.rename_entry(&file, "renamed.rs").unwrap();
+        assert_eq!(renamed, root.join("src/renamed.rs"));
+        assert!(!file.exists());
+        std::fs::write(root.join("src/other.rs"), "x").unwrap();
+        assert!(ws.rename_entry(&renamed, "other.rs").is_err());
+        assert!(renamed.exists());
+        let moved = ws.rename_entry(&folder, "manuals").unwrap();
+        assert_eq!(moved, root.join("manuals"));
+        assert!(moved.is_dir());
+
+        // The root itself can never be renamed or deleted.
+        assert!(ws.rename_entry(&root, "elsewhere").is_err());
+        assert!(ws.delete_entry(&root).is_err());
+
+        // Reload refreshes the tree after filesystem mutations; collapse_all
+        // keeps only the root expanded.
+        ws.reload();
+        ws.expand(&root.join("src"));
+        ws.collapse_all();
+        let rows = ws.rows();
+        assert_eq!(rows.len(), 4);
+        assert!(rows.iter().all(|row| row.depth == 0));
+        ws.delete_entry(&renamed).unwrap();
+        assert!(!renamed.exists());
+        ws.delete_entry(&moved).unwrap();
+        assert!(!moved.exists());
+
+        // Deleting a symlink removes the link, not its target.
+        #[cfg(unix)]
+        {
+            let target = outside.join(format!("bucode-ws-delete-target-{}", std::process::id()));
+            std::fs::write(&target, "keep").unwrap();
+            let link = root.join("delete-link");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            ws.delete_entry(&link).unwrap();
+            assert!(!link.exists());
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+            std::fs::remove_file(&target).unwrap();
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
