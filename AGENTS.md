@@ -203,3 +203,37 @@ Types: `feat`, `fix`, `perf`, `refactor`, `test`, `docs`, `build`, `chore`,
 - If a bench/check reveals a regression, fix or revert before committing.
 - Keep commits reviewable: one concern per commit; if a task grows, split it
   into small conventional commits as each piece lands.
+
+## 7. Subagent delegation and parallelism
+
+Use subagents heavily. For any non-trivial task, decompose the work and
+delegate independent pieces instead of doing everything serially in one agent.
+
+- **Break work down aggressively.** Leave one lead agent per task and split
+  the remaining work into parallel, self-contained subagents by subsystem,
+  file ownership, crate migration, implementation, tests, research, or
+  benchmark verification. Each subagent should also spawn further subagents
+  for separable parts of its own assignment rather than working serially when
+  parallel work is available.
+- **Give every subagent a complete brief:** goal, owned files (disjoint from
+  all other active agents), constraints from this file, relevant crate/API
+  research, optimization proof expectations, verification commands, and commit
+  instructions.
+- **No shared-file collisions.** Only one agent may edit a file at a time.
+  Integration hooks in shared files (`mod.rs`, `editor.rs`, `Cargo.toml`,
+  etc.) need an explicit owner or must be isolated. Children must not overwrite
+  another agent's changes and must not touch unrelated files.
+- **Small isolated commits.** Subagents must commit coherent verified chunks
+  in Conventional Commit style using explicit `git add <owned files>` (never
+  `git add -A` or `git commit -a` while other agents have uncommitted work).
+  If unrelated in-progress work blocks a full build/test, run isolated or
+  targeted verification and note that in the commit body/report.
+- **Lead owns integration.** The lead agent collects child results, resolves
+  interface mismatches, runs the final `cargo check --all-targets --offline`,
+  full tests, and relevant benchmarks, then makes integration commits. Review
+  child diffs for correctness, benchmark impact, and adherence to §1–§5 before
+  accepting them.
+- **Avoid duplicated or trivial delegation.** Do not spawn agents on the same
+  files or repeat already-running work; use parallel children when their
+  scopes are genuinely independent. Keep each child's report concrete:
+  changed files, crates used, commands/results, and deferred items.
