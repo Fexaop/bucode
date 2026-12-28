@@ -51,6 +51,9 @@ pub struct Workspace {
     pub expanded: HashSet<PathBuf>,
     pub selected: Option<PathBuf>,
     pub file_index: Vec<PathBuf>,
+    /// Bumped whenever `file_index` is rebuilt so UI caches can reuse an
+    /// `Arc` snapshot without hashing or cloning all paths every search.
+    pub file_index_generation: u64,
     pub git_branch: Option<String>,
     /// Extra exclude globs (`files.exclude` settings).
     pub excludes: Vec<String>,
@@ -118,6 +121,7 @@ impl Workspace {
         });
         let file_index = collect_files_in(&root, 50_000, &self.exclude_matcher);
         self.file_index = file_index;
+        self.file_index_generation = self.file_index_generation.wrapping_add(1);
         self.git_branch = read_git_branch(&root);
         Ok(())
     }

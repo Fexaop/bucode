@@ -313,6 +313,142 @@ enum AutosaveCommand {
 /// One lazy scheduler thread per workbench coalesces afterDelay autosave
 /// timers for all dirty documents instead of spawning a sleeping thread per
 /// edit.
+struct SearchJob {
+    root: PathBuf,
+    files: Arc<Vec<PathBuf>>,
+    query: String,
+    excludes: Vec<String>,
+    options: crate::model::workspace::SearchOptions,
+    token: u64,
+    generation: u64,
+}
+
+struct SearchScheduler {
+    tx: Option<Sender<SearchJob>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl SearchScheduler {
+    fn new(tx: Sender<SearchJob>, thread: JoinHandle<()>) -> Self {
+        Self {
+            tx: Some(tx),
+            thread: Some(thread),
+        }
+    }
+
+    fn schedule(&self, job: SearchJob) -> bool {
+        self.tx.as_ref().is_some_and(|tx| tx.send(job).is_ok())
+    }
+
+    fn shutdown(&mut self) {
+        self.tx.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for SearchScheduler {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// One reusable workspace-search worker. Rapid queries replace the pending
+/// job during the debounce window instead of spawning a sleeping thread per
+/// keystroke, and a token mismatch cancels an in-flight scan between files.
+fn search_worker(
+    rx: mpsc::Receiver<SearchJob>,
+    ui: UiSender,
+    weak: WeakEntity<Workbench>,
+    token: Arc<std::sync::atomic::AtomicU64>,
+) {
+    let mut job = match rx.recv() {
+        Ok(job) => job,
+        Err(_) => return,
+    };
+    loop {
+        let mut deadline = Instant::now() + Duration::from_millis(80);
+        let mut disconnected = false;
+        loop {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            match rx.recv_timeout(remaining) {
+                Ok(next) => {
+                    job = next;
+                    deadline = Instant::now() + Duration::from_millis(80);
+                }
+                Err(RecvTimeoutError::Timeout) => break,
+                Err(RecvTimeoutError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+        if disconnected {
+            return;
+        }
+        let job_token = job.token;
+        if token.load(std::sync::atomic::Ordering::SeqCst) != job_token {
+            job = match rx.recv() {
+                Ok(job) => job,
+                Err(_) => return,
+            };
+            continue;
+        }
+        let result = {
+            let cancelled = || {
+                token.load(std::sync::atomic::Ordering::SeqCst) != job_token
+            };
+            crate::model::workspace::search_text_in_files_with_options_cancellable(
+                &job.root,
+                &job.files,
+                &job.query,
+                300,
+                &job.excludes,
+                &job.options,
+                &cancelled,
+            )
+        };
+        if token.load(std::sync::atomic::Ordering::SeqCst) != job_token {
+            job = match rx.recv() {
+                Ok(job) => job,
+                Err(_) => return,
+            };
+            continue;
+        }
+        let generation = job.generation;
+        let (hits, error) = match result {
+            Ok(hits) => (hits, None),
+            Err(error) => (Vec::new(), Some(error)),
+        };
+        let count = hits.len();
+        let _ = ui.send(move |app| {
+            weak.update(app, |wb, cx| {
+                if generation == wb.search_generation {
+                    wb.search_results = hits;
+                    wb.search_running = false;
+                    wb.search_searched = true;
+                    wb.search_error = error.clone();
+                    wb.status_message = Some(match &error {
+                        Some(error) => error.clone(),
+                        None => format!(
+                            "Search: {count} result{}",
+                            if count == 1 { "" } else { "s" }
+                        ),
+                    });
+                }
+                cx.notify();
+            });
+        });
+        job = match rx.recv() {
+            Ok(job) => job,
+            Err(_) => return,
+        };
+    }
+}
+
 struct AutosaveScheduler {
     tx: Option<Sender<AutosaveCommand>>,
     thread: Option<JoinHandle<()>>,
@@ -1655,6 +1791,8 @@ pub struct Workbench {
     pub search_field: SearchField,
     search_generation: u64,
     search_token: Arc<std::sync::atomic::AtomicU64>,
+    search_scheduler: Option<SearchScheduler>,
+    search_files_cache: Option<(u64, Arc<Vec<PathBuf>>)>,
 
     pub status_message: Option<String>,
     pub notifications: Vec<ExtToastNotification>,
@@ -1907,6 +2045,8 @@ impl Workbench {
             search_field: SearchField::Query,
             search_generation: 0,
             search_token: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            search_scheduler: None,
+            search_files_cache: None,
             status_message: None,
             notifications: Vec::new(),
             notification_counter: 0,
@@ -5493,6 +5633,11 @@ impl Render for Workbench {
 impl Drop for Workbench {
     fn drop(&mut self) {
         if let Some(mut scheduler) = self.autosave_scheduler.take() {
+            scheduler.shutdown();
+        }
+        if let Some(mut scheduler) = self.search_scheduler.take() {
+            // Cancel any in-flight scan before joining the worker.
+            self.search_token.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             scheduler.shutdown();
         }
         if self.session_dirty {

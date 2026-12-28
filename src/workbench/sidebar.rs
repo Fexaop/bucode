@@ -1,7 +1,7 @@
 //! Activity bar and side bar: Explorer tree, Search results, Source Control.
 
 use std::path::PathBuf;
-use std::thread;
+use std::sync::Arc;
 
 use blenderui::prelude::*;
 
@@ -10,12 +10,11 @@ const MAX_DEBUG_VARIABLE_ROWS: usize = 512;
 
 use crate::model::document::Position;
 use crate::model::syntax::Language;
-use crate::model::workspace::{
-    SearchOptions, search_text_in_files_with_options,
-};
+use crate::model::workspace::SearchOptions;
 
 use super::{
-    ContextMenuState, ContextMenuTarget, FocusArea, SidebarView, Workbench,
+    ContextMenuState, ContextMenuTarget, FocusArea, SearchJob, SearchScheduler, SidebarView,
+    Workbench,
 };
 
 /// A small colored file badge (or a generic document icon).
@@ -1799,7 +1798,6 @@ impl Workbench {
             .search_token
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             + 1;
-        let shared_token = self.search_token.clone();
         let query = self.search_query.clone();
         self.search_results.clear();
         let Some(root) = self.workspace.root.clone() else {
@@ -1830,52 +1828,62 @@ impl Workbench {
             include: parse_patterns(&self.search_include),
             exclude: parse_patterns(&self.search_exclude),
         };
-        let files: Vec<PathBuf> = self
-            .workspace
-            .file_index
-            .iter()
-            .take(20_000)
-            .cloned()
-            .collect();
-        let sender = cx.ui_sender();
-        let weak = cx.weak_entity();
-        let _ = thread::Builder::new()
-            .name("bucode-search".into())
-            .spawn(move || {
-                // Coalesce rapid keystrokes: only the latest query scans.
-                thread::sleep(std::time::Duration::from_millis(80));
-                if shared_token.load(std::sync::atomic::Ordering::SeqCst) != token {
-                    return;
-                }
-                let result = search_text_in_files_with_options(
-                    &root, &files, &query, 300, &excludes, &options,
+        let file_generation = self.workspace.file_index_generation;
+        let files: Arc<Vec<PathBuf>> = match &self.search_files_cache {
+            Some((cached_generation, files)) if *cached_generation == file_generation => {
+                Arc::clone(files)
+            }
+            _ => {
+                let files: Arc<Vec<PathBuf>> = Arc::new(
+                    self.workspace
+                        .file_index
+                        .iter()
+                        .take(20_000)
+                        .cloned()
+                        .collect(),
                 );
-                if shared_token.load(std::sync::atomic::Ordering::SeqCst) != token {
+                self.search_files_cache = Some((file_generation, Arc::clone(&files)));
+                files
+            }
+        };
+        if self.search_scheduler.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let sender = cx.ui_sender();
+            let weak = cx.weak_entity();
+            let shared_token = self.search_token.clone();
+            match std::thread::Builder::new()
+                .name("bucode-search".into())
+                .spawn(move || super::search_worker(rx, sender, weak, shared_token))
+            {
+                Ok(handle) => {
+                    self.search_scheduler = Some(SearchScheduler::new(tx, handle));
+                }
+                Err(error) => {
+                    self.search_running = false;
+                    self.search_error = Some(format!("Search worker failed: {error}"));
                     return;
                 }
-                let (hits, error) = match result {
-                    Ok(hits) => (hits, None),
-                    Err(error) => (Vec::new(), Some(error)),
-                };
-                let count = hits.len();
-                sender.send(move |app| {
-                    weak.update(app, |wb, cx| {
-                        if generation == wb.search_generation {
-                            wb.search_results = hits;
-                            wb.search_running = false;
-                            wb.search_searched = true;
-                            wb.search_error = error.clone();
-                            wb.status_message = Some(match &error {
-                                Some(error) => error.clone(),
-                                None => format!(
-                                    "Search: {count} result{}",
-                                    if count == 1 { "" } else { "s" }
-                                ),
-                            });
-                        }
-                        cx.notify();
-                    });
-                });
-            });
+            }
+        }
+        let job = SearchJob {
+            root,
+            files,
+            query,
+            excludes,
+            options,
+            token,
+            generation,
+        };
+        let sent = self
+            .search_scheduler
+            .as_ref()
+            .is_some_and(|scheduler| scheduler.schedule(job));
+        if !sent {
+            if let Some(mut scheduler) = self.search_scheduler.take() {
+                scheduler.shutdown();
+            }
+            self.search_running = false;
+            self.search_error = Some("Search worker stopped".into());
+        }
     }
 }
