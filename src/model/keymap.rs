@@ -977,6 +977,20 @@ mod tests {
     }
 
     #[test]
+    fn shift_alt_a_toggles_block_comment_in_editor() {
+        let km = Keymap::with_defaults();
+        let chord = Chord::parse("shift+alt+a").unwrap();
+        assert_eq!(
+            km.lookup(&[chord.clone()], &ctx_editor()),
+            Lookup::Exact("edit.toggle_block_comment".into())
+        );
+        assert_eq!(
+            km.lookup(&[chord], &KeyContext::default()),
+            Lookup::None
+        );
+    }
+
+    #[test]
     fn editor_only_commands_are_scoped_out_of_terminal() {
         let km = Keymap::with_defaults();
         let terminal = KeyContext {

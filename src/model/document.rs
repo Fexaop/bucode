@@ -182,6 +182,49 @@ pub fn byte_of_col(line: &str, col: usize) -> usize {
         .unwrap_or(line.len())
 }
 
+fn find_last_token_at_or_before(line: &str, token: &str, max_start_col: usize) -> Option<usize> {
+    let token_len = token.chars().count();
+    let line_len = line.chars().count();
+    if token_len == 0 || line_len < token_len {
+        return None;
+    }
+    let max_start = max_start_col.min(line_len - token_len);
+    let prefix_end = byte_of_col(line, max_start + token_len);
+    let idx = line[..prefix_end].rfind(token)?;
+    Some(col_of_byte(line, idx))
+}
+
+fn find_first_token_from(line: &str, token: &str, from_col: usize) -> Option<usize> {
+    if token.is_empty() {
+        return None;
+    }
+    let line_len = line.chars().count();
+    let from = from_col.min(line_len);
+    let from_byte = byte_of_col(line, from);
+    let rel = line[from_byte..].find(token)?;
+    Some(col_of_byte(line, from_byte + rel))
+}
+
+fn shift_position_after_insert(pos: Position, at: Position, text: &str) -> Position {
+    let newlines = memchr::memchr_iter(b'\n', text.as_bytes()).count();
+    if newlines == 0 {
+        let len = text.chars().count();
+        if pos.line == at.line && pos.col >= at.col {
+            return Position::new(pos.line, pos.col + len);
+        }
+        return pos;
+    }
+    if pos.line == at.line && pos.col > at.col {
+        let last_len = text.rsplit('\n').next().unwrap_or("").chars().count();
+        let delta = pos.col - at.col;
+        return Position::new(at.line + newlines, last_len + delta);
+    }
+    if pos.line > at.line {
+        return Position::new(pos.line + newlines, pos.col);
+    }
+    pos
+}
+
 pub fn col_of_byte(line: &str, byte: usize) -> usize {
     let mut byte = byte.min(line.len());
     while byte > 0 && !line.is_char_boundary(byte) {
@@ -1950,6 +1993,220 @@ impl TextDocument {
         true
     }
 
+    /// Toggle a block comment around the selection (or at the cursor) using
+    /// the language's block-comment delimiters, matching VS Code's
+    /// BlockCommentCommand behavior. Returns false when unsupported.
+    pub fn toggle_block_comment(&mut self) -> bool {
+        let Some((start_token_raw, end_token_raw)) = self.language.block_comment() else {
+            return false;
+        };
+        if start_token_raw.is_empty() || end_token_raw.is_empty() {
+            return false;
+        }
+        let insert_space = true;
+        let (sel_start, sel_end) = self
+            .selected_range()
+            .unwrap_or_else(|| (self.cursor(), self.cursor()));
+        let start_line_text = self.line_owned(sel_start.line);
+        let end_line_text = if sel_end.line == sel_start.line {
+            start_line_text.clone()
+        } else {
+            self.line_owned(sel_end.line)
+        };
+        let start_token_len = start_token_raw.chars().count();
+        let end_token_len = end_token_raw.chars().count();
+
+        let mut start_idx = find_last_token_at_or_before(
+            &start_line_text,
+            &start_token_raw,
+            sel_start.col + start_token_len,
+        );
+        let mut end_idx = find_first_token_from(
+            &end_line_text,
+            &end_token_raw,
+            sel_end.col.saturating_sub(end_token_len),
+        );
+        if let (Some(si), Some(ei)) = (start_idx, end_idx) {
+            let mut force_add = false;
+            if sel_start.line == sel_end.line {
+                let a = si + start_token_len;
+                let b = ei;
+                let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                let between_start = byte_of_col(&start_line_text, lo);
+                let between_end = byte_of_col(&start_line_text, hi);
+                if start_line_text[between_start..between_end].contains(&end_token_raw) {
+                    force_add = true;
+                }
+            } else {
+                let after_start = byte_of_col(&start_line_text, si + start_token_len);
+                let before_end = byte_of_col(&end_line_text, ei);
+                if start_line_text[after_start..].contains(&end_token_raw)
+                    || end_line_text[..before_end].contains(&end_token_raw)
+                {
+                    force_add = true;
+                }
+            }
+            if force_add {
+                start_idx = None;
+                end_idx = None;
+            }
+        }
+
+        if let (Some(si), Some(ei)) = (start_idx, end_idx) {
+            // Remove an existing comment, treating optional padding spaces as
+            // part of the delimiters when present.
+            let mut start_token = start_token_raw;
+            let mut end_token = end_token_raw;
+            let mut end_idx = ei;
+            if insert_space {
+                let after_start = si + start_token_len;
+                if self
+                    .line(sel_start.line)
+                    .chars()
+                    .nth(after_start)
+                    .is_some_and(|ch| ch == ' ')
+                {
+                    start_token.push(' ');
+                }
+                if end_idx > 0
+                    && self
+                        .line(sel_end.line)
+                        .chars()
+                        .nth(end_idx - 1)
+                        .is_some_and(|ch| ch == ' ')
+                {
+                    end_token.insert(0, ' ');
+                    end_idx -= 1;
+                }
+            }
+            let start_token_len = start_token.chars().count();
+            let end_token_len = end_token.chars().count();
+            let inner_start = Position::new(sel_start.line, si + start_token_len);
+            let inner_end = Position::new(sel_end.line, end_idx);
+            let comment_start =
+                Position::new(inner_start.line, si);
+            let comment_end = Position::new(inner_end.line, end_idx + end_token_len);
+            if inner_start >= inner_end {
+                // Continuously delete the whole empty comment.
+                self.commit(
+                    comment_start,
+                    comment_end,
+                    "",
+                    Selection::new(comment_start),
+                    Coalesce::None,
+                );
+            } else {
+                let edits = [
+                    (comment_start, inner_start, ""),
+                    (inner_end, comment_end, ""),
+                ];
+                let cursor = if inner_start.line == inner_end.line {
+                    Position::new(
+                        inner_end.line,
+                        inner_end.col.saturating_sub(start_token_len),
+                    )
+                } else {
+                    inner_end
+                };
+                self.apply_edits_atomic(
+                    &edits,
+                    Selection::between(comment_start, cursor),
+                );
+            }
+            return true;
+        }
+
+        // No matching pair found: add a block comment.
+        if sel_start == sel_end {
+            let text = format!("{start_token_raw}  {end_token_raw}");
+            let cursor = Self::end_of_text(sel_start, &format!("{start_token_raw} "));
+            self.commit(
+                sel_start,
+                sel_start,
+                &text,
+                Selection::new(cursor),
+                Coalesce::None,
+            );
+        } else {
+            let start_ins = if insert_space {
+                format!("{start_token_raw} ")
+            } else {
+                start_token_raw
+            };
+            let end_ins = if insert_space {
+                format!(" {end_token_raw}")
+            } else {
+                end_token_raw
+            };
+            let edits = [
+                (sel_start, sel_start, start_ins.as_str()),
+                (sel_end, sel_end, end_ins.as_str()),
+            ];
+            let anchor = Self::end_of_text(sel_start, &start_ins);
+            let cursor = shift_position_after_insert(sel_end, sel_start, &start_ins);
+            self.apply_edits_atomic(&edits, Selection::between(anchor, cursor));
+        }
+        true
+    }
+
+    /// Apply disjoint edits as a single undo entry. `edits` must be ordered
+    /// left-to-right by start position and non-overlapping.
+    fn apply_edits_atomic(
+        &mut self,
+        edits: &[(Position, Position, &str)],
+        selection_after: Selection,
+    ) -> bool {
+        let Some(first) = edits.first() else {
+            return false;
+        };
+        let mut prev_end = self.clamp_pos(first.1).max(self.clamp_pos(first.0));
+        for (start, end, _) in edits.iter().skip(1) {
+            let start = self.clamp_pos(*start);
+            let end = self.clamp_pos(*end).max(start);
+            if start < prev_end {
+                return false;
+            }
+            prev_end = end;
+        }
+        self.snippet = None;
+        let before = self.selection;
+        let before_rev = self.revision;
+        let after_rev = self.next_revision;
+        self.next_revision = self.next_revision.wrapping_add(1);
+        self.revision = after_rev;
+        self.redo.clear();
+        let mut undo_edits = Vec::with_capacity(edits.len());
+        // Apply right-to-left so earlier edit coordinates stay valid.
+        for (start, end, text) in edits.iter().rev() {
+            let (start, end) = self.clamp_range(*start, *end);
+            let old_text = self.replace_span_valid(start, end, text);
+            undo_edits.push(UndoEdit {
+                start,
+                old_text,
+                new_text: (*text).to_string(),
+            });
+        }
+        let after = Selection::between(
+            self.clamp_pos(selection_after.anchor),
+            self.clamp_pos(selection_after.cursor),
+        );
+        self.undo.push(UndoEntry {
+            edits: undo_edits,
+            before,
+            after,
+            coalesce: Coalesce::None,
+            before_rev,
+            after_rev,
+        });
+        if self.undo.len() > 2000 {
+            self.undo.remove(0);
+        }
+        self.selection = after;
+        self.refresh_dirty();
+        self.goal_col = None;
+        true
+    }
+
     pub fn insert_newline(&mut self) {
         let (s, e) = match self.selected_range() {
             Some(r) => r,
@@ -2879,6 +3136,154 @@ mod tests {
         // Plain text has no line comment
         let mut t = doc("hello");
         assert!(!t.toggle_line_comment());
+    }
+
+    #[test]
+    fn toggle_block_comment_wraps_and_unwraps_selections() {
+        let mut d = TextDocument::from_text(Some(PathBuf::from("a.rs")), "let a = 1;");
+        d.set_selection(Position::new(0, 4), Position::new(0, 5));
+        assert!(d.toggle_block_comment());
+        assert_eq!(d.text(), "let /* a */ = 1;");
+        assert_eq!(
+            d.selection,
+            Selection::between(Position::new(0, 7), Position::new(0, 8))
+        );
+        assert!(d.toggle_block_comment());
+        assert_eq!(d.text(), "let a = 1;");
+        assert_eq!(
+            d.selection,
+            Selection::between(Position::new(0, 4), Position::new(0, 5))
+        );
+
+        // Multi-line selections wrap and restore exactly.
+        let mut m = TextDocument::from_text(Some(PathBuf::from("a.rs")), "foo\nbar");
+        m.set_selection(Position::new(0, 1), Position::new(1, 2));
+        assert!(m.toggle_block_comment());
+        assert_eq!(m.text(), "f/* oo\nba */r");
+        assert_eq!(
+            m.selection,
+            Selection::between(Position::new(0, 4), Position::new(1, 2))
+        );
+        assert!(m.toggle_block_comment());
+        assert_eq!(m.text(), "foo\nbar");
+        assert_eq!(
+            m.selection,
+            Selection::between(Position::new(0, 1), Position::new(1, 2))
+        );
+
+        // Empty selection inserts an empty comment pair with the cursor
+        // between the padding spaces; toggling again removes the pair.
+        let mut c = TextDocument::from_text(Some(PathBuf::from("a.rs")), "abc");
+        c.set_cursor(Position::new(0, 1), false);
+        assert!(c.toggle_block_comment());
+        assert_eq!(c.text(), "a/*  */bc");
+        assert_eq!(c.cursor(), Position::new(0, 4));
+        assert!(c.toggle_block_comment());
+        assert_eq!(c.text(), "abc");
+        assert_eq!(c.cursor(), Position::new(0, 1));
+
+        // Plain text has no block comment delimiters.
+        let mut t = doc("hello");
+        t.set_selection(Position::new(0, 0), Position::new(0, 5));
+        assert!(!t.toggle_block_comment());
+        assert_eq!(t.text(), "hello");
+    }
+
+    #[test]
+    fn toggle_block_comment_is_atomic_for_undo_redo() {
+        let mut d = TextDocument::from_text(Some(PathBuf::from("a.rs")), "foo bar");
+        d.set_selection(Position::new(0, 0), Position::new(0, 3));
+        assert!(d.toggle_block_comment());
+        assert_eq!(d.text(), "/* foo */ bar");
+        assert_eq!(
+            d.selection,
+            Selection::between(Position::new(0, 3), Position::new(0, 6))
+        );
+        assert!(d.undo());
+        assert_eq!(d.text(), "foo bar");
+        assert_eq!(
+            d.selection,
+            Selection::between(Position::new(0, 0), Position::new(0, 3))
+        );
+        assert!(d.can_redo());
+        assert!(d.redo());
+        assert_eq!(d.text(), "/* foo */ bar");
+        assert_eq!(
+            d.selection,
+            Selection::between(Position::new(0, 3), Position::new(0, 6))
+        );
+    }
+
+    #[test]
+    fn toggle_block_comment_handles_spaces_unicode_and_language_defaults() {
+        let mut spaced = TextDocument::from_text(Some(PathBuf::from("a.rs")), "/* x */");
+        spaced.set_selection(Position::new(0, 3), Position::new(0, 4));
+        assert!(spaced.toggle_block_comment());
+        assert_eq!(spaced.text(), "x");
+        assert_eq!(
+            spaced.selection,
+            Selection::between(Position::new(0, 0), Position::new(0, 1))
+        );
+
+        let mut tight = TextDocument::from_text(Some(PathBuf::from("a.rs")), "/*x*/");
+        tight.set_selection(Position::new(0, 2), Position::new(0, 3));
+        assert!(tight.toggle_block_comment());
+        assert_eq!(tight.text(), "x");
+
+        let mut empty = TextDocument::from_text(Some(PathBuf::from("a.rs")), "/*  */");
+        empty.set_cursor(Position::new(0, 3), false);
+        assert!(empty.toggle_block_comment());
+        assert_eq!(empty.text(), "");
+        assert_eq!(empty.cursor(), Position::new(0, 0));
+
+        let mut unicode = TextDocument::from_text(Some(PathBuf::from("a.rs")), "é let x;");
+        unicode.set_selection(Position::new(0, 6), Position::new(0, 7));
+        assert!(unicode.toggle_block_comment());
+        assert_eq!(unicode.text(), "é let /* x */;");
+        assert_eq!(
+            unicode.selection,
+            Selection::between(Position::new(0, 9), Position::new(0, 10))
+        );
+        assert!(unicode.toggle_block_comment());
+        assert_eq!(unicode.text(), "é let x;");
+        assert_eq!(
+            unicode.selection,
+            Selection::between(Position::new(0, 6), Position::new(0, 7))
+        );
+
+        let mut html = TextDocument::from_text(Some(PathBuf::from("a.html")), "<p>");
+        html.set_selection(Position::new(0, 0), Position::new(0, 3));
+        assert!(html.toggle_block_comment());
+        assert_eq!(html.text(), "<!-- <p> -->");
+        assert!(html.toggle_block_comment());
+        assert_eq!(html.text(), "<p>");
+
+        let mut py = TextDocument::from_text(Some(PathBuf::from("a.py")), "x = 1");
+        py.set_selection(Position::new(0, 0), Position::new(0, 1));
+        assert!(py.toggle_block_comment());
+        assert_eq!(py.text(), "\"\"\" x \"\"\" = 1");
+        // Removing symmetric triple-quote delimiters requires the selection
+        // to bracket the comment tokens, matching VS Code's token lookup.
+        py.set_selection(Position::new(0, 0), Position::new(0, 9));
+        assert!(py.toggle_block_comment());
+        assert_eq!(py.text(), "x = 1");
+        assert_eq!(
+            py.selection,
+            Selection::between(Position::new(0, 0), Position::new(0, 1))
+        );
+
+        let id = "bucode-doc-cfg-block-comment-test";
+        let mut custom = configured_doc(
+            id,
+            serde_json::json!({ "comments": { "blockComment": ["<#", "#>"] } }),
+            "abc",
+        );
+        custom.set_selection(Position::new(0, 0), Position::new(0, 3));
+        assert!(custom.toggle_block_comment());
+        assert_eq!(custom.text(), "<# abc #>");
+        assert!(custom.toggle_block_comment());
+        assert_eq!(custom.text(), "abc");
+        crate::model::syntax::set_runtime_language_configuration(id, None);
     }
 
     #[test]

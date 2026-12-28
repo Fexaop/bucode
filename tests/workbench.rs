@@ -1333,6 +1333,40 @@ fn auto_pairs_and_toggle_comment_via_keys() {
 }
 
 #[test]
+fn toggle_block_comment_command_updates_buffer() {
+    let dir = temp_dir("block-comment");
+    let file = dir.join("a.rs");
+    std::fs::write(&file, "let x = 1;\n").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            wb.docs[0]
+                .doc
+                .set_selection(Position::new(0, 4), Position::new(0, 5));
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.toggle_block_comment", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "let /* x */ = 1;\n");
+        assert_eq!(
+            wb(&h, cx).docs[0].doc.selection,
+            bucode::model::document::Selection::between(
+                Position::new(0, 7),
+                Position::new(0, 8)
+            )
+        );
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.toggle_block_comment", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "let x = 1;\n");
+    });
+}
+
+#[test]
 fn settings_keybindings_and_theme_palette() {
     let dir = temp_dir("config");
     std::fs::write(dir.join("a.txt"), "hello\n").unwrap();

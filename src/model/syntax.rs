@@ -1514,6 +1514,44 @@ impl Language {
         }
     }
 
+    /// Block comment delimiter pair for comment toggling, if the language has
+    /// one. Runtime/extension configuration overrides builtin defaults.
+    pub fn block_comment(self) -> Option<(String, String)> {
+        if let Some(config) = self.language_configuration() {
+            if let Some((open, close)) = config.block_comment.clone() {
+                if open.is_empty() || close.is_empty() {
+                    return None;
+                }
+                return Some((open, close));
+            }
+        }
+        let (open, close) = match self {
+            Language::Rust
+            | Language::C
+            | Language::Cpp
+            | Language::Go
+            | Language::Java
+            | Language::JavaScript
+            | Language::TypeScript
+            | Language::Json
+            | Language::CSharp
+            | Language::Swift
+            | Language::Php
+            | Language::Sql
+            | Language::Css => ("/*", "*/"),
+            Language::Html | Language::Xml | Language::Markdown => ("<!--", "-->"),
+            Language::Python => ("\"\"\"", "\"\"\""),
+            Language::Ruby => ("=begin", "=end"),
+            Language::Lua => ("--[[", "]]"),
+            Language::Shell
+            | Language::Toml
+            | Language::Yaml
+            | Language::Plain
+            | Language::Custom(_) => return None,
+        };
+        Some((open.to_string(), close.to_string()))
+    }
+
     pub fn indent_folds(self) -> bool {
         matches!(self, Language::Python | Language::Yaml)
     }

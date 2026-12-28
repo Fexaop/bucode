@@ -4105,6 +4105,12 @@ impl Workbench {
                 }
                 self.ensure_cursor_visible();
             }
+            "edit.toggle_block_comment" => {
+                if let Some(open) = self.active_doc_mut() {
+                    open.doc.toggle_block_comment();
+                }
+                self.ensure_cursor_visible();
+            }
             "selection.select_all" => {
                 if let Some(open) = self.active_doc_mut() {
                     open.doc.select_all();

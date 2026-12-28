@@ -328,6 +328,12 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Ctrl+/"),
     },
     Command {
+        id: "edit.toggle_block_comment",
+        title: "Toggle Block Comment",
+        group: CommandGroup::Edit,
+        keybinding: Some("Shift+Alt+A"),
+    },
+    Command {
         id: "edit.delete_line",
         title: "Delete Line",
         group: CommandGroup::Edit,
