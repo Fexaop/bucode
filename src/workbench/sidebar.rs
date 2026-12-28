@@ -5,6 +5,9 @@ use std::thread;
 
 use blenderui::prelude::*;
 
+const MAX_DEBUG_VARIABLE_DEPTH: usize = 32;
+const MAX_DEBUG_VARIABLE_ROWS: usize = 512;
+
 use crate::model::document::Position;
 use crate::model::syntax::Language;
 use crate::model::workspace::{
@@ -698,12 +701,16 @@ impl Workbench {
                                 }),
                         );
                     }
+                    let mut ancestors = Vec::new();
+                    let mut rows = MAX_DEBUG_VARIABLE_ROWS;
                     body = self.render_debug_variable_rows(
                         body,
                         scope.variables_reference,
                         scope.variables_reference,
                         0,
                         &si.to_string(),
+                        &mut ancestors,
+                        &mut rows,
                         cx,
                     );
                 }
@@ -808,12 +815,16 @@ impl Workbench {
                     }
                     body = body.child(row);
                     if expanded {
+                        let mut ancestors = Vec::new();
+                        let mut rows = MAX_DEBUG_VARIABLE_ROWS;
                         body = self.render_debug_variable_rows(
                             body,
                             watch_ref,
                             watch_ref,
                             0,
                             &format!("watch-{i}"),
+                            &mut ancestors,
+                            &mut rows,
                             cx,
                         );
                     }
@@ -1272,14 +1283,27 @@ impl Workbench {
         target_ref: i64,
         depth: usize,
         path_prefix: &str,
+        ancestors: &mut Vec<i64>,
+        rows_left: &mut usize,
         cx: &mut Context<Self>,
     ) -> Div {
+        if depth > MAX_DEBUG_VARIABLE_DEPTH
+            || *rows_left == 0
+            || ancestors.contains(&variables_ref)
+        {
+            return body;
+        }
+        ancestors.push(variables_ref);
         let vars = self
             .debug
             .selected_variables(variables_ref)
             .cloned()
             .unwrap_or_default();
         for (vi, var) in vars.iter().enumerate() {
+            if *rows_left == 0 {
+                break;
+            }
+            *rows_left = rows_left.saturating_sub(1);
             let item_path = format!("{path_prefix}-{vi}");
             let has_children = var.variables_reference > 0;
             let is_expanded = has_children
@@ -1367,10 +1391,13 @@ impl Workbench {
                     child_ref,
                     depth + 1,
                     &item_path,
+                    ancestors,
+                    rows_left,
                     cx,
                 );
             }
         }
+        ancestors.pop();
         if let Some((loaded, total)) = self.debug.selected_has_more_variables(variables_ref) {
             let loading = self.debug.selected_paging_loading(variables_ref);
             let label = if loading {
@@ -1710,13 +1737,33 @@ impl Workbench {
                         .id(hit_id)
                         .class("search-hit")
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.load_file(&p);
-                            if let Some(open) = this.active_doc_mut() {
-                                open.doc.set_cursor(
-                                    crate::model::document::Position::new(line, col),
-                                    false,
-                                );
-                                open.scroll_y = (line as f32 * super::LINE_H - 80.0).max(0.0);
+                            let target = p.canonicalize().unwrap_or_else(|_| p.clone());
+                            this.load_file(&target);
+                            let opened = this
+                                .active_doc()
+                                .and_then(|open| open.doc.path.as_deref())
+                                .is_some_and(|active| active == target.as_path());
+                            if opened {
+                                this.refresh_active_wrap();
+                                if let Some(open) = this.active_doc_mut() {
+                                    let line_count = open.doc.line_count();
+                                    let l = line.min(line_count.saturating_sub(1));
+                                    let c = col.min(open.doc.line_len(l));
+                                    open.doc.set_cursor(
+                                        crate::model::document::Position::new(l, c),
+                                        false,
+                                    );
+                                    let row = open
+                                        .wrap
+                                        .as_ref()
+                                        .and_then(|w| w.row_of_position(l, c))
+                                        .map(|(r, _)| r)
+                                        .unwrap_or(l);
+                                    open.scroll_y =
+                                        (row as f32 * super::LINE_H - 80.0).max(0.0);
+                                }
+                                this.ensure_cursor_visible();
+                                this.clamp_scroll();
                             }
                             this.focus = FocusArea::Editor;
                             cx.notify();
