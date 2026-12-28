@@ -34,6 +34,28 @@ struct RowView {
     text: Rc<String>,
 }
 
+/// Append a styled text slice to a rendered row, expanding tabs relative to
+/// the current display column.
+fn push_styled_text(
+    spans: &mut Vec<AnyElement>,
+    disp: &mut usize,
+    text: &str,
+    style: Option<SpanStyle>,
+) {
+    if text.is_empty() {
+        return;
+    }
+    let (expanded, next) = expand_tabs_with_width(text, *disp);
+    *disp = next;
+    if expanded.is_empty() {
+        return;
+    }
+    match style.unwrap_or(SpanStyle::Inherit) {
+        SpanStyle::Inherit => spans.push(expanded.into_any_element()),
+        SpanStyle::Class(c) => spans.push(span().class(c).child(expanded).into_any_element()),
+    }
+}
+
 /// Display column of raw column `col` measured from the start of the row
 /// segment (tabs expand from the segment start, matching wrap layout).
 fn segment_disp(rv: &RowView, col: usize) -> usize {
@@ -1871,6 +1893,7 @@ impl Workbench {
         // The wrap layout is moved out for the frame so the document can be
         // borrowed mutably for syntax highlighting while row data is read.
         let wrap = self.docs[idx].wrap.take();
+        let inlay_hints = std::mem::take(&mut self.docs[idx].inlay_hints);
         let row_count = wrap.as_ref().map(|w| w.row_count()).unwrap_or(line_count);
         let first_row =
             ((scroll_y / LINE_H).floor().max(0.0) as usize).min(row_count.saturating_sub(1));
@@ -2158,6 +2181,42 @@ impl Workbench {
         }
         layers.extend(rects);
 
+        // Group inlay hints by line/char column; hints render inline between
+        // text runs at their anchor position.
+        let mut hints_by_line: HashMap<usize, Vec<(usize, String)>> = HashMap::new();
+        for hint in &inlay_hints {
+            let line = hint.position.line as usize;
+            let mut display = String::new();
+            if hint.padding_left {
+                display.push(' ');
+            }
+            display.push_str(&hint.label);
+            if hint.padding_right {
+                display.push(' ');
+            }
+            if display.is_empty() {
+                continue;
+            }
+            for rv in &rows {
+                if rv.line != line {
+                    continue;
+                }
+                let col = char_col_from_utf16(&rv.text, hint.position.character).min(rv.line_len);
+                let in_segment = (col >= rv.start_col && col < rv.end_col)
+                    || (col == rv.end_col && rv.end_col == rv.line_len);
+                if in_segment {
+                    hints_by_line
+                        .entry(rv.line)
+                        .or_default()
+                        .push((col, display.clone()));
+                    break;
+                }
+            }
+        }
+        for hints in hints_by_line.values_mut() {
+            hints.sort_by_key(|(col, _)| *col);
+        }
+
         // visible rows: tokens become colored spans
         let mut line_els: Vec<Div> = Vec::new();
         let mut numbers: Vec<Div> = Vec::new();
@@ -2175,29 +2234,11 @@ impl Workbench {
                 byte_of_col(&rv.text, rv.end_col)
             };
 
-            let mut spans: Vec<AnyElement> = Vec::new();
-            let mut disp = 0usize;
-            let emit = |s: usize,
-                        e: usize,
-                        style: Option<SpanStyle>,
-                        spans: &mut Vec<AnyElement>,
-                        disp: &mut usize| {
-                if e <= s {
-                    return;
-                }
-                let (expanded, next) = expand_tabs_with_width(&rv.text[s..e], *disp);
-                *disp = next;
-                match style.unwrap_or(SpanStyle::Inherit) {
-                    SpanStyle::Inherit => spans.push(expanded.into_any_element()),
-                    SpanStyle::Class(c) => {
-                        spans.push(span().class(c).child(expanded).into_any_element())
-                    }
-                }
-            };
             // Merge adjacent runs with the same style. Punctuation/operators
             // inherit the line color, so they become bare text children instead
             // of styled BUI elements; this cuts each highlighted line from ~13
             // elements to ~5 spans plus text runs.
+            let mut text_runs: Vec<(usize, usize, Option<SpanStyle>)> = Vec::new();
             let mut run_style: Option<SpanStyle> = None;
             let mut run_start = start_byte;
             let mut run_end = start_byte;
@@ -2215,7 +2256,7 @@ impl Workbench {
                 } else if run_style == Some(style) {
                     run_end = te;
                 } else {
-                    emit(run_start, run_end, run_style, &mut spans, &mut disp);
+                    text_runs.push((run_start, run_end, run_style));
                     run_start = run_end;
                     run_end = te;
                     run_style = Some(style);
@@ -2224,9 +2265,67 @@ impl Workbench {
             if let Some(style) = run_style {
                 // Include any trailing whitespace in the last token's run.
                 run_end = end_byte.max(run_end);
-                emit(run_start, run_end, Some(style), &mut spans, &mut disp);
+                text_runs.push((run_start, run_end, Some(style)));
             } else if start_byte < end_byte {
-                emit(start_byte, end_byte, None, &mut spans, &mut disp);
+                text_runs.push((start_byte, end_byte, None));
+            }
+
+            let mut row_hints: Vec<(usize, &str)> = hints_by_line
+                .get(&rv.line)
+                .map(|hints| {
+                    hints
+                        .iter()
+                        .filter_map(|(col, text)| {
+                            if *col < rv.start_col || *col > rv.end_col {
+                                return None;
+                            }
+                            if *col == rv.end_col && rv.end_col != rv.line_len {
+                                return None;
+                            }
+                            let byte = if *col >= rv.line_len {
+                                rv.text.len()
+                            } else {
+                                byte_of_col(&rv.text, *col)
+                            };
+                            if byte < start_byte || byte > end_byte {
+                                return None;
+                            }
+                            Some((byte, text.as_str()))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            row_hints.sort_by_key(|(byte, _)| *byte);
+            let mut hint_idx = 0usize;
+            let mut spans: Vec<AnyElement> = Vec::new();
+            let mut disp = 0usize;
+            for (mut rs, re, style) in text_runs {
+                while hint_idx < row_hints.len() && row_hints[hint_idx].0 <= re {
+                    let hb = row_hints[hint_idx].0;
+                    let split = hb.max(rs);
+                    if split > rs {
+                        push_styled_text(&mut spans, &mut disp, &rv.text[rs..split], style);
+                        rs = split;
+                    }
+                    while hint_idx < row_hints.len() && row_hints[hint_idx].0 == hb {
+                        let hint_text = row_hints[hint_idx].1;
+                        disp += display_col(hint_text, hint_text.chars().count());
+                        spans.push(
+                            span()
+                                .id(format!("inlay-hint-{}-{}", rv.row, hint_idx))
+                                .class("inlay-hint")
+                                .child(hint_text.to_string())
+                                .into_any_element(),
+                        );
+                        hint_idx += 1;
+                    }
+                    if hb == re {
+                        break;
+                    }
+                }
+                if rs < re {
+                    push_styled_text(&mut spans, &mut disp, &rv.text[rs..re], style);
+                }
             }
 
             // Row ids are only needed for wrap/fold tests and debugging;
@@ -2544,6 +2643,7 @@ impl Workbench {
         }
         // Put the wrap layout back after the frame's layer building.
         self.docs[idx].wrap = wrap;
+        self.docs[idx].inlay_hints = inlay_hints;
         if self.settings.minimap {
             let minimap = self.render_minimap(idx, group, cx);
             viewport = viewport.child(minimap);

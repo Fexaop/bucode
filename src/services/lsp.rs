@@ -57,6 +57,10 @@ pub enum LspRequestTag {
         path: PathBuf,
         pos: LspPosition,
     },
+    InlayHints {
+        path: PathBuf,
+        version: u64,
+    },
     ExecuteCommand {
         command: String,
     },

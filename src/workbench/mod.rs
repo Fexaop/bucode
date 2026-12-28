@@ -184,6 +184,8 @@ pub struct OpenDoc {
     fold_ranges_version: Option<u64>,
     /// Starts of range-folded logical lines.
     pub folds: HashSet<usize>,
+    /// Provider-computed inline annotations ("inlay hints") for this document.
+    pub inlay_hints: Vec<crate::services::lsp::InlayHint>,
     /// Additional cursor positions for multi-cursor editing (the document's
     /// own cursor/selection is the primary cursor).
     pub extra_cursors: Vec<Position>,
@@ -658,6 +660,7 @@ pub struct Workbench {
     pub signature_help: Option<SignatureHelpState>,
     pub lsp_output: Vec<String>,
     formatting_before_save: bool,
+    inlay_requested: Option<(PathBuf, u64)>,
     pub symbols: Vec<crate::services::lsp::SymbolItem>,
     pub references: Vec<crate::services::lsp::LspLocation>,
     pub code_actions: Vec<crate::services::lsp::CodeAction>,
@@ -803,6 +806,7 @@ impl Workbench {
             signature_help: None,
             lsp_output: Vec::new(),
             formatting_before_save: false,
+            inlay_requested: None,
             symbols: Vec::new(),
             references: Vec::new(),
             code_actions: Vec::new(),
@@ -980,6 +984,7 @@ impl Workbench {
                     fold_ranges: Vec::new(),
                     fold_ranges_version: None,
                     folds: HashSet::new(),
+                    inlay_hints: Vec::new(),
                     extra_cursors: Vec::new(),
                 });
                 self.active = Some(idx);
@@ -1020,6 +1025,7 @@ impl Workbench {
             fold_ranges: Vec::new(),
             fold_ranges_version: None,
             folds: HashSet::new(),
+            inlay_hints: Vec::new(),
             extra_cursors: Vec::new(),
         });
         self.active = Some(self.docs.len() - 1);
@@ -2609,6 +2615,7 @@ impl Workbench {
                             fold_ranges: Vec::new(),
                             fold_ranges_version: None,
                             folds: HashSet::new(),
+                            inlay_hints: Vec::new(),
                             extra_cursors: Vec::new(),
                         })
                     }
@@ -2642,6 +2649,7 @@ impl Workbench {
                     fold_ranges: Vec::new(),
                     fold_ranges_version: None,
                     folds: HashSet::new(),
+                    inlay_hints: Vec::new(),
                     extra_cursors: Vec::new(),
                 })
             } else {
@@ -3016,6 +3024,7 @@ impl Render for Workbench {
         self.ensure_exthost(cx);
         self.flush_ext_clipboard(window);
         self.sync_exthost_documents();
+        self.poll_language_features();
         self.autosave_after_render(cx);
         let sidebar_w = if self.sidebar_visible { self.sidebar_w } else { 0.0 };
         let resizer_w = if self.sidebar_visible { 4.0 } else { 0.0 };

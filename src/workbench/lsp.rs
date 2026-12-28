@@ -20,8 +20,8 @@ use crate::model::syntax::Language;
 use crate::services::lsp::{
     CompletionItem, Diagnostic, LspCallback, LspClient, LspEvent, LspPosition, LspRequestTag,
     ServerSpec, TextEdit, WorkspaceEdit, command_available, parse_code_actions, parse_completion,
-    parse_hover, parse_locations, parse_signature_help, parse_symbols, parse_text_edits,
-    parse_workspace_edit, uri_from_path,
+    parse_hover, parse_inlay_hints, parse_locations, parse_signature_help, parse_symbols,
+    parse_text_edits, parse_workspace_edit, uri_from_path,
 };
 
 use super::{CompletionState, HoverState, LINE_H, TEXT_PAD, Workbench};
@@ -267,6 +267,20 @@ impl Workbench {
         {
             self.signature_help = None;
         }
+        if self
+            .inlay_requested
+            .as_ref()
+            .is_some_and(|(p, _)| *p == key)
+        {
+            self.inlay_requested = None;
+        }
+        if let Some(open) = self
+            .docs
+            .iter_mut()
+            .find(|o| o.doc.path.as_ref().is_some_and(|p| Self::diag_key(p) == key))
+        {
+            open.inlay_hints.clear();
+        }
         self.references.retain(|loc| Self::diag_key(&loc.path) != key);
         if self
             .rename_target
@@ -338,9 +352,70 @@ impl Workbench {
         self.completion = None;
         self.hover = None;
         self.signature_help = None;
+        self.inlay_requested = None;
+        for open in &mut self.docs {
+            open.inlay_hints.clear();
+        }
         self.references.clear();
         self.code_actions.clear();
         self.rename_target = None;
+    }
+
+    /// Request document-scoped language features (inlay hints) when the active
+    /// document opens or changes. Called once per frame after LSP services are
+    /// ensured; responses populate per-document state and trigger a redraw.
+    pub(super) fn poll_language_features(&mut self) {
+        let Some(idx) = self.active else { return };
+        let Some(path) = self.docs[idx].doc.path.clone() else {
+            return;
+        };
+        let version = self.docs[idx].doc.version;
+        let lang = self.docs[idx].doc.language;
+        let key = Self::diag_key(&path);
+        if self
+            .inlay_requested
+            .as_ref()
+            .is_some_and(|(p, v)| *p == key && *v == version)
+        {
+            return;
+        }
+        self.docs[idx].inlay_hints.clear();
+        let line_count = self.docs[idx].doc.line_count();
+        let last_line = line_count.saturating_sub(1);
+        let last_line_len = self.docs[idx].doc.line_len(last_line);
+        let last_line_text = self.docs[idx].doc.line(last_line).into_owned();
+        let last_character = utf16_col(&last_line_text, last_line_len);
+        let tag = LspRequestTag::InlayHints {
+            path: path.clone(),
+            version,
+        };
+        if let Some(client) = self.lsp_clients.get(&lang).cloned() {
+            client.request(
+                "textDocument/inlayHint",
+                json!({
+                    "textDocument": { "uri": uri_from_path(&path) },
+                    "range": {
+                        "start": { "line": 0, "character": 0 },
+                        "end": { "line": last_line, "character": last_character },
+                    },
+                }),
+                tag,
+            );
+            self.inlay_requested = Some((key, version));
+            return;
+        }
+        if self.send_ext_language_request(
+            "inlayHints",
+            &path,
+            lang.lsp_id().unwrap_or("plaintext"),
+            0,
+            0,
+            Some((last_line as u32, last_character)),
+            json!({}),
+            tag,
+        ) {
+            self.inlay_requested = Some((key, version));
+        }
     }
 
     // ---- requests -----------------------------------------------------------
@@ -1020,6 +1095,23 @@ impl Workbench {
                     Some(text) => self.hover = Some(HoverState { text, pos, path }),
                     None => self.status_message = Some("No hover information".into()),
                 }
+            }
+            LspRequestTag::InlayHints { path, version } => {
+                let Ok(value) = result else {
+                    return;
+                };
+                let key = Self::diag_key(&path);
+                let Some(idx) = self
+                    .docs
+                    .iter()
+                    .position(|o| o.doc.path.as_ref().is_some_and(|p| Self::diag_key(p) == key))
+                else {
+                    return;
+                };
+                if self.docs[idx].doc.version != version {
+                    return;
+                }
+                self.docs[idx].inlay_hints = parse_inlay_hints(&value);
             }
             LspRequestTag::SignatureHelp { path, pos } => {
                 let Ok(value) = result else {

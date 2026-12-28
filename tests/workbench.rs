@@ -1585,6 +1585,102 @@ exports.activate = function () {
 }
 
 #[test]
+fn extension_inlay_hints_render_inline_and_refresh_on_edit() {
+    let dir = temp_dir("ext-inlay");
+    let file = dir.join("sample.txt");
+    std::fs::write(&file, "hello world\nsecond line\n").unwrap();
+    let cfg = temp_config("ext-inlay");
+    let ext_dir = cfg.join("extensions").join("inlay-ext");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("package.json"),
+        r#"{
+            "name": "inlay-ext",
+            "version": "0.1.0",
+            "main": "./index.js",
+            "activationEvents": ["onLanguage:plaintext"]
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("index.js"),
+        r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  vscode.languages.registerInlayHintsProvider('plaintext', {
+    provideInlayHints(document, range) {
+      if (!range || range.end.line < 1) {
+        return [];
+      }
+      const hint = new vscode.InlayHint(
+        new vscode.Position(0, 5),
+        ': ' + document.lineAt(0).text.length,
+        vscode.InlayHintKind.Type
+      );
+      hint.paddingLeft = true;
+      return [hint];
+    }
+  });
+};
+"#,
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        assert!(pump_until(cx, w, &h, timeout, |wb| wb.exthost_ready));
+        for _ in 0..3 {
+            cx.draw(w);
+            cx.run_pending();
+        }
+        assert!(
+            pump_until(cx, w, &h, timeout, |wb| {
+                wb.docs[0].inlay_hints.len() == 1
+            }),
+            "inlay hint did not arrive; status: {:?}",
+            wb(&h, cx).status_message
+        );
+        {
+            let wb = wb(&h, cx);
+            let hint = &wb.docs[0].inlay_hints[0];
+            assert_eq!(hint.label, ": 11");
+            assert!(hint.padding_left);
+        }
+        cx.draw(w);
+        let b = cx
+            .element_bounds(w, "inlay-hint-0-0")
+            .expect("inlay hint rendered inline in row 0");
+        let row0 = cx.element_bounds(w, "code-row-0");
+        if let Some(row0) = row0 {
+            assert!(b.origin.x > row0.origin.x, "hint sits after line start");
+        }
+
+        // Editing bumps the document version, clears stale hints and requests
+        // fresh ones against the updated document text.
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 0), false);
+        })
+        .unwrap();
+        type_str(cx, w, "x");
+        cx.draw(w);
+        assert!(
+            pump_until(cx, w, &h, timeout, |wb| {
+                wb.docs[0]
+                    .inlay_hints
+                    .first()
+                    .is_some_and(|hint| hint.label == ": 12")
+            }),
+            "inlay hint did not refresh after edit; status: {:?}, hints: {:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).docs[0].inlay_hints
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn panel_problems_output_and_terminal_end_to_end() {
     let dir = temp_dir("panel");
     let file = dir.join("sample.py");
