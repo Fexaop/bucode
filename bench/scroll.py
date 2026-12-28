@@ -67,6 +67,7 @@ def run_once(app, data_dir, env, args, scratch, round_index):
                'sample_bytes': sample_info['bytes']}
     probe = None
     win_id = None
+    tracked_pids = set()
     try:
         found = xwin.wait_new(before, 60.0)
         if found is None:
@@ -80,8 +81,13 @@ def run_once(app, data_dir, env, args, scratch, round_index):
                     raise TimeoutError('test extension did not answer within 180 s')
                 time.sleep(0.05)
         sampler_proc.send_signal(signal.SIGTERM)
-        sampler_proc.communicate(timeout=20)
+        out, err = sampler_proc.communicate(timeout=20)
         sampler_proc = None
+        if err.strip():
+            log(f'  sampler stderr ({app.name} r{round_index}): {err.strip()[:200]}')
+        info = harness.parse_sampler_output(out)
+        if info is not None:
+            tracked_pids.update(pid for pid, _, _ in info['_processes_detail'])
 
         probe = interactive.PaintProbe(os.environ['DISPLAY'], win_id)
         geometry = xwin.window_geometry(win_id) or (0, 0, 1600, 1000)
@@ -133,19 +139,7 @@ def run_once(app, data_dir, env, args, scratch, round_index):
             except subprocess.TimeoutExpired:
                 pass
         log_file.close()
-        if win_id is not None:
-            try:
-                xwin.send_quit(win_id)
-            except Exception:
-                pass
-        try:
-            proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            harness.kill_group(proc)
-            try:
-                proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                pass
+        harness.shutdown_app(proc, tracked_pids, win_id, timeout=10.0)
 
 
 def summarize(rows, apps):

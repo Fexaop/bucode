@@ -260,6 +260,48 @@ def quit_app(win_id, root_pid, pids, timeout=30.0):
         time.sleep(0.005)
 
 
+def shutdown_app(proc, pids=(), win_id=None, timeout=10.0):
+    """Ask the app to quit, wait for its tree, then force-kill leftovers."""
+    tracked = set(pids) | {proc.pid}
+    if win_id is not None:
+        try:
+            xwin.send_quit(win_id)
+        except Exception:
+            pass
+    deadline = time.time() + timeout
+    next_scan = time.time()
+    while True:
+        if not any(alive(pid) for pid in tracked):
+            break
+        now = time.time()
+        if now >= deadline:
+            break
+        if now >= next_scan:
+            listed = sampler.list_processes()
+            members = sampler.grow({key for key in listed if key[0] == proc.pid}, listed)
+            tracked |= {pid for pid, _ in members}
+            next_scan = now + 0.05
+        time.sleep(0.005)
+    leftover = [pid for pid in tracked if alive(pid)]
+    if leftover:
+        if alive(proc.pid):
+            kill_group(proc)
+        for pid in leftover:
+            if pid != proc.pid and alive(pid):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+    try:
+        proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        kill_group(proc)
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+
+
 class App:
     def __init__(self, name, binary, version, flags):
         self.name = name
