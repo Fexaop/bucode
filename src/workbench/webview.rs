@@ -33,93 +33,76 @@ impl HtmlElement {
     }
 }
 
-fn decode_entities(text: &str) -> String {
-    let mut out = text
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
-        .replace("&nbsp;", " ");
-    // Basic numeric entities.
-    while let Some(start) = out.find("&#") {
-        let Some(end_rel) = out[start + 2..].find(';') else {
-            break;
-        };
-        let end = start + 2 + end_rel;
-        let digits = &out[start + 2..end];
-        let parsed = if let Some(hex) = digits.strip_prefix('x').or_else(|| digits.strip_prefix('X'))
-        {
-            u32::from_str_radix(hex, 16).ok()
+fn resolve_webview_entity(entity: &str) -> Option<&'static str> {
+    if entity == "nbsp" {
+        Some(" ")
+    } else {
+        quick_xml::escape::resolve_xml_entity(entity)
+    }
+}
+
+fn decode_entities(text: &str) -> std::borrow::Cow<'_, str> {
+    match quick_xml::escape::unescape_with(text, resolve_webview_entity) {
+        Ok(decoded) => decoded,
+        Err(_) => std::borrow::Cow::Owned(decode_entities_fallback(text)),
+    }
+}
+
+fn decode_entity_body(body: &str) -> Option<std::borrow::Cow<'static, str>> {
+    if let Some(rest) = body.strip_prefix('#') {
+        let code = if let Some(hex) = rest.strip_prefix('x').or_else(|| rest.strip_prefix('X')) {
+            if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            u32::from_str_radix(hex, 16).ok()?
         } else {
-            digits.parse::<u32>().ok()
+            if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            rest.parse::<u32>().ok()?
         };
-        if let Some(code) = parsed.and_then(char::from_u32) {
-            out.replace_range(start..=end, &code.to_string());
-        } else {
-            break;
+        if matches!(code, 0 | 0xfffe | 0xffff) {
+            return None;
         }
-    }
-    out
-}
-
-fn split_tag_name(content: &str) -> (&str, &str) {
-    match content.find(|c: char| c.is_whitespace()) {
-        Some(idx) => (&content[..idx], &content[idx..]),
-        None => (content, ""),
+        let ch = char::from_u32(code)?;
+        Some(std::borrow::Cow::Owned(ch.to_string()))
+    } else {
+        resolve_webview_entity(body).map(std::borrow::Cow::Borrowed)
     }
 }
 
-fn parse_attrs(rest: &str) -> Vec<(String, String)> {
-    let mut attrs = Vec::new();
-    let chars: Vec<char> = rest.chars().collect();
+fn decode_entities_fallback(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0usize;
     let mut i = 0usize;
-    while i < chars.len() {
-        while i < chars.len() && chars[i].is_whitespace() {
-            i += 1;
-        }
-        if i >= chars.len() {
+    while i < bytes.len() {
+        let Some(rel) = memchr::memchr(b'&', &bytes[i..]) else {
             break;
-        }
-        let start = i;
-        while i < chars.len() && !chars[i].is_whitespace() && chars[i] != '=' {
-            i += 1;
-        }
-        let name: String = chars[start..i].iter().collect::<String>().to_ascii_lowercase();
-        while i < chars.len() && chars[i].is_whitespace() {
-            i += 1;
-        }
-        let mut value = String::new();
-        if i < chars.len() && chars[i] == '=' {
-            i += 1;
-            while i < chars.len() && chars[i].is_whitespace() {
-                i += 1;
+        };
+        let start = i + rel;
+        let mut end = start + 1;
+        while end < bytes.len() {
+            let b = bytes[end];
+            if b == b';' || b == b'&' || b == b'<' || b.is_ascii_whitespace() {
+                break;
             }
-            if i < chars.len() && (chars[i] == '"' || chars[i] == '\'') {
-                let quote = chars[i];
-                i += 1;
-                let vstart = i;
-                while i < chars.len() && chars[i] != quote {
-                    i += 1;
-                }
-                value = chars[vstart..i].iter().collect();
-                if i < chars.len() {
-                    i += 1;
-                }
-            } else {
-                let vstart = i;
-                while i < chars.len() && !chars[i].is_whitespace() {
-                    i += 1;
-                }
-                value = chars[vstart..i].iter().collect();
+            end += 1;
+        }
+        if end < bytes.len() && bytes[end] == b';' && end > start + 1 {
+            let body = &text[start + 1..end];
+            if let Some(decoded) = decode_entity_body(body) {
+                out.push_str(&text[copied..start]);
+                out.push_str(&decoded);
+                copied = end + 1;
+                i = copied;
+                continue;
             }
         }
-        if !name.is_empty() {
-            attrs.push((name, decode_entities(&value)));
-        }
+        i = start + 1;
     }
-    attrs
+    out.push_str(&text[copied..]);
+    out
 }
 
 fn push_text(stack: &mut [HtmlElement], root: &mut HtmlElement, text: &str) {
@@ -134,53 +117,175 @@ fn push_text(stack: &mut [HtmlElement], root: &mut HtmlElement, text: &str) {
     }
 }
 
-fn parse_html(html: &str) -> HtmlElement {
-    let mut root = HtmlElement {
-        tag: "body".to_string(),
-        attrs: Vec::new(),
-        children: Vec::new(),
-    };
-    let mut stack: Vec<HtmlElement> = Vec::new();
+const MAX_WEBVIEW_DEPTH: usize = 64;
+const MAX_WEBVIEW_NODES: usize = 10_000;
+
+fn find_closing_raw_tag(bytes: &[u8], mut i: usize, tag: &str) -> Option<(usize, usize)> {
+    let tag_bytes = tag.as_bytes();
+    while i < bytes.len() {
+        let Some(rel) = memchr::memchr(b'<', &bytes[i..]) else {
+            return None;
+        };
+        let lt = i + rel;
+        let name_start = lt + 2;
+        let name_end = name_start + tag_bytes.len();
+        if lt + 1 < bytes.len()
+            && bytes[lt + 1] == b'/'
+            && name_end <= bytes.len()
+            && bytes[name_start..name_end].eq_ignore_ascii_case(tag_bytes)
+        {
+            let boundary = bytes.get(name_end).copied();
+            if matches!(boundary, Some(b'>') | Some(b'/'))
+                || boundary.is_some_and(|b| b.is_ascii_whitespace())
+            {
+                let rel_gt = bytes[name_end..].iter().position(|&b| b == b'>')?;
+                return Some((lt, name_end + rel_gt));
+            }
+        }
+        i = lt + 1;
+    }
+    None
+}
+
+// `tl` treats a boolean attribute (no `=`) as advancing past the whitespace
+// that follows it, so a following attribute loses its first character. Give
+// every valueless attribute an explicit empty value before parsing.
+fn normalize_tag_attributes(tag: &str) -> Option<String> {
+    let bytes = tag.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'<' {
+        return None;
+    }
+    let mut i = 1usize;
+    while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' && bytes[i] != b'/'
+    {
+        i += 1;
+    }
+    let mut out: Option<String> = None;
+    let mut copied = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] == b'>' || bytes[i] == b'/' {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'>'
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        let name_end = i;
+        if name_end == name_start {
+            i += 1;
+            continue;
+        }
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+            } else {
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                    i += 1;
+                }
+            }
+        } else {
+            let s = out.get_or_insert_with(|| String::with_capacity(tag.len().saturating_add(8)));
+            s.push_str(&tag[copied..name_end]);
+            s.push_str("=\"\"");
+            copied = name_end;
+        }
+    }
+    if let Some(mut s) = out {
+        s.push_str(&tag[copied..]);
+        Some(s)
+    } else {
+        None
+    }
+}
+
+fn append_sanitized_piece(
+    out: &mut Option<String>,
+    html: &str,
+    copied_until: &mut usize,
+    start: usize,
+    copied_end: usize,
+    replacement: &str,
+) {
+    match out {
+        Some(s) => s.push_str(&html[*copied_until..start]),
+        None => {
+            let mut s = String::with_capacity(html.len());
+            s.push_str(&html[..start]);
+            *out = Some(s);
+        }
+    }
+    out.as_mut().unwrap().push_str(replacement);
+    *copied_until = copied_end;
+}
+
+fn sanitize_html_for_tl(html: &str) -> std::borrow::Cow<'_, str> {
     let bytes = html.as_bytes();
-    let lower = html.to_ascii_lowercase();
+    let mut out: Option<String> = None;
+    let mut copied_until = 0usize;
     let mut i = 0usize;
-    let mut text_start = 0usize;
     while i < bytes.len() {
         if bytes[i] != b'<' {
             i += 1;
             continue;
         }
-        if i > text_start {
-            let text = decode_entities(&html[text_start..i]);
-            push_text(&mut stack, &mut root, &text);
-        }
-        if html[i..].starts_with("<!--") {
-            if let Some(end) = html[i + 4..].find("-->") {
-                i = i + 4 + end + 3;
-                text_start = i;
+        if bytes[i..].starts_with(b"<!--") {
+            if let Some(rel) = html[i + 4..].find("-->") {
+                i += 4 + rel + 3;
                 continue;
             }
             break;
         }
-        if i + 1 < bytes.len() && (bytes[i + 1] == b'!' || bytes[i + 1] == b'?') {
-            if let Some(end) = html[i..].find('>') {
-                i += end + 1;
-                text_start = i;
+        let Some(&next) = bytes.get(i + 1) else {
+            break;
+        };
+        match next {
+            b'!' | b'?' | b'/' => {
+                if let Some(rel) = bytes[i + 1..].iter().position(|&b| b == b'>') {
+                    i += 1 + rel + 1;
+                } else {
+                    break;
+                }
                 continue;
             }
-            break;
+            b if b.is_ascii_alphabetic() => {}
+            _ => {
+                i += 1;
+                continue;
+            }
         }
         let mut j = i + 1;
         let mut quote: Option<u8> = None;
         while j < bytes.len() {
-            let c = bytes[j];
+            let b = bytes[j];
             if let Some(q) = quote {
-                if c == q {
+                if b == q {
                     quote = None;
                 }
-            } else if c == b'"' || c == b'\'' {
-                quote = Some(c);
-            } else if c == b'>' {
+            } else if b == b'"' || b == b'\'' {
+                quote = Some(b);
+            } else if b == b'>' {
                 break;
             }
             j += 1;
@@ -188,69 +293,145 @@ fn parse_html(html: &str) -> HtmlElement {
         if j >= bytes.len() {
             break;
         }
-        let inner = html[i + 1..j].trim();
-        if let Some(rest) = inner.strip_prefix('/') {
-            let tag = rest
-                .split_whitespace()
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            if let Some(pos) = stack.iter().rposition(|el| el.tag == tag) {
-                while stack.len() > pos {
-                    let el = stack.pop().unwrap();
-                    if let Some(parent) = stack.last_mut() {
-                        parent.children.push(HtmlNode::Element(el));
-                    } else {
-                        root.children.push(HtmlNode::Element(el));
-                    }
-                }
-            }
-        } else {
-            let self_closing = inner.ends_with('/');
-            let content = inner.trim_end_matches('/').trim();
-            let (raw_tag, rest) = split_tag_name(content);
-            let tag = raw_tag.to_ascii_lowercase();
-            if matches!(tag.as_str(), "script" | "style" | "head") {
-                let close = format!("</{tag}");
-                if let Some(rel) = lower[j + 1..].find(&close) {
-                    let after = j + 1 + rel;
-                    if let Some(gt) = html[after..].find('>') {
-                        i = after + gt + 1;
-                        text_start = i;
-                        continue;
-                    }
-                }
+        let gt = j;
+        let content = &html[i + 1..gt];
+        let name_end = content
+            .bytes()
+            .position(|b| b.is_ascii_whitespace() || b == b'/')
+            .unwrap_or(content.len());
+        let raw_name = &content[..name_end];
+        let normalized = normalize_tag_attributes(&html[i..=gt]);
+        let tag_text = normalized.as_deref().unwrap_or(&html[i..=gt]);
+        let is_raw = raw_name.eq_ignore_ascii_case("script")
+            || raw_name.eq_ignore_ascii_case("style")
+            || raw_name.eq_ignore_ascii_case("head");
+        if is_raw && !content.trim_end().ends_with('/') {
+            if let Some((_close_start, close_end)) = find_closing_raw_tag(bytes, gt + 1, raw_name) {
+                append_sanitized_piece(&mut out, html, &mut copied_until, i, gt + 1, tag_text);
+                let s = out.as_mut().unwrap();
+                s.push_str("</");
+                s.push_str(raw_name);
+                s.push('>');
+                copied_until = close_end + 1;
+                i = copied_until;
+            } else {
+                append_sanitized_piece(&mut out, html, &mut copied_until, i, bytes.len(), tag_text);
                 break;
             }
-            let el = HtmlElement {
-                tag: tag.clone(),
-                attrs: parse_attrs(rest),
-                children: Vec::new(),
-            };
-            if self_closing
-                || matches!(
-                    tag.as_str(),
-                    "br" | "img" | "input" | "hr" | "meta" | "link"
-                )
-            {
-                if let Some(parent) = stack.last_mut() {
+            continue;
+        }
+        if let Some(normalized) = normalized {
+            append_sanitized_piece(&mut out, html, &mut copied_until, i, gt + 1, &normalized);
+        }
+        i = gt + 1;
+    }
+    if let Some(mut s) = out {
+        s.push_str(&html[copied_until..]);
+        std::borrow::Cow::Owned(s)
+    } else {
+        std::borrow::Cow::Borrowed(html)
+    }
+}
+
+fn parse_html(html: &str) -> HtmlElement {
+    let mut root = HtmlElement {
+        tag: "body".to_string(),
+        attrs: Vec::new(),
+        children: Vec::new(),
+    };
+    let sanitized = sanitize_html_for_tl(html);
+    let Ok(dom) = tl::parse(&sanitized, tl::ParserOptions::default()) else {
+        return root;
+    };
+    let parser = dom.parser();
+
+    enum Task {
+        Node(tl::NodeHandle, usize),
+        Close,
+    }
+
+    let mut tasks: Vec<Task> = dom
+        .children()
+        .iter()
+        .rev()
+        .map(|handle| Task::Node(*handle, 1))
+        .collect();
+    let mut open: Vec<HtmlElement> = Vec::new();
+    let mut node_count = 0usize;
+
+    while let Some(task) = tasks.pop() {
+        match task {
+            Task::Close => {
+                let Some(el) = open.pop() else {
+                    continue;
+                };
+                if let Some(parent) = open.last_mut() {
                     parent.children.push(HtmlNode::Element(el));
                 } else {
                     root.children.push(HtmlNode::Element(el));
                 }
-            } else {
-                stack.push(el);
+            }
+            Task::Node(handle, depth) => {
+                let Some(node) = handle.get(parser) else {
+                    continue;
+                };
+                match node {
+                    tl::Node::Raw(raw) => {
+                        let raw_text = raw.as_utf8_str();
+                        let text = decode_entities(raw_text.as_ref());
+                        push_text(&mut open, &mut root, &text);
+                    }
+                    tl::Node::Comment(_) => {}
+                    tl::Node::Tag(tag) => {
+                        let name = tag.name().as_utf8_str().to_ascii_lowercase();
+                        if matches!(name.as_str(), "script" | "style" | "head") {
+                            continue;
+                        }
+                        if node_count >= MAX_WEBVIEW_NODES {
+                            break;
+                        }
+                        node_count += 1;
+                        if depth <= MAX_WEBVIEW_DEPTH + 1 {
+                            let attrs = tag
+                                .attributes()
+                                .iter()
+                                .map(|(key, value)| {
+                                    let value = value
+                                        .map(|value| decode_entities(&value).into_owned())
+                                        .unwrap_or_default();
+                                    (key.to_ascii_lowercase(), value)
+                                })
+                                .collect();
+                            let el = HtmlElement {
+                                tag: name,
+                                attrs,
+                                children: Vec::new(),
+                            };
+                            open.push(el);
+                            tasks.push(Task::Close);
+                            let tag_children = tag.children();
+                            let children = tag_children.top();
+                            for idx in (0..children.len()).rev() {
+                                if let Some(child) = children.get(idx) {
+                                    tasks.push(Task::Node(*child, depth + 1));
+                                }
+                            }
+                        } else {
+                            let tag_children = tag.children();
+                            let children = tag_children.top();
+                            for idx in (0..children.len()).rev() {
+                                if let Some(child) = children.get(idx) {
+                                    tasks.push(Task::Node(*child, depth + 1));
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
-        i = j + 1;
-        text_start = i;
     }
-    if text_start < html.len() {
-        let text = decode_entities(&html[text_start..]);
-        push_text(&mut stack, &mut root, &text);
-    }
-    while let Some(el) = stack.pop() {
-        if let Some(parent) = stack.last_mut() {
+    while let Some(el) = open.pop() {
+        if let Some(parent) = open.last_mut() {
             parent.children.push(HtmlNode::Element(el));
         } else {
             root.children.push(HtmlNode::Element(el));
@@ -283,10 +464,19 @@ fn collapse_ws(text: &str) -> String {
 }
 
 fn node_text(node: &HtmlNode) -> String {
-    match node {
-        HtmlNode::Text(text) => text.clone(),
-        HtmlNode::Element(el) => el.children.iter().map(node_text).collect::<Vec<_>>().join(""),
+    let mut out = String::new();
+    let mut stack = vec![node];
+    while let Some(node) = stack.pop() {
+        match node {
+            HtmlNode::Text(text) => out.push_str(text),
+            HtmlNode::Element(el) => {
+                for child in el.children.iter().rev() {
+                    stack.push(child);
+                }
+            }
+        }
     }
+    out
 }
 
 #[derive(Clone, Debug)]
@@ -495,7 +685,9 @@ impl Workbench {
                     {
                         let color = color.trim();
                         if color.starts_with('#') || color.starts_with("rgb") {
-                            block = block.style(format!("color: {color};"));
+                            if let Some(rgba) = parse_color(color) {
+                                block = block.text_color(rgba);
+                            }
                         }
                     }
                 }
@@ -592,5 +784,144 @@ impl Workbench {
             "Webview view content will appear here.",
             cx,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn max_depth(root: &HtmlElement) -> usize {
+        let mut stack = vec![(root, 0usize)];
+        let mut max = 0usize;
+        while let Some((el, depth)) = stack.pop() {
+            max = max.max(depth);
+            for child in &el.children {
+                if let HtmlNode::Element(child) = child {
+                    stack.push((child, depth + 1));
+                }
+            }
+        }
+        max
+    }
+
+    fn element_count(root: &HtmlElement) -> usize {
+        let mut stack = vec![root];
+        let mut count = 0usize;
+        while let Some(el) = stack.pop() {
+            for child in &el.children {
+                if let HtmlNode::Element(child) = child {
+                    count += 1;
+                    stack.push(child);
+                }
+            }
+        }
+        count
+    }
+
+    #[test]
+    fn deep_nesting_is_capped_without_stack_overflow() {
+        let html = format!("{}x{}", "<div>".repeat(2000), "</div>".repeat(2000));
+        let root = parse_html(&html);
+        assert!(
+            max_depth(&root) <= MAX_WEBVIEW_DEPTH + 1,
+            "depth {} exceeded cap",
+            max_depth(&root)
+        );
+        assert!(node_text(&HtmlNode::Element(root)).contains('x'));
+    }
+
+    #[test]
+    fn node_count_is_capped() {
+        let html = "<span></span>".repeat(MAX_WEBVIEW_NODES + 500);
+        let root = parse_html(&html);
+        assert!(element_count(&root) <= MAX_WEBVIEW_NODES);
+    }
+
+    #[test]
+    fn node_text_preserves_order_iteratively() {
+        let root = parse_html("<button>a<b>b</b>c</button>");
+        let Some(HtmlNode::Element(button)) = root.children.first() else {
+            panic!("expected button element");
+        };
+        assert_eq!(node_text(&HtmlNode::Element(button.clone())), "abc");
+    }
+
+    #[test]
+    fn entities_decode_named_numeric_and_preserve_unknown() {
+        let root = parse_html(
+            "<p>&amp; &lt; &gt; &quot; &apos; &nbsp; &#65; &#x42; &#X43; &unknown; &amp;lt; &incomplete</p>",
+        );
+        assert_eq!(
+            node_text(&HtmlNode::Element(root)),
+            "& < > \" '   A B C &unknown; &lt; &incomplete"
+        );
+    }
+
+    #[test]
+    fn attributes_lowercase_decode_and_keep_boolean_values() {
+        let root = parse_html(
+            r#"<BUTTON DATA-Key="a&amp;b" disabled CLASS="primary &#x26; wide">Go</BUTTON>"#,
+        );
+        let Some(HtmlNode::Element(button)) = root.children.first() else {
+            panic!("expected button element");
+        };
+        assert_eq!(button.tag, "button");
+        assert_eq!(button.attr("data-key"), Some("a&b"));
+        assert_eq!(button.attr("disabled"), Some(""));
+        assert_eq!(button.attr("class"), Some("primary & wide"));
+    }
+
+    #[test]
+    fn malformed_html_keeps_recoverable_content() {
+        let root = parse_html("<div><p>hello <b>world</div> trailing &amp; tail");
+        let text = node_text(&HtmlNode::Element(root.clone()));
+        assert!(text.contains("hello"), "missing hello in {text:?}");
+        assert!(text.contains("world"), "missing world in {text:?}");
+        assert!(text.contains("trailing"), "missing trailing in {text:?}");
+        assert!(text.contains('&'), "missing entity decode in {text:?}");
+
+        let unterminated = parse_html("<div>unterminated <span");
+        let text = node_text(&HtmlNode::Element(unterminated));
+        assert!(text.contains("unterminated"), "missing text in {text:?}");
+    }
+
+    #[test]
+    fn script_style_head_and_comments_are_skipped() {
+        let html = r#"
+            <!-- <script>commented()</script> -->
+            <div>visible</div>
+            <SCRIPT type="text/javascript">if (a < b && c > d) { fake("<b>no</b>"); }</SCRIPT>
+            <style>
+                .x::before { content: "<p>not text</p>"; }
+            </style>
+            <head><title>hidden title</title><meta name="x"></head>
+            <p>after</p>
+        "#;
+        let root = parse_html(html);
+        let text = node_text(&HtmlNode::Element(root.clone()));
+        assert!(text.contains("visible"), "text: {text:?}");
+        assert!(text.contains("after"), "text: {text:?}");
+        for hidden in ["commented", "fake", "not text", "hidden title"] {
+            assert!(!text.contains(hidden), "leaked {hidden:?} in {text:?}");
+        }
+        fn has_tag(el: &HtmlElement, tag: &str) -> bool {
+            el.children.iter().any(|child| match child {
+                HtmlNode::Element(child) => child.tag == tag || has_tag(child, tag),
+                _ => false,
+            })
+        }
+        assert!(!has_tag(&root, "script"));
+        assert!(!has_tag(&root, "style"));
+        assert!(!has_tag(&root, "head"));
+    }
+
+    #[test]
+    fn nesting_beyond_cap_flattens_text_under_retained_parent() {
+        let depth = MAX_WEBVIEW_DEPTH + 25;
+        let html = format!("{}leaf{}", "<div>".repeat(depth), "</div>".repeat(depth));
+        let root = parse_html(&html);
+        assert!(max_depth(&root) <= MAX_WEBVIEW_DEPTH + 1);
+        assert!(node_text(&HtmlNode::Element(root)).contains("leaf"));
     }
 }
