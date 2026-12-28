@@ -231,6 +231,67 @@ impl WrapLayout {
     }
 }
 
+/// Return the byte offset just past a single-quoted char literal starting at
+/// `start`, or `None` when the quote is a lifetime/digit-separator apostrophe.
+fn char_literal_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let len = bytes.len();
+    let mut j = start + 1;
+    if j >= len {
+        return None;
+    }
+    if bytes[j] == b'\\' {
+        j += 1;
+        if j >= len {
+            return None;
+        }
+        match bytes[j] {
+            b'u' if j + 1 < len && bytes[j + 1] == b'{' => {
+                j += 2;
+                while j < len && bytes[j] != b'}' {
+                    j += 1;
+                }
+                if j >= len {
+                    return None;
+                }
+                j += 1;
+            }
+            b'x' => {
+                j += 1;
+                let mut digits = 0;
+                while j < len && digits < 2 && bytes[j].is_ascii_hexdigit() {
+                    j += 1;
+                    digits += 1;
+                }
+                if digits < 2 {
+                    return None;
+                }
+            }
+            b'0'..=b'7' => {
+                let mut digits = 0;
+                while j < len && digits < 3 && (b'0'..=b'7').contains(&bytes[j]) {
+                    j += 1;
+                    digits += 1;
+                }
+            }
+            _ => j += 1,
+        }
+    } else if bytes[j] < 0x80 {
+        j += 1;
+    } else {
+        let width = if bytes[j] & 0xE0 == 0xC0 {
+            2
+        } else if bytes[j] & 0xF0 == 0xE0 {
+            3
+        } else if bytes[j] & 0xF8 == 0xF0 {
+            4
+        } else {
+            1
+        };
+        j = (j + width).min(len);
+    }
+    (j < len && bytes[j] == b'\'').then_some(j + 1)
+}
+
 /// Heuristic fold ranges `(start_line, end_line)` (lines `start+1..=end` are
 /// hidden when folded). Braces for C-like languages, indentation for
 /// Python/YAML. Empty for files above `MAX_WRAP_LINES`.
@@ -332,7 +393,18 @@ pub fn detect_folds(doc: &TextDocument) -> Vec<(usize, usize)> {
                             continue;
                         }
                     }
-                    if ch == b'"' || ch == b'\'' || ch == b'`' {
+                    if ch == b'\'' {
+                        // Rust lifetimes (`'a`) and C++ digit separators
+                        // (`1'000`) are not strings; only skip real char
+                        // literals so braces after them still count.
+                        if let Some(end) = char_literal_end(bytes, k) {
+                            k = end;
+                        } else {
+                            k += 1;
+                        }
+                        continue;
+                    }
+                    if ch == b'"' || ch == b'`' {
                         in_string = Some(ch);
                         k += 1;
                         continue;
@@ -481,6 +553,23 @@ mod tests {
         assert!(ranges.contains(&(0, 7)), "{ranges:?}");
         assert!(ranges.contains(&(4, 6)), "{ranges:?}");
         assert!(!ranges.iter().any(|&(s, e)| s == 0 && e != 7), "{ranges:?}");
+    }
+
+    #[test]
+    fn apostrophes_in_lifetimes_and_digit_separators_do_not_hide_braces() {
+        let rs = TextDocument::from_text(
+            Some(std::path::PathBuf::from("a.rs")),
+            "fn f<'static>() {\n    let c = '{';\n    let d = '\\'';\n}\n",
+        );
+        let ranges = detect_folds(&rs);
+        assert!(ranges.contains(&(0, 3)), "{ranges:?}");
+
+        let cpp = TextDocument::from_text(
+            Some(std::path::PathBuf::from("a.cpp")),
+            "void f() {\n    int n = 1'000'000;\n    char q = '\\'';\n}\n",
+        );
+        let ranges = detect_folds(&cpp);
+        assert!(ranges.contains(&(0, 3)), "{ranges:?}");
     }
 
     #[test]
