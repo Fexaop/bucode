@@ -819,12 +819,6 @@ exports.activate = function () {
                 request_id,
                 kind,
                 message,
-                title,
-                prompt,
-                placeholder,
-                value,
-                password,
-                can_pick_many,
                 items,
                 ..
             } if kind == "message" => {
