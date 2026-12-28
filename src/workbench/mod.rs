@@ -1314,6 +1314,7 @@ pub struct PaletteState {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputPurpose {
+    OpenFile,
     OpenFolder,
     SaveAs,
     GoToLine,
@@ -4004,6 +4005,21 @@ impl Workbench {
         self.context_menu = None;
         match id {
             "file.new" => self.new_untitled(),
+            "file.open_file" => {
+                let value = self
+                    .active_doc()
+                    .and_then(|open| open.doc.path.as_ref())
+                    .map(|path| path.display().to_string())
+                    .or_else(|| {
+                        self.workspace
+                            .root
+                            .as_ref()
+                            .map(|root| root.display().to_string())
+                    })
+                    .or_else(|| std::env::var("HOME").ok())
+                    .unwrap_or_default();
+                self.open_input(InputPurpose::OpenFile, "Open File", &value);
+            }
             "file.open_folder" => {
                 let value = self
                     .workspace
@@ -4335,6 +4351,25 @@ impl Workbench {
                 self.sidebar = SidebarView::Extensions;
                 self.sidebar_visible = true;
                 self.install_vsix_path(&path, cx);
+            }
+            InputPurpose::OpenFile => {
+                if value.is_empty() {
+                    return;
+                }
+                let raw = expand_home(&value);
+                let path = if raw.is_absolute() {
+                    raw
+                } else if let Some(root) = self.workspace.root.as_ref() {
+                    root.join(raw)
+                } else {
+                    raw
+                };
+                if path.is_dir() {
+                    self.status_message =
+                        Some(format!("Cannot open {}: is a directory", path.display()));
+                    return;
+                }
+                self.load_file(&path);
             }
             InputPurpose::OpenFolder => {
                 if value.is_empty() {

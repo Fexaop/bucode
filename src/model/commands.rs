@@ -52,6 +52,12 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Ctrl+N"),
     },
     Command {
+        id: "file.open_file",
+        title: "Open File...",
+        group: CommandGroup::File,
+        keybinding: Some("Ctrl+O"),
+    },
+    Command {
         id: "file.open_folder",
         title: "Open Folder...",
         group: CommandGroup::File,

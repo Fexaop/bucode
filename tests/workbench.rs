@@ -781,6 +781,75 @@ fn close_others_in_split_group_keeps_shared_documents_open() {
 }
 
 #[test]
+fn open_file_command_prompts_for_path_and_opens_files() {
+    let dir = temp_dir("open-file");
+    let first = dir.join("first.txt");
+    let second = dir.join("nested/second.txt");
+    std::fs::create_dir_all(second.parent().unwrap()).unwrap();
+    std::fs::write(&first, "first\n").unwrap();
+    std::fs::write(&second, "second\n").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&first));
+        let w = h.id;
+
+        // Ctrl+O opens the path prompt prefilled with the active file.
+        cx.simulate_key_with(w, "", "o", true, false);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(matches!(
+                &wb.overlay,
+                Overlay::Input(state) if state.purpose == InputPurpose::OpenFile
+            ));
+            if let Overlay::Input(state) = &wb.overlay {
+                assert_eq!(state.title, "Open File");
+                assert_eq!(state.value, first.display().to_string());
+            }
+        }
+
+        // Submitting an absolute path opens and activates it.
+        h.update(cx, |wb, _, _| {
+            if let Overlay::Input(state) = &mut wb.overlay {
+                state.value = second.display().to_string();
+            }
+        });
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(matches!(wb.overlay, Overlay::None));
+            assert_eq!(wb.docs.len(), 2);
+            assert_eq!(wb.active, Some(1));
+            assert_eq!(wb.docs[1].doc.path.as_deref(), Some(second.as_path()));
+            assert_eq!(wb.docs[1].doc.text(), "second\n");
+        }
+
+        // Directories and empty input are rejected without opening tabs.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("file.open_file", window, cx);
+        });
+        cx.draw(w);
+        h.update(cx, |wb, _, _| {
+            if let Overlay::Input(state) = &mut wb.overlay {
+                state.value = dir.display().to_string();
+            }
+        });
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs.len(), 2);
+            assert_eq!(
+                wb.status_message.as_deref(),
+                Some(format!("Cannot open {}: is a directory", dir.display()).as_str())
+            );
+        }
+    });
+}
+
+#[test]
 fn save_all_saves_dirty_files_and_prompts_untitled_buffers() {
     let dir = temp_dir("save-all");
     let a = dir.join("a.txt");
