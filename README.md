@@ -40,9 +40,13 @@ process only when VS Code-style extensions are used.
 - Rope-backed documents, TextMate syntax highlighting, minimap, breadcrumbs,
   word wrap, folding, multi-cursor, find/replace, bracket matching, undo/redo,
   auto-indent, and save/auto-save.
-- LSP completion, hover, diagnostics, go-to-definition, document symbols, and
-  formatting. Rust, C/C++, Go, and TypeScript/JavaScript servers are detected
-  on `PATH`; configure others with `bucode.lspServers`.
+- LSP and extension-provider completion, hover, diagnostics, go-to-definition,
+  references, rename, code actions, formatting, document symbols, and
+  configurable indentation/comment/auto-closing/word rules from language
+  configuration. Rust, C/C++, Go, and TypeScript/JavaScript servers are
+  detected on `PATH`; configure others with `bucode.lspServers`.
+- Inline completion providers render ghost text in the editor and accept or
+  reject through VS Code-compatible commands and keybindings.
 - Split editor groups, per-workspace session restore, and configurable
   keybindings/settings.
 
@@ -56,7 +60,13 @@ process only when VS Code-style extensions are used.
 - Built-in dark/light/high-contrast and popular color themes; VS Code-format
   color and icon themes can be loaded from extensions.
 - Open VSX search and local VSIX install/update/uninstall. Extension folders
-  can contribute commands, themes, icons, tree views, and native-tab webviews.
+  can contribute commands/menus/keybindings/configuration, themes and icons,
+  language grammars and configurations, language/intellisense providers,
+  diagnostics, tasks and terminal profiles, pseudoterminal-backed terminals
+  and custom execution tasks, chat participants and language-model providers,
+  tree views, sidebar webview views, webview panels with serializers, URI
+  handlers, virtual documents/filesystems, file watchers, custom editors, and
+  status bar items.
 - File watching, async workspace search, and a native client-side title bar.
 
 ## Installation
@@ -192,13 +202,16 @@ settings, themes, debugging, extensions, and VSIX/marketplace flows.
 The implementation is intentionally a focused workbench, not a complete VS
 Code clone. Current limitations include:
 
-- The extension shim implements a subset of the VS Code API; webviews render a
-  native HTML subset and do not execute extension JavaScript.
+- The extension shim implements a focused subset of the VS Code API. Webviews
+  render a native HTML subset and do not execute extension JavaScript;
+  extension providers cover common language features, with capability coverage
+  still narrower than full VS Code. The debug shim mirrors the active core
+  session and does not expose console/tracker APIs.
 - Debugging supports one stdio session; breakpoint conditions/logpoints,
   variable editing/expansion, and several adapter features are not implemented.
-- Editor groups are limited to two; no code actions, rename/references, or
-  snippet engine. Folding and syntax resynchronization are heuristic in some
-  cases.
+- Editor groups are limited to two; language features depend on the configured
+  LSP server or extension provider. Folding and syntax resynchronization are
+  heuristic in some cases.
 - Git is CLI-based; workspace search has file/result limits; the terminal is a
   focused VT100 implementation.
 - Linux/X11 is the primary tested platform. macOS is experimental, Windows is

@@ -14,12 +14,14 @@ runtime. Heavy work runs on Rust worker threads, native CLIs (`git`,
 language servers, portable-pty shells), and an optional Bun subprocess for
 extensions.
 
-Version 0.2 is a heavy workbench: rope documents, TextMate syntax, LSP, a DAP
-debugger (breakpoints, call stack, variables, watch, Debug Console), terminal,
-git, watcher, async search, bottom panel, Bun extension host, split editor
-groups, extension tree views/webviews, Open VSX marketplace/VSIX installs,
-wrap, folding and multi-cursor. It is not yet a 1:1 VS Code port (focused
-`vscode` shim, approximate workbench affordances).
+Version 0.2 is a heavy workbench: rope documents, TextMate syntax, LSP and
+extension language providers, inline-completion ghost text, a DAP debugger
+(breakpoints, call stack, variables, watch, Debug Console), terminal and
+pseudoterminal/custom-execution tasks, chat participants, git, watcher, async
+search, bottom panel, Bun extension host, split editor groups, extension tree
+views/webview views/panels, custom editors, Open VSX marketplace/VSIX
+installs, wrap, folding and multi-cursor. It is not yet a 1:1 VS Code port
+(focused `vscode` shim, approximate workbench affordances).
 
 ## Crate layout
 
@@ -29,8 +31,8 @@ One crate, three layers, plus process glue:
 |---|---|
 | `src/model/` | Plain data and algorithms. No `blenderui` imports, no window state. |
 | `src/model/rope.rs` | Chunked `Rope` (8 KiB target, 16 KiB max), char/newline prefix tables, lazy chunk splitting. |
-| `src/model/document.rs` | Rope-backed `TextDocument`: cursor, selection, edits, coalescing undo/redo, find, incremental `DocumentChange` log (UTF-16 offsets), bracket matching, save/load. |
-| `src/model/syntax.rs` | `Language`, `Token`, `SyntaxHighlighter`: syntect/two-face TextMate grammars, per-line `(ParseState, ScopeStack)` cache, bounded token cache, bounded resync on far jumps. |
+| `src/model/document.rs` | Rope-backed `TextDocument`: cursor, selection, edits, coalescing undo/redo, find, incremental `DocumentChange` log (UTF-16 offsets), bracket matching, language-configured comments/auto-closing/indentation/on-enter/word rules, save/load. |
+| `src/model/syntax.rs` | `Language`, `Token`, `SyntaxHighlighter`: syntect/two-face TextMate grammars, per-line `(ParseState, ScopeStack)` cache, bounded token cache, bounded resync on far jumps, manifest+runtime `LanguageConfiguration` compilation/merge. |
 | `src/model/viewmap.rs` | `WrapLayout` mapping logical lines to display rows; display-column wrapping; fold range detection (braces with string/comment skipping; indentation for Python/YAML); fold-aware rows. |
 | `src/model/workspace.rs` | Lazy folder tree, file index, excludes, git branch read, text search. |
 | `src/model/settings.rs` | JSONC parser, settings struct and VS Code-compatible keys, theme names, config dirs. |
@@ -52,9 +54,9 @@ One crate, three layers, plus process glue:
 | `src/services/pty.rs` | portable-pty sessions: spawn shell, reader thread, resize, write, close. |
 | `src/services/watcher.rs` | Recursive `notify` watcher with debounce/generation guard, callback with changed paths. |
 | `src/services/persist.rs` | Debounced session writer. |
-| `src/services/exthost.rs` | Bun extension host supervisor: extract embedded host/shim, spawn `bun`, newline-delimited JSON messages, lazy activation, edit acks, shutdown. |
-| `src/services/exthost/host.js` | Embedded extension host: scans extension dirs, reads `package.json`, loads modules, manages activation and the RPC loop. |
-| `src/services/exthost/vscode-shim.js` | Embedded `vscode` module subset (`commands`, `window`, `workspace`, `languages`, `extensions`, `env`, value types). |
+| `src/services/exthost.rs` | Bun extension host supervisor: extract embedded host/shim, spawn `bun`, newline-delimited JSON messages, lazy/implicit activation, edit acks, language/config/chat/task/terminal/webview/custom-editor/remote-FS event wiring, shutdown. |
+| `src/services/exthost/host.js` | Embedded extension host: scans extension dirs, reads `package.json`, loads modules, manages activation and the RPC loop; provider registries for languages, tasks, terminals/profiles, webview views/panels, custom editors, FS/content providers, chat/LM, and language-configuration stacks. |
+| `src/services/exthost/vscode-shim.js` | Embedded `vscode` module subset: value types, namespaces (`commands`, `window`, `workspace`, `languages`, `tasks`, `chat`, `lm`, `debug`, `extensions`, `env`), disposables/events, and bridge calls for UI, language, terminal, webview, editor, and workspace features. |
 | `src/workbench/` | BUI views. Every file is an `impl Workbench` block plus small helpers. |
 | `src/workbench/mod.rs` | `Workbench` state, `OpenDoc`, document/tab operations, `execute_command`, config reload, autosave, session, watcher/git/exthost lifecycle, geometry/scroll, root render. |
 | `src/workbench/editor.rs` | Key dispatch, tabs, breadcrumbs, row-based viewport rendering, wrap/fold rendering, multi-cursor editing, find/replace widget, pointer/wheel handlers. |
@@ -63,7 +65,7 @@ One crate, three layers, plus process glue:
 | `src/workbench/panel.rs` | Bottom panel tabs: Problems, Output, Debug Console, Terminal rendering and input. |
 | `src/workbench/settings.rs` | Graphical Settings editor (search, User/Workspace scopes, switches/selects). |
 | `src/workbench/git.rs` | Source Control panel: changed files, stage/unstage, commit, discard confirm, refresh. |
-| `src/workbench/extensions.rs` | Extension host bridge: document sync, command dispatch, tree views, webviews, marketplace/VSIX installs, status bar items, settings updates, debug bridge. |
+| `src/workbench/extensions.rs` | Extension host bridge: document sync, command dispatch, language providers/diagnostics/inline completions, tree/webview views and serializers, URI handlers, custom editors, terminal profiles/pseudoterminals, tasks, watches, chat, marketplace/VSIX installs, settings and debug bridges. |
 | `src/workbench/sidebar.rs` | Activity bar, Explorer, Search, Run and Debug, Extensions views. |
 | `src/workbench/webview.rs` | Native webview panel HTML subset and message relay. |
 | `src/workbench/overlay.rs` | Command palette, quick open, input prompts, confirmation dialog. |
@@ -279,12 +281,18 @@ render through the same row mapping as the primary.
   callback posts `DapEvent`s through `UiSender` to
   `on_dap_event(generation, event)`, which updates pending requests and
   refreshes stacks/scopes/breakpoints. One stdio adapter runs at a time.
-- **LSP**: `workbench/lsp.rs` picks a server per language (explicit
-  `bucode.lspServers` or PATH auto-detect), spawns it via `services/lsp.rs`,
-  and a reader thread delivers responses/notifications through `UiSender`.
-  Cleanup calls `lsp_shutdown_all` on folder close/reload. Format-on-save
-  requests formatting and writes in the response handler when the save was
-  deferred (`formatting_before_save`).
+- **LSP and extension language providers**: `workbench/lsp.rs` picks a server
+  per language (explicit `bucode.lspServers` or PATH auto-detect), spawns it
+  via `services/lsp.rs`, and a reader thread delivers responses/notifications
+  through `UiSender`. Extension language providers are requested through the
+  host (`request_language`) and normalized to the same LSP-shaped JSON, so
+  completion, hover, definitions, symbols, diagnostics, formatting, rename,
+  references, code actions, plus signature help/folding/links/inlay hints/
+  semantic tokens where supported, share workbench paths. Inline completion
+  providers return items that the editor renders as ghost text with accept/
+  reject commands. Cleanup calls `lsp_shutdown_all` on folder close/reload.
+  Format-on-save requests formatting and writes in the response handler when
+  the save was deferred (`formatting_before_save`).
 - **Terminal**: `services/pty.rs` reader thread feeds `model/terminal.rs`
   through `UiSender`; the model replies to terminal queries (DA1/DSR/window
   size/OSC color), which the panel writes back to the PTY. Key input writes
@@ -293,6 +301,15 @@ render through the same row mapping as the primary.
   in `workbench/panel.rs`. The waiter thread lets the reader drain final PTY
   output before sending `Exited`; the Terminal tab auto-starts the shell, has
   VS Code-like toolbar actions, and resizing the panel resizes the PTY.
+  Extension-created terminals include pseudoterminals: the shim sends
+  `terminalCreate` with `pty: true`, the workbench tags the terminal with the
+  extension pty id and forwards `terminalPtyOpen/Input/Resize/Close`; the shim
+  routes `onDidWrite`/`onDidClose`/queued input. Terminal profile providers
+  activate on `onTerminalProfile:<id>` and launch their resolved profile.
+  Tasks use these terminals: task providers activate on `onTaskType:<type>`,
+  and shell/process/custom execution tasks run in terminal tabs (custom
+  execution hooks a `Pseudoterminal` and reports exit codes through
+  `onDidEndTaskProcess`).
 - **Settings**: `model/settings.rs` merges user `<config>/User/settings.json`,
   workspace `.vscode/settings.json`, and workspace `.bucode/settings.json`.
   `workbench/settings.rs` renders a VS Code-style editor page (search,
@@ -323,18 +340,33 @@ render through the same row mapping as the primary.
   reloads the workspace tree, reloads clean open buffers, warns for dirty
   ones, and refreshes settings/extension state/launch configurations when
   `.vscode/settings.json`, `.bucode/settings.json`, `.bucode/extensions.json`
-  or `.vscode/launch.json` / `.bucode/launch.json` changes.
+  or `.vscode/launch.json` / `.bucode/launch.json` changes. Changed paths are
+  also forwarded as `ExtensionHost::file_system_event` to the host's glob
+  matcher for `workspace.createFileSystemWatcher` emitters.
 - **Search**: worker threads scan the workspace with excludes; results are
   generation-guarded.
 - **Extension host**: `ExtensionHost::start` extracts embedded JS into a
   content-addressed cache dir, spawns `bun host.js`, and exchanges
   newline-delimited JSON (`ExtHostMessage` parent→host, `ExtHostEvent`
   host→parent). The host activates `*`/`onStartupFinished` extensions after
-  `ready`, activates others on `onCommand:<id>` when a contributed command
-  runs, and returns `ApplyEdits` for `TextEditor.edit`, resolved after the
-  parent acknowledges. Document open/change/save/close and active editor
-  snapshots are synced on render/config changes. Shutdown closes stdin and
-  waits/kills the child.
+  `ready`, activates others lazily on contributed commands, menus,
+  `onCommand:<id>`, `onLanguage:<id>`, `onDebug`, `onChatParticipant:<id>`,
+  `onTaskType:<type>`, `onTerminalProfile:<id>`, `onView:<id>`,
+  `onWebviewPanel:<viewType>`, `onCustomEditor:<viewType>`, URI handler
+  invocations, and workspace-file activations as applicable. It returns
+  `ApplyEdits` for `TextEditor.edit`, resolved after the parent acknowledges.
+  Document open/change/save/close and active editor snapshots are synced on
+  render/config changes; `didClose` fires `onDidCloseTextDocument`.
+  Language providers and inline completions are normalized to LSP-shaped
+  JSON; diagnostics collections push updates. Webview panels support
+  serializer save/restore and message passing; sidebar webview views resolve
+  lazily and message both ways; custom editors resolve text or custom
+  documents with reference-counted document caching and cancellation on panel
+  close. Runtime language configuration is stacked per language in the host
+  and represented as `ExtHostEvent::LanguageConfiguration` to the model.
+  Chat participants stream parts/followups/history with cancellation;
+  `vscode.lm` providers and tools stay in the shim realm with a built-in local
+  provider. Shutdown closes stdin and waits/kills the child.
 - **Autosave**: `afterDelay` spawns a short-lived timer thread per dirty
   version; on wake it verifies settings and that the version is still the
   latest before saving. `onFocusChange` saves dirty path-backed buffers when
@@ -405,9 +437,12 @@ render through the same row mapping as the primary.
 - Find is single-line, capped at 2,000 matches; workspace search skips files
   over 512 KiB / >20,000 files and returns limited hits per file.
 - Extension shim is a focused subset: `vscode.debug` mirrors the active core
-  session and source breakpoints but exposes no console/tracker APIs, and
-  there are no language providers or task/terminal APIs. Tree views, native
-  webview panels (HTML subset, no extension scripts) and Open VSX marketplace/
+  session and source breakpoints but exposes no console/tracker APIs; language
+  provider kinds are broad but some workbench UI/features (for example full
+  semantic-token styling, linked editing, color decorators, or every proposal
+  API) are partial or ignored. Tree views, sidebar webview views, native
+  webview panels (HTML subset, no extension scripts executed in the webview),
+  custom editors, pseudoterminal terminals/tasks, and Open VSX marketplace/
   VSIX installs are implemented with the limits described in README.md. It
   scans standard VS Code extension directories so installed
   theme/icon/extension folders load directly; custom `.woff` icon-font glyphs

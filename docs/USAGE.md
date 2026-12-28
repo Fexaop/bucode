@@ -76,7 +76,41 @@ VS Code-compatible extension folders can be placed in
 `<workspace>/.vscode/extensions/`. The host requires `bun` on `PATH`; no npm
 install is needed. Open VSX search is available in the Extensions view, and
 local `.vsix` packages can be installed from its menu. Set
-`BUCODE_OPENVSX_URL` to use another Open VSX registry.
+`BUCODE_OPENVSX_URL` to use another Open VSX registry. Extensions can be
+enabled/disabled globally or per workspace from the Extensions view, and
+changed extension folders are picked up without an external installer.
+
+Extensions run in the embedded Bun host with a built-in `vscode` API shim.
+Supported areas include:
+
+- Commands, menus, keybindings, when-clause contexts, configuration defaults,
+  settings updates, secrets/global storage, status bar items, output channels,
+  quick picks/input boxes/notifications, progress, clipboard, and terminal
+  output.
+- Language contributions (TextMate grammars and language configuration),
+  runtime `languages.setLanguageConfiguration`, and language providers for
+  completion, hover, definitions/declarations/type definitions/implementations,
+  references, symbols, highlights, code actions, code lens, formatting,
+  rename, signature help, folding ranges, links, inlay hints, semantic tokens,
+  and colors. Inline completion providers drive editor ghost text.
+- Document open/change/save/close sync and workspace edits, virtual document
+  content providers and filesystem providers, file-system watchers,
+  diagnostics collections, and document selectors/language filters.
+- Tree views, sidebar webview views, native-tab webview panels with
+  serializers and message passing, and URI handlers. Webview HTML uses the
+  native HTML subset and does not run extension-provided webview scripts.
+- Terminal creation, pseudoterminal terminals, terminal profile providers,
+  tasks and task providers (shell, process, or custom execution through a
+  pseudoterminal), custom editor providers, and chat participants with
+  language-model providers and tools.
+- Debug API coverage for the active stdio debug session: launch/attach,
+  breakpoints, stack frames, scopes/variables, evaluate, watches, and
+  `startDebugging`/configuration-provider flows that route to the core DAP
+  session. Reverse DAP features and console/tracker APIs remain limited.
+
+Language servers can be used alongside extension providers; configure them
+through `bucode.lspServers` as described above. If an extension fails to
+activate, check the Output panel and the host log messages.
 
 Examples: [`hello-bucode`](../examples/extensions/hello-bucode/) and
 [`bucode-themes`](../examples/extensions/bucode-themes/).
