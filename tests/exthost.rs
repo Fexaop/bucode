@@ -185,6 +185,29 @@ fn command_exists(commands: &[CommandContribution], id: &str) -> Option<CommandC
     commands.iter().find(|c| c.command == id).cloned()
 }
 
+fn execute_command_result(
+    h: &mut HostHarness,
+    command: &str,
+    request_id: i64,
+    timeout: Duration,
+) -> (bool, Option<String>, Option<Value>) {
+    assert!(h.host.execute_command(command, request_id));
+    let event = h
+        .wait_for(timeout, |e| {
+            matches!(
+                e,
+                ExtHostEvent::CommandResult { request_id: id, .. } if *id == request_id
+            )
+        })
+        .unwrap_or_else(|| {
+            panic!("timed out waiting for command result for '{command}' (#{request_id})")
+        });
+    match event {
+        ExtHostEvent::CommandResult { ok, error, result, .. } => (ok, error, result),
+        other => unreachable!("unexpected event: {other:?}"),
+    }
+}
+
 fn wait_language_response(
     h: &mut HostHarness,
     id: i64,
@@ -453,6 +476,266 @@ fn activation_error_extension_does_not_kill_host() {
 
     let code = h.shutdown_and_wait(timeout);
     assert_eq!(code, Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn failed_extensions_remove_partial_commands_and_report_accurate_errors() {
+    let root = temp_root("failed-commands");
+    let extensions_dir = root.join("extensions");
+    fs::create_dir_all(&extensions_dir).unwrap();
+
+    write_extension(
+        &extensions_dir,
+        "a-eager-fail",
+        &json!({
+            "name": "eager-fail",
+            "publisher": "acme",
+            "version": "1.0.0",
+            "main": "index.js",
+            "activationEvents": ["*"],
+            "contributes": {
+                "commands": [
+                    { "command": "eager.partial", "title": "Eager Partial" },
+                    { "command": "shared.cmd", "title": "Shared" }
+                ]
+            }
+        }),
+        "index.js",
+        r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  vscode.commands.registerCommand('eager.partial', () => 'stale-partial');
+  vscode.commands.registerCommand('eager.secret', () => 'stale-secret');
+  vscode.commands.registerCommand('shared.cmd', () => 'stale-shared');
+  throw new Error('eager activation exploded');
+};
+"#,
+    );
+    write_extension(
+        &extensions_dir,
+        "b-healthy",
+        &json!({
+            "name": "healthy",
+            "publisher": "acme",
+            "version": "1.0.0",
+            "main": "index.js",
+            "activationEvents": ["*"],
+            "contributes": {
+                "commands": [
+                    { "command": "shared.cmd", "title": "Shared" },
+                    { "command": "healthy.cmd", "title": "Healthy" }
+                ]
+            }
+        }),
+        "index.js",
+        r#"
+const vscode = require('vscode');
+vscode.commands.registerCommand('shared.cmd', () => 'healthy-shared');
+exports.activate = function () {
+  vscode.commands.registerCommand('healthy.cmd', () => 'healthy-ok');
+};
+"#,
+    );
+    write_extension(
+        &extensions_dir,
+        "c-lazy-fail",
+        &json!({
+            "name": "lazy-fail",
+            "publisher": "acme",
+            "version": "1.0.0",
+            "main": "index.js",
+            "contributes": {
+                "commands": [{ "command": "lazy.cmd", "title": "Lazy" }]
+            }
+        }),
+        "index.js",
+        r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  vscode.commands.registerCommand('lazy.partial', () => 'stale');
+  throw new Error('lazy activation exploded');
+};
+"#,
+    );
+    write_extension(
+        &extensions_dir,
+        "d-lenient",
+        &json!({
+            "name": "lenient",
+            "publisher": "acme",
+            "version": "1.0.0",
+            "main": "index.js",
+            "contributes": {
+                "commands": [{ "command": "lenient.missing", "title": "Missing" }]
+            }
+        }),
+        "index.js",
+        "exports.activate = function () {};\n",
+    );
+    write_extension(
+        &extensions_dir,
+        "e-disabled",
+        &json!({
+            "name": "disabled",
+            "publisher": "acme",
+            "version": "1.0.0",
+            "main": "index.js",
+            "activationEvents": ["*"],
+            "contributes": {
+                "commands": [{ "command": "disabled.cmd", "title": "Disabled" }]
+            }
+        }),
+        "index.js",
+        r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  vscode.commands.registerCommand('disabled.cmd', () => 'should-not-run');
+};
+"#,
+    );
+
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        disabled_extensions: vec!["acme.disabled".to_string()],
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(15);
+    let (extensions, commands) = h.wait_ready(timeout);
+    assert_eq!(extensions.len(), 5, "extensions: {extensions:?}");
+    let eager = extensions
+        .iter()
+        .find(|ext| ext.id == "acme.eager-fail")
+        .expect("eager extension");
+    assert!(!eager.failed, "Ready is emitted before eager activation runs");
+    let disabled = extensions
+        .iter()
+        .find(|ext| ext.id == "acme.disabled")
+        .expect("disabled extension");
+    assert!(!disabled.enabled);
+    assert!(command_exists(&commands, "eager.partial").is_some());
+    assert!(command_exists(&commands, "shared.cmd").is_some());
+    assert!(
+        command_exists(&commands, "disabled.cmd").is_none(),
+        "disabled extension command must not be contributed: {commands:?}"
+    );
+
+    let failed_event = h
+        .wait_for(timeout, |e| {
+            matches!(
+                e,
+                ExtHostEvent::ExtensionFailed { id, .. } if id == "acme.eager-fail"
+            )
+        })
+        .expect("eager activation failure should emit extensionFailed");
+    match failed_event {
+        ExtHostEvent::ExtensionFailed { id, error } => {
+            assert_eq!(id, "acme.eager-fail");
+            assert_eq!(error, "eager activation exploded");
+        }
+        other => unreachable!("unexpected event: {other:?}"),
+    }
+    h.wait_for(timeout, |e| {
+        matches!(
+            e,
+            ExtHostEvent::Log { message } if message == "[acme.healthy] activated"
+        )
+    })
+    .expect("healthy eager extension should finish activating");
+
+    // Partial registrations made before the failure are no longer live.
+    for (request_id, command) in [
+        (11, "eager.partial"),
+        (12, "eager.secret"),
+    ] {
+        let (ok, error, _) = execute_command_result(&mut h, command, request_id, timeout);
+        assert!(!ok, "{command} should not run after its extension failed");
+        let error = error.unwrap_or_default();
+        assert!(
+            error.contains(&format!("command '{command}'"))
+                && error.contains("acme.eager-fail")
+                && error.contains("failed to activate")
+                && error.contains("eager activation exploded"),
+            "unexpected error for {command}: {error}"
+        );
+    }
+
+    // A healthy extension's registration survives failure cleanup even when
+    // the failed extension registered the same command later.
+    let (ok, error, result) = execute_command_result(&mut h, "shared.cmd", 13, timeout);
+    assert!(ok, "shared.cmd failed: {error:?}");
+    assert_eq!(result, Some(json!("healthy-shared")));
+    let (ok, error, result) = execute_command_result(&mut h, "healthy.cmd", 14, timeout);
+    assert!(ok, "healthy.cmd failed: {error:?}");
+    assert_eq!(result, Some(json!("healthy-ok")));
+
+    // Lazy activation failures are reported for the requested command and
+    // clean up registrations made before the throw.
+    let (ok, error, _) = execute_command_result(&mut h, "lazy.cmd", 15, timeout);
+    assert!(!ok);
+    let error = error.unwrap_or_default();
+    assert!(
+        error.contains("command 'lazy.cmd'")
+            && error.contains("acme.lazy-fail")
+            && error.contains("failed to activate")
+            && error.contains("lazy activation exploded"),
+        "unexpected lazy error: {error}"
+    );
+    h.wait_for(timeout, |e| {
+        matches!(
+            e,
+            ExtHostEvent::ExtensionFailed { id, .. } if id == "acme.lazy-fail"
+        )
+    })
+    .expect("lazy activation failure should emit extensionFailed");
+    let (ok, error, _) = execute_command_result(&mut h, "lazy.partial", 16, timeout);
+    assert!(!ok);
+    let error = error.unwrap_or_default();
+    assert!(
+        error.contains("acme.lazy-fail")
+            && error.contains("failed to activate")
+            && error.contains("lazy activation exploded"),
+        "unexpected error for lazy.partial: {error}"
+    );
+
+    let (ok, error, _) = execute_command_result(&mut h, "lenient.missing", 17, timeout);
+    assert!(!ok);
+    let error = error.unwrap_or_default();
+    assert!(
+        error.contains("command 'lenient.missing'")
+            && error.contains("acme.lenient")
+            && error.contains("not registered"),
+        "unexpected lenient error: {error}"
+    );
+
+    let (ok, error, _) = execute_command_result(&mut h, "disabled.cmd", 18, timeout);
+    assert!(!ok);
+    let error = error.unwrap_or_default();
+    assert!(
+        error.contains("command 'disabled.cmd'")
+            && error.contains("acme.disabled")
+            && error.contains("disabled")
+            && !error.contains("failed to activate"),
+        "unexpected disabled error: {error}"
+    );
+
+    let (ok, error, _) = execute_command_result(&mut h, "totally.unknown", 19, timeout);
+    assert!(!ok);
+    let error = error.unwrap_or_default();
+    assert!(
+        error.contains("command 'totally.unknown'") && error.contains("not found"),
+        "unexpected unknown command error: {error}"
+    );
+
+    let activated_disabled = h.wait_for(Duration::from_millis(250), |e| {
+        matches!(
+            e,
+            ExtHostEvent::Log { message } if message.contains("acme.disabled") && message.contains("activated")
+        )
+    });
+    assert!(activated_disabled.is_none(), "disabled extension must not activate");
+
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -1350,7 +1633,10 @@ fn disabled_extensions_are_listed_without_commands_or_activation() {
     match result {
         ExtHostEvent::CommandResult { ok, error, .. } => {
             assert!(!ok);
-            assert!(error.unwrap_or_default().contains("sample.hello"));
+            let error = error.unwrap_or_default();
+            assert!(error.contains("sample.hello"), "error: {error}");
+            assert!(error.contains("acme.sample-ext"), "error: {error}");
+            assert!(error.contains("disabled"), "error: {error}");
         }
         other => unreachable!("unexpected: {other:?}"),
     }

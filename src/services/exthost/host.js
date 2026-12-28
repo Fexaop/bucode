@@ -24,6 +24,7 @@ import nodePath from 'node:path';
 import os from 'node:os';
 import fs from 'node:fs';
 import readline from 'node:readline';
+import { AsyncLocalStorage } from 'node:async_hooks';
 
 const require = createRequire(import.meta.url);
 
@@ -131,7 +132,8 @@ const state = {
   documents: new Map(), // key -> { path, languageId, version, text }
   activeKey: null,
   extensions: [],
-  commands: new Map(), // id -> { handler, token }
+  commands: new Map(), // id -> { handler, token, owner, previous }
+  failedCommands: new Map(), // command id -> extension id that failed while owning it
   pendingEdits: new Map(), // requestId -> resolve(ok)
   pendingRequests: new Map(), // requestId -> { resolve, timer, fallback }
   pendingSettingUpdates: new Map(), // requestId -> { key, value, isRemove, resolve, reject, timer, ... }
@@ -166,6 +168,10 @@ const state = {
   secretEmitters: new Map(), // secrets file path -> Set<EventEmitter>
   startupActivation: null,
 };
+
+// Tracks which extension is currently loading/activating so commands it
+// registers can be attributed and cleaned up if activation fails.
+const extensionOwner = new AsyncLocalStorage();
 
 const LANGUAGE_PROVIDER_TIMEOUT_MS = 8000;
 
@@ -2863,19 +2869,44 @@ const bridge = {
     send({ type: 'terminalDispose', id: Number(id) || 0 });
   },
   registerCommand(command, handler, token) {
-    state.commands.set(String(command), { handler, token });
+    const id = String(command);
+    const ownerExt = extensionOwner.getStore();
+    if (ownerExt && (ownerExt.failed || ownerExt.disabled)) {
+      return;
+    }
+    const owner =
+      ownerExt && typeof ownerExt.id === 'string' && ownerExt.id ? ownerExt.id : undefined;
+    const existing = state.commands.get(id);
+    let previous = existing || null;
+    if (existing && existing.owner === owner) {
+      previous = existing.previous || null;
+    }
+    state.commands.set(id, { handler, token, owner, previous });
+    state.failedCommands.delete(id);
   },
   unregisterCommand(command, token) {
-    const existing = state.commands.get(String(command));
-    if (existing && (!token || existing.token === token)) {
-      state.commands.delete(String(command));
+    const id = String(command);
+    const entry = state.commands.get(id);
+    if (!entry) return;
+    const matchesToken = (candidate) => !token || candidate.token === token;
+    if (matchesToken(entry)) {
+      if (entry.previous) state.commands.set(id, entry.previous);
+      else state.commands.delete(id);
+      return;
+    }
+    let prev = entry;
+    let cursor = entry.previous;
+    while (cursor) {
+      if (matchesToken(cursor)) {
+        prev.previous = cursor.previous || null;
+        return;
+      }
+      prev = cursor;
+      cursor = cursor.previous;
     }
   },
   async executeCommand(command, args) {
     const entry = await resolveCommand(String(command));
-    if (!entry) {
-      throw new Error(`command '${command}' not found`);
-    }
     return await entry.handler(...(Array.isArray(args) ? args : []));
   },
   getCommands() {
@@ -3667,10 +3698,18 @@ function discoverExtensions() {
           ? manifest.contributes
           : null;
       const contributedCommands = [];
+      const declaredCommands = [];
+      const declaredCommandSet = new Set();
       const contributions = [];
-      const rawCommands = enabled && contributes && Array.isArray(contributes.commands) ? contributes.commands : [];
+      const rawCommands =
+        contributes && Array.isArray(contributes.commands) ? contributes.commands : [];
       for (const item of rawCommands) {
         if (!item || typeof item.command !== 'string' || !item.command) continue;
+        if (!declaredCommandSet.has(item.command)) {
+          declaredCommandSet.add(item.command);
+          declaredCommands.push(item.command);
+        }
+        if (!enabled) continue;
         const title = typeof item.title === 'string' ? item.title : item.command;
         const category = typeof item.category === 'string' ? item.category : undefined;
         const contribution = { command: item.command, title, extension: id };
@@ -3975,6 +4014,7 @@ function discoverExtensions() {
         mainPath,
         hasMain,
         activationEvents,
+        declaredCommands,
         contributedCommands,
         contributions,
         themes,
@@ -3986,10 +4026,10 @@ function discoverExtensions() {
         languages,
         grammars,
         chatParticipants,
-        enabled,
         disabled: !enabled,
         activated: false,
         failed: false,
+        failedReason: null,
         activating: null,
         api: undefined,
       });
@@ -4305,7 +4345,7 @@ function activateExtension(ext) {
   if (ext.failed) return Promise.resolve(undefined);
   if (ext.activating) return ext.activating;
   ensureVscode();
-  ext.activating = (async () => {
+  ext.activating = extensionOwner.run(ext, async () => {
     try {
       let mod = null;
       if (ext.hasMain) {
@@ -4329,14 +4369,18 @@ function activateExtension(ext) {
       ext.activated = true;
       log(`[${ext.id}] activated`);
     } catch (err) {
+      const reason = describeError(err);
       ext.failed = true;
       ext.activated = false;
+      ext.failedReason = reason;
+      removeCommandsOwnedBy(ext.id);
       log(`[${ext.id}] activation failed: ${err && err.stack ? err.stack : err}`);
+      send({ type: 'extensionFailed', id: ext.id, error: reason });
     } finally {
       ext.activating = null;
     }
     return ext.api;
-  })();
+  });
   return ext.activating;
 }
 
@@ -4364,23 +4408,97 @@ function deactivateExtension(ext) {
     });
 }
 
+function removeCommandsOwnedBy(owner) {
+  const removed = [];
+  for (const [id, entry] of Array.from(state.commands.entries())) {
+    let touched = false;
+    let head = entry;
+    while (head && head.owner === owner) {
+      head = head.previous || null;
+      touched = true;
+    }
+    if (!head) {
+      if (touched) {
+        state.commands.delete(id);
+        removed.push(id);
+      }
+      continue;
+    }
+    let cursor = head;
+    while (cursor.previous) {
+      if (cursor.previous.owner === owner) {
+        cursor.previous = cursor.previous.previous || null;
+        touched = true;
+      } else {
+        cursor = cursor.previous;
+      }
+    }
+    if (head !== entry) state.commands.set(id, head);
+    if (touched) removed.push(id);
+  }
+  for (const id of removed) {
+    if (!state.commands.has(id)) state.failedCommands.set(id, owner);
+  }
+}
+
+function findExtensionById(id) {
+  const wanted = String(id || '').toLowerCase();
+  return state.extensions.find((ext) => ext.id.toLowerCase() === wanted);
+}
+
 async function resolveCommand(command) {
   let entry = state.commands.get(command);
   if (entry) return entry;
   const activationEvent = `onCommand:${command}`;
+  const declaresCommand = (ext) =>
+    ext.activationEvents.includes(activationEvent) ||
+    (Array.isArray(ext.declaredCommands) && ext.declaredCommands.includes(command)) ||
+    ext.contributedCommands.includes(command);
   const candidates = state.extensions.filter(
     (ext) =>
       !ext.disabled &&
       !ext.activated &&
       !ext.failed &&
-      (ext.activationEvents.includes(activationEvent) || ext.contributedCommands.includes(command))
+      declaresCommand(ext)
   );
   for (const ext of candidates) {
     await activateExtension(ext);
     entry = state.commands.get(command);
-    if (entry) break;
+    if (entry) return entry;
   }
-  return state.commands.get(command);
+  entry = state.commands.get(command);
+  if (entry) return entry;
+  const contributors = state.extensions.filter(declaresCommand);
+  const failed = contributors.find((ext) => ext.failed);
+  if (failed) {
+    const reason = failed.failedReason || 'activation failed';
+    throw new Error(
+      `command '${command}' is unavailable because extension '${failed.id}' failed to activate: ${reason}`
+    );
+  }
+  const disabled = contributors.find((ext) => ext.disabled);
+  if (disabled) {
+    throw new Error(
+      `command '${command}' is unavailable because extension '${disabled.id}' is disabled`
+    );
+  }
+  const failedOwner = state.failedCommands.get(command);
+  if (failedOwner) {
+    const failedExt = findExtensionById(failedOwner);
+    if (failedExt && failedExt.failed) {
+      const reason = failedExt.failedReason || 'activation failed';
+      throw new Error(
+        `command '${command}' is unavailable because extension '${failedExt.id}' failed to activate: ${reason}`
+      );
+    }
+  }
+  const unregistered = contributors.find((ext) => ext.activated);
+  if (unregistered) {
+    throw new Error(
+      `command '${command}' was not registered by extension '${unregistered.id}' after activation`
+    );
+  }
+  throw new Error(`command '${command}' not found`);
 }
 
 function activateStartupExtensions() {
@@ -5096,6 +5214,8 @@ function handleInit(msg) {
     grammars: ext.grammars,
     chatParticipants: ext.chatParticipants,
     enabled: ext.enabled,
+    failed: ext.failed,
+    failedReason: ext.failedReason ?? null,
   }));
   const commands = [];
   for (const ext of state.extensions) {
@@ -5142,7 +5262,6 @@ function handleExecuteCommand(msg) {
   const args = (Array.isArray(msg.args) ? msg.args : []).map(reviveCommandArg);
   resolveCommand(command)
     .then(async (entry) => {
-      if (!entry) throw new Error(`command '${command}' not found`);
       const result = await entry.handler(...args);
       const event = { type: 'commandResult', requestId, ok: true };
       if (result !== undefined) {
@@ -5793,6 +5912,7 @@ function disposeHostResources() {
   state.uriHandlerTokens.clear();
   state.fileSystemWatchers.clear();
   state.commands.clear();
+  state.failedCommands.clear();
   for (const set of Array.from(state.secretEmitters.values())) {
     for (const emitter of Array.from(set || [])) {
       try {

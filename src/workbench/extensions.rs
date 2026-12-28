@@ -126,6 +126,12 @@ fn dedupe_extensions_by_id(extensions: Vec<ExtensionInfo>) -> Vec<ExtensionInfo>
     out
 }
 
+/// Whether an extension can currently contribute executable commands and
+/// menus. Disabled and failed extensions remain listed but unavailable.
+fn extension_is_available(ext: &ExtensionInfo) -> bool {
+    ext.enabled && !ext.failed
+}
+
 /// Lexically normalize a path without touching the filesystem.
 fn lexical_normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
@@ -2014,27 +2020,26 @@ impl Workbench {
         if !key_warnings.is_empty() {
             self.push_output(format!("Keybindings: {}", key_warnings.join("; ")));
         }
-        if self.extensions.iter().any(|ext| !ext.enabled) {
-            let enabled: HashMap<&str, bool> = self
-                .extensions
-                .iter()
-                .fold(HashMap::with_capacity(self.extensions.len()), |mut map, ext| {
-                    map.entry(ext.id.as_str()).or_insert(ext.enabled);
-                    map
-                });
-            let filtered: Vec<_> = commands
-                .into_iter()
-                .filter(|cmd| {
-                    cmd.extension
-                        .as_deref()
-                        .and_then(|ext_id| enabled.get(ext_id).copied())
-                        .unwrap_or(true)
-                })
-                .collect();
-            self.ext_commands = filtered;
-        } else {
-            self.ext_commands = commands;
-        }
+        let availability: HashMap<String, bool> = self
+            .extensions
+            .iter()
+            .map(|ext| {
+                (
+                    ext.id.trim().to_ascii_lowercase(),
+                    extension_is_available(ext),
+                )
+            })
+            .collect();
+        self.ext_commands = commands
+            .into_iter()
+            .filter(|cmd| match cmd.extension.as_deref() {
+                Some(ext_id) => availability
+                    .get(&ext_id.trim().to_ascii_lowercase())
+                    .copied()
+                    .unwrap_or(false),
+                None => true,
+            })
+            .collect();
         self.exthost_ready = true;
         self.with_ext_scope_state(|state| {
             state.attempts = 0;
@@ -2083,6 +2088,24 @@ impl Workbench {
                 commands,
             } => {
                 self.on_exthost_ready(extensions, commands);
+            }
+            ExtHostEvent::ExtensionFailed { id, error } => {
+                let mut changed = false;
+                for ext in &mut self.extensions {
+                    if ext.id.trim().eq_ignore_ascii_case(id.trim()) {
+                        ext.failed = true;
+                        ext.failed_reason = Some(error.clone());
+                        changed = true;
+                    }
+                }
+                self.ext_commands.retain(|cmd| {
+                    cmd.extension
+                        .as_deref()
+                        .is_none_or(|ext_id| !ext_id.trim().eq_ignore_ascii_case(id.trim()))
+                });
+                if changed {
+                    cx.notify();
+                }
             }
             ExtHostEvent::Log { message } => {
                 self.push_output(format!("[extension host] {message}"));
@@ -6022,7 +6045,11 @@ impl Workbench {
     pub(super) fn command_palette_visible(&self, command: &str) -> bool {
         let ctx = self.key_context();
         let mut has_entries = false;
-        for ext in self.extensions.iter().filter(|ext| ext.enabled) {
+        for ext in self
+            .extensions
+            .iter()
+            .filter(|ext| extension_is_available(ext))
+        {
             for menu in &ext.menus {
                 if menu.location != "commandPalette" || menu.command != command {
                     continue;
@@ -6090,7 +6117,11 @@ impl Workbench {
 
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut extension_order = 1000usize;
-        for ext in self.extensions.iter().filter(|ext| ext.enabled) {
+        for ext in self
+            .extensions
+            .iter()
+            .filter(|ext| extension_is_available(ext))
+        {
             for menu in &ext.menus {
                 if menu.location != location || menu.command.is_empty() {
                     continue;
