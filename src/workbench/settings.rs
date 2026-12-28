@@ -10,12 +10,29 @@ use crate::model::settings::{
 
 use super::{FocusArea, InputPurpose, Overlay, PaletteMode, SettingsScope, Workbench};
 
-fn setting_matches(query: &str, label: &str, desc: &str, key: &str) -> bool {
-    let q = query.trim().to_lowercase();
-    if q.is_empty() {
+fn contains_ignore_ascii_case(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
         return true;
     }
-    format!("{label} {desc} {key}").to_lowercase().contains(&q)
+    let hay = haystack.as_bytes();
+    let needle = needle_lower.as_bytes();
+    if needle.len() > hay.len() {
+        return false;
+    }
+    hay.windows(needle.len()).any(|window| {
+        window
+            .iter()
+            .zip(needle)
+            .all(|(byte, expected)| byte.to_ascii_lowercase() == *expected)
+    })
+}
+
+/// `query` must already be trimmed and lowercased once per frame.
+fn setting_matches(query: &str, label: &str, desc: &str, key: &str) -> bool {
+    query.is_empty()
+        || contains_ignore_ascii_case(label, query)
+        || contains_ignore_ascii_case(desc, query)
+        || contains_ignore_ascii_case(key, query)
 }
 
 impl Workbench {
@@ -72,12 +89,12 @@ impl Workbench {
             SettingsScope::User => {
                 write_user_setting(&self.config_dir, key, value)
             }
-            SettingsScope::Workspace => self
-                .workspace
-                .root
-                .clone()
-                .ok_or_else(|| "Open a folder to edit workspace settings".to_string())
-                .and_then(|root| write_workspace_setting(&root, key, value)),
+            SettingsScope::Workspace => {
+                match self.workspace.root.as_deref() {
+                    Some(root) => write_workspace_setting(root, key, value),
+                    None => Err("Open a folder to edit workspace settings".to_string()),
+                }
+            }
         };
         match result {
             Ok(()) => {
@@ -100,8 +117,8 @@ impl Workbench {
     /// Full VS Code-like Settings page rendered in the editor area.
     pub(crate) fn render_settings_view(&mut self, cx: &mut Context<Self>) -> Div {
         let scope = self.settings_scope;
-        let query = self.settings_query.clone();
-        let s = self.settings.clone();
+        let query = self.settings_query.trim().to_lowercase();
+        let s = &self.settings;
         let has_workspace = self.workspace.root.is_some();
 
         let scope_button = |id: &'static str, label: &'static str, target: SettingsScope, active: bool, cx: &mut Context<Self>| {
@@ -121,10 +138,10 @@ impl Workbench {
         };
 
         let mut search = span().class("settings-search");
-        if query.is_empty() {
+        if self.settings_query.is_empty() {
             search = search.class("settings-search placeholder").child("Search settings");
         } else {
-            search = search.child(query.clone());
+            search = search.child(self.settings_query.clone());
         }
         if self.focus == FocusArea::Settings {
             search = search.child(span().class("caret").child(""));
@@ -145,12 +162,10 @@ impl Workbench {
 
         let scope_path = match scope {
             SettingsScope::User => user_settings_path(&self.config_dir),
-            SettingsScope::Workspace => self
-                .workspace
-                .root
-                .as_ref()
-                .map(|r| workspace_settings_path(r))
-                .unwrap_or_else(|| workspace_settings_path(std::path::Path::new(".bucode"))),
+            SettingsScope::Workspace => match self.workspace.root.as_ref() {
+                Some(root) => workspace_settings_path(root),
+                None => workspace_settings_path(std::path::Path::new("")),
+            },
         };
 
         let mut page = div().id("settings-page").class("settings-page");
@@ -209,7 +224,6 @@ impl Workbench {
         // ---- Appearance ---------------------------------------------------
         let mut rows: Vec<Div> = Vec::new();
         if setting_matches(&query, "Color Theme", "Sets the color theme of the workbench.", "workbench.colorTheme") {
-            let value = self.active_color_theme.label.clone();
             rows.push(
                 div()
                     .id("settings-row-color-theme")
@@ -231,12 +245,15 @@ impl Workbench {
                     .child(
                         div()
                             .class("setting-control")
-                            .child(div().class("setting-select").child(format!("{value}  ▾"))),
+                            .child(
+                                div()
+                                    .class("setting-select")
+                                    .child(format!("{}  ▾", self.active_color_theme.label)),
+                            ),
                     ),
             );
         }
         if setting_matches(&query, "File Icon Theme", "Specifies the file icon theme used in the workbench.", "workbench.iconTheme") {
-            let value = self.active_icon_theme.label.clone();
             rows.push(
                 div()
                     .id("settings-row-icon-theme")
@@ -258,7 +275,11 @@ impl Workbench {
                     .child(
                         div()
                             .class("setting-control")
-                            .child(div().class("setting-select").child(format!("{value}  ▾"))),
+                            .child(
+                                div()
+                                    .class("setting-select")
+                                    .child(format!("{}  ▾", self.active_icon_theme.label)),
+                            ),
                     ),
             );
         }
@@ -334,7 +355,6 @@ impl Workbench {
         // ---- Files --------------------------------------------------------
         let mut rows: Vec<Div> = Vec::new();
         if setting_matches(&query, "Auto Save", "Controls auto save of editors that have unsaved changes.", "files.autoSave") {
-            let value = s.auto_save.clone();
             rows.push(
                 div()
                     .id("settings-row-auto-save")
@@ -360,7 +380,7 @@ impl Workbench {
                     .child(
                         div()
                             .class("setting-control")
-                            .child(div().class("setting-select").child(format!("{value}  ▾"))),
+                            .child(div().class("setting-select").child(format!("{}  ▾", s.auto_save))),
                     ),
             );
         }
@@ -419,10 +439,7 @@ impl Workbench {
         // ---- Terminal -----------------------------------------------------
         let mut rows: Vec<Div> = Vec::new();
         if setting_matches(&query, "Terminal Shell", "The shell used by the integrated terminal.", "bucode.terminalShell") {
-            let shell = s
-                .terminal_shell
-                .clone()
-                .unwrap_or_else(|| "$SHELL".to_string());
+            let shell = s.terminal_shell.as_deref().unwrap_or("$SHELL").to_string();
             rows.push(
                 div()
                     .id("settings-row-terminal-shell")
@@ -540,10 +557,20 @@ impl Workbench {
             .id(id)
             .class("setting-row")
             .on_click(cx.listener(move |this, _, _, cx| {
+                // Read the live setting instead of the value captured at the
+                // previous render so rapid clicks always toggle consistently.
+                let current = match key {
+                    "editor.wordWrap" => this.settings.word_wrap,
+                    "editor.minimap.enabled" => this.settings.minimap,
+                    "editor.lineNumbers" => this.settings.line_numbers,
+                    "breadcrumbs.enabled" => this.settings.breadcrumbs,
+                    "editor.formatOnSave" => this.settings.format_on_save,
+                    _ => value,
+                };
                 let next = if string_value {
-                    json!(if value { "off" } else { "on" })
+                    json!(if current { "off" } else { "on" })
                 } else {
-                    json!(!value)
+                    json!(!current)
                 };
                 this.write_setting_in_scope(scope, key, next, cx);
             }))
@@ -564,5 +591,45 @@ impl Workbench {
                         .child(div().class("setting-switch-knob")),
                 ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn setting_matches_is_case_insensitive_and_checks_each_field() {
+        assert!(setting_matches(
+            "",
+            "Word Wrap",
+            "Controls how the editor wraps long lines.",
+            "editor.wordWrap"
+        ));
+        let query = "  WORD wrap ".trim().to_lowercase();
+        assert!(setting_matches(
+            &query,
+            "Word Wrap",
+            "Controls how the editor wraps long lines.",
+            "editor.wordWrap"
+        ));
+        assert!(setting_matches(
+            "editor.wordwrap",
+            "Word Wrap",
+            "Controls how the editor wraps long lines.",
+            "editor.wordWrap"
+        ));
+        assert!(setting_matches(
+            "wraps long lines",
+            "Word Wrap",
+            "Controls how the editor wraps long lines.",
+            "editor.wordWrap"
+        ));
+        assert!(!setting_matches(
+            "minimap",
+            "Word Wrap",
+            "Controls how the editor wraps long lines.",
+            "editor.wordWrap"
+        ));
     }
 }

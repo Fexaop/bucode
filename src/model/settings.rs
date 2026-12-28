@@ -10,6 +10,82 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
+const MAX_SETTINGS_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_AUTO_SAVE_DELAY_MS: u64 = 3_600_000;
+
+/// Read a settings file without following unbounded input: reject non-regular
+/// files and cap the size so a huge workspace settings file cannot exhaust
+/// memory. Symlinks are followed for reads (user configs often are dotfiles),
+/// but writes reject symlinks explicitly.
+fn read_settings_text(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+
+    let file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "settings path is not a regular file",
+        ));
+    }
+    if meta.len() > MAX_SETTINGS_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("settings file exceeds {MAX_SETTINGS_BYTES} bytes"),
+        ));
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_SETTINGS_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_SETTINGS_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("settings file exceeds {MAX_SETTINGS_BYTES} bytes"),
+        ));
+    }
+    String::from_utf8(bytes).map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("settings file is not valid UTF-8: {e}"),
+        )
+    })
+}
+
+/// Refuse to write or delete through a symlink or other non-regular file;
+/// workspace settings live in a repository-controlled path.
+fn ensure_regular_or_missing(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(format!(
+            "{}: refusing symlinked settings file",
+            path.display()
+        )),
+        Ok(meta) if !meta.file_type().is_file() => Err(format!(
+            "{}: settings path is not a regular file",
+            path.display()
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+fn ensure_workspace_settings_dir(root: &Path) -> Result<(), String> {
+    let dir = root.join(".bucode");
+    match std::fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(format!(
+            "{}: refusing symlinked workspace settings directory",
+            dir.display()
+        )),
+        Ok(meta) if !meta.file_type().is_dir() => Err(format!(
+            "{}: workspace settings path is not a directory",
+            dir.display()
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("{}: {e}", dir.display())),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Theme {
     Dark,
@@ -204,7 +280,7 @@ fn merge_values(base: &mut Value, overlay: &Value) {
 pub fn raw_settings(config: &Path, root: Option<&Path>) -> Value {
     let mut merged = Value::Object(Map::new());
     for path in settings_layers(config, root) {
-        if let Ok(text) = std::fs::read_to_string(&path) {
+        if let Ok(text) = read_settings_text(&path) {
             if let Ok(value) = parse_jsonc(&text) {
                 merge_values(&mut merged, &value);
             }
@@ -222,7 +298,7 @@ impl Settings {
         let mut warnings = Vec::new();
         let layers = settings_layers(config, root);
         for path in layers {
-            match std::fs::read_to_string(&path) {
+            match read_settings_text(&path) {
                 Ok(text) => match parse_jsonc(&text) {
                     Ok(mut value) => {
                         // Normalize alias keys per layer so a higher-priority
@@ -280,7 +356,12 @@ impl Settings {
         if let Some(val) = Self::lookup(v, &["editor.wordWrap", "wordWrap", "word_wrap"]) {
             s.word_wrap = match val {
                 Value::Bool(b) => *b,
-                Value::String(t) => !matches!(t.as_str(), "off" | "false" | "no"),
+                Value::String(t) => {
+                    let t = t.trim();
+                    !(t.eq_ignore_ascii_case("off")
+                        || t.eq_ignore_ascii_case("false")
+                        || t.eq_ignore_ascii_case("no"))
+                }
                 _ => {
                     warnings.push("editor.wordWrap: expected \"on\"/\"off\" or bool".into());
                     s.word_wrap
@@ -295,7 +376,7 @@ impl Settings {
         if let Some(val) = Self::lookup(v, &["editor.lineNumbers", "lineNumbers", "line_numbers"]) {
             s.line_numbers = match val {
                 Value::Bool(b) => *b,
-                Value::String(t) => t != "off",
+                Value::String(t) => !t.trim().eq_ignore_ascii_case("off"),
                 _ => s.line_numbers,
             };
         }
@@ -311,7 +392,7 @@ impl Settings {
         }
         if let Some(val) = Self::lookup(v, &["files.autoSaveDelay", "autoSaveDelay"]) {
             if let Some(n) = val.as_u64() {
-                s.auto_save_delay_ms = n.max(100);
+                s.auto_save_delay_ms = n.clamp(100, MAX_AUTO_SAVE_DELAY_MS);
             }
         }
         if let Some(val) = Self::lookup(v, &["editor.formatOnSave", "formatOnSave"]) {
@@ -426,7 +507,8 @@ fn string_list(v: &Value) -> Vec<String> {
 /// or empty), keeping all other keys. Malformed or non-object existing JSON is
 /// an error and is left untouched rather than overwritten.
 pub fn write_setting_file(path: &Path, key: &str, value: Value) -> Result<(), String> {
-    let mut root = match std::fs::read_to_string(path) {
+    ensure_regular_or_missing(path)?;
+    let mut root = match read_settings_text(path) {
         Ok(text) => {
             let parsed = parse_jsonc(&text)
                 .map_err(|e| format!("{}: malformed settings JSON: {e}", path.display()))?;
@@ -444,11 +526,11 @@ pub fn write_setting_file(path: &Path, key: &str, value: Value) -> Result<(), St
     if let Some(obj) = root.as_object_mut() {
         obj.insert(key.to_string(), value);
     }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
     let pretty = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
-    std::fs::write(path, format!("{pretty}\n")).map_err(|e| e.to_string())
+    // Reuse the existing atomic writer (temp file + rename) so a crash or
+    // concurrent reader never observes a truncated settings file.
+    crate::services::persist::write_atomic(path, &format!("{pretty}\n"))
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Merge one setting into the user's `settings.json`.
@@ -458,6 +540,7 @@ pub fn write_user_setting(config: &Path, key: &str, value: Value) -> Result<(), 
 
 /// Merge one setting into the workspace's `.bucode/settings.json`.
 pub fn write_workspace_setting(root: &Path, key: &str, value: Value) -> Result<(), String> {
+    ensure_workspace_settings_dir(root)?;
     write_setting_file(&workspace_settings_path(root), key, value)
 }
 
@@ -465,7 +548,8 @@ pub fn write_workspace_setting(root: &Path, key: &str, value: Value) -> Result<(
 /// no-op; malformed or non-object existing JSON is an error and is left
 /// untouched rather than overwritten.
 pub fn delete_setting_file(path: &Path, key: &str) -> Result<(), String> {
-    let text = match std::fs::read_to_string(path) {
+    ensure_regular_or_missing(path)?;
+    let text = match read_settings_text(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(format!("{}: {e}", path.display())),
@@ -478,18 +562,24 @@ pub fn delete_setting_file(path: &Path, key: &str) -> Result<(), String> {
             path.display()
         ));
     }
-    if let Some(obj) = root.as_object_mut() {
-        let removed_flat = obj.remove(key).is_some();
-        if !removed_flat && key.contains('.') {
-            let parts: Vec<&str> = key.split('.').collect();
-            remove_nested_key(obj, &parts);
+    let removed = match root.as_object_mut() {
+        Some(obj) => {
+            let removed_flat = obj.remove(key).is_some();
+            removed_flat
+                || (key.contains('.') && {
+                    let parts: Vec<&str> = key.split('.').collect();
+                    remove_nested_key(obj, &parts)
+                })
         }
-    }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        None => false,
+    };
+    // Do not rewrite (and reformat) a file when there was nothing to delete.
+    if !removed {
+        return Ok(());
     }
     let pretty = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
-    std::fs::write(path, format!("{pretty}\n")).map_err(|e| e.to_string())
+    crate::services::persist::write_atomic(path, &format!("{pretty}\n"))
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn remove_nested_key(map: &mut Map<String, Value>, parts: &[&str]) -> bool {
@@ -503,7 +593,7 @@ fn remove_nested_key(map: &mut Map<String, Value>, parts: &[&str]) -> bool {
         return false;
     };
     let removed = remove_nested_key(child, &parts[1..]);
-    if child.is_empty() {
+    if removed && child.is_empty() {
         map.remove(parts[0]);
     }
     removed
@@ -516,6 +606,7 @@ pub fn delete_user_setting(config: &Path, key: &str) -> Result<(), String> {
 
 /// Remove one setting from the workspace's `.bucode/settings.json`.
 pub fn delete_workspace_setting(root: &Path, key: &str) -> Result<(), String> {
+    ensure_workspace_settings_dir(root)?;
     delete_setting_file(&workspace_settings_path(root), key)
 }
 
@@ -702,5 +793,101 @@ mod tests {
         assert_eq!(s.color_theme, "Monokai");
         let _ = std::fs::remove_dir_all(&cfg);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn normalizes_boolean_strings_and_clamps_auto_save_delay() {
+        let mut warnings = Vec::new();
+        let s = Settings::from_value(
+            &serde_json::json!({
+                "editor.wordWrap": " OFF ",
+                "editor.lineNumbers": " Off ",
+                "files.autoSaveDelay": u64::MAX,
+            }),
+            &mut warnings,
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(!s.word_wrap);
+        assert!(!s.line_numbers);
+        assert_eq!(s.auto_save_delay_ms, MAX_AUTO_SAVE_DELAY_MS);
+
+        let s = Settings::from_value(
+            &serde_json::json!({
+                "editor.wordWrap": "On",
+                "editor.lineNumbers": "ON",
+                "files.autoSaveDelay": 1,
+            }),
+            &mut warnings,
+        );
+        assert!(s.word_wrap);
+        assert!(s.line_numbers);
+        assert_eq!(s.auto_save_delay_ms, 100);
+    }
+
+    #[test]
+    fn delete_missing_key_leaves_file_bytes_untouched() {
+        let dir = temp_dir("delete-missing");
+        let path = dir.join("settings.json");
+        let original = "{\n  // keep formatting\n  \"a\": 1,\n  \"empty\": {}\n}\n";
+        std::fs::write(&path, original).unwrap();
+        delete_setting_file(&path, "missing").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        delete_setting_file(&path, "a.nested").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        delete_setting_file(&path, "empty.missing").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writes_and_deletes_refuse_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = temp_dir("symlink");
+        let target = dir.join("target.json");
+        std::fs::write(&target, "{\"keep\":1}").unwrap();
+        let link = dir.join("settings.json");
+        symlink(&target, &link).unwrap();
+        let write_err =
+            write_setting_file(&link, "theme", Value::String("Dark".into())).unwrap_err();
+        assert!(write_err.contains("symlink"), "{write_err}");
+        let delete_err = delete_setting_file(&link, "keep").unwrap_err();
+        assert!(delete_err.contains("symlink"), "{delete_err}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "{\"keep\":1}");
+
+        let ws = dir.join("ws");
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, ws.join(".bucode")).unwrap();
+        let err = write_workspace_setting(&ws, "theme", Value::String("Dark".into())).unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+        assert!(delete_workspace_setting(&ws, "theme").is_err());
+        assert!(!outside.join("settings.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversized_settings_files_are_rejected() {
+        let dir = temp_dir("oversized");
+        std::fs::create_dir_all(dir.join("User")).unwrap();
+        let path = user_settings_path(&dir);
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(MAX_SETTINGS_BYTES + 1).unwrap();
+        drop(file);
+        let (s, warnings) = Settings::load(&dir, None);
+        assert_eq!(s.auto_save_delay_ms, 1000);
+        assert!(
+            warnings.iter().any(|w| w.contains("exceeds")),
+            "{warnings:?}"
+        );
+        let err = write_user_setting(&dir, "theme", Value::String("Dark".into())).unwrap_err();
+        assert!(err.contains("exceeds"), "{err}");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            MAX_SETTINGS_BYTES + 1
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

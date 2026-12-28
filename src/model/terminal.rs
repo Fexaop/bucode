@@ -8,6 +8,24 @@
 
 pub const MAX_SCROLLBACK: usize = 2000;
 
+/// Maximum OSC payload forwarded to `vte`. With the `std` feature its raw OSC
+/// buffer grows without bound, so oversized DCS/OSC-style output from a child
+/// process could otherwise grow memory arbitrarily. Editing tools such as
+/// title or color queries fit comfortably; excess payload is discarded while
+/// terminators and following text are still processed.
+const MAX_OSC_PAYLOAD: usize = 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FeedFilterState {
+    /// Any parser state that cannot begin an OSC on `]` (Ground, CSI, DCS,
+    /// SOS/PM/APC, Escape intermediates).
+    Normal,
+    /// Immediately after ESC; `]` enters an OSC string.
+    Escape,
+    /// Inside an OSC payload; only the first `MAX_OSC_PAYLOAD` bytes pass.
+    Osc,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TermColor {
     Default,
@@ -69,6 +87,8 @@ pub struct TerminalModel {
     /// DECSET 2004 bracketed-paste mode.
     pub bracketed_paste: bool,
     parser: vte::Parser,
+    filter_state: FeedFilterState,
+    osc_payload_len: usize,
 }
 
 impl Clone for TerminalModel {
@@ -90,6 +110,8 @@ impl Clone for TerminalModel {
             responses: self.responses.clone(),
             bracketed_paste: self.bracketed_paste,
             parser: vte::Parser::new(),
+            filter_state: FeedFilterState::Normal,
+            osc_payload_len: 0,
         }
     }
 }
@@ -134,6 +156,8 @@ impl TerminalModel {
             responses: Vec::new(),
             bracketed_paste: false,
             parser: vte::Parser::new(),
+            filter_state: FeedFilterState::Normal,
+            osc_payload_len: 0,
         }
     }
 
@@ -204,9 +228,10 @@ impl TerminalModel {
             self.cols = cols;
             self.cursor_col = self.cursor_col.min(cols.saturating_sub(1));
         }
+        let mut removed_rows = 0;
         if rows < self.screen.len() {
-            let remove = self.screen.len() - rows;
-            let removed: Vec<Vec<Cell>> = self.screen.drain(..remove).collect();
+            removed_rows = self.screen.len() - rows;
+            let removed: Vec<Vec<Cell>> = self.screen.drain(..removed_rows).collect();
             for line in removed {
                 self.push_scrollback(line);
             }
@@ -215,8 +240,17 @@ impl TerminalModel {
             self.screen.resize_with(rows, || blank.clone());
         }
         self.rows = rows;
-        self.cursor_row = self.cursor_row.min(rows.saturating_sub(1));
-        self.saved_cursor.0 = self.saved_cursor.0.min(rows.saturating_sub(1));
+        // Dropping top rows moves remaining rows up; keep the cursor attached
+        // to its row instead of only clamping the stale index.
+        self.cursor_row = self
+            .cursor_row
+            .saturating_sub(removed_rows)
+            .min(rows.saturating_sub(1));
+        self.saved_cursor.0 = self
+            .saved_cursor
+            .0
+            .saturating_sub(removed_rows)
+            .min(rows.saturating_sub(1));
         self.saved_cursor.1 = self.saved_cursor.1.min(cols.saturating_sub(1));
     }
 
@@ -237,7 +271,78 @@ impl TerminalModel {
         // implementation while the parser advances. This is a cheap struct
         // move with no allocation.
         let mut parser = std::mem::take(&mut self.parser);
-        parser.advance(self, bytes);
+        let mut i = 0;
+        while i < bytes.len() {
+            match self.filter_state {
+                FeedFilterState::Normal => {
+                    let rest = &bytes[i..];
+                    let run = memchr::memchr(0x1b, rest).unwrap_or(rest.len());
+                    if run > 0 {
+                        parser.advance(self, &rest[..run]);
+                        i += run;
+                    }
+                    if i < bytes.len() {
+                        self.filter_state = FeedFilterState::Escape;
+                        parser.advance(self, &bytes[i..i + 1]);
+                        i += 1;
+                    }
+                }
+                FeedFilterState::Escape => {
+                    let b = bytes[i];
+                    // Mirror `vte`'s Escape-state transitions for the bytes
+                    // that can matter for entering an OSC.
+                    self.filter_state = match b {
+                        0x5d => {
+                            self.osc_payload_len = 0;
+                            FeedFilterState::Osc
+                        }
+                        0x18 | 0x1a => FeedFilterState::Normal,
+                        0x1b | 0x7f..=0xff => FeedFilterState::Escape,
+                        0x00..=0x17 | 0x19 | 0x1c..=0x1f => FeedFilterState::Escape,
+                        _ => FeedFilterState::Normal,
+                    };
+                    parser.advance(self, &bytes[i..i + 1]);
+                    i += 1;
+                }
+                FeedFilterState::Osc => {
+                    let b = bytes[i];
+                    match b {
+                        0x07 | 0x18 | 0x1a => {
+                            self.filter_state = FeedFilterState::Normal;
+                            parser.advance(self, &bytes[i..i + 1]);
+                            i += 1;
+                        }
+                        0x1b => {
+                            self.filter_state = FeedFilterState::Escape;
+                            parser.advance(self, &bytes[i..i + 1]);
+                            i += 1;
+                        }
+                        _ => {
+                            let budget = MAX_OSC_PAYLOAD.saturating_sub(self.osc_payload_len);
+                            if budget == 0 {
+                                // Swallow payload bytes beyond the cap.
+                                i += 1;
+                            } else {
+                                let rest = &bytes[i..];
+                                let max_run = budget.min(rest.len());
+                                let mut run = 0;
+                                while run < max_run {
+                                    if matches!(rest[run], 0x07 | 0x18 | 0x1a | 0x1b) {
+                                        break;
+                                    }
+                                    run += 1;
+                                }
+                                if run > 0 {
+                                    parser.advance(self, &rest[..run]);
+                                    self.osc_payload_len += run;
+                                    i += run;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         self.parser = parser;
     }
 
@@ -905,6 +1010,55 @@ mod tests {
     }
 
     #[test]
+    fn oversized_osc_is_bounded_and_preserves_following_text() {
+        let mut t = TerminalModel::new(2, 40);
+        let mut input = Vec::new();
+        input.extend_from_slice(b"\x1b]0;");
+        input.extend(std::iter::repeat(b'A').take(MAX_OSC_PAYLOAD * 64));
+        input.extend_from_slice(b"\x07visible\x1b]2;");
+        input.extend(std::iter::repeat(b'B').take(MAX_OSC_PAYLOAD + 10));
+        input.extend_from_slice(b"\x1b\\tail");
+        t.feed(&input);
+        let text = t.screen_text();
+        assert!(text.starts_with("visibletail"), "{text:?}");
+        assert!(!text.contains('A') && !text.contains('B'), "{text:?}");
+    }
+
+    #[test]
+    fn split_osc_across_feeds_and_clone_reset_filter_state() {
+        let mut t = TerminalModel::new(2, 20);
+        t.feed(b"\x1b");
+        t.feed(b"]0;part one");
+        t.feed(b" part two\x1b");
+        t.feed(b"\\after");
+        assert_eq!(t.screen_text().lines().next().unwrap(), "after");
+        // A control byte inside Escape stays in Escape, so a following `]`
+        // still starts an OSC that is consumed as one unit.
+        let mut control = TerminalModel::new(2, 20);
+        control.feed(b"\x1b\x07]0;hidden\x07shown");
+        assert_eq!(control.screen_text().lines().next().unwrap(), "shown");
+        // The payload cap is preserved across feeds.
+        let mut chunked = TerminalModel::new(2, 20);
+        chunked.feed(b"\x1b]0;");
+        for _ in 0..8 {
+            chunked.feed(&[b'Z'; MAX_OSC_PAYLOAD]);
+        }
+        chunked.feed(b"\x07ok");
+        let text = chunked.screen_text();
+        assert!(text.starts_with("ok"), "{text:?}");
+        assert!(!text.contains('Z'), "{text:?}");
+        // Clone starts with a fresh parser and must not inherit OSC filtering.
+        let mut copy = t.clone();
+        copy.feed(b"\x1b]0;reset\x07copy");
+        assert!(copy.screen_text().contains("copy"));
+        let mut cleared = TerminalModel::new(2, 20);
+        cleared.feed(b"\x1b]8;;unterminated");
+        cleared.feed(b"\x1bc");
+        cleared.feed(b"\x1b]0;title\x07ris");
+        assert!(cleared.screen_text().contains("ris"));
+    }
+
+    #[test]
     fn backspace_tab_and_carriage_return_overwrite() {
         let mut t = TerminalModel::new(2, 20);
         t.feed(b"abc\rdx");
@@ -928,6 +1082,24 @@ mod tests {
         t.resize(6, 20);
         assert_eq!(t.screen().len(), 6);
         assert!(t.screen().iter().all(|r| r.len() == 20));
+    }
+
+    #[test]
+    fn resize_shrink_keeps_cursor_on_its_shifted_row() {
+        let mut t = TerminalModel::new(4, 10);
+        t.feed(b"row0\r\nrow1\r\nrow2\r\nrow3");
+        // Cursor on row2; save it, then move to row0 and save there too.
+        t.feed(b"\x1b[3;4H\x1b[s");
+        assert_eq!(t.cursor(), (2, 3));
+        t.resize(3, 10);
+        // Dropping row0 shifts row2 to row1.
+        assert_eq!(t.cursor(), (1, 3));
+        t.feed(b"\x1b[u");
+        assert_eq!(t.cursor(), (1, 3));
+        assert_eq!(t.screen_text().lines().next().unwrap(), "row1");
+        t.resize(2, 10);
+        assert_eq!(t.cursor(), (0, 3));
+        assert_eq!(t.screen_text().lines().nth(1).unwrap(), "row3");
     }
 
     #[test]

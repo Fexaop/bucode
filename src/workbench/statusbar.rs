@@ -1,6 +1,8 @@
 //! Status bar: git branch on the left; cursor, indentation, encoding,
 //! language on the right.
 
+use std::borrow::Cow;
+
 use blenderui::prelude::*;
 
 use super::{FocusArea, Workbench};
@@ -59,15 +61,15 @@ impl Workbench {
         let branch = self
             .git_status
             .branch
-            .clone()
-            .or_else(|| self.workspace.git_branch.clone());
+            .as_deref()
+            .or(self.workspace.git_branch.as_deref());
         if branch.is_some() || self.git_status.is_repo {
             let label = if let Some(branch) = branch {
                 let count = self.git_status.change_count();
                 if count > 0 {
                     format!("{branch} {count}")
                 } else {
-                    branch
+                    branch.to_string()
                 }
             } else {
                 "0".to_string()
@@ -95,12 +97,7 @@ impl Workbench {
                     .child("↻"),
             );
         }
-        let progresses: Vec<(i64, super::ExtProgressState)> = self
-            .ext_progress
-            .iter()
-            .map(|(id, progress)| (*id, progress.clone()))
-            .collect();
-        for (id, progress) in progresses {
+        for (&id, progress) in &self.ext_progress {
             let mut text = progress.title.clone();
             if !progress.message.is_empty() {
                 if !text.is_empty() {
@@ -128,24 +125,22 @@ impl Workbench {
             }
             left = left.child(el);
         }
-        if let Some(msg) = self.status_message.clone() {
-            left = left.child(div().class("status-item").child(msg));
+        if let Some(msg) = self.status_message.as_deref() {
+            left = left.child(div().class("status-item").child(msg.to_string()));
         }
 
         let mut right = div().class("status-right");
-        let ext_items: Vec<(String, crate::workbench::ExtStatusItem)> = self
+        for (id, item) in self
             .ext_status_items
             .iter()
             .filter(|(_, item)| item.visible && !item.text.is_empty())
-            .map(|(id, item)| (id.clone(), item.clone()))
-            .collect();
-        for (id, item) in ext_items {
-            let command = item.command.clone();
+        {
             let mut el = div()
                 .id(format!("status-ext-{id}"))
                 .class("status-item")
                 .child(item.text.clone());
-            if let Some(cmd) = command {
+            if let Some(cmd) = item.command.as_deref() {
+                let cmd = cmd.to_string();
                 el = el.on_click(cx.listener(move |this, _, _, cx| {
                     this.run_extension_command(&cmd, cx);
                     cx.notify();
@@ -187,7 +182,7 @@ impl Workbench {
 /// Infer the active document's indentation style from its contents. The
 /// editor inserts `INDENT` spaces for new indentation; files dominated by
 /// tab-indented lines are labelled accordingly.
-fn indent_label(doc: &crate::model::document::TextDocument) -> String {
+fn indent_label(doc: &crate::model::document::TextDocument) -> Cow<'static, str> {
     let mut tab_lines = 0usize;
     let mut space_lines = 0usize;
     let limit = doc.line_count().min(2000);
@@ -209,9 +204,14 @@ fn indent_label(doc: &crate::model::document::TextDocument) -> String {
         }
     }
     if tab_lines > space_lines {
-        "Tabs".to_string()
+        Cow::Borrowed("Tabs")
     } else {
-        format!("Spaces: {}", crate::model::document::INDENT.len())
+        let indent = crate::model::document::INDENT.len();
+        if indent == 4 {
+            Cow::Borrowed("Spaces: 4")
+        } else {
+            Cow::Owned(format!("Spaces: {indent}"))
+        }
     }
 }
 
@@ -231,5 +231,21 @@ mod tests {
         assert_eq!(indent_label(&tabs), "Tabs");
         let empty = crate::model::document::TextDocument::from_text(None, "");
         assert_eq!(indent_label(&empty), "Spaces: 4");
+    }
+
+    #[test]
+    fn indent_label_counts_labeled_lines_and_ignores_blank_whitespace() {
+        let mixed = crate::model::document::TextDocument::from_text(
+            None,
+            "a\n\tone\n  two\n    three\n\t  four\n   \n\u{00a0}nbsp\n",
+        );
+        // 2 tab-indented vs 3 space-indented lines; whitespace-only lines and
+        // non-ASCII leading whitespace do not vote.
+        assert_eq!(indent_label(&mixed), "Spaces: 4");
+        let more_tabs = crate::model::document::TextDocument::from_text(
+            None,
+            "a\n\tone\n  two\n\t\tthree\n",
+        );
+        assert_eq!(indent_label(&more_tabs), "Tabs");
     }
 }
