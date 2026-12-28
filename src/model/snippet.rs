@@ -9,10 +9,11 @@
 //! active snippet can follow edits without converting through line/column
 //! positions on every keystroke.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use fancy_regex::RegexBuilder;
+use fancy_regex::{Regex, RegexBuilder};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SnippetStop {
@@ -493,6 +494,12 @@ impl Parser<'_> {
                 let _ = self.bump();
                 continue;
             }
+            // Malformed repeated choices may omit the final `|`; stop at the
+            // closing brace just like `parse_choice_first_option`, otherwise
+            // the skip would swallow the rest of the snippet.
+            if ch == '}' {
+                return;
+            }
             if ch == '|' && self.peek() == Some('}') {
                 self.pos += 1;
                 return;
@@ -791,14 +798,55 @@ fn expand_transform_format(caps: &fancy_regex::Captures<'_>, format: &str) -> St
     out
 }
 
+/// Snippet transforms run on tab-stop edits, so cache a bounded set of
+/// compiled patterns per thread instead of recompiling on every keystroke.
+const MAX_TRANSFORM_REGEX_CACHE: usize = 16;
+/// Keep untrusted snippet regexes from burning long backtracking searches.
+const MAX_TRANSFORM_BACKTRACKS: usize = 100_000;
+
+thread_local! {
+    static TRANSFORM_REGEX_CACHE: RefCell<Vec<(String, bool, bool, bool, Option<Regex>)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+fn cached_transform_regex(regex: &str, options: &str) -> Option<Regex> {
+    let case_insensitive = options.contains('i');
+    let multi_line = options.contains('m');
+    let dot_matches_new_line = options.contains('s');
+    TRANSFORM_REGEX_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(entry) = cache.iter().find(|entry| {
+            entry.0 == regex
+                && entry.1 == case_insensitive
+                && entry.2 == multi_line
+                && entry.3 == dot_matches_new_line
+        }) {
+            return entry.4.clone();
+        }
+        let mut builder = RegexBuilder::new(regex);
+        builder
+            .case_insensitive(case_insensitive)
+            .multi_line(multi_line)
+            .dot_matches_new_line(dot_matches_new_line)
+            .backtrack_limit(MAX_TRANSFORM_BACKTRACKS);
+        let compiled = builder.build().ok();
+        if cache.len() >= MAX_TRANSFORM_REGEX_CACHE {
+            cache.remove(0);
+        }
+        cache.push((
+            regex.to_string(),
+            case_insensitive,
+            multi_line,
+            dot_matches_new_line,
+            compiled.clone(),
+        ));
+        compiled
+    })
+}
+
 fn apply_transform(value: &str, regex: &str, format: &str, options: &str) -> String {
     let global = options.contains('g');
-    let mut builder = RegexBuilder::new(regex);
-    builder
-        .case_insensitive(options.contains('i'))
-        .multi_line(options.contains('m'))
-        .dot_matches_new_line(options.contains('s'));
-    let Ok(re) = builder.build() else {
+    let Some(re) = cached_transform_regex(regex, options) else {
         return value.to_string();
     };
     let mut out = String::new();
@@ -806,7 +854,9 @@ fn apply_transform(value: &str, regex: &str, format: &str, options: &str) -> Str
     let mut matched = false;
     for caps in re.captures_iter(value) {
         let Ok(caps) = caps else {
-            continue;
+            // Backtrack limit or another runtime failure: leave the original
+            // value untouched rather than returning partial output.
+            return value.to_string();
         };
         let Some(whole) = caps.get(0) else {
             continue;
@@ -931,6 +981,27 @@ mod tests {
         }
         let parsed = parse_snippet(&deep, None);
         assert!(parsed.text.contains('x'));
+    }
+
+    #[test]
+    fn malformed_repeated_choice_stops_at_its_closing_brace() {
+        let snippet = parse_snippet("${1|a,b} ${1|c,d} tail", None);
+        assert_eq!(snippet.text, "a a tail");
+        let well_formed = parse_snippet("${1|a,b} ${1|c,d|} tail", None);
+        assert_eq!(well_formed.text, "a a tail");
+    }
+
+    #[test]
+    fn transform_regex_cache_and_backtrack_limit_keep_failures_bounded() {
+        // Reusing the same pattern should reuse the compiled cache entry.
+        for _ in 0..3 {
+            assert_eq!(apply_transform("hello_world", "_", "+", "g"), "hello+world");
+        }
+        assert_eq!(apply_transform("abc", "(", "x", ""), "abc");
+        let hostile = "a".repeat(40) + "b";
+        let start = std::time::Instant::now();
+        assert_eq!(apply_transform(&hostile, "(a+)+$", "x", ""), hostile);
+        assert!(start.elapsed().as_millis() < 500);
     }
 
     #[test]
