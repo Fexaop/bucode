@@ -1392,6 +1392,9 @@ pub struct SemanticTokenSpan {
 pub enum ConfirmAction {
     CloseTab(usize, usize),
     CloseAll,
+    /// Close a batch of documents, either everywhere (`group == None`) or
+    /// only tabs in one editor group (`group == Some(group)`).
+    CloseEditors { docs: Vec<usize>, group: Option<usize> },
     DiscardFile { rel_path: std::path::PathBuf, untracked: bool },
     DeletePath { path: PathBuf, is_dir: bool },
 }
@@ -3323,6 +3326,165 @@ impl Workbench {
         self.schedule_session_save();
     }
 
+    /// Tabs in the currently focused editor group.
+    fn active_group_tabs(&self) -> Vec<usize> {
+        match self.split.as_ref() {
+            Some(split) => {
+                let group = split.active_group.min(split.groups.len().saturating_sub(1));
+                split
+                    .groups
+                    .get(group)
+                    .map(|g| g.tabs.clone())
+                    .unwrap_or_default()
+            }
+            None => (0..self.docs.len()).collect(),
+        }
+    }
+
+    fn close_editors_now(&mut self, docs: &[usize], group: Option<usize>) {
+        if let Some(group) = group {
+            let mut targets = docs.to_vec();
+            targets.sort_unstable_by(|a, b| b.cmp(a));
+            for idx in targets {
+                if self.split.is_none()
+                    || self
+                        .split
+                        .as_ref()
+                        .is_some_and(|split| group >= split.groups.len())
+                {
+                    break;
+                }
+                self.close_tab_in_group_now(idx, group);
+            }
+        } else {
+            let mut targets = docs.to_vec();
+            targets.sort_unstable_by(|a, b| b.cmp(a));
+            for idx in targets {
+                if idx < self.docs.len() {
+                    self.close_tab_now(idx);
+                }
+            }
+        }
+    }
+
+    fn request_close_editors(&mut self, docs: Vec<usize>, group: Option<usize>) {
+        if docs.is_empty() {
+            return;
+        }
+        let dirty = docs
+            .iter()
+            .filter(|&&idx| self.docs.get(idx).is_some_and(|open| open.doc.dirty))
+            .count();
+        if dirty == 0 {
+            self.close_editors_now(&docs, group);
+            return;
+        }
+        let message = if dirty == 1 {
+            "Do you want to save the changes you made to 1 file?".to_string()
+        } else {
+            format!("Do you want to save the changes you made to {dirty} files?")
+        };
+        self.overlay = Overlay::Confirm(ConfirmState {
+            message,
+            action: ConfirmAction::CloseEditors { docs, group },
+        });
+    }
+
+    pub(crate) fn request_close_others(&mut self) {
+        let Some(active) = self.active else {
+            return;
+        };
+        let group = self
+            .split
+            .as_ref()
+            .map(|split| split.active_group.min(split.groups.len().saturating_sub(1)));
+        let docs: Vec<usize> = self
+            .active_group_tabs()
+            .into_iter()
+            .filter(|&idx| idx != active)
+            .collect();
+        self.request_close_editors(docs, group);
+    }
+
+    pub(crate) fn request_close_saved(&mut self) {
+        let group = self
+            .split
+            .as_ref()
+            .map(|split| split.active_group.min(split.groups.len().saturating_sub(1)));
+        let docs: Vec<usize> = self
+            .active_group_tabs()
+            .into_iter()
+            .filter(|&idx| {
+                self.docs
+                    .get(idx)
+                    .is_some_and(|open| !open.doc.dirty)
+            })
+            .collect();
+        self.close_editors_now(&docs, group);
+    }
+
+    pub(crate) fn request_close_to_right(&mut self) {
+        let Some(active) = self.active else {
+            return;
+        };
+        let tabs = self.active_group_tabs();
+        let Some(pos) = tabs.iter().position(|&idx| idx == active) else {
+            return;
+        };
+        let docs = tabs[pos + 1..].to_vec();
+        if docs.is_empty() {
+            return;
+        }
+        let group = self
+            .split
+            .as_ref()
+            .map(|split| split.active_group.min(split.groups.len().saturating_sub(1)));
+        self.request_close_editors(docs, group);
+    }
+
+    /// Save every dirty, on-disk document among `docs`. Untitled dirty
+    /// buffers trigger Save As and return false so the close is postponed.
+    pub(super) fn save_docs_for_close(&mut self, docs: &[usize]) -> bool {
+        let mut failed = false;
+        let mut untitled_dirty = None;
+        for &idx in docs {
+            let Some(open) = self.docs.get(idx) else {
+                continue;
+            };
+            if !open.doc.dirty {
+                continue;
+            }
+            if open.doc.path.is_none() {
+                if untitled_dirty.is_none() {
+                    untitled_dirty = Some(idx);
+                }
+                continue;
+            }
+            match self.docs[idx].doc.save() {
+                Ok(()) => {
+                    let name = self.docs[idx].doc.name().to_string();
+                    if let Some(path) = self.docs[idx].doc.path.clone() {
+                        self.on_saved_path(&path);
+                        self.lsp_did_save(&path);
+                        self.exthost_did_save(&path);
+                    }
+                    self.status_message = Some(format!("Saved {name}"));
+                    self.schedule_session_save();
+                }
+                Err(e) => {
+                    self.status_message = Some(format!("Save failed: {e}"));
+                    failed = true;
+                }
+            }
+        }
+        if let Some(idx) = untitled_dirty {
+            self.active = Some(idx);
+            self.save_as_prompt();
+            return false;
+        }
+        !failed
+    }
+
     pub(crate) fn request_close_all(&mut self) {
         let dirty = self.docs.iter().filter(|open| open.doc.dirty).count();
         if dirty > 0 {
@@ -3736,6 +3898,9 @@ impl Workbench {
                 }
             }
             "file.close_all" => self.request_close_all(),
+            "file.close_saved" => self.request_close_saved(),
+            "file.close_others" => self.request_close_others(),
+            "file.close_to_right" => self.request_close_to_right(),
             "file.reopen_closed_editor" => self.reopen_closed_editor(),
             "explorer.new_file" => self.prompt_explorer_new(false),
             "explorer.new_folder" => self.prompt_explorer_new(true),

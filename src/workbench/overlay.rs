@@ -1276,45 +1276,17 @@ impl Workbench {
             }
             ConfirmAction::CloseAll => {
                 if save {
-                    let mut failed = false;
-                    let mut untitled_dirty = None;
-                    for idx in 0..self.docs.len() {
-                        if !self.docs[idx].doc.dirty {
-                            continue;
-                        }
-                        if self.docs[idx].doc.path.is_none() {
-                            if untitled_dirty.is_none() {
-                                untitled_dirty = Some(idx);
-                            }
-                            continue;
-                        }
-                        match self.docs[idx].doc.save() {
-                            Ok(()) => {
-                                let name = self.docs[idx].doc.name().to_string();
-                                if let Some(path) = self.docs[idx].doc.path.clone() {
-                                    self.on_saved_path(&path);
-                                    self.lsp_did_save(&path);
-                                    self.exthost_did_save(&path);
-                                }
-                                self.status_message = Some(format!("Saved {name}"));
-                                self.schedule_session_save();
-                            }
-                            Err(e) => {
-                                self.status_message = Some(format!("Save failed: {e}"));
-                                failed = true;
-                            }
-                        }
-                    }
-                    if let Some(idx) = untitled_dirty {
-                        // Untitled buffers need a path before they can be
-                        // saved; keep the others open and prompt for this one.
-                        self.active = Some(idx);
-                        self.save_as_prompt();
-                    } else if !failed {
+                    let all: Vec<usize> = (0..self.docs.len()).collect();
+                    if self.save_docs_for_close(&all) {
                         self.close_all_now();
                     }
                 } else {
                     self.close_all_now();
+                }
+            }
+            ConfirmAction::CloseEditors { docs, group } => {
+                if !save || self.save_docs_for_close(&docs) {
+                    self.close_editors_now(&docs, group);
                 }
             }
             ConfirmAction::DiscardFile {
@@ -1625,7 +1597,9 @@ impl Workbench {
                 .child("Cancel"),
         );
         match state.action {
-            ConfirmAction::CloseTab(..) | ConfirmAction::CloseAll => {
+            ConfirmAction::CloseTab(..)
+            | ConfirmAction::CloseAll
+            | ConfirmAction::CloseEditors { .. } => {
                 buttons = buttons
                     .child(
                         div()

@@ -82,6 +82,24 @@ pub const COMMANDS: &[Command] = &[
         keybinding: None,
     },
     Command {
+        id: "file.close_saved",
+        title: "Close Saved Editors",
+        group: CommandGroup::File,
+        keybinding: None,
+    },
+    Command {
+        id: "file.close_others",
+        title: "Close Other Editors",
+        group: CommandGroup::File,
+        keybinding: None,
+    },
+    Command {
+        id: "file.close_to_right",
+        title: "Close Editors to the Right",
+        group: CommandGroup::File,
+        keybinding: None,
+    },
+    Command {
         id: "file.reopen_closed_editor",
         title: "Reopen Closed Editor",
         group: CommandGroup::File,

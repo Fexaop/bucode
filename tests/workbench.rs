@@ -616,6 +616,171 @@ fn reopen_closed_editor_restores_files_untitled_and_history() {
 }
 
 #[test]
+fn close_saved_others_and_to_right_editors_behave_like_vscode() {
+    let dir = temp_dir("close-editors");
+    let files: Vec<PathBuf> = ["a.txt", "b.txt", "c.txt", "d.txt"]
+        .iter()
+        .map(|name| {
+            let path = dir.join(name);
+            std::fs::write(&path, format!("{name}\n")).unwrap();
+            path
+        })
+        .collect();
+    let [a, b, c, d] = [&files[0], &files[1], &files[2], &files[3]];
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(a));
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            wb.load_file(b);
+            wb.load_file(c);
+            wb.load_file(d);
+            wb.activate_doc(1);
+        });
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs.len(), 4);
+        assert_eq!(wb(&h, cx).active, Some(1));
+
+        // Close Editors to the Right closes only tabs after the active one.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("file.close_to_right", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs.len(), 2);
+            assert_eq!(wb.active, Some(1));
+            assert_eq!(wb.docs[0].doc.path.as_deref(), Some(a.as_path()));
+            assert_eq!(wb.docs[1].doc.path.as_deref(), Some(b.as_path()));
+        }
+
+        // Reopen c and d, then close every tab except the active b.
+        h.update(cx, |wb, _, _| {
+            wb.load_file(c);
+            wb.load_file(d);
+            wb.activate_doc(1);
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("file.close_others", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs.len(), 1);
+            assert_eq!(wb.active, Some(0));
+            assert_eq!(wb.docs[0].doc.path.as_deref(), Some(b.as_path()));
+        }
+
+        // Make the remaining tab dirty; Close Saved Editors removes the clean
+        // tabs but keeps the dirty active buffer.
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.insert_text("!");
+            wb.load_file(a);
+            wb.load_file(c);
+            wb.activate_doc(0);
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("file.close_saved", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs.len(), 1);
+            assert_eq!(wb.active, Some(0));
+            assert!(wb.docs[0].doc.dirty);
+            assert_eq!(wb.docs[0].doc.text(), "!b.txt\n");
+        }
+
+        // Closing a batch with a dirty file asks first; Escape cancels and
+        // Don't Save discards the dirty target.
+        h.update(cx, |wb, _, _| {
+            wb.load_file(c);
+            wb.load_file(d);
+            wb.activate_doc(1);
+            wb.docs[2].doc.insert_text("discard");
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("file.close_to_right", window, cx);
+        });
+        cx.draw(w);
+        assert!(matches!(
+            &wb(&h, cx).overlay,
+            Overlay::Confirm(state)
+                if matches!(state.action, bucode::workbench::ConfirmAction::CloseEditors { .. })
+        ));
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs.len(), 3);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("file.close_to_right", window, cx);
+        });
+        cx.draw(w);
+        let discard = cx
+            .element_bounds(w, "confirm-dont-save")
+            .expect("Don't Save button");
+        cx.simulate_click(
+            w,
+            discard.origin.x + 10.0,
+            discard.origin.y + discard.size.height / 2.0,
+        );
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs.len(), 2);
+            assert_eq!(wb.active, Some(1));
+            assert_eq!(std::fs::read_to_string(d).unwrap(), "d.txt\n");
+        }
+    });
+}
+
+#[test]
+fn close_others_in_split_group_keeps_shared_documents_open() {
+    let dir = temp_dir("close-split-group");
+    let a = dir.join("a.txt");
+    let b = dir.join("b.txt");
+    std::fs::write(&a, "a\n").unwrap();
+    std::fs::write(&b, "b\n").unwrap();
+    let cfg = temp_config("close-split-group");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&a), &cfg);
+        let w = h.id;
+        cx.simulate_key_with(w, "\\", "\\", true, false);
+        cx.draw(w);
+        assert!(wb(&h, cx).split.is_some());
+        let row = cx.element_bounds(w, "tree-b.txt").expect("b row");
+        cx.simulate_click(w, row.origin.x + 40.0, row.origin.y + 10.0);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs.len(), 2);
+            assert_eq!(wb.active, Some(1));
+            let split = wb.split.as_ref().unwrap();
+            assert!(split.groups[1].tabs.contains(&0));
+            assert!(split.groups[1].tabs.contains(&1));
+        }
+
+        // Closing other tabs in the secondary group drops a.txt there while
+        // the primary group keeps it open.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("file.close_others", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs.len(), 2);
+            assert_eq!(wb.active, Some(1));
+            let split = wb.split.as_ref().unwrap();
+            assert_eq!(split.groups[0].tabs, vec![0]);
+            assert_eq!(split.groups[1].tabs, vec![1]);
+            assert_eq!(split.groups[1].active, Some(1));
+        }
+    });
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn explorer_file_management_creates_renames_and_deletes() {
     let dir = temp_dir("explorer-ops");
     let root = dir.canonicalize().unwrap();
