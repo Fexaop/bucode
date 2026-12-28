@@ -66,6 +66,8 @@ const OUTBOUND_QUEUE_CAPACITY: usize = 1024;
 const MAX_HOST_LINE_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum bytes kept from one extension-host stderr log line.
 const MAX_STDERR_LINE_BYTES: usize = 64 * 1024;
+/// Maximum bytes of an invalid host event echoed into a log message.
+const MAX_INVALID_EVENT_PREVIEW_BYTES: usize = 512;
 
 /// Callback receiving events from the extension host.
 pub type ExtHostEventCallback = Arc<dyn Fn(ExtHostEvent) + Send + Sync>;
@@ -1449,6 +1451,19 @@ pub fn vscode_extensions_dirs() -> Vec<PathBuf> {
 /// growing the buffer and reported as truncated so the byte stream stays in
 /// sync. Returns `Ok(None)` at EOF with no pending bytes. Invalid UTF-8 is
 /// replaced lossily instead of ending the read loop.
+/// Truncate a log preview on a UTF-8 character boundary so a malformed
+/// multi-megabyte host line cannot bloat the output panel.
+fn log_preview(text: &str) -> String {
+    if text.len() <= MAX_INVALID_EVENT_PREVIEW_BYTES {
+        return text.to_string();
+    }
+    let mut end = MAX_INVALID_EVENT_PREVIEW_BYTES;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
+}
+
 fn read_bounded_line(
     reader: &mut impl BufRead,
     limit: usize,
@@ -1820,7 +1835,8 @@ impl ExtensionHost {
                                     Err(err) => {
                                         callback(ExtHostEvent::Log {
                                             message: format!(
-                                                "invalid event from extension host: {err}: {trimmed}"
+                                                "invalid event from extension host: {err}: {}",
+                                                log_preview(trimmed)
                                             ),
                                         });
                                         continue;
@@ -4026,6 +4042,17 @@ mod tests {
         assert_ne!(h1, "0000000000000000", "hash must not be all zeros");
         // All hex characters.
         assert!(h1.chars().all(|c| c.is_ascii_hexdigit()), "hash must be hex");
+    }
+
+    #[test]
+    fn log_preview_truncates_long_lines_on_char_boundaries() {
+        let short = "small error";
+        assert_eq!(log_preview(short), short);
+        let long = "é".repeat(MAX_INVALID_EVENT_PREVIEW_BYTES);
+        let preview = log_preview(&long);
+        assert!(preview.len() <= MAX_INVALID_EVENT_PREVIEW_BYTES + '…'.len_utf8());
+        assert!(preview.ends_with('…'));
+        assert!(preview.starts_with('é'));
     }
 
     #[test]
