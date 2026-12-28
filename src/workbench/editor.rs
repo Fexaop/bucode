@@ -442,6 +442,9 @@ impl Workbench {
         if self.completion.is_some() && self.completion_key(e, cx) {
             return;
         }
+        if self.signature_help.is_some() && self.signature_help_key(e, cx) {
+            return;
+        }
         if self.focus == FocusArea::Terminal && terminal_preempts_keymap(e) {
             self.terminal_key(e, window, cx);
             return;
@@ -543,6 +546,7 @@ impl Workbench {
         if let Some(open) = self.active_doc_mut() {
             open.doc.move_cursor(motion, extend);
         }
+        self.signature_help = None;
         self.ensure_cursor_visible();
     }
 
@@ -717,6 +721,7 @@ impl Workbench {
         let alt = mods.alt;
 
         if !ctrl && !alt && !shift && self.multi_move_key(key) {
+            self.signature_help = None;
             self.ensure_cursor_visible();
             cx.notify();
             return;
@@ -780,6 +785,7 @@ impl Workbench {
                 self.editor_motion(Motion::PageDown(n), shift);
             }
             "Return" | "KP_Enter" => {
+                self.signature_help = None;
                 if self
                     .active_doc()
                     .map(|o| !o.extra_cursors.is_empty())
@@ -792,14 +798,17 @@ impl Workbench {
                 self.ensure_cursor_visible();
             }
             "BackSpace" => {
+                self.signature_help = None;
                 self.multi_delete_backward();
                 self.ensure_cursor_visible();
             }
             "Delete" => {
+                self.signature_help = None;
                 self.multi_delete_forward();
                 self.ensure_cursor_visible();
             }
             "Tab" => {
+                self.signature_help = None;
                 if let Some(open) = self.active_doc_mut() {
                     if shift {
                         open.doc.outdent();
@@ -830,6 +839,14 @@ impl Workbench {
                 if let Some(ch) = e.keystroke.key_char.as_deref() {
                     if !ch.is_empty() && ch.chars().all(|c| !c.is_control()) {
                         self.multi_insert_text(ch);
+                        match ch.chars().last() {
+                            Some('(') | Some(',') => {
+                                let trigger = ch.chars().last();
+                                self.lsp_trigger_signature_help(2, trigger, cx);
+                            }
+                            Some(')') => self.signature_help = None,
+                            _ => {}
+                        }
                         self.ensure_cursor_visible();
                     }
                 }
@@ -2437,6 +2454,7 @@ impl Workbench {
                     this.focus = FocusArea::Editor;
                     this.completion = None;
                     this.hover = None;
+                    this.signature_help = None;
                     if let Some(pos) = this.position_from_point(e.position.x.0, e.position.y.0) {
                         if e.modifiers.alt {
                             this.add_extra_cursor_at(pos);
@@ -2738,6 +2756,9 @@ impl Workbench {
             viewport = viewport.child(widget);
         }
         if focused {
+            if let Some(popup) = self.render_signature_popup(cx) {
+                viewport = viewport.child(popup);
+            }
             if let Some(popup) = self.render_completion_popup(cx) {
                 viewport = viewport.child(popup);
             }

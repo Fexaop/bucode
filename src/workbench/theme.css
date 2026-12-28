@@ -1885,6 +1885,56 @@ html, body {
   padding: 0 3px;
 }
 
+.signature-popup {
+  position: absolute;
+  width: 460px;
+  background: var(--popup-bg);
+  border: 1px solid var(--popup-border);
+  border-radius: 4px;
+  box-shadow: 0 2px 8px var(--shadow);
+  padding: 6px 10px;
+  display: flex;
+  flex-direction: column;
+  z-index: 30;
+}
+
+.signature-label {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--fg);
+  white-space: pre-wrap;
+}
+
+.sig-param.active {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.signature-doc {
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--fg-dim);
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.signature-param-doc {
+  margin-top: 2px;
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--fg-dim);
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.signature-count {
+  margin-top: 2px;
+  font-size: 10px;
+  color: var(--fg-dim);
+  text-align: right;
+}
+
 .squiggle {
   position: absolute;
   height: 2px;

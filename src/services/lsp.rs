@@ -53,6 +53,10 @@ pub enum LspRequestTag {
         path: PathBuf,
         pos: LspPosition,
     },
+    SignatureHelp {
+        path: PathBuf,
+        pos: LspPosition,
+    },
     ExecuteCommand {
         command: String,
     },

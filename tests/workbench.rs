@@ -1452,6 +1452,139 @@ exports.deactivate = function () {};
 }
 
 #[test]
+fn extension_signature_help_popup_cycles_and_dismisses() {
+    let dir = temp_dir("ext-sig");
+    let file = dir.join("sample.txt");
+    std::fs::write(&file, "greet\nsecond\n").unwrap();
+    let cfg = temp_config("ext-sig");
+    let ext_dir = cfg.join("extensions").join("sig-ext");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("package.json"),
+        r#"{
+            "name": "sig-ext",
+            "version": "0.1.0",
+            "main": "./index.js",
+            "activationEvents": ["onLanguage:plaintext"]
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("index.js"),
+        r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  vscode.languages.registerSignatureHelpProvider('plaintext', {
+    provideSignatureHelp(document, position, token, context) {
+      const first = new vscode.SignatureInformation('fn(a, b)', new vscode.MarkdownString('sig **doc**'));
+      first.parameters = [
+        new vscode.ParameterInformation('a', 'first param'),
+        new vscode.ParameterInformation('b', 'second param')
+      ];
+      const second = new vscode.SignatureInformation('fn(a, b, c)', 'other overload');
+      second.parameters = [
+        new vscode.ParameterInformation('a'),
+        new vscode.ParameterInformation('b'),
+        new vscode.ParameterInformation('c')
+      ];
+      const help = new vscode.SignatureHelp();
+      help.signatures = [first, second];
+      help.activeSignature = 0;
+      help.activeParameter = context && context.triggerCharacter === ',' ? 1 : 0;
+      return help;
+    }
+  }, '(', ',');
+};
+"#,
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        assert!(pump_until(cx, w, &h, timeout, |wb| wb.exthost_ready));
+        for _ in 0..3 {
+            cx.draw(w);
+            cx.run_pending();
+        }
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 5), false);
+            wb.ensure_cursor_visible();
+        })
+        .unwrap();
+        cx.draw(w);
+        type_str(cx, w, "(");
+        cx.draw(w);
+        assert!(
+            pump_until(cx, w, &h, timeout, |wb| wb.signature_help.is_some()),
+            "signature help did not arrive; status: {:?}",
+            wb(&h, cx).status_message
+        );
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let sh = wb.signature_help.as_ref().unwrap();
+            assert_eq!(sh.help.signatures.len(), 2);
+            assert_eq!(sh.selected_signature, 0);
+            assert_eq!(sh.active_parameter, 0);
+        }
+        assert!(cx.element_bounds(w, "signature-popup").is_some());
+        assert!(cx.element_bounds(w, "signature-label").is_some());
+        assert!(cx.element_bounds(w, "signature-active-param").is_some());
+        assert!(cx.element_bounds(w, "signature-count").is_some());
+
+        // Tab cycles parameters inside the active signature.
+        cx.simulate_key(w, "", "Tab");
+        cx.draw(w);
+        assert_eq!(
+            wb(&h, cx).signature_help.as_ref().unwrap().active_parameter,
+            1
+        );
+
+        // Down cycles overloads.
+        cx.simulate_key(w, "", "Down");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let sh = wb.signature_help.as_ref().unwrap();
+            assert_eq!(sh.selected_signature, 1);
+            assert_eq!(sh.help.signatures[sh.selected_signature].label, "fn(a, b, c)");
+        }
+
+        // Escape dismisses and removes the popup.
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        assert!(wb(&h, cx).signature_help.is_none());
+        assert!(cx.element_bounds(w, "signature-popup").is_none());
+
+        // Typing ',' re-requests with the trigger character context.
+        type_str(cx, w, ",");
+        cx.draw(w);
+        assert!(pump_until(cx, w, &h, timeout, |wb| {
+            wb.signature_help
+                .as_ref()
+                .is_some_and(|s| s.active_parameter == 1)
+        }));
+
+        // Cursor movement clears the popup.
+        cx.simulate_key(w, "", "Left");
+        cx.draw(w);
+        assert!(wb(&h, cx).signature_help.is_none());
+
+        // Explicit command triggers parameter hints at the cursor.
+        cx.simulate_key_with(w, " ", "space", true, true);
+        cx.draw(w);
+        assert!(
+            pump_until(cx, w, &h, timeout, |wb| wb.signature_help.is_some()),
+            "explicit signature help did not arrive; status: {:?}",
+            wb(&h, cx).status_message
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn panel_problems_output_and_terminal_end_to_end() {
     let dir = temp_dir("panel");
     let file = dir.join("sample.py");

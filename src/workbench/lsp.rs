@@ -20,8 +20,8 @@ use crate::model::syntax::Language;
 use crate::services::lsp::{
     CompletionItem, Diagnostic, LspCallback, LspClient, LspEvent, LspPosition, LspRequestTag,
     ServerSpec, TextEdit, WorkspaceEdit, command_available, parse_code_actions, parse_completion,
-    parse_hover, parse_locations, parse_symbols, parse_text_edits, parse_workspace_edit,
-    uri_from_path,
+    parse_hover, parse_locations, parse_signature_help, parse_symbols, parse_text_edits,
+    parse_workspace_edit, uri_from_path,
 };
 
 use super::{CompletionState, HoverState, LINE_H, TEXT_PAD, Workbench};
@@ -260,6 +260,13 @@ impl Workbench {
         {
             self.hover = None;
         }
+        if self
+            .signature_help
+            .as_ref()
+            .is_some_and(|s| Self::diag_key(&s.path) == key)
+        {
+            self.signature_help = None;
+        }
         self.references.retain(|loc| Self::diag_key(&loc.path) != key);
         if self
             .rename_target
@@ -330,6 +337,7 @@ impl Workbench {
         self.diagnostics.clear();
         self.completion = None;
         self.hover = None;
+        self.signature_help = None;
         self.references.clear();
         self.code_actions.clear();
         self.rename_target = None;
@@ -447,6 +455,66 @@ impl Workbench {
             LspRequestTag::Hover {
                 path: path.clone(),
                 pos,
+            },
+        ) {
+            self.status_message = Some(format!("No language server for {}", lang.name()));
+        }
+    }
+
+    /// Request parameter hints from the language server or an extension
+    /// signature help provider (`trigger_kind`: 1 invoke, 2 trigger character).
+    pub(super) fn lsp_trigger_signature_help(
+        &mut self,
+        trigger_kind: u32,
+        trigger_character: Option<char>,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_lsp_services(cx);
+        let Some((_, path, lang, pos)) = self.active_doc_lsp_target() else {
+            return;
+        };
+        let Some(idx) = self.active else { return };
+        let line_text = self.docs[idx].doc.line(pos.line).into_owned();
+        let character = utf16_col(&line_text, pos.col);
+        let lsp_pos = LspPosition {
+            line: pos.line as u32,
+            character,
+        };
+        let trigger_text = trigger_character.map(|c| c.to_string());
+        if let Some(client) = self.lsp_clients.get(&lang).cloned() {
+            let mut context = json!({ "triggerKind": trigger_kind, "isRetrigger": false });
+            if let Some(ch) = &trigger_text {
+                context["triggerCharacter"] = json!(ch);
+            }
+            client.request(
+                "textDocument/signatureHelp",
+                json!({
+                    "textDocument": { "uri": uri_from_path(&path) },
+                    "position": { "line": pos.line, "character": character },
+                    "context": context,
+                }),
+                LspRequestTag::SignatureHelp {
+                    path: path.clone(),
+                    pos: lsp_pos,
+                },
+            );
+            return;
+        }
+        let mut context = json!({ "triggerKind": trigger_kind });
+        if let Some(ch) = &trigger_text {
+            context["triggerCharacter"] = json!(ch);
+        }
+        if !self.send_ext_language_request(
+            "signatureHelp",
+            &path,
+            lang.lsp_id().unwrap_or("plaintext"),
+            pos.line as u32,
+            character,
+            None,
+            context,
+            LspRequestTag::SignatureHelp {
+                path: path.clone(),
+                pos: lsp_pos,
             },
         ) {
             self.status_message = Some(format!("No language server for {}", lang.name()));
@@ -953,6 +1021,38 @@ impl Workbench {
                     None => self.status_message = Some("No hover information".into()),
                 }
             }
+            LspRequestTag::SignatureHelp { path, pos } => {
+                let Ok(value) = result else {
+                    return;
+                };
+                if !self.active_path_matches(&path) {
+                    return;
+                }
+                let Some(help) = parse_signature_help(&value) else {
+                    if self.signature_help.as_ref().is_some_and(|state| {
+                        Self::diag_key(&state.path) == Self::diag_key(&path)
+                            && state.pos == pos
+                    }) {
+                        self.signature_help = None;
+                    }
+                    return;
+                };
+                let selected_signature = (help.active_signature as usize)
+                    .min(help.signatures.len().saturating_sub(1));
+                let active_parameter = help
+                    .signatures
+                    .get(selected_signature)
+                    .and_then(|sig| sig.active_parameter)
+                    .map(|p| p as usize)
+                    .unwrap_or(help.active_parameter as usize);
+                self.signature_help = Some(super::SignatureHelpState {
+                    help,
+                    pos,
+                    path,
+                    selected_signature,
+                    active_parameter,
+                });
+            }
             LspRequestTag::Definition { path: _, pos: _ } => {
                 let Ok(value) = result else {
                     self.status_message = Some("Definition request failed".into());
@@ -1265,6 +1365,174 @@ impl Workbench {
                 false
             }
         }
+    }
+
+    /// Keys while the signature help popup is open. Returns true when consumed.
+    pub(super) fn signature_help_key(&mut self, e: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        let key = e.keystroke.key.as_str();
+        let shift = e.keystroke.modifiers.shift;
+        match key {
+            "Escape" => {
+                self.signature_help = None;
+                cx.notify();
+                true
+            }
+            "Up" | "Down" => {
+                let Some(state) = self.signature_help.as_mut() else {
+                    return false;
+                };
+                let count = state.help.signatures.len();
+                if count <= 1 {
+                    return false;
+                }
+                let up = key == "Up";
+                if up {
+                    state.selected_signature = if state.selected_signature == 0 {
+                        count - 1
+                    } else {
+                        state.selected_signature - 1
+                    };
+                } else {
+                    state.selected_signature = (state.selected_signature + 1) % count;
+                }
+                let sig = &state.help.signatures[state.selected_signature];
+                state.active_parameter = sig
+                    .active_parameter
+                    .map(|p| p as usize)
+                    .unwrap_or(state.help.active_parameter as usize);
+                cx.notify();
+                true
+            }
+            "Tab" | "ISO_Left_Tab" | "BackTab" => {
+                let Some(state) = self.signature_help.as_mut() else {
+                    return false;
+                };
+                let Some(sig) = state.help.signatures.get(
+                    state
+                        .selected_signature
+                        .min(state.help.signatures.len().saturating_sub(1)),
+                ) else {
+                    return false;
+                };
+                let count = sig.parameters.len();
+                if count == 0 {
+                    return false;
+                }
+                if shift || key != "Tab" {
+                    state.active_parameter = if state.active_parameter == 0 {
+                        count - 1
+                    } else {
+                        state.active_parameter - 1
+                    };
+                } else {
+                    state.active_parameter = (state.active_parameter + 1) % count;
+                }
+                cx.notify();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn render_signature_popup(&mut self, cx: &mut Context<Self>) -> Option<Div> {
+        let state = self.signature_help.clone()?;
+        let idx = self.active?;
+        let open = &self.docs[idx];
+        let active_key = open.doc.path.as_ref().map(|p| Self::diag_key(p));
+        if active_key.as_ref() != Some(&Self::diag_key(&state.path)) {
+            return None;
+        }
+        let vp_w = self.geom.vp_w;
+        let vp_h = self.geom.vp_h;
+        let line_idx = (state.pos.line as usize)
+            .min(open.doc.line_count().saturating_sub(1));
+        let line = open.doc.line(line_idx).into_owned();
+        let col = char_col_from_utf16(&line, state.pos.character);
+        let disp = display_col(&line, col);
+        let x = (self.gutter_w + TEXT_PAD + disp as f32 * self.char_w - open.scroll_x)
+            .clamp(4.0, (vp_w - 480.0).max(4.0));
+        let selected = state
+            .selected_signature
+            .min(state.help.signatures.len().saturating_sub(1));
+        let sig = &state.help.signatures[selected];
+        let label_chars: Vec<char> = sig.label.chars().collect();
+        let active_param = sig.parameters.get(state.active_parameter);
+        let highlight = active_param.and_then(|param| {
+            if let Some(range) = param.label_range {
+                return Some(range);
+            }
+            if param.label.is_empty() {
+                return None;
+            }
+            let needle: Vec<char> = param.label.chars().collect();
+            label_chars
+                .windows(needle.len())
+                .position(|window| window == needle.as_slice())
+                .map(|start| (start, start + needle.len()))
+        });
+        let mut label_row = div().id("signature-label").class("signature-label");
+        match highlight {
+            Some((start, end)) if start < end && end <= label_chars.len() => {
+                let before: String = label_chars[..start].iter().collect();
+                let active: String = label_chars[start..end].iter().collect();
+                let after: String = label_chars[end..].iter().collect();
+                if !before.is_empty() {
+                    label_row = label_row.child(span().child(before));
+                }
+                label_row = label_row
+                    .child(span().id("signature-active-param").class("sig-param active").child(active));
+                if !after.is_empty() {
+                    label_row = label_row.child(span().child(after));
+                }
+            }
+            _ => {
+                label_row = label_row.child(span().child(sig.label.clone()));
+            }
+        }
+        let mut doc_lines: Vec<String> = Vec::new();
+        for line in sig.documentation.lines() {
+            if !line.trim().is_empty() {
+                doc_lines.push(line.to_string());
+            }
+            if doc_lines.len() >= 2 {
+                break;
+            }
+        }
+        let param_doc = active_param
+            .map(|param| param.documentation.clone())
+            .unwrap_or_default();
+        let est_h = 16.0
+            + doc_lines.len() as f32 * 16.0
+            + if param_doc.trim().is_empty() { 0.0 } else { 18.0 }
+            + if state.help.signatures.len() > 1 { 16.0 } else { 0.0 };
+        let mut y = state.pos.line as f32 * LINE_H - open.scroll_y + LINE_H + 2.0;
+        if y + est_h > vp_h - 4.0 {
+            y = (state.pos.line as f32 * LINE_H - open.scroll_y - est_h - 4.0).max(4.0);
+        }
+        let mut popup = div()
+            .id("signature-popup")
+            .class("signature-popup")
+            .left(px(x))
+            .top(px(y))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(label_row);
+        for doc_line in doc_lines {
+            popup = popup.child(div().class("signature-doc").child(doc_line));
+        }
+        if !param_doc.trim().is_empty() {
+            let first = param_doc.lines().next().unwrap_or("").to_string();
+            popup = popup.child(div().class("signature-param-doc").child(first));
+        }
+        if state.help.signatures.len() > 1 {
+            popup = popup.child(
+                div()
+                    .id("signature-count")
+                    .class("signature-count")
+                    .child(format!("{} of {}", selected + 1, state.help.signatures.len())),
+            );
+        }
+        let _ = cx;
+        Some(popup)
     }
 
     pub(super) fn render_completion_popup(&mut self, cx: &mut Context<Self>) -> Option<Div> {

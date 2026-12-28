@@ -152,6 +152,12 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Ctrl+K Ctrl+I"),
     },
     Command {
+        id: "editor.signature_help",
+        title: "Trigger Parameter Hints",
+        group: CommandGroup::Edit,
+        keybinding: Some("Ctrl+Shift+Space"),
+    },
+    Command {
         id: "editor.format",
         title: "Format Document",
         group: CommandGroup::Edit,

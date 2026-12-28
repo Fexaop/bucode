@@ -566,6 +566,15 @@ pub struct HoverState {
     pub path: PathBuf,
 }
 
+#[derive(Clone, Debug)]
+pub struct SignatureHelpState {
+    pub help: crate::services::lsp::SignatureHelp,
+    pub pos: crate::services::lsp::LspPosition,
+    pub path: PathBuf,
+    pub selected_signature: usize,
+    pub active_parameter: usize,
+}
+
 #[derive(Debug, Default)]
 pub struct FindState {
     pub open: bool,
@@ -646,6 +655,7 @@ pub struct Workbench {
     pub diagnostics: HashMap<PathBuf, Vec<Diagnostic>>,
     pub completion: Option<CompletionState>,
     pub hover: Option<HoverState>,
+    pub signature_help: Option<SignatureHelpState>,
     pub lsp_output: Vec<String>,
     formatting_before_save: bool,
     pub symbols: Vec<crate::services::lsp::SymbolItem>,
@@ -790,6 +800,7 @@ impl Workbench {
             diagnostics: HashMap::new(),
             completion: None,
             hover: None,
+            signature_help: None,
             lsp_output: Vec::new(),
             formatting_before_save: false,
             symbols: Vec::new(),
@@ -1513,6 +1524,7 @@ impl Workbench {
                 self.editor_tab_menu = None;
                 self.completion = None;
                 self.hover = None;
+                self.signature_help = None;
                 self.schedule_session_save();
             }
             "edit.undo" => {
@@ -1669,6 +1681,7 @@ impl Workbench {
             "go.symbol" => self.lsp_request_symbols(cx),
             "editor.completion" => self.lsp_trigger_completion(cx),
             "editor.hover" => self.lsp_request_hover(cx),
+            "editor.signature_help" => self.lsp_trigger_signature_help(1, None, cx),
             "editor.format" => self.lsp_format_document(cx),
             "editor.rename" => self.lsp_rename_symbol(cx),
             "editor.references" => self.lsp_find_references(cx),
