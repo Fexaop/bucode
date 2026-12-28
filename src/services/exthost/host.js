@@ -267,31 +267,33 @@ function fileWatcherMatches(watcher, pathValue) {
   return false;
 }
 
-function collectWorkspaceEntries(root) {
-  const entries = [];
-  const seen = new Set();
+// Stream workspace entries to workspaceContains matchers without building or
+// sorting the full list; `visit` returns true to stop once all candidates match.
+function walkWorkspaceEntries(root, visit) {
   const limit = 20000;
+  let count = 0;
+  let stop = false;
   const walk = (dir, relBase) => {
-    if (entries.length >= limit) return;
+    if (stop || count >= limit) return;
     let dirents;
     try {
       dirents = fs.readdirSync(dir, { withFileTypes: true });
     } catch (_err) {
       return;
     }
-    dirents.sort((a, b) => String(a.name).localeCompare(String(b.name)));
     for (const entry of dirents) {
-      if (entries.length >= limit) return;
+      if (stop || count >= limit) return;
       const name = String(entry.name);
       if (name === '.git' || name === 'node_modules') continue;
       const rel = relBase ? `${relBase}/${name}` : name;
-      const full = nodePath.join(dir, name);
+      let full = null;
       let isDir = false;
       let isFile = false;
       try {
         isDir = entry.isDirectory();
         isFile = entry.isFile();
         if (entry.isSymbolicLink()) {
+          full = nodePath.join(dir, name);
           const stat = fs.statSync(full);
           isFile = stat.isFile();
           // Do not follow directory symlinks to avoid cycles.
@@ -300,48 +302,67 @@ function collectWorkspaceEntries(root) {
         continue;
       }
       if (!isDir && !isFile) continue;
-      if (seen.has(rel)) continue;
-      seen.add(rel);
-      entries.push(rel);
+      count++;
+      if (visit(rel)) {
+        stop = true;
+        return;
+      }
       if (isDir) {
-        entries.push(`${rel}/`);
+        count++;
+        if (visit(`${rel}/`)) {
+          stop = true;
+          return;
+        }
+        if (full === null) full = nodePath.join(dir, name);
         walk(full, rel);
       }
     }
   };
   walk(root, '');
-  return entries;
 }
 
 function activateWorkspaceContainsExtensions() {
   if (!state.workspaceRoot) return;
-  const candidates = state.extensions.filter(
-    (ext) =>
-      !ext.disabled &&
-      !ext.activated &&
-      !ext.failed &&
-      ext.activationEvents.some((event) => event.startsWith('workspaceContains:'))
-  );
-  if (candidates.length === 0) return;
-  let entries = null;
-  for (const ext of candidates) {
-    let matched = false;
+  const patternCache = new Map();
+  const candidates = [];
+  for (const ext of state.extensions) {
+    if (ext.disabled || ext.activated || ext.failed) continue;
+    const patterns = [];
     for (const event of ext.activationEvents) {
-      if (!event.startsWith('workspaceContains:')) continue;
+      if (typeof event !== 'string' || !event.startsWith('workspaceContains:')) continue;
       const pattern = event.slice('workspaceContains:'.length).trim();
       if (!pattern) continue;
-      if (entries === null) entries = collectWorkspaceEntries(state.workspaceRoot);
-      const re = globToRegExp(pattern);
-      if (entries.some((entry) => re.test(entry))) {
-        matched = true;
-        break;
+      let re = patternCache.get(pattern);
+      if (!re) {
+        re = globToRegExp(pattern);
+        patternCache.set(pattern, re);
+      }
+      if (!patterns.includes(re)) patterns.push(re);
+    }
+    if (patterns.length > 0) {
+      const matcher =
+        patterns.length === 1
+          ? patterns[0]
+          : new RegExp(patterns.map((re) => re.source).join('|'), 'i');
+      candidates.push({ ext, matcher, matched: false });
+    }
+  }
+  if (candidates.length === 0) return;
+  let remaining = candidates.length;
+  walkWorkspaceEntries(state.workspaceRoot, (entry) => {
+    for (const candidate of candidates) {
+      if (!candidate.matched && candidate.matcher.test(entry)) {
+        candidate.matched = true;
+        remaining--;
       }
     }
-    if (matched) {
-      activateExtension(ext).catch((err) =>
-        log(`workspaceContains activation error: ${err && err.stack ? err.stack : err}`)
-      );
-    }
+    return remaining === 0;
+  });
+  for (const candidate of candidates) {
+    if (!candidate.matched) continue;
+    activateExtension(candidate.ext).catch((err) =>
+      log(`workspaceContains activation error: ${err && err.stack ? err.stack : err}`)
+    );
   }
 }
 
