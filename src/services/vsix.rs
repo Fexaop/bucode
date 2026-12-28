@@ -161,9 +161,9 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
             std::fs::copy(&from, &to)
                 .map_err(|e| format!("copy {} -> {}: {e}", from.display(), to.display()))?;
         } else if ty.is_symlink() {
-            if let Ok(target) = std::fs::read_link(&from) {
+            if let Ok(_target) = std::fs::read_link(&from) {
                 #[cfg(unix)]
-                let _ = std::os::unix::fs::symlink(target, &to);
+                let _ = std::os::unix::fs::symlink(_target, &to);
             }
         }
     }
@@ -249,14 +249,14 @@ pub fn install_vsix(vsix: &Path, extensions_dir: &Path) -> Result<InstalledVsix,
             format!("{publisher}.{name}")
         };
         let folder = sanitize_folder(&format!("{id}-{version}"));
-        let target = root.join(folder);
-        remove_existing_same_id(&root, &id, &target);
-        if target.exists() {
-            std::fs::remove_dir_all(&target)
-                .map_err(|e| format!("replace {}: {e}", target.display()))?;
+        let _target = root.join(folder);
+        remove_existing_same_id(&root, &id, &_target);
+        if _target.exists() {
+            std::fs::remove_dir_all(&_target)
+                .map_err(|e| format!("replace {}: {e}", _target.display()))?;
         }
-        move_dir(&ext_root, &target)?;
-        let dir = target.canonicalize().unwrap_or(target);
+        move_dir(&ext_root, &_target)?;
+        let dir = _target.canonicalize().unwrap_or(_target);
         Ok(InstalledVsix {
             id,
             name,
@@ -286,16 +286,16 @@ pub fn remove_extension_dir(dir: &Path, extensions_root: &Path) -> Result<(), St
     let root = extensions_root
         .canonicalize()
         .map_err(|e| format!("cannot resolve extensions directory: {e}"))?;
-    let target = dir
+    let _target = dir
         .canonicalize()
         .map_err(|e| format!("cannot resolve extension directory: {e}"))?;
-    if target == root || !target.starts_with(&root) {
+    if _target == root || !_target.starts_with(&root) {
         return Err(format!(
             "refusing to remove {} outside extensions directory {}",
-            target.display(),
+            _target.display(),
             root.display()
         ));
     }
-    std::fs::remove_dir_all(&target)
-        .map_err(|e| format!("remove {}: {e}", target.display()))
+    std::fs::remove_dir_all(&_target)
+        .map_err(|e| format!("remove {}: {e}", _target.display()))
 }
