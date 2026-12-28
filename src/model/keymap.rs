@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{Arc, LazyLock, Mutex};
 
 use serde::Deserialize;
 
@@ -279,11 +280,49 @@ enum WhenToken {
     Str(String),
 }
 
-fn tokenize_when(input: &str) -> Vec<WhenToken> {
+const MAX_WHEN_EXPR_BYTES: usize = 16 * 1024;
+const MAX_WHEN_TOKENS: usize = 1024;
+const MAX_WHEN_DEPTH: usize = 64;
+const MAX_WHEN_REGEX_BYTES: usize = 1024;
+const WHEN_REGEX_CACHE_LIMIT: usize = 256;
+
+static WHEN_REGEX_CACHE: LazyLock<Mutex<HashMap<String, Option<Arc<regex::Regex>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn compile_when_regex(pattern: &str) -> Option<Arc<regex::Regex>> {
+    if pattern.len() > MAX_WHEN_REGEX_BYTES {
+        return None;
+    }
+    {
+        let cache = WHEN_REGEX_CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(hit) = cache.get(pattern) {
+            return hit.clone();
+        }
+    }
+    let compiled = regex::Regex::new(pattern).ok().map(Arc::new);
+    let mut cache = WHEN_REGEX_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if cache.len() >= WHEN_REGEX_CACHE_LIMIT {
+        cache.clear();
+    }
+    cache.insert(pattern.to_string(), compiled.clone());
+    compiled
+}
+
+fn tokenize_when(input: &str) -> Option<Vec<WhenToken>> {
+    if input.len() > MAX_WHEN_EXPR_BYTES {
+        return None;
+    }
     let chars: Vec<char> = input.chars().collect();
     let mut tokens = Vec::new();
     let mut i = 0usize;
     while i < chars.len() {
+        if tokens.len() >= MAX_WHEN_TOKENS {
+            return None;
+        }
         let c = chars[i];
         if c.is_whitespace() {
             i += 1;
@@ -410,13 +449,14 @@ fn tokenize_when(input: &str) -> Vec<WhenToken> {
             }
         }
     }
-    tokens
+    Some(tokens)
 }
 
 struct WhenParser<'a> {
     tokens: &'a [WhenToken],
     pos: usize,
     ctx: &'a KeyContext,
+    depth: usize,
 }
 
 impl<'a> WhenParser<'a> {
@@ -455,12 +495,23 @@ impl<'a> WhenParser<'a> {
     fn expr_unary(&mut self) -> bool {
         match self.peek() {
             Some(WhenToken::Not) => {
+                if self.depth >= MAX_WHEN_DEPTH {
+                    return false;
+                }
                 self.pos += 1;
-                !self.expr_unary()
+                self.depth += 1;
+                let value = self.expr_unary();
+                self.depth -= 1;
+                !value
             }
             Some(WhenToken::LParen) => {
+                if self.depth >= MAX_WHEN_DEPTH {
+                    return false;
+                }
                 self.pos += 1;
+                self.depth += 1;
                 let value = self.expr_or();
+                self.depth -= 1;
                 if matches!(self.peek(), Some(WhenToken::RParen)) {
                     self.pos += 1;
                 }
@@ -536,7 +587,7 @@ fn values_equal(a: &WhenValue, b: &WhenValue) -> bool {
 
 fn regex_matches(value: &WhenValue, pattern: &WhenValue) -> bool {
     let pattern = pattern.as_string();
-    regex::Regex::new(&pattern)
+    compile_when_regex(&pattern)
         .map(|re| re.is_match(&value.as_string()))
         .unwrap_or(false)
 }
@@ -576,7 +627,12 @@ impl KeyContext {
     }
 
     pub fn eval(&self, when: &str) -> bool {
-        let tokens = tokenize_when(when);
+        if when.trim().is_empty() {
+            return true;
+        }
+        let Some(tokens) = tokenize_when(when) else {
+            return false;
+        };
         if tokens.is_empty() {
             return true;
         }
@@ -584,6 +640,7 @@ impl KeyContext {
             tokens: &tokens,
             pos: 0,
             ctx: self,
+            depth: 0,
         }
         .expr_or()
     }
@@ -1034,6 +1091,24 @@ mod tests {
         );
         assert_eq!(km.lookup(&[x], &ctx_editor()), Lookup::Exact("edit.cut".into()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn when_evaluator_rejects_oversized_deep_and_long_expressions() {
+        let ctx = KeyContext::default();
+        // Deep NOT/parenthesis nests are bounded instead of overflowing.
+        assert!(!ctx.eval(&"!".repeat(MAX_WHEN_DEPTH * 4)));
+        assert!(!ctx.eval(&format!("{}true{}", "(".repeat(MAX_WHEN_DEPTH * 4), ")".repeat(MAX_WHEN_DEPTH * 4))));
+        // Oversized token streams are rejected.
+        assert!(!ctx.eval(&"a ".repeat(MAX_WHEN_EXPR_BYTES)));
+        assert!(!ctx.eval(&"x".repeat(MAX_WHEN_EXPR_BYTES + 1)));
+        // Regexes are cached and oversized patterns are rejected.
+        let mut ctx = KeyContext::default();
+        ctx.extra
+            .insert("file".into(), serde_json::Value::String("main.rs".into()));
+        assert!(ctx.eval("file =~ /\\.rs$/"));
+        assert!(ctx.eval("file =~ /\\.rs$/"));
+        assert!(!ctx.eval(&format!("file =~ /{}x/", "a".repeat(MAX_WHEN_REGEX_BYTES))));
     }
 
     #[test]
