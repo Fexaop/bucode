@@ -1022,6 +1022,12 @@ impl Workbench {
                 ) {
                     self.debug_cancel_pending_launch();
                 }
+                if matches!(
+                    &self.overlay,
+                    Overlay::Input(state) if state.purpose == InputPurpose::SaveAs
+                ) {
+                    self.pending_save_all = false;
+                }
                 self.overlay = Overlay::None;
                 self.focus = FocusArea::Editor;
             }

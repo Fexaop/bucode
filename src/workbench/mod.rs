@@ -1803,6 +1803,8 @@ pub struct Workbench {
     next_deferred_token: u64,
     /// Bounded most-recently-closed editor history for Reopen Closed Editor.
     closed_editors: Vec<ClosedEditor>,
+    /// True while Save All is prompting Save As for dirty untitled buffers.
+    pending_save_all: bool,
     /// Startup work (LSP/exthost) and background hydration wait for the first
     /// frame so the window paints with the active document immediately.
     first_paint_done: bool,
@@ -2077,6 +2079,7 @@ impl Workbench {
             deferred_docs: HashMap::new(),
             next_deferred_token: 1,
             closed_editors: Vec::new(),
+            pending_save_all: false,
             first_paint_done: false,
             first_paint_scheduled: false,
             exthost_ready_synced: false,
@@ -3571,6 +3574,41 @@ impl Workbench {
     }
 
 
+    /// Save every dirty buffer. Untitled buffers prompt Save As one at a time.
+    fn save_all(&mut self) {
+        self.pending_save_all = true;
+        self.save_all_step();
+    }
+
+    fn save_all_step(&mut self) {
+        let dirty: Vec<usize> = (0..self.docs.len())
+            .filter(|&idx| self.docs.get(idx).is_some_and(|open| open.doc.dirty))
+            .collect();
+        let mut untitled = None;
+        // Iterate in reverse so a failed hydration that removes a placeholder
+        // cannot shift the indices still to visit.
+        for idx in dirty.into_iter().rev() {
+            let Some(open) = self.docs.get(idx) else {
+                continue;
+            };
+            if !open.doc.dirty {
+                continue;
+            }
+            if open.doc.path.is_none() {
+                untitled = Some(idx);
+                continue;
+            }
+            self.save_doc(idx);
+        }
+        if let Some(idx) = untitled {
+            self.active = Some(idx);
+            self.note_split_active();
+            self.save_as_prompt();
+        } else {
+            self.pending_save_all = false;
+        }
+    }
+
     fn save_active(&mut self) {
         let Some(idx) = self.active else { return };
         if !self.ensure_doc_hydrated(idx) {
@@ -3890,6 +3928,7 @@ impl Workbench {
             }
             "file.save" => self.save_active(),
             "file.save_as" => self.save_as_prompt(),
+            "file.save_all" => self.save_all(),
             "file.close_editor" => {
                 if self.settings_open {
                     self.settings_open = false;
@@ -4242,6 +4281,7 @@ impl Workbench {
                         self.settings_open = false;
                         self.reset_exthost_for_workspace();
                         self.closed_editors.clear();
+                        self.pending_save_all = false;
                         self.reload_config();
                         self.debug_stop(cx);
                         let state = load_session(&self.config_dir, self.workspace.root.as_deref());
@@ -4311,6 +4351,13 @@ impl Workbench {
                     self.lsp_did_save(&path);
                     self.exthost_did_save(&path);
                     self.schedule_session_save();
+                }
+                if self.pending_save_all {
+                    if saved {
+                        self.save_all_step();
+                    } else {
+                        self.pending_save_all = false;
+                    }
                 }
             }
             InputPurpose::NewFile | InputPurpose::NewFolder => {

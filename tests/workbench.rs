@@ -781,6 +781,105 @@ fn close_others_in_split_group_keeps_shared_documents_open() {
 }
 
 #[test]
+fn save_all_saves_dirty_files_and_prompts_untitled_buffers() {
+    let dir = temp_dir("save-all");
+    let a = dir.join("a.txt");
+    let b = dir.join("b.txt");
+    std::fs::write(&a, "a\n").unwrap();
+    std::fs::write(&b, "b\n").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&a));
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            wb.load_file(&b);
+            wb.docs[0].doc.insert_text("!");
+            wb.docs[1].doc.insert_text("!");
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("file.new", window, cx);
+        });
+        cx.draw(w);
+        type_str(cx, w, "one");
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("file.new", window, cx);
+        });
+        cx.draw(w);
+        type_str(cx, w, "two");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs.len(), 4);
+
+        // Ctrl+K S saves every dirty on-disk buffer and prompts for the first
+        // dirty untitled buffer.
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.docs[0].doc.dirty, "a dirty");
+            assert!(wb.docs[1].doc.dirty, "b dirty");
+            assert_eq!(wb.docs[0].doc.text(), "!a\n");
+            assert_eq!(wb.docs[1].doc.text(), "!b\n");
+        }
+        cx.simulate_key_with(w, "", "k", true, false);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).pending_chords.len(), 1);
+        cx.simulate_key_with(w, "", "s", false, false);
+        cx.draw(w);
+        assert!(wb(&h, cx).pending_chords.is_empty());
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "!a\n");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "!b\n");
+        {
+            let wb = wb(&h, cx);
+            assert!(!wb.docs[0].doc.dirty);
+            assert!(!wb.docs[1].doc.dirty);
+            assert_eq!(wb.active, Some(2));
+            assert!(matches!(
+                &wb.overlay,
+                Overlay::Input(state) if state.purpose == InputPurpose::SaveAs
+            ));
+        }
+
+        let one = dir.join("one.txt");
+        h.update(cx, |wb, _, _| {
+            if let Overlay::Input(state) = &mut wb.overlay {
+                state.value = one.display().to_string();
+            }
+        });
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(std::fs::read_to_string(&one).unwrap(), "one");
+            assert_eq!(wb.docs[2].doc.path.as_deref(), Some(one.as_path()));
+            assert!(!wb.docs[2].doc.dirty);
+            // Save All continues with the next dirty untitled buffer.
+            assert_eq!(wb.active, Some(3));
+            assert!(matches!(
+                &wb.overlay,
+                Overlay::Input(state) if state.purpose == InputPurpose::SaveAs
+            ));
+        }
+
+        let two = dir.join("two.txt");
+        h.update(cx, |wb, _, _| {
+            if let Overlay::Input(state) = &mut wb.overlay {
+                state.value = two.display().to_string();
+            }
+        });
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(std::fs::read_to_string(&two).unwrap(), "two");
+            assert_eq!(wb.docs[3].doc.path.as_deref(), Some(two.as_path()));
+            assert!(!wb.docs[3].doc.dirty);
+            assert!(matches!(wb.overlay, Overlay::None));
+        }
+    });
+}
+
+#[test]
 fn tab_context_menu_targets_right_clicked_editor() {
     let dir = temp_dir("tab-context-menu");
     let a = dir.join("a.txt");

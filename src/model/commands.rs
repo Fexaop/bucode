@@ -70,6 +70,12 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Ctrl+Shift+S"),
     },
     Command {
+        id: "file.save_all",
+        title: "Save All",
+        group: CommandGroup::File,
+        keybinding: Some("Ctrl+K S"),
+    },
+    Command {
         id: "file.close_editor",
         title: "Close Editor",
         group: CommandGroup::File,

@@ -1205,6 +1205,24 @@ mod tests {
     }
 
     #[test]
+    fn default_save_all_chord_is_bound() {
+        let km = Keymap::with_defaults();
+        let seq = parse_sequence("ctrl+k s").unwrap();
+        assert_eq!(seq.len(), 2);
+        let ctx = KeyContext::default();
+        assert_eq!(
+            km.lookup(&seq[..1], &ctx),
+            Lookup::Prefix,
+            "ctrl+k should be a prefix for save all"
+        );
+        assert_eq!(
+            km.lookup(&seq, &ctx),
+            Lookup::Exact("file.save_all".into())
+        );
+        assert_eq!(km.display_for("file.save_all"), Some("Ctrl+K S"));
+    }
+
+    #[test]
     fn removal_without_when_removes_default_binding_regardless_of_context() {
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
         let dir = std::env::temp_dir().join(format!(
