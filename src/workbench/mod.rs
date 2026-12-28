@@ -155,6 +155,73 @@ pub struct FindCache {
 }
 
 impl OpenDoc {
+    fn blank(
+        doc: TextDocument,
+        scroll_x: f32,
+        scroll_y: f32,
+        untitled: Option<String>,
+        restore_token: Option<u64>,
+    ) -> Self {
+        let max_line_cols = compute_max_line_cols(&doc);
+        Self {
+            doc,
+            scroll_x,
+            scroll_y,
+            untitled,
+            restore_token,
+            max_line_cols,
+            minimap: None,
+            find_cache: None,
+            scope_cache: None,
+            bracket_cache: None,
+            wrap: None,
+            wrap_key: None,
+            fold_ranges: Vec::new(),
+            fold_ranges_version: None,
+            extension_folds: None,
+            ext_folds_requested_version: None,
+            semantic_tokens: None,
+            semantic_tokens_requested_version: None,
+            inlay_hints: None,
+            inlay_hints_requested_version: None,
+            code_lenses: None,
+            code_lenses_requested_version: None,
+            doc_highlights: Vec::new(),
+            doc_links: Vec::new(),
+            color_infos: Vec::new(),
+            provider_fold_ranges: Vec::new(),
+            provider_fold_ranges_version: None,
+            folds: HashSet::new(),
+            extra_cursors: Vec::new(),
+        }
+    }
+
+    pub fn fresh(doc: TextDocument, scroll_x: f32, scroll_y: f32, untitled: Option<String>) -> Self {
+        Self::blank(doc, scroll_x, scroll_y, untitled, None)
+    }
+
+    pub fn restored(
+        mut doc: TextDocument,
+        anchor: Position,
+        cursor: Position,
+        scroll_x: f32,
+        scroll_y: f32,
+        untitled: Option<String>,
+    ) -> Self {
+        doc.set_selection(anchor, cursor);
+        Self::blank(doc, scroll_x, scroll_y, untitled, None)
+    }
+
+    /// Tab placeholder shown while the document loads off the UI thread. The
+    /// language/path keep tab rendering and session metadata correct; the
+    /// text stays empty and the syntax highlighter plain until hydration.
+    pub fn placeholder(path: PathBuf, token: u64, scroll_x: f32, scroll_y: f32) -> Self {
+        let mut doc = TextDocument::from_text(None, "");
+        doc.language = Language::from_path(&path);
+        doc.path = Some(path);
+        Self::blank(doc, scroll_x, scroll_y, None, Some(token))
+    }
+
     /// Matching bracket pair cached across frames while the document and
     /// cursor are unchanged (scrolling/redraws inside a large brace block).
     pub fn matching_bracket_cached(&mut self) -> Option<(Position, Position)> {
@@ -193,6 +260,17 @@ struct UserKeybindingRaw {
 
 /// Owned key snapshot for the window title. Compared by borrowing so steady
 /// frames never allocate a title string or clone paths/names.
+/// Restored session metadata for a document whose contents are still loading
+/// on the background hydration thread.
+#[derive(Clone, Debug)]
+struct DeferredDoc {
+    path: PathBuf,
+    anchor: Position,
+    cursor: Position,
+    scroll_x: f32,
+    scroll_y: f32,
+}
+
 #[derive(Default)]
 struct WindowTitleCache {
     title: String,
@@ -212,6 +290,9 @@ pub struct OpenDoc {
     pub scroll_y: f32,
     /// Display name for buffers that have never been saved.
     pub untitled: Option<String>,
+    /// Set while this is a deferred-restore placeholder awaiting its
+    /// background load result. Cleared when the real document is installed.
+    pub restore_token: Option<u64>,
     /// Cached maximum display width over the first 5,000 lines; clamp_scroll
     /// uses it so each wheel event does O(1) work instead of rescanning lines.
     pub max_line_cols: usize,
@@ -1271,6 +1352,16 @@ pub struct Workbench {
     pub docs: Vec<OpenDoc>,
     pub active: Option<usize>,
     pub untitled_counter: usize,
+    /// Non-active session files still waiting for their background load.
+    deferred_docs: HashMap<u64, DeferredDoc>,
+    next_deferred_token: u64,
+    /// Startup work (LSP/exthost) and background hydration wait for the first
+    /// frame so the window paints with the active document immediately.
+    first_paint_done: bool,
+    first_paint_scheduled: bool,
+    /// Tracks the initial extension-host document sync already performed by
+    /// the Ready handler so the first render after readiness does not repeat it.
+    exthost_ready_synced: bool,
 
     pub sidebar: SidebarView,
     pub sidebar_visible: bool,
@@ -1516,6 +1607,11 @@ impl Workbench {
             docs: Vec::new(),
             active: None,
             untitled_counter: 0,
+            deferred_docs: HashMap::new(),
+            next_deferred_token: 1,
+            first_paint_done: false,
+            first_paint_scheduled: false,
+            exthost_ready_synced: false,
             sidebar: SidebarView::Explorer,
             sidebar_visible: true,
             sidebar_w: SIDEBAR_W,
@@ -1734,6 +1830,308 @@ impl Workbench {
         self.docs.get_mut(i)
     }
 
+    // ---- deferred session restore -----------------------------------------
+
+    fn forget_deferred_doc(&mut self, idx: usize) {
+        if let Some(token) = self.docs.get(idx).and_then(|o| o.restore_token) {
+            self.deferred_docs.remove(&token);
+        }
+    }
+
+    fn deferred_placeholder(
+        &mut self,
+        path: &Path,
+        anchor: Position,
+        cursor: Position,
+        scroll_x: f32,
+        scroll_y: f32,
+    ) -> OpenDoc {
+        let token = self.next_deferred_token;
+        self.next_deferred_token = self.next_deferred_token.wrapping_add(1);
+        self.deferred_docs.insert(
+            token,
+            DeferredDoc {
+                path: path.to_path_buf(),
+                anchor,
+                cursor,
+                scroll_x,
+                scroll_y,
+            },
+        );
+        OpenDoc::placeholder(path.to_path_buf(), token, scroll_x, scroll_y)
+    }
+
+    /// Load a deferred placeholder synchronously because the user is about to
+    /// view or save it. Returns false when the document could not be opened
+    /// and its placeholder was removed.
+    fn ensure_doc_hydrated(&mut self, idx: usize) -> bool {
+        if idx >= self.docs.len() {
+            return false;
+        }
+        let Some(token) = self.docs[idx].restore_token else {
+            return true;
+        };
+        let Some(meta) = self.deferred_docs.remove(&token) else {
+            self.remove_doc_everywhere(idx);
+            return false;
+        };
+        match TextDocument::open(&meta.path) {
+            Ok(doc) => {
+                self.install_hydrated_doc(idx, token, &meta, doc);
+                true
+            }
+            Err(e) => {
+                self.drop_placeholder_doc(idx, token, &meta, &e.to_string());
+                false
+            }
+        }
+    }
+
+    fn install_hydrated_doc(
+        &mut self,
+        idx: usize,
+        token: u64,
+        meta: &DeferredDoc,
+        doc: TextDocument,
+    ) {
+        if self.docs.get(idx).and_then(|o| o.restore_token) != Some(token) {
+            return;
+        }
+        let lang = self.docs[idx].doc.language;
+        let lsp_active = self.lsp_clients.contains_key(&lang);
+        if lsp_active {
+            self.lsp_did_close(&meta.path, lang);
+        }
+        if self.ext_open_docs.contains_key(&meta.path) {
+            if let Some(host) = &self.exthost {
+                host.did_close(meta.path.clone());
+            }
+            self.ext_open_docs.remove(&meta.path);
+            if self.ext_active.as_deref() == Some(meta.path.as_path()) {
+                self.ext_active = None;
+                self.ext_active_selection = None;
+            }
+        }
+        self.docs[idx] = OpenDoc::restored(
+            doc,
+            meta.anchor,
+            meta.cursor,
+            meta.scroll_x,
+            meta.scroll_y,
+            None,
+        );
+        if lsp_active {
+            self.lsp_did_open(idx);
+        }
+        self.schedule_session_save();
+    }
+
+    fn drop_placeholder_doc(
+        &mut self,
+        idx: usize,
+        token: u64,
+        meta: &DeferredDoc,
+        error: &str,
+    ) {
+        if self.docs.get(idx).and_then(|o| o.restore_token) != Some(token) {
+            return;
+        }
+        let lang = self.docs[idx].doc.language;
+        if self.lsp_clients.contains_key(&lang) {
+            self.lsp_did_close(&meta.path, lang);
+        }
+        if self.ext_open_docs.contains_key(&meta.path) {
+            if let Some(host) = &self.exthost {
+                host.did_close(meta.path.clone());
+            }
+            self.ext_open_docs.remove(&meta.path);
+            if self.ext_active.as_deref() == Some(meta.path.as_path()) {
+                self.ext_active = None;
+                self.ext_active_selection = None;
+            }
+        }
+        self.remove_doc_everywhere(idx);
+        self.status_message = Some(format!("Cannot open {}: {error}", meta.path.display()));
+        self.schedule_session_save();
+    }
+
+    /// Remove one document and remap every editor group around its slot,
+    /// collapsing groups that no longer have tabs.
+    fn remove_doc_everywhere(&mut self, idx: usize) {
+        if idx >= self.docs.len() {
+            return;
+        }
+        self.forget_deferred_doc(idx);
+        self.docs.remove(idx);
+        let old_active = self.active;
+        if let Some(mut split) = self.split.take() {
+            let mut empty_groups = Vec::new();
+            for (gi, group) in split.groups.iter_mut().enumerate() {
+                let pos = group.tabs.iter().position(|&i| i == idx);
+                group.tabs.retain(|&i| i != idx);
+                for tab in &mut group.tabs {
+                    if *tab > idx {
+                        *tab -= 1;
+                    }
+                }
+                group.active = match group.active {
+                    Some(a) if a == idx => pos
+                        .and_then(|p| {
+                            group
+                                .tabs
+                                .get(p.min(group.tabs.len().saturating_sub(1)))
+                                .copied()
+                        })
+                        .or_else(|| group.tabs.last().copied()),
+                    Some(a) if a > idx => Some(a - 1),
+                    other => other.filter(|&i| i < self.docs.len()),
+                };
+                if group.tabs.is_empty() {
+                    empty_groups.push(gi);
+                }
+            }
+            for gi in empty_groups.into_iter().rev() {
+                split.remove_group_at(gi);
+            }
+            let active_group = split.active_group.min(split.groups.len().saturating_sub(1));
+            split.active_group = active_group;
+            let group_active = split
+                .groups
+                .get(active_group)
+                .and_then(|g| g.active.or_else(|| g.tabs.first().copied()))
+                .filter(|&i| i < self.docs.len());
+            let new_active = match old_active {
+                Some(a) if a < idx => Some(a),
+                Some(a) if a > idx => Some(a - 1),
+                _ => group_active,
+            }
+            .filter(|&i| i < self.docs.len());
+            if split.groups.len() <= 1 {
+                let remaining = split
+                    .groups
+                    .first()
+                    .and_then(|g| g.active.or_else(|| g.tabs.first().copied()))
+                    .filter(|&i| i < self.docs.len());
+                self.active = remaining.or(new_active);
+                self.split = None;
+            } else {
+                if let Some(a) = new_active {
+                    split.set_active(active_group, Some(a));
+                } else {
+                    split.sync_legacy();
+                }
+                split.active_group = split.active_group.min(split.groups.len() - 1);
+                self.active = new_active.or_else(|| {
+                    split
+                        .groups
+                        .get(split.active_group)
+                        .and_then(|g| g.active.or_else(|| g.tabs.first().copied()))
+                });
+                self.split = Some(split);
+            }
+        } else {
+            self.active = match old_active {
+                None => None,
+                Some(_) if self.docs.is_empty() => None,
+                Some(a) if a > idx => Some(a - 1),
+                Some(a) if a == idx => Some(idx.min(self.docs.len() - 1)),
+                Some(a) => Some(a),
+            };
+        }
+        if self.docs.is_empty() {
+            self.active = None;
+            self.split = None;
+            self.find.open = false;
+        }
+        self.find.index = 0;
+        self.tab_menu_reset();
+        self.schedule_session_save();
+    }
+
+    fn start_deferred_hydration(&mut self, cx: &mut Context<Self>) {
+        if self.deferred_docs.is_empty() {
+            return;
+        }
+        let mut pending: Vec<(u64, PathBuf)> = self
+            .deferred_docs
+            .iter()
+            .map(|(&token, meta)| (token, meta.path.clone()))
+            .collect();
+        pending.sort_unstable_by_key(|(token, _)| *token);
+        let fallback = pending.clone();
+        let sender = cx.ui_sender();
+        let weak = cx.weak_entity();
+        let spawned = std::thread::Builder::new()
+            .name("bucode-hydrate".into())
+            .spawn(move || {
+                for (token, path) in pending {
+                    let result = TextDocument::open(&path);
+                    let sender = sender.clone();
+                    let sent = sender.send(move |app| {
+                        weak.update(app, |wb, cx| {
+                            wb.on_deferred_doc_loaded(token, result, cx);
+                        });
+                    });
+                    if !sent {
+                        break;
+                    }
+                }
+            });
+        if spawned.is_err() {
+            for (token, path) in fallback {
+                if self.deferred_docs.contains_key(&token) {
+                    let result = TextDocument::open(&path);
+                    self.on_deferred_doc_loaded(token, result, cx);
+                }
+            }
+        }
+    }
+
+    fn on_deferred_doc_loaded(
+        &mut self,
+        token: u64,
+        result: std::io::Result<TextDocument>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(meta) = self.deferred_docs.remove(&token) else {
+            return;
+        };
+        let Some(idx) = self
+            .docs
+            .iter()
+            .position(|o| o.restore_token == Some(token))
+        else {
+            return;
+        };
+        if self.docs[idx].doc.path.as_deref() != Some(meta.path.as_path()) {
+            return;
+        }
+        match result {
+            Ok(doc) => self.install_hydrated_doc(idx, token, &meta, doc),
+            Err(e) => self.drop_placeholder_doc(idx, token, &meta, &e.to_string()),
+        }
+        cx.notify();
+    }
+
+    /// Kick off deferred session hydration once the first frame has been
+    /// submitted. The job runs before the next render flush, so the window
+    /// paints the active document without waiting for background file I/O.
+    fn schedule_first_paint(&mut self, cx: &mut Context<Self>) {
+        if self.first_paint_done || self.first_paint_scheduled {
+            return;
+        }
+        self.first_paint_scheduled = true;
+        let weak = cx.weak_entity();
+        cx.ui_sender().send(move |app| {
+            weak.update(app, |wb, cx| {
+                wb.first_paint_scheduled = false;
+                wb.first_paint_done = true;
+                wb.start_deferred_hydration(cx);
+                cx.notify();
+            });
+        });
+    }
+
     // ---- documents --------------------------------------------------------
 
     /// Loads a file into a tab (or activates its existing tab).
@@ -1744,59 +2142,38 @@ impl Workbench {
             .iter()
             .position(|o| o.doc.path.as_deref() == Some(path.as_path()))
         {
-            if let Some(other_group) = self.split.as_ref().and_then(|split| {
-                let active_group = split.active_group;
-                if split.tabs(active_group).contains(&i) {
-                    None
-                } else {
-                    (0..split.group_count())
-                        .find(|&g| g != active_group && split.tabs(g).contains(&i))
+            if self.ensure_doc_hydrated(i) {
+                if let Some(other_group) = self.split.as_ref().and_then(|split| {
+                    let active_group = split.active_group;
+                    if split.tabs(active_group).contains(&i) {
+                        None
+                    } else {
+                        (0..split.group_count())
+                            .find(|&g| g != active_group && split.tabs(g).contains(&i))
+                    }
+                }) {
+                    self.focus_editor_group(other_group);
                 }
-            }) {
-                self.focus_editor_group(other_group);
+                let Some(i) = self
+                    .docs
+                    .iter()
+                    .position(|o| o.doc.path.as_deref() == Some(path.as_path()))
+                else {
+                    return;
+                };
+                self.active = Some(i);
+                self.active_webview = None;
+                self.settings_open = false;
+                self.note_split_active();
+                self.focus = FocusArea::Editor;
+                self.find.index = 0;
+                return;
             }
-            self.active = Some(i);
-            self.active_webview = None;
-            self.settings_open = false;
-            self.note_split_active();
-            self.focus = FocusArea::Editor;
-            self.find.index = 0;
-            return;
         }
         match TextDocument::open(&path) {
             Ok(doc) => {
                 let idx = self.docs.len();
-                let max_line_cols = compute_max_line_cols(&doc);
-                self.docs.push(OpenDoc {
-                    doc,
-                    scroll_x: 0.0,
-                    scroll_y: 0.0,
-                    untitled: None,
-                    max_line_cols,
-                    minimap: None,
-                    find_cache: None,
-                    scope_cache: None,
-                    bracket_cache: None,
-                    wrap: None,
-                    wrap_key: None,
-                    fold_ranges: Vec::new(),
-                    fold_ranges_version: None,
-                    extension_folds: None,
-                    ext_folds_requested_version: None,
-                    semantic_tokens: None,
-                    semantic_tokens_requested_version: None,
-                    inlay_hints: None,
-                    inlay_hints_requested_version: None,
-                    code_lenses: None,
-                    doc_highlights: Vec::new(),
-                    doc_links: Vec::new(),
-                    color_infos: Vec::new(),
-                    provider_fold_ranges: Vec::new(),
-                    provider_fold_ranges_version: None,
-                    code_lenses_requested_version: None,
-                    folds: HashSet::new(),
-                    extra_cursors: Vec::new(),
-                });
+                self.docs.push(OpenDoc::fresh(doc, 0.0, 0.0, None));
                 self.active = Some(idx);
                 self.active_webview = None;
                 self.settings_open = false;
@@ -1820,36 +2197,7 @@ impl Workbench {
         self.untitled_counter += 1;
         let doc = TextDocument::empty();
         let untitled = Some(format!("Untitled-{}", self.untitled_counter));
-        self.docs.push(OpenDoc {
-            doc,
-            scroll_x: 0.0,
-            scroll_y: 0.0,
-            untitled,
-            max_line_cols: 0,
-            minimap: None,
-            find_cache: None,
-            scope_cache: None,
-            bracket_cache: None,
-            wrap: None,
-            wrap_key: None,
-            fold_ranges: Vec::new(),
-            fold_ranges_version: None,
-            extension_folds: None,
-            ext_folds_requested_version: None,
-            semantic_tokens: None,
-            semantic_tokens_requested_version: None,
-            inlay_hints: None,
-            inlay_hints_requested_version: None,
-            code_lenses: None,
-                    doc_highlights: Vec::new(),
-                    doc_links: Vec::new(),
-                    color_infos: Vec::new(),
-                    provider_fold_ranges: Vec::new(),
-                    provider_fold_ranges_version: None,
-            code_lenses_requested_version: None,
-            folds: HashSet::new(),
-            extra_cursors: Vec::new(),
-        });
+        self.docs.push(OpenDoc::fresh(doc, 0.0, 0.0, untitled));
         self.active = Some(self.docs.len() - 1);
         self.active_webview = None;
         self.settings_open = false;
@@ -1979,6 +2327,34 @@ impl Workbench {
     }
 
     pub(crate) fn focus_editor_group(&mut self, group: usize) {
+        let target = {
+            let Some(split) = self.split.as_ref() else {
+                return;
+            };
+            if group >= split.groups.len() || split.active_group == group {
+                self.focus = FocusArea::Editor;
+                return;
+            }
+            split.groups[group]
+                .active
+                .filter(|&i| i < self.docs.len())
+                .or_else(|| {
+                    split.groups[group]
+                        .tabs
+                        .first()
+                        .copied()
+                        .filter(|&i| i < self.docs.len())
+                })
+        };
+        if let Some(idx) = target {
+            if self
+                .docs
+                .get(idx)
+                .is_some_and(|o| o.restore_token.is_some())
+            {
+                let _ = self.ensure_doc_hydrated(idx);
+            }
+        }
         let Some(split) = self.split.as_mut() else {
             return;
         };
@@ -1992,7 +2368,13 @@ impl Workbench {
         let target = split.groups[group]
             .active
             .filter(|&i| i < self.docs.len())
-            .or_else(|| split.groups[group].tabs.first().copied());
+            .or_else(|| {
+                split.groups[group]
+                    .tabs
+                    .first()
+                    .copied()
+                    .filter(|&i| i < self.docs.len())
+            });
         split.set_active(group, target);
         self.active = target;
         self.focus = FocusArea::Editor;
@@ -2021,6 +2403,7 @@ impl Workbench {
                     self.lsp_did_close(&path, lang);
                 }
             }
+            self.forget_deferred_doc(i);
             self.docs.remove(i);
             removed.push(i);
         }
@@ -2081,6 +2464,7 @@ impl Workbench {
                     self.lsp_did_close(&path, lang);
                 }
             }
+            self.forget_deferred_doc(i);
             self.docs.remove(i);
             removed.push(i);
         }
@@ -2103,7 +2487,7 @@ impl Workbench {
     }
 
     pub fn activate_doc(&mut self, idx: usize) {
-        if idx < self.docs.len() {
+        if idx < self.docs.len() && self.ensure_doc_hydrated(idx) {
             self.active = Some(idx);
             self.active_webview = None;
             self.settings_open = false;
@@ -2124,6 +2508,7 @@ impl Workbench {
                 self.lsp_did_close(&path, lang);
             }
         }
+        self.forget_deferred_doc(idx);
         self.docs.remove(idx);
         self.active = match self.active {
             None => None,
@@ -2251,6 +2636,7 @@ impl Workbench {
                 self.lsp_did_close(&path, lang);
             }
         }
+        self.forget_deferred_doc(idx);
         self.docs.remove(idx);
         for g in &mut split.groups {
             g.tabs.retain(|&i| i != idx);
@@ -2324,6 +2710,9 @@ impl Workbench {
 
     fn save_active(&mut self) {
         let Some(idx) = self.active else { return };
+        if !self.ensure_doc_hydrated(idx) {
+            return;
+        }
         if self.docs[idx].doc.path.is_none() {
             let suggested = self
                 .workspace
@@ -2338,6 +2727,9 @@ impl Workbench {
     }
 
     fn save_doc(&mut self, idx: usize) {
+        if idx >= self.docs.len() || !self.ensure_doc_hydrated(idx) {
+            return;
+        }
         let Some(path) = self.docs.get(idx).and_then(|o| o.doc.path.clone()) else {
             return;
         };
@@ -2368,6 +2760,9 @@ impl Workbench {
 
     fn save_as_prompt(&mut self) {
         let Some(idx) = self.active else { return };
+        if !self.ensure_doc_hydrated(idx) {
+            return;
+        }
         let suggested = match &self.docs[idx].doc.path {
             Some(p) => p.display().to_string(),
             None => self
@@ -2422,6 +2817,7 @@ impl Workbench {
                     self.lsp_did_close(&path, lang);
                 }
                 self.docs.clear();
+                self.deferred_docs.clear();
                 self.active = None;
                 self.split = None;
                 self.editor_tab_menu = None;
@@ -2750,6 +3146,11 @@ impl Workbench {
             InputPurpose::SaveAs => {
                 if value.is_empty() {
                     return;
+                }
+                if let Some(idx) = self.active {
+                    if !self.ensure_doc_hydrated(idx) {
+                        return;
+                    }
                 }
                 let path = expand_home(&value);
                 let was_new = self
@@ -3758,8 +4159,18 @@ impl Workbench {
     fn build_session_state(&self, root: Option<&Path>) -> SessionState {
         let mut files = Vec::with_capacity(self.docs.len());
         for open in &self.docs {
-            let cursor = open.doc.selection.cursor;
-            let anchor = open.doc.selection.anchor;
+            let deferred = open
+                .restore_token
+                .and_then(|token| self.deferred_docs.get(&token));
+            let (cursor, anchor, scroll_x, scroll_y) = match deferred {
+                Some(meta) => (meta.cursor, meta.anchor, meta.scroll_x, meta.scroll_y),
+                None => (
+                    open.doc.selection.cursor,
+                    open.doc.selection.anchor,
+                    open.scroll_x,
+                    open.scroll_y,
+                ),
+            };
             let path = open.doc.path.as_ref().map(|p| {
                 let rel = root.and_then(|r| p.strip_prefix(r).ok());
                 rel.unwrap_or(p).to_string_lossy().into_owned()
@@ -3777,8 +4188,8 @@ impl Workbench {
                 cursor_col: cursor.col,
                 anchor_line: anchor.line,
                 anchor_col: anchor.col,
-                scroll_x: open.scroll_x,
-                scroll_y: open.scroll_y,
+                scroll_x,
+                scroll_y,
             });
         }
         let debug_source_breakpoints = self
@@ -3951,123 +4362,114 @@ impl Workbench {
     }
 
     fn restore_session(&mut self, state: Option<&SessionState>) {
+        self.deferred_docs.clear();
         let Some(state) = state else {
             return;
         };
-        let root = self.workspace.root.clone();
-        let state = state.clone();
-        let root_dir = root.clone().unwrap_or_default();
-        let mut docs: Vec<OpenDoc> = Vec::new();
-        for file in state.files {
-            let mut open = if let Some(p) = &file.path {
+        struct RestoreEntry<'a> {
+            file: &'a SessionFile,
+            path: Option<PathBuf>,
+        }
+        let root_dir = self.workspace.root.clone().unwrap_or_default();
+        let mut entries: Vec<RestoreEntry<'_>> = Vec::new();
+        for file in &state.files {
+            if let Some(p) = &file.path {
                 let path = if Path::new(p).is_absolute() {
                     PathBuf::from(p)
                 } else {
                     root_dir.join(p)
                 };
+                if path.is_file() {
+                    entries.push(RestoreEntry {
+                        file,
+                        path: Some(path),
+                    });
+                }
+            } else if file.untitled.is_some() {
+                entries.push(RestoreEntry { file, path: None });
+            }
+        }
+        if !entries.is_empty() {
+            let mut active = state.active.unwrap_or(0).min(entries.len() - 1);
+            let mut active_doc: Option<TextDocument> = None;
+            while let Some(entry) = entries.get(active) {
+                let Some(path) = entry.path.clone() else {
+                    break;
+                };
                 match TextDocument::open(&path) {
                     Ok(doc) => {
-                        let max_line_cols = compute_max_line_cols(&doc);
-                        Some(OpenDoc {
-                            doc,
-                            scroll_x: file.scroll_x,
-                            scroll_y: file.scroll_y,
-                            untitled: None,
-                            max_line_cols,
-                            minimap: None,
-                    find_cache: None,
-                    scope_cache: None,
-                    bracket_cache: None,
-                            wrap: None,
-                            wrap_key: None,
-                            fold_ranges: Vec::new(),
-                            fold_ranges_version: None,
-                            extension_folds: None,
-                            ext_folds_requested_version: None,
-                            semantic_tokens: None,
-                            semantic_tokens_requested_version: None,
-                            inlay_hints: None,
-                            inlay_hints_requested_version: None,
-                            code_lenses: None,
-                    doc_highlights: Vec::new(),
-                    doc_links: Vec::new(),
-                    color_infos: Vec::new(),
-                    provider_fold_ranges: Vec::new(),
-                    provider_fold_ranges_version: None,
-                            code_lenses_requested_version: None,
-                            folds: HashSet::new(),
-                            extra_cursors: Vec::new(),
-                        })
+                        active_doc = Some(doc);
+                        break;
                     }
-                    Err(_) => None,
+                    Err(_) => {
+                        entries.remove(active);
+                        if entries.is_empty() {
+                            break;
+                        }
+                        active = active.min(entries.len() - 1);
+                    }
                 }
-            } else if let Some(name) = file.untitled {
-                let text = file.text.unwrap_or_default();
-                let mut doc = TextDocument::from_text(None, &text);
-                if !text.is_empty() {
-                    doc.dirty = true;
-                }
-                if let Some(num) = name
-                    .strip_prefix("Untitled-")
-                    .and_then(|n| n.parse::<usize>().ok())
-                {
-                    self.untitled_counter = self.untitled_counter.max(num);
-                }
-                let max_line_cols = compute_max_line_cols(&doc);
-                Some(OpenDoc {
-                    doc,
-                    scroll_x: file.scroll_x,
-                    scroll_y: file.scroll_y,
-                    untitled: Some(name),
-                    max_line_cols,
-                    minimap: None,
-                    find_cache: None,
-                    scope_cache: None,
-                    bracket_cache: None,
-                    wrap: None,
-                    wrap_key: None,
-                    fold_ranges: Vec::new(),
-                    fold_ranges_version: None,
-                    extension_folds: None,
-                    ext_folds_requested_version: None,
-                    semantic_tokens: None,
-                    semantic_tokens_requested_version: None,
-                    inlay_hints: None,
-                    inlay_hints_requested_version: None,
-                    code_lenses: None,
-                    doc_highlights: Vec::new(),
-                    doc_links: Vec::new(),
-                    color_infos: Vec::new(),
-                    provider_fold_ranges: Vec::new(),
-                    provider_fold_ranges_version: None,
-                    code_lenses_requested_version: None,
-                    folds: HashSet::new(),
-                    extra_cursors: Vec::new(),
-                })
-            } else {
-                None
-            };
-            if let Some(open) = open.as_mut() {
-                open.doc.set_selection(
-                    Position::new(file.anchor_line, file.anchor_col),
-                    Position::new(file.cursor_line, file.cursor_col),
-                );
             }
-            if let Some(open) = open {
-                docs.push(open);
+            if !entries.is_empty() {
+                let mut docs = Vec::with_capacity(entries.len());
+                for (idx, entry) in entries.iter().enumerate() {
+                    let file = entry.file;
+                    let anchor = Position::new(file.anchor_line, file.anchor_col);
+                    let cursor = Position::new(file.cursor_line, file.cursor_col);
+                    let scroll_x = file.scroll_x;
+                    let scroll_y = file.scroll_y;
+                    let open = if let Some(path) = &entry.path {
+                        if idx == active {
+                            if let Some(doc) = active_doc.take() {
+                                OpenDoc::restored(
+                                    doc, anchor, cursor, scroll_x, scroll_y, None,
+                                )
+                            } else {
+                                self.deferred_placeholder(
+                                    path, anchor, cursor, scroll_x, scroll_y,
+                                )
+                            }
+                        } else {
+                            self.deferred_placeholder(path, anchor, cursor, scroll_x, scroll_y)
+                        }
+                    } else if let Some(name) = &file.untitled {
+                        let text = file.text.as_deref().unwrap_or("");
+                        let mut doc = TextDocument::from_text(None, text);
+                        if !text.is_empty() {
+                            doc.dirty = true;
+                        }
+                        if let Some(num) = name
+                            .strip_prefix("Untitled-")
+                            .and_then(|n| n.parse::<usize>().ok())
+                        {
+                            self.untitled_counter = self.untitled_counter.max(num);
+                        }
+                        OpenDoc::restored(
+                            doc,
+                            anchor,
+                            cursor,
+                            scroll_x,
+                            scroll_y,
+                            Some(name.clone()),
+                        )
+                    } else {
+                        continue;
+                    };
+                    docs.push(open);
+                }
+                if !docs.is_empty() {
+                    active = active.min(docs.len() - 1);
+                    self.docs = docs;
+                    self.active = Some(active);
+                }
             }
         }
-        if !docs.is_empty() {
-            let active = state.active.unwrap_or(0).min(docs.len() - 1);
-            self.docs = docs;
-            self.active = Some(active);
-        }
-        if let Some(sb) = state.sidebar {
-            self.sidebar = Self::sidebar_from_name(&sb);
+        if let Some(sb) = &state.sidebar {
+            self.sidebar = Self::sidebar_from_name(sb);
         }
         self.sidebar_visible = state.sidebar_visible;
-        if let Some(panel) = state.panel {
-            self.panel_tab = PanelTab::from_name(&panel);
+        if let Some(panel) = &state.panel {
+            self.panel_tab = PanelTab::from_name(panel);
         }
         self.panel_visible = state.panel_visible;
         self.focus = FocusArea::Editor;
@@ -4261,6 +4663,9 @@ impl Workbench {
         }
         // Open documents changed on disk: reload clean ones, warn on dirty ones.
         for idx in 0..self.docs.len() {
+            if self.docs[idx].restore_token.is_some() {
+                continue;
+            }
             let Some(path) = self.docs[idx].doc.path.clone() else {
                 continue;
             };
@@ -4450,14 +4855,47 @@ impl Render for Workbench {
         let vs = window.viewport_size();
         let win_w = vs.width.0.max(320.0);
         let win_h = vs.height.0.max(240.0);
+        self.schedule_first_paint(cx);
+        // Never render a deferred placeholder: hydrate the active tab now
+        // (restored active files are normally loaded before the first frame).
+        while let Some(idx) = self.active {
+            if self
+                .docs
+                .get(idx)
+                .and_then(|o| o.restore_token)
+                .is_none()
+            {
+                break;
+            }
+            if !self.ensure_doc_hydrated(idx) {
+                if self.docs.is_empty() {
+                    break;
+                }
+                continue;
+            }
+        }
+        let hydration_done = self.first_paint_done && self.deferred_docs.is_empty();
         self.flush_session_if_dirty();
-        self.ensure_lsp_services(cx);
+        if hydration_done {
+            self.ensure_lsp_services(cx);
+        }
         self.lsp_sync_changes();
         self.ensure_watcher(cx);
         self.ensure_git_status(cx);
-        self.ensure_exthost(cx);
+        if hydration_done {
+            self.ensure_exthost(cx);
+            if self.exthost_ready {
+                if self.exthost_ready_synced {
+                    self.sync_exthost_documents();
+                } else {
+                    // The Ready handler already performed the initial sync.
+                    self.exthost_ready_synced = true;
+                }
+            } else {
+                self.exthost_ready_synced = false;
+            }
+        }
         self.flush_ext_clipboard(window);
-        self.sync_exthost_documents();
         self.sync_inline_completion_activity();
         self.flush_inline_completion_request();
         self.flush_pending_completion(cx);
