@@ -515,6 +515,18 @@ impl TextDocument {
         Position::new(line, col)
     }
 
+    /// Clamp both range endpoints and keep them ordered. Clamping each endpoint
+    /// independently can otherwise invert a raw ordered range when one endpoint
+    /// clamps past the last line.
+    fn clamp_range(&self, start: Position, end: Position) -> (Position, Position) {
+        let mut start = self.clamp_pos(start);
+        let mut end = self.clamp_pos(end);
+        if start > end {
+            std::mem::swap(&mut start, &mut end);
+        }
+        (start, end)
+    }
+
     /// Global character offset of a position (clamped).
     pub fn offset_of(&self, pos: Position) -> usize {
         let pos = self.clamp_pos(pos);
@@ -540,13 +552,9 @@ impl TextDocument {
     }
 
     pub fn slice(&self, start: Position, end: Position) -> String {
-        let (start, end) = if start <= end {
-            (start, end)
-        } else {
-            (end, start)
-        };
-        let s = self.offset_of(start);
-        let e = self.offset_of(end);
+        let (start, end) = self.clamp_range(start, end);
+        let s = self.rope.line_start(start.line) + start.col;
+        let e = self.rope.line_start(end.line) + end.col;
         self.rope.slice(s, e)
     }
 
@@ -1086,21 +1094,8 @@ impl TextDocument {
     /// Low-level replace of `[start, end)` with `text`: no undo, no selection.
     /// Returns the removed text and records a `DocumentChange`.
     fn replace_span(&mut self, start: Position, end: Position, text: &str) -> String {
-        let (start, end) = if start <= end {
-            (start, end)
-        } else {
-            (end, start)
-        };
-        let line_count = self.rope.line_count();
-        let sl = start.line.min(line_count.saturating_sub(1));
-        let el = end.line.min(line_count.saturating_sub(1));
-        let start_col = start.col.min(self.line_len(sl));
-        let end_col = end.col.min(self.line_len(el));
-        self.replace_span_valid(
-            Position::new(sl, start_col),
-            Position::new(el, end_col),
-            text,
-        )
+        let (start, end) = self.clamp_range(start, end);
+        self.replace_span_valid(start, end, text)
     }
 
     /// `replace_span` for positions that are already clamped and ordered.
@@ -1155,20 +1150,7 @@ impl TextDocument {
         selection_after: Selection,
         coalesce: Coalesce,
     ) {
-        let (start, end) = if start <= end {
-            (start, end)
-        } else {
-            (end, start)
-        };
-        let line_count = self.rope.line_count();
-        let design = {
-            let sl = start.line.min(line_count - 1);
-            let el = end.line.min(line_count - 1);
-            (
-                Position::new(sl, start.col.min(self.line_len(sl))),
-                Position::new(el, end.col.min(self.line_len(el))),
-            )
-        };
+        let (start, end) = self.clamp_range(start, end);
         #[derive(Clone, Copy)]
         enum EditKind {
             None,
@@ -1185,7 +1167,6 @@ impl TextDocument {
             kind: EditKind,
         }
 
-        let (start, end) = design;
         let edit_start_offset = self.offset_of(start);
         let edit_end_offset = self.offset_of(end);
         let inserted_chars = text.chars().count();
@@ -1563,12 +1544,7 @@ impl TextDocument {
     /// cursor after the inserted text.
     pub fn apply_edit(&mut self, start: Position, end: Position, text: &str) {
         let text = normalize_newlines_cow(text);
-        let (start, end) = if start <= end {
-            (start, end)
-        } else {
-            (end, start)
-        };
-        let start = self.clamp_pos(start);
+        let (start, end) = self.clamp_range(start, end);
         let after = Self::end_of_text(start, &text);
         self.commit(start, end, &text, Selection::new(after), Coalesce::None);
     }
@@ -2418,6 +2394,9 @@ impl TextDocument {
         let before_rev = entry.before_rev;
         entry.coalesce = Coalesce::None;
         self.redo.push(entry);
+        // The restored undo entry must not absorb subsequent typing that
+        // happens to start at its insertion point.
+        self.break_coalesce();
         self.revision = before_rev;
         self.goal_col = None;
         self.refresh_dirty();
@@ -2459,6 +2438,7 @@ impl TextDocument {
     // ---- saving -----------------------------------------------------------
 
     fn write_atomic(&self, path: &Path) -> std::io::Result<()> {
+        const MAX_TEMP_ATTEMPTS: u32 = 32;
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
@@ -2468,22 +2448,54 @@ impl TextDocument {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "bucode".to_string());
-        let tmp = path.with_file_name(format!(
+        let permissions = std::fs::metadata(path).ok().map(|meta| meta.permissions());
+        let base = format!(
             ".{name}.bucode-tmp-{}-{}",
             std::process::id(),
             self.version
-        ));
+        );
+        let mut created = None;
+        let mut last_exists = None;
+        for attempt in 0..MAX_TEMP_ATTEMPTS {
+            let file_name = if attempt == 0 {
+                base.clone()
+            } else {
+                format!("{base}-{attempt}")
+            };
+            let candidate = path.with_file_name(file_name);
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            match options.open(&candidate) {
+                Ok(file) => {
+                    created = Some((candidate, file));
+                    break;
+                }
+                // `create_new` uses O_EXCL: never follow a pre-existing temp
+                // symlink or truncate another process's temp file.
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    last_exists = Some(err);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        let Some((tmp, file)) = created else {
+            return Err(last_exists.unwrap_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "could not create temporary file",
+                )
+            }));
+        };
         let result = (|| -> std::io::Result<()> {
-            let file = std::fs::File::create(&tmp)?;
+            if let Some(permissions) = permissions {
+                file.set_permissions(permissions)?;
+            }
             let mut writer = std::io::BufWriter::new(file);
             self.rope.write_to(&mut writer)?;
             writer.flush()?;
             let handle = writer.into_inner().map_err(|e| e.into_error())?;
             handle.sync_all().ok();
             drop(handle);
-            if let Ok(meta) = std::fs::metadata(path) {
-                let _ = std::fs::set_permissions(&tmp, meta.permissions());
-            }
             std::fs::rename(&tmp, path)
         })();
         if result.is_err() {
@@ -2565,6 +2577,22 @@ mod tests {
         d.undo();
         assert_eq!(d.text(), "ab");
         d.undo();
+        assert_eq!(d.text(), "");
+    }
+
+    #[test]
+    fn typing_after_undo_does_not_merge_with_restored_entry() {
+        let mut d = doc("");
+        d.type_char('a');
+        d.insert_text("bc");
+        assert_eq!(d.text(), "abc");
+        assert!(d.undo());
+        assert_eq!(d.text(), "a");
+        d.type_char('X');
+        assert_eq!(d.text(), "aX");
+        assert!(d.undo());
+        assert_eq!(d.text(), "a");
+        assert!(d.undo());
         assert_eq!(d.text(), "");
     }
 
@@ -3020,6 +3048,29 @@ mod tests {
     }
 
     #[test]
+    fn out_of_range_edits_clamp_to_ordered_ranges() {
+        let mut d = doc("abcdef");
+        assert_eq!(d.slice(Position::new(0, 5), Position::new(1, 0)), "abcde");
+        let _ = d.take_changes();
+        d.apply_edit(Position::new(0, 5), Position::new(1, 0), "X");
+        let changes = d.take_changes();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].start, Position::new(0, 0));
+        assert_eq!(changes[0].end, Position::new(0, 5));
+        assert_eq!(changes[0].removed, "abcde");
+        assert_eq!(d.text(), "Xf");
+        assert!(d.undo());
+        assert_eq!(d.text(), "abcdef");
+
+        let mut e = doc("abc");
+        e.apply_edit(Position::new(0, 1), Position::new(9, 99), "Z");
+        let changes = e.take_changes();
+        assert_eq!(changes[0].start, Position::new(0, 1));
+        assert_eq!(changes[0].end, Position::new(0, 3));
+        assert_eq!(e.text(), "aZ");
+    }
+
+    #[test]
     fn save_writes_atomically_and_leaves_no_temp_files() {
         let dir = std::env::temp_dir().join(format!("bucode-atomic-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -3037,6 +3088,47 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, vec!["file.rs".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_refuses_preexisting_temp_symlink_and_preserves_permissions() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = std::env::temp_dir().join(format!(
+            "bucode-atomic-symlink-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("file.rs");
+        let victim = dir.join("victim.txt");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::write(&victim, "untouched").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let mut d = TextDocument::open(&path).unwrap();
+        d.select_all();
+        d.insert_text("new");
+        let old_temp = dir.join(format!(
+            ".file.rs.bucode-tmp-{}-{}",
+            std::process::id(),
+            d.version
+        ));
+        symlink(&victim, &old_temp).unwrap();
+
+        d.save().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+        assert!(std::fs::symlink_metadata(&old_temp)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
     fn configured_doc(

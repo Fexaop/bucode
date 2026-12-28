@@ -1,7 +1,9 @@
 //! Workspace: the opened folder, a lazily-loaded file tree and a flat file
 //! index for quick open and search.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use fancy_regex::Regex;
@@ -318,13 +320,21 @@ impl ExcludeMatcher {
             if pat.is_empty() {
                 continue;
             }
-            let pat = pat.strip_prefix("**/").unwrap_or(pat);
-            if pat.is_empty() {
+            let (recursive, rest) = match pat.strip_prefix("**/") {
+                Some(rest) => (true, rest),
+                None => (false, pat),
+            };
+            if rest.is_empty() {
                 continue;
             }
-            if pat.contains('/') {
-                add_workspace_glob(&mut paths, pat);
-                let mut trimmed = pat;
+            if rest.contains('/') {
+                let full = if recursive {
+                    format!("**/{rest}")
+                } else {
+                    rest.to_string()
+                };
+                add_workspace_glob(&mut paths, &full);
+                let mut trimmed = full.as_str();
                 while let Some(next) = trimmed.strip_suffix("/**") {
                     trimmed = next;
                     if !trimmed.is_empty() {
@@ -332,7 +342,7 @@ impl ExcludeMatcher {
                     }
                 }
             } else {
-                add_workspace_glob(&mut names, pat);
+                add_workspace_glob(&mut names, rest);
             }
         }
         Self {
@@ -392,6 +402,12 @@ pub fn list_dir_ex(dir: &Path, excludes: &[String]) -> Vec<TreeNode> {
 /// List a directory, matching path-style exclude patterns against paths
 /// relative to `root`.
 fn list_dir_in(root: &Path, dir: &Path, excludes: &ExcludeMatcher) -> Vec<TreeNode> {
+    // Refuse to list a directory that is itself a symlink (e.g. a tree path
+    // replaced after it was listed), which could escape the workspace.
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        _ => return Vec::new(),
+    }
     let mut dirs: Vec<TreeNode> = Vec::new();
     let mut files: Vec<TreeNode> = Vec::new();
     let Ok(rd) = std::fs::read_dir(dir) else {
@@ -422,11 +438,13 @@ fn list_dir_in(root: &Path, dir: &Path, excludes: &ExcludeMatcher) -> Vec<TreeNo
                 continue;
             }
         }
-        let meta = match entry.metadata() {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
-        let is_dir = meta.is_dir();
+        let Ok(ft) = entry.file_type() else { continue };
+        // Use the non-following file type: skip symlinks so the tree cannot
+        // expose or expand paths outside the workspace root.
+        if !ft.is_dir() && !ft.is_file() {
+            continue;
+        }
+        let is_dir = ft.is_dir();
         let node = TreeNode {
             name: name.into_owned(),
             path,
@@ -455,6 +473,9 @@ pub fn collect_files_ex(root: &Path, limit: usize, excludes: &[String]) -> Vec<P
 }
 
 fn collect_files_in(root: &Path, limit: usize, excludes: &ExcludeMatcher) -> Vec<PathBuf> {
+    if limit == 0 {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     let has_excludes = !excludes.is_empty();
@@ -475,8 +496,8 @@ fn collect_files_in(root: &Path, limit: usize, excludes: &ExcludeMatcher) -> Vec
         // Names within a directory are unique, so an unstable sort keeps the
         // exact deterministic traversal order used when `limit` truncates.
         entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        // push dirs in reverse so they are visited in order
-        for (name_os, entry) in entries.into_iter().rev() {
+        let stack_start = stack.len();
+        for (name_os, entry) in entries {
             let name = name_os.to_string_lossy();
             if is_ignored_name(&name) {
                 continue;
@@ -501,10 +522,14 @@ fn collect_files_in(root: &Path, limit: usize, excludes: &ExcludeMatcher) -> Vec
             } else if ft.is_file() {
                 out.push(path);
                 if out.len() >= limit {
+                    out.sort_unstable();
                     return out;
                 }
             }
         }
+        // Push dirs in reverse so the first alphabetical directory is popped
+        // first, while files were collected in ascending order above.
+        stack[stack_start..].reverse();
     }
     out.sort_unstable();
     out
@@ -667,22 +692,33 @@ impl IncludeMatcher {
             if pat.is_empty() {
                 continue;
             }
-            let norm = pat.strip_prefix("**/").unwrap_or(pat);
+            let (recursive, norm) = match pat.strip_prefix("**/") {
+                Some(norm) => (true, norm),
+                None => (false, pat),
+            };
             if norm.is_empty() {
                 continue;
             }
+            let qualify = |pattern: &str| -> String {
+                if recursive {
+                    format!("**/{pattern}")
+                } else {
+                    pattern.to_string()
+                }
+            };
             if norm.ends_with('/') {
                 let base = norm.trim_end_matches('/');
                 if !base.is_empty() {
-                    add_workspace_glob(&mut paths, &format!("{base}/**"));
+                    add_workspace_glob(&mut paths, &qualify(&format!("{base}/**")));
                 }
                 continue;
             }
             let has_wildcards = norm.contains('*') || norm.contains('?');
             if has_wildcards {
                 if norm.contains('/') {
-                    add_workspace_glob(&mut paths, norm);
-                    let mut trimmed = norm;
+                    let full = qualify(norm);
+                    add_workspace_glob(&mut paths, &full);
+                    let mut trimmed = full.as_str();
                     while let Some(next) = trimmed.strip_suffix("/**") {
                         trimmed = next;
                         if !trimmed.is_empty() {
@@ -694,8 +730,9 @@ impl IncludeMatcher {
                 }
             } else {
                 add_workspace_glob(&mut names, norm);
-                add_workspace_glob(&mut paths, norm);
-                add_workspace_glob(&mut paths, &format!("{norm}/**"));
+                let full = qualify(norm);
+                add_workspace_glob(&mut paths, &full);
+                add_workspace_glob(&mut paths, &format!("{full}/**"));
             }
         }
         Self {
@@ -735,6 +772,8 @@ pub fn search_text_in_files(
     )
     .unwrap_or_default()
 }
+
+const MAX_SEARCH_FILE_BYTES: u64 = 512 * 1024;
 
 /// Search a pre-collected file list with regex, whole-word/case options and
 /// include/exclude glob filters. Invalid regular expressions return an error.
@@ -788,37 +827,66 @@ pub fn search_text_in_files_with_options(
     let finder = memchr::memmem::Finder::new(query.as_bytes());
     let ascii_query = query.is_ascii();
     let has_excludes = !exclude_matcher.is_empty();
+    let need_names = include_matcher
+        .as_ref()
+        .is_some_and(|matcher| !matcher.names.is_empty())
+        || (has_excludes && !exclude_matcher.names.is_empty());
+    let need_paths = include_matcher
+        .as_ref()
+        .is_some_and(|matcher| !matcher.paths.is_empty())
+        || (has_excludes && exclude_matcher.has_path_patterns());
+    // Basename filters need the name; a relative fallback also needs it when
+    // a path is not under root. Avoid allocating the relative string entirely
+    // for the common unfiltered/basename-only search.
+    let need_name = need_names || need_paths;
     let mut hits = Vec::new();
     for path in files {
         if hits.len() >= limit {
             break;
         }
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy())
-            .unwrap_or_default();
-        let rel_owned = path
-            .strip_prefix(root)
-            .ok()
-            .map(|p| p.to_string_lossy().into_owned());
+        let name = if need_name {
+            path.file_name()
+                .map(|n| n.to_string_lossy())
+                .unwrap_or_else(|| Cow::Borrowed(""))
+        } else {
+            Cow::Borrowed("")
+        };
+        let rel_owned = if need_paths {
+            path.strip_prefix(root)
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned())
+        } else {
+            None
+        };
         let rel = rel_owned.as_deref().unwrap_or(name.as_ref());
         if let Some(matcher) = &include_matcher {
-            if !matcher.is_match(&name, rel) {
+            if !matcher.is_match(name.as_ref(), rel) {
                 continue;
             }
         }
-        if has_excludes && exclude_matcher.is_excluded(&name, rel) {
+        if has_excludes && exclude_matcher.is_excluded(name.as_ref(), rel) {
             continue;
         }
-        let Ok(meta) = std::fs::metadata(path) else {
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
             continue;
         };
-        if meta.len() > 512 * 1024 {
+        // Skip symlinks and non-regular files, and bound the read so a file
+        // that grows after the size check cannot trigger unbounded allocation.
+        if !meta.file_type().is_file() || meta.len() > MAX_SEARCH_FILE_BYTES {
             continue;
         }
-        let Ok(bytes) = std::fs::read(path) else {
+        let Ok(file) = std::fs::File::open(path) else {
             continue;
         };
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        if file
+            .take(MAX_SEARCH_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+            || bytes.len() as u64 > MAX_SEARCH_FILE_BYTES
+        {
+            continue;
+        }
         // skip binary files
         if bytes.iter().take(1024).any(|&b| b == 0) {
             continue;
@@ -1022,6 +1090,52 @@ mod tests {
                 .iter()
                 .any(|h| h.path.to_string_lossy().contains("node_modules"))
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recursive_exclude_patterns_match_nested_directories() {
+        let dir = temp_workspace("recursive-excludes");
+        std::fs::create_dir_all(dir.join("pkg/generated/deep")).unwrap();
+        std::fs::write(dir.join("pkg/generated/deep/out.txt"), "needle\n").unwrap();
+        std::fs::create_dir_all(dir.join("pkg/src")).unwrap();
+        std::fs::write(dir.join("pkg/src/hidden.rs"), "needle\n").unwrap();
+        std::fs::write(dir.join("pkg/src/keep.txt"), "needle\n").unwrap();
+        std::fs::write(dir.join("pkg/keep.txt"), "needle\n").unwrap();
+        let excludes = vec![
+            "**/generated/**".to_string(),
+            "**/src/*.rs".to_string(),
+        ];
+        assert!(is_excluded(
+            "out.txt",
+            "pkg/generated/deep/out.txt",
+            &excludes
+        ));
+        assert!(is_excluded("generated", "pkg/generated", &excludes));
+        assert!(is_excluded("hidden.rs", "pkg/src/hidden.rs", &excludes));
+        assert!(is_excluded("hidden.rs", "src/hidden.rs", &excludes));
+        assert!(!is_excluded("keep.txt", "pkg/src/keep.txt", &excludes));
+        assert!(!is_excluded("keep.txt", "pkg/keep.txt", &excludes));
+
+        let mut ws = Workspace::new();
+        ws.set_excludes(&excludes);
+        ws.open(dir.clone()).unwrap();
+        assert!(
+            !ws.file_index
+                .iter()
+                .any(|p| p.ends_with("out.txt") || p.ends_with("hidden.rs"))
+        );
+        assert!(ws.file_index.iter().any(|p| p.ends_with("keep.txt")));
+        ws.expand(&dir.join("pkg"));
+        let rows = ws.rows();
+        assert!(!rows.iter().any(|r| r.name == "generated"));
+        assert!(rows.iter().any(|r| r.name == "keep.txt"));
+        let hits = search_text_ex(&dir, "needle", 100, &excludes);
+        assert!(!hits.iter().any(|hit| {
+            let path = hit.path.to_string_lossy();
+            path.contains("generated") || path.ends_with("hidden.rs")
+        }));
+        assert!(hits.iter().any(|hit| hit.path.ends_with("keep.txt")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1279,6 +1393,55 @@ mod tests {
     }
 
     #[test]
+    fn search_include_supports_recursive_prefix_patterns() {
+        let dir = temp_workspace("search-include-recursive");
+        std::fs::create_dir_all(dir.join("pkg/src")).unwrap();
+        std::fs::create_dir_all(dir.join("pkg/generated")).unwrap();
+        std::fs::create_dir_all(dir.join("generated")).unwrap();
+        std::fs::write(dir.join("src/main.rs"), "hit\n").unwrap();
+        std::fs::write(dir.join("pkg/src/nested.rs"), "hit\n").unwrap();
+        std::fs::write(dir.join("pkg/other.rs"), "hit\n").unwrap();
+        std::fs::write(dir.join("pkg/generated/out.rs"), "hit\n").unwrap();
+        std::fs::write(dir.join("generated/root.rs"), "hit\n").unwrap();
+        let files = collect_files_ex(&dir, 1000, &[]);
+        let run = |include: &[&str]| -> Vec<String> {
+            let options = SearchOptions {
+                include: include.iter().map(|s| (*s).to_string()).collect(),
+                ..Default::default()
+            };
+            let mut hits = search_text_in_files_with_options(
+                &dir, &files, "hit", 100, &[], &options,
+            )
+            .unwrap();
+            hits.sort_by(|a, b| a.path.cmp(&b.path));
+            hits.into_iter()
+                .map(|hit| {
+                    hit.path
+                        .strip_prefix(&dir)
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect()
+        };
+        assert_eq!(
+            run(&["**/src/*.rs"]),
+            vec![
+                "pkg/src/nested.rs".to_string(),
+                "src/main.rs".to_string()
+            ]
+        );
+        assert_eq!(
+            run(&["**/generated/"]),
+            vec![
+                "generated/root.rs".to_string(),
+                "pkg/generated/out.rs".to_string()
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn explorer_path_excludes_match_relative_paths() {
         let dir = temp_workspace("path-excludes");
         std::fs::write(dir.join("src/extra.log"), "x\n").unwrap();
@@ -1314,6 +1477,75 @@ mod tests {
             .is_err());
         assert_eq!(ws.excludes, excludes);
         assert_eq!(ws.root.as_deref(), Some(canon.as_path()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_are_not_listed_indexed_or_searched() {
+        use std::os::unix::fs::symlink;
+        let dir = temp_workspace("symlink");
+        let outside =
+            std::env::temp_dir().join(format!("bucode-ws-outside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "secret-needle\n").unwrap();
+        symlink(&outside, dir.join("outside_link")).unwrap();
+        symlink(outside.join("secret.txt"), dir.join("secret_link.txt")).unwrap();
+
+        let mut ws = Workspace::new();
+        ws.open(dir.clone()).unwrap();
+        let rows = ws.rows();
+        assert!(!rows
+            .iter()
+            .any(|r| r.name == "outside_link" || r.name == "secret_link.txt"));
+        ws.expand(&dir.join("outside_link"));
+        assert!(!ws.rows().iter().any(|r| r.name == "secret.txt"));
+        assert!(!ws.file_index.iter().any(|p| {
+            p.ends_with("outside_link") || p.ends_with("secret_link.txt")
+        }));
+        assert!(!collect_files_ex(&dir, 1000, &[])
+            .iter()
+            .any(|p| p.ends_with("outside_link") || p.ends_with("secret_link.txt")));
+        assert!(!list_dir_ex(&dir, &[])
+            .iter()
+            .any(|node| node.name == "outside_link" || node.name == "secret_link.txt"));
+        assert!(list_dir_ex(&dir.join("outside_link"), &[]).is_empty());
+        assert!(search_text_ex(&dir, "secret-needle", 100, &[]).is_empty());
+        let hits = search_text_in_files_with_options(
+            &dir,
+            &[dir.join("secret_link.txt")],
+            "secret-needle",
+            10,
+            &[],
+            &SearchOptions::default(),
+        )
+        .unwrap();
+        assert!(hits.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn collect_files_limit_is_sorted_and_zero_is_empty() {
+        let dir = std::env::temp_dir().join(format!(
+            "bucode-ws-collect-limit-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("00")).unwrap();
+        std::fs::write(dir.join("00/x.txt"), "x").unwrap();
+        std::fs::write(dir.join("a.txt"), "a").unwrap();
+        std::fs::write(dir.join("b.txt"), "b").unwrap();
+        std::fs::write(dir.join("c.txt"), "c").unwrap();
+        assert_eq!(
+            collect_files_ex(&dir, 2, &[]),
+            vec![dir.join("a.txt"), dir.join("b.txt")]
+        );
+        assert!(collect_files_ex(&dir, 0, &[]).is_empty());
+        let all = collect_files_ex(&dir, 100, &[]);
+        assert_eq!(all.len(), 4);
+        assert!(all.windows(2).all(|pair| pair[0] < pair[1]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
