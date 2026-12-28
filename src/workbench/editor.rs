@@ -2341,53 +2341,9 @@ impl Workbench {
         }
         let first_line = rows.first().map(|r| r.line).unwrap_or(0);
         let last_line = rows.last().map(|r| r.line).unwrap_or(0);
-        let semantic_by_line: HashMap<usize, Vec<SemanticTokenSpan>> = {
-            let open = &self.docs[idx];
-            match &open.semantic_tokens {
-                Some((version, spans)) if *version == open.doc.version => {
-                    let mut map: HashMap<usize, Vec<SemanticTokenSpan>> = HashMap::new();
-                    for &span in spans {
-                        if span.line >= first_line && span.line <= last_line {
-                            map.entry(span.line).or_default().push(span);
-                        }
-                    }
-                    map
-                }
-                _ => HashMap::new(),
-            }
-        };
-        let inlay_by_line: HashMap<usize, Vec<InlayHintSpan>> = {
-            let open = &self.docs[idx];
-            match &open.inlay_hints {
-                Some((version, hints)) if *version == open.doc.version => {
-                    let mut map: HashMap<usize, Vec<InlayHintSpan>> = HashMap::new();
-                    for hint in hints {
-                        if hint.line >= first_line && hint.line <= last_line {
-                            map.entry(hint.line).or_default().push(hint.clone());
-                        }
-                    }
-                    map
-                }
-                _ => HashMap::new(),
-            }
-        };
-        let code_lens_by_line: HashMap<usize, Vec<CodeLensSpan>> = {
-            let open = &self.docs[idx];
-            match &open.code_lenses {
-                Some((version, lenses)) if *version == open.doc.version => {
-                    let mut map: HashMap<usize, Vec<CodeLensSpan>> = HashMap::new();
-                    for lens in lenses {
-                        if lens.line >= first_line && lens.line <= last_line {
-                            map.entry(lens.line).or_default().push(lens.clone());
-                        }
-                    }
-                    map
-                }
-                _ => HashMap::new(),
-            }
-        };
-
-        // Find matches for the visible lines and the widget's counter.
+        // Find matches first: `find_matches_for` mutably borrows the open
+        // document cache. Then borrow the per-line provider overlays (built
+        // once when LSP responses arrive) for the rest of the frame.
         let mut find_by_line: HashMap<usize, Vec<(usize, usize, bool)>> = HashMap::new();
         let mut find_count = 0usize;
         let mut find_current = 0usize;
@@ -2407,6 +2363,46 @@ impl Workbench {
                 }
             }
         }
+        let bracket_match = self.docs[idx].matching_bracket_cached();
+        // Move the per-line provider indexes out for the frame (like the wrap
+        // layout above) so immutable map lookups don't conflict with mutable
+        // syntax-token highlighting on the document. They are moved back
+        // before leaving the render.
+        let empty_semantic: HashMap<usize, Vec<SemanticTokenSpan>> = HashMap::new();
+        let empty_inlays: HashMap<usize, Vec<InlayHintSpan>> = HashMap::new();
+        let empty_lenses: HashMap<usize, Vec<CodeLensSpan>> = HashMap::new();
+        let doc_version = self.docs[idx].doc.version;
+        let semantic_valid = self.docs[idx]
+            .semantic_tokens
+            .as_ref()
+            .is_some_and(|(v, _)| *v == doc_version);
+        let inlays_valid = self.docs[idx]
+            .inlay_hints
+            .as_ref()
+            .is_some_and(|(v, _)| *v == doc_version);
+        let lenses_valid = self.docs[idx]
+            .code_lenses
+            .as_ref()
+            .is_some_and(|(v, _)| *v == doc_version);
+        let semantic_by_line_owned = std::mem::take(&mut self.docs[idx].semantic_tokens_by_line);
+        let inlay_by_line_owned = std::mem::take(&mut self.docs[idx].inlay_hints_by_line);
+        let code_lens_by_line_owned = std::mem::take(&mut self.docs[idx].code_lenses_by_line);
+        let semantic_by_line = if semantic_valid {
+            &semantic_by_line_owned
+        } else {
+            &empty_semantic
+        };
+        let inlay_by_line = if inlays_valid {
+            &inlay_by_line_owned
+        } else {
+            &empty_inlays
+        };
+        let code_lens_by_line = if lenses_valid {
+            &code_lens_by_line_owned
+        } else {
+            &empty_lenses
+        };
+
 
         let sel_range = selection.range();
         let text_left = gutter_w + TEXT_PAD - scroll_x;
@@ -2671,14 +2667,11 @@ impl Workbench {
                 );
             }
         }
-        let diag_list = self
-            .docs[idx]
-            .doc
-            .path
-            .clone()
-            .map(|p| self.diagnostics_for(&p))
-            .unwrap_or_default();
-        for diag in &diag_list {
+        let (lsp_diags, task_diags) = match self.docs[idx].doc.path.as_deref() {
+            Some(path) => self.diagnostic_slices(path),
+            None => (&[][..], &[][..]),
+        };
+        for diag in lsp_diags.iter().chain(task_diags.iter()) {
             let sl = diag.range.start.line as usize;
             let el = diag.range.end.line as usize;
             if el < first_line || sl > last_line {
@@ -2743,7 +2736,7 @@ impl Workbench {
                 );
             }
         }
-        if let Some((open_pos, close_pos)) = self.docs[idx].matching_bracket_cached() {
+        if let Some((open_pos, close_pos)) = bracket_match {
             for (bi, pos) in [open_pos, close_pos].iter().enumerate() {
                 let mapped = if let Some(w) = &wrap {
                     w.row_of_position(pos.line, pos.col)
@@ -3465,8 +3458,12 @@ impl Workbench {
         for layer in layers {
             viewport = viewport.child(layer);
         }
-        // Put the wrap layout back after the frame's layer building.
+        // Put the wrap layout and provider indexes back after the frame's
+        // layer building.
         self.docs[idx].wrap = wrap;
+        self.docs[idx].semantic_tokens_by_line = semantic_by_line_owned;
+        self.docs[idx].inlay_hints_by_line = inlay_by_line_owned;
+        self.docs[idx].code_lenses_by_line = code_lens_by_line_owned;
         self.docs[idx].doc_highlights = doc_highlights;
         self.docs[idx].doc_links = doc_links;
         self.docs[idx].color_infos = color_infos;

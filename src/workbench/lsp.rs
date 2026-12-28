@@ -675,6 +675,7 @@ impl Workbench {
                 } else {
                     self.diagnostics.insert(path, diagnostics);
                 }
+                self.diagnostic_counts_cache.set(None);
             }
             LspEvent::Log { level, message } => {
                 if level <= 2 {
@@ -788,6 +789,7 @@ impl Workbench {
             }
         }
         self.diagnostics.remove(&key);
+        self.diagnostic_counts_cache.set(None);
         if self
             .completion
             .as_ref()
@@ -1039,6 +1041,7 @@ impl Workbench {
         self.lsp_failed.clear();
         self.lsp_open_docs.clear();
         self.diagnostics.clear();
+        self.diagnostic_counts_cache.set(None);
         self.completion = None;
         self.auto_completion_pending = false;
         self.completion_refresh_pending = false;
@@ -3143,7 +3146,7 @@ impl Workbench {
                     return;
                 }
                 let tokens = parse_semantic_tokens(&result, &self.docs[idx].doc);
-                self.docs[idx].semantic_tokens = Some((version, tokens));
+                self.docs[idx].set_semantic_tokens(version, tokens);
             }
             ExtLanguagePending::SignatureHelp {
                 path,
@@ -3188,7 +3191,7 @@ impl Workbench {
                     return;
                 }
                 let hints = parse_inlay_hints(&result, &self.docs[idx].doc);
-                self.docs[idx].inlay_hints = Some((version, hints));
+                self.docs[idx].set_inlay_hints(version, hints);
             }
             ExtLanguagePending::CodeLenses { path, version } => {
                 if result.is_null() {
@@ -3207,7 +3210,7 @@ impl Workbench {
                     return;
                 }
                 let lenses = parse_code_lenses(&result, &self.docs[idx].doc);
-                self.docs[idx].code_lenses = Some((version, lenses));
+                self.docs[idx].set_code_lenses(version, lenses);
             }
         }
     }
@@ -4221,32 +4224,50 @@ impl Workbench {
 
     // ---- diagnostics helpers ------------------------------------------------
 
-    pub fn diagnostics_for(&self, path: &Path) -> Vec<Diagnostic> {
+    /// Borrow the LSP and task diagnostic lists for `path` without cloning.
+    /// Render paths use this so a frame never allocates a full copy of the
+    /// current document's diagnostics.
+    pub(crate) fn diagnostic_slices(&self, path: &Path) -> (&[Diagnostic], &[Diagnostic]) {
         if self.diagnostics.is_empty() && self.task_diagnostics.is_empty() {
-            return Vec::new();
+            return (&[], &[]);
         }
         if let Some(hit) = self.diagnostics.get(path) {
-            let mut out = hit.clone();
-            if !self.task_diagnostics.is_empty() {
-                if let Some(extra) = self.task_diagnostics.get(&Self::diag_key(path)) {
-                    out.extend(extra.iter().cloned());
-                }
-            }
-            return out;
+            let task = if self.task_diagnostics.is_empty() {
+                &[][..]
+            } else {
+                self.task_diagnostics
+                    .get(&Self::diag_key(path))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[])
+            };
+            return (hit.as_slice(), task);
         }
         let key = Self::diag_key(path);
-        let mut out = self
+        let lsp = self
             .diagnostics
             .get(&key)
-            .cloned()
-            .unwrap_or_default();
-        if let Some(extra) = self.task_diagnostics.get(&key) {
-            out.extend(extra.iter().cloned());
-        }
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let task = self
+            .task_diagnostics
+            .get(&key)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        (lsp, task)
+    }
+
+    pub fn diagnostics_for(&self, path: &Path) -> Vec<Diagnostic> {
+        let (lsp, task) = self.diagnostic_slices(path);
+        let mut out = Vec::with_capacity(lsp.len() + task.len());
+        out.extend_from_slice(lsp);
+        out.extend_from_slice(task);
         out
     }
 
     pub fn workspace_diagnostic_counts(&self) -> (usize, usize) {
+        if let Some(cached) = self.diagnostic_counts_cache.get() {
+            return cached;
+        }
         let mut errors = 0usize;
         let mut warnings = 0usize;
         for list in self
@@ -4262,6 +4283,7 @@ impl Workbench {
                 }
             }
         }
+        self.diagnostic_counts_cache.set(Some((errors, warnings)));
         (errors, warnings)
     }
 }

@@ -810,6 +810,7 @@ impl Workbench {
         if prepared.is_custom {
             self.start_custom_task_terminal(cx);
             self.task_diagnostics.clear();
+            self.diagnostic_counts_cache.set(None);
             self.task_is_background = prepared.is_background;
             self.task_is_custom = prepared.is_custom;
             self.task_problem_matcher = prepared.problem_matcher;
@@ -832,6 +833,7 @@ impl Workbench {
             return Err("failed to start task process".to_string());
         }
         self.task_diagnostics.clear();
+        self.diagnostic_counts_cache.set(None);
         self.task_is_background = prepared.is_background;
         self.task_is_custom = prepared.is_custom;
         self.task_problem_matcher = prepared.problem_matcher;
@@ -1011,6 +1013,7 @@ impl Workbench {
                 tags: None,
             };
             self.task_diagnostics.entry(key).or_default().push(diag);
+            self.diagnostic_counts_cache.set(None);
         }
     }
 

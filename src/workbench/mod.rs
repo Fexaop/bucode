@@ -185,10 +185,13 @@ impl OpenDoc {
             ext_folds_requested_version: None,
             semantic_tokens: None,
             semantic_tokens_requested_version: None,
+            semantic_tokens_by_line: HashMap::new(),
             inlay_hints: None,
             inlay_hints_requested_version: None,
+            inlay_hints_by_line: HashMap::new(),
             code_lenses: None,
             code_lenses_requested_version: None,
+            code_lenses_by_line: HashMap::new(),
             doc_highlights: Vec::new(),
             doc_links: Vec::new(),
             color_infos: Vec::new(),
@@ -201,6 +204,33 @@ impl OpenDoc {
 
     pub fn fresh(doc: TextDocument, scroll_x: f32, scroll_y: f32, untitled: Option<String>) -> Self {
         Self::blank(doc, scroll_x, scroll_y, untitled, None)
+    }
+
+    pub(super) fn set_semantic_tokens(&mut self, version: u64, spans: Vec<SemanticTokenSpan>) {
+        let mut by_line: HashMap<usize, Vec<SemanticTokenSpan>> = HashMap::new();
+        for span in &spans {
+            by_line.entry(span.line).or_default().push(*span);
+        }
+        self.semantic_tokens = Some((version, spans));
+        self.semantic_tokens_by_line = by_line;
+    }
+
+    pub(super) fn set_inlay_hints(&mut self, version: u64, hints: Vec<InlayHintSpan>) {
+        let mut by_line: HashMap<usize, Vec<InlayHintSpan>> = HashMap::new();
+        for hint in &hints {
+            by_line.entry(hint.line).or_default().push(hint.clone());
+        }
+        self.inlay_hints = Some((version, hints));
+        self.inlay_hints_by_line = by_line;
+    }
+
+    pub(super) fn set_code_lenses(&mut self, version: u64, lenses: Vec<CodeLensSpan>) {
+        let mut by_line: HashMap<usize, Vec<CodeLensSpan>> = HashMap::new();
+        for lens in &lenses {
+            by_line.entry(lens.line).or_default().push(lens.clone());
+        }
+        self.code_lenses = Some((version, lenses));
+        self.code_lenses_by_line = by_line;
     }
 
     pub fn restored(
@@ -450,13 +480,18 @@ pub struct OpenDoc {
     /// document version. Offsets are byte offsets within each logical line.
     pub semantic_tokens: Option<(u64, Vec<SemanticTokenSpan>)>,
     semantic_tokens_requested_version: Option<u64>,
+    /// Per-line semantic token index built once when a response arrives so
+    /// rendering never scans or clones the full span list per frame.
+    semantic_tokens_by_line: HashMap<usize, Vec<SemanticTokenSpan>>,
     /// Inline inlay hints returned by an extension provider, cached by
     /// document version. `col` is a character column within the logical line.
     pub inlay_hints: Option<(u64, Vec<InlayHintSpan>)>,
     inlay_hints_requested_version: Option<u64>,
+    inlay_hints_by_line: HashMap<usize, Vec<InlayHintSpan>>,
     /// Code lenses returned by an extension provider, cached by document version.
     pub code_lenses: Option<(u64, Vec<CodeLensSpan>)>,
     code_lenses_requested_version: Option<u64>,
+    code_lenses_by_line: HashMap<usize, Vec<CodeLensSpan>>,
     /// Provider-computed document highlights for the active cursor position.
     pub doc_highlights: Vec<crate::services::lsp::DocumentHighlight>,
     /// Provider-computed document links (clickable ranges).
@@ -1697,6 +1732,11 @@ pub struct Workbench {
     pub task_is_custom: bool,
     pub task_terminals: Vec<TaskTerminal>,
     pub task_diagnostics: HashMap<PathBuf, Vec<Diagnostic>>,
+    /// Cached `(errors, warnings)` counts derived from LSP and task
+    /// diagnostics; invalidated whenever either map changes. Uses interior
+    /// mutability so `workspace_diagnostic_counts(&self)` keeps its public
+    /// read-only signature while the status bar still hits the cache.
+    diagnostic_counts_cache: std::cell::Cell<Option<(usize, usize)>>,
     pub task_problem_matcher: Option<crate::model::task::TaskProblemMatcherSet>,
     terminal_generation: u64,
 
@@ -1885,6 +1925,7 @@ impl Workbench {
             lsp_failed: HashSet::new(),
             lsp_open_docs: HashMap::new(),
             diagnostics: HashMap::new(),
+            diagnostic_counts_cache: std::cell::Cell::new(None),
             completion: None,
             inline_completion: None,
             inline_generation: 0,
@@ -3736,10 +3777,13 @@ impl Workbench {
             open.ext_folds_requested_version = None;
             open.semantic_tokens = None;
             open.semantic_tokens_requested_version = None;
+            open.semantic_tokens_by_line.clear();
             open.inlay_hints = None;
             open.inlay_hints_requested_version = None;
+            open.inlay_hints_by_line.clear();
             open.code_lenses = None;
             open.code_lenses_requested_version = None;
+            open.code_lenses_by_line.clear();
             open.doc_highlights.clear();
             open.doc_links.clear();
             open.color_infos.clear();

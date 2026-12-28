@@ -1282,6 +1282,7 @@ impl Workbench {
         for (key, diagnostics) in owned {
             if self.diagnostics.get(&key) == Some(&diagnostics) {
                 self.diagnostics.remove(&key);
+                self.diagnostic_counts_cache.set(None);
             }
         }
     }
@@ -2642,6 +2643,7 @@ impl Workbench {
                     if let Some(previous) = previous {
                         if self.diagnostics.get(&key) == Some(&previous) {
                             self.diagnostics.remove(&key);
+                            self.diagnostic_counts_cache.set(None);
                         }
                     } else if self.diagnostics.contains_key(&key) {
                         // An extension explicitly cleared diagnostics but we
@@ -2673,6 +2675,7 @@ impl Workbench {
                         state.diagnostics.insert(key.clone(), converted.clone());
                     });
                     self.diagnostics.insert(key, converted);
+                    self.diagnostic_counts_cache.set(None);
                 }
             }
             ExtHostEvent::SettingUpdate {
