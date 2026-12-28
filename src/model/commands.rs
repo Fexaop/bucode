@@ -550,6 +550,12 @@ pub const COMMANDS: &[Command] = &[
         keybinding: None,
     },
     Command {
+        id: "workbench.action.toggleStatusbarVisibility",
+        title: "Toggle Status Bar Visibility",
+        group: CommandGroup::View,
+        keybinding: None,
+    },
+    Command {
         id: "view.explorer",
         title: "Show Explorer",
         group: CommandGroup::View,

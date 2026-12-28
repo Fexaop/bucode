@@ -180,7 +180,7 @@ impl Workbench {
             );
         }
 
-        div().class("statusbar").child(left).child(right)
+        div().id("statusbar").class("statusbar").child(left).child(right)
     }
 }
 

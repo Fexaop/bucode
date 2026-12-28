@@ -290,6 +290,23 @@ impl Workbench {
                     ),
             );
         }
+        if setting_matches(
+            &query,
+            "Status Bar Visibility",
+            "Controls whether the status bar is visible.",
+            "workbench.statusBar.visible",
+        ) {
+            rows.push(self.bool_setting_row(
+                scope,
+                "settings-row-status-bar",
+                "Status Bar Visibility",
+                "Controls whether the status bar is visible.",
+                "workbench.statusBar.visible",
+                s.status_bar_visible,
+                false,
+                cx,
+            ));
+        }
         if !rows.is_empty() {
             let mut cat = div().class("settings-category").child(
                 div().class("settings-category-title").child("Appearance"),
@@ -604,6 +621,7 @@ impl Workbench {
                     "editor.minimap.enabled" => this.settings.minimap,
                     "editor.lineNumbers" => this.settings.line_numbers,
                     "breadcrumbs.enabled" => this.settings.breadcrumbs,
+                    "workbench.statusBar.visible" => this.settings.status_bar_visible,
                     "editor.formatOnSave" => this.settings.format_on_save,
                     "files.trimTrailingWhitespace" => this.settings.trim_trailing_whitespace,
                     "files.trimTrailingWhitespaceInRegexAndStrings" => {

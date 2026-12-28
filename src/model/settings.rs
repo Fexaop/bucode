@@ -139,6 +139,8 @@ pub struct Settings {
     pub line_numbers: bool,
     /// `breadcrumbs.enabled`: show the breadcrumb row.
     pub breadcrumbs: bool,
+    /// `workbench.statusBar.visible`: show the bottom status bar.
+    pub status_bar_visible: bool,
     /// `files.autoSave`: "off" | "afterDelay" | "onFocusChange".
     pub auto_save: String,
     /// `files.autoSaveDelay` in milliseconds.
@@ -178,6 +180,7 @@ impl Default for Settings {
             minimap: true,
             line_numbers: true,
             breadcrumbs: true,
+            status_bar_visible: true,
             auto_save: "off".to_string(),
             auto_save_delay_ms: 1000,
             format_on_save: false,
@@ -410,6 +413,11 @@ impl Settings {
         if let Some(val) = Self::lookup(v, &["breadcrumbs.enabled", "breadcrumbs"]) {
             if let Some(b) = val.as_bool() {
                 s.breadcrumbs = b;
+            }
+        }
+        if let Some(val) = Self::lookup(v, &["workbench.statusBar.visible"]) {
+            if let Some(b) = val.as_bool() {
+                s.status_bar_visible = b;
             }
         }
         if let Some(val) = Self::lookup(v, &["files.autoSave", "autoSave", "auto_save"]) {

@@ -9930,6 +9930,56 @@ fn toggle_minimap_persists_and_rerenders() {
 }
 
 #[test]
+fn toggle_status_bar_visibility_persists_and_resizes_viewport() {
+    let dir = temp_dir("toggle-statusbar");
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "alpha\nbeta\n").unwrap();
+    let cfg = temp_config("toggle-statusbar");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        assert!(wb(&h, cx).settings.status_bar_visible);
+        assert!(cx.element_bounds(w, "statusbar").is_some());
+        let vp_h_shown = wb(&h, cx).geom.vp_h;
+
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("workbench.action.toggleStatusbarVisibility", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(!wb.settings.status_bar_visible);
+            assert!(wb.status_message.is_none(), "{:?}", wb.status_message);
+            assert!(
+                (wb.geom.vp_h - (vp_h_shown + 22.0)).abs() < 0.01,
+                "viewport should reclaim status bar height: {} vs {}",
+                wb.geom.vp_h,
+                vp_h_shown
+            );
+        }
+        assert!(cx.element_bounds(w, "statusbar").is_none());
+        let disk = std::fs::read_to_string(cfg.join("User/settings.json")).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&disk).unwrap();
+        assert_eq!(json["workbench.statusBar.visible"], false);
+
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("workbench.action.toggleStatusbarVisibility", window, cx);
+        });
+        cx.draw(w);
+        assert!(wb(&h, cx).settings.status_bar_visible);
+        assert!(cx.element_bounds(w, "statusbar").is_some());
+        assert!((wb(&h, cx).geom.vp_h - vp_h_shown).abs() < 0.01);
+
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("workbench.action.toggleStatusbarVisibility", window, cx);
+        });
+        let h2 = open_with_config(cx, Some(&file), &cfg);
+        assert!(!wb(&h2, cx).settings.status_bar_visible);
+        assert!(cx.element_bounds(h2.id, "statusbar").is_none());
+    });
+}
+
+#[test]
 fn word_wrap_renders_segments_and_maps_clicks() {
     let dir = temp_dir("wrap");
     let long: String = (0..220).map(|i| char::from(b'a' + (i % 26) as u8)).collect();

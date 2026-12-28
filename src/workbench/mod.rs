@@ -4438,6 +4438,12 @@ impl Workbench {
                     self.clamp_scroll();
                 }
             }
+            "workbench.action.toggleStatusbarVisibility" => {
+                let next = !self.settings.status_bar_visible;
+                if self.persist_user_setting("workbench.statusBar.visible", Value::Bool(next)) {
+                    self.settings.status_bar_visible = next;
+                }
+            }
             "view.toggle_panel" => {
                 if self.panel_visible {
                     self.panel_visible = false;
@@ -4920,6 +4926,14 @@ impl Workbench {
         let minimap_w = if self.settings.minimap { 70.0 } else { 0.0 };
         let available = (self.geom.vp_w - self.gutter_w - TEXT_PAD - 14.0 - minimap_w).max(40.0);
         ((available / self.char_w).floor() as usize).max(8)
+    }
+
+    fn status_bar_height(&self) -> f32 {
+        if self.settings.status_bar_visible {
+            STATUS_H
+        } else {
+            0.0
+        }
     }
 
     /// Whether the given document currently wraps, including a transient
@@ -6716,8 +6730,9 @@ impl Workbench {
                 self.resize_editor_split(node_id, boundary, x, y, window)
             }
             Some(ResizeDrag::Panel) => {
-                let max = (self.geom.win_h - TITLE_H - TAB_H - STATUS_H - 120.0).max(120.0);
-                let proposed = self.geom.win_h - STATUS_H - y;
+                let status_h = self.status_bar_height();
+                let max = (self.geom.win_h - TITLE_H - TAB_H - status_h - 120.0).max(120.0);
+                let proposed = self.geom.win_h - status_h - y;
                 self.panel_h = proposed.clamp(100.0, max);
                 self.schedule_session_save();
             }
@@ -6826,7 +6841,8 @@ impl Render for Workbench {
             vp_x,
             vp_y,
             vp_w: (win_w - vp_x).max(100.0),
-            vp_h: (win_h - vp_y - STATUS_H - panel_h - panel_resizer_h).max(80.0),
+            vp_h: (win_h - vp_y - self.status_bar_height() - panel_h - panel_resizer_h)
+                .max(80.0),
             win_w,
             win_h,
         };
@@ -6911,8 +6927,11 @@ impl Render for Workbench {
                 this.handle_key(e, window, cx);
             }))
             .child(self.render_titlebar(cx))
-            .child(main)
-            .child(self.render_statusbar(cx));
+            .child(main);
+
+        if self.settings.status_bar_visible {
+            root = root.child(self.render_statusbar(cx));
+        }
 
         if let Some(layer) = self.render_debug_toolbar(cx) {
             root = root.child(layer);
