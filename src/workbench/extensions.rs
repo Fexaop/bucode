@@ -1021,6 +1021,39 @@ enum FileOpEffect {
     },
 }
 
+/// Follow a filesystem path through the simulated file-operation effects.
+/// Returns `None` when a delete removes the path (and therefore any text edit
+/// targeting it is invalid).
+fn rebase_path_through_effects(
+    path: &Path,
+    effects: &[FileOpEffect],
+) -> Option<PathBuf> {
+    let mut current = path.to_path_buf();
+    for effect in effects {
+        match effect {
+            FileOpEffect::Delete {
+                path,
+                existed: true,
+            } => {
+                if current == *path || current.starts_with(path) {
+                    return None;
+                }
+            }
+            FileOpEffect::Rename {
+                old_path, new_path, ..
+            } => {
+                if current == *old_path {
+                    current = new_path.clone();
+                } else if let Ok(rel) = current.strip_prefix(old_path) {
+                    current = new_path.join(rel);
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(current)
+}
+
 struct PlannedOpenEdits {
     path: PathBuf,
     edits: Vec<(Position, Position, String)>,
@@ -4952,6 +4985,14 @@ impl Workbench {
         let mut groups: Vec<(PathBuf, Vec<ExtWorkspaceTextEdit>)> = Vec::new();
         for edit in edits {
             let path = resolve_workspace_edit_path(&edit.path, &root)?;
+            // Text edits must target the path after the workspace's own file
+            // operations (e.g. rename old -> new with an edit on old).
+            let path = rebase_path_through_effects(&path, &effects).ok_or_else(|| {
+                format!(
+                    "workspace edit targets a path removed by file operations: {}",
+                    path.display()
+                )
+            })?;
             if let Some((_, list)) = groups.iter_mut().find(|(existing, _)| existing == &path) {
                 list.push(edit.clone());
             } else {
@@ -5040,29 +5081,46 @@ impl Workbench {
             }
         }
 
+        let mut apply_result: Result<(), String> = Ok(());
         for plan in planned_open {
             let Some(idx) = self.ext_doc_index(&plan.path) else {
-                return Err(format!(
+                apply_result = Err(format!(
                     "document closed during workspace edit: {}",
                     plan.path.display()
                 ));
+                break;
             };
             for (start, end, replacement) in plan.edits {
                 self.docs[idx].doc.apply_edit(start, end, &replacement);
             }
         }
-        for write in planned_disk {
-            if let Some(parent) = write.path.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+        if apply_result.is_ok() {
+            for write in planned_disk {
+                if let Some(parent) = write.path.parent() {
+                    if let Err(e) = std::fs::create_dir_all(parent) {
+                        apply_result = Err(format!(
+                            "failed to create {}: {e}",
+                            parent.display()
+                        ));
+                        break;
+                    }
+                }
+                if let Err(e) = std::fs::write(&write.path, write.content.as_bytes()) {
+                    apply_result = Err(format!(
+                        "failed to write {}: {e}",
+                        write.path.display()
+                    ));
+                    break;
+                }
+                emit_extension_fs_event(&self.exthost, "change", &write.path);
             }
-            std::fs::write(&write.path, write.content.as_bytes())
-                .map_err(|e| format!("failed to write {}: {e}", write.path.display()))?;
-            emit_extension_fs_event(&self.exthost, "change", &write.path);
         }
+        // File operations and document renames already committed by this
+        // point; always push whatever state exists to servers/host even if a
+        // later edit or disk write failed.
         self.lsp_sync_changes();
         self.sync_exthost_documents();
-        Ok(())
+        apply_result
     }
 
     fn apply_extension_edits(&mut self, path: &Path, edits: &[ExtEdit]) -> bool {
@@ -6835,5 +6893,36 @@ mod tests {
         });
 
         let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn workspace_edit_paths_rebase_through_rename_and_reject_deleted_paths() {
+        let effects = vec![
+            FileOpEffect::Rename {
+                old_path: PathBuf::from("/ws/old"),
+                new_path: PathBuf::from("/ws/new"),
+                replaced: false,
+            },
+            FileOpEffect::Delete {
+                path: PathBuf::from("/ws/gone"),
+                existed: true,
+            },
+        ];
+        assert_eq!(
+            rebase_path_through_effects(Path::new("/ws/old"), &effects),
+            Some(PathBuf::from("/ws/new"))
+        );
+        assert_eq!(
+            rebase_path_through_effects(Path::new("/ws/old/a.rs"), &effects),
+            Some(PathBuf::from("/ws/new/a.rs"))
+        );
+        assert_eq!(
+            rebase_path_through_effects(Path::new("/ws/other.rs"), &effects),
+            Some(PathBuf::from("/ws/other.rs"))
+        );
+        assert_eq!(
+            rebase_path_through_effects(Path::new("/ws/gone/a.rs"), &effects),
+            None
+        );
     }
 }
