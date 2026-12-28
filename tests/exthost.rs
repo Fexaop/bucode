@@ -1967,6 +1967,586 @@ exports.activate = function () {
 }
 
 #[test]
+fn extended_language_providers_are_bridged_and_normalized() {
+    let root = temp_root("language-providers-extra");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+
+    let source = r#"
+const vscode = require('vscode');
+
+exports.activate = function () {
+  const selector = { language: 'langtest', scheme: 'file' };
+
+  vscode.languages.registerDocumentHighlightProvider(selector, {
+    provideDocumentHighlights(document, position) {
+      return [
+        new vscode.DocumentHighlight(new vscode.Range(0, 0, 0, 5), vscode.DocumentHighlightKind.Write),
+        new vscode.DocumentHighlight(new vscode.Range(1, 0, 1, 2), vscode.DocumentHighlightKind.Read)
+      ];
+    }
+  });
+
+  vscode.languages.registerSignatureHelpProvider(selector, {
+    provideSignatureHelp(document, position, token, context) {
+      const sig = new vscode.SignatureInformation('fn(a, b)', new vscode.MarkdownString('sig **doc**'));
+      sig.parameters = [
+        new vscode.ParameterInformation('a', 'first'),
+        new vscode.ParameterInformation([5, 6], new vscode.MarkdownString('second'))
+      ];
+      const help = new vscode.SignatureHelp();
+      help.signatures = [sig];
+      help.activeSignature = 0;
+      help.activeParameter = context.triggerCharacter === ',' ? 1 : 0;
+      return help;
+    }
+  }, '(', ',');
+
+  vscode.languages.registerInlayHintsProvider(selector, {
+    provideInlayHints(document, range) {
+      const hint = new vscode.InlayHint(
+        new vscode.Position(0, 5),
+        [new vscode.InlayHintLabelPart(': '), new vscode.InlayHintLabelPart('string')],
+        vscode.InlayHintKind.Type
+      );
+      hint.tooltip = new vscode.MarkdownString('hint tip');
+      hint.paddingLeft = true;
+      return [hint];
+    }
+  });
+
+  vscode.languages.registerCodeLensProvider(selector, {
+    provideCodeLenses(document) {
+      const resolved = new vscode.CodeLens(
+        new vscode.Range(0, 0, 0, 5),
+        new vscode.Command('Run', 'sample.run', 7)
+      );
+      const pending = new vscode.CodeLens(new vscode.Range(1, 0, 1, 3));
+      return [resolved, pending];
+    },
+    resolveCodeLens(lens) {
+      lens.command = new vscode.Command('Resolved', 'sample.resolved');
+      return lens;
+    }
+  });
+
+  vscode.languages.registerDocumentLinkProvider(selector, {
+    provideDocumentLinks(document) {
+      const withTarget = new vscode.DocumentLink(
+        new vscode.Range(0, 0, 0, 2),
+        vscode.Uri.file('/tmp/link.rs')
+      );
+      withTarget.tooltip = 'open link';
+      const unresolved = new vscode.DocumentLink(new vscode.Range(0, 2, 0, 4));
+      return [withTarget, unresolved];
+    },
+    resolveDocumentLink(link) {
+      link.target = vscode.Uri.file('/tmp/resolved.rs');
+      return link;
+    }
+  });
+
+  vscode.languages.registerFoldingRangeProvider(selector, {
+    provideFoldingRanges(document) {
+      return [
+        new vscode.FoldingRange(0, 2, vscode.FoldingRangeKind.Region),
+        new vscode.FoldingRange(3, 5)
+      ];
+    }
+  });
+
+  vscode.languages.registerSelectionRangeProvider(selector, {
+    provideSelectionRanges(document, positions) {
+      return positions.map((pos) => {
+        const inner = new vscode.SelectionRange(new vscode.Range(pos.line, 0, pos.line, 4));
+        return new vscode.SelectionRange(new vscode.Range(0, 0, 2, 0), inner);
+      });
+    }
+  });
+
+  vscode.languages.registerOnTypeFormattingEditProvider(selector, {
+    provideOnTypeFormattingEdits(document, position, ch, options) {
+      return [
+        vscode.TextEdit.replace(
+          new vscode.Range(position.line, 0, position.line, 1),
+          'on:' + ch + ':' + options.tabSize
+        )
+      ];
+    }
+  }, '}', ';');
+
+  vscode.languages.registerWorkspaceSymbolProvider({
+    provideWorkspaceSymbols(query) {
+      return [
+        new vscode.SymbolInformation(
+          'Sym' + query,
+          vscode.SymbolKind.Function,
+          'mod',
+          new vscode.Location(vscode.Uri.file('/tmp/w.rs'), new vscode.Range(1, 0, 1, 4))
+        )
+      ];
+    }
+  });
+
+  vscode.languages.registerCallHierarchyProvider(selector, {
+    prepareCallHierarchy(document, position) {
+      return new vscode.CallHierarchyItem(
+        vscode.SymbolKind.Method,
+        'callee',
+        'Callee detail',
+        vscode.Uri.file('/tmp/call.rs'),
+        new vscode.Range(0, 0, 2, 0),
+        new vscode.Range(0, 4, 0, 10)
+      );
+    }
+  });
+
+  vscode.languages.registerDocumentSemanticTokensProvider(selector, {
+    provideDocumentSemanticTokens() {
+      const legend = new vscode.SemanticTokensLegend(['function', 'variable'], ['declaration']);
+      const builder = new vscode.SemanticTokensBuilder(legend);
+      builder.push(0, 0, 5, 'function', ['declaration']);
+      builder.push(0, 6, 1, 'variable', []);
+      return builder.build('rid-1');
+    }
+  }, new vscode.SemanticTokensLegend(['function', 'variable'], ['declaration']));
+
+  vscode.languages.registerDocumentRangeSemanticTokensProvider(selector, {
+    provideDocumentRangeSemanticTokens() {
+      return new vscode.SemanticTokens(Uint32Array.from([1, 2, 3, 0, 0]), 'rid-2');
+    }
+  }, new vscode.SemanticTokensLegend(['function'], []));
+
+  vscode.languages.registerColorProvider(selector, {
+    provideDocumentColors() {
+      return [
+        new vscode.ColorInformation(
+          new vscode.Range(0, 0, 0, 4),
+          new vscode.Color(1, 0.5, 0, 1)
+        )
+      ];
+    },
+    provideColorPresentations(color, context) {
+      const presentation = new vscode.ColorPresentation(
+        'rgb(' + color.red + ',' + color.green + ',' + color.blue + ',' + color.alpha + ')'
+      );
+      presentation.textEdit = vscode.TextEdit.replace(context.range, 'red');
+      return [presentation];
+    }
+  });
+
+  vscode.languages.registerLinkedEditingRangeProvider(selector, {
+    provideLinkedEditingRanges() {
+      return new vscode.LinkedEditingRanges(
+        [new vscode.Range(0, 0, 0, 1), new vscode.Range(0, 2, 0, 3)],
+        /[a-z]+/
+      );
+    }
+  });
+
+  vscode.languages.registerFoldingRangeProvider('other', {
+    provideFoldingRanges() {
+      return [new vscode.FoldingRange(0, 9)];
+    }
+  });
+
+  vscode.languages.registerDocumentHighlightProvider('errdoc', {
+    provideDocumentHighlights() {
+      throw new Error('boom');
+    }
+  });
+  return {};
+};
+"#;
+
+    write_extension(
+        &extensions_dir,
+        "languages-extra",
+        &json!({
+            "name": "languages-extra",
+            "version": "0.1.0",
+            "main": "index.js",
+            "activationEvents": ["onStartupFinished"]
+        }),
+        "index.js",
+        source,
+    );
+
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace.clone()),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    h.wait_ready(timeout);
+
+    let doc_path = workspace.join("doc.langtest");
+    let doc_uri = format!("file://{}", doc_path.display());
+    assert!(h
+        .host
+        .did_open(&doc_path, "langtest", "hello world\nsecond line\nthird\nfourth\nfifth\nsixth\n", 1));
+    let err_path = workspace.join("err.errdoc");
+    assert!(h.host.did_open(&err_path, "errdoc", "x", 1));
+
+    // Document highlights: kind converted from 0-based VS Code to 1-based LSP.
+    assert!(h.host.request_language(
+        1,
+        "documentHighlight",
+        &doc_path,
+        "langtest",
+        0,
+        1,
+        None,
+        json!({}),
+    ));
+    let (kind, matched, ok, result, error) = wait_language_response(&mut h, 1, timeout);
+    assert_eq!(kind, "documentHighlight");
+    assert!(matched);
+    assert!(ok, "documentHighlight failed: {error:?}");
+    assert_eq!(
+        result,
+        json!([
+            {
+                "range": {
+                    "start": { "line": 0, "character": 0 },
+                    "end": { "line": 0, "character": 5 }
+                },
+                "kind": 3
+            },
+            {
+                "range": {
+                    "start": { "line": 1, "character": 0 },
+                    "end": { "line": 1, "character": 2 }
+                },
+                "kind": 2
+            }
+        ])
+    );
+
+    // Signature help with trigger context and parameter labels (string/tuple).
+    assert!(h.host.request_language(
+        2,
+        "signatureHelp",
+        &doc_path,
+        "langtest",
+        0,
+        1,
+        None,
+        json!({ "triggerKind": 2, "triggerCharacter": "," }),
+    ));
+    let (_, matched, ok, result, error) = wait_language_response(&mut h, 2, timeout);
+    assert!(matched);
+    assert!(ok, "signatureHelp failed: {error:?}");
+    assert_eq!(result["activeSignature"], json!(0));
+    assert_eq!(result["activeParameter"], json!(1));
+    assert_eq!(result["signatures"][0]["label"], json!("fn(a, b)"));
+    assert_eq!(result["signatures"][0]["documentation"], json!("sig **doc**"));
+    assert_eq!(
+        result["signatures"][0]["parameters"][0],
+        json!({ "label": "a", "documentation": "first" })
+    );
+    assert_eq!(
+        result["signatures"][0]["parameters"][1],
+        json!({ "label": [5, 6], "documentation": "second" })
+    );
+
+    // Inlay hints join label parts; tooltip/padding/kind preserved.
+    assert!(h
+        .host
+        .request_language(3, "inlayHints", &doc_path, "langtest", 0, 0, Some((6, 0)), json!({})));
+    let (_, matched, ok, result, error) = wait_language_response(&mut h, 3, timeout);
+    assert!(matched);
+    assert!(ok, "inlayHints failed: {error:?}");
+    assert_eq!(
+        result,
+        json!([{
+            "position": { "line": 0, "character": 5 },
+            "label": ": string",
+            "kind": 1,
+            "tooltip": "hint tip",
+            "paddingLeft": true
+        }])
+    );
+
+    // Code lens computes and resolves lazy lenses.
+    assert!(h
+        .host
+        .request_language(4, "codeLens", &doc_path, "langtest", 0, 0, None, json!({})));
+    let (_, matched, ok, result, error) = wait_language_response(&mut h, 4, timeout);
+    assert!(matched);
+    assert!(ok, "codeLens failed: {error:?}");
+    assert_eq!(result.as_array().map(Vec::len), Some(2));
+    assert_eq!(
+        result[0],
+        json!({
+            "range": {
+                "start": { "line": 0, "character": 0 },
+                "end": { "line": 0, "character": 5 }
+            },
+            "command": { "title": "Run", "command": "sample.run", "arguments": [7] }
+        })
+    );
+    assert_eq!(result[1]["command"]["command"], json!("sample.resolved"));
+    assert_eq!(result[1]["command"]["title"], json!("Resolved"));
+
+    // Document links resolve target URIs lazily.
+    assert!(h
+        .host
+        .request_language(5, "documentLink", &doc_path, "langtest", 0, 0, None, json!({})));
+    let (_, matched, ok, result, error) = wait_language_response(&mut h, 5, timeout);
+    assert!(matched);
+    assert!(ok, "documentLink failed: {error:?}");
+    assert_eq!(
+        result[0],
+        json!({
+            "range": {
+                "start": { "line": 0, "character": 0 },
+                "end": { "line": 0, "character": 2 }
+            },
+            "target": "file:///tmp/link.rs",
+            "tooltip": "open link"
+        })
+    );
+    assert_eq!(result[1]["target"], json!("file:///tmp/resolved.rs"));
+
+    // Folding ranges normalize kind names and ignore mismatched selectors.
+    assert!(h
+        .host
+        .request_language(6, "foldingRange", &doc_path, "langtest", 0, 0, None, json!({})));
+    let (_, matched, ok, result, error) = wait_language_response(&mut h, 6, timeout);
+    assert!(matched);
+    assert!(ok, "foldingRange failed: {error:?}");
+    assert_eq!(
+        result,
+        json!([
+            { "startLine": 0, "endLine": 2, "kind": "region" },
+            { "startLine": 3, "endLine": 5 }
+        ])
+    );
+
+    // Selection ranges preserve the nested parent chain.
+    assert!(h.host.request_language(
+        7,
+        "selectionRange",
+        &doc_path,
+        "langtest",
+        1,
+        2,
+        None,
+        json!({ "positions": [{ "line": 1, "character": 2 }] }),
+    ));
+    let (_, matched, ok, result, error) = wait_language_response(&mut h, 7, timeout);
+    assert!(matched);
+    assert!(ok, "selectionRange failed: {error:?}");
+    assert_eq!(result[0]["range"]["start"], json!({ "line": 0, "character": 0 }));
+    assert_eq!(result[0]["parent"]["range"]["start"], json!({ "line": 1, "character": 0 }));
+    assert_eq!(result[0]["parent"]["range"]["end"], json!({ "line": 1, "character": 4 }));
+
+    // On-type formatting receives the trigger character and options.
+    assert!(h.host.request_language(
+        8,
+        "onTypeFormatting",
+        &doc_path,
+        "langtest",
+        1,
+        3,
+        None,
+        json!({ "triggerCharacter": "}", "options": { "tabSize": 2, "insertSpaces": true } }),
+    ));
+    let (_, matched, ok, result, error) = wait_language_response(&mut h, 8, timeout);
+    assert!(matched);
+    assert!(ok, "onTypeFormatting failed: {error:?}");
+    assert_eq!(
+        result,
+        json!([{
+            "range": {
+                "start": { "line": 1, "character": 0 },
+                "end": { "line": 1, "character": 1 }
+            },
+            "newText": "on:}:2"
+        }])
+    );
+
+    // Workspace symbols: single-provider registration defaults to selector '*'.
+    assert!(h.host.request_language(
+        9,
+        "workspaceSymbol",
+        Path::new(""),
+        "langtest",
+        0,
+        0,
+        None,
+        json!({ "query": "Query" }),
+    ));
+    let (_, matched, ok, result, error) = wait_language_response(&mut h, 9, timeout);
+    assert!(matched);
+    assert!(ok, "workspaceSymbol failed: {error:?}");
+    assert_eq!(
+        result[0],
+        json!({
+            "name": "SymQuery",
+            "kind": 12,
+            "containerName": "mod",
+            "location": {
+                "uri": "file:///tmp/w.rs",
+                "range": {
+                    "start": { "line": 1, "character": 0 },
+                    "end": { "line": 1, "character": 4 }
+                }
+            }
+        })
+    );
+
+    // Call hierarchy prepare.
+    assert!(h.host.request_language(
+        10,
+        "callHierarchy",
+        &doc_path,
+        "langtest",
+        0,
+        4,
+        None,
+        json!({}),
+    ));
+    let (_, matched, ok, result, error) = wait_language_response(&mut h, 10, timeout);
+    assert!(matched);
+    assert!(ok, "callHierarchy failed: {error:?}");
+    assert_eq!(
+        result[0],
+        json!({
+            "name": "callee",
+            "kind": 6,
+            "detail": "Callee detail",
+            "uri": "file:///tmp/call.rs",
+            "range": {
+                "start": { "line": 0, "character": 0 },
+                "end": { "line": 2, "character": 0 }
+            },
+            "selectionRange": {
+                "start": { "line": 0, "character": 4 },
+                "end": { "line": 0, "character": 10 }
+            }
+        })
+    );
+
+    // Semantic tokens encode deltas and carry legend/resultId.
+    assert!(h.host.request_language(
+        11,
+        "documentSemanticTokens",
+        &doc_path,
+        "langtest",
+        0,
+        0,
+        None,
+        json!({}),
+    ));
+    let (_, matched, ok, result, error) = wait_language_response(&mut h, 11, timeout);
+    assert!(matched);
+    assert!(ok, "semantic tokens failed: {error:?}");
+    assert_eq!(result["data"], json!([0, 0, 5, 0, 1, 0, 6, 1, 1, 0]));
+    assert_eq!(result["resultId"], json!("rid-1"));
+    assert_eq!(
+        result["legend"],
+        json!({ "tokenTypes": ["function", "variable"], "tokenModifiers": ["declaration"] })
+    );
+    assert!(h.host.request_language(
+        12,
+        "documentRangeSemanticTokens",
+        &doc_path,
+        "langtest",
+        0,
+        0,
+        Some((1, 0)),
+        json!({}),
+    ));
+    let (_, matched, ok, result, error) = wait_language_response(&mut h, 12, timeout);
+    assert!(matched);
+    assert!(ok, "range semantic tokens failed: {error:?}");
+    assert_eq!(result["data"], json!([1, 2, 3, 0, 0]));
+    assert_eq!(result["resultId"], json!("rid-2"));
+
+    // Document colors and color presentations share one registration.
+    assert!(h
+        .host
+        .request_language(13, "documentColor", &doc_path, "langtest", 0, 0, None, json!({})));
+    let (_, matched, ok, result, error) = wait_language_response(&mut h, 13, timeout);
+    assert!(matched);
+    assert!(ok, "documentColor failed: {error:?}");
+    assert_eq!(
+        result[0],
+        json!({
+            "range": {
+                "start": { "line": 0, "character": 0 },
+                "end": { "line": 0, "character": 4 }
+            },
+            "color": { "red": 1, "green": 0.5, "blue": 0, "alpha": 1 }
+        })
+    );
+    assert!(h.host.request_language(
+        14,
+        "colorPresentation",
+        &doc_path,
+        "langtest",
+        0,
+        0,
+        Some((0, 4)),
+        json!({
+            "color": { "red": 1, "green": 0.5, "blue": 0, "alpha": 1 },
+            "range": {
+                "start": { "line": 0, "character": 0 },
+                "end": { "line": 0, "character": 4 }
+            }
+        }),
+    ));
+    let (_, matched, ok, result, error) = wait_language_response(&mut h, 14, timeout);
+    assert!(matched);
+    assert!(ok, "colorPresentation failed: {error:?}");
+    assert_eq!(result[0]["label"], json!("rgb(1,0.5,0,1)"));
+    assert_eq!(result[0]["textEdit"]["newText"], json!("red"));
+
+    // Linked editing ranges include the word pattern source.
+    assert!(h.host.request_language(
+        15,
+        "linkedEditingRange",
+        &doc_path,
+        "langtest",
+        0,
+        0,
+        None,
+        json!({}),
+    ));
+    let (_, matched, ok, result, error) = wait_language_response(&mut h, 15, timeout);
+    assert!(matched);
+    assert!(ok, "linkedEditingRange failed: {error:?}");
+    assert_eq!(result["wordPattern"], json!("[a-z]+"));
+    assert_eq!(result["ranges"].as_array().map(Vec::len), Some(2));
+
+    // Provider errors are reported when every matching provider fails.
+    assert!(h.host.request_language(
+        16,
+        "documentHighlight",
+        &err_path,
+        "errdoc",
+        0,
+        0,
+        None,
+        json!({}),
+    ));
+    let (kind, matched, ok, result, error) = wait_language_response(&mut h, 16, timeout);
+    assert_eq!(kind, "documentHighlight");
+    assert!(matched);
+    assert!(!ok);
+    assert_eq!(error.as_deref(), Some("boom"));
+    assert_eq!(result, Value::Null);
+
+    let _ = doc_uri;
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn extension_storage_and_secrets_persist_across_restarts() {
     use std::os::unix::fs::PermissionsExt;
 

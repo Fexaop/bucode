@@ -760,6 +760,15 @@ class SelectionRange {
   }
 }
 
+class InlayHintLabelPart {
+  constructor(value) {
+    this.value = value;
+    this.tooltip = undefined;
+    this.location = undefined;
+    this.command = undefined;
+  }
+}
+
 class InlayHint {
   constructor(position, label, kind) {
     this.position = asPosition(position);
@@ -769,6 +778,7 @@ class InlayHint {
     this.paddingLeft = undefined;
     this.paddingRight = undefined;
     this.command = undefined;
+    this.textEdits = undefined;
   }
 }
 const InlayHintKind = { Type: 1, Parameter: 2 };
@@ -780,6 +790,167 @@ class DocumentLink {
     this.tooltip = undefined;
   }
 }
+
+class CodeLens {
+  constructor(range, command) {
+    this.range = asRange(range);
+    this.command = command;
+  }
+  get isResolved() {
+    return this.command !== undefined;
+  }
+  set isResolved(_value) {
+    // Read-only in the public API; assignment is tolerated for old extensions.
+  }
+}
+
+class Color {
+  constructor(red, green, blue, alpha) {
+    this.red = Number(red);
+    this.green = Number(green);
+    this.blue = Number(blue);
+    this.alpha = Number(alpha);
+  }
+}
+
+class ColorInformation {
+  constructor(range, color) {
+    this.range = asRange(range);
+    this.color = color;
+  }
+}
+
+class ColorPresentation {
+  constructor(label) {
+    this.label = label;
+    this.textEdit = undefined;
+    this.additionalTextEdits = undefined;
+  }
+}
+
+class SemanticTokensLegend {
+  constructor(tokenTypes, tokenModifiers) {
+    this.tokenTypes = Array.isArray(tokenTypes) ? tokenTypes.slice() : [];
+    this.tokenModifiers = Array.isArray(tokenModifiers) ? tokenModifiers.slice() : [];
+  }
+}
+
+class SemanticTokens {
+  constructor(data, resultId) {
+    this.data = data instanceof Uint32Array ? data : Uint32Array.from(data || []);
+    this.resultId = resultId;
+  }
+}
+
+class SemanticTokensEdit {
+  constructor(start, deleteCount, data) {
+    this.start = start;
+    this.deleteCount = deleteCount;
+    this.data = data === undefined ? undefined : new Uint32Array(data);
+  }
+}
+
+class SemanticTokensBuilder {
+  constructor(legendOrPreviousResultId, maybeLegend) {
+    if (typeof legendOrPreviousResultId === 'string') {
+      this.legend = maybeLegend;
+      this.previousResultId = legendOrPreviousResultId;
+    } else {
+      this.legend = legendOrPreviousResultId;
+    }
+    this._tokens = [];
+  }
+  push(lineOrRange, charOrType, length, tokenType, tokenModifiers) {
+    if (typeof lineOrRange === 'object' && lineOrRange !== null) {
+      const range = asRange(lineOrRange);
+      let kind = charOrType;
+      let modifiers = length;
+      const legend = this.legend || { tokenTypes: [], tokenModifiers: [] };
+      if (typeof kind === 'string') {
+        const idx = Array.isArray(legend.tokenTypes) ? legend.tokenTypes.indexOf(kind) : -1;
+        kind = idx >= 0 ? idx : 0;
+      }
+      let modifierBits = 0;
+      if (Array.isArray(modifiers)) {
+        const names = Array.isArray(legend.tokenModifiers) ? legend.tokenModifiers : [];
+        for (const name of modifiers) {
+          const bit = names.indexOf(name);
+          if (bit >= 0 && bit < 32) modifierBits |= 1 << bit;
+        }
+      } else if (typeof modifiers === 'number') {
+        modifierBits = modifiers;
+      }
+      this._tokens.push({
+        line: range.start.line,
+        char: range.start.character,
+        length: Math.max(0, range.end.character - range.start.character),
+        type: Number(kind) || 0,
+        modifiers: modifierBits,
+      });
+      return;
+    }
+    const legend = this.legend || { tokenTypes: [], tokenModifiers: [] };
+    let type = tokenType;
+    if (typeof type === 'string') {
+      const idx = Array.isArray(legend.tokenTypes) ? legend.tokenTypes.indexOf(type) : -1;
+      type = idx >= 0 ? idx : 0;
+    }
+    let modifierBits = 0;
+    if (Array.isArray(tokenModifiers)) {
+      const names = Array.isArray(legend.tokenModifiers) ? legend.tokenModifiers : [];
+      for (const name of tokenModifiers) {
+        const bit = names.indexOf(name);
+        if (bit >= 0 && bit < 32) modifierBits |= 1 << bit;
+      }
+    } else if (typeof tokenModifiers === 'number') {
+      modifierBits = tokenModifiers;
+    }
+    this._tokens.push({
+      line: Number(lineOrRange) || 0,
+      char: Number(charOrType) || 0,
+      length: Math.max(0, Number(length) || 0),
+      type: Number(type) || 0,
+      modifiers: modifierBits,
+    });
+  }
+  build(resultId) {
+    const sorted = this._tokens.slice().sort((a, b) => (a.line - b.line) || (a.char - b.char));
+    const data = [];
+    let prevLine = 0;
+    let prevChar = 0;
+    for (const token of sorted) {
+      const deltaLine = token.line - prevLine;
+      const deltaChar = deltaLine === 0 ? token.char - prevChar : token.char;
+      data.push(deltaLine, deltaChar, token.length, token.type, token.modifiers);
+      prevLine = token.line;
+      prevChar = token.char;
+    }
+    return new SemanticTokens(Uint32Array.from(data), resultId);
+  }
+}
+
+class LinkedEditingRanges {
+  constructor(ranges, wordPattern) {
+    this.ranges = Array.isArray(ranges) ? ranges.map((range) => asRange(range)) : [];
+    this.wordPattern = wordPattern;
+  }
+}
+
+class CallHierarchyIncomingCall {
+  constructor(item, fromRanges) {
+    this.from = item;
+    this.fromRanges = Array.isArray(fromRanges) ? fromRanges.map((range) => asRange(range)) : [];
+  }
+}
+
+class CallHierarchyOutgoingCall {
+  constructor(item, fromRanges) {
+    this.to = item;
+    this.fromRanges = Array.isArray(fromRanges) ? fromRanges.map((range) => asRange(range)) : [];
+  }
+}
+
+const SignatureHelpTriggerKind = { Invoke: 1, TriggerCharacter: 2, ContentChange: 3 };
 
 class ParameterInformation {
   constructor(label, documentation) {
@@ -5199,28 +5370,52 @@ const languages = {
     registerLanguageProvider('references', selector, provider),
   registerDocumentSymbolProvider: (selector, provider) =>
     registerLanguageProvider('documentSymbol', selector, provider),
-  registerWorkspaceSymbolProvider: (selector, provider) =>
-    registerLanguageProvider('workspaceSymbol', selector, provider),
+  registerWorkspaceSymbolProvider(selectorOrProvider, maybeProvider) {
+    if (maybeProvider === undefined) {
+      return registerLanguageProvider('workspaceSymbol', '*', selectorOrProvider);
+    }
+    return registerLanguageProvider('workspaceSymbol', selectorOrProvider, maybeProvider);
+  },
   registerDocumentHighlightProvider: (selector, provider) =>
     registerLanguageProvider('documentHighlight', selector, provider),
   registerCodeActionsProvider: (selector, provider) =>
     registerLanguageProvider('codeAction', selector, provider),
-  registerCodeLensProvider: () => noopDisposable(),
+  registerCodeLensProvider: (selector, provider) =>
+    registerLanguageProvider('codeLens', selector, provider),
   registerDocumentFormattingEditProvider: (selector, provider) =>
     registerLanguageProvider('formatting', selector, provider),
   registerDocumentRangeFormattingEditProvider: (selector, provider) =>
     registerLanguageProvider('rangeFormatting', selector, provider),
   registerRenameProvider: (selector, provider) =>
     registerLanguageProvider('rename', selector, provider),
-  registerOnTypeFormattingEditProvider: () => noopDisposable(),
-  registerDocumentLinkProvider: () => noopDisposable(),
-  registerSelectionRangeProvider: () => noopDisposable(),
-  registerCallHierarchyProvider: () => noopDisposable(),
-  registerFoldingRangeProvider: () => noopDisposable(),
-  registerInlayHintsProvider: () => noopDisposable(),
-  registerSignatureHelpProvider: () => noopDisposable(),
-  registerDocumentSemanticTokensProvider: () => noopDisposable(),
-  registerDocumentRangeSemanticTokensProvider: () => noopDisposable(),
+  registerOnTypeFormattingEditProvider: (selector, provider, firstTriggerCharacter, ...moreTriggerCharacters) =>
+    registerLanguageProvider('onTypeFormatting', selector, provider, {
+      triggerCharacters: [firstTriggerCharacter, ...moreTriggerCharacters].filter(
+        (ch) => typeof ch === 'string' && ch.length > 0
+      ),
+    }),
+  registerDocumentLinkProvider: (selector, provider) =>
+    registerLanguageProvider('documentLink', selector, provider),
+  registerSelectionRangeProvider: (selector, provider) =>
+    registerLanguageProvider('selectionRange', selector, provider),
+  registerCallHierarchyProvider: (selector, provider) =>
+    registerLanguageProvider('callHierarchy', selector, provider),
+  registerFoldingRangeProvider: (selector, provider) =>
+    registerLanguageProvider('foldingRange', selector, provider),
+  registerInlayHintsProvider: (selector, provider) =>
+    registerLanguageProvider('inlayHints', selector, provider),
+  registerSignatureHelpProvider: (selector, provider, ...triggerCharacters) =>
+    registerLanguageProvider('signatureHelp', selector, provider, {
+      triggerCharacters,
+    }),
+  registerDocumentSemanticTokensProvider: (selector, provider, legend) =>
+    registerLanguageProvider('documentSemanticTokens', selector, provider, { legend }),
+  registerDocumentRangeSemanticTokensProvider: (selector, provider, legend) =>
+    registerLanguageProvider('documentRangeSemanticTokens', selector, provider, { legend }),
+  registerColorProvider: (selector, provider) =>
+    registerLanguageProvider('documentColor', selector, provider),
+  registerLinkedEditingRangeProvider: (selector, provider) =>
+    registerLanguageProvider('linkedEditingRange', selector, provider),
   createLanguageStatusItem(id, selector) {
     return createLanguageStatusItem(id, selector);
   },
@@ -5502,6 +5697,19 @@ const api = {
   InlayHint,
   InlayHintKind,
   DocumentLink,
+  CodeLens,
+  Color,
+  ColorInformation,
+  ColorPresentation,
+  InlayHintLabelPart,
+  SemanticTokensLegend,
+  SemanticTokens,
+  SemanticTokensEdit,
+  SemanticTokensBuilder,
+  LinkedEditingRanges,
+  CallHierarchyIncomingCall,
+  CallHierarchyOutgoingCall,
+  SignatureHelpTriggerKind,
   ParameterInformation,
   SignatureInformation,
   SignatureHelp,
