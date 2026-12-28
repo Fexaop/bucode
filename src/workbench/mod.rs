@@ -4066,6 +4066,50 @@ impl Workbench {
                 self.ensure_cursor_visible();
             }
             "edit.delete_line" => self.delete_selected_lines(),
+            "edit.move_line_up" => {
+                let changed = self
+                    .active_doc_mut()
+                    .is_some_and(|open| open.doc.move_lines(false));
+                if changed {
+                    if let Some(open) = self.active_doc_mut() {
+                        open.refresh_max_line_cols();
+                    }
+                }
+                self.ensure_cursor_visible();
+            }
+            "edit.move_line_down" => {
+                let changed = self
+                    .active_doc_mut()
+                    .is_some_and(|open| open.doc.move_lines(true));
+                if changed {
+                    if let Some(open) = self.active_doc_mut() {
+                        open.refresh_max_line_cols();
+                    }
+                }
+                self.ensure_cursor_visible();
+            }
+            "edit.copy_line_up" => {
+                let changed = self
+                    .active_doc_mut()
+                    .is_some_and(|open| open.doc.copy_lines(false));
+                if changed {
+                    if let Some(open) = self.active_doc_mut() {
+                        open.refresh_max_line_cols();
+                    }
+                }
+                self.ensure_cursor_visible();
+            }
+            "edit.copy_line_down" => {
+                let changed = self
+                    .active_doc_mut()
+                    .is_some_and(|open| open.doc.copy_lines(true));
+                if changed {
+                    if let Some(open) = self.active_doc_mut() {
+                        open.refresh_max_line_cols();
+                    }
+                }
+                self.ensure_cursor_visible();
+            }
             "edit.redo" => {
                 if let Some(open) = self.active_doc_mut() {
                     open.doc.redo();

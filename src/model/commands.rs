@@ -340,6 +340,30 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Ctrl+Shift+K"),
     },
     Command {
+        id: "edit.move_line_up",
+        title: "Move Line Up",
+        group: CommandGroup::Edit,
+        keybinding: Some("Alt+Up"),
+    },
+    Command {
+        id: "edit.move_line_down",
+        title: "Move Line Down",
+        group: CommandGroup::Edit,
+        keybinding: Some("Alt+Down"),
+    },
+    Command {
+        id: "edit.copy_line_up",
+        title: "Copy Line Up",
+        group: CommandGroup::Edit,
+        keybinding: Some("Shift+Alt+Up"),
+    },
+    Command {
+        id: "edit.copy_line_down",
+        title: "Copy Line Down",
+        group: CommandGroup::Edit,
+        keybinding: Some("Shift+Alt+Down"),
+    },
+    Command {
         id: "selection.select_all",
         title: "Select All",
         group: CommandGroup::Selection,

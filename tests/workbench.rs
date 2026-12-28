@@ -1367,6 +1367,46 @@ fn toggle_block_comment_command_updates_buffer() {
 }
 
 #[test]
+fn move_and_copy_line_commands_update_buffer() {
+    let dir = temp_dir("line-ops");
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "one\ntwo\nthree\n").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            wb.docs[0]
+                .doc
+                .set_selection(Position::new(0, 1), Position::new(1, 1));
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.move_line_down", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "three\none\ntwo\n");
+        assert_eq!(
+            wb(&h, cx).docs[0].doc.selection,
+            bucode::model::document::Selection::between(
+                Position::new(1, 1),
+                Position::new(2, 1)
+            )
+        );
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.copy_line_up", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "three\none\ntwo\none\ntwo\n");
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.undo", window, cx);
+            wb.execute_command("edit.move_line_up", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "one\ntwo\nthree\n");
+    });
+}
+
+#[test]
 fn settings_keybindings_and_theme_palette() {
     let dir = temp_dir("config");
     std::fs::write(dir.join("a.txt"), "hello\n").unwrap();

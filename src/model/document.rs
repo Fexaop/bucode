@@ -2149,6 +2149,166 @@ impl TextDocument {
         true
     }
 
+    /// Move the selected lines (or the current line) one line up or down,
+    /// matching VS Code's Move Line Up/Down commands. Returns true when the
+    /// buffer changed.
+    pub fn move_lines(&mut self, down: bool) -> bool {
+        let line_count = self.line_count();
+        let original = self.selection;
+        let (start, end) = original.normalized();
+        let reversed = original.anchor > original.cursor;
+
+        if down && end.line + 1 >= line_count {
+            return false;
+        }
+        if !down && start.line == 0 {
+            return false;
+        }
+
+        let s_start = start;
+        let mut s_end = end;
+        let mut move_end_position_down = false;
+        if s_start.line < s_end.line && s_end.col == 0 {
+            move_end_position_down = true;
+            s_end = Position::new(s_end.line - 1, self.line_len(s_end.line - 1));
+        }
+
+        let make_selection = |a: Position, b: Position| {
+            if reversed {
+                Selection::between(b, a)
+            } else {
+                Selection::between(a, b)
+            }
+        };
+
+        // Moving an empty line swaps it with the adjacent line's content while
+        // keeping the cursor on the empty line (VS Code's empty-line path).
+        if s_start.line == s_end.line && self.line_len(s_start.line) == 0 {
+            let line = s_start.line;
+            let other = if down { line + 1 } else { line - 1 };
+            if self.line_len(other) == 0 {
+                return false;
+            }
+            let other_text = self.line_owned(other);
+            let other_len = other_text.chars().count();
+            let selection_after = Selection::new(Position::new(other, 0));
+            if down {
+                let edits = [
+                    (
+                        Position::new(line, 0),
+                        Position::new(line, 0),
+                        other_text.as_str(),
+                    ),
+                    (
+                        Position::new(other, 0),
+                        Position::new(other, other_len),
+                        "",
+                    ),
+                ];
+                return self.apply_edits_atomic(&edits, selection_after);
+            }
+            let edits = [
+                (
+                    Position::new(other, 0),
+                    Position::new(other, other_len),
+                    "",
+                ),
+                (
+                    Position::new(line, 0),
+                    Position::new(line, 0),
+                    other_text.as_str(),
+                ),
+            ];
+            return self.apply_edits_atomic(&edits, selection_after);
+        }
+
+        if down {
+            let moving_line = s_end.line + 1;
+            let moving_text = self.line_owned(moving_line);
+            let insert_text = format!("{moving_text}\n");
+            let edits = [
+                (
+                    Position::new(s_start.line, 0),
+                    Position::new(s_start.line, 0),
+                    insert_text.as_str(),
+                ),
+                (
+                    Position::new(moving_line - 1, self.line_len(moving_line - 1)),
+                    Position::new(moving_line, self.line_len(moving_line)),
+                    "",
+                ),
+            ];
+            let new_start = Position::new(s_start.line + 1, s_start.col);
+            let mut new_end = Position::new(s_end.line + 1, s_end.col);
+            if move_end_position_down {
+                new_end = Position::new(new_end.line + 1, 0);
+            }
+            self.apply_edits_atomic(&edits, make_selection(new_start, new_end))
+        } else {
+            let moving_line = s_start.line - 1;
+            let moving_text = self.line_owned(moving_line);
+            let insert_text = format!("\n{moving_text}");
+            let edits = [
+                (
+                    Position::new(moving_line, 0),
+                    Position::new(moving_line + 1, 0),
+                    "",
+                ),
+                (
+                    Position::new(s_end.line, self.line_len(s_end.line)),
+                    Position::new(s_end.line, self.line_len(s_end.line)),
+                    insert_text.as_str(),
+                ),
+            ];
+            let new_start = Position::new(s_start.line - 1, s_start.col);
+            let mut new_end = Position::new(s_end.line - 1, s_end.col);
+            if move_end_position_down {
+                new_end = Position::new(new_end.line + 1, 0);
+            }
+            self.apply_edits_atomic(&edits, make_selection(new_start, new_end))
+        }
+    }
+
+    /// Duplicate the selected lines (or the current line) above or below,
+    /// matching VS Code's Copy Line Up/Down commands. Returns true when the
+    /// buffer changed.
+    pub fn copy_lines(&mut self, down: bool) -> bool {
+        let original = self.selection;
+        let (start, end) = original.normalized();
+        let reversed = original.anchor > original.cursor;
+        let s_start = start;
+        let mut s_end = end;
+        if s_start.line < s_end.line && s_end.col == 0 {
+            s_end = Position::new(s_end.line - 1, self.line_len(s_end.line - 1));
+        }
+        let mut source_text = String::new();
+        for line in s_start.line..=s_end.line {
+            if line > s_start.line {
+                source_text.push('\n');
+            }
+            source_text.push_str(&self.line(line));
+        }
+        let block_lines = s_end.line - s_start.line + 1;
+        if down {
+            let insert_text = format!("{source_text}\n");
+            let insert_pos = Position::new(s_start.line, 0);
+            let new_start = Position::new(start.line + block_lines, start.col);
+            let new_end = Position::new(end.line + block_lines, end.col);
+            let selection_after = if reversed {
+                Selection::between(new_end, new_start)
+            } else {
+                Selection::between(new_start, new_end)
+            };
+            let edits = [(insert_pos, insert_pos, insert_text.as_str())];
+            self.apply_edits_atomic(&edits, selection_after)
+        } else {
+            let insert_text = format!("\n{source_text}");
+            let insert_pos = Position::new(s_end.line, self.line_len(s_end.line));
+            let edits = [(insert_pos, insert_pos, insert_text.as_str())];
+            self.apply_edits_atomic(&edits, original)
+        }
+    }
+
     /// Apply disjoint edits as a single undo entry. `edits` must be ordered
     /// left-to-right by start position and non-overlapping.
     fn apply_edits_atomic(
@@ -3136,6 +3296,182 @@ mod tests {
         // Plain text has no line comment
         let mut t = doc("hello");
         assert!(!t.toggle_line_comment());
+    }
+
+    #[test]
+    fn move_lines_up_and_down_preserve_text_and_selection() {
+        let mut d = doc("one\ntwo\nthree");
+        d.set_cursor(Position::new(0, 1), false);
+        assert!(d.move_lines(true));
+        assert_eq!(d.text(), "two\none\nthree");
+        assert_eq!(d.cursor(), Position::new(1, 1));
+        assert!(d.move_lines(true));
+        assert_eq!(d.text(), "two\nthree\none");
+        assert_eq!(d.cursor(), Position::new(2, 1));
+        assert!(!d.move_lines(true));
+        assert_eq!(d.text(), "two\nthree\none");
+        assert_eq!(d.cursor(), Position::new(2, 1));
+        assert!(d.move_lines(false));
+        assert!(d.move_lines(false));
+        assert_eq!(d.text(), "one\ntwo\nthree");
+        assert_eq!(d.cursor(), Position::new(0, 1));
+        assert!(!d.move_lines(false));
+
+        // Reversed selection direction is preserved.
+        d.set_selection(Position::new(0, 2), Position::new(0, 0));
+        assert!(d.move_lines(true));
+        assert_eq!(d.text(), "two\none\nthree");
+        assert_eq!(
+            d.selection,
+            Selection::between(Position::new(1, 2), Position::new(1, 0))
+        );
+
+        // Multi-line blocks move together and return to their place.
+        let mut m = doc("one\ntwo\nthree\nfour");
+        m.set_selection(Position::new(1, 1), Position::new(2, 2));
+        assert!(m.move_lines(false));
+        assert_eq!(m.text(), "two\nthree\none\nfour");
+        assert_eq!(
+            m.selection,
+            Selection::between(Position::new(0, 1), Position::new(1, 2))
+        );
+        assert!(m.move_lines(true));
+        assert_eq!(m.text(), "one\ntwo\nthree\nfour");
+        assert_eq!(
+            m.selection,
+            Selection::between(Position::new(1, 1), Position::new(2, 2))
+        );
+    }
+
+    #[test]
+    fn move_lines_handles_trailing_selection_and_empty_lines() {
+        // Selection ending at column 0 includes the previous line and follows
+        // that line across moves.
+        let mut d = doc("foo;\n\nfoo: {\n}");
+        d.set_selection(Position::new(0, 0), Position::new(2, 0));
+        assert!(d.move_lines(true));
+        assert_eq!(d.text(), "foo: {\nfoo;\n\n}");
+        assert_eq!(
+            d.selection,
+            Selection::between(Position::new(1, 0), Position::new(3, 0))
+        );
+        assert!(d.move_lines(false));
+        assert_eq!(d.text(), "foo;\n\nfoo: {\n}");
+        assert_eq!(
+            d.selection,
+            Selection::between(Position::new(0, 0), Position::new(2, 0))
+        );
+
+        // Empty line moves by swapping content with its neighbor and keeps
+        // the cursor on the empty line.
+        let mut e = doc("a\n\nb");
+        e.set_cursor(Position::new(1, 0), false);
+        assert!(e.move_lines(false));
+        assert_eq!(e.text(), "\na\nb");
+        assert_eq!(e.cursor(), Position::new(0, 0));
+        assert!(e.move_lines(true));
+        assert_eq!(e.text(), "a\n\nb");
+        assert_eq!(e.cursor(), Position::new(1, 0));
+        assert!(e.move_lines(true));
+        assert_eq!(e.text(), "a\nb\n");
+        assert_eq!(e.cursor(), Position::new(2, 0));
+
+        let mut noop = doc("a\n\n");
+        noop.set_cursor(Position::new(1, 0), false);
+        assert!(!noop.move_lines(true));
+        assert_eq!(noop.text(), "a\n\n");
+        assert_eq!(noop.cursor(), Position::new(1, 0));
+
+        let mut single = doc("only");
+        assert!(!single.move_lines(true));
+        assert!(!single.move_lines(false));
+    }
+
+    #[test]
+    fn copy_lines_up_and_down_matches_vscode() {
+        let mut d = doc("first\nsecond line\nthird line");
+        d.set_cursor(Position::new(1, 2), false);
+        assert!(d.copy_lines(true));
+        assert_eq!(
+            d.text(),
+            "first\nsecond line\nsecond line\nthird line"
+        );
+        assert_eq!(d.cursor(), Position::new(2, 2));
+
+        assert!(d.undo());
+        d.set_cursor(Position::new(1, 2), false);
+        assert!(d.copy_lines(false));
+        assert_eq!(
+            d.text(),
+            "first\nsecond line\nsecond line\nthird line"
+        );
+        assert_eq!(d.cursor(), Position::new(1, 2));
+
+        // Multi-line copy moves the cursor to the lower copy on copy down.
+        let mut m = doc("a\nb\nc\nd");
+        m.set_selection(Position::new(1, 0), Position::new(2, 1));
+        assert!(m.copy_lines(true));
+        assert_eq!(m.text(), "a\nb\nc\nb\nc\nd");
+        assert_eq!(
+            m.selection,
+            Selection::between(Position::new(3, 0), Position::new(4, 1))
+        );
+
+        // Selection ending at column 0 copies the previous line and keeps the
+        // selection anchored to the same coordinates on copy up.
+        let mut t = doc("first\nsecond");
+        t.set_selection(Position::new(1, 0), Position::new(0, 0));
+        assert!(t.copy_lines(false));
+        assert_eq!(t.text(), "first\nfirst\nsecond");
+        assert_eq!(
+            t.selection,
+            Selection::between(Position::new(1, 0), Position::new(0, 0))
+        );
+
+        // Duplicating an empty line inserts one blank line and follows it.
+        let mut e = doc("a\n\nb");
+        e.set_cursor(Position::new(1, 0), false);
+        assert!(e.copy_lines(true));
+        assert_eq!(e.text(), "a\n\n\nb");
+        assert_eq!(e.cursor(), Position::new(2, 0));
+
+        let mut up = doc("a\n\nb");
+        up.set_cursor(Position::new(1, 0), false);
+        assert!(up.copy_lines(false));
+        assert_eq!(up.text(), "a\n\n\nb");
+        assert_eq!(up.cursor(), Position::new(1, 0));
+    }
+
+    #[test]
+    fn moving_and_copying_lines_is_one_undo_step() {
+        let mut d = doc("a\nb\nc");
+        d.set_selection(Position::new(0, 1), Position::new(1, 1));
+        assert!(!d.move_lines(false));
+        assert!(d.move_lines(true));
+        assert_eq!(d.text(), "c\na\nb");
+        assert_eq!(
+            d.selection,
+            Selection::between(Position::new(1, 1), Position::new(2, 1))
+        );
+        assert!(d.undo());
+        assert_eq!(d.text(), "a\nb\nc");
+        assert_eq!(
+            d.selection,
+            Selection::between(Position::new(0, 1), Position::new(1, 1))
+        );
+        assert!(d.redo());
+        assert_eq!(d.text(), "c\na\nb");
+        assert!(d.undo());
+
+        d.set_cursor(Position::new(1, 1), false);
+        assert!(d.copy_lines(true));
+        assert_eq!(d.text(), "a\nb\nb\nc");
+        assert_eq!(d.cursor(), Position::new(2, 1));
+        assert!(d.undo());
+        assert_eq!(d.text(), "a\nb\nc");
+        assert_eq!(d.cursor(), Position::new(1, 1));
+        assert!(d.redo());
+        assert_eq!(d.text(), "a\nb\nb\nc");
     }
 
     #[test]

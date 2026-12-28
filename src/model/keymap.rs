@@ -977,6 +977,24 @@ mod tests {
     }
 
     #[test]
+    fn line_move_and_copy_chords_are_editor_only() {
+        let km = Keymap::with_defaults();
+        for (key, command) in [
+            ("alt+up", "edit.move_line_up"),
+            ("alt+down", "edit.move_line_down"),
+            ("shift+alt+up", "edit.copy_line_up"),
+            ("shift+alt+down", "edit.copy_line_down"),
+        ] {
+            let chord = Chord::parse(key).unwrap();
+            assert_eq!(
+                km.lookup(&[chord.clone()], &ctx_editor()),
+                Lookup::Exact(command.into())
+            );
+            assert_eq!(km.lookup(&[chord], &KeyContext::default()), Lookup::None);
+        }
+    }
+
+    #[test]
     fn shift_alt_a_toggles_block_comment_in_editor() {
         let km = Keymap::with_defaults();
         let chord = Chord::parse("shift+alt+a").unwrap();
