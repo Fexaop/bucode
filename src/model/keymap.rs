@@ -713,6 +713,20 @@ fn default_bindings() -> Vec<Keybinding> {
         // VS Code renames from the Explorer with F2 and deletes with Delete;
         // both share editor keys but are scoped by the focus context.
         ("f2", "explorer.rename", Some("explorerFocus")),
+        // Copy Path / Copy Relative Path use plain chords outside the editor
+        // and Ctrl+K chords while the editor has text focus (VS Code Linux).
+        ("ctrl+alt+c", "explorer.copy_path", Some("!editorTextFocus")),
+        ("ctrl+k ctrl+alt+c", "explorer.copy_path", Some("editorTextFocus")),
+        (
+            "ctrl+shift+alt+c",
+            "explorer.copy_relative_path",
+            Some("!editorTextFocus"),
+        ),
+        (
+            "ctrl+k ctrl+shift+alt+c",
+            "explorer.copy_relative_path",
+            Some("editorTextFocus"),
+        ),
     ] {
         if let Some(keys) = parse_sequence(key) {
             // Do not duplicate a command+keys pair already present.
@@ -1277,6 +1291,41 @@ mod tests {
         assert!(km.load_user(&path).is_empty());
         assert_eq!(km.lookup(&[chord], &ctx), Lookup::Exact("user.cmd".into()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copy_path_chords_are_focus_scoped() {
+        let km = Keymap::with_defaults();
+        let non_editor = KeyContext::default();
+        let editor = ctx_editor();
+
+        let plain = Chord::parse("ctrl+alt+c").unwrap();
+        assert_eq!(
+            km.lookup(std::slice::from_ref(&plain), &non_editor),
+            Lookup::Exact("explorer.copy_path".into())
+        );
+        assert_eq!(km.lookup(&[plain], &editor), Lookup::None);
+
+        let editor_seq = parse_sequence("ctrl+k ctrl+alt+c").unwrap();
+        assert_eq!(km.lookup(&editor_seq[..1], &editor), Lookup::Prefix);
+        assert_eq!(
+            km.lookup(&editor_seq, &editor),
+            Lookup::Exact("explorer.copy_path".into())
+        );
+        assert_eq!(km.lookup(&editor_seq, &non_editor), Lookup::None);
+
+        let relative_plain = Chord::parse("ctrl+shift+alt+c").unwrap();
+        assert_eq!(
+            km.lookup(std::slice::from_ref(&relative_plain), &non_editor),
+            Lookup::Exact("explorer.copy_relative_path".into())
+        );
+        assert_eq!(km.lookup(&[relative_plain], &editor), Lookup::None);
+
+        let relative_editor = parse_sequence("ctrl+k ctrl+shift+alt+c").unwrap();
+        assert_eq!(
+            km.lookup(&relative_editor, &editor),
+            Lookup::Exact("explorer.copy_relative_path".into())
+        );
     }
 
     #[test]

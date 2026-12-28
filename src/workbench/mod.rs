@@ -4102,6 +4102,8 @@ impl Workbench {
                 self.workspace.collapse_all();
             }
             "explorer.reveal_active_file" => self.reveal_active_file_in_explorer(),
+            "explorer.copy_path" => self.copy_resource_path(false, window),
+            "explorer.copy_relative_path" => self.copy_resource_path(true, window),
             "edit.undo" => {
                 if let Some(open) = self.active_doc_mut() {
                     open.doc.undo();
@@ -5318,6 +5320,33 @@ impl Workbench {
         path.strip_prefix(self.workspace.root.as_deref().unwrap_or(Path::new("/")))
             .map(|p| p.display().to_string())
             .unwrap_or_else(|_| path.display().to_string())
+    }
+
+    /// Copy the focused Explorer selection (or active file) path to the
+    /// clipboard, mirroring VS Code's Copy Path and Copy Relative Path.
+    fn copy_resource_path(&mut self, relative: bool, window: &mut Window) {
+        let path = if self.focus == FocusArea::Explorer {
+            self.workspace
+                .selected
+                .clone()
+                .or_else(|| self.active_doc().and_then(|open| open.doc.path.clone()))
+        } else {
+            self.active_doc().and_then(|open| open.doc.path.clone())
+        };
+        let Some(path) = path else {
+            return;
+        };
+        let text = if relative {
+            self.workspace
+                .root
+                .as_ref()
+                .and_then(|root| path.strip_prefix(root).ok())
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| path.display().to_string())
+        } else {
+            path.display().to_string()
+        };
+        window.write_clipboard(&text);
     }
 
     pub fn language_of(&self, path: &Path) -> Language {

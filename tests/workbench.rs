@@ -1737,6 +1737,107 @@ fn duplicate_transpose_and_delete_all_commands_update_buffer() {
 }
 
 #[test]
+fn copy_path_commands_copy_active_and_explorer_paths() {
+    let dir = temp_dir("copy-path");
+    let root = dir.canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    let file = root.join("src/a.txt");
+    let other = root.join("src/b.txt");
+    std::fs::write(&file, "a\n").unwrap();
+    std::fs::write(&other, "b\n").unwrap();
+
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&root));
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            wb.load_file(&file);
+        });
+        cx.draw(w);
+
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("explorer.copy_path", window, cx);
+        });
+        let copied = h
+            .update(cx, |_, window, _| window.read_clipboard())
+            .unwrap();
+        assert_eq!(copied.as_deref(), Some(file.display().to_string().as_str()));
+
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("explorer.copy_relative_path", window, cx);
+        });
+        let copied = h
+            .update(cx, |_, window, _| window.read_clipboard())
+            .unwrap();
+        assert_eq!(copied.as_deref(), Some("src/a.txt"));
+
+        // Explorer focus uses the selected resource instead of the active file.
+        h.update(cx, |wb, _, _| {
+            wb.focus = bucode::workbench::FocusArea::Explorer;
+            wb.workspace.selected = Some(other.clone());
+        });
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("explorer.copy_path", window, cx);
+        });
+        let copied = h
+            .update(cx, |_, window, _| window.read_clipboard())
+            .unwrap();
+        assert_eq!(copied.as_deref(), Some(other.display().to_string().as_str()));
+
+        // The Explorer context menu exposes and runs both commands.
+        h.update(cx, |wb, _, cx| {
+            wb.context_menu = Some(bucode::workbench::ContextMenuState {
+                x: 0.0,
+                y: 0.0,
+                target: bucode::workbench::ContextMenuTarget::Explorer {
+                    path: other.clone(),
+                    is_dir: false,
+                },
+            });
+            cx.notify();
+        });
+        cx.draw(w);
+        let relative_item = cx
+            .element_bounds(w, "context-menu-explorer.copy_relative_path")
+            .expect("explorer context menu Copy Relative Path");
+        assert!(cx
+            .element_bounds(w, "context-menu-explorer.copy_path")
+            .is_some());
+        cx.simulate_click(
+            w,
+            relative_item.origin.x + 10.0,
+            relative_item.origin.y + relative_item.size.height / 2.0,
+        );
+        cx.draw(w);
+        assert!(wb(&h, cx).context_menu.is_none());
+        let copied = h
+            .update(cx, |_, window, _| window.read_clipboard())
+            .unwrap();
+        assert_eq!(copied.as_deref(), Some("src/b.txt"));
+
+        // The editor tab context menu lists Copy Path as well.
+        h.update(cx, |wb, _, cx| {
+            wb.context_menu = Some(bucode::workbench::ContextMenuState {
+                x: 0.0,
+                y: 0.0,
+                target: bucode::workbench::ContextMenuTarget::EditorTab {
+                    group: 0,
+                    doc: 0,
+                },
+            });
+            cx.notify();
+        });
+        cx.draw(w);
+        assert!(cx
+            .element_bounds(w, "context-menu-explorer.copy_path")
+            .is_some());
+        assert!(cx
+            .element_bounds(w, "context-menu-explorer.copy_relative_path")
+            .is_some());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn save_trims_trailing_whitespace_when_enabled() {
     let dir = temp_dir("save-trim");
     let file = dir.join("a.txt");

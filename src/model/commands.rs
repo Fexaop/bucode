@@ -166,6 +166,18 @@ pub const COMMANDS: &[Command] = &[
         keybinding: None,
     },
     Command {
+        id: "explorer.copy_path",
+        title: "Copy Path",
+        group: CommandGroup::Explorer,
+        keybinding: None,
+    },
+    Command {
+        id: "explorer.copy_relative_path",
+        title: "Copy Relative Path",
+        group: CommandGroup::Explorer,
+        keybinding: None,
+    },
+    Command {
         id: "view.next_editor",
         title: "Next Editor",
         group: CommandGroup::View,

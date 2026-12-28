@@ -6754,6 +6754,8 @@ impl Workbench {
                     ("view.close_editor_group", "1_layout@30"),
                     ("file.reopen_closed_editor", "2_reopen@10"),
                     ("file.revert", "2_reopen@20"),
+                    ("explorer.copy_path", "1_cutcopypaste@10"),
+                    ("explorer.copy_relative_path", "1_cutcopypaste@20"),
                 ],
             ),
             ContextMenuTarget::Explorer { .. } => (
@@ -6766,6 +6768,8 @@ impl Workbench {
                     ("explorer.reveal_active_file", "4_reveal@10"),
                     ("explorer.refresh", "5_refresh@10"),
                     ("explorer.collapse_folders", "5_refresh@20"),
+                    ("explorer.copy_path", "6_copypath@10"),
+                    ("explorer.copy_relative_path", "6_copypath@20"),
                 ],
             ),
         };
