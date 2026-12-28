@@ -4536,4 +4536,262 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn completion_prefix_helpers_and_trigger_chars() {
+        assert_eq!(completion_prefix_start("foo.bar", 0), 0);
+        assert_eq!(completion_prefix_start("foo.bar", 3), 0);
+        assert_eq!(completion_prefix_start("foo.bar", 4), 4);
+        assert_eq!(completion_prefix_start("foo.bar", 7), 4);
+        assert_eq!(completion_prefix_start("foo.bar", 99), 7);
+        assert_eq!(completion_prefix_start("", 4), 0);
+
+        assert_eq!(
+            completion_prefix_query("foo.bar", 4, 7),
+            Some("bar".to_string())
+        );
+        assert_eq!(
+            completion_prefix_query("foo.", 4, 4),
+            Some(String::new())
+        );
+        assert_eq!(completion_prefix_query("foo bar", 4, 7), Some("bar".into()));
+        assert_eq!(completion_prefix_query("foo. ", 4, 5), None);
+        assert_eq!(completion_prefix_query("x = ", 4, 4), None);
+        assert_eq!(completion_prefix_query("", 0, 0), None);
+        assert_eq!(completion_prefix_query("ab", 0, 5), None);
+
+        assert!(auto_completion_trigger_char('a'));
+        assert!(auto_completion_trigger_char('Z'));
+        assert!(auto_completion_trigger_char('_'));
+        assert!(auto_completion_trigger_char('.'));
+        assert!(auto_completion_trigger_char('é'));
+        assert!(!auto_completion_trigger_char(' '));
+        assert!(!auto_completion_trigger_char('('));
+        assert!(!auto_completion_trigger_char('\n'));
+    }
+
+    #[test]
+    fn completion_response_staleness_checks_path_version_and_position() {
+        let pos = Position::new(1, 2);
+        assert!(!completion_response_is_stale(true, 3, 3, pos, pos));
+        assert!(completion_response_is_stale(false, 3, 3, pos, pos));
+        assert!(completion_response_is_stale(true, 2, 3, pos, pos));
+        assert!(completion_response_is_stale(
+            true,
+            3,
+            3,
+            Position::new(1, 2),
+            Position::new(1, 3),
+        ));
+        assert!(completion_response_is_stale(
+            true,
+            3,
+            3,
+            Position::new(0, 2),
+            Position::new(1, 2),
+        ));
+    }
+
+    #[test]
+    fn raw_col_in_span_maps_columns_and_tab_halves() {
+        assert_eq!(raw_col_in_span("abcdef", 0, 6, 0), Some(0));
+        assert_eq!(raw_col_in_span("abcdef", 0, 6, 5), Some(5));
+        assert_eq!(raw_col_in_span("abcdef", 0, 6, 6), None);
+        assert_eq!(raw_col_in_span("abcdef", 2, 4, 0), Some(2));
+        assert_eq!(raw_col_in_span("abcdef", 2, 4, 1), Some(3));
+        assert_eq!(raw_col_in_span("abcdef", 2, 4, 2), None);
+        assert_eq!(raw_col_in_span("abcdef", 2, 2, 0), None);
+        assert_eq!(raw_col_in_span("", 0, 0, 0), None);
+
+        let line = "\tx";
+        // The tab spans display columns 0..4 and snaps to the next column
+        // when clicked in its right half.
+        assert_eq!(raw_col_in_span(line, 0, 2, 0), Some(0));
+        assert_eq!(raw_col_in_span(line, 0, 2, 1), Some(0));
+        assert_eq!(raw_col_in_span(line, 0, 2, 2), Some(1));
+        assert_eq!(raw_col_in_span(line, 0, 2, 3), Some(1));
+        assert_eq!(raw_col_in_span(line, 0, 2, 4), Some(1));
+        assert_eq!(raw_col_in_span(line, 0, 2, 5), None);
+    }
+
+    fn test_hover_box() -> HoverHitbox {
+        HoverHitbox {
+            vp_x: 0.0,
+            vp_y: 0.0,
+            vp_w: 400.0,
+            vp_h: 200.0,
+            gutter_w: 50.0,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+            char_w: 10.0,
+            minimap: false,
+        }
+    }
+
+    #[test]
+    fn hover_hit_test_rejects_gutter_bounds_and_reserved_edges() {
+        let doc = TextDocument::from_text(None, "abcdefghijklmnopqrstuvwxyz0123456789\nsecond\n\nxyz");
+        let hb = test_hover_box();
+        let left = hb.gutter_w + TEXT_PAD;
+
+        // Gutter and text padding are outside the text area.
+        assert_eq!(hb.hit_test(&doc, None, left - 0.1, 5.0), None);
+        assert_eq!(hb.hit_test(&doc, None, left + 0.1, 5.0), Some(Position::new(0, 0)));
+        // Past the last character of the line.
+        assert_eq!(hb.hit_test(&doc, None, left + 3.0 * 10.0 + 1.0, 5.0), Some(Position::new(0, 3)));
+        assert_eq!(hb.hit_test(&doc, None, left + 36.0 * 10.0 + 1.0, 5.0), None);
+        // Empty line has no hover target.
+        assert_eq!(hb.hit_test(&doc, None, left + 1.0, 2.0 * LINE_H + 5.0), None);
+        // Out-of-document rows and viewport bounds.
+        assert_eq!(hb.hit_test(&doc, None, left + 1.0, 4.0 * LINE_H + 5.0), None);
+        assert_eq!(hb.hit_test(&doc, None, left + 1.0, 200.0), None);
+        assert_eq!(hb.hit_test(&doc, None, left + 1.0, -1.0), None);
+        assert_eq!(hb.hit_test(&doc, None, -1.0, 5.0), None);
+        assert_eq!(hb.hit_test(&doc, None, 400.0, 5.0), None);
+
+        // Scrollbar strip is excluded even without a minimap.
+        let scrollbar_left = 400.0 - SCROLLBAR_W;
+        assert_eq!(hb.hit_test(&doc, None, scrollbar_left, 5.0), None);
+        assert_eq!(
+            hb.hit_test(&doc, None, scrollbar_left - 0.1, 5.0),
+            Some(Position::new(0, 32))
+        );
+
+        // With a minimap both strips are excluded.
+        let mut with_minimap = hb;
+        with_minimap.minimap = true;
+        let right_edge = 400.0 - SCROLLBAR_W - MINIMAP_W;
+        assert_eq!(with_minimap.hit_test(&doc, None, right_edge, 5.0), None);
+        assert_eq!(
+            with_minimap.hit_test(&doc, None, right_edge - 0.1, 5.0),
+            Some(Position::new(0, 25))
+        );
+    }
+
+    #[test]
+    fn hover_hit_test_handles_scroll_tabs_wrap_and_invalid_geometry() {
+        let doc = TextDocument::from_text(None, "abcdefghij\n\tx\nabcdefghij");
+        let mut hb = test_hover_box();
+        let left = hb.gutter_w + TEXT_PAD;
+
+        hb.scroll_x = 20.0;
+        assert_eq!(hb.hit_test(&doc, None, left + 0.5, 5.0), Some(Position::new(0, 2)));
+        hb.scroll_x = 0.0;
+        hb.scroll_y = LINE_H;
+        assert_eq!(hb.hit_test(&doc, None, left + 0.5, 5.0), Some(Position::new(1, 0)));
+        // Right half of the tab selects the column after it.
+        assert_eq!(
+            hb.hit_test(&doc, None, left + 2.0 * 10.0 + 0.5, 5.0),
+            Some(Position::new(1, 1))
+        );
+        hb.scroll_y = 0.0;
+
+        // Wrapped layout maps rows to the right span of the logical line.
+        let wrap = WrapLayout::build(
+            &doc,
+            5,
+            &[],
+            &std::collections::HashSet::new(),
+        );
+        assert!(!wrap.rows_for_line(0).is_empty());
+        assert_eq!(
+            hb.hit_test(&doc, Some(&wrap), left + 0.5, 5.0),
+            Some(Position::new(0, 0))
+        );
+        assert_eq!(
+            hb.hit_test(&doc, Some(&wrap), left + 4.0 * 10.0 + 0.5, 5.0),
+            Some(Position::new(0, 4))
+        );
+        assert_eq!(
+            hb.hit_test(&doc, Some(&wrap), left + 5.0 * 10.0 + 0.5, 5.0),
+            None
+        );
+        assert_eq!(
+            hb.hit_test(&doc, Some(&wrap), left + 0.5, LINE_H + 5.0),
+            Some(Position::new(0, 5))
+        );
+        let beyond_wrap = wrap.row_count() as f32 * LINE_H + 5.0;
+        assert_eq!(hb.hit_test(&doc, Some(&wrap), left + 0.5, beyond_wrap), None);
+
+        // Invalid geometry never produces a hover position.
+        let mut invalid = hb;
+        invalid.char_w = 0.0;
+        assert_eq!(invalid.hit_test(&doc, None, left, 5.0), None);
+        invalid = hb;
+        invalid.scroll_x = -1.0;
+        assert_eq!(invalid.hit_test(&doc, None, left, 5.0), None);
+        assert_eq!(hb.hit_test(&doc, None, f32::NAN, 5.0), None);
+
+        // Viewport offsets are subtracted before hit testing.
+        let mut offset = hb;
+        offset.vp_x = 10.0;
+        offset.vp_y = 5.0;
+        assert_eq!(offset.hit_test(&doc, None, 10.0 + left + 0.5, 5.0 + 5.0), Some(Position::new(0, 0)));
+        assert_eq!(offset.hit_test(&doc, None, 10.0 + left + 0.5, 4.0), None);
+    }
+
+    #[test]
+    fn lsp_thread_demand_queue_dedups_and_clears() {
+        let key = 1001usize;
+        clear_lsp_thread_state(key);
+        queue_lsp_demand(key, Language::Plain);
+        assert!(take_lsp_demands(key).is_empty());
+
+        queue_lsp_demand(key, Language::Python);
+        queue_lsp_demand(key, Language::Python);
+        queue_lsp_demand(key, Language::Rust);
+        let mut wanted = take_lsp_demands(key);
+        wanted.sort_by_key(|lang| lang.name());
+        assert_eq!(wanted, vec![Language::Python, Language::Rust]);
+        assert!(take_lsp_demands(key).is_empty());
+
+        queue_lsp_demand(key, Language::Python);
+        queue_lsp_demand(key, Language::Go);
+        clear_lsp_thread_state_for_lang(key, Language::Python);
+        assert_eq!(take_lsp_demands(key), vec![Language::Go]);
+
+        queue_lsp_demand(key, Language::Python);
+        clear_lsp_thread_state(key);
+        assert!(take_lsp_demands(key).is_empty());
+    }
+
+    #[test]
+    fn lsp_pending_format_queue_dedups_and_scopes_by_language() {
+        let key = 1002usize;
+        clear_lsp_thread_state(key);
+        let a = PathBuf::from("/tmp/a.rs");
+        let b = PathBuf::from("/tmp/b.rs");
+        let c = PathBuf::from("/tmp/c.py");
+        queue_pending_format(key, Language::Rust, a.clone(), true);
+        queue_pending_format(key, Language::Rust, b.clone(), false);
+        queue_pending_format(key, Language::Python, c.clone(), true);
+        queue_pending_format(key, Language::Rust, a.clone(), true);
+
+        let rust = take_pending_formats(key, Language::Rust);
+        assert_eq!(rust.len(), 2);
+        assert!(rust
+            .iter()
+            .any(|entry| entry.lang == Language::Rust && entry.path == a && entry.save_after));
+        assert!(rust
+            .iter()
+            .any(|entry| entry.lang == Language::Rust && entry.path == b && !entry.save_after));
+        assert!(take_pending_formats(key, Language::Rust).is_empty());
+
+        let python = take_pending_formats(key, Language::Python);
+        assert_eq!(python.len(), 1);
+        assert_eq!(python[0].path, c);
+        assert!(take_pending_formats(key, Language::Python).is_empty());
+
+        queue_pending_format(key, Language::Rust, a.clone(), true);
+        queue_pending_format(key, Language::Python, c.clone(), true);
+        clear_lsp_thread_state_for_lang(key, Language::Python);
+        assert!(take_pending_formats(key, Language::Python).is_empty());
+        let remaining = take_pending_formats(key, Language::Rust);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].path, a);
+
+        queue_pending_format(key, Language::Rust, b, false);
+        clear_lsp_thread_state(key);
+        assert!(take_pending_formats(key, Language::Rust).is_empty());
+    }
 }
