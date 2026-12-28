@@ -2170,6 +2170,149 @@ const MAX_TAGS: usize = 4096;
 /// bucode supports a single workspace folder, so more items are malformed or
 /// hostile and must not amplify into an unbounded response vector.
 const MAX_CONFIGURATION_ITEMS: usize = 64;
+/// Upper bounds for untrusted language-server transports. `lsp-server`'s
+/// reader allocates whatever `Content-Length` advertises and reads headers
+/// without a line cap, so we frame messages through these bounded helpers.
+const MAX_LSP_HEADER_LINE: usize = 8 * 1024;
+const MAX_LSP_HEADER_BYTES: usize = 64 * 1024;
+const MAX_LSP_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_STDERR_LOG_LINE: usize = 4096;
+const MAX_STDERR_LOG_LINES: usize = 4000;
+const MAX_STDERR_LOG_BYTES: usize = 512 * 1024;
+
+struct BoundedLine {
+    total: usize,
+    truncated: bool,
+    terminated: bool,
+}
+
+/// Read one `\n`-terminated line, storing at most `max_store` bytes in
+/// `buf` while draining the rest so an untrusted writer cannot stall on a
+/// full pipe or allocate an unbounded line.
+fn read_line_bounded(
+    reader: &mut impl BufRead,
+    buf: &mut Vec<u8>,
+    max_store: usize,
+) -> std::io::Result<Option<BoundedLine>> {
+    buf.clear();
+    let mut total = 0usize;
+    let mut truncated = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if total == 0 {
+                return Ok(None);
+            }
+            return Ok(Some(BoundedLine {
+                total,
+                truncated,
+                terminated: false,
+            }));
+        }
+        let (chunk, ended, consume) = match memchr::memchr(b'\n', available) {
+            Some(pos) => (&available[..=pos], true, pos + 1),
+            None => (available, false, available.len()),
+        };
+        if buf.len() < max_store {
+            let room = max_store - buf.len();
+            let take = chunk.len().min(room);
+            buf.extend_from_slice(&chunk[..take]);
+            if take < chunk.len() {
+                truncated = true;
+            }
+        } else {
+            truncated = true;
+        }
+        total += consume;
+        reader.consume(consume);
+        if ended {
+            return Ok(Some(BoundedLine {
+                total,
+                truncated,
+                terminated: true,
+            }));
+        }
+    }
+}
+
+/// Read one `Content-Length` framed LSP message with bounded header and
+/// payload sizes, then deserialize through `lsp_server::Message`'s serde
+/// representation.
+fn read_message_bounded(reader: &mut impl BufRead) -> std::io::Result<Option<Message>> {
+    let mut header = Vec::new();
+    let mut header_bytes = 0usize;
+    let mut content_length = None;
+    loop {
+        let Some(line) = read_line_bounded(reader, &mut header, MAX_LSP_HEADER_LINE)? else {
+            if header_bytes == 0 {
+                return Ok(None);
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated LSP header",
+            ));
+        };
+        if line.truncated || line.total > MAX_LSP_HEADER_LINE {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "LSP header line exceeds limit",
+            ));
+        }
+        if !line.terminated || !header.ends_with(b"\r\n") {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "malformed LSP header line",
+            ));
+        }
+        header_bytes = header_bytes.saturating_add(line.total);
+        if header_bytes > MAX_LSP_HEADER_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "LSP headers exceed limit",
+            ));
+        }
+        let content = &header[..header.len() - 2];
+        if content.is_empty() {
+            break;
+        }
+        let Some((name, value)) = std::str::from_utf8(content)
+            .ok()
+            .and_then(|text| text.split_once(": "))
+        else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "malformed LSP header",
+            ));
+        };
+        if name.eq_ignore_ascii_case("Content-Length") {
+            let size = value.parse::<usize>().map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid Content-Length")
+            })?;
+            if size > MAX_LSP_MESSAGE_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("LSP message length {size} exceeds limit"),
+                ));
+            }
+            content_length = Some(size);
+        }
+    }
+    let Some(size) = content_length else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "missing Content-Length",
+        ));
+    };
+    let mut payload = vec![0u8; size];
+    reader.read_exact(&mut payload)?;
+    let msg = serde_json::from_slice::<Message>(&payload).map_err(|error| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("malformed LSP payload: {error}"),
+        )
+    })?;
+    Ok(Some(msg))
+}
 
 struct Shared {
     tx: Mutex<Option<Sender<Message>>>,
@@ -2358,14 +2501,39 @@ impl LspClient {
             if let Err(error) = thread::Builder::new()
                 .name("bucode-lsp-stderr".into())
                 .spawn(move || {
-                    let reader = BufReader::new(stderr);
-                    for line in reader.lines().map_while(Result::ok).take(4000) {
-                        if line.trim().is_empty() {
+                    let mut reader = BufReader::new(stderr);
+                    let mut line = Vec::new();
+                    let mut forwarded_lines = 0usize;
+                    let mut forwarded_bytes = 0usize;
+                    // Keep draining to EOF even after the forwarding caps are
+                    // hit; stopping early would leave a full pipe and block the
+                    // language server.
+                    while let Ok(Some(read)) =
+                        read_line_bounded(&mut reader, &mut line, MAX_STDERR_LOG_LINE)
+                    {
+                        if forwarded_lines >= MAX_STDERR_LOG_LINES
+                            || forwarded_bytes >= MAX_STDERR_LOG_BYTES
+                        {
                             continue;
                         }
+                        let mut end = line.len();
+                        if read.terminated && end > 0 && line[end - 1] == b'\n' {
+                            end -= 1;
+                            if end > 0 && line[end - 1] == b'\r' {
+                                end -= 1;
+                            }
+                        }
+                        let text = String::from_utf8_lossy(&line[..end]);
+                        let text = text.trim();
+                        if text.is_empty() {
+                            continue;
+                        }
+                        forwarded_lines += 1;
+                        forwarded_bytes = forwarded_bytes.saturating_add(text.len());
+                        let suffix = if read.truncated { "…" } else { "" };
                         callback(LspEvent::Log {
                             level: 3,
-                            message: format!("[{label}] {line}"),
+                            message: format!("[{label}] {text}{suffix}"),
                         });
                     }
                 })
@@ -2386,7 +2554,7 @@ impl LspClient {
                 .spawn(move || {
                     let mut reader = BufReader::new(stdout);
                     loop {
-                        match Message::read(&mut reader) {
+                        match read_message_bounded(&mut reader) {
                             Ok(Some(msg)) => {
                                 let Some(shared) = weak.upgrade() else {
                                     return;
@@ -3629,6 +3797,38 @@ mod tests {
         assert_eq!(syms[2].name, "Foo");
         assert_eq!(syms[2].path, PathBuf::from("/tmp/other.rs"));
         assert_eq!(syms[2].detail, "struct");
+    }
+
+    #[test]
+    fn bounded_frame_reader_roundtrips_and_rejects_oversized_frames() {
+        let msg = Message::Notification(Notification::new("test/note".into(), json!({"ok": true})));
+        let mut bytes = Vec::new();
+        msg.write(&mut bytes).unwrap();
+        let mut cursor = std::io::Cursor::new(bytes);
+        let parsed = read_message_bounded(&mut cursor).unwrap().unwrap();
+        assert!(matches!(parsed, Message::Notification(n) if n.method == "test/note"));
+
+        let huge = b"Content-Length: 999999999\r\n\r\n";
+        let mut reader = std::io::Cursor::new(huge.to_vec());
+        assert!(read_message_bounded(&mut reader).is_err());
+
+        let long_header = format!("X-Huge: {}\r\nContent-Length: 2\r\n\r\n{{}}", "x".repeat(20_000));
+        let mut reader = std::io::Cursor::new(long_header.into_bytes());
+        assert!(read_message_bounded(&mut reader).is_err());
+
+        let mut empty = std::io::Cursor::new(Vec::new());
+        assert!(read_message_bounded(&mut empty).unwrap().is_none());
+    }
+
+    #[test]
+    fn bounded_line_reader_drains_without_unbounded_storage() {
+        let data = vec![b'a'; 100_000];
+        let mut cursor = std::io::Cursor::new(data);
+        let mut line = Vec::new();
+        let read = read_line_bounded(&mut cursor, &mut line, 16).unwrap().unwrap();
+        assert!(read.truncated);
+        assert_eq!(read.total, 100_000);
+        assert_eq!(line.len(), 16);
     }
 
     #[test]
