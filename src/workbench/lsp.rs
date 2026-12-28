@@ -450,6 +450,21 @@ impl Workbench {
         }
     }
 
+    pub(super) fn lsp_can_format(&self, lang: Language) -> bool {
+        self.lsp_clients
+            .get(&lang)
+            .is_some_and(|client| client.capabilities().formatting)
+    }
+
+    pub(super) fn flush_pending_completion(&mut self, cx: &mut Context<Self>) {
+        if !self.auto_completion_pending && !self.completion_refresh_pending {
+            return;
+        }
+        self.auto_completion_pending = false;
+        self.completion_refresh_pending = false;
+        self.lsp_trigger_completion(cx);
+    }
+
     pub(super) fn lsp_shutdown_all(&mut self) {
         for (_, client) in self.lsp_clients.drain() {
             client.shutdown();
@@ -817,6 +832,7 @@ impl Workbench {
         let Some((idx, path, lang, pos)) = self.active_doc_lsp_target() else {
             return;
         };
+        let version = self.docs[idx].doc.version;
         let line_text = self.docs[idx].doc.line(pos.line).into_owned();
         let character = utf16_col(&line_text, pos.col);
         let sent_lsp = if let Some(client) = self.lsp_clients.get(&lang).cloned() {
@@ -826,7 +842,11 @@ impl Workbench {
                     "textDocument": { "uri": uri_from_path(&path) },
                     "position": { "line": pos.line, "character": character },
                 }),
-                LspRequestTag::Definition { path: path.clone(), pos },
+                LspRequestTag::Definition {
+                    path: path.clone(),
+                    pos,
+                    version,
+                },
             );
             true
         } else {
@@ -839,6 +859,7 @@ impl Workbench {
             ExtLanguagePending::Definition {
                 path: path.clone(),
                 pos,
+                version,
             },
         );
         if !sent_lsp && !sent_ext {
@@ -851,6 +872,7 @@ impl Workbench {
         let Some((idx, path, lang, pos)) = self.active_doc_lsp_target() else {
             return;
         };
+        let version = self.docs[idx].doc.version;
         let line_text = self.docs[idx].doc.line(pos.line).into_owned();
         let character = utf16_col(&line_text, pos.col);
         self.completion = None;
@@ -861,7 +883,12 @@ impl Workbench {
                     "textDocument": { "uri": uri_from_path(&path) },
                     "position": { "line": pos.line, "character": character },
                 }),
-                LspRequestTag::Completion { path: path.clone(), pos },
+                LspRequestTag::Completion {
+                    path: path.clone(),
+                    pos,
+                    version,
+                    auto: false,
+                },
             );
             true
         } else {
@@ -874,6 +901,8 @@ impl Workbench {
             ExtLanguagePending::Completion {
                 path: path.clone(),
                 pos,
+                version,
+                auto: false,
             },
         );
         if !sent_lsp && !sent_ext {
@@ -886,6 +915,7 @@ impl Workbench {
         let Some((idx, path, lang, pos)) = self.active_doc_lsp_target() else {
             return;
         };
+        let version = self.docs[idx].doc.version;
         let line_text = self.docs[idx].doc.line(pos.line).into_owned();
         let character = utf16_col(&line_text, pos.col);
         let sent_lsp = if let Some(client) = self.lsp_clients.get(&lang).cloned() {
@@ -895,7 +925,11 @@ impl Workbench {
                     "textDocument": { "uri": uri_from_path(&path) },
                     "position": { "line": pos.line, "character": character },
                 }),
-                LspRequestTag::Hover { path: path.clone(), pos },
+                LspRequestTag::Hover {
+                    path: path.clone(),
+                    pos,
+                    version,
+                },
             );
             true
         } else {
@@ -908,6 +942,7 @@ impl Workbench {
             ExtLanguagePending::Hover {
                 path: path.clone(),
                 pos,
+                version,
             },
         );
         if !sent_lsp && !sent_ext {
@@ -931,6 +966,7 @@ impl Workbench {
         let Some((idx, path, lang, pos)) = self.active_doc_lsp_target() else {
             return;
         };
+        let version = self.docs[idx].doc.version;
         let line_text = self.docs[idx].doc.line(pos.line).into_owned();
         let character = utf16_col(&line_text, pos.col);
         let trigger_text = trigger_character.map(|c| c.to_string());
@@ -949,6 +985,7 @@ impl Workbench {
                 LspRequestTag::SignatureHelp {
                     path: path.clone(),
                     pos,
+                    version,
                 },
             );
             return;
@@ -965,6 +1002,7 @@ impl Workbench {
             ExtLanguagePending::SignatureHelp {
                 path: path.clone(),
                 pos,
+                version,
             },
         );
         if !sent_ext {
@@ -1071,6 +1109,7 @@ impl Workbench {
     }
 
     pub(super) fn lsp_request_formatting_for(&mut self, idx: usize, path: PathBuf, save_after: bool) {
+        let version = self.docs.get(idx).map(|o| o.doc.version).unwrap_or(0);
         let sent_lsp = if let Some(open) = self.docs.get(idx) {
             if let Some(client) = self.lsp_clients.get(&open.doc.language).cloned() {
                 client.request(
@@ -1082,6 +1121,7 @@ impl Workbench {
                     LspRequestTag::Formatting {
                         path: path.clone(),
                         save_after,
+                        version,
                     },
                 );
                 true
@@ -1098,6 +1138,7 @@ impl Workbench {
             ExtLanguagePending::Formatting {
                 path: path.clone(),
                 save_after,
+                version,
             },
         );
         if !sent_lsp && !sent_ext && save_after {
@@ -1109,14 +1150,18 @@ impl Workbench {
 
     pub(super) fn lsp_request_symbols(&mut self, cx: &mut Context<Self>) {
         self.ensure_lsp_services(cx);
-        let Some((_, path, lang, _)) = self.active_doc_lsp_target() else {
+        let Some((idx, path, lang, _)) = self.active_doc_lsp_target() else {
             return;
         };
+        let version = self.docs[idx].doc.version;
         let sent_lsp = if let Some(client) = self.lsp_clients.get(&lang).cloned() {
             client.request(
                 "textDocument/documentSymbol",
                 json!({ "textDocument": { "uri": uri_from_path(&path) } }),
-                LspRequestTag::DocumentSymbol { path: path.clone() },
+                LspRequestTag::DocumentSymbol {
+                    path: path.clone(),
+                    version,
+                },
             );
             true
         } else {
@@ -1126,7 +1171,10 @@ impl Workbench {
             "documentSymbol",
             &path,
             None,
-            ExtLanguagePending::DocumentSymbol { path: path.clone() },
+            ExtLanguagePending::DocumentSymbol {
+                path: path.clone(),
+                version,
+            },
         );
         if !sent_lsp && !sent_ext {
             self.status_message = Some(format!("No language server for {}", lang.name()));
@@ -1140,8 +1188,11 @@ impl Workbench {
             .map(|o| o.doc.language)
             .unwrap_or(Language::Plain);
         let query = String::new();
+        self.workspace_symbol_generation = self.workspace_symbol_generation.wrapping_add(1);
+        let generation = self.workspace_symbol_generation;
         let tag = LspRequestTag::WorkspaceSymbol {
             query: query.clone(),
+            generation,
         };
         let mut sent = false;
         let clients: Vec<LspClient> = self.lsp_clients.values().cloned().collect();
@@ -1176,6 +1227,7 @@ impl Workbench {
         let Some((idx, path, lang, _)) = self.active_doc_lsp_target() else {
             return;
         };
+        let version = self.docs[idx].doc.version;
         let sent_lsp = if let Some(client) = self.lsp_clients.get(&lang).cloned() {
             client.request(
                 "textDocument/formatting",
@@ -1186,6 +1238,7 @@ impl Workbench {
                 LspRequestTag::Formatting {
                     path: path.clone(),
                     save_after: false,
+                    version,
                 },
             );
             true
@@ -1199,9 +1252,9 @@ impl Workbench {
             ExtLanguagePending::Formatting {
                 path: path.clone(),
                 save_after: false,
+                version,
             },
         );
-        let _ = idx;
         if !sent_lsp && !sent_ext {
             self.status_message = Some(format!("No language server for {}", lang.name()));
         }
@@ -1216,6 +1269,7 @@ impl Workbench {
             self.status_message = Some("No selection to format".into());
             return;
         };
+        let version = self.docs[idx].doc.version;
         let start_line = self.docs[idx].doc.line(start.line).into_owned();
         let end_line = self.docs[idx].doc.line(end.line).into_owned();
         let start_char = utf16_col(&start_line, start.col);
@@ -1231,7 +1285,10 @@ impl Workbench {
                     },
                     "options": { "tabSize": 4, "insertSpaces": true },
                 }),
-                LspRequestTag::RangeFormatting { path: path.clone() },
+                LspRequestTag::RangeFormatting {
+                    path: path.clone(),
+                    version,
+                },
             );
             true
         } else {
@@ -1242,7 +1299,10 @@ impl Workbench {
             &path,
             None,
             Some((start, end)),
-            ExtLanguagePending::FormattingRange { path: path.clone() },
+            ExtLanguagePending::FormattingRange {
+                path: path.clone(),
+                version,
+            },
         );
         if !sent_lsp && !sent_ext {
             self.status_message = Some(format!("No language server for {}", lang.name()));
@@ -1456,6 +1516,17 @@ impl Workbench {
             self.status_message = Some("Rename cancelled".into());
             return;
         }
+        let version = self
+            .docs
+            .iter()
+            .find(|o| {
+                o.doc
+                    .path
+                    .as_ref()
+                    .is_some_and(|p| Self::diag_key(p) == Self::diag_key(&path))
+            })
+            .map(|o| o.doc.version)
+            .unwrap_or(0);
         if let Some(client) = self.lsp_clients.get(&lang).cloned() {
             client.request(
                 "textDocument/rename",
@@ -1468,6 +1539,7 @@ impl Workbench {
                     path,
                     pos,
                     new_name: new_name.to_string(),
+                    version,
                 },
             );
             return;
@@ -1484,6 +1556,7 @@ impl Workbench {
                 path: path.clone(),
                 pos,
                 new_name: new_name.to_string(),
+                version,
             },
         ) {
             self.status_message = Some(format!("No language server for {}", lang.name()));
@@ -1501,6 +1574,7 @@ impl Workbench {
         let Some(open) = self.active_doc() else {
             return;
         };
+        let version = open.doc.version;
         let lsp_pos = Self::resolved_lsp_position(open, pos);
         let sent_lsp = if let Some(client) = self.lsp_clients.get(&lang).cloned() {
             client.request(
@@ -1513,6 +1587,7 @@ impl Workbench {
                 LspRequestTag::References {
                     path: path.clone(),
                     pos: lsp_pos,
+                    version,
                 },
             );
             true
@@ -1526,6 +1601,7 @@ impl Workbench {
             ExtLanguagePending::References {
                 path: path.clone(),
                 pos,
+                version,
             },
         );
         if !sent_lsp && !sent_ext {
@@ -1544,6 +1620,7 @@ impl Workbench {
         let Some(open) = self.active_doc() else {
             return;
         };
+        let version = open.doc.version;
         let (start, end) = open.doc.selected_range().unwrap_or((cursor, cursor));
         let start_lsp = Self::resolved_lsp_position(open, start);
         let end_lsp = Self::resolved_lsp_position(open, end);
@@ -1569,6 +1646,7 @@ impl Workbench {
                 LspRequestTag::CodeAction {
                     path,
                     pos: start_lsp,
+                    version,
                 },
             );
             return;
@@ -1587,6 +1665,7 @@ impl Workbench {
             LspRequestTag::CodeAction {
                 path: path.clone(),
                 pos: start_lsp,
+                version,
             },
         ) {
             self.status_message = Some(format!("No language server for {}", lang.name()));
@@ -1746,6 +1825,7 @@ impl Workbench {
         let mut seen = std::collections::HashSet::new();
         merged.retain(|item| seen.insert((item.label.clone(), item.insert_text.clone())));
         let filtered: Vec<usize> = (0..merged.len()).collect();
+        let version = self.active_doc().map(|o| o.doc.version).unwrap_or(0);
         self.completion = Some(CompletionState {
             items: merged,
             filtered,
@@ -1754,11 +1834,20 @@ impl Workbench {
             prefix_start: Position::new(pos.line, col),
             pos,
             path,
+            auto: false,
+            version,
+            is_incomplete: false,
         });
     }
 
     fn show_hover_text(&mut self, path: PathBuf, pos: Position, text: String) {
-        self.hover = Some(HoverState { text, pos, path });
+        let version = self.active_doc().map(|o| o.doc.version).unwrap_or(0);
+        self.hover = Some(HoverState {
+            text,
+            pos,
+            path,
+            version,
+        });
     }
 
     fn apply_definition_locations(&mut self, locations: Vec<LspLocation>) {
@@ -1832,7 +1921,7 @@ impl Workbench {
     ) {
         use super::ExtLanguagePending;
         match pending {
-            ExtLanguagePending::Completion { path, pos } => {
+            ExtLanguagePending::Completion { path, pos, .. } => {
                 if result.is_null() {
                     if self.completion.is_none() {
                         self.status_message = Some("No suggestions".into());
@@ -1842,7 +1931,7 @@ impl Workbench {
                 let items = parse_completion(&result);
                 self.show_completion_items(items, path, pos);
             }
-            ExtLanguagePending::Hover { path, pos } => {
+            ExtLanguagePending::Hover { path, pos, .. } => {
                 let text = parse_hover(&result).or_else(|| {
                     result
                         .as_str()
@@ -1858,15 +1947,15 @@ impl Workbench {
                     }
                 }
             }
-            ExtLanguagePending::Definition { path: _, pos: _ } => {
+            ExtLanguagePending::Definition { .. } => {
                 let locations = parse_locations(&result);
                 self.apply_definition_locations(locations);
             }
-            ExtLanguagePending::References { path, pos: _ } => {
+            ExtLanguagePending::References { path, .. } => {
                 let locations = parse_locations(&result);
                 self.show_reference_locations(&path, locations);
             }
-            ExtLanguagePending::DocumentSymbol { path } => {
+            ExtLanguagePending::DocumentSymbol { path, .. } => {
                 let uri = uri_from_path(&path);
                 let symbols = parse_symbols(&result, Some(&uri));
                 if symbols.is_empty() {
@@ -1876,11 +1965,11 @@ impl Workbench {
                 self.symbols = symbols;
                 self.open_palette(super::PaletteMode::Symbols);
             }
-            ExtLanguagePending::Formatting { path, save_after } => {
+            ExtLanguagePending::Formatting { path, save_after, .. } => {
                 let edits = parse_text_edits(&result);
                 self.finish_formatting(&path, edits, save_after);
             }
-            ExtLanguagePending::FormattingRange { path } => {
+            ExtLanguagePending::FormattingRange { path, .. } => {
                 let edits = parse_text_edits(&result);
                 if !edits.is_empty() {
                     self.apply_formatting_edits(&path, &edits, "Formatted selection");
@@ -1930,7 +2019,7 @@ impl Workbench {
                 let tokens = parse_semantic_tokens(&result, &self.docs[idx].doc);
                 self.docs[idx].semantic_tokens = Some((version, tokens));
             }
-            ExtLanguagePending::SignatureHelp { path, pos } => {
+            ExtLanguagePending::SignatureHelp { path, pos, .. } => {
                 if result.is_null() {
                     if self.signature_help.as_ref().is_some_and(|s| {
                         Self::diag_key(&s.path) == Self::diag_key(&path) && s.pos == pos
@@ -2009,7 +2098,7 @@ impl Workbench {
 
     pub(super) fn on_lsp_response(&mut self, tag: LspRequestTag, result: Result<serde_json::Value, String>) {
         match tag {
-            LspRequestTag::Completion { path, pos } => {
+            LspRequestTag::Completion { path, pos, .. } => {
                 let Ok(value) = result else {
                     self.status_message = Some("Completion request failed".into());
                     return;
@@ -2059,6 +2148,7 @@ impl Workbench {
                     col -= 1;
                 }
                 let filtered: Vec<usize> = (0..items.len()).collect();
+                let version = self.docs[idx].doc.version;
                 self.completion = Some(CompletionState {
                     items,
                     filtered,
@@ -2067,19 +2157,33 @@ impl Workbench {
                     prefix_start: Position::new(pos.line, col),
                     pos,
                     path,
+                    auto: false,
+                    version,
+                    is_incomplete: false,
                 });
             }
-            LspRequestTag::Hover { path, pos } => {
+            LspRequestTag::Hover {
+                path,
+                pos,
+                version,
+            } => {
                 let Ok(value) = result else {
                     self.status_message = Some("Hover request failed".into());
                     return;
                 };
                 match parse_hover(&value) {
-                    Some(text) => self.hover = Some(HoverState { text, pos, path }),
+                    Some(text) => {
+                        self.hover = Some(HoverState {
+                            text,
+                            pos,
+                            path,
+                            version,
+                        })
+                    }
                     None => self.status_message = Some("No hover information".into()),
                 }
             }
-            LspRequestTag::SignatureHelp { path, pos } => {
+            LspRequestTag::SignatureHelp { path, pos, .. } => {
                 let Ok(value) = result else {
                     self.status_message = Some("Signature help request failed".into());
                     if self.signature_help.as_ref().is_some_and(|s| {
@@ -2100,7 +2204,7 @@ impl Workbench {
                     self.signature_help = None;
                 }
             }
-            LspRequestTag::Definition { path: _, pos: _ } => {
+            LspRequestTag::Definition { .. } => {
                 let Ok(value) = result else {
                     self.status_message = Some("Definition request failed".into());
                     return;
@@ -2131,7 +2235,9 @@ impl Workbench {
                     ));
                 }
             }
-            LspRequestTag::Formatting { path, save_after } => {
+            LspRequestTag::Formatting {
+                path, save_after, ..
+            } => {
                 let edits = match &result {
                     Ok(value) => parse_text_edits(value),
                     Err(e) => {
@@ -2158,7 +2264,7 @@ impl Workbench {
                     }
                 }
             }
-            LspRequestTag::RangeFormatting { path } => {
+            LspRequestTag::RangeFormatting { path, .. } => {
                 let edits = match &result {
                     Ok(value) => parse_text_edits(value),
                     Err(e) => {
@@ -2170,7 +2276,7 @@ impl Workbench {
                     self.apply_formatting_edits(&path, &edits, "Formatted selection");
                 }
             }
-            LspRequestTag::DocumentSymbol { path } => {
+            LspRequestTag::DocumentSymbol { path, .. } => {
                 let Ok(value) = result else {
                     self.status_message = Some("Document symbols request failed".into());
                     return;
@@ -2414,7 +2520,7 @@ impl Workbench {
                     }
                 }
             }
-            LspRequestTag::WorkspaceSymbol { query: _ } => {
+            LspRequestTag::WorkspaceSymbol { .. } => {
                 let Ok(value) = result else {
                     self.status_message = Some("Workspace symbols request failed".into());
                     return;
