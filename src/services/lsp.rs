@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use lsp_server::{Message, Notification, Request, RequestId, Response};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -125,116 +126,423 @@ fn capability_key_enabled(caps: &serde_json::Map<String, Value>, key: &str) -> b
     }
 }
 
-fn provider_capability(caps: &serde_json::Map<String, Value>, key: &str) -> ProviderCapability {
-    if !capability_key_enabled(caps, key) {
-        return ProviderCapability {
-            enabled: false,
-            ..ProviderCapability::default()
-        };
-    }
-    let Some(Value::Object(obj)) = caps.get(key) else {
-        return ProviderCapability::default();
-    };
-    let mut trigger_characters = Vec::new();
-    if let Some(list) = obj.get("triggerCharacters").and_then(Value::as_array) {
-        for item in list {
-            if let Some(text) = item.as_str() {
-                if !text.is_empty() {
-                    trigger_characters.push(text.to_string());
-                }
-            }
-        }
-    }
-    if let Some(first) = obj.get("firstTriggerCharacter").and_then(Value::as_str) {
-        if !first.is_empty() && !trigger_characters.iter().any(|c| c == first) {
-            trigger_characters.push(first.to_string());
-        }
-    }
-    if let Some(list) = obj.get("moreTriggerCharacter").and_then(Value::as_array) {
-        for item in list {
-            if let Some(text) = item.as_str() {
-                if !text.is_empty() && !trigger_characters.iter().any(|c| c == text) {
-                    trigger_characters.push(text.to_string());
-                }
-            }
-        }
-    }
-    let resolve = obj
-        .get("resolveProvider")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+fn disabled_provider() -> ProviderCapability {
     ProviderCapability {
-        enabled: true,
-        trigger_characters,
-        resolve,
+        enabled: false,
+        ..ProviderCapability::default()
     }
 }
 
-fn sync_kind_from_value(value: Option<&Value>) -> TextDocumentSyncKind {
-    match value.and_then(Value::as_i64) {
+fn push_trigger_char(list: &mut Vec<String>, text: &str) {
+    if !text.is_empty() && !list.iter().any(|c| c == text) {
+        list.push(text.to_string());
+    }
+}
+
+fn collect_raw_trigger_characters(
+    obj: &serde_json::Map<String, Value>,
+    list: &mut Vec<String>,
+) {
+    if let Some(items) = obj.get("triggerCharacters").and_then(Value::as_array) {
+        for item in items {
+            if let Some(text) = item.as_str() {
+                push_trigger_char(list, text);
+            }
+        }
+    }
+}
+
+fn collect_legacy_trigger_fields(obj: &serde_json::Map<String, Value>, list: &mut Vec<String>) {
+    if let Some(first) = obj.get("firstTriggerCharacter").and_then(Value::as_str) {
+        push_trigger_char(list, first);
+    }
+    if let Some(items) = obj.get("moreTriggerCharacter").and_then(Value::as_array) {
+        for item in items {
+            if let Some(text) = item.as_str() {
+                push_trigger_char(list, text);
+            }
+        }
+    }
+}
+
+fn typed_bool_capability<T: DeserializeOwned>(
+    raw: Option<&Value>,
+    enabled: impl FnOnce(&T) -> bool,
+) -> bool {
+    match raw {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(enabled)) => *enabled,
+        Some(raw) => serde_json::from_value::<T>(raw.clone())
+            .map(|typed| enabled(&typed))
+            .unwrap_or(true),
+    }
+}
+
+fn typed_oneof_bool_capability<T: DeserializeOwned>(raw: Option<&Value>) -> bool {
+    typed_bool_capability::<lsp_types::OneOf<bool, T>>(raw, |provider| {
+        !matches!(provider, lsp_types::OneOf::Left(false))
+    })
+}
+
+fn completion_capability(
+    typed: Option<&lsp_types::CompletionOptions>,
+    caps: &serde_json::Map<String, Value>,
+) -> ProviderCapability {
+    if !capability_key_enabled(caps, "completionProvider") {
+        return disabled_provider();
+    }
+    let mut out = ProviderCapability::default();
+    let raw = caps.get("completionProvider");
+    let raw_object = raw.and_then(Value::as_object);
+    let parsed = typed.cloned().or_else(|| {
+        raw.filter(|v| v.is_object())
+            .and_then(|v| serde_json::from_value::<lsp_types::CompletionOptions>(v.clone()).ok())
+    });
+    if let Some(options) = parsed {
+        for trigger in options.trigger_characters.unwrap_or_default() {
+            push_trigger_char(&mut out.trigger_characters, &trigger);
+        }
+        out.resolve = options.resolve_provider.unwrap_or(false);
+    } else if let Some(obj) = raw_object {
+        collect_raw_trigger_characters(obj, &mut out.trigger_characters);
+    }
+    if let Some(obj) = raw_object {
+        collect_legacy_trigger_fields(obj, &mut out.trigger_characters);
+        if let Some(resolve) = obj.get("resolveProvider").and_then(Value::as_bool) {
+            out.resolve |= resolve;
+        }
+    }
+    out
+}
+
+fn signature_help_capability(
+    typed: Option<&lsp_types::SignatureHelpOptions>,
+    caps: &serde_json::Map<String, Value>,
+) -> ProviderCapability {
+    if !capability_key_enabled(caps, "signatureHelpProvider") {
+        return disabled_provider();
+    }
+    let mut out = ProviderCapability::default();
+    let raw = caps.get("signatureHelpProvider");
+    let raw_object = raw.and_then(Value::as_object);
+    let parsed = typed.cloned().or_else(|| {
+        raw.filter(|v| v.is_object())
+            .and_then(|v| serde_json::from_value::<lsp_types::SignatureHelpOptions>(v.clone()).ok())
+    });
+    if let Some(options) = parsed {
+        for trigger in options.trigger_characters.unwrap_or_default() {
+            push_trigger_char(&mut out.trigger_characters, &trigger);
+        }
+    } else if let Some(obj) = raw_object {
+        collect_raw_trigger_characters(obj, &mut out.trigger_characters);
+    }
+    if let Some(obj) = raw_object {
+        collect_legacy_trigger_fields(obj, &mut out.trigger_characters);
+        out.resolve = obj
+            .get("resolveProvider")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    }
+    out
+}
+
+fn on_type_formatting_capability(
+    typed: Option<&lsp_types::DocumentOnTypeFormattingOptions>,
+    caps: &serde_json::Map<String, Value>,
+) -> ProviderCapability {
+    if !capability_key_enabled(caps, "onTypeFormattingProvider") {
+        return disabled_provider();
+    }
+    let mut out = ProviderCapability::default();
+    let raw = caps.get("onTypeFormattingProvider");
+    let raw_object = raw.and_then(Value::as_object);
+    let parsed = typed.cloned().or_else(|| {
+        raw.filter(|v| v.is_object()).and_then(|v| {
+            serde_json::from_value::<lsp_types::DocumentOnTypeFormattingOptions>(v.clone()).ok()
+        })
+    });
+    if let Some(obj) = raw_object {
+        collect_raw_trigger_characters(obj, &mut out.trigger_characters);
+        out.resolve = obj
+            .get("resolveProvider")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    }
+    if let Some(options) = parsed {
+        push_trigger_char(&mut out.trigger_characters, &options.first_trigger_character);
+        for trigger in options.more_trigger_character.unwrap_or_default() {
+            push_trigger_char(&mut out.trigger_characters, &trigger);
+        }
+    } else if let Some(obj) = raw_object {
+        collect_legacy_trigger_fields(obj, &mut out.trigger_characters);
+    }
+    out
+}
+
+fn sync_kind_from_lsp(kind: lsp_types::TextDocumentSyncKind) -> TextDocumentSyncKind {
+    match serde_json::to_value(kind).ok().and_then(|v| v.as_i64()) {
         Some(0) => TextDocumentSyncKind::None,
         Some(1) => TextDocumentSyncKind::Full,
         _ => TextDocumentSyncKind::Incremental,
     }
 }
 
-impl ServerCapabilities {
-    pub fn parse(caps: Option<&Value>) -> Self {
-        let mut out = Self::default();
-        let Some(Value::Object(caps)) = caps else {
-            return out;
-        };
-        if let Some(sync) = caps.get("textDocumentSync") {
-            match sync {
-                Value::Null => {}
-                Value::Number(_) => {
-                    out.sync_kind = sync_kind_from_value(Some(sync));
-                    out.open_close = true;
-                    out.save = true;
-                }
-                Value::Object(opts) => {
-                    if opts.contains_key("change") {
-                        out.sync_kind = sync_kind_from_value(opts.get("change"));
-                    } else {
-                        out.sync_kind = TextDocumentSyncKind::Incremental;
+fn apply_sync_raw(out: &mut ServerCapabilities, sync: &Value) {
+    match sync {
+        Value::Null => {}
+        Value::Number(_) => {
+            out.sync_kind =
+                serde_json::from_value::<lsp_types::TextDocumentSyncKind>(sync.clone())
+                    .map(sync_kind_from_lsp)
+                    .unwrap_or(TextDocumentSyncKind::Incremental);
+            out.open_close = true;
+            out.save = true;
+        }
+        Value::Object(opts) => {
+            if let Some(change) = opts.get("change") {
+                out.sync_kind =
+                    serde_json::from_value::<lsp_types::TextDocumentSyncKind>(change.clone())
+                        .map(sync_kind_from_lsp)
+                        .unwrap_or(TextDocumentSyncKind::Incremental);
+            } else {
+                out.sync_kind = TextDocumentSyncKind::Incremental;
+            }
+            if let Some(open_close) = opts.get("openClose") {
+                out.open_close = open_close.as_bool().unwrap_or(false);
+            }
+            match opts.get("save") {
+                None => out.save = true,
+                Some(Value::Null) => out.save = false,
+                Some(raw) => match serde_json::from_value::<
+                    lsp_types::TextDocumentSyncSaveOptions,
+                >(raw.clone())
+                {
+                    Ok(lsp_types::TextDocumentSyncSaveOptions::Supported(enabled)) => {
+                        out.save = enabled;
                     }
-                    if let Some(open_close) = opts.get("openClose") {
-                        out.open_close = open_close.as_bool().unwrap_or(false);
+                    Ok(lsp_types::TextDocumentSyncSaveOptions::SaveOptions(save_options)) => {
+                        out.save = true;
+                        out.save_include_text =
+                            save_options.include_text.unwrap_or(false);
                     }
-                    match opts.get("save") {
-                        None => out.save = true,
-                        Some(Value::Bool(enabled)) => out.save = *enabled,
-                        Some(Value::Object(save_opts)) => {
-                            out.save = true;
-                            out.save_include_text = save_opts
-                                .get("includeText")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false);
-                        }
-                        Some(Value::Null) => out.save = false,
-                        Some(_) => out.save = true,
-                    }
-                }
-                _ => {}
+                    Err(_) => out.save = true,
+                },
             }
         }
-        out.completion = provider_capability(caps, "completionProvider");
-        out.signature_help = provider_capability(caps, "signatureHelpProvider");
-        out.on_type_formatting = provider_capability(caps, "onTypeFormattingProvider");
-        out.hover = capability_key_enabled(caps, "hoverProvider");
-        out.definition = capability_key_enabled(caps, "definitionProvider");
-        out.references = capability_key_enabled(caps, "referencesProvider");
-        out.document_symbol = capability_key_enabled(caps, "documentSymbolProvider");
-        out.workspace_symbol = capability_key_enabled(caps, "workspaceSymbolProvider");
-        out.formatting = capability_key_enabled(caps, "documentFormattingProvider");
-        out.range_formatting = capability_key_enabled(caps, "documentRangeFormattingProvider");
-        out.rename = capability_key_enabled(caps, "renameProvider");
-        out.code_action = capability_key_enabled(caps, "codeActionProvider");
-        out.execute_command = capability_key_enabled(caps, "executeCommandProvider");
-        out.document_highlight = capability_key_enabled(caps, "documentHighlightProvider");
-        out.document_link = capability_key_enabled(caps, "documentLinkProvider");
-        out.document_color = capability_key_enabled(caps, "colorProvider");
-        out.selection_range = capability_key_enabled(caps, "selectionRangeProvider");
+        _ => {}
+    }
+}
+
+fn apply_sync_typed(
+    out: &mut ServerCapabilities,
+    sync: &lsp_types::TextDocumentSyncCapability,
+) {
+    match sync {
+        lsp_types::TextDocumentSyncCapability::Kind(kind) => {
+            out.sync_kind = sync_kind_from_lsp(*kind);
+            out.open_close = true;
+            out.save = true;
+        }
+        lsp_types::TextDocumentSyncCapability::Options(options) => {
+            out.sync_kind = options
+                .change
+                .map(sync_kind_from_lsp)
+                .unwrap_or(TextDocumentSyncKind::Incremental);
+            out.open_close = options.open_close.unwrap_or(true);
+            match &options.save {
+                None => out.save = true,
+                Some(lsp_types::TextDocumentSyncSaveOptions::Supported(enabled)) => {
+                    out.save = *enabled;
+                }
+                Some(lsp_types::TextDocumentSyncSaveOptions::SaveOptions(save_options)) => {
+                    out.save = true;
+                    out.save_include_text = save_options.include_text.unwrap_or(false);
+                }
+            }
+        }
+    }
+}
+
+impl ServerCapabilities {
+    pub fn parse(caps: Option<&Value>) -> Self {
+        let Some(Value::Object(map)) = caps else {
+            return Self::default();
+        };
+        let raw_value = Value::Object(map.clone());
+        match serde_json::from_value::<lsp_types::ServerCapabilities>(raw_value) {
+            Ok(typed) => Self::from_lsp(&typed, caps),
+            Err(_) => Self::from_raw_fallback(map),
+        }
+    }
+
+    fn from_lsp(typed: &lsp_types::ServerCapabilities, raw: Option<&Value>) -> Self {
+        let mut out = Self::default();
+        let map = raw.and_then(Value::as_object);
+        if let Some(map) = map {
+            if let Some(sync) = map.get("textDocumentSync") {
+                apply_sync_raw(&mut out, sync);
+            }
+        } else if let Some(sync) = &typed.text_document_sync {
+            apply_sync_typed(&mut out, sync);
+        }
+        out.completion = completion_capability(
+            typed.completion_provider.as_ref(),
+            map.unwrap_or(&serde_json::Map::new()),
+        );
+        out.signature_help = signature_help_capability(
+            typed.signature_help_provider.as_ref(),
+            map.unwrap_or(&serde_json::Map::new()),
+        );
+        out.on_type_formatting = on_type_formatting_capability(
+            typed.document_on_type_formatting_provider.as_ref(),
+            map.unwrap_or(&serde_json::Map::new()),
+        );
+        out.hover = typed
+            .hover_provider
+            .as_ref()
+            .map_or(true, |provider| {
+                !matches!(provider, lsp_types::HoverProviderCapability::Simple(false))
+            });
+        out.definition = typed.definition_provider.as_ref().map_or(true, |provider| {
+            !matches!(provider, lsp_types::OneOf::Left(false))
+        });
+        out.references = typed.references_provider.as_ref().map_or(true, |provider| {
+            !matches!(provider, lsp_types::OneOf::Left(false))
+        });
+        out.document_symbol = typed
+            .document_symbol_provider
+            .as_ref()
+            .map_or(true, |provider| {
+                !matches!(provider, lsp_types::OneOf::Left(false))
+            });
+        out.workspace_symbol = typed
+            .workspace_symbol_provider
+            .as_ref()
+            .map_or(true, |provider| {
+                !matches!(provider, lsp_types::OneOf::Left(false))
+            });
+        out.formatting = typed
+            .document_formatting_provider
+            .as_ref()
+            .map_or(true, |provider| {
+                !matches!(provider, lsp_types::OneOf::Left(false))
+            });
+        out.range_formatting = typed
+            .document_range_formatting_provider
+            .as_ref()
+            .map_or(true, |provider| {
+                !matches!(provider, lsp_types::OneOf::Left(false))
+            });
+        out.rename = typed.rename_provider.as_ref().map_or(true, |provider| {
+            !matches!(provider, lsp_types::OneOf::Left(false))
+        });
+        out.code_action = typed
+            .code_action_provider
+            .as_ref()
+            .map_or(true, |provider| {
+                !matches!(
+                    provider,
+                    lsp_types::CodeActionProviderCapability::Simple(false)
+                )
+            });
+        out.execute_command = typed.execute_command_provider.is_some()
+            || map.is_none_or(|m| capability_key_enabled(m, "executeCommandProvider"));
+        out.document_highlight = typed
+            .document_highlight_provider
+            .as_ref()
+            .map_or(true, |provider| {
+                !matches!(provider, lsp_types::OneOf::Left(false))
+            });
+        out.document_link = typed.document_link_provider.is_some()
+            || map.is_none_or(|m| capability_key_enabled(m, "documentLinkProvider"));
+        out.document_color = typed
+            .color_provider
+            .as_ref()
+            .map_or(true, |provider| {
+                !matches!(provider, lsp_types::ColorProviderCapability::Simple(false))
+            });
+        out.selection_range = typed
+            .selection_range_provider
+            .as_ref()
+            .map_or(true, |provider| {
+                !matches!(
+                    provider,
+                    lsp_types::SelectionRangeProviderCapability::Simple(false)
+                )
+            });
+        out
+    }
+
+    fn from_raw_fallback(map: &serde_json::Map<String, Value>) -> Self {
+        let mut out = Self::default();
+        if let Some(sync) = map.get("textDocumentSync") {
+            apply_sync_raw(&mut out, sync);
+        }
+        out.completion = completion_capability(None, map);
+        out.signature_help = signature_help_capability(None, map);
+        out.on_type_formatting = on_type_formatting_capability(None, map);
+        out.hover = typed_bool_capability::<lsp_types::HoverProviderCapability>(
+            map.get("hoverProvider"),
+            |provider| {
+                !matches!(provider, lsp_types::HoverProviderCapability::Simple(false))
+            },
+        );
+        out.definition =
+            typed_oneof_bool_capability::<lsp_types::DefinitionOptions>(map.get("definitionProvider"));
+        out.references =
+            typed_oneof_bool_capability::<lsp_types::ReferencesOptions>(map.get("referencesProvider"));
+        out.document_symbol = typed_oneof_bool_capability::<lsp_types::DocumentSymbolOptions>(
+            map.get("documentSymbolProvider"),
+        );
+        out.workspace_symbol = typed_oneof_bool_capability::<lsp_types::WorkspaceSymbolOptions>(
+            map.get("workspaceSymbolProvider"),
+        );
+        out.formatting = typed_oneof_bool_capability::<lsp_types::DocumentFormattingOptions>(
+            map.get("documentFormattingProvider"),
+        );
+        out.range_formatting =
+            typed_oneof_bool_capability::<lsp_types::DocumentRangeFormattingOptions>(
+                map.get("documentRangeFormattingProvider"),
+            );
+        out.rename =
+            typed_oneof_bool_capability::<lsp_types::RenameOptions>(map.get("renameProvider"));
+        out.code_action = typed_bool_capability::<lsp_types::CodeActionProviderCapability>(
+            map.get("codeActionProvider"),
+            |provider| {
+                !matches!(
+                    provider,
+                    lsp_types::CodeActionProviderCapability::Simple(false)
+                )
+            },
+        );
+        out.execute_command = typed_bool_capability::<lsp_types::ExecuteCommandOptions>(
+            map.get("executeCommandProvider"),
+            |_| true,
+        );
+        out.document_highlight =
+            typed_oneof_bool_capability::<lsp_types::DocumentHighlightOptions>(
+                map.get("documentHighlightProvider"),
+            );
+        out.document_link = typed_bool_capability::<lsp_types::DocumentLinkOptions>(
+            map.get("documentLinkProvider"),
+            |_| true,
+        );
+        out.document_color = typed_bool_capability::<lsp_types::ColorProviderCapability>(
+            map.get("colorProvider"),
+            |provider| {
+                !matches!(provider, lsp_types::ColorProviderCapability::Simple(false))
+            },
+        );
+        out.selection_range =
+            typed_bool_capability::<lsp_types::SelectionRangeProviderCapability>(
+                map.get("selectionRangeProvider"),
+                |provider| {
+                    !matches!(
+                        provider,
+                        lsp_types::SelectionRangeProviderCapability::Simple(false)
+                    )
+                },
+            );
         out
     }
 
@@ -337,31 +645,98 @@ pub enum LspEvent {
 // ==========================================================================
 // Protocol types
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-pub struct LspPosition {
-    pub line: u32,
-    pub character: u32,
+pub use lsp_types::{Position as LspPosition, Range as LspRange, TextEdit};
+
+fn enum_number<T: Serialize>(value: &T) -> Option<u64> {
+    serde_json::to_value(value).ok().and_then(|v| v.as_u64())
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-pub struct LspRange {
-    pub start: LspPosition,
-    pub end: LspPosition,
+fn enum_u32<T: Serialize>(value: &T) -> Option<u32> {
+    enum_number(value).and_then(|n| u32::try_from(n).ok())
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+fn enum_u8<T: Serialize>(value: &T) -> Option<u8> {
+    enum_number(value).and_then(|n| u8::try_from(n).ok())
+}
+
+/// Normalize a few legacy payload shapes that predate strict `lsp_types`
+/// deserialization (missing `MarkupContent.kind`, `LocationLink` ranges).
+fn normalize_lsp_value(value: &mut Value) {
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                normalize_lsp_value(item);
+            }
+        }
+        Value::Object(map) => {
+            let needs_markup_kind = matches!(map.get("value"), Some(Value::String(_)))
+                && !map.contains_key("kind")
+                && !map.contains_key("language");
+            if needs_markup_kind {
+                map.insert("kind".into(), Value::String("plaintext".into()));
+            }
+            if map.contains_key("targetUri") {
+                let selection = map.get("targetSelectionRange").cloned();
+                let range = map.get("targetRange").cloned();
+                if !map.contains_key("targetRange") {
+                    if let Some(selection) = selection {
+                        map.insert("targetRange".into(), selection);
+                    }
+                }
+                if !map.contains_key("targetSelectionRange") {
+                    if let Some(range) = range {
+                        map.insert("targetSelectionRange".into(), range);
+                    }
+                }
+            }
+            for child in map.values_mut() {
+                normalize_lsp_value(child);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn deserialize_lsp<T: DeserializeOwned>(value: &Value) -> Option<T> {
+    if let Ok(parsed) = serde_json::from_value::<T>(value.clone()) {
+        return Some(parsed);
+    }
+    let mut normalized = value.clone();
+    normalize_lsp_value(&mut normalized);
+    serde_json::from_value::<T>(normalized).ok()
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct Diagnostic {
     pub range: LspRange,
-    #[serde(default)]
     pub severity: Option<u8>,
-    #[serde(default)]
     pub code: Option<Value>,
-    #[serde(default)]
     pub source: Option<String>,
-    #[serde(default)]
     pub message: String,
-    #[serde(default)]
     pub tags: Option<Vec<u8>>,
+}
+
+impl From<lsp_types::Diagnostic> for Diagnostic {
+    fn from(diagnostic: lsp_types::Diagnostic) -> Self {
+        Self {
+            range: diagnostic.range,
+            severity: diagnostic
+                .severity
+                .as_ref()
+                .and_then(enum_u8),
+            code: diagnostic
+                .code
+                .as_ref()
+                .and_then(|code| serde_json::to_value(code).ok()),
+            source: diagnostic.source,
+            message: diagnostic.message,
+            tags: diagnostic.tags.map(|tags| {
+                tags.iter()
+                    .filter_map(enum_u8)
+                    .collect::<Vec<u8>>()
+            }),
+        }
+    }
 }
 
 impl Diagnostic {
@@ -389,33 +764,32 @@ impl Diagnostic {
     /// Serialize as an LSP `Diagnostic` object for `textDocument/codeAction`
     /// context, omitting unset optional fields.
     pub fn to_lsp_json(&self) -> Value {
-        let mut obj = serde_json::Map::new();
-        obj.insert(
-            "range".into(),
-            serde_json::to_value(self.range).unwrap_or(Value::Null),
-        );
-        obj.insert("message".into(), Value::String(self.message.clone()));
-        if let Some(severity) = self.severity {
-            obj.insert("severity".into(), json!(severity));
-        }
-        if let Some(code) = &self.code {
-            obj.insert("code".into(), code.clone());
-        }
-        if let Some(source) = &self.source {
-            obj.insert("source".into(), Value::String(source.clone()));
-        }
-        if let Some(tags) = &self.tags {
-            obj.insert("tags".into(), json!(tags));
-        }
-        Value::Object(obj)
+        let severity = self.severity.and_then(|severity| {
+            serde_json::from_value::<lsp_types::DiagnosticSeverity>(json!(severity)).ok()
+        });
+        let code = self.code.as_ref().and_then(|code| {
+            serde_json::from_value::<lsp_types::NumberOrString>(code.clone()).ok()
+        });
+        let tags = self.tags.as_ref().map(|tags| {
+            tags.iter()
+                .filter_map(|tag| {
+                    serde_json::from_value::<lsp_types::DiagnosticTag>(json!(tag)).ok()
+                })
+                .collect::<Vec<_>>()
+        });
+        let diagnostic = lsp_types::Diagnostic {
+            range: self.range,
+            severity,
+            code,
+            code_description: None,
+            source: self.source.clone(),
+            message: self.message.clone(),
+            related_information: None,
+            tags,
+            data: None,
+        };
+        serde_json::to_value(diagnostic).unwrap_or(Value::Null)
     }
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub struct TextEdit {
-    pub range: LspRange,
-    #[serde(rename = "newText")]
-    pub new_text: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -507,119 +881,208 @@ impl WorkspaceEdit {
     }
 }
 
-/// Parse a `WorkspaceEdit`, accepting `changes` (URI map) and
-/// `documentChanges` (`TextDocumentEdit[]` plus resource operations). When a
-/// `documentChanges` array is present it is authoritative and `changes` is
-/// ignored, matching the protocol.
-pub fn parse_workspace_edit(result: &Value) -> WorkspaceEdit {
+fn add_workspace_file_edits(out: &mut WorkspaceEdit, path: PathBuf, edits: Vec<TextEdit>) {
+    if edits.is_empty() {
+        return;
+    }
+    if let Some((_, existing)) = out.files.iter_mut().find(|(p, _)| p == &path) {
+        existing.extend(edits);
+    } else {
+        out.files.push((path, edits));
+    }
+}
+
+fn resource_operation_from_lsp(op: &lsp_types::ResourceOp) -> Option<ResourceOperation> {
+    match op {
+        lsp_types::ResourceOp::Create(create) => {
+            let path = path_from_lsp_uri(&create.uri)?;
+            let options = create.options.as_ref();
+            Some(ResourceOperation {
+                kind: ResourceOperationKind::Create,
+                path,
+                new_path: None,
+                overwrite: options.and_then(|o| o.overwrite).unwrap_or(false),
+                ignore_if_exists: options.and_then(|o| o.ignore_if_exists).unwrap_or(false),
+                ignore_if_not_exists: false,
+                recursive: false,
+            })
+        }
+        lsp_types::ResourceOp::Rename(rename) => {
+            let path = path_from_lsp_uri(&rename.old_uri)?;
+            let new_path = path_from_lsp_uri(&rename.new_uri)?;
+            let options = rename.options.as_ref();
+            Some(ResourceOperation {
+                kind: ResourceOperationKind::Rename,
+                path,
+                new_path: Some(new_path),
+                overwrite: options.and_then(|o| o.overwrite).unwrap_or(false),
+                ignore_if_exists: options.and_then(|o| o.ignore_if_exists).unwrap_or(false),
+                ignore_if_not_exists: false,
+                recursive: false,
+            })
+        }
+        lsp_types::ResourceOp::Delete(delete) => {
+            let path = path_from_lsp_uri(&delete.uri)?;
+            let options = delete.options.as_ref();
+            Some(ResourceOperation {
+                kind: ResourceOperationKind::Delete,
+                path,
+                new_path: None,
+                overwrite: false,
+                ignore_if_exists: false,
+                ignore_if_not_exists: options
+                    .and_then(|o| o.ignore_if_not_exists)
+                    .unwrap_or(false),
+                recursive: options.and_then(|o| o.recursive).unwrap_or(false),
+            })
+        }
+    }
+}
+
+fn apply_lsp_text_document_edit(
+    out: &mut WorkspaceEdit,
+    edit: &lsp_types::TextDocumentEdit,
+) {
+    let Some(path) = path_from_lsp_uri(&edit.text_document.uri) else {
+        return;
+    };
+    if let Some(version) = edit
+        .text_document
+        .version
+        .and_then(|version| u64::try_from(version).ok())
+    {
+        out.versions.insert(path.clone(), version);
+    }
+    let edits = edit
+        .edits
+        .iter()
+        .map(|edit| match edit {
+            lsp_types::OneOf::Left(text_edit) => text_edit.clone(),
+            lsp_types::OneOf::Right(annotated) => annotated.text_edit.clone(),
+        })
+        .collect();
+    add_workspace_file_edits(out, path, edits);
+}
+
+fn convert_lsp_workspace_edit(edit: &lsp_types::WorkspaceEdit) -> WorkspaceEdit {
+    let mut out = WorkspaceEdit::default();
+    if let Some(document_changes) = &edit.document_changes {
+        match document_changes {
+            lsp_types::DocumentChanges::Edits(edits) => {
+                for edit in edits {
+                    apply_lsp_text_document_edit(&mut out, edit);
+                }
+            }
+            lsp_types::DocumentChanges::Operations(operations) => {
+                for operation in operations {
+                    match operation {
+                        lsp_types::DocumentChangeOperation::Op(resource) => {
+                            if let Some(op) = resource_operation_from_lsp(resource) {
+                                out.resource_operations.push(op);
+                            }
+                        }
+                        lsp_types::DocumentChangeOperation::Edit(edit) => {
+                            apply_lsp_text_document_edit(&mut out, edit);
+                        }
+                    }
+                }
+            }
+        }
+    } else if let Some(changes) = &edit.changes {
+        let mut entries: Vec<_> = changes.iter().collect();
+        entries.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+        for (uri, edits) in entries {
+            let Some(path) = path_from_lsp_uri(uri) else {
+                continue;
+            };
+            add_workspace_file_edits(&mut out, path, edits.clone());
+        }
+    }
+    out
+}
+
+fn parse_workspace_edit_fallback(result: &Value) -> WorkspaceEdit {
     let mut out = WorkspaceEdit::default();
 
-    fn add_edits(out: &mut WorkspaceEdit, uri: &str, raw: &Value) {
-        let Some(path) = path_from_uri(uri) else {
-            return;
-        };
+    fn add_raw_edits(out: &mut WorkspaceEdit, path: PathBuf, raw: &Value) {
         let Some(list) = raw.as_array() else {
             return;
         };
         let edits: Vec<TextEdit> = list
             .iter()
-            .filter_map(|v| serde_json::from_value::<TextEdit>(v.clone()).ok())
+            .filter_map(|v| serde_json::from_value::<lsp_types::TextEdit>(v.clone()).ok())
             .collect();
-        if edits.is_empty() {
-            return;
-        }
-        if let Some((_, existing)) = out.files.iter_mut().find(|(p, _)| p == &path) {
-            existing.extend(edits);
-        } else {
-            out.files.push((path, edits));
-        }
+        add_workspace_file_edits(out, path, edits);
     }
 
-    fn parse_resource_op(change: &Value) -> Option<ResourceOperation> {
-        let kind = match change.get("kind").and_then(Value::as_str)? {
-            "create" => ResourceOperationKind::Create,
-            "rename" => ResourceOperationKind::Rename,
-            "delete" => ResourceOperationKind::Delete,
-            _ => return None,
+    fn add_raw_text_document_edit(out: &mut WorkspaceEdit, change: &Value) {
+        let Some(uri) = change
+            .pointer("/textDocument/uri")
+            .and_then(Value::as_str)
+        else {
+            return;
         };
-        let options = change.get("options");
-        let flag = |key: &str| {
-            options
-                .and_then(|o| o.get(key))
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
+        let Some(path) = path_from_uri(uri) else {
+            return;
         };
-        match kind {
-            ResourceOperationKind::Create => {
-                let path = path_from_uri(change.get("uri")?.as_str()?)?;
-                Some(ResourceOperation {
-                    kind,
-                    path,
-                    new_path: None,
-                    overwrite: flag("overwrite"),
-                    ignore_if_exists: flag("ignoreIfExists"),
-                    ignore_if_not_exists: false,
-                    recursive: false,
-                })
-            }
-            ResourceOperationKind::Rename => {
-                let path = path_from_uri(change.get("oldUri")?.as_str()?)?;
-                let new_path = path_from_uri(change.get("newUri")?.as_str()?)?;
-                Some(ResourceOperation {
-                    kind,
-                    path,
-                    new_path: Some(new_path),
-                    overwrite: flag("overwrite"),
-                    ignore_if_exists: flag("ignoreIfExists"),
-                    ignore_if_not_exists: false,
-                    recursive: false,
-                })
-            }
-            ResourceOperationKind::Delete => {
-                let path = path_from_uri(change.get("uri")?.as_str()?)?;
-                Some(ResourceOperation {
-                    kind,
-                    path,
-                    new_path: None,
-                    overwrite: false,
-                    ignore_if_exists: false,
-                    ignore_if_not_exists: flag("ignoreIfNotExists"),
-                    recursive: flag("recursive"),
-                })
-            }
+        if let Some(version) = change
+            .pointer("/textDocument/version")
+            .and_then(Value::as_u64)
+        {
+            out.versions.insert(path.clone(), version);
+        }
+        if let Some(raw) = change.get("edits") {
+            add_raw_edits(out, path, raw);
         }
     }
 
     if let Some(doc_changes) = result.get("documentChanges").and_then(|v| v.as_array()) {
         for change in doc_changes {
-            if let Some(op) = parse_resource_op(change) {
-                out.resource_operations.push(op);
-                continue;
-            }
-            let Some(uri) = change
-                .pointer("/textDocument/uri")
-                .and_then(|v| v.as_str())
-            else {
-                continue;
-            };
-            if let Some(version) = change
-                .pointer("/textDocument/version")
-                .and_then(Value::as_u64)
+            if let Ok(operation) =
+                serde_json::from_value::<lsp_types::DocumentChangeOperation>(change.clone())
             {
-                if let Some(path) = path_from_uri(uri) {
-                    out.versions.insert(path, version);
+                match operation {
+                    lsp_types::DocumentChangeOperation::Op(resource) => {
+                        if let Some(op) = resource_operation_from_lsp(&resource) {
+                            out.resource_operations.push(op);
+                        }
+                    }
+                    lsp_types::DocumentChangeOperation::Edit(edit) => {
+                        apply_lsp_text_document_edit(&mut out, &edit);
+                    }
                 }
+                continue;
             }
-            if let Some(raw) = change.get("edits") {
-                add_edits(&mut out, uri, raw);
+            if let Ok(resource) = serde_json::from_value::<lsp_types::ResourceOp>(change.clone()) {
+                if let Some(op) = resource_operation_from_lsp(&resource) {
+                    out.resource_operations.push(op);
+                }
+                continue;
             }
+            add_raw_text_document_edit(&mut out, change);
         }
     } else if let Some(changes) = result.get("changes").and_then(|v| v.as_object()) {
-        for (uri, raw) in changes {
-            add_edits(&mut out, uri, raw);
+        let mut entries: Vec<_> = changes.iter().collect();
+        entries.sort_by(|a, b| a.0.cmp(b.0));
+        for (uri, raw) in entries {
+            let Some(path) = path_from_uri(uri) else {
+                continue;
+            };
+            add_raw_edits(&mut out, path, raw);
         }
     }
     out
+}
+
+/// Parse a `WorkspaceEdit`, accepting `changes` (URI map) and
+/// `documentChanges` (`TextDocumentEdit[]` plus resource operations). When a
+/// `documentChanges` array is present it is authoritative and `changes` is
+/// ignored, matching the protocol.
+pub fn parse_workspace_edit(result: &Value) -> WorkspaceEdit {
+    match serde_json::from_value::<lsp_types::WorkspaceEdit>(result.clone()) {
+        Ok(edit) => convert_lsp_workspace_edit(&edit),
+        Err(_) => parse_workspace_edit_fallback(result),
+    }
 }
 
 /// Parsed LSP `CodeAction` (or bare `Command` entry in the result array).
@@ -632,6 +1095,141 @@ pub struct CodeAction {
     pub command: Option<(String, Vec<Value>)>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LegacyCodeAction {
+    title: String,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    is_preferred: bool,
+    #[serde(default)]
+    edit: Option<Value>,
+    #[serde(default)]
+    command: Option<String>,
+    #[serde(default)]
+    arguments: Option<Vec<Value>>,
+}
+
+fn command_payload(command: &lsp_types::Command) -> (String, Vec<Value>) {
+    (
+        command.command.clone(),
+        command.arguments.clone().unwrap_or_default(),
+    )
+}
+
+fn convert_code_action_or_command(
+    raw_item: &Value,
+    action: lsp_types::CodeActionOrCommand,
+) -> Option<CodeAction> {
+    match action {
+        lsp_types::CodeActionOrCommand::Command(command) => {
+            let kind = raw_item
+                .get("kind")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let is_preferred = raw_item
+                .get("isPreferred")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let edit = raw_item
+                .get("edit")
+                .filter(|v| v.is_object())
+                .map(parse_workspace_edit);
+            Some(CodeAction {
+                title: command.title.clone(),
+                kind,
+                is_preferred,
+                edit,
+                command: Some(command_payload(&command)),
+            })
+        }
+        lsp_types::CodeActionOrCommand::CodeAction(action) => {
+            let edit = action.edit.as_ref().map(convert_lsp_workspace_edit);
+            let command = action.command.as_ref().map(command_payload);
+            if edit.is_none() && command.is_none() {
+                return None;
+            }
+            Some(CodeAction {
+                title: action.title,
+                kind: action.kind.as_ref().map(|kind| kind.as_str().to_string()),
+                is_preferred: action.is_preferred.unwrap_or(false),
+                edit,
+                command,
+            })
+        }
+    }
+}
+
+fn convert_legacy_code_action(action: LegacyCodeAction) -> Option<CodeAction> {
+    let LegacyCodeAction {
+        title,
+        kind,
+        is_preferred,
+        edit,
+        command,
+        arguments,
+    } = action;
+    let edit = edit
+        .filter(|v| v.is_object())
+        .map(|value| parse_workspace_edit(&value));
+    let command = command.map(|name| (name, arguments.unwrap_or_default()));
+    if edit.is_none() && command.is_none() {
+        return None;
+    }
+    Some(CodeAction {
+        title,
+        kind,
+        is_preferred,
+        edit,
+        command,
+    })
+}
+
+fn parse_code_action_fallback(item: &Value) -> Option<CodeAction> {
+    let title = item.get("title").and_then(|v| v.as_str())?;
+    let kind = item
+        .get("kind")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let is_preferred = item
+        .get("isPreferred")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let edit = item
+        .get("edit")
+        .filter(|v| v.is_object())
+        .map(parse_workspace_edit);
+    let command = item.get("command").and_then(|cmd| {
+        if let Some(name) = cmd.as_str() {
+            let arguments = item
+                .get("arguments")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            Some((name.to_string(), arguments))
+        } else {
+            let name = cmd.get("command").and_then(|v| v.as_str())?.to_string();
+            let arguments = cmd
+                .get("arguments")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            Some((name, arguments))
+        }
+    });
+    if edit.is_none() && command.is_none() {
+        return None;
+    }
+    Some(CodeAction {
+        title: title.to_string(),
+        kind,
+        is_preferred,
+        edit,
+        command,
+    })
+}
+
 /// Parse `textDocument/codeAction` results; actions without an edit or command
 /// are dropped because bucode does not resolve actions.
 pub fn parse_code_actions(result: &Value) -> Vec<CodeAction> {
@@ -640,49 +1238,16 @@ pub fn parse_code_actions(result: &Value) -> Vec<CodeAction> {
     };
     let mut out = Vec::new();
     for item in items {
-        let Some(title) = item.get("title").and_then(|v| v.as_str()) else {
-            continue;
+        let action = match serde_json::from_value::<lsp_types::CodeActionOrCommand>(item.clone()) {
+            Ok(action) => convert_code_action_or_command(item, action),
+            Err(_) => match serde_json::from_value::<LegacyCodeAction>(item.clone()) {
+                Ok(legacy) => convert_legacy_code_action(legacy),
+                Err(_) => parse_code_action_fallback(item),
+            },
         };
-        let kind = item
-            .get("kind")
-            .and_then(|v| v.as_str())
-            .map(str::to_string);
-        let is_preferred = item
-            .get("isPreferred")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let edit = item
-            .get("edit")
-            .filter(|v| v.is_object())
-            .map(parse_workspace_edit);
-        let command = item.get("command").and_then(|cmd| {
-            if let Some(name) = cmd.as_str() {
-                let args = item
-                    .get("arguments")
-                    .and_then(|v| v.as_array())
-                    .cloned()
-                    .unwrap_or_default();
-                Some((name.to_string(), args))
-            } else {
-                let name = cmd.get("command").and_then(|v| v.as_str())?.to_string();
-                let args = cmd
-                    .get("arguments")
-                    .and_then(|v| v.as_array())
-                    .cloned()
-                    .unwrap_or_default();
-                Some((name, args))
-            }
-        });
-        if edit.is_none() && command.is_none() {
-            continue;
+        if let Some(action) = action {
+            out.push(action);
         }
-        out.push(CodeAction {
-            title: title.to_string(),
-            kind,
-            is_preferred,
-            edit,
-            command,
-        });
     }
     out
 }
@@ -727,7 +1292,7 @@ fn percent_encode_path(bytes: &[u8]) -> String {
     out
 }
 
-pub fn uri_from_path(path: &Path) -> String {
+pub fn uri_from_path(path: &Path) -> lsp_types::Uri {
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -736,8 +1301,13 @@ pub fn uri_from_path(path: &Path) -> String {
             .unwrap_or_else(|_| path.to_path_buf())
     };
     let abs = abs.canonicalize().unwrap_or(abs);
-    let bytes = abs.to_string_lossy();
-    format!("file://{}", percent_encode_path(bytes.as_bytes()))
+    let mut encoded = percent_encode_path(abs.to_string_lossy().as_bytes());
+    if !encoded.starts_with('/') {
+        encoded.insert(0, '/');
+    }
+    let raw = format!("file://{encoded}");
+    raw.parse::<lsp_types::Uri>()
+        .unwrap_or_else(|_| "file:///".parse::<lsp_types::Uri>().expect("static file URI is valid"))
 }
 
 fn percent_decode(text: &str) -> String {
@@ -760,57 +1330,230 @@ fn percent_decode(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-pub fn path_from_uri(uri: &str) -> Option<PathBuf> {
-    let (scheme, after_scheme) = uri.split_once(':')?;
-    if !scheme.eq_ignore_ascii_case("file") {
+fn path_from_lsp_uri(uri: &lsp_types::Uri) -> Option<PathBuf> {
+    let scheme = uri.scheme()?;
+    if !scheme.eq_lowercase("file") {
         return None;
     }
-    let (authority, path) = if let Some(after_slashes) = after_scheme.strip_prefix("//") {
-        let slash = after_slashes.find('/')?;
-        (&after_slashes[..slash], &after_slashes[slash..])
-    } else {
-        ("", after_scheme)
-    };
+    let authority = uri.authority().map(|authority| authority.as_str()).unwrap_or("");
     if !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost") {
         return None;
     }
-    let decoded = percent_decode(path);
+    let decoded = percent_decode(uri.path().as_str());
     if decoded.is_empty() {
         return None;
     }
     Some(PathBuf::from(decoded))
 }
 
+pub fn path_from_uri(uri: &str) -> Option<PathBuf> {
+    let parsed: lsp_types::Uri = uri.parse().ok()?;
+    path_from_lsp_uri(&parsed)
+}
+
 // ==========================================================================
 // Parsers
 
 pub fn parse_diagnostics(params: &Value) -> Option<(PathBuf, Vec<Diagnostic>)> {
+    if let Some(params) = deserialize_lsp::<lsp_types::PublishDiagnosticsParams>(params) {
+        if let Some(path) = path_from_lsp_uri(&params.uri) {
+            return Some((
+                path,
+                params.diagnostics.into_iter().map(Diagnostic::from).collect(),
+            ));
+        }
+    }
     let uri = params.get("uri")?.as_str()?;
     let path = path_from_uri(uri)?;
     let list = params.get("diagnostics")?.as_array()?;
     let diagnostics = list
         .iter()
-        .filter_map(|v| serde_json::from_value::<Diagnostic>(v.clone()).ok())
+        .filter_map(|v| deserialize_lsp::<lsp_types::Diagnostic>(v).map(Diagnostic::from))
         .collect();
     Some((path, diagnostics))
 }
 
-fn documentation_text(v: &Value) -> String {
-    match v {
-        Value::String(s) => s.clone(),
-        Value::Object(o) => o
+fn documentation_value_text(documentation: lsp_types::Documentation) -> String {
+    match documentation {
+        lsp_types::Documentation::String(text) => text,
+        lsp_types::Documentation::MarkupContent(content) => content.value,
+    }
+}
+
+fn completion_command_from_lsp(command: lsp_types::Command) -> Option<CompletionCommand> {
+    if command.command.is_empty() {
+        return None;
+    }
+    let title = if command.title.is_empty() {
+        command.command.clone()
+    } else {
+        command.title
+    };
+    Some(CompletionCommand {
+        title,
+        command: command.command,
+        arguments: command.arguments.unwrap_or_default(),
+    })
+}
+
+fn completion_text_edit_from_lsp(edit: lsp_types::CompletionTextEdit) -> (LspRange, String) {
+    match edit {
+        lsp_types::CompletionTextEdit::Edit(edit) => (edit.range, edit.new_text),
+        lsp_types::CompletionTextEdit::InsertAndReplace(edit) => (edit.insert, edit.new_text),
+    }
+}
+
+fn completion_item_from_lsp(item: lsp_types::CompletionItem) -> CompletionItem {
+    let label = item.label;
+    let insert_text = item
+        .insert_text
+        .unwrap_or_else(|| label.clone());
+    let filter_text = item
+        .filter_text
+        .unwrap_or_else(|| label.clone());
+    let kind = item.kind.as_ref().and_then(enum_u32);
+    let documentation = item
+        .documentation
+        .map(documentation_value_text)
+        .unwrap_or_default();
+    let text_edit = item.text_edit.map(completion_text_edit_from_lsp);
+    let additional_text_edits = item.additional_text_edits.unwrap_or_default();
+    let command = item.command.and_then(completion_command_from_lsp);
+    CompletionItem {
+        label,
+        detail: item.detail.unwrap_or_default(),
+        insert_text,
+        filter_text,
+        kind,
+        documentation,
+        text_edit,
+        additional_text_edits,
+        command,
+    }
+}
+
+fn normalize_completion_item_value(raw: &Value) -> Value {
+    let mut value = raw.clone();
+    if let Some(obj) = value.as_object_mut() {
+        if let Some(Value::String(name)) = obj.get("command").cloned() {
+            if name.is_empty() {
+                obj.remove("command");
+                obj.remove("arguments");
+            } else {
+                let arguments = obj.remove("arguments").unwrap_or_else(|| json!([]));
+                obj.insert(
+                    "command".into(),
+                    json!({
+                        "title": name,
+                        "command": name,
+                        "arguments": arguments,
+                    }),
+                );
+            }
+        }
+    }
+    value
+}
+
+fn parse_completion_item_fallback(raw: &Value) -> Option<CompletionItem> {
+    let label = raw.get("label")?.as_str()?.to_string();
+    let detail = raw
+        .get("detail")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let documentation = match raw.get("documentation") {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Object(obj)) => obj
             .get("value")
-            .and_then(|x| x.as_str())
+            .and_then(Value::as_str)
             .unwrap_or("")
             .to_string(),
-        Value::Array(items) => items
-            .iter()
-            .map(documentation_text)
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n\n"),
         _ => String::new(),
-    }
+    };
+    let insert_text = raw
+        .get("insertText")
+        .and_then(Value::as_str)
+        .unwrap_or(&label)
+        .to_string();
+    let filter_text = raw
+        .get("filterText")
+        .and_then(Value::as_str)
+        .unwrap_or(&label)
+        .to_string();
+    let kind = raw
+        .get("kind")
+        .and_then(Value::as_u64)
+        .and_then(|kind| u32::try_from(kind).ok());
+    let text_edit = raw.get("textEdit").and_then(|te| {
+        if let Some(edit) = deserialize_lsp::<lsp_types::CompletionTextEdit>(te) {
+            return Some(completion_text_edit_from_lsp(edit));
+        }
+        let new_text = te.get("newText")?.as_str()?.to_string();
+        let range_val = te.get("range").or_else(|| te.get("insert"))?;
+        let range = deserialize_lsp::<LspRange>(range_val)?;
+        Some((range, new_text))
+    });
+    let additional_text_edits = raw
+        .get("additionalTextEdits")
+        .and_then(Value::as_array)
+        .map(|edits| {
+            edits
+                .iter()
+                .filter_map(|v| deserialize_lsp::<TextEdit>(v))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let command = raw.get("command").and_then(|cmd| {
+        if let Some(name) = cmd.as_str() {
+            if name.is_empty() {
+                return None;
+            }
+            let arguments = raw
+                .get("arguments")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            Some(CompletionCommand {
+                title: name.to_string(),
+                command: name.to_string(),
+                arguments,
+            })
+        } else {
+            let name = cmd
+                .get("command")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())?
+                .to_string();
+            let title = cmd
+                .get("title")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&name)
+                .to_string();
+            let arguments = cmd
+                .get("arguments")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            Some(CompletionCommand {
+                title,
+                command: name,
+                arguments,
+            })
+        }
+    });
+    Some(CompletionItem {
+        label,
+        detail,
+        insert_text,
+        filter_text,
+        kind,
+        documentation,
+        text_edit,
+        additional_text_edits,
+        command,
+    })
 }
 
 pub fn parse_completion(result: &Value) -> Vec<CompletionItem> {
@@ -820,121 +1563,71 @@ pub fn parse_completion(result: &Value) -> Vec<CompletionItem> {
 /// Parse a completion response, returning the items and whether the server
 /// marked the list incomplete (the client should re-request as the user types).
 pub fn parse_completion_list(result: &Value) -> (Vec<CompletionItem>, bool) {
-    let (raw_items, incomplete): (Vec<&Value>, bool) =
-        if let Some(items) = result.get("items").and_then(|v| v.as_array()) {
+    let (raw_items, incomplete): (Vec<&Value>, bool) = match result {
+        Value::Object(map) if map.get("items").is_some_and(Value::is_array) => {
+            if let Some(list) = deserialize_lsp::<lsp_types::CompletionList>(result) {
+                return (
+                    list.items
+                        .into_iter()
+                        .map(completion_item_from_lsp)
+                        .collect(),
+                    list.is_incomplete,
+                );
+            }
             (
-                items.iter().collect(),
-                result
-                    .get("isIncomplete")
+                map.get("items")
+                    .and_then(Value::as_array)
+                    .map(|items| items.iter().collect())
+                    .unwrap_or_default(),
+                map.get("isIncomplete")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
             )
-        } else if let Some(items) = result.as_array() {
+        }
+        Value::Array(items) => {
+            if let Some(parsed) = deserialize_lsp::<Vec<lsp_types::CompletionItem>>(result) {
+                return (
+                    parsed.into_iter().map(completion_item_from_lsp).collect(),
+                    false,
+                );
+            }
             (items.iter().collect(), false)
-        } else {
-            return (Vec::new(), false);
-        };
+        }
+        _ => return (Vec::new(), false),
+    };
     let mut out = Vec::with_capacity(raw_items.len());
     for raw in raw_items {
-        let Some(label) = raw.get("label").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let detail = raw
-            .get("detail")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let documentation = raw
-            .get("documentation")
-            .map(documentation_text)
-            .unwrap_or_default();
-        let insert_text = raw
-            .get("insertText")
-            .and_then(|v| v.as_str())
-            .unwrap_or(label)
-            .to_string();
-        let filter_text = raw
-            .get("filterText")
-            .and_then(|v| v.as_str())
-            .unwrap_or(label)
-            .to_string();
-        let kind = raw
-            .get("kind")
-            .and_then(|v| v.as_u64())
-            .map(|k| k as u32);
-        let text_edit = raw.get("textEdit").and_then(|te| {
-            let new_text = te.get("newText")?.as_str()?.to_string();
-            let range_val = te.get("range").or_else(|| te.get("insert"))?;
-            let range: LspRange = serde_json::from_value(range_val.clone()).ok()?;
-            Some((range, new_text))
-        });
-        let additional_text_edits = raw
-            .get("additionalTextEdits")
-            .and_then(Value::as_array)
-            .map(|edits| {
-                edits
-                    .iter()
-                    .filter_map(|v| serde_json::from_value::<TextEdit>(v.clone()).ok())
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        let command = raw.get("command").and_then(|cmd| {
-            if let Some(name) = cmd.as_str() {
-                if name.is_empty() {
-                    return None;
-                }
-                let arguments = raw
-                    .get("arguments")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                Some(CompletionCommand {
-                    title: name.to_string(),
-                    command: name.to_string(),
-                    arguments,
-                })
-            } else {
-                let name = cmd
-                    .get("command")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())?
-                    .to_string();
-                let title = cmd
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(&name)
-                    .to_string();
-                let arguments = cmd
-                    .get("arguments")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                Some(CompletionCommand {
-                    title,
-                    command: name,
-                    arguments,
-                })
-            }
-        });
-        out.push(CompletionItem {
-            label: label.to_string(),
-            detail,
-            insert_text,
-            filter_text,
-            kind,
-            documentation,
-            text_edit,
-            additional_text_edits,
-            command,
-        });
+        let normalized = normalize_completion_item_value(raw);
+        if let Some(item) = deserialize_lsp::<lsp_types::CompletionItem>(&normalized) {
+            out.push(completion_item_from_lsp(item));
+        } else if let Some(item) = parse_completion_item_fallback(raw) {
+            out.push(item);
+        }
     }
     (out, incomplete)
 }
 
+fn marked_string_text(marked: lsp_types::MarkedString) -> String {
+    match marked {
+        lsp_types::MarkedString::String(text) => text,
+        lsp_types::MarkedString::LanguageString(code) => code.value,
+    }
+}
+
 pub fn parse_hover(result: &Value) -> Option<String> {
-    let contents = result.get("contents")?;
-    let text = documentation_text(contents);
+    let hover = deserialize_lsp::<lsp_types::Hover>(result)?;
+    let parts: Vec<String> = match hover.contents {
+        lsp_types::HoverContents::Scalar(marked) => vec![marked_string_text(marked)],
+        lsp_types::HoverContents::Array(items) => {
+            items.into_iter().map(marked_string_text).collect()
+        }
+        lsp_types::HoverContents::Markup(content) => vec![content.value],
+    };
+    let text = parts
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
     if text.trim().is_empty() {
         None
     } else {
@@ -942,93 +1635,64 @@ pub fn parse_hover(result: &Value) -> Option<String> {
     }
 }
 
-fn utf16_slice(text: &str, start: u64, end: u64) -> String {
-    if end <= start {
-        return String::new();
-    }
-    let mut out = String::new();
-    let mut unit = 0u64;
-    for ch in text.chars() {
-        let next = unit + ch.len_utf16() as u64;
-        if unit >= start && next <= end {
-            out.push(ch);
-        }
-        unit = next;
-        if unit >= end {
-            break;
-        }
-    }
-    out
-}
-
 /// Parse `textDocument/signatureHelp` responses or normalized signature help
 /// returned by extension providers.
 pub fn parse_signature_help(result: &Value) -> Option<SignatureHelpData> {
-    let items = result.get("signatures")?.as_array()?;
-    let mut signatures = Vec::with_capacity(items.len());
-    for item in items {
-        let label = item
-            .get("label")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        if label.is_empty() {
+    let help = deserialize_lsp::<lsp_types::SignatureHelp>(result)?;
+    let mut signatures = Vec::with_capacity(help.signatures.len());
+    for signature in help.signatures {
+        if signature.label.is_empty() {
             continue;
         }
-        let documentation = item
-            .get("documentation")
-            .map(documentation_text)
+        let documentation = signature
+            .documentation
+            .map(documentation_value_text)
             .unwrap_or_default();
-        let mut parameters = Vec::new();
-        if let Some(list) = item.get("parameters").and_then(Value::as_array) {
-            for param in list {
-                let raw_label = param.get("label").unwrap_or(&Value::Null);
-                let (label_text, label_range) = match raw_label {
-                    Value::String(text) => (text.clone(), None),
-                    Value::Array(pair) if pair.len() >= 2 => {
-                        let start = pair[0].as_u64().unwrap_or(0);
-                        let end = pair[1].as_u64().unwrap_or(0);
-                        let sc = char_col_from_utf16(&label, start as u32);
-                        let ec = char_col_from_utf16(&label, end as u32);
-                        let text: String = label.chars().skip(sc).take(ec.saturating_sub(sc)).collect();
+        let parameters = signature
+            .parameters
+            .unwrap_or_default()
+            .into_iter()
+            .map(|param| {
+                let (label_text, label_range) = match param.label {
+                    lsp_types::ParameterLabel::Simple(text) => (text, None),
+                    lsp_types::ParameterLabel::LabelOffsets([start, end]) => {
+                        let sc = char_col_from_utf16(&signature.label, start);
+                        let ec = char_col_from_utf16(&signature.label, end);
+                        let text = signature
+                            .label
+                            .chars()
+                            .skip(sc)
+                            .take(ec.saturating_sub(sc))
+                            .collect();
                         (text, Some((sc, ec)))
                     }
-                    _ => (raw_label.as_str().unwrap_or("").to_string(), None),
                 };
-                let documentation = param
-                    .get("documentation")
-                    .map(documentation_text)
-                    .unwrap_or_default();
-                parameters.push(SignatureParameter {
+                SignatureParameter {
                     label: label_text,
                     label_range,
-                    documentation,
-                });
-            }
-        }
-        let active_parameter = item
-            .get("activeParameter")
-            .and_then(Value::as_u64)
-            .map(|v| v as usize);
+                    documentation: param
+                        .documentation
+                        .map(documentation_value_text)
+                        .unwrap_or_default(),
+                }
+            })
+            .collect();
         signatures.push(SignatureInformation {
-            label,
+            label: signature.label,
             documentation,
             parameters,
-            active_parameter,
+            active_parameter: signature.active_parameter.map(|v| v as usize),
         });
     }
     if signatures.is_empty() {
         return None;
     }
-    let active_signature = result
-        .get("activeSignature")
-        .and_then(Value::as_u64)
-        .unwrap_or(0) as usize;
-    let active_signature = active_signature.min(signatures.len() - 1);
-    let active_parameter = result
-        .get("activeParameter")
-        .and_then(Value::as_u64)
-        .unwrap_or(0) as usize;
+    let active_signature = help
+        .active_signature
+        .map(|v| v as usize)
+        .unwrap_or(0)
+        .min(signatures.len() - 1);
+    let active_parameter = help.active_parameter.map(|v| v as usize).unwrap_or(0);
     Some(SignatureHelpData {
         signatures,
         active_signature,
@@ -1036,25 +1700,26 @@ pub fn parse_signature_help(result: &Value) -> Option<SignatureHelpData> {
     })
 }
 
-pub fn parse_locations(result: &Value) -> Vec<LspLocation> {
-    fn one(v: &Value) -> Option<LspLocation> {
-        let uri = v
-            .get("uri")
-            .or_else(|| v.get("targetUri"))
-            .and_then(|u| u.as_str())?;
-        let range_val = v
-            .get("range")
-            .or_else(|| v.get("targetSelectionRange"))
-            .or_else(|| v.get("targetRange"))?;
-        let range: LspRange = serde_json::from_value(range_val.clone()).ok()?;
-        Some(LspLocation {
-            path: path_from_uri(uri)?,
-            range,
-        })
+fn location_from_lsp(value: &Value) -> Option<LspLocation> {
+    if let Some(location) = deserialize_lsp::<lsp_types::Location>(value) {
+        return Some(LspLocation {
+            path: path_from_lsp_uri(&location.uri)?,
+            range: location.range,
+        });
     }
+    if let Some(link) = deserialize_lsp::<lsp_types::LocationLink>(value) {
+        return Some(LspLocation {
+            path: path_from_lsp_uri(&link.target_uri)?,
+            range: link.target_selection_range,
+        });
+    }
+    None
+}
+
+pub fn parse_locations(result: &Value) -> Vec<LspLocation> {
     match result {
-        Value::Array(items) => items.iter().filter_map(one).collect(),
-        Value::Object(_) => one(result).into_iter().collect(),
+        Value::Array(items) => items.iter().filter_map(location_from_lsp).collect(),
+        Value::Object(_) => location_from_lsp(result).into_iter().collect(),
         _ => Vec::new(),
     }
 }
@@ -1102,6 +1767,72 @@ pub fn symbol_kind_label(kind: u32) -> &'static str {
     }
 }
 
+#[allow(deprecated)]
+fn push_document_symbol(
+    symbol: lsp_types::DocumentSymbol,
+    path: &PathBuf,
+    container: Option<&str>,
+    out: &mut Vec<SymbolItem>,
+) {
+    let name = symbol.name;
+    let kind = enum_u32(&symbol.kind).unwrap_or(0);
+    let detail = container
+        .map(str::to_string)
+        .unwrap_or_else(|| symbol_kind_label(kind).to_string());
+    out.push(SymbolItem {
+        name: name.clone(),
+        detail,
+        kind,
+        path: path.clone(),
+        range: symbol.range,
+        selection: symbol.selection_range,
+    });
+    if let Some(children) = symbol.children {
+        for child in children {
+            push_document_symbol(child, path, Some(&name), out);
+        }
+    }
+}
+
+fn push_symbol_information(info: lsp_types::SymbolInformation, out: &mut Vec<SymbolItem>) {
+    let Some(path) = path_from_lsp_uri(&info.location.uri) else {
+        return;
+    };
+    let kind = enum_u32(&info.kind).unwrap_or(0);
+    let detail = info
+        .container_name
+        .unwrap_or_else(|| symbol_kind_label(kind).to_string());
+    out.push(SymbolItem {
+        name: info.name,
+        detail,
+        kind,
+        path,
+        range: info.location.range,
+        selection: info.location.range,
+    });
+}
+
+fn push_workspace_symbol(symbol: lsp_types::WorkspaceSymbol, out: &mut Vec<SymbolItem>) {
+    let lsp_types::OneOf::Left(location) = symbol.location else {
+        return;
+    };
+    let Some(path) = path_from_lsp_uri(&location.uri) else {
+        return;
+    };
+    let kind = enum_u32(&symbol.kind).unwrap_or(0);
+    let detail = symbol
+        .container_name
+        .unwrap_or_else(|| symbol_kind_label(kind).to_string());
+    out.push(SymbolItem {
+        name: symbol.name,
+        detail,
+        kind,
+        path,
+        range: location.range,
+        selection: location.range,
+    });
+}
+
 /// Parse `textDocument/documentSymbol` results: hierarchical `DocumentSymbol[]`
 /// (which use `default_uri` for the file) or flat `SymbolInformation[]`.
 pub fn parse_symbols(result: &Value, default_uri: Option<&str>) -> Vec<SymbolItem> {
@@ -1109,54 +1840,38 @@ pub fn parse_symbols(result: &Value, default_uri: Option<&str>) -> Vec<SymbolIte
     let Some(items) = result.as_array() else {
         return out;
     };
-    fn flatten(
-        value: &Value,
-        uri_hint: Option<&str>,
-        container: Option<&str>,
-        out: &mut Vec<SymbolItem>,
-    ) {
-        let Some(name) = value.get("name").and_then(|v| v.as_str()) else {
-            return;
-        };
-        let kind = value.get("kind").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-        let location = value.get("location");
-        let uri = location
-            .and_then(|l| l.get("uri"))
-            .and_then(|u| u.as_str())
-            .or(uri_hint);
-        let range_val = value.get("range").or_else(|| location.and_then(|l| l.get("range")));
-        let selection_val = value.get("selectionRange").or(range_val.clone());
-        if let (Some(uri), Some(range_val)) = (uri, range_val) {
-            if let Some(path) = path_from_uri(uri) {
-                if let Ok(range) = serde_json::from_value::<LspRange>(range_val.clone()) {
-                    let selection = selection_val
-                        .and_then(|v| serde_json::from_value::<LspRange>(v.clone()).ok())
-                        .unwrap_or(range);
-                    let detail = value
-                        .get("containerName")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string)
-                        .or_else(|| container.map(|c| c.to_string()))
-                        .unwrap_or_else(|| symbol_kind_label(kind).to_string());
-                    out.push(SymbolItem {
-                        name: name.to_string(),
-                        detail,
-                        kind,
-                        path,
-                        range,
-                        selection,
-                    });
+    let default_path = default_uri.and_then(path_from_uri);
+    if let Some(response) = deserialize_lsp::<lsp_types::DocumentSymbolResponse>(result) {
+        match response {
+            lsp_types::DocumentSymbolResponse::Flat(symbols) => {
+                for info in symbols {
+                    push_symbol_information(info, &mut out);
+                }
+            }
+            lsp_types::DocumentSymbolResponse::Nested(symbols) => {
+                if let Some(path) = &default_path {
+                    for symbol in symbols {
+                        push_document_symbol(symbol, path, None, &mut out);
+                    }
                 }
             }
         }
-        if let Some(children) = value.get("children").and_then(|c| c.as_array()) {
-            for child in children {
-                flatten(child, uri, Some(name), out);
-            }
-        }
+        return out;
     }
     for item in items {
-        flatten(item, default_uri, None, &mut out);
+        if let Some(symbol) = deserialize_lsp::<lsp_types::DocumentSymbol>(item) {
+            if let Some(path) = &default_path {
+                push_document_symbol(symbol, path, None, &mut out);
+            }
+            continue;
+        }
+        if let Some(info) = deserialize_lsp::<lsp_types::SymbolInformation>(item) {
+            push_symbol_information(info, &mut out);
+            continue;
+        }
+        if let Some(symbol) = deserialize_lsp::<lsp_types::WorkspaceSymbol>(item) {
+            push_workspace_symbol(symbol, &mut out);
+        }
     }
     out
 }
@@ -1167,7 +1882,7 @@ pub fn parse_text_edits(result: &Value) -> Vec<TextEdit> {
     };
     items
         .iter()
-        .filter_map(|v| serde_json::from_value::<TextEdit>(v.clone()).ok())
+        .filter_map(|v| deserialize_lsp::<TextEdit>(v))
         .collect()
 }
 
@@ -1188,9 +1903,17 @@ pub fn parse_document_highlights(result: &Value) -> Vec<DocumentHighlight> {
     items
         .iter()
         .filter_map(|item| {
-            let range = serde_json::from_value::<LspRange>(item.get("range")?.clone()).ok()?;
-            let kind = item.get("kind").and_then(|v| v.as_u64()).unwrap_or(1).max(1) as u32;
-            Some(DocumentHighlight { range, kind })
+            let highlight = deserialize_lsp::<lsp_types::DocumentHighlight>(item)?;
+            let kind = highlight
+                .kind
+                .as_ref()
+                .and_then(enum_u32)
+                .unwrap_or(1)
+                .max(1);
+            Some(DocumentHighlight {
+                range: highlight.range,
+                kind,
+            })
         })
         .collect()
 }
@@ -1212,22 +1935,18 @@ pub fn parse_document_links(result: &Value) -> Vec<DocumentLink> {
     items
         .iter()
         .filter_map(|item| {
-            let range = serde_json::from_value::<LspRange>(item.get("range")?.clone()).ok()?;
-            let target = item
-                .get("target")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            let path = target.as_deref().and_then(path_from_uri);
-            let tooltip = item
-                .get("tooltip")
-                .map(documentation_text)
-                .unwrap_or_default();
+            let link = deserialize_lsp::<lsp_types::DocumentLink>(item)?;
+            let target = link
+                .target
+                .as_ref()
+                .map(|uri| uri.as_str().to_string())
+                .filter(|target| !target.is_empty());
+            let path = link.target.as_ref().and_then(path_from_lsp_uri);
             Some(DocumentLink {
-                range,
+                range: link.range,
                 target,
                 path,
-                tooltip,
+                tooltip: link.tooltip.unwrap_or_default(),
             })
         })
         .collect()
@@ -1236,16 +1955,10 @@ pub fn parse_document_links(result: &Value) -> Vec<DocumentLink> {
 /// Parse `textDocument/selectionRange` results into per-position chains,
 /// innermost range first, outermost range last.
 pub fn parse_selection_ranges(result: &Value) -> Vec<Vec<LspRange>> {
-    fn collect(node: &Value, chain: &mut Vec<LspRange>) {
-        let Some(range_val) = node.get("range") else {
-            return;
-        };
-        let Ok(range) = serde_json::from_value::<LspRange>(range_val.clone()) else {
-            return;
-        };
-        chain.push(range);
-        if let Some(parent) = node.get("parent") {
-            collect(parent, chain);
+    fn collect(node: lsp_types::SelectionRange, chain: &mut Vec<LspRange>) {
+        chain.push(node.range);
+        if let Some(parent) = node.parent {
+            collect(*parent, chain);
         }
     }
     let Some(items) = result.as_array() else {
@@ -1255,7 +1968,9 @@ pub fn parse_selection_ranges(result: &Value) -> Vec<Vec<LspRange>> {
         .iter()
         .map(|item| {
             let mut chain = Vec::new();
-            collect(item, &mut chain);
+            if let Some(range) = deserialize_lsp::<lsp_types::SelectionRange>(item) {
+                collect(range, &mut chain);
+            }
             chain
         })
         .filter(|chain| !chain.is_empty())
@@ -1283,12 +1998,23 @@ pub fn parse_color_informations(result: &Value) -> Vec<ColorInformation> {
     items
         .iter()
         .filter_map(|item| {
-            let range = serde_json::from_value::<LspRange>(item.get("range")?.clone()).ok()?;
+            if let Some(info) = deserialize_lsp::<lsp_types::ColorInformation>(item) {
+                return Some(ColorInformation {
+                    range: info.range,
+                    color: ColorValue {
+                        red: info.color.red,
+                        green: info.color.green,
+                        blue: info.color.blue,
+                        alpha: info.color.alpha,
+                    },
+                });
+            }
+            let range = deserialize_lsp::<LspRange>(item.get("range")?)?;
             let color = item.get("color")?.as_object()?;
             let channel = |key: &str, default: f32| {
                 color
                     .get(key)
-                    .and_then(|v| v.as_f64())
+                    .and_then(Value::as_f64)
                     .map(|v| v as f32)
                     .unwrap_or(default)
             };
@@ -1319,6 +2045,22 @@ pub fn parse_color_presentations(result: &Value) -> Vec<ColorPresentation> {
     items
         .iter()
         .filter_map(|item| {
+            if let Some(presentation) = deserialize_lsp::<lsp_types::ColorPresentation>(item) {
+                let text_edit = presentation.text_edit;
+                let additional_text_edits =
+                    presentation.additional_text_edits.unwrap_or_default();
+                if presentation.label.is_empty()
+                    && text_edit.is_none()
+                    && additional_text_edits.is_empty()
+                {
+                    return None;
+                }
+                return Some(ColorPresentation {
+                    label: presentation.label,
+                    text_edit,
+                    additional_text_edits,
+                });
+            }
             if !item.is_object() {
                 return None;
             }
@@ -1329,14 +2071,14 @@ pub fn parse_color_presentations(result: &Value) -> Vec<ColorPresentation> {
                 .to_string();
             let text_edit = item
                 .get("textEdit")
-                .and_then(|v| serde_json::from_value::<TextEdit>(v.clone()).ok());
+                .and_then(|v| deserialize_lsp::<TextEdit>(v));
             let additional_text_edits = item
                 .get("additionalTextEdits")
                 .and_then(|v| v.as_array())
                 .map(|edits| {
                     edits
                         .iter()
-                        .filter_map(|v| serde_json::from_value::<TextEdit>(v.clone()).ok())
+                        .filter_map(|v| deserialize_lsp::<TextEdit>(v))
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
@@ -1352,8 +2094,9 @@ pub fn parse_color_presentations(result: &Value) -> Vec<ColorPresentation> {
         .collect()
 }
 
-/// Parse extension-provided folding ranges (`{start, end}` 0-based lines) into
-/// sorted, de-duplicated inclusive line ranges clipped to the document.
+/// Parse standard LSP or extension-provided folding ranges (`{start, end}` and
+/// `{startLine, endLine}` 0-based lines) into sorted, de-duplicated inclusive
+/// line ranges clipped to the document.
 pub fn parse_folding_ranges(result: &Value, line_count: usize) -> Vec<(usize, usize)> {
     let Some(items) = result.as_array() else {
         return Vec::new();
@@ -1362,19 +2105,34 @@ pub fn parse_folding_ranges(result: &Value, line_count: usize) -> Vec<(usize, us
         return Vec::new();
     }
     let last_line = line_count - 1;
-    let mut ranges: Vec<(usize, usize)> = Vec::new();
-    for item in items {
-        let start = item
-            .get("start")
-            .and_then(Value::as_i64)
-            .or_else(|| item.get("startLine").and_then(Value::as_i64));
-        let end = item
-            .get("end")
-            .and_then(Value::as_i64)
-            .or_else(|| item.get("endLine").and_then(Value::as_i64));
-        let (Some(start), Some(end)) = (start, end) else {
-            continue;
-        };
+    let mut raw_ranges: Vec<(i64, i64)> = Vec::new();
+    if let Some(parsed) = deserialize_lsp::<Vec<lsp_types::FoldingRange>>(result) {
+        raw_ranges.extend(
+            parsed
+                .into_iter()
+                .map(|range| (i64::from(range.start_line), i64::from(range.end_line))),
+        );
+    } else {
+        for item in items {
+            if let Some(range) = deserialize_lsp::<lsp_types::FoldingRange>(item) {
+                raw_ranges.push((i64::from(range.start_line), i64::from(range.end_line)));
+                continue;
+            }
+            let start = item
+                .get("start")
+                .and_then(Value::as_i64)
+                .or_else(|| item.get("startLine").and_then(Value::as_i64));
+            let end = item
+                .get("end")
+                .and_then(Value::as_i64)
+                .or_else(|| item.get("endLine").and_then(Value::as_i64));
+            if let (Some(start), Some(end)) = (start, end) {
+                raw_ranges.push((start, end));
+            }
+        }
+    }
+    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(raw_ranges.len());
+    for (start, end) in raw_ranges {
         if start < 0 || end <= start {
             continue;
         }
@@ -1418,7 +2176,7 @@ struct Shared {
     child: Mutex<Option<Child>>,
     closed: AtomicBool,
     capabilities: Mutex<ServerCapabilities>,
-    workspace_folders: Option<Value>,
+    workspace_folders: Option<Vec<lsp_types::WorkspaceFolder>>,
 }
 
 impl Shared {
@@ -1465,7 +2223,7 @@ impl Shared {
         self.initialized.store(true, Ordering::SeqCst);
         self.send_raw(Message::Notification(Notification::new(
             "initialized".into(),
-            json!({}),
+            lsp_types::InitializedParams {},
         )));
         for msg in pending.drain(..) {
             self.send_raw(msg);
@@ -1545,10 +2303,7 @@ impl LspClient {
         let stderr = child.stderr.take();
         let (tx, rx) = std::sync::mpsc::channel::<Message>();
         let params = initialize_params(spec);
-        let workspace_folders = params
-            .get("workspaceFolders")
-            .filter(|v| !v.is_null())
-            .cloned();
+        let workspace_folders = params.workspace_folders.clone();
         let shared = Arc::new(Shared {
             tx: Mutex::new(Some(tx)),
             initialized: AtomicBool::new(false),
@@ -1772,81 +2527,126 @@ impl LspClient {
     }
 }
 
-fn initialize_params(spec: &ServerSpec) -> Value {
+#[allow(deprecated)]
+fn initialize_params(spec: &ServerSpec) -> lsp_types::InitializeParams {
     let root = spec.root.as_ref().filter(|r| r.is_dir()).cloned();
     let root_uri = root.as_ref().map(|r| uri_from_path(r));
     let root_path = root.as_ref().map(|r| r.to_string_lossy().into_owned());
-    let folders = root
-        .as_ref()
-        .map(|r| {
-            vec![json!({
-                "uri": uri_from_path(r),
-                "name": r.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "workspace".into()),
-            })]
-        })
-        .unwrap_or_default();
-    json!({
-        "processId": std::process::id(),
-        "clientInfo": { "name": "bucode", "version": env!("CARGO_PKG_VERSION") },
-        "rootUri": root_uri,
-        "rootPath": root_path,
-        "workspaceFolders": if folders.is_empty() { Value::Null } else { Value::Array(folders) },
-        "capabilities": {
-            "workspace": {
-                "configuration": true,
-                "workspaceFolders": true,
-                "applyEdit": false,
-                "didChangeConfiguration": { "dynamicRegistration": false }
-            },
-            "textDocument": {
-                "synchronization": {
-                    "dynamicRegistration": false,
-                    "willSave": false,
-                    "willSaveWaitUntil": false,
-                    "didSave": true
+    let workspace_folders = root.as_ref().map(|r| {
+        vec![lsp_types::WorkspaceFolder {
+            uri: uri_from_path(r),
+            name: r
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "workspace".into()),
+        }]
+    });
+    let capabilities = lsp_types::ClientCapabilities {
+        workspace: Some(lsp_types::WorkspaceClientCapabilities {
+            configuration: Some(true),
+            workspace_folders: Some(true),
+            apply_edit: Some(false),
+            did_change_configuration: Some(
+                lsp_types::DidChangeConfigurationClientCapabilities {
+                    dynamic_registration: Some(false),
                 },
-                "completion": {
-                    "dynamicRegistration": false,
-                    "contextSupport": false,
-                    "completionItem": {
-                        "snippetSupport": false,
-                        "documentationFormat": ["markdown", "plaintext"],
-                        "insertReplaceSupport": false,
-                        "resolveSupport": { "properties": [] }
-                    }
-                },
-                "hover": {
-                    "dynamicRegistration": false,
-                    "contentFormat": ["markdown", "plaintext"]
-                },
-                "definition": { "dynamicRegistration": false, "linkSupport": false },
-                "formatting": { "dynamicRegistration": false },
-                "documentSymbol": {
-                    "dynamicRegistration": false,
-                    "hierarchicalDocumentSymbolSupport": true
-                },
-                "rename": { "dynamicRegistration": false, "prepareSupport": false },
-                "references": { "dynamicRegistration": false },
-                "codeAction": {
-                    "dynamicRegistration": false,
-                    "isPreferredSupport": true,
-                    "codeActionLiteralSupport": {
-                        "codeActionKind": {
-                            "valueSet": [
-                                "quickfix",
-                                "refactor",
-                                "refactor.extract",
-                                "refactor.inline",
-                                "refactor.rewrite",
-                                "source"
-                            ]
-                        }
-                    }
-                },
-                "publishDiagnostics": { "relatedInformation": false, "versionSupport": false }
-            }
-        }
-    })
+            ),
+            ..Default::default()
+        }),
+        text_document: Some(lsp_types::TextDocumentClientCapabilities {
+            synchronization: Some(lsp_types::TextDocumentSyncClientCapabilities {
+                dynamic_registration: Some(false),
+                will_save: Some(false),
+                will_save_wait_until: Some(false),
+                did_save: Some(true),
+            }),
+            completion: Some(lsp_types::CompletionClientCapabilities {
+                dynamic_registration: Some(false),
+                context_support: Some(false),
+                completion_item: Some(lsp_types::CompletionItemCapability {
+                    snippet_support: Some(false),
+                    documentation_format: Some(vec![
+                        lsp_types::MarkupKind::Markdown,
+                        lsp_types::MarkupKind::PlainText,
+                    ]),
+                    insert_replace_support: Some(false),
+                    resolve_support: Some(
+                        lsp_types::CompletionItemCapabilityResolveSupport {
+                            properties: Vec::new(),
+                        },
+                    ),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            hover: Some(lsp_types::HoverClientCapabilities {
+                dynamic_registration: Some(false),
+                content_format: Some(vec![
+                    lsp_types::MarkupKind::Markdown,
+                    lsp_types::MarkupKind::PlainText,
+                ]),
+            }),
+            definition: Some(lsp_types::GotoCapability {
+                dynamic_registration: Some(false),
+                link_support: Some(false),
+            }),
+            formatting: Some(lsp_types::DocumentFormattingClientCapabilities {
+                dynamic_registration: Some(false),
+            }),
+            document_symbol: Some(lsp_types::DocumentSymbolClientCapabilities {
+                dynamic_registration: Some(false),
+                hierarchical_document_symbol_support: Some(true),
+                ..Default::default()
+            }),
+            rename: Some(lsp_types::RenameClientCapabilities {
+                dynamic_registration: Some(false),
+                prepare_support: Some(false),
+                ..Default::default()
+            }),
+            references: Some(lsp_types::ReferenceClientCapabilities {
+                dynamic_registration: Some(false),
+            }),
+            code_action: Some(lsp_types::CodeActionClientCapabilities {
+                dynamic_registration: Some(false),
+                is_preferred_support: Some(true),
+                code_action_literal_support: Some(lsp_types::CodeActionLiteralSupport {
+                    code_action_kind: lsp_types::CodeActionKindLiteralSupport {
+                        value_set: [
+                            "quickfix",
+                            "refactor",
+                            "refactor.extract",
+                            "refactor.inline",
+                            "refactor.rewrite",
+                            "source",
+                        ]
+                        .into_iter()
+                        .map(str::to_string)
+                        .collect(),
+                    },
+                }),
+                ..Default::default()
+            }),
+            publish_diagnostics: Some(lsp_types::PublishDiagnosticsClientCapabilities {
+                related_information: Some(false),
+                version_support: Some(false),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    lsp_types::InitializeParams {
+        process_id: Some(std::process::id()),
+        client_info: Some(lsp_types::ClientInfo {
+            name: "bucode".into(),
+            version: Some(env!("CARGO_PKG_VERSION").into()),
+        }),
+        root_path,
+        root_uri,
+        workspace_folders,
+        capabilities,
+        ..Default::default()
+    }
 }
 
 fn handle_incoming(shared: &Arc<Shared>, msg: &Message, callback: &LspCallback) {
@@ -1855,18 +2655,33 @@ fn handle_incoming(shared: &Arc<Shared>, msg: &Message, callback: &LspCallback) 
             // Server -> client request: answer with the least surprising default.
             let result = match req.method.as_str() {
                 "workspace/configuration" => {
-                    let n = req
-                        .params
-                        .pointer("/items")
-                        .and_then(|v| v.as_array())
-                        .map(|a| a.len())
-                        .unwrap_or(0);
+                    let n = serde_json::from_value::<lsp_types::ConfigurationParams>(
+                        req.params.clone(),
+                    )
+                    .map(|params| params.items.len())
+                    .unwrap_or_else(|_| {
+                        req.params
+                            .pointer("/items")
+                            .and_then(Value::as_array)
+                            .map(Vec::len)
+                            .unwrap_or(0)
+                    });
                     Value::Array(vec![Value::Null; n])
                 }
-                "workspace/applyEdit" => json!({ "applied": false }),
-                "workspace/workspaceFolders" => {
-                    shared.workspace_folders.clone().unwrap_or(Value::Null)
+                "workspace/applyEdit" => {
+                    let response = lsp_types::ApplyWorkspaceEditResponse {
+                        applied: false,
+                        failure_reason: None,
+                        failed_change: None,
+                    };
+                    serde_json::to_value(response)
+                        .unwrap_or_else(|_| json!({ "applied": false }))
                 }
+                "workspace/workspaceFolders" => shared
+                    .workspace_folders
+                    .as_ref()
+                    .and_then(|folders| serde_json::to_value(folders).ok())
+                    .unwrap_or(Value::Null),
                 _ => Value::Null,
             };
             shared.send_raw(Message::Response(Response::new_ok(
@@ -1881,13 +2696,33 @@ fn handle_incoming(shared: &Arc<Shared>, msg: &Message, callback: &LspCallback) 
                 }
             }
             "window/logMessage" | "window/showMessage" => {
-                let level = not.params.pointer("/type").and_then(|v| v.as_i64()).unwrap_or(3);
-                let message = not
-                    .params
-                    .pointer("/message")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
+                let parsed = if not.method == "window/showMessage" {
+                    deserialize_lsp::<lsp_types::ShowMessageParams>(&not.params)
+                        .map(|params| (params.typ, params.message))
+                } else {
+                    deserialize_lsp::<lsp_types::LogMessageParams>(&not.params)
+                        .map(|params| (params.typ, params.message))
+                };
+                let (level, message) = match parsed {
+                    Some((typ, message)) => {
+                        let level = serde_json::to_value(&typ)
+                            .ok()
+                            .and_then(|value| value.as_i64())
+                            .unwrap_or(3);
+                        (level, message)
+                    }
+                    None => (
+                        not.params
+                            .pointer("/type")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(3),
+                        not.params
+                            .pointer("/message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                    ),
+                };
                 if !message.is_empty() {
                     callback(LspEvent::Log { level, message });
                 }
@@ -1904,8 +2739,17 @@ fn handle_incoming(shared: &Arc<Shared>, msg: &Message, callback: &LspCallback) 
                         shared.stop();
                     }
                     Ok(result) => {
-                        let capabilities =
-                            ServerCapabilities::parse(result.pointer("/capabilities"));
+                        let capabilities = match deserialize_lsp::<lsp_types::InitializeResult>(
+                            result,
+                        ) {
+                            Some(init) => ServerCapabilities::from_lsp(
+                                &init.capabilities,
+                                result.pointer("/capabilities"),
+                            ),
+                            None => ServerCapabilities::parse(
+                                result.pointer("/capabilities"),
+                            ),
+                        };
                         *shared
                             .capabilities
                             .lock()
@@ -1959,13 +2803,37 @@ mod tests {
     fn uri_round_trip_with_spaces_and_unicode() {
         let path = std::env::temp_dir().join("bucode uri test é/file name.rs");
         let uri = uri_from_path(&path);
-        assert!(uri.starts_with("file:///"), "{uri}");
-        assert!(!uri.contains(' '), "{uri}");
-        let back = path_from_uri(&uri).unwrap();
+        let uri_text = uri.as_str();
+        assert!(uri_text.starts_with("file:///"), "{uri_text}");
+        assert!(!uri_text.contains(' '), "{uri_text}");
+        let back = path_from_uri(uri_text).unwrap();
         // The file does not exist so canonicalize leaves the path as-is; the
         // temp dir may be a symlink on some systems, compare file name + tail.
         assert!(back.ends_with("file name.rs"), "{back:?}");
-        assert!(uri.contains("%20"), "{uri}");
+        assert!(uri_text.contains("%20"), "{uri_text}");
+        assert!(uri_text.contains("%C3%A9"), "{uri_text}");
+        assert_eq!(path_from_lsp_uri(&uri).unwrap(), back);
+    }
+
+    #[test]
+    fn typed_uri_rejects_non_file_schemes_and_remote_authorities() {
+        assert_eq!(
+            path_from_uri("file:///tmp/dir/file%20name.rs"),
+            Some(PathBuf::from("/tmp/dir/file name.rs"))
+        );
+        assert_eq!(
+            path_from_uri("file://localhost/tmp/a.rs"),
+            Some(PathBuf::from("/tmp/a.rs"))
+        );
+        assert_eq!(path_from_uri("https://example.com/tmp/a.rs"), None);
+        assert_eq!(path_from_uri("untitled:Untitled-1"), None);
+        assert_eq!(path_from_uri("file://remotehost/tmp/a.rs"), None);
+        assert_eq!(path_from_uri("not a uri"), None);
+
+        let parsed: lsp_types::Uri = "file:///tmp/%C3%A9.rs".parse().unwrap();
+        assert_eq!(path_from_lsp_uri(&parsed), Some(PathBuf::from("/tmp/é.rs")));
+        let remote: lsp_types::Uri = "file://server/share/x.rs".parse().unwrap();
+        assert_eq!(path_from_lsp_uri(&remote), None);
     }
 
     #[test]
@@ -1995,6 +2863,220 @@ mod tests {
     }
 
     #[test]
+    fn frames_request_notification_and_response_variants() {
+        let mut buf = Vec::new();
+        let messages = [
+            Message::Request(Request::new(
+                RequestId::from("req-7".to_string()),
+                "textDocument/hover".into(),
+                json!({"line": 1}),
+            )),
+            Message::Notification(Notification::new(
+                "textDocument/didOpen".into(),
+                json!({"text": "héllo"}),
+            )),
+            Message::Response(Response::new_ok(
+                RequestId::from(9),
+                json!({"contents": "ok"}),
+            )),
+            Message::Response(Response::new_err(
+                RequestId::from(10),
+                -32602,
+                "invalid params".to_string(),
+            )),
+        ];
+        for msg in &messages {
+            msg.write(&mut buf).unwrap();
+        }
+        // Null params are omitted on the wire and restore as null.
+        let mut no_params = Vec::new();
+        Message::Request(Request::new(RequestId::from(11), "shutdown".into(), ()))
+            .write(&mut no_params)
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&no_params).contains("params"));
+
+        let mut cursor = Cursor::new(buf);
+        match Message::read(&mut cursor).unwrap().unwrap() {
+            Message::Request(req) => {
+                assert_eq!(req.id, RequestId::from("req-7".to_string()));
+                assert_eq!(req.method, "textDocument/hover");
+                assert_eq!(req.params, json!({"line": 1}));
+            }
+            other => panic!("expected request, got {other:?}"),
+        }
+        match Message::read(&mut cursor).unwrap().unwrap() {
+            Message::Notification(notif) => {
+                assert_eq!(notif.method, "textDocument/didOpen");
+                assert_eq!(notif.params, json!({"text": "héllo"}));
+            }
+            other => panic!("expected notification, got {other:?}"),
+        }
+        match Message::read(&mut cursor).unwrap().unwrap() {
+            Message::Response(resp) => {
+                assert_eq!(resp.id, RequestId::from(9));
+                match resp.response_result {
+                    Ok(result) => assert_eq!(result, json!({"contents": "ok"})),
+                    Err(err) => panic!("expected ok response, got error {err:?}"),
+                }
+            }
+            other => panic!("expected response, got {other:?}"),
+        }
+        match Message::read(&mut cursor).unwrap().unwrap() {
+            Message::Response(resp) => {
+                assert_eq!(resp.id, RequestId::from(10));
+                match resp.response_result {
+                    Ok(result) => panic!("expected error response, got {result:?}"),
+                    Err(err) => {
+                        assert_eq!(err.code, -32602);
+                        assert_eq!(err.message, "invalid params");
+                        assert!(err.data.is_none());
+                    }
+                }
+            }
+            other => panic!("expected error response, got {other:?}"),
+        }
+        assert!(Message::read(&mut cursor).unwrap().is_none());
+        let mut cursor = Cursor::new(no_params);
+        match Message::read(&mut cursor).unwrap().unwrap() {
+            Message::Request(req) => {
+                assert_eq!(req.id, RequestId::from(11));
+                assert_eq!(req.params, Value::Null);
+            }
+            other => panic!("expected request, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn capabilities_default_permissive_and_explicit_false() {
+        let default = ServerCapabilities::default();
+        assert_eq!(ServerCapabilities::parse(None), default);
+        assert_eq!(ServerCapabilities::parse(Some(&Value::Null)), default);
+        assert_eq!(ServerCapabilities::parse(Some(&json!({}))), default);
+        let missing_sync = ServerCapabilities::parse(Some(&json!({"hoverProvider": true})));
+        assert_eq!(missing_sync.sync_kind, TextDocumentSyncKind::Incremental);
+        assert!(missing_sync.open_close);
+        assert!(missing_sync.save);
+        assert!(missing_sync.hover);
+
+        let disabled = ServerCapabilities::parse(Some(&json!({
+            "completionProvider": false,
+            "signatureHelpProvider": false,
+            "onTypeFormattingProvider": false,
+            "hoverProvider": false,
+            "definitionProvider": false,
+            "referencesProvider": false,
+            "documentSymbolProvider": false,
+            "workspaceSymbolProvider": false,
+            "documentFormattingProvider": false,
+            "documentRangeFormattingProvider": false,
+            "renameProvider": false,
+            "codeActionProvider": false,
+            "executeCommandProvider": false,
+            "documentHighlightProvider": false,
+            "documentLinkProvider": false,
+            "colorProvider": false,
+            "selectionRangeProvider": false
+        })));
+        assert!(!disabled.completion.enabled);
+        assert!(!disabled.signature_help.enabled);
+        assert!(!disabled.on_type_formatting.enabled);
+        assert!(!disabled.hover);
+        assert!(!disabled.definition);
+        assert!(!disabled.references);
+        assert!(!disabled.document_symbol);
+        assert!(!disabled.workspace_symbol);
+        assert!(!disabled.formatting);
+        assert!(!disabled.range_formatting);
+        assert!(!disabled.rename);
+        assert!(!disabled.code_action);
+        assert!(!disabled.execute_command);
+        assert!(!disabled.document_highlight);
+        assert!(!disabled.document_link);
+        assert!(!disabled.document_color);
+        assert!(!disabled.selection_range);
+    }
+
+    #[test]
+    fn capabilities_parse_sync_nuances_and_triggers() {
+        let full = ServerCapabilities::parse(Some(&json!({"textDocumentSync": 1})));
+        assert_eq!(full.sync_kind, TextDocumentSyncKind::Full);
+        assert!(full.open_close);
+        assert!(full.save);
+
+        let none = ServerCapabilities::parse(Some(&json!({"textDocumentSync": 0})));
+        assert_eq!(none.sync_kind, TextDocumentSyncKind::None);
+
+        let incremental = ServerCapabilities::parse(Some(&json!({"textDocumentSync": 2})));
+        assert_eq!(incremental.sync_kind, TextDocumentSyncKind::Incremental);
+
+        let unknown_kind = ServerCapabilities::parse(Some(&json!({"textDocumentSync": 99})));
+        assert_eq!(unknown_kind.sync_kind, TextDocumentSyncKind::Incremental);
+
+        let null_open_close = ServerCapabilities::parse(Some(&json!({
+            "textDocumentSync": {"change": 1, "openClose": null}
+        })));
+        assert_eq!(null_open_close.sync_kind, TextDocumentSyncKind::Full);
+        assert!(!null_open_close.open_close);
+        assert!(null_open_close.save);
+
+        let null_save = ServerCapabilities::parse(Some(&json!({
+            "textDocumentSync": {"openClose": true, "save": null}
+        })));
+        assert_eq!(null_save.sync_kind, TextDocumentSyncKind::Incremental);
+        assert!(null_save.open_close);
+        assert!(!null_save.save);
+
+        let false_sync = ServerCapabilities::parse(Some(&json!({
+            "textDocumentSync": {"change": 2, "openClose": false, "save": false}
+        })));
+        assert_eq!(false_sync.sync_kind, TextDocumentSyncKind::Incremental);
+        assert!(!false_sync.open_close);
+        assert!(!false_sync.save);
+
+        let include_text = ServerCapabilities::parse(Some(&json!({
+            "textDocumentSync": {"change": 1, "save": {"includeText": true}}
+        })));
+        assert!(include_text.save);
+        assert!(include_text.save_include_text);
+
+        let providers = ServerCapabilities::parse(Some(&json!({
+            "completionProvider": {
+                "triggerCharacters": [".", "::"],
+                "resolveProvider": true,
+                "firstTriggerCharacter": ">",
+                "moreTriggerCharacter": ["#"]
+            },
+            "signatureHelpProvider": {
+                "triggerCharacters": ["("],
+                "firstTriggerCharacter": "[",
+                "moreTriggerCharacter": ["<", "("]
+            },
+            "onTypeFormattingProvider": {
+                "firstTriggerCharacter": "}",
+                "moreTriggerCharacter": [";", ","]
+            },
+            "definitionProvider": {"workDoneProgress": true},
+            "executeCommandProvider": {"commands": ["mock.run"]}
+        })));
+        assert!(providers.completion.enabled);
+        assert_eq!(
+            providers.completion.trigger_characters,
+            vec![".", "::", ">", "#"]
+        );
+        assert!(providers.completion.resolve);
+        assert_eq!(
+            providers.signature_help.trigger_characters,
+            vec!["(", "[", "<"]
+        );
+        assert_eq!(
+            providers.on_type_formatting.trigger_characters,
+            vec!["}", ";", ","]
+        );
+        assert!(providers.definition);
+        assert!(providers.execute_command);
+    }
+
+    #[test]
     fn parses_diagnostics_and_severity() {
         let params = json!({
             "uri": "file:///tmp/foo%20bar.rs",
@@ -2012,6 +3094,56 @@ mod tests {
         assert_eq!(diags[0].source.as_deref(), Some("rustc"));
         assert_eq!(diags[0].code_text().as_deref(), Some("E0308"));
         assert_eq!(diags[1].severity_code(), 1);
+    }
+
+    #[test]
+    fn diagnostics_tags_and_to_lsp_json() {
+        let (_, parsed) = parse_diagnostics(&json!({
+            "uri": "file:///tmp/diag.rs",
+            "diagnostics": [{
+                "range": {"start": {"line": 0, "character": 1}, "end": {"line": 0, "character": 4}},
+                "severity": 2,
+                "code": 42,
+                "source": "mock",
+                "message": "unused",
+                "tags": [1, 2]
+            }]
+        }))
+        .unwrap();
+        let diag = &parsed[0];
+        assert_eq!(diag.severity, Some(2));
+        assert_eq!(diag.code, Some(json!(42)));
+        assert_eq!(diag.source.as_deref(), Some("mock"));
+        assert_eq!(diag.message, "unused");
+        assert_eq!(diag.tags, Some(vec![1, 2]));
+
+        let json = diag.to_lsp_json();
+        assert_eq!(json["severity"], json!(2));
+        assert_eq!(json["code"], json!(42));
+        assert_eq!(json["source"], json!("mock"));
+        assert_eq!(json["message"], json!("unused"));
+        assert_eq!(json["tags"], json!([1, 2]));
+        assert_eq!(json["range"]["start"]["line"], json!(0));
+
+        let minimal = Diagnostic {
+            range: LspRange {
+                start: LspPosition { line: 3, character: 0 },
+                end: LspPosition { line: 3, character: 2 },
+            },
+            severity: None,
+            code: None,
+            source: None,
+            message: "plain".into(),
+            tags: None,
+        };
+        let json = minimal.to_lsp_json();
+        let object = json.as_object().unwrap();
+        assert_eq!(json["message"], json!("plain"));
+        assert_eq!(json["range"]["start"]["line"], json!(3));
+        assert!(object.get("severity").is_none());
+        assert!(object.get("code").is_none());
+        assert!(object.get("source").is_none());
+        assert!(object.get("tags").is_none());
     }
 
     #[test]
@@ -2060,6 +3192,61 @@ mod tests {
     }
 
     #[test]
+    fn parses_completion_list_incomplete_and_malformed_items() {
+        let (items, incomplete) = parse_completion_list(&json!({
+            "isIncomplete": true,
+            "items": [{
+                "label": "insert_replace",
+                "textEdit": {
+                    "newText": "replacement",
+                    "insert": {"start": {"line": 1, "character": 2}, "end": {"line": 1, "character": 4}},
+                    "replace": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 8}}
+                }
+            }]
+        }));
+        assert!(incomplete);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].label, "insert_replace");
+        assert_eq!(items[0].insert_text, "insert_replace");
+        let (range, new_text) = items[0].text_edit.as_ref().unwrap();
+        assert_eq!(
+            *range,
+            LspRange {
+                start: LspPosition { line: 1, character: 2 },
+                end: LspPosition { line: 1, character: 4 },
+            }
+        );
+        assert_eq!(new_text, "replacement");
+
+        let (items, incomplete) = parse_completion_list(&json!({
+            "isIncomplete": false,
+            "items": [
+                {"label": "legacy", "insertText": "legacy()", "command": "legacy.run", "arguments": [1, "x"]},
+                {"label": "empty_command", "command": "", "arguments": [true]},
+                {"detail": "missing label"},
+                {"label": "still_ok", "kind": 3, "documentation": "docs"}
+            ]
+        }));
+        assert!(!incomplete);
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].label, "legacy");
+        assert_eq!(items[0].insert_text, "legacy()");
+        assert_eq!(
+            items[0].command,
+            Some(CompletionCommand {
+                title: "legacy.run".into(),
+                command: "legacy.run".into(),
+                arguments: vec![json!(1), json!("x")],
+            })
+        );
+        assert_eq!(items[1].label, "empty_command");
+        assert_eq!(items[1].command, None);
+        assert_eq!(items[2].label, "still_ok");
+        assert_eq!(items[2].kind, Some(3));
+        assert_eq!(items[2].documentation, "docs");
+    }
+
+    #[test]
     fn parses_signature_help_and_parameter_offsets() {
         let help = parse_signature_help(&json!({
             "signatures": [
@@ -2104,16 +3291,26 @@ mod tests {
         let ranges = parse_folding_ranges(
             &json!([
                 {"start": 5, "end": 9},
-                {"start": 1, "end": 2, "kind": "region"},
+                {"startLine": 1, "endLine": 2, "kind": "region"},
                 {"start": 1, "end": 4},
-                {"start": 3, "end": 3},
+                {"startLine": 3, "endLine": 3},
                 {"start": 2, "end": 1},
-                {"start": 20, "end": 25},
-                {"start": 0, "end": 99}
+                {"startLine": 20, "endLine": 25},
+                {"start": 0, "end": 99},
+                {"startLine": 6, "endLine": 9, "kind": "imports"}
             ]),
             8,
         );
-        assert_eq!(ranges, vec![(0, 7), (1, 4), (5, 7)]);
+        assert_eq!(ranges, vec![(0, 7), (1, 4), (5, 7), (6, 7)]);
+        let standard = parse_folding_ranges(
+            &json!([
+                {"startLine": 4, "endLine": 7},
+                {"startLine": 1, "endLine": 3, "kind": "comment"},
+                {"startLine": 2, "endLine": 3}
+            ]),
+            6,
+        );
+        assert_eq!(standard, vec![(1, 3), (2, 3), (4, 5)]);
         assert!(parse_folding_ranges(&json!(null), 8).is_empty());
         assert!(parse_folding_ranges(&json!([{"start": 0, "end": 2}]), 1).is_empty());
     }
@@ -2242,6 +3439,108 @@ mod tests {
         assert_eq!(edit.files[0].1[1].new_text, "two");
         assert_eq!(edit.edit_count(), 2);
         assert!(parse_workspace_edit(&json!(null)).is_empty());
+    }
+
+    #[test]
+    fn parses_workspace_edit_resource_ops_versions_and_fallback() {
+        let edit = parse_workspace_edit(&json!({
+            "changes": {
+                "file:///tmp/ignored.rs": [{
+                    "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
+                    "newText": "ignored"
+                }]
+            },
+            "documentChanges": [
+                {
+                    "textDocument": {"uri": "file:///tmp/a.rs", "version": 4},
+                    "edits": [{
+                        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 2}},
+                        "newText": "A"
+                    }]
+                },
+                {
+                    "kind": "create",
+                    "uri": "file:///tmp/created.rs",
+                    "options": {"overwrite": true, "ignoreIfExists": true}
+                },
+                {
+                    "kind": "rename",
+                    "oldUri": "file:///tmp/old.rs",
+                    "newUri": "file:///tmp/new.rs",
+                    "options": {"overwrite": true, "ignoreIfExists": true}
+                },
+                {
+                    "kind": "delete",
+                    "uri": "file:///tmp/deleted.rs",
+                    "options": {"recursive": true, "ignoreIfNotExists": true}
+                },
+                {
+                    "textDocument": {"uri": "file:///tmp/noversion.rs", "version": null},
+                    "edits": []
+                }
+            ]
+        }));
+        assert_eq!(edit.files.len(), 1);
+        assert_eq!(edit.files[0].0, PathBuf::from("/tmp/a.rs"));
+        assert_eq!(edit.files[0].1.len(), 1);
+        assert_eq!(edit.files[0].1[0].new_text, "A");
+        assert_eq!(edit.versions.get(&PathBuf::from("/tmp/a.rs")), Some(&4));
+        assert!(!edit.versions.contains_key(&PathBuf::from("/tmp/noversion.rs")));
+        assert_eq!(
+            edit.resource_operations,
+            vec![
+                ResourceOperation {
+                    kind: ResourceOperationKind::Create,
+                    path: PathBuf::from("/tmp/created.rs"),
+                    new_path: None,
+                    overwrite: true,
+                    ignore_if_exists: true,
+                    ignore_if_not_exists: false,
+                    recursive: false,
+                },
+                ResourceOperation {
+                    kind: ResourceOperationKind::Rename,
+                    path: PathBuf::from("/tmp/old.rs"),
+                    new_path: Some(PathBuf::from("/tmp/new.rs")),
+                    overwrite: true,
+                    ignore_if_exists: true,
+                    ignore_if_not_exists: false,
+                    recursive: false,
+                },
+                ResourceOperation {
+                    kind: ResourceOperationKind::Delete,
+                    path: PathBuf::from("/tmp/deleted.rs"),
+                    new_path: None,
+                    overwrite: false,
+                    ignore_if_exists: false,
+                    ignore_if_not_exists: true,
+                    recursive: true,
+                },
+            ]
+        );
+        assert_eq!(edit.edit_count(), 1);
+        assert!(!edit.is_empty());
+
+        // Malformed typed payload falls back per item so valid edits survive.
+        let fallback = parse_workspace_edit(&json!({
+            "documentChanges": [
+                {
+                    "textDocument": {"uri": "file:///tmp/fallback.rs", "version": 7},
+                    "edits": [
+                        {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}, "newText": "ok"},
+                        {"range": "bad", "newText": "broken"}
+                    ]
+                },
+                {"kind": "create", "uri": "file:///tmp/fallback_new.rs"}
+            ]
+        }));
+        assert_eq!(fallback.files.len(), 1);
+        assert_eq!(fallback.files[0].0, PathBuf::from("/tmp/fallback.rs"));
+        assert_eq!(fallback.files[0].1.len(), 1);
+        assert_eq!(fallback.files[0].1[0].new_text, "ok");
+        assert_eq!(fallback.versions.get(&PathBuf::from("/tmp/fallback.rs")), Some(&7));
+        assert_eq!(fallback.resource_operations.len(), 1);
+        assert_eq!(fallback.resource_operations[0].kind, ResourceOperationKind::Create);
     }
 
     #[test]
