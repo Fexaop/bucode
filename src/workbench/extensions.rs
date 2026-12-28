@@ -83,6 +83,152 @@ fn ext_host_scope_states() -> std::sync::MutexGuard<'static, HashMap<ExtHostScop
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Latest-query slot for the marketplace search worker. Rapid typing replaces
+/// the pending query instead of spawning a sleeping thread per keystroke.
+struct MarketplaceSearchJob {
+    base: String,
+    query: String,
+    generation: u64,
+}
+
+struct MarketplaceSearchState {
+    job: Option<MarketplaceSearchJob>,
+    closed: bool,
+}
+
+pub(super) struct MarketplaceSearchScheduler {
+    shared: Arc<(Mutex<MarketplaceSearchState>, std::sync::Condvar)>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl MarketplaceSearchScheduler {
+    fn spawn(
+        ui: UiSender,
+        weak: WeakEntity<Workbench>,
+    ) -> Result<Self, String> {
+        let shared = Arc::new((
+            Mutex::new(MarketplaceSearchState {
+                job: None,
+                closed: false,
+            }),
+            std::sync::Condvar::new(),
+        ));
+        let worker_shared = Arc::clone(&shared);
+        let thread = thread::Builder::new()
+            .name("bucode-marketplace-search".into())
+            .spawn(move || marketplace_search_worker(worker_shared, ui, weak))
+            .map_err(|e| format!("cannot start marketplace search worker: {e}"))?;
+        Ok(Self {
+            shared,
+            thread: Some(thread),
+        })
+    }
+
+    fn schedule(&self, job: MarketplaceSearchJob) -> bool {
+        if self.thread.is_none() {
+            return false;
+        }
+        let (lock, cv) = &*self.shared;
+        let mut state = lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.closed {
+            return false;
+        }
+        state.job = Some(job);
+        cv.notify_one();
+        true
+    }
+
+    pub(super) fn shutdown(&mut self) {
+        let (lock, cv) = &*self.shared;
+        {
+            let mut state = lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.closed = true;
+            state.job = None;
+        }
+        cv.notify_all();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for MarketplaceSearchScheduler {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn marketplace_search_worker(
+    shared: Arc<(Mutex<MarketplaceSearchState>, std::sync::Condvar)>,
+    ui: UiSender,
+    weak: WeakEntity<Workbench>,
+) {
+    let (lock, cv) = &*shared;
+    loop {
+        let mut state = lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut job = loop {
+            if state.closed {
+                return;
+            }
+            if let Some(job) = state.job.take() {
+                break job;
+            }
+            state = cv
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        };
+        let mut deadline = Instant::now() + Duration::from_millis(90);
+        loop {
+            if state.closed {
+                return;
+            }
+            if let Some(newer) = state.job.take() {
+                job = newer;
+                deadline = Instant::now() + Duration::from_millis(90);
+            }
+            let now = Instant::now();
+            let Some(remaining) = deadline.checked_duration_since(now) else {
+                break;
+            };
+            let (next, timeout) = cv
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = next;
+            if timeout.timed_out() || state.closed || state.job.is_some() {
+                continue;
+            }
+        }
+        drop(state);
+        let result = marketplace::search(&job.base, &job.query);
+        let generation = job.generation;
+        let _ = ui.send(move |app| {
+            weak.update(app, |wb, cx| {
+                if wb.ext_search_generation != generation {
+                    return;
+                }
+                wb.ext_marketplace_loading = false;
+                match result {
+                    Ok(items) => {
+                        wb.ext_marketplace_results = items;
+                        wb.ext_marketplace_error = None;
+                    }
+                    Err(err) => {
+                        wb.ext_marketplace_results.clear();
+                        wb.ext_marketplace_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        });
+    }
+}
+
 fn ext_retry_delay(attempts: u32) -> Duration {
     let exponent = attempts.saturating_sub(1).min(20);
     let millis = EXT_HOST_RETRY_BASE_MS
@@ -5676,35 +5822,35 @@ impl Workbench {
         }
         self.ext_marketplace_loading = true;
         self.ext_marketplace_error = None;
-        let base = self.marketplace_base_url.clone();
-        let sender = cx.ui_sender();
-        let weak = cx.weak_entity();
-        let _ = std::thread::Builder::new()
-            .name("bucode-marketplace-search".into())
-            .spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(90));
-                let result = marketplace::search(&base, &query);
-                let sender = sender.clone();
-                let _ = sender.send(move |app| {
-                    weak.update(app, |wb, cx| {
-                        if wb.ext_search_generation != generation {
-                            return;
-                        }
-                        wb.ext_marketplace_loading = false;
-                        match result {
-                            Ok(items) => {
-                                wb.ext_marketplace_results = items;
-                                wb.ext_marketplace_error = None;
-                            }
-                            Err(err) => {
-                                wb.ext_marketplace_results.clear();
-                                wb.ext_marketplace_error = Some(err);
-                            }
-                        }
-                        cx.notify();
-                    });
-                });
-            });
+        if self.ext_marketplace_scheduler.is_none() {
+            match MarketplaceSearchScheduler::spawn(cx.ui_sender(), cx.weak_entity()) {
+                Ok(scheduler) => self.ext_marketplace_scheduler = Some(scheduler),
+                Err(error) => {
+                    self.ext_marketplace_loading = false;
+                    self.ext_marketplace_results.clear();
+                    self.ext_marketplace_error = Some(error);
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        let job = MarketplaceSearchJob {
+            base: self.marketplace_base_url.clone(),
+            query,
+            generation,
+        };
+        let scheduled = self
+            .ext_marketplace_scheduler
+            .as_ref()
+            .is_some_and(|scheduler| scheduler.schedule(job));
+        if !scheduled {
+            if let Some(mut scheduler) = self.ext_marketplace_scheduler.take() {
+                scheduler.shutdown();
+            }
+            self.ext_marketplace_loading = false;
+            self.ext_marketplace_results.clear();
+            self.ext_marketplace_error = Some("Marketplace search worker stopped".to_string());
+        }
         cx.notify();
     }
 
@@ -5750,7 +5896,8 @@ impl Workbench {
         let sender = cx.ui_sender();
         let weak = cx.weak_entity();
         let display_id = id.clone();
-        let _ = std::thread::Builder::new()
+        let pending_key = key.clone();
+        let spawned = std::thread::Builder::new()
             .name("bucode-vsix-install".into())
             .spawn(move || {
                 let result = marketplace::download_vsix(&url, &tmp)
@@ -5758,11 +5905,17 @@ impl Workbench {
                 let _ = std::fs::remove_file(&tmp);
                 let _ = sender.send(move |app| {
                     weak.update(app, |wb, cx| {
-                        wb.on_marketplace_install_finished(&display_id, &key, result, cx);
+                        wb.on_marketplace_install_finished(&display_id, &pending_key, result, cx);
                         cx.notify();
                     });
                 });
             });
+        if let Err(error) = spawned {
+            self.ext_pending_installs.remove(&key);
+            let message = format!("cannot start install worker: {error}");
+            self.status_message = Some(format!("Install failed for {id}: {message}"));
+            self.push_output(format!("[extension] install failed for {id}: {message}"));
+        }
         cx.notify();
     }
 

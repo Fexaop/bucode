@@ -1910,6 +1910,7 @@ pub struct Workbench {
     pub ext_marketplace_results: Vec<MarketplaceExtension>,
     pub ext_marketplace_loading: bool,
     pub ext_marketplace_error: Option<String>,
+    ext_marketplace_scheduler: Option<extensions::MarketplaceSearchScheduler>,
     pub ext_pending_installs: HashSet<String>,
     pub marketplace_base_url: String,
     ext_search_generation: u64,
@@ -2149,6 +2150,7 @@ impl Workbench {
             ext_marketplace_results: Vec::new(),
             ext_marketplace_loading: false,
             ext_marketplace_error: None,
+            ext_marketplace_scheduler: None,
             ext_pending_installs: HashSet::new(),
             marketplace_base_url: crate::services::marketplace::default_base_url(),
             ext_search_generation: 0,
@@ -5729,6 +5731,9 @@ impl Drop for Workbench {
         if let Some(mut scheduler) = self.search_scheduler.take() {
             // Cancel any in-flight scan before joining the worker.
             self.search_token.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            scheduler.shutdown();
+        }
+        if let Some(mut scheduler) = self.ext_marketplace_scheduler.take() {
             scheduler.shutdown();
         }
         if self.session_dirty {
