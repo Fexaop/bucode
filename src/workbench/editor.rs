@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 
+use blenderui::css::{Decl, Prop, Tok};
 use blenderui::prelude::*;
 
 use std::rc::Rc;
@@ -602,13 +603,9 @@ impl Workbench {
             self.editor_tab_menu = None;
         }
 
-        if self.hover.is_some() {
-            if e.keystroke.key == "Escape" {
-                self.hover = None;
-                cx.notify();
-                return;
-            }
-            self.hover = None;
+        if self.lsp_cancel_hover() && e.keystroke.key == "Escape" {
+            cx.notify();
+            return;
         }
         if self.completion.is_some() && self.completion_key(e, cx) {
             return;
@@ -947,12 +944,14 @@ impl Workbench {
                         open.doc.delete_word_backward();
                     }
                     self.ensure_cursor_visible();
+                    self.lsp_after_editor_edit(None, cx);
                 }
                 "delete" => {
                     if let Some(open) = self.active_doc_mut() {
                         open.doc.delete_forward();
                     }
                     self.ensure_cursor_visible();
+                    self.lsp_after_editor_edit(None, cx);
                 }
                 _ => return,
             }
@@ -1025,18 +1024,21 @@ impl Workbench {
                     open.doc.insert_newline();
                 }
                 self.ensure_cursor_visible();
+                self.lsp_after_editor_edit(None, cx);
             }
             "BackSpace" => {
                 self.multi_delete_backward();
                 self.signature_help = None;
                 self.signature_help_pending = false;
                 self.ensure_cursor_visible();
+                self.lsp_after_editor_edit(None, cx);
             }
             "Delete" => {
                 self.multi_delete_forward();
                 self.signature_help = None;
                 self.signature_help_pending = false;
                 self.ensure_cursor_visible();
+                self.lsp_after_editor_edit(None, cx);
             }
             "Tab" => {
                 self.signature_help = None;
@@ -1049,6 +1051,7 @@ impl Workbench {
                     }
                 }
                 self.ensure_cursor_visible();
+                self.lsp_after_editor_edit(None, cx);
             }
             "ISO_Left_Tab" | "BackTab" => {
                 self.signature_help = None;
@@ -1057,6 +1060,7 @@ impl Workbench {
                     open.doc.outdent();
                 }
                 self.ensure_cursor_visible();
+                self.lsp_after_editor_edit(None, cx);
             }
             "Escape" => {
                 if let Some(open) = self.active_doc_mut() {
@@ -1065,6 +1069,7 @@ impl Workbench {
                     open.doc.set_cursor(cursor, false);
                     open.extra_cursors.clear();
                 }
+                self.lsp_after_editor_edit(None, cx);
             }
             "space" => {
                 self.signature_help = None;
@@ -1072,9 +1077,11 @@ impl Workbench {
                 self.multi_insert_text(" ");
                 self.lsp_trigger_on_type_formatting(' ');
                 self.ensure_cursor_visible();
+                self.lsp_after_editor_edit(Some(' '), cx);
             }
             _ => {
                 let mut typed: Option<String> = None;
+                let mut typed_char: Option<char> = None;
                 if let Some(ch) = e.keystroke.key_char.as_deref() {
                     if !ch.is_empty() && ch.chars().all(|c| !c.is_control()) {
                         let mut chars = ch.chars();
@@ -1091,6 +1098,7 @@ impl Workbench {
                         }
                         self.ensure_cursor_visible();
                         typed = Some(ch);
+                        typed_char = single;
                     }
                 }
                 if let Some(ch) = typed {
@@ -1100,6 +1108,7 @@ impl Workbench {
                     } else {
                         self.maybe_trigger_signature_help(&ch, cx);
                     }
+                    self.lsp_after_editor_edit(typed_char, cx);
                 }
             }
         }
@@ -1493,18 +1502,23 @@ impl Workbench {
     }
 
     fn render_editor_groups(&mut self, cx: &mut Context<Self>) -> Div {
-        let Some(split) = self.split.clone() else {
+        // Move the layout out for the frame instead of cloning every group,
+        // tab list, and weight vector. No synchronous render path reads
+        // `self.split`; event listeners only read it after it is restored.
+        let Some(split) = self.split.take() else {
             return div().class("editor-groups");
         };
         let mut horizontal_resizers = 0usize;
         let mut vertical_resizers = 0usize;
-        self.render_editor_layout_node(
+        let root = self.render_editor_layout_node(
             &split.layout,
             &split,
             &mut horizontal_resizers,
             &mut vertical_resizers,
             cx,
-        )
+        );
+        self.split = Some(split);
+        root
     }
 
     fn render_editor_layout_node(
@@ -1530,10 +1544,10 @@ impl Workbench {
                 let tabs = split
                     .groups
                     .get(group)
-                    .map(|g| g.tabs.clone())
-                    .unwrap_or_default();
-                self.render_editor_group(group, active_idx, focused, &tabs, cx)
-                    .style("flex: 1; min-width: 0; min-height: 0;")
+                    .map(|g| g.tabs.as_slice())
+                    .unwrap_or(&[]);
+                self.render_editor_group(group, active_idx, focused, tabs, cx)
+                    .style(css!("flex: 1; min-width: 0; min-height: 0;"))
             }
             EditorLayout::Split {
                 id,
@@ -1556,10 +1570,6 @@ impl Workbench {
                         .copied()
                         .unwrap_or(1.0 / count.max(1) as f32)
                         .max(0.0001);
-                    let style = format!(
-                        "flex: {:.5}; min-width: 0; min-height: 0;",
-                        weight
-                    );
                     let child_el = self
                         .render_editor_layout_node(
                             child,
@@ -1568,7 +1578,8 @@ impl Workbench {
                             vertical_resizers,
                             cx,
                         )
-                        .style(style);
+                        .decl(Decl::one(Prop::named("flex"), Tok::Num(weight)))
+                        .style(css!("min-width: 0; min-height: 0;"));
                     container = container.child(child_el);
                     if index + 1 < count {
                         container = container.child(self.render_editor_split_resizer_at(
@@ -1709,8 +1720,7 @@ impl Workbench {
             let name = self.doc_display_name(i);
             let dirty = self.docs[i].doc.dirty;
             let lang = self.docs[i].doc.language;
-            let doc_path = self.docs[i].doc.path.clone();
-            let icon = self.file_icon_for(lang, doc_path.as_deref(), &name);
+            let icon = self.file_icon_for(lang, self.docs[i].doc.path.as_deref(), &name);
             let class = if active { "tab active" } else { "tab" };
             let mut tab = div()
                 .id(format!("tab-{group}-{i}"))
@@ -1884,8 +1894,7 @@ impl Workbench {
             let name = self.doc_display_name(i);
             let dirty = self.docs[i].doc.dirty;
             let lang = self.docs[i].doc.language;
-            let doc_path = self.docs[i].doc.path.clone();
-            let icon = self.file_icon_for(lang, doc_path.as_deref(), &name);
+            let icon = self.file_icon_for(lang, self.docs[i].doc.path.as_deref(), &name);
             let class = if active { "tab active" } else { "tab" };
             let mut tab = div()
                 .id(format!("tab-{i}"))
@@ -3200,7 +3209,9 @@ impl Workbench {
         }
 
         // extra cursors (multi-cursor)
-        for pos in self.docs[idx].extra_cursors.clone() {
+        let extra_cursor_count = self.docs[idx].extra_cursors.len();
+        for extra_idx in 0..extra_cursor_count {
+            let pos = self.docs[idx].extra_cursors[extra_idx];
             let row_idx = if let Some(w) = &wrap {
                 match w.row_of_position(pos.line, pos.col) {
                     Some((r, _)) => r,
@@ -3324,11 +3335,12 @@ impl Workbench {
             .class("editor-viewport")
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                cx.listener(move |this, e: &MouseDownEvent, window, cx| {
                     if this.split.is_some() {
                         this.focus_editor_group(group);
                     }
                     this.focus = FocusArea::Editor;
+                    this.lsp_pointer_activity();
                     this.completion = None;
                     this.hover = None;
                     this.signature_help = None;
@@ -3357,6 +3369,7 @@ impl Workbench {
                             }
                         }
                         this.dragging = true;
+                        window.set_pointer_capture(cx);
                     }
                     this.ensure_cursor_visible();
                     cx.notify();
@@ -3368,6 +3381,7 @@ impl Workbench {
                         this.dragging = false;
                         cx.notify();
                     }
+                    this.lsp_mouse_hover_move(e.position.x.0, e.position.y.0, cx);
                     return;
                 }
                 if !this.dragging {
@@ -3381,6 +3395,9 @@ impl Workbench {
                     this.ensure_cursor_visible();
                     cx.notify();
                 }
+            }))
+            .on_mouse_leave(cx.listener(|this, _, _, cx| {
+                this.lsp_mouse_hover_leave(cx);
             }))
             .on_mouse_up(
                 MouseButton::Left,
@@ -3405,6 +3422,7 @@ impl Workbench {
                 cx.notify();
             }))
             .on_scroll_wheel(cx.listener(|this, e: &ScrollWheelEvent, _, cx| {
+                this.lsp_pointer_activity();
                 if e.modifiers.shift {
                     this.scroll_editor(0.0, e.delta);
                 } else {
