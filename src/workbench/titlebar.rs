@@ -11,12 +11,12 @@ use crate::model::commands::{COMMANDS, CommandGroup};
 use super::icons;
 use super::{PaletteMode, Workbench};
 
-const TITLEBAR_LOGO_SRC: &str = "assets/icons/logo.svg";
-/// The logo is drawn at 20 CSS px; decode once at 4x for HiDPI scales.
+const TITLEBAR_LOGO_SRC: &str = "assets/icons/bucode-logo.svg";
+/// The logo is drawn at 19 CSS px tall; decode once at 4x for HiDPI scales.
 const TITLEBAR_LOGO_MAX_PX: u32 = 80;
 
-/// `logo.svg` declares a 512x512 intrinsic size, so it can be rasterised once
-/// without losing detail at common display scales. Icons without intrinsic
+/// `bucode-logo.svg` declares a 738x863 intrinsic size, so it can be rasterised
+/// once without losing detail at common display scales. Icons without intrinsic
 /// dimensions decode at their tiny SVG viewBox instead, so those stay on
 /// `<img src>` where the kit draws them at the physical size.
 static TITLEBAR_LOGO: LazyLock<Option<Arc<Image>>> = LazyLock::new(|| {
@@ -152,7 +152,7 @@ impl Workbench {
             .child(
                 div()
                     .class("app-icon")
-                    .child(logo.w(px(20.0)).h(px(20.0))),
+                    .child(logo.w(px(16.0)).h(px(19.0))),
             )
             .child(menubar)
             .child(center)
@@ -201,10 +201,11 @@ mod tests {
     fn cached_titlebar_logo_decodes_within_hidpi_budget() {
         let logo = TITLEBAR_LOGO
             .as_ref()
-            .expect("assets/icons/logo.svg should decode");
+            .expect("assets/icons/bucode-logo.svg should decode");
         assert!(logo.width > 0 && logo.height > 0);
-        assert_eq!(logo.width, logo.height);
+        assert!(logo.width < logo.height);
         assert!(logo.width <= TITLEBAR_LOGO_MAX_PX);
+        assert!(logo.height <= TITLEBAR_LOGO_MAX_PX);
     }
 
     #[test]

@@ -2169,6 +2169,11 @@ impl Workbench {
             ));
         div()
             .class("welcome")
+            .child(
+                img()
+                    .class("welcome-logo")
+                    .src("assets/icons/bucode-logo.svg"),
+            )
             .child(div().class("welcome-title").child("bucode"))
             .child(
                 div()
