@@ -32,7 +32,7 @@ use crate::model::document::{
 };
 use crate::model::extension_state::ExtensionState;
 use crate::model::git::GitStatus;
-use crate::model::keymap::{Chord, KeyContext, Keymap};
+use crate::model::keymap::{Chord, ExtensionKeybinding, KeyContext, Keymap, parse_sequence};
 use crate::model::debug::normalize_debug_path;
 use crate::model::session::{
     PersistedDataBreakpoint, PersistedExceptionFilter, PersistedFunctionBreakpoint,
@@ -40,7 +40,7 @@ use crate::model::session::{
     session_path,
 };
 use crate::model::settings::{
-    Settings, Theme, config_dir, user_keybindings_path, user_settings_path,
+    Settings, Theme, config_dir, parse_jsonc, user_keybindings_path, user_settings_path,
 };
 use crate::model::syntax::Language;
 use crate::model::theme::{ColorTheme, IconTheme};
@@ -179,6 +179,31 @@ pub struct ScopeSymbolCache {
     pub cursor_line: usize,
     pub header_line: Option<usize>,
     pub name: Option<String>,
+}
+
+/// One entry from `keybindings.json`, parsed once at startup/reload and cached
+/// so rebuilding the keymap after extension changes avoids re-reading disk.
+#[derive(serde::Deserialize)]
+struct UserKeybindingRaw {
+    key: String,
+    command: String,
+    #[serde(default)]
+    when: Option<String>,
+}
+
+/// Owned key snapshot for the window title. Compared by borrowing so steady
+/// frames never allocate a title string or clone paths/names.
+#[derive(Default)]
+struct WindowTitleCache {
+    title: String,
+    webview_id: Option<String>,
+    webview_title: String,
+    active: Option<usize>,
+    doc_path: Option<PathBuf>,
+    untitled: Option<String>,
+    dirty: bool,
+    root_present: bool,
+    root_name: String,
 }
 
 pub struct OpenDoc {
@@ -806,16 +831,16 @@ pub struct ExtQuickPickRequest {
 /// In-flight request to an extension language provider.
 #[derive(Clone, Debug)]
 pub enum ExtLanguagePending {
-    Completion { path: PathBuf, pos: Position },
-    Hover { path: PathBuf, pos: Position },
-    Definition { path: PathBuf, pos: Position },
-    References { path: PathBuf, pos: Position },
-    DocumentSymbol { path: PathBuf },
-    Formatting { path: PathBuf, save_after: bool },
-    FormattingRange { path: PathBuf },
+    Completion { path: PathBuf, pos: Position, version: u64, auto: bool },
+    Hover { path: PathBuf, pos: Position, version: u64 },
+    Definition { path: PathBuf, pos: Position, version: u64 },
+    References { path: PathBuf, pos: Position, version: u64 },
+    DocumentSymbol { path: PathBuf, version: u64 },
+    Formatting { path: PathBuf, save_after: bool, version: u64 },
+    FormattingRange { path: PathBuf, version: u64 },
     FoldingRanges { path: PathBuf, version: u64 },
     SemanticTokens { path: PathBuf, version: u64 },
-    SignatureHelp { path: PathBuf, pos: Position },
+    SignatureHelp { path: PathBuf, pos: Position, version: u64 },
     InlayHints { path: PathBuf, version: u64 },
     CodeLenses { path: PathBuf, version: u64 },
 }
@@ -1026,6 +1051,14 @@ pub struct CompletionState {
     pub prefix_start: Position,
     pub pos: Position,
     pub path: PathBuf,
+    /// True when the popup was opened automatically while typing. Auto
+    /// popups let the editor apply printable characters/backspace normally and
+    /// update the query from the document; explicit popups filter in place.
+    pub auto: bool,
+    /// Document version at request/update time; used to discard stale lists.
+    pub version: u64,
+    /// Server reported `isIncomplete`; typing should re-request the list.
+    pub is_incomplete: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1161,6 +1194,7 @@ pub struct HoverState {
     pub text: String,
     pub pos: Position,
     pub path: PathBuf,
+    pub version: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -1277,6 +1311,8 @@ pub struct Workbench {
     pub settings: Settings,
     pub config_dir: PathBuf,
     pub keymap: Keymap,
+    keymap_user_bindings: Vec<ExtensionKeybinding>,
+    keymap_user_warnings: Vec<String>,
     pub pending_chords: Vec<Chord>,
     session_dirty: bool,
     session_saver: DebouncedWriter,
@@ -1284,6 +1320,9 @@ pub struct Workbench {
     pub lsp_clients: HashMap<Language, LspClient>,
     lsp_spawning: HashSet<Language>,
     lsp_failed: HashSet<Language>,
+    /// Documents for which didOpen was sent to the language server, keyed by
+    /// language and canonicalized path, storing the last synced version.
+    lsp_open_docs: HashMap<(Language, PathBuf), u64>,
     pub diagnostics: HashMap<PathBuf, Vec<Diagnostic>>,
     pub completion: Option<CompletionState>,
     pub inline_completion: Option<InlineCompletionState>,
@@ -1291,6 +1330,21 @@ pub struct Workbench {
     inline_auto_pending: bool,
     inline_activity: Option<InlineActivitySnapshot>,
     pub hover: Option<HoverState>,
+    /// Generation counter used to cancel debounced mouse-hover requests.
+    hover_generation: u64,
+    /// Mouse-hover request waiting for its debounce delay to elapse.
+    hover_pending: Option<(PathBuf, Position)>,
+    /// Most recent hover request sent to a provider; stale responses for a
+    /// different position are discarded.
+    hover_requested: Option<(PathBuf, Position)>,
+    /// Set after typing to request completion once document sync has run.
+    auto_completion_pending: bool,
+    /// Set when an incomplete completion list should be refreshed after the
+    /// next document sync.
+    completion_refresh_pending: bool,
+    workspace_symbol_generation: u64,
+    workspace_symbol_pending: usize,
+    workspace_symbol_results: Vec<crate::services::lsp::SymbolItem>,
     pub signature_help: Option<SignatureHelpState>,
     signature_help_pending: bool,
     signature_help_pending_trigger: Option<(u32, Option<char>)>,
@@ -1393,6 +1447,12 @@ pub struct Workbench {
     /// Temporary theme shown while hovering a palette row (not persisted).
     pub preview_color_theme: Option<ColorTheme>,
     pub preview_icon_theme: Option<IconTheme>,
+    /// Parsed declarations and the theme they belong to for the palette
+    /// preview; refreshed only when the preview theme changes.
+    preview_theme_decls: Arc<[blenderui::css::Decl]>,
+    preview_theme_key: Option<ColorTheme>,
+    /// Cached window title and the borrowed state it was built from.
+    title_cache: WindowTitleCache,
     pub split: Option<EditorSplit>,
     /// Debugger state: launch configs, breakpoints, DAP session and views.
     pub debug: DebugState,
@@ -1420,9 +1480,37 @@ impl Workbench {
     /// sessions). `None` uses the user's config dir. Tests pass a temp dir.
     pub fn new_with_config(initial: Option<&Path>, config: Option<PathBuf>) -> Self {
         let config_dir = config.unwrap_or_else(config_dir);
-        let (_, mut warnings) = Settings::load(&config_dir, None);
+        // Resolve relative CLI paths once against the cwd so workspace
+        // settings can be loaded before the folder is opened.
+        let resolved_initial = initial.map(|path| {
+            if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                std::env::current_dir()
+                    .map(|cwd| cwd.join(path))
+                    .unwrap_or_else(|_| path.to_path_buf())
+            }
+        });
+        let explicit_file = resolved_initial.as_deref().is_some_and(|p| p.is_file());
+        let candidate = resolved_initial
+            .as_deref()
+            .and_then(|path| {
+                if path.is_dir() {
+                    Some(path.to_path_buf())
+                } else if path.is_file() {
+                    path.parent().map(|p| p.to_path_buf())
+                } else {
+                    None
+                }
+            })
+            .map(|path| path.canonicalize().unwrap_or(path));
+        let (settings, mut settings_warnings) =
+            Settings::load(&config_dir, candidate.as_deref());
+        let (keymap_user_bindings, keymap_user_warnings) =
+            Self::parse_user_keybindings(&user_keybindings_path(&config_dir));
         let mut keymap = Keymap::with_defaults();
-        warnings.extend(keymap.load_user(&user_keybindings_path(&config_dir)));
+        let mut keymap_init_warnings = keymap_user_warnings.clone();
+        keymap_init_warnings.extend(keymap.load_extension_bindings(&keymap_user_bindings));
         let mut wb = Workbench {
             workspace: Workspace::new(),
             docs: Vec::new(),
@@ -1458,15 +1546,18 @@ impl Workbench {
             notification_counter: 0,
             ext_quick_pick: None,
             ext_input_request: None,
-            settings: Settings::default(),
+            settings,
             config_dir: config_dir.clone(),
             keymap,
+            keymap_user_bindings,
+            keymap_user_warnings,
             pending_chords: Vec::new(),
             session_dirty: false,
             session_saver: DebouncedWriter::new(),
             lsp_clients: HashMap::new(),
             lsp_spawning: HashSet::new(),
             lsp_failed: HashSet::new(),
+            lsp_open_docs: HashMap::new(),
             diagnostics: HashMap::new(),
             completion: None,
             inline_completion: None,
@@ -1474,6 +1565,14 @@ impl Workbench {
             inline_auto_pending: false,
             inline_activity: None,
             hover: None,
+            hover_generation: 0,
+            hover_pending: None,
+            hover_requested: None,
+            auto_completion_pending: false,
+            completion_refresh_pending: false,
+            workspace_symbol_generation: 0,
+            workspace_symbol_pending: 0,
+            workspace_symbol_results: Vec::new(),
             signature_help: None,
             signature_help_pending: false,
             signature_help_pending_trigger: None,
@@ -1572,6 +1671,9 @@ impl Workbench {
             theme_decls: Vec::new(),
             preview_color_theme: None,
             preview_icon_theme: None,
+            preview_theme_decls: Arc::from(Vec::<blenderui::css::Decl>::new()),
+            preview_theme_key: None,
+            title_cache: WindowTitleCache::default(),
             split: None,
             debug: DebugState::default(),
             extension_state: ExtensionState::default(),
@@ -1584,45 +1686,42 @@ impl Workbench {
             probe_attempts: 0,
             gutter_w: 52.0,
         };
-        let explicit_file = initial.is_some_and(|p| p.is_file());
-        if let Some(path) = initial {
-            // Relative CLI paths (e.g. `bucode README.md`) need the current
-            // directory prefix before deriving the workspace folder; an empty
-            // parent path would otherwise leave the workspace unopened.
-            let path = if path.is_absolute() {
-                path.to_path_buf()
-            } else {
-                std::env::current_dir()
-                    .map(|cwd| cwd.join(path))
-                    .unwrap_or_else(|_| path.to_path_buf())
-            };
-            if path.is_dir() {
-                let _ = wb.workspace.open(path);
-            } else if path.is_file() {
-                if let Some(parent) = path.parent() {
-                    let _ = wb.workspace.open(parent.to_path_buf());
-                }
-                wb.load_file(&path);
-            }
+        if let Some(root) = candidate.clone() {
+            let _ = wb
+                .workspace
+                .open_with_excludes(root, &wb.settings.files_exclude);
         }
-        // Workspace settings override the user layer.
-        let (settings, ws_warnings) = Settings::load(&config_dir, wb.workspace.root.as_deref());
-        warnings.extend(ws_warnings);
-        wb.settings = settings;
-        wb.extension_state =
-            ExtensionState::load(&config_dir, wb.workspace.root.as_deref());
-        wb.apply_theme_state();
+        // If the folder failed to open (or resolved differently) load settings
+        // once more against the actual root and replace the earlier warnings
+        // so user-layer diagnostics are not duplicated.
+        if wb.workspace.root != candidate {
+            let (actual_settings, actual_warnings) =
+                Settings::load(&config_dir, wb.workspace.root.as_deref());
+            wb.settings = actual_settings;
+            settings_warnings = actual_warnings;
+        }
         if wb.workspace.set_excludes(&wb.settings.files_exclude) {
             wb.workspace.reload();
         }
+        wb.extension_state =
+            ExtensionState::load(&config_dir, wb.workspace.root.as_deref());
+        wb.apply_theme_state();
+        let session_state = load_session(&config_dir, wb.workspace.root.as_deref());
         if !explicit_file && wb.workspace.root.is_some() {
-            wb.restore_session();
+            wb.restore_session(session_state.as_ref());
         }
+        if explicit_file {
+            if let Some(path) = resolved_initial.as_deref() {
+                wb.load_file(path);
+            }
+        }
+        let mut warnings = settings_warnings;
+        warnings.extend(keymap_init_warnings);
         if !warnings.is_empty() {
             wb.status_message = Some(format!("Config: {}", warnings.join("; ")));
         }
         wb.refresh_launch_configs();
-        wb.restore_debug_breakpoints();
+        wb.restore_debug_breakpoints_from(session_state.as_ref());
         wb
     }
 
@@ -2244,13 +2343,10 @@ impl Workbench {
         };
         if self.settings.format_on_save && !self.formatting_before_save {
             let lang = self.docs[idx].doc.language;
-            if self
-                .lsp_clients
-                .get(&lang)
-                .is_some_and(|c| c.is_initialized())
-            {
+            if self.lsp_can_format(lang) || self.exthost_ready {
                 self.formatting_before_save = true;
                 self.lsp_request_formatting_for(idx, path, true);
+                self.formatting_before_save = false;
                 return;
             }
         }
@@ -2660,22 +2756,47 @@ impl Workbench {
                     .active
                     .and_then(|i| self.docs.get(i))
                     .is_some_and(|o| o.doc.path.is_none());
+                let active_idx = self.active;
+                let old_path = active_idx
+                    .and_then(|i| self.docs.get(i))
+                    .and_then(|o| o.doc.path.clone());
+                let old_lang = active_idx
+                    .and_then(|i| self.docs.get(i))
+                    .map(|o| o.doc.language);
+                let mut saved = false;
                 if let Some(open) = self.active_doc_mut() {
                     match open.doc.save_as(path.clone()) {
                         Ok(()) => {
                             open.untitled = None;
                             self.status_message = Some(format!("Saved {}", open.doc.name()));
-                            if was_new {
-                                self.workspace.reload();
-                                self.workspace.reveal(&path);
-                            }
-                            self.on_saved_path(&path);
-                            self.schedule_session_save();
+                            saved = true;
                         }
                         Err(e) => {
                             self.status_message = Some(format!("Save failed: {e}"));
                         }
                     }
+                }
+                if saved {
+                    if was_new {
+                        self.workspace.reload();
+                        self.workspace.reveal(&path);
+                    }
+                    if let (Some(old_path), Some(old_lang)) = (old_path, old_lang) {
+                        if old_path != path {
+                            self.lsp_did_close(&old_path, old_lang);
+                            if let Some(host) = self.exthost.clone() {
+                                host.did_close(old_path.clone());
+                            }
+                            self.ext_open_docs.remove(&old_path);
+                        }
+                    }
+                    if let Some(idx) = active_idx {
+                        self.lsp_did_open(idx);
+                    }
+                    self.on_saved_path(&path);
+                    self.lsp_did_save(&path);
+                    self.exthost_did_save(&path);
+                    self.schedule_session_save();
                 }
             }
             InputPurpose::TerminalShell => {
@@ -3253,6 +3374,86 @@ impl Workbench {
         parts.join(" — ")
     }
 
+    fn title_cache_matches(&self) -> bool {
+        let cache = &self.title_cache;
+        if cache.title.is_empty() {
+            return false;
+        }
+        let panel = self
+            .active_webview
+            .as_ref()
+            .and_then(|id| self.ext_webviews.get(id));
+        let (webview_id, webview_title) = match panel {
+            Some(panel) => (Some(panel.id.as_str()), panel.title.as_str()),
+            None => (None, ""),
+        };
+        if cache.webview_id.as_deref() != webview_id || cache.webview_title != webview_title {
+            return false;
+        }
+        if cache.active != self.active {
+            return false;
+        }
+        let open = self.active.and_then(|idx| self.docs.get(idx));
+        let doc_path = open.and_then(|o| o.doc.path.as_deref());
+        if cache.doc_path.as_deref() != doc_path {
+            return false;
+        }
+        let untitled = open.and_then(|o| {
+            if o.doc.path.is_none() {
+                o.untitled.as_deref()
+            } else {
+                None
+            }
+        });
+        if cache.untitled.as_deref() != untitled {
+            return false;
+        }
+        if cache.dirty != open.is_some_and(|o| o.doc.dirty) {
+            return false;
+        }
+        let root_present = self.workspace.root.is_some();
+        if cache.root_present != root_present {
+            return false;
+        }
+        if root_present && cache.root_name != self.workspace.root_name {
+            return false;
+        }
+        true
+    }
+
+    fn refresh_window_title(&mut self) {
+        if self.title_cache_matches() {
+            return;
+        }
+        let title = self.title_text();
+        let panel = self
+            .active_webview
+            .as_ref()
+            .and_then(|id| self.ext_webviews.get(id));
+        let (webview_id, webview_title) = match panel {
+            Some(panel) => (Some(panel.id.clone()), panel.title.clone()),
+            None => (None, String::new()),
+        };
+        let open = self.active.and_then(|idx| self.docs.get(idx));
+        self.title_cache = WindowTitleCache {
+            title,
+            webview_id,
+            webview_title,
+            active: self.active,
+            doc_path: open.and_then(|o| o.doc.path.clone()),
+            untitled: open.and_then(|o| {
+                if o.doc.path.is_none() {
+                    o.untitled.clone()
+                } else {
+                    None
+                }
+            }),
+            dirty: open.is_some_and(|o| o.doc.dirty),
+            root_present: self.workspace.root.is_some(),
+            root_name: self.workspace.root_name.clone(),
+        };
+    }
+
     // ---- settings / keymap -------------------------------------------------
 
     pub fn key_context(&self) -> KeyContext {
@@ -3386,6 +3587,59 @@ impl Workbench {
         ctx
     }
 
+    /// Parse `keybindings.json` once into valid cached entries plus warnings.
+    /// Rebuilding the keymap later reuses these instead of touching disk.
+    fn parse_user_keybindings(path: &Path) -> (Vec<ExtensionKeybinding>, Vec<String>) {
+        let mut warnings = Vec::new();
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return (Vec::new(), warnings);
+            }
+            Err(e) => {
+                warnings.push(format!("{}: {e}", path.display()));
+                return (Vec::new(), warnings);
+            }
+        };
+        let value = match parse_jsonc(&text) {
+            Ok(value) => value,
+            Err(e) => {
+                warnings.push(format!("{}: {e}", path.display()));
+                return (Vec::new(), warnings);
+            }
+        };
+        let items = match value {
+            Value::Array(items) => items,
+            _ => {
+                warnings.push(format!("{}: expected a JSON array", path.display()));
+                return (Vec::new(), warnings);
+            }
+        };
+        let mut entries = Vec::new();
+        for item in items {
+            let raw: UserKeybindingRaw = match serde_json::from_value(item) {
+                Ok(raw) => raw,
+                Err(e) => {
+                    warnings.push(format!("keybindings entry skipped: {e}"));
+                    continue;
+                }
+            };
+            if parse_sequence(&raw.key).is_none() {
+                warnings.push(format!("keybindings: cannot parse key {:?}", raw.key));
+                continue;
+            }
+            entries.push(ExtensionKeybinding {
+                key: raw.key,
+                command: raw.command,
+                when: raw.when,
+                mac: None,
+                linux: None,
+                win: None,
+            });
+        }
+        (entries, warnings)
+    }
+
     /// Rebuild the keymap from defaults, enabled extension contributions and
     /// the user's keybindings.json (in increasing priority order).
     pub(super) fn rebuild_keymap(&mut self) -> Vec<String> {
@@ -3408,7 +3662,8 @@ impl Workbench {
             })
             .collect();
         let mut warnings = keymap.load_extension_bindings(&bindings);
-        warnings.extend(keymap.load_user(&user_keybindings_path(&self.config_dir)));
+        warnings.extend(keymap.load_extension_bindings(&self.keymap_user_bindings));
+        warnings.extend(self.keymap_user_warnings.iter().cloned());
         self.keymap = keymap;
         warnings
     }
@@ -3419,6 +3674,10 @@ impl Workbench {
         let (settings, mut warnings) =
             Settings::load(&self.config_dir, self.workspace.root.as_deref());
         self.settings = settings;
+        let (user_bindings, user_warnings) =
+            Self::parse_user_keybindings(&user_keybindings_path(&self.config_dir));
+        self.keymap_user_bindings = user_bindings;
+        self.keymap_user_warnings = user_warnings;
         let key_warnings = self.rebuild_keymap();
         warnings.extend(key_warnings);
         self.apply_theme_state();
@@ -3604,16 +3863,21 @@ impl Workbench {
     /// persisted in the workspace session file. Session-specific verification,
     /// adapter ids and hit counts are intentionally reset.
     pub(crate) fn restore_debug_breakpoints(&mut self) {
+        let root = self.workspace.root.clone();
+        let state = load_session(&self.config_dir, root.as_deref());
+        self.restore_debug_breakpoints_from(state.as_ref());
+    }
+
+    fn restore_debug_breakpoints_from(&mut self, state: Option<&SessionState>) {
         self.debug.breakpoints.clear();
         self.debug.function_breakpoints.clear();
         self.debug.data_breakpoints.clear();
         self.debug.exception_filters.clear();
-        let root = self.workspace.root.clone();
-        let Some(state) = load_session(&self.config_dir, root.as_deref()) else {
+        let Some(state) = state else {
             return;
         };
-        let root_dir = root.clone().unwrap_or_default();
-        for bp in state.debug_source_breakpoints {
+        let root_dir = self.workspace.root.clone().unwrap_or_default();
+        for bp in &state.debug_source_breakpoints {
             if bp.path.trim().is_empty() {
                 continue;
             }
@@ -3641,18 +3905,18 @@ impl Workbench {
                 &path,
                 line,
                 column,
-                bp.condition,
-                bp.hit_condition,
-                bp.log_message,
+                bp.condition.clone(),
+                bp.hit_condition.clone(),
+                bp.log_message.clone(),
             );
         }
         self.debug.function_breakpoints = state
             .debug_function_breakpoints
-            .into_iter()
+            .iter()
             .map(|bp| FunctionBreakpoint {
-                name: bp.name,
-                condition: bp.condition,
-                hit_condition: bp.hit_condition,
+                name: bp.name.clone(),
+                condition: bp.condition.clone(),
+                hit_condition: bp.hit_condition.clone(),
                 enabled: bp.enabled,
                 verified: false,
                 dap_id: None,
@@ -3661,11 +3925,11 @@ impl Workbench {
             .collect();
         self.debug.data_breakpoints = state
             .debug_data_breakpoints
-            .into_iter()
+            .iter()
             .map(|bp| DataBreakpoint {
-                data_id: bp.data_id,
-                description: bp.description,
-                access_type: bp.access_type,
+                data_id: bp.data_id.clone(),
+                description: bp.description.clone(),
+                access_type: bp.access_type.clone(),
                 enabled: bp.enabled,
                 verified: false,
                 dap_id: None,
@@ -3674,23 +3938,24 @@ impl Workbench {
             .collect();
         self.debug.exception_filters = state
             .debug_exception_filters
-            .into_iter()
+            .iter()
             .map(|filter| ExceptionFilter {
-                id: filter.id,
-                label: filter.label,
+                id: filter.id.clone(),
+                label: filter.label.clone(),
                 default: filter.default,
                 selected: filter.selected,
                 supports_condition: filter.supports_condition,
-                condition_description: filter.condition_description,
+                condition_description: filter.condition_description.clone(),
             })
             .collect();
     }
 
-    fn restore_session(&mut self) {
-        let root = self.workspace.root.clone();
-        let Some(state) = load_session(&self.config_dir, root.as_deref()) else {
+    fn restore_session(&mut self, state: Option<&SessionState>) {
+        let Some(state) = state else {
             return;
         };
+        let root = self.workspace.root.clone();
+        let state = state.clone();
         let root_dir = root.clone().unwrap_or_default();
         let mut docs: Vec<OpenDoc> = Vec::new();
         for file in state.files {
@@ -4162,8 +4427,9 @@ impl Workbench {
             .class(class)
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
+                cx.listener(|this, _, window, cx| {
                     cx.stop_propagation();
+                    window.set_pointer_capture(cx);
                     this.resize_drag = Some(ResizeDrag::Sidebar);
                     cx.notify();
                 }),
@@ -4185,8 +4451,8 @@ impl Render for Workbench {
         let win_w = vs.width.0.max(320.0);
         let win_h = vs.height.0.max(240.0);
         self.flush_session_if_dirty();
-        self.lsp_sync_changes();
         self.ensure_lsp_services(cx);
+        self.lsp_sync_changes();
         self.ensure_watcher(cx);
         self.ensure_git_status(cx);
         self.ensure_exthost(cx);
@@ -4194,6 +4460,7 @@ impl Render for Workbench {
         self.sync_exthost_documents();
         self.sync_inline_completion_activity();
         self.flush_inline_completion_request();
+        self.flush_pending_completion(cx);
         self.flush_pending_signature_help(cx);
         self.poll_document_language_features();
         self.flush_pending_on_type_formatting();
@@ -4226,7 +4493,7 @@ impl Render for Workbench {
             if let Some(b) = window.bounds_of("charprobe") {
                 let cw = b.size.width / 10.0;
                 if cw > 1.0 {
-                    if !self.char_measured || (cw - self.char_w).abs() > 0.005 {
+                    if (cw - self.char_w).abs() > 0.005 {
                         self.char_w = cw;
                         remeasure = true;
                     }
@@ -4246,8 +4513,8 @@ impl Render for Workbench {
         if need_focus {
             window.focus_id("app");
         }
-        let title = self.title_text();
-        window.set_window_title(&title);
+        self.refresh_window_title();
+        window.set_window_title(&self.title_cache.title);
 
         let digits = self
             .active
@@ -4269,13 +4536,18 @@ impl Render for Workbench {
         }
         main = main.child(self.render_editor_col(window, cx));
 
-        let preview_theme_decls = self
-            .preview_color_theme
-            .as_ref()
-            .map(|theme| themes::shared_theme_decls(&theme.css()));
-        let theme_decls = preview_theme_decls
-            .as_deref()
-            .unwrap_or(&self.theme_decls);
+        if self.preview_color_theme != self.preview_theme_key {
+            self.preview_theme_decls = match &self.preview_color_theme {
+                Some(theme) => themes::shared_theme_decls(theme.css()),
+                None => Arc::from(Vec::<blenderui::css::Decl>::new()),
+            };
+            self.preview_theme_key = self.preview_color_theme.clone();
+        }
+        let theme_decls: &[blenderui::css::Decl] = if self.preview_color_theme.is_some() {
+            self.preview_theme_decls.as_ref()
+        } else {
+            self.theme_decls.as_slice()
+        };
         let app_class = {
             let rendered_theme = self.rendered_color_theme();
             format!(
@@ -4289,20 +4561,6 @@ impl Render for Workbench {
             .class(app_class)
             .style(theme_decls)
             .child(style().child(CSS))
-            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, window, cx| {
-                if this.resize_drag.is_some() {
-                    this.update_resize(e.position.x.0, e.position.y.0, window);
-                    cx.notify();
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    if this.resize_drag.take().is_some() {
-                        cx.notify();
-                    }
-                }),
-            )
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
                 this.handle_key(e, window, cx);
             }))
@@ -4330,6 +4588,33 @@ impl Render for Workbench {
         }
         if let Some(notes) = self.render_notifications(cx) {
             root = root.child(notes);
+        }
+        // Only attach window-wide pointer listeners while a splitter drag is
+        // active; an idle workbench pays nothing for mouse motion/up events.
+        if self.resize_drag.is_some() {
+            let weak = cx.weak_entity();
+            root = root.on_mouse_event::<MouseMoveEvent>(move |e, phase, window, app| {
+                if !phase.bubble() {
+                    return;
+                }
+                let (x, y) = (e.position.x.0, e.position.y.0);
+                weak.update(app, |this, cx| {
+                    if this.resize_drag.is_some() {
+                        this.update_resize(x, y, window);
+                        cx.notify();
+                    }
+                });
+            });
+            root = root.on_mouse_event::<MouseUpEvent>(move |e, phase, _, app| {
+                if !phase.bubble() || e.button != MouseButton::Left {
+                    return;
+                }
+                weak.update(app, |this, cx| {
+                    if this.resize_drag.take().is_some() {
+                        cx.notify();
+                    }
+                });
+            });
         }
         self.clear_doc_changes();
         root
