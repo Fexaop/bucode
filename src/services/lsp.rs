@@ -2389,10 +2389,24 @@ impl Shared {
         let tx = self.tx.lock().unwrap_or_else(|e| e.into_inner()).take();
         drop(tx);
         self.clear_pending_and_tags();
-        let child = self.child.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(mut child) = child {
+        let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(child) = child.as_mut() {
+            // Signal termination immediately (a quick syscall), but reap on a
+            // short-lived worker so shutdown never blocks the UI thread while
+            // waiting for the child to exit.
             let _ = child.kill();
-            let _ = child.wait();
+        }
+        if let Some(mut child) = child {
+            let waited = thread::Builder::new()
+                .name("bucode-lsp-reap".into())
+                .spawn(move || {
+                    let _ = child.wait();
+                });
+            if let Err(error) = waited {
+                // Thread creation failed: keep shutting down without blocking
+                // the caller; the OS reaps the already-killed child at exit.
+                let _ = error;
+            }
         }
     }
 }
