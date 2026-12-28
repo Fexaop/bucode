@@ -21,11 +21,27 @@ struct Inner {
     write_lock: Mutex<()>,
 }
 
+enum PendingWrite {
+    Ready(String),
+    /// Serialization work that can run on the writer thread after the
+    /// debounce window instead of blocking the UI thread that scheduled it.
+    Deferred(Box<dyn FnOnce() -> Option<String> + Send + 'static>),
+}
+
+impl PendingWrite {
+    fn resolve(self) -> Option<String> {
+        match self {
+            PendingWrite::Ready(contents) => Some(contents),
+            PendingWrite::Deferred(build) => build(),
+        }
+    }
+}
+
 struct WriterState {
     /// Latest snapshot per scheduled path, in scheduling order. Keeping
     /// multiple paths means saving a second file cannot discard a pending
     /// write for another one.
-    pending: Vec<(PathBuf, String)>,
+    pending: Vec<(PathBuf, PendingWrite)>,
     /// Absolute instant when the pending batch may be written. Every
     /// `schedule` pushes it forward so bursts of edits stay debounced.
     deadline: Option<std::time::Instant>,
@@ -89,10 +105,37 @@ impl DebouncedWriter {
             }
             return;
         }
+        self.enqueue_locked(&mut state, path, PendingWrite::Ready(contents));
+    }
+
+    /// Queue a write whose contents are produced on the writer thread after
+    /// the debounce window. Returning `None` skips the write.
+    pub fn schedule_deferred<F>(&self, path: PathBuf, build: F)
+    where
+        F: FnOnce() -> Option<String> + Send + 'static,
+    {
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.shutdown {
+            drop(state);
+            if let Some(contents) = build() {
+                if let Err(e) = write_atomic(&path, &contents) {
+                    eprintln!("bucode: failed to write {}: {e}", path.display());
+                }
+            }
+            return;
+        }
+        self.enqueue_locked(&mut state, path, PendingWrite::Deferred(Box::new(build)));
+    }
+
+    fn enqueue_locked(&self, state: &mut WriterState, path: PathBuf, write: PendingWrite) {
         if let Some(existing) = state.pending.iter_mut().find(|(p, _)| *p == path) {
-            existing.1 = contents;
+            existing.1 = write;
         } else {
-            state.pending.push((path, contents));
+            state.pending.push((path, write));
         }
         state.deadline = Some(std::time::Instant::now() + DEBOUNCE);
         if state.worker.is_none() {
@@ -123,7 +166,10 @@ impl DebouncedWriter {
             state.deadline = None;
             std::mem::take(&mut state.pending)
         };
-        for (path, contents) in pending {
+        for (path, write) in pending {
+            let Some(contents) = write.resolve() else {
+                continue;
+            };
             if let Err(e) = write_atomic(&path, &contents) {
                 eprintln!("bucode: failed to write {}: {e}", path.display());
             }
@@ -165,7 +211,10 @@ impl Drop for DebouncedWriter {
             state.deadline = None;
             std::mem::take(&mut state.pending)
         };
-        for (path, contents) in pending {
+        for (path, write) in pending {
+            let Some(contents) = write.resolve() else {
+                continue;
+            };
             if let Err(e) = write_atomic(&path, &contents) {
                 eprintln!("bucode: failed to write {}: {e}", path.display());
             }
@@ -235,7 +284,10 @@ fn writer_loop(weak: std::sync::Weak<Inner>) {
             state.deadline = None;
             (std::mem::take(&mut state.pending), state.shutdown)
         };
-        for (path, contents) in pending {
+        for (path, write) in pending {
+            let Some(contents) = write.resolve() else {
+                continue;
+            };
             if let Err(e) = write_atomic(&path, &contents) {
                 eprintln!("bucode: failed to write {}: {e}", path.display());
             }
@@ -409,6 +461,28 @@ mod tests {
         thread::sleep(DEBOUNCE + Duration::from_millis(150));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "second");
         drop(writer);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn debounced_writer_defers_serialization_until_flush() {
+        let dir = std::env::temp_dir().join(format!(
+            "bucode-persist-deferred-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("deferred.json");
+        let skipped = dir.join("skipped.json");
+        let writer = DebouncedWriter::new();
+        writer.schedule_deferred(path.clone(), || Some("{\"ok\":true}".into()));
+        writer.schedule_deferred(skipped.clone(), || None);
+        drop(writer);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"ok\":true}");
+        assert!(!skipped.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

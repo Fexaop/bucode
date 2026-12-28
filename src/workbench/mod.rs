@@ -5139,10 +5139,11 @@ impl Workbench {
             return;
         };
         let state = self.build_session_state(Some(&root));
-        if let Some(json) = encode_session(&state) {
-            self.session_saver
-                .schedule(session_path(&self.config_dir, Some(&root)), json);
-        }
+        let path = session_path(&self.config_dir, Some(&root));
+        // Encode JSON on the writer thread after the debounce window; the UI
+        // thread only snapshots the session state.
+        self.session_saver
+            .schedule_deferred(path, move || encode_session(&state));
     }
 }
 
