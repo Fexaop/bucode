@@ -402,6 +402,25 @@ fn outdent_indent(leading: &str) -> String {
     out
 }
 
+/// VS Code sorts lines with the default locale collator: case-insensitive
+/// primary order with lowercase before uppercase on ties for ASCII text.
+fn compare_sort_lines(a: &str, b: &str) -> std::cmp::Ordering {
+    let mut ai = a.chars().flat_map(char::to_lowercase);
+    let mut bi = b.chars().flat_map(char::to_lowercase);
+    loop {
+        match (ai.next(), bi.next()) {
+            (Some(x), Some(y)) => match x.cmp(&y) {
+                std::cmp::Ordering::Equal => {}
+                other => return other,
+            },
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (None, None) => break,
+        }
+    }
+    b.cmp(a)
+}
+
 fn trim_indent_chars(mut indent: String, count: usize) -> String {
     for _ in 0..count {
         if indent.ends_with(' ') || indent.ends_with('\t') {
@@ -2309,6 +2328,76 @@ impl TextDocument {
         }
     }
 
+    /// Sort the selected lines ascending or descending, matching VS Code's
+    /// Sort Lines actions. A single-line selection applies to the whole
+    /// document, and an end column of 0 excludes that trailing line. Returns
+    /// true when the buffer changed.
+    pub fn sort_lines(&mut self, descending: bool) -> bool {
+        let original = self.selection;
+        let (mut start, mut end) = original.normalized();
+        let whole_document = start.line == end.line;
+        if whole_document {
+            let last = self.line_count().saturating_sub(1);
+            start = Position::new(0, 0);
+            end = Position::new(last, self.line_len(last));
+        }
+        let mut end_line = end.line;
+        if end.col == 0 {
+            end_line = end_line.saturating_sub(1);
+        }
+        if start.line >= end_line {
+            return false;
+        }
+
+        let lines: Vec<String> = (start.line..=end_line)
+            .map(|line| self.line_owned(line))
+            .collect();
+        let mut sorted = lines.clone();
+        sorted.sort_by(|a, b| compare_sort_lines(a, b));
+        if descending {
+            sorted.reverse();
+        }
+        if sorted == lines {
+            return false;
+        }
+
+        let replacement = sorted.join("\n");
+        let edit_start = Position::new(start.line, 0);
+        let edit_end = Position::new(end_line, self.line_len(end_line));
+        let start_offset = self.offset_of(edit_start);
+        let end_offset = self.offset_of(edit_end);
+        let replacement_chars = replacement.chars().count();
+        let map_pos = |pos: Position| -> Position {
+            let offset = self.offset_of(pos);
+            if offset < start_offset || offset > end_offset {
+                return pos;
+            }
+            let mut remaining = (offset - start_offset).min(replacement_chars);
+            let mut line = start.line;
+            let mut col = 0;
+            for ch in replacement.chars() {
+                if remaining == 0 {
+                    break;
+                }
+                if ch == '\n' {
+                    line += 1;
+                    col = 0;
+                } else {
+                    col += 1;
+                }
+                remaining -= 1;
+            }
+            Position::new(line, col)
+        };
+        let selection_after = if whole_document {
+            Selection::between(map_pos(start), map_pos(end))
+        } else {
+            Selection::between(map_pos(original.anchor), map_pos(original.cursor))
+        };
+        let edits = [(edit_start, edit_end, replacement.as_str())];
+        self.apply_edits_atomic(&edits, selection_after)
+    }
+
     /// Remove duplicate lines in the selected line range. A single-line
     /// selection (including a collapsed cursor) applies to the whole document,
     /// matching VS Code's Delete Duplicate Lines command. Returns true when
@@ -3702,6 +3791,94 @@ mod tests {
         assert_eq!(d.text(), "a\nb\nc");
         assert!(d.undo());
         assert_eq!(d.text(), "a\nb\nb\nc");
+        assert_eq!(d.selection, original);
+        assert!(d.redo());
+        assert_eq!(d.text(), "a\nb\nc");
+    }
+
+    #[test]
+    fn sort_lines_ascending_and_descending_match_vscode() {
+        let mut up = doc("omicron\nbeta\nalpha");
+        up.set_selection(Position::new(0, 0), Position::new(2, 4));
+        assert!(up.sort_lines(false));
+        assert_eq!(up.text(), "alpha\nbeta\nomicron");
+        assert_eq!(
+            up.selection,
+            Selection::between(Position::new(0, 0), Position::new(2, 6))
+        );
+
+        let mut down = doc("alpha\nbeta\nomicron");
+        down.set_selection(Position::new(0, 0), Position::new(2, 6));
+        assert!(down.sort_lines(true));
+        assert_eq!(down.text(), "omicron\nbeta\nalpha");
+        assert_eq!(
+            down.selection,
+            Selection::between(Position::new(0, 0), Position::new(2, 4))
+        );
+
+        // A trailing selection column 0 excludes that line from sorting.
+        let mut partial = doc("first\nsecond line\nthird line\nfourth line\nfifth");
+        partial.set_selection(Position::new(0, 0), Position::new(4, 0));
+        assert!(partial.sort_lines(false));
+        assert_eq!(
+            partial.text(),
+            "first\nfourth line\nsecond line\nthird line\nfifth"
+        );
+        assert_eq!(
+            partial.selection,
+            Selection::between(Position::new(0, 0), Position::new(4, 0))
+        );
+
+        // Two-line sort maps the selection endpoints by offset into the
+        // replacement, matching VS Code's tracked selection.
+        let mut two = doc("first\nsecond line\nthird line\nfourth line\nfifth");
+        two.set_selection(Position::new(2, 2), Position::new(3, 1));
+        assert!(two.sort_lines(false));
+        assert_eq!(
+            two.text(),
+            "first\nsecond line\nfourth line\nthird line\nfifth"
+        );
+        assert_eq!(
+            two.selection,
+            Selection::between(Position::new(2, 2), Position::new(3, 0))
+        );
+
+        // A single-line selection applies to the whole document.
+        let mut whole = doc("omicron\nbeta\nalpha");
+        whole.set_selection(Position::new(1, 0), Position::new(1, 2));
+        assert!(whole.sort_lines(false));
+        assert_eq!(whole.text(), "alpha\nbeta\nomicron");
+        assert_eq!(
+            whole.selection,
+            Selection::between(Position::new(0, 0), Position::new(2, 7))
+        );
+
+        // Case-insensitive primary order with lowercase before uppercase.
+        let mut mixed = doc("b\nA\na\nB");
+        mixed.set_selection(Position::new(0, 0), Position::new(3, 1));
+        assert!(mixed.sort_lines(false));
+        assert_eq!(mixed.text(), "a\nA\nb\nB");
+
+        // Not enough complete lines or already sorted is a no-op.
+        let mut noop = doc("b\na");
+        noop.set_selection(Position::new(0, 0), Position::new(1, 0));
+        assert!(!noop.sort_lines(false));
+        assert_eq!(noop.text(), "b\na");
+        let mut sorted = doc("a\nb\nc");
+        sorted.set_selection(Position::new(0, 0), Position::new(2, 1));
+        assert!(!sorted.sort_lines(false));
+        assert_eq!(sorted.text(), "a\nb\nc");
+    }
+
+    #[test]
+    fn sort_lines_is_one_undo_step() {
+        let mut d = doc("c\na\nb");
+        let original = Selection::between(Position::new(0, 0), Position::new(2, 1));
+        d.set_selection(original.anchor, original.cursor);
+        assert!(d.sort_lines(false));
+        assert_eq!(d.text(), "a\nb\nc");
+        assert!(d.undo());
+        assert_eq!(d.text(), "c\na\nb");
         assert_eq!(d.selection, original);
         assert!(d.redo());
         assert_eq!(d.text(), "a\nb\nc");

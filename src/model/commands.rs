@@ -382,6 +382,18 @@ pub const COMMANDS: &[Command] = &[
         keybinding: None,
     },
     Command {
+        id: "edit.sort_lines_ascending",
+        title: "Sort Lines Ascending",
+        group: CommandGroup::Edit,
+        keybinding: None,
+    },
+    Command {
+        id: "edit.sort_lines_descending",
+        title: "Sort Lines Descending",
+        group: CommandGroup::Edit,
+        keybinding: None,
+    },
+    Command {
         id: "selection.select_all",
         title: "Select All",
         group: CommandGroup::Selection,
