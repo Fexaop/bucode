@@ -3924,6 +3924,124 @@ impl TextDocument {
         }
     }
 
+    /// Duplicate the current selection inline, or duplicate the current line
+    /// when there is no selection, matching VS Code's Duplicate Selection
+    /// command. The duplicate is left selected. Returns true when the buffer
+    /// changed.
+    pub fn duplicate_selection(&mut self) -> bool {
+        let original = self.selection;
+        let (start, end) = original.normalized();
+        if original.is_empty() {
+            return self.copy_lines(true);
+        }
+        let text = self.slice(start, end);
+        let after = Self::end_of_text(end, &text);
+        self.commit(
+            end,
+            end,
+            &text,
+            Selection::between(end, after),
+            Coalesce::None,
+        );
+        true
+    }
+
+    /// Transpose the characters around the cursor, matching VS Code's
+    /// Transpose Characters around the Cursor command. At the end of a line
+    /// the previous character swaps with the following line break. Non-empty
+    /// selections are ignored.
+    pub fn transpose(&mut self) -> bool {
+        let original = self.selection;
+        if !original.is_empty() {
+            return false;
+        }
+        let cursor = self.clamp_pos(original.cursor);
+        let line_count = self.line_count();
+        let line_len = self.line_len(cursor.line);
+        if cursor.col >= line_len {
+            if cursor.line + 1 >= line_count {
+                return false;
+            }
+            let start = Position::new(cursor.line, cursor.col.saturating_sub(1));
+            let end = Position::new(cursor.line + 1, 0);
+            let value = self.slice(start, end);
+            let reversed: String = value.chars().rev().collect();
+            let after = Self::end_of_text(start, &reversed);
+            self.commit(start, end, &reversed, Selection::new(after), Coalesce::None);
+            return true;
+        }
+        let start = Position::new(cursor.line, cursor.col.saturating_sub(1));
+        let end = Position::new(cursor.line, cursor.col + 1);
+        let value = self.slice(start, end);
+        let reversed: String = value.chars().rev().collect();
+        let after = Position::new(cursor.line, cursor.col + 1);
+        self.commit(start, end, &reversed, Selection::new(after), Coalesce::None);
+        true
+    }
+
+    /// Delete from the start of the selected line(s) through the cursor (or
+    /// selection end), or join with the previous line at column zero, matching
+    /// VS Code's Delete All Left command. Returns true when the buffer changed.
+    pub fn delete_all_left(&mut self) -> bool {
+        let original = self.selection;
+        let (start, end) = original.normalized();
+        let (edit_start, edit_end) = if !original.is_empty() {
+            (Position::new(start.line, 0), end)
+        } else if start.col == 0 {
+            if start.line == 0 {
+                return false;
+            }
+            let prev = Position::new(start.line - 1, self.line_len(start.line - 1));
+            (prev, start)
+        } else {
+            (Position::new(start.line, 0), start)
+        };
+        if edit_start == edit_end {
+            return false;
+        }
+        self.commit(
+            edit_start,
+            edit_end,
+            "",
+            Selection::new(edit_start),
+            Coalesce::None,
+        );
+        true
+    }
+
+    /// Delete from the cursor (or selection start) to the end of the line, or
+    /// join with the next line at line end, matching VS Code's Delete All Right
+    /// command. Non-empty selections are deleted exactly. Returns true when the
+    /// buffer changed.
+    pub fn delete_all_right(&mut self) -> bool {
+        let original = self.selection;
+        let (start, end) = original.normalized();
+        let (edit_start, edit_end) = if !original.is_empty() {
+            (start, end)
+        } else {
+            let line_len = self.line_len(start.line);
+            if start.col < line_len {
+                (start, Position::new(start.line, line_len))
+            } else {
+                if start.line + 1 >= self.line_count() {
+                    return false;
+                }
+                (start, Position::new(start.line + 1, 0))
+            }
+        };
+        if edit_start == edit_end {
+            return false;
+        }
+        self.commit(
+            edit_start,
+            edit_end,
+            "",
+            Selection::new(edit_start),
+            Coalesce::None,
+        );
+        true
+    }
+
     /// Tab: indent the selected lines, or insert spaces at the cursor.
     pub fn indent(&mut self) {
         if let Some((s, e)) = self.selected_range() {
@@ -4778,6 +4896,256 @@ mod tests {
         assert_eq!(d.cursor(), Position::new(1, 1));
         assert!(d.redo());
         assert_eq!(d.text(), "a\nb\nb\nc");
+    }
+
+    #[test]
+    fn duplicate_selection_matches_vscode() {
+        // Empty selection duplicates the current line downward.
+        let mut d = doc("first\nsecond line\nthird line");
+        d.set_cursor(Position::new(1, 1), false);
+        assert!(d.duplicate_selection());
+        assert_eq!(
+            d.text(),
+            "first\nsecond line\nsecond line\nthird line"
+        );
+        assert_eq!(d.cursor(), Position::new(2, 1));
+
+        // Non-empty selection duplicates only the selected text inline and
+        // leaves the duplicate selected.
+        let mut s = doc("first\nsecond line\nthird line");
+        s.set_selection(Position::new(1, 0), Position::new(1, 3));
+        assert!(s.duplicate_selection());
+        assert_eq!(s.text(), "first\nsecsecond line\nthird line");
+        assert_eq!(
+            s.selection,
+            Selection::between(Position::new(1, 3), Position::new(1, 6))
+        );
+
+        // A reversed selection still yields a forward duplicate selection.
+        let mut r = doc("abcd");
+        r.set_selection(Position::new(0, 4), Position::new(0, 1));
+        assert!(r.duplicate_selection());
+        assert_eq!(r.text(), "abcdbcd");
+        assert_eq!(
+            r.selection,
+            Selection::between(Position::new(0, 4), Position::new(0, 7))
+        );
+
+        // Multi-line selection duplicates across lines.
+        let mut m = doc("alpha\nbeta");
+        m.set_selection(Position::new(0, 3), Position::new(1, 2));
+        assert!(m.duplicate_selection());
+        assert_eq!(m.text(), "alpha\nbeha\nbeta");
+        assert_eq!(
+            m.selection,
+            Selection::between(Position::new(1, 2), Position::new(2, 2))
+        );
+    }
+
+    #[test]
+    fn duplicate_selection_is_one_undo_step() {
+        let mut d = doc("hello world");
+        d.set_selection(Position::new(0, 0), Position::new(0, 5));
+        assert!(d.duplicate_selection());
+        assert_eq!(d.text(), "hellohello world");
+        assert!(d.undo());
+        assert_eq!(d.text(), "hello world");
+        assert_eq!(
+            d.selection,
+            Selection::between(Position::new(0, 0), Position::new(0, 5))
+        );
+        assert!(d.redo());
+        assert_eq!(d.text(), "hellohello world");
+    }
+
+    #[test]
+    fn transpose_matches_vscode() {
+        // Mirrors VS Code's TransposeAction test.
+        let mut d = doc("hello world\n\n\n   ");
+        d.set_cursor(Position::new(0, 0), false);
+        assert!(d.transpose());
+        assert_eq!(d.line_owned(0), "hello world");
+        assert_eq!(d.cursor(), Position::new(0, 1));
+
+        d.set_cursor(Position::new(0, 5), false);
+        assert!(d.transpose());
+        assert_eq!(d.line_owned(0), "hell oworld");
+        assert_eq!(d.cursor(), Position::new(0, 6));
+
+        d.set_cursor(Position::new(0, 11), false);
+        assert!(d.transpose());
+        assert_eq!(d.line_owned(0), "hell oworl");
+        assert_eq!(d.line_owned(1), "d");
+        assert_eq!(d.cursor(), Position::new(1, 1));
+
+        d.set_cursor(Position::new(2, 0), false);
+        assert!(d.transpose());
+        assert_eq!(d.line_owned(2), "");
+        assert_eq!(d.line_owned(3), "   ");
+        assert_eq!(d.cursor(), Position::new(3, 0));
+
+        d.set_cursor(Position::new(3, 1), false);
+        assert!(d.transpose());
+        assert_eq!(d.line_owned(3), "   ");
+        assert_eq!(d.cursor(), Position::new(3, 2));
+
+        // Mirrors upstream fix #16633.
+        let mut f = doc("\n\nhello\nworld\n\nhello world\n\nhello world");
+        f.set_cursor(Position::new(0, 0), false);
+        assert!(f.transpose());
+        assert_eq!(f.line_owned(1), "");
+        assert_eq!(f.cursor(), Position::new(1, 0));
+
+        f.set_cursor(Position::new(2, 5), false);
+        assert!(f.transpose());
+        assert_eq!(f.line_owned(3), "oworld");
+        assert_eq!(f.cursor(), Position::new(3, 1));
+
+        f.set_cursor(Position::new(5, 11), false);
+        assert!(f.transpose());
+        assert_eq!(f.line_owned(6), "d");
+        assert_eq!(f.cursor(), Position::new(6, 1));
+
+        // Transposing at the end of the last line is a no-op.
+        let mut end = doc("hello world");
+        end.set_cursor(Position::new(0, 11), false);
+        assert!(!end.transpose());
+        assert_eq!(end.text(), "hello world");
+        assert_eq!(end.cursor(), Position::new(0, 11));
+
+        // Non-empty selections are skipped.
+        let mut sel = doc("hello world");
+        sel.set_selection(Position::new(0, 0), Position::new(0, 5));
+        assert!(!sel.transpose());
+        assert_eq!(sel.text(), "hello world");
+    }
+
+    #[test]
+    fn transpose_handles_unicode_and_is_one_undo_step() {
+        let mut d = doc("a😀b");
+        d.set_cursor(Position::new(0, 1), false);
+        assert!(d.transpose());
+        assert_eq!(d.text(), "😀ab");
+        assert_eq!(d.cursor(), Position::new(0, 2));
+        assert!(d.undo());
+        assert_eq!(d.text(), "a😀b");
+        assert_eq!(d.cursor(), Position::new(0, 1));
+    }
+
+    #[test]
+    fn delete_all_left_matches_vscode() {
+        // Cursor in the middle of a line deletes the line prefix.
+        let mut d = doc("one\ntwo\nthree");
+        d.set_cursor(Position::new(0, 1), false);
+        assert!(d.delete_all_left());
+        assert_eq!(d.text(), "ne\ntwo\nthree");
+        assert_eq!(d.cursor(), Position::new(0, 0));
+
+        // Column zero joins with the previous line.
+        let mut j = doc("one\ntwo\nthree");
+        j.set_cursor(Position::new(1, 0), false);
+        assert!(j.delete_all_left());
+        assert_eq!(j.text(), "onetwo\nthree");
+        assert_eq!(j.cursor(), Position::new(0, 3));
+
+        // Column zero on the first line is a no-op.
+        let mut first = doc("one");
+        first.set_cursor(Position::new(0, 0), false);
+        assert!(!first.delete_all_left());
+        assert_eq!(first.text(), "one");
+
+        // A non-empty selection deletes from the start of its first line
+        // through its end column.
+        let mut s = doc("hello\nworld");
+        s.set_selection(Position::new(0, 1), Position::new(1, 2));
+        assert!(s.delete_all_left());
+        assert_eq!(s.text(), "rld");
+        assert_eq!(s.cursor(), Position::new(0, 0));
+
+        let mut r = doc("hello\nworld");
+        r.set_selection(Position::new(1, 2), Position::new(0, 1));
+        assert!(r.delete_all_left());
+        assert_eq!(r.text(), "rld");
+        assert_eq!(r.cursor(), Position::new(0, 0));
+    }
+
+    #[test]
+    fn delete_all_right_matches_vscode() {
+        // Empty document is a no-op.
+        let mut empty = doc("");
+        assert!(!empty.delete_all_right());
+        assert_eq!(empty.text(), "");
+
+        // Non-empty selections are deleted exactly.
+        let mut s = doc("hello\nworld");
+        s.set_selection(Position::new(0, 1), Position::new(0, 4));
+        assert!(s.delete_all_right());
+        assert_eq!(s.text(), "ho\nworld");
+        assert_eq!(s.cursor(), Position::new(0, 1));
+
+        s.set_selection(Position::new(0, 0), Position::new(1, 3));
+        assert!(s.delete_all_right());
+        assert_eq!(s.text(), "ld");
+        assert_eq!(s.cursor(), Position::new(0, 0));
+
+        s.set_selection(Position::new(0, 0), Position::new(0, 2));
+        assert!(s.delete_all_right());
+        assert_eq!(s.text(), "");
+        assert_eq!(s.cursor(), Position::new(0, 0));
+
+        // Collapsed cursors delete to line end or join the next line.
+        let mut d = doc("hello\nworld");
+        d.set_cursor(Position::new(0, 2), false);
+        assert!(d.delete_all_right());
+        assert_eq!(d.text(), "he\nworld");
+        assert_eq!(d.cursor(), Position::new(0, 2));
+
+        d.set_cursor(Position::new(1, 0), false);
+        assert!(d.delete_all_right());
+        assert_eq!(d.text(), "he\n");
+        assert_eq!(d.cursor(), Position::new(1, 0));
+
+        let mut join = doc("hello\nworld");
+        join.set_cursor(Position::new(0, 5), false);
+        assert!(join.delete_all_right());
+        assert_eq!(join.text(), "helloworld");
+        assert_eq!(join.cursor(), Position::new(0, 5));
+        assert!(join.delete_all_right());
+        assert_eq!(join.text(), "hello");
+        assert_eq!(join.cursor(), Position::new(0, 5));
+        assert!(!join.delete_all_right());
+        assert_eq!(join.text(), "hello");
+        assert_eq!(join.cursor(), Position::new(0, 5));
+
+        // Reversed selection uses its normalized range.
+        let mut r = doc("hello");
+        r.set_selection(Position::new(0, 4), Position::new(0, 1));
+        assert!(r.delete_all_right());
+        assert_eq!(r.text(), "ho");
+        assert_eq!(r.cursor(), Position::new(0, 1));
+    }
+
+    #[test]
+    fn delete_all_left_and_right_are_one_undo_step() {
+        let mut left = doc("one\ntwo");
+        left.set_cursor(Position::new(1, 2), false);
+        assert!(left.delete_all_left());
+        assert_eq!(left.text(), "one\no");
+        assert!(left.undo());
+        assert_eq!(left.text(), "one\ntwo");
+        assert_eq!(left.selection, Selection::new(Position::new(1, 2)));
+        assert!(left.redo());
+        assert_eq!(left.text(), "one\no");
+
+        let mut right = doc("one\ntwo");
+        right.set_cursor(Position::new(0, 1), false);
+        assert!(right.delete_all_right());
+        assert_eq!(right.text(), "o\ntwo");
+        assert!(right.undo());
+        assert_eq!(right.text(), "one\ntwo");
+        assert_eq!(right.selection, Selection::new(Position::new(0, 1)));
+        assert!(right.redo());
+        assert_eq!(right.text(), "o\ntwo");
     }
 
     #[test]

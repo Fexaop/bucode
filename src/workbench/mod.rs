@@ -4191,6 +4191,54 @@ impl Workbench {
                 }
                 self.ensure_cursor_visible();
             }
+            "edit.duplicate_selection" => {
+                let changed = self
+                    .active_doc_mut()
+                    .is_some_and(|open| open.doc.duplicate_selection());
+                if changed {
+                    if let Some(open) = self.active_doc_mut() {
+                        open.refresh_max_line_cols();
+                    }
+                }
+                self.ensure_cursor_visible();
+                self.lsp_after_editor_edit(None, cx);
+            }
+            "edit.transpose" => {
+                let changed = self
+                    .active_doc_mut()
+                    .is_some_and(|open| open.doc.transpose());
+                if changed {
+                    if let Some(open) = self.active_doc_mut() {
+                        open.refresh_max_line_cols();
+                    }
+                }
+                self.ensure_cursor_visible();
+                self.lsp_after_editor_edit(None, cx);
+            }
+            "edit.delete_all_left" => {
+                let changed = self
+                    .active_doc_mut()
+                    .is_some_and(|open| open.doc.delete_all_left());
+                if changed {
+                    if let Some(open) = self.active_doc_mut() {
+                        open.refresh_max_line_cols();
+                    }
+                }
+                self.ensure_cursor_visible();
+                self.lsp_after_editor_edit(None, cx);
+            }
+            "edit.delete_all_right" => {
+                let changed = self
+                    .active_doc_mut()
+                    .is_some_and(|open| open.doc.delete_all_right());
+                if changed {
+                    if let Some(open) = self.active_doc_mut() {
+                        open.refresh_max_line_cols();
+                    }
+                }
+                self.ensure_cursor_visible();
+                self.lsp_after_editor_edit(None, cx);
+            }
             "edit.delete_duplicate_lines" => {
                 let changed = self
                     .active_doc_mut()

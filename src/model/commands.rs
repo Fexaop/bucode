@@ -388,6 +388,30 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Shift+Alt+Down"),
     },
     Command {
+        id: "edit.duplicate_selection",
+        title: "Duplicate Selection",
+        group: CommandGroup::Edit,
+        keybinding: None,
+    },
+    Command {
+        id: "edit.transpose",
+        title: "Transpose Characters around the Cursor",
+        group: CommandGroup::Edit,
+        keybinding: None,
+    },
+    Command {
+        id: "edit.delete_all_left",
+        title: "Delete All Left",
+        group: CommandGroup::Edit,
+        keybinding: None,
+    },
+    Command {
+        id: "edit.delete_all_right",
+        title: "Delete All Right",
+        group: CommandGroup::Edit,
+        keybinding: None,
+    },
+    Command {
         id: "edit.delete_duplicate_lines",
         title: "Delete Duplicate Lines",
         group: CommandGroup::Edit,

@@ -1665,6 +1665,78 @@ fn indent_and_outdent_line_commands_update_buffer() {
 }
 
 #[test]
+fn duplicate_transpose_and_delete_all_commands_update_buffer() {
+    let dir = temp_dir("duplicate-transpose-delete-all");
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "hello world\n").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            wb.docs[0]
+                .doc
+                .set_selection(Position::new(0, 0), Position::new(0, 5));
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.duplicate_selection", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "hellohello world\n");
+        assert_eq!(
+            wb(&h, cx).docs[0].doc.selection,
+            bucode::model::document::Selection::between(
+                Position::new(0, 5),
+                Position::new(0, 10)
+            )
+        );
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.undo", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "hello world\n");
+
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 5), false);
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.transpose", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "hell oworld\n");
+        assert_eq!(wb(&h, cx).docs[0].doc.cursor(), Position::new(0, 6));
+
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 5), false);
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.delete_all_left", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "oworld\n");
+        assert_eq!(wb(&h, cx).docs[0].doc.cursor(), Position::new(0, 0));
+
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 1), false);
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.delete_all_right", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "o\n");
+        assert_eq!(wb(&h, cx).docs[0].doc.cursor(), Position::new(0, 1));
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.delete_all_right", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "o");
+    });
+}
+
+#[test]
 fn save_trims_trailing_whitespace_when_enabled() {
     let dir = temp_dir("save-trim");
     let file = dir.join("a.txt");
