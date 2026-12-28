@@ -5,7 +5,9 @@ bucode ships as a single binary; the other editors are measured over their
 installation directory (rscode release tree, VS Code /usr/share/code, Zed's
 /usr/lib/zed plus its zeditor CLI wrapper when present). Logical size is the
 sum of file sizes, matching package installed-size accounting; allocated disk
-usage can differ with filesystem compression/sparse files.
+usage can differ with filesystem compression/sparse files. Symlinks are not
+followed: symlinked files count by their link size, and symlinked directories
+are not traversed.
 """
 import argparse
 import json
@@ -35,10 +37,9 @@ def measure_path(path):
                 stat = os.lstat(full)
             except OSError:
                 continue
-            if os.path.islink(full):
-                total += stat.st_size
-            else:
-                total += stat.st_size
+            # Symlinks count by their own link size and are never followed
+            # (matching package logical-size accounting without double counts).
+            total += stat.st_size
             count += 1
     return total, count
 
@@ -102,10 +103,14 @@ def main():
     meta = {
         'date': time.strftime('%Y-%m-%d %H:%M:%S %Z'),
         'python': platform.python_version(),
-        'apps': {app.name: {'version': app.version, 'binary': app.binary} for app in apps},
+        'apps': {app.name: {'version': app.version, 'binary': app.binary,
+                            'sha256': harness.file_sha256(app.binary)} for app in apps},
     }
-    with open(out.replace('.tsv', '.meta.json'), 'w') as file:
+    meta_out = harness.meta_path(out)
+    tmp_meta = meta_out + '.tmp'
+    with open(tmp_meta, 'w') as file:
         json.dump(meta, file, indent=2)
+    os.replace(tmp_meta, meta_out)
 
     print('| Editor | Version | Executable | Install footprint | Files |')
     print('|---|---|---:|---:|---:|')

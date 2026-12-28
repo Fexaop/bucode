@@ -26,10 +26,11 @@ Current four-way results for this machine and versions:
 | `scroll.py` | Scroll-to-first-paint benchmark: wheel notches via XTEST, XDamage timing on the 500-line Rust sample; writes TSV/meta with percentiles. |
 | `openfile.py` | UI large-file open benchmark: launches editors directly on 500-line, ~1 MiB and ~5 MiB Rust files and measures ready time, extension answer, CPU, peak memory, PSS, processes/threads/FDs and quit. |
 | `footprint.py` | Installed footprint: logical bytes and file counts for each executable/install tree. |
-| `run.sh` | One-shot startup run (builds release bucode, calls `bench.py` for all four editors). |
+| `run.sh` | One-shot startup run (builds release bucode with `--locked`, calls `bench.py` for all four editors). |
 | `large_file.py` | Large-file microbenchmark orchestrator: builds/runs `src/bin/largefile-bench.rs` per size and writes `RESULTS_LARGE_FILES.md`. |
 | `graph.py` | Renders benchmark TSVs as dark horizontal grouped-bar SVG charts with the "Apple scale" (log-ratio: +10% = 2× bar length); supports latency/openfile summaries and `--scenario`. |
-| `largefile-bench.rs` | (in `src/bin/`) Rope-backed `TextDocument` benchmark: open, edits, undo/redo, find, save, line access, peak RSS. |
+| `largefile-bench.rs` | (in `src/bin/`) Rope-backed `TextDocument` benchmark: open, highlight, edits, undo/redo, find, save, line access, peak RSS. |
+| `scroll-bench.rs` | (in `src/bin/`) Headless BUI scroll-frame probe: opens a generated Rust-like file and reports average/p50/p95/max scroll+layout+draw frame time. |
 | `fixtures/extensions/bench-first-call/` | Test extension installed in bucode, rscode and VS Code (not Zed): records launch to the first answer from the main thread (`extension_s`). |
 | `results/` | Raw TSV (`<date>.tsv`), metadata (`<date>.meta.json`), SVG charts and docs. |
 
@@ -38,7 +39,7 @@ Python 3 standard library only; no packages to install.
 ## Requirements
 
 - Linux with `libX11.so.6`, `libXtst.so.6`, `libXdamage.so.1`, `Xvfb` and Python 3
-- A release bucode: `cargo build --release`
+- A release bucode: `cargo build --locked --release`
 - rscode Linux x64 release:
   `https://github.com/rokartur/rscode/releases/download/v1.151.0.5/RSCode-1.151.0.5-linux-x64.tar.gz`
   extracted to `/tmp/rscode-release/RSCode-linux-x64/` (`RSCODE=` overrides)
@@ -50,7 +51,7 @@ Python 3 standard library only; no packages to install.
 ## Run
 
 ```sh
-cargo build --release
+cargo build --locked --release
 python3 bench/bench.py --folder /tmp/rscode-probe --runs 6 --long-runs 3
 ```
 
@@ -62,11 +63,14 @@ python3 bench/bench.py --runs 1 --long-runs 1 --warmup 0 --idle-from 15 --idle-s
 ```
 
 Useful flags: `--apps bucode,rscode,vscode,zed` (subset; all four are the
-default), `--warmup N`, `--idle-from S`, `--idle-seconds S`, `--max-load L`,
-`--no-xvfb` (use the current `$DISPLAY`, which opens windows on the live
-desktop), `--keep` (keep per-app logs and process dumps). `BUCODE`, `RSCODE`,
-`VSCODE` and `ZED` override the binaries. Runs use a private Xvfb display by
-default: real X11 windows, never on the active desktop and never headless.
+default), `--warmup N`, `--seed N`, `--idle-from S`, `--idle-seconds S`,
+`--max-load L`, `--no-xvfb` (use the current `$DISPLAY`, which opens windows on
+the live desktop), `--keep` (keep per-app logs and process dumps). `BUCODE`,
+`RSCODE`, `VSCODE` and `ZED` override the binaries. Runs use a private Xvfb
+display by default: real X11 windows, never on the active desktop and never
+headless. Each run's `.meta.json` records the seed, warm-up count, load limits,
+settings and the SHA-256 of every editor binary so results identify the exact
+builds and scheduling inputs.
 
 ## What each editor gets
 
@@ -177,6 +181,16 @@ microbenchmark is in `RESULTS_LARGE_FILES.md`).
 - **Zed profile path.** With `--user-data-dir`, Zed reads settings from
   `<user-data-dir>/config/settings.json`; the harness writes the isolated
   settings there and keeps `HOME`/XDG dirs inside the scratch directory.
+- **Fresh profile, no restored session.** Profiles are created once per
+  benchmark invocation and reused between the warm-up and measured rounds, so
+  `bench.py` measures fresh-profile workspace startup. Saved sessions and
+  restored inactive documents are not present in this scenario.
+- **Deferred startup is still counted.** `ready_s` and `cpu_s` use rscode's
+  CPU-settled definition after the first window. Work scheduled after the
+  first paint (for example LSP, extension-host or deferred document startup)
+  is still covered by `extension_s`, which waits for the test extension's
+  first answer, and by the long-run idle CPU and 60-90 s memory metrics; `cpu_s`
+  is CPU at the ready point, not total CPU spent during all startup work.
 - **Time is noisy on a shared desktop**; memory is stable. Report the load
   with the numbers (it is in `*.meta.json` and the raw TSV).
 - The workspace is rscode's repository checkout (2,783 files including
@@ -243,7 +257,9 @@ python3 bench/footprint.py --apps bucode,rscode,vscode,zed \
 
 Sums logical file sizes and counts files per installation: bucode's single
 executable; rscode's release directory; VS Code's `/usr/share/code`; Zed's
-`/usr/lib/zed` plus its `zeditor` CLI when present.
+`/usr/lib/zed` plus its `zeditor` CLI when present. Symlinks are not followed:
+symlinked files count by their link size, and symlinked directories are not
+traversed.
 
 ## Interpreting typing and scroll numbers
 

@@ -10,7 +10,7 @@
 # Overrides: RUNS, LONG_RUNS, IDLE_FROM, IDLE_SECONDS, OUT.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-cargo build --release
+cargo build --locked --release
 python3 bench/bench.py \
   --folder "${FOLDER:-/tmp/rscode-probe}" \
   --runs "${RUNS:-6}" \

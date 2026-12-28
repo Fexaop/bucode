@@ -39,6 +39,7 @@ open on a private Xvfb display, never on the live desktop.
 Environment: BUCODE, RSCODE, VSCODE, ZED override the editor binaries.
 """
 import argparse
+import hashlib
 import json
 import os
 import platform
@@ -71,6 +72,23 @@ DEFAULT_ZED = '/usr/lib/zed/zed-editor'
 
 def log(msg):
     print(msg, file=sys.stderr, flush=True)
+
+
+def file_sha256(path):
+    """Hash a benchmark binary so results identify the exact build."""
+    digest = hashlib.sha256()
+    try:
+        with open(path, 'rb') as file:
+            for chunk in iter(lambda: file.read(1024 * 1024), b''):
+                digest.update(chunk)
+    except OSError:
+        return ''
+    return digest.hexdigest()
+
+
+def meta_path(out):
+    """Derive the metadata path without corrupting paths containing .tsv."""
+    return os.path.splitext(out)[0] + '.meta.json'
 
 
 def read_text(path):
@@ -624,6 +642,16 @@ def main():
     parser.add_argument('--keep', action='store_true', help='keep the scratch dir and app logs')
     args = parser.parse_args()
 
+    if args.runs < 1:
+        sys.exit('bench: --runs must be >= 1')
+    if args.long_runs < 0:
+        sys.exit('bench: --long-runs must be >= 0')
+    if args.warmup < 0:
+        sys.exit('bench: --warmup must be >= 0')
+    if args.idle_from < 0:
+        sys.exit('bench: --idle-from must be >= 0')
+    if args.idle_seconds <= 0:
+        sys.exit('bench: --idle-seconds must be > 0')
     if not os.path.isdir(args.folder):
         sys.exit(f'bench: folder does not exist: {args.folder}')
     folder = os.path.abspath(args.folder)
@@ -655,6 +683,7 @@ def main():
             data_dirs[app.name] = prepare_data_dir(app, os.path.join(scratch, app.name))
 
         rng = random.Random(args.seed)
+        load_before_run = load1()
         total = args.warmup + args.runs
         for index in range(total):
             warmup = index < args.warmup
@@ -688,16 +717,21 @@ def main():
             'cores': os.cpu_count(),
             'mem_gib': 0.0,
             'kernel': platform.release(),
-            'load_before_run': load1(),
+            'load_before_run': load_before_run,
             'runs': args.runs,
             'long_runs': args.long_runs,
+            'warmup': args.warmup,
+            'seed': args.seed,
+            'max_load': args.max_load,
+            'load_wait': args.load_wait,
             'idle_from': args.idle_from,
             'idle_seconds': args.idle_seconds,
             'settings': SETTINGS,
             'fixture': os.path.relpath(FIXTURE, REPO),
             'configuration': 'matched: no bundled extensions, same test extension in bucode/rscode/VS Code; '
                              'Zed has no VS Code extension API so it runs clean without the fixture',
-            'apps': {app.name: {'version': app.version, 'binary': app.binary, 'flags': app.flags}
+            'apps': {app.name: {'version': app.version, 'binary': app.binary, 'flags': app.flags,
+                                'sha256': file_sha256(app.binary)}
                      for app in apps},
             'python': platform.python_version(),
         }
@@ -728,8 +762,11 @@ def main():
                     n = entry['long_runs'] if key in MEDIAN_COLUMNS_LONG else entry['runs']
                     file.write(f"{app.name}\t{key}\t{entry[key]}\t{n}\n")
         os.replace(tmp, args.out)
-        with open(args.out.replace('.tsv', '.meta.json'), 'w') as file:
+        meta_out = meta_path(args.out)
+        tmp_meta = meta_out + '.tmp'
+        with open(tmp_meta, 'w') as file:
             json.dump(meta, file, indent=2)
+        os.replace(tmp_meta, meta_out)
         print_report(summary, apps, meta)
         log(f'wrote {args.out}')
     finally:
