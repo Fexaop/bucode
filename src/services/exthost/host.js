@@ -3531,11 +3531,14 @@ const WORKBENCH_MENU_LOCATIONS = new Set([
 
 function discoverExtensions() {
   const seenDirs = new Set();
+  state.extensions = [];
   state.problemMatchers = new Map();
   state.problemPatterns = new Map();
   configContributionsBuilt = false;
   problemContributionsBuilt = false;
   const selectedById = new Map();
+  const seenContainerIds = new Set();
+  const seenViewIds = new Set();
   let orderCounter = 0;
   for (const dir of state.extensionsDirs) {
     if (!dir) continue;
@@ -3627,9 +3630,10 @@ function discoverExtensions() {
               : '0.0.0',
         };
       }
-      const existing = selectedById.get(record.id);
+      const idKey = record.id.trim().toLowerCase();
+      const existing = selectedById.get(idKey);
       if (!existing || compareVersions(record.version, existing.version) > 0) {
-        selectedById.set(record.id, record);
+        selectedById.set(idKey, record);
       }
     }
   }
@@ -3765,10 +3769,13 @@ function discoverExtensions() {
             : [];
         for (const item of rawContainers) {
           if (!item || typeof item.id !== 'string' || !item.id.trim()) continue;
+          const containerId = item.id.trim();
+          if (seenContainerIds.has(containerId)) continue;
+          seenContainerIds.add(containerId);
           const container = {
-            id: item.id.trim(),
+            id: containerId,
             title:
-              typeof item.title === 'string' && item.title.trim() ? item.title.trim() : item.id.trim(),
+              typeof item.title === 'string' && item.title.trim() ? item.title.trim() : containerId,
             extension: id,
           };
           if (typeof item.icon === 'string' && item.icon.trim()) {
@@ -3789,10 +3796,13 @@ function discoverExtensions() {
           if (!Array.isArray(list)) continue;
           for (const item of list) {
             if (!item || typeof item.id !== 'string' || !item.id.trim()) continue;
+            const viewId = item.id.trim();
+            if (seenViewIds.has(viewId)) continue;
+            seenViewIds.add(viewId);
             const view = {
-              id: item.id.trim(),
+              id: viewId,
               name:
-                typeof item.name === 'string' && item.name.trim() ? item.name.trim() : item.id.trim(),
+                typeof item.name === 'string' && item.name.trim() ? item.name.trim() : viewId,
               container: String(container),
               type: typeof item.type === 'string' && item.type ? item.type : 'tree',
               extension: id,
