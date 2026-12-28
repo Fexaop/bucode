@@ -146,6 +146,12 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Ctrl+Space"),
     },
     Command {
+        id: "editor.action.inlineSuggest.trigger",
+        title: "Trigger Inline Suggestion",
+        group: CommandGroup::Edit,
+        keybinding: Some("Alt+\\"),
+    },
+    Command {
         id: "editor.hover",
         title: "Show Hover",
         group: CommandGroup::Edit,

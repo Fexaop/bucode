@@ -6287,3 +6287,218 @@ exports.activate = function (context) {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+#[test]
+fn inline_completion_provider_ghost_accept_reject_snippet_range_and_command() {
+    let dir = temp_dir("inline-wb");
+    let file = dir.join("sample.inlwb");
+    std::fs::write(&file, "AUT\n").unwrap();
+    let cfg = temp_config("inline-wb");
+    let ext_dir = cfg.join("extensions").join("acme-inline-wb");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("package.json"),
+        r#"{
+            "name": "inline-wb",
+            "displayName": "Inline WB",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "./extension.js",
+            "contributes": {
+                "languages": [{
+                    "id": "inline-wb-lang",
+                    "extensions": [".inlwb"],
+                    "aliases": ["Inline WB"]
+                }],
+                "commands": [
+                    { "command": "inline-wb.accepted", "title": "Inline Accepted" }
+                ]
+            }
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("extension.js"),
+        r#"
+const vscode = require('vscode');
+exports.activate = function (context) {
+  context.subscriptions.push(vscode.commands.registerCommand('inline-wb.accepted', function (arg) {
+    vscode.window.showInformationMessage('inline accepted:' + arg);
+  }));
+  const selector = { language: 'inline-wb-lang', scheme: 'file' };
+  context.subscriptions.push(vscode.languages.registerInlineCompletionItemProvider(selector, {
+    provideInlineCompletionItems(document, position, context) {
+      const line = document.lineAt(position.line).text;
+      if (line.startsWith('AUTO')) {
+        const item = new vscode.InlineCompletionItem(' ghost(t=' + context.triggerKind + ')');
+        return [item];
+      }
+      if (line.startsWith('SNIP')) {
+        return [new vscode.InlineCompletionItem(new vscode.SnippetString(' body${1:x} $0'))];
+      }
+      if (line.startsWith('RANGE')) {
+        const item = new vscode.InlineCompletionItem(
+          'replaced',
+          new vscode.Range(position.line, 0, position.line, position.character),
+          new vscode.Command('Run Inline Command', 'inline-wb.accepted', 'cmd-arg')
+        );
+        return new vscode.InlineCompletionList([item]);
+      }
+      if (line.startsWith('MULTI')) {
+        return [
+          new vscode.InlineCompletionItem(' one'),
+          new vscode.InlineCompletionItem(' two')
+        ];
+      }
+      return [];
+    }
+  }));
+};
+"#,
+    )
+    .unwrap();
+
+    let timeout = std::time::Duration::from_secs(20);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        let ready = pump_until(cx, w, &h, timeout, |wb| {
+            wb.exthost_ready
+                && wb
+                    .extensions
+                    .iter()
+                    .any(|ext| ext.id == "acme.inline-wb")
+                && wb.docs[0].doc.language
+                    == bucode::model::syntax::Language::from_id("inline-wb-lang")
+                && wb.docs[0].doc.language.name() == "Inline WB"
+        });
+        assert!(
+            ready,
+            "inline fixture extension/host not ready; extensions={:?} lang={:?} status={:?}",
+            wb(&h, cx).extensions,
+            wb(&h, cx).docs[0].doc.language,
+            wb(&h, cx).status_message
+        );
+
+        // Typing triggers an automatic request (triggerKind = 1) and shows
+        // the ghost preview at the cursor.
+        let (x, y) = point_for(&h, cx, 0, 3);
+        cx.simulate_click(w, x, y);
+        cx.draw(w);
+        type_str(cx, w, "O");
+        cx.draw(w);
+        let auto_ghost = pump_until(cx, w, &h, timeout, |wb| {
+            wb.inline_completion.as_ref().is_some_and(|state| {
+                state
+                    .items
+                    .get(state.selected)
+                    .is_some_and(|item| item.insert_text == " ghost(t=1)")
+            })
+        });
+        assert!(
+            auto_ghost,
+            "automatic inline completion ghost missing; state={:?} output={:?}",
+            wb(&h, cx).inline_completion,
+            wb(&h, cx).lsp_output
+        );
+        assert!(
+            cx.element_bounds(w, "inline-ghost").is_some(),
+            "inline-ghost element should be laid out"
+        );
+        assert_eq!(text_of(&h, cx, 0), "AUTO\n");
+
+        // Escape rejects the ghost without editing the document.
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        assert!(wb(&h, cx).inline_completion.is_none());
+        assert!(cx.element_bounds(w, "inline-ghost").is_none());
+        assert_eq!(text_of(&h, cx, 0), "AUTO\n");
+
+        // Explicit command triggers with Invoke (triggerKind = 0).
+        trigger_palette_command(cx, w, "Trigger Inline Suggestion");
+        let explicit_ghost = pump_until(cx, w, &h, timeout, |wb| {
+            wb.inline_completion.as_ref().is_some_and(|state| {
+                state
+                    .items
+                    .get(state.selected)
+                    .is_some_and(|item| item.insert_text == " ghost(t=0)")
+            })
+        });
+        assert!(
+            explicit_ghost,
+            "explicit inline trigger missing; state={:?} status={:?}",
+            wb(&h, cx).inline_completion,
+            wb(&h, cx).status_message
+        );
+        assert!(cx.element_bounds(w, "inline-ghost").is_some());
+
+        // Tab accepts and clears the ghost, inserting at the cursor.
+        cx.simulate_key(w, "", "Tab");
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "AUTO ghost(t=0)\n");
+        assert!(wb(&h, cx).inline_completion.is_none());
+        assert!(cx.element_bounds(w, "inline-ghost").is_none());
+
+        // Snippet insert text is expanded into plain text on accept.
+        cx.simulate_key(w, "", "Return");
+        type_str(cx, w, "SNIP");
+        cx.draw(w);
+        let snippet_ghost = pump_until(cx, w, &h, timeout, |wb| {
+            wb.inline_completion.as_ref().is_some_and(|state| {
+                state
+                    .items
+                    .get(state.selected)
+                    .is_some_and(|item| item.snippet && item.insert_text.contains("${1:x}"))
+            })
+        });
+        assert!(
+            snippet_ghost,
+            "snippet inline completion did not arrive; state={:?}",
+            wb(&h, cx).inline_completion
+        );
+        cx.simulate_key(w, "", "Tab");
+        cx.draw(w);
+        assert_eq!(
+            text_of(&h, cx, 0),
+            "AUTO ghost(t=0)\nSNIP bodyx \n"
+        );
+
+        // Range replacement and the item command run after accept.
+        cx.simulate_key(w, "", "Return");
+        type_str(cx, w, "RANGE");
+        cx.draw(w);
+        let range_ghost = pump_until(cx, w, &h, timeout, |wb| {
+            wb.inline_completion.as_ref().is_some_and(|state| {
+                state
+                    .items
+                    .get(state.selected)
+                    .is_some_and(|item| item.range.is_some() && item.command.is_some())
+            })
+        });
+        assert!(
+            range_ghost,
+            "range/command inline completion did not arrive; state={:?}",
+            wb(&h, cx).inline_completion
+        );
+        cx.simulate_key(w, "", "Tab");
+        cx.draw(w);
+        assert_eq!(
+            text_of(&h, cx, 0),
+            "AUTO ghost(t=0)\nSNIP bodyx \nreplaced\n"
+        );
+        let command_ran = pump_until(cx, w, &h, timeout, |wb| {
+            wb.lsp_output
+                .iter()
+                .any(|line| line.contains("inline accepted:cmd-arg"))
+        });
+        assert!(
+            command_ran,
+            "accepted inline completion command did not run; output={:?}",
+            wb(&h, cx).lsp_output
+        );
+        assert!(wb(&h, cx).inline_completion.is_none());
+        assert!(cx.element_bounds(w, "inline-ghost").is_none());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
