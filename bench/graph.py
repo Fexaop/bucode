@@ -105,7 +105,7 @@ EXTRA_METRICS = [
     ("scrolls", "Wheel notches sampled", "int"),
 ]
 
-FONT = "Inter, 'Segoe UI', system-ui, sans-serif"
+FONT = "'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace"
 
 
 def read_tsv(path, scenario=None):

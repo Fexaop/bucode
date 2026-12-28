@@ -155,10 +155,9 @@ typing and scrolling latency, so do not read those rows as real-display speed.
 
 ### Benchmark graph
 
-![Four-way startup, memory, idle, and quit benchmark graph](bench/results/2026-12-27-4way.svg)
+![Startup, memory, typing, file open and install size benchmarks](bench/results/2026-12-27-4way-readme.svg)
 
-The graph uses the benchmark report's Apple scale (log-ratio bars) so the large
-memory range does not flatten the startup comparisons. The report also includes
+The graph uses a log-ratio "Apple scale"; lower is better. The report also includes
 a detailed resource graph, typing and scrolling results, large-file results,
 and raw data.
 
