@@ -4454,6 +4454,111 @@ exports.activate = function () {
     let _ = std::fs::remove_dir_all(&cfg);
 }
 
+#[test]
+fn extension_webview_panel_serializer_restores_panel() {
+    let dir = temp_dir("ext-serializer");
+    let file = dir.join("main.py");
+    std::fs::write(&file, "def main():\n    return 1\n").unwrap();
+    let cfg = temp_config("ext-serializer");
+    let ext_dir = cfg.join("extensions").join("serializer-demo");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("package.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "name": "serializer-demo",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "displayName": "Serializer Demo",
+            "description": "Restores webview panels from state",
+            "main": "./extension.js",
+            "activationEvents": ["onWebviewPanel:demo.serializer"],
+            "contributes": {}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("extension.js"),
+        r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  vscode.window.registerWebviewPanelSerializer('demo.serializer', {
+    async deserializeWebviewPanel(panel, state) {
+      let count = state.count || 0;
+      const render = () => {
+        panel.webview.html =
+          '<h1>' + (count === 2 ? 'Restored ' : 'Count ') + count + '</h1>' +
+          '<button id="restored-btn" data-message="inc">Increment</button>';
+      };
+      render();
+      panel.title = 'Restored ' + count;
+      panel.webview.onDidReceiveMessage((msg) => {
+        if (msg.type === 'click' && msg.data === 'inc') {
+          count += 1;
+          render();
+          panel.webview.postMessage({ type: 'restored-pong', value: count });
+        }
+      });
+    },
+  });
+};
+"#,
+    )
+    .unwrap();
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        let ready = pump_ext(cx, w, |cx| wb(&h, cx).exthost_ready);
+        assert!(ready, "extension host did not become ready");
+        h.update(cx, |wb, _, cx| {
+            wb.restore_webview_panel(
+                "webview-restored-1",
+                "demo.serializer",
+                "Old Title",
+                serde_json::json!({ "count": 2 }),
+                cx,
+            );
+        })
+        .unwrap();
+        let restored = pump_ext(cx, w, |cx| {
+            wb(&h, cx)
+                .ext_webviews
+                .get("webview-restored-1")
+                .is_some_and(|p| p.html.contains("Restored 2"))
+        });
+        cx.draw(w);
+        assert!(
+            restored,
+            "serializer did not restore panel; panels={:?}",
+            wb(&h, cx).ext_webviews
+        );
+        assert_eq!(wb(&h, cx).active_webview.as_deref(), Some("webview-restored-1"));
+        assert!(cx.element_bounds(w, "webview-content-webview-restored-1").is_some());
+        let button = cx
+            .element_bounds(w, "webview-button-webview-restored-1-0")
+            .expect("restored webview button");
+        cx.simulate_click(w, button.origin.x + 20.0, button.origin.y + 10.0);
+        let updated = pump_ext(cx, w, |cx| {
+            wb(&h, cx)
+                .ext_webviews
+                .get("webview-restored-1")
+                .is_some_and(|p| {
+                    p.html.contains("Count 3")
+                        && p.received_messages.iter().any(|m| {
+                            m["type"] == "restored-pong" && m["value"] == 3
+                        })
+                        && p.sent_messages
+                            .iter()
+                            .any(|m| m["type"] == "click" && m["data"] == "inc")
+                })
+        });
+        cx.draw(w);
+        assert!(updated, "restored webview message round-trip failed");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
 fn make_test_vsix(
     dir: &Path,
     name: &str,

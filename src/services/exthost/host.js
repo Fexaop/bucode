@@ -94,6 +94,7 @@ const state = {
   webviews: new Map(), // panelId -> { fireMessage, fireDispose }
   webviewViewProviders: new Map(), // viewId -> { provider, token, options }
   webviewViews: new Map(), // viewId -> { view, tokenSource, resolved, resolving }
+  webviewPanelSerializers: new Map(), // viewType -> token
   languageProviders: new Map(), // providerId -> { id, kind, selector, provider, token, extra }
   chatParticipants: new Map(), // participantId -> { id, participant, token }
   uriHandlerTokens: new Set(), // tokens from window.registerUriHandler
@@ -2091,6 +2092,15 @@ const bridge = {
   registerWebviewPanel(panelId, controller) {
     state.webviews.set(String(panelId), controller || {});
   },
+  registerWebviewPanelSerializer(viewType, token) {
+    state.webviewPanelSerializers.set(String(viewType), token);
+  },
+  unregisterWebviewPanelSerializer(viewType, token) {
+    const id = String(viewType);
+    if (state.webviewPanelSerializers.get(id) === token) {
+      state.webviewPanelSerializers.delete(id);
+    }
+  },
   updateWebview(panelId, html) {
     send({
       type: 'webviewUpdate',
@@ -2202,6 +2212,9 @@ const bridge = {
     },
     webviewViewMessage() {},
     handleUri() {
+      return false;
+    },
+    restoreWebviewPanel() {
       return false;
     },
     progressCancel() {},
@@ -3630,6 +3643,37 @@ async function handleUri(msg) {
   }
 }
 
+async function handleRestoreWebviewPanel(msg) {
+  const panelId = String(msg.panelId === undefined || msg.panelId === null ? '' : msg.panelId);
+  const viewType = String(msg.viewType === undefined || msg.viewType === null ? '' : msg.viewType);
+  if (!panelId || !viewType) return;
+  const activationEvent = `onWebviewPanel:${viewType}`;
+  const candidates = state.extensions.filter(
+    (ext) =>
+      !ext.disabled &&
+      !ext.activated &&
+      !ext.failed &&
+      ext.activationEvents.includes(activationEvent)
+  );
+  for (const ext of candidates) {
+    await activateExtension(ext);
+  }
+  let restored = false;
+  if (bridge.dispatch && typeof bridge.dispatch.restoreWebviewPanel === 'function') {
+    restored = Boolean(
+      await bridge.dispatch.restoreWebviewPanel(
+        panelId,
+        viewType,
+        msg.title === undefined || msg.title === null ? '' : String(msg.title),
+        msg.state
+      )
+    );
+  }
+  if (!restored) {
+    log(`no webview panel serializer registered for ${viewType}`);
+  }
+}
+
 function handleInit(msg) {
   if (state.initialized) return;
   state.initialized = true;
@@ -4089,6 +4133,9 @@ function handleLine(line) {
         break;
       case 'handleUri':
         handleUri(msg);
+        break;
+      case 'restoreWebviewPanel':
+        handleRestoreWebviewPanel(msg);
         break;
       case 'languageRequest':
         handleLanguageRequest(msg);

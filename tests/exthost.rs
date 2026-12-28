@@ -1458,6 +1458,104 @@ exports.activate = function () {
 }
 
 #[test]
+fn webview_panel_serializers_restore_panels_and_can_be_disposed() {
+    let root = temp_root("webview-serializer");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    let source = r#"
+const vscode = require('vscode');
+let serializerRegistration;
+exports.activate = function () {
+  serializerRegistration = vscode.window.registerWebviewPanelSerializer('demo.serializer', {
+    async deserializeWebviewPanel(panel, state) {
+      vscode.window.showInformationMessage(
+        'restored:' + panel.viewType + ':' + state.count + ':' + panel.title
+      );
+      panel.title = 'Restored ' + state.count;
+      panel.webview.html = '<h1>Restored ' + state.count + '</h1><button id="restored-btn">Count</button>';
+      panel.webview.onDidReceiveMessage((msg) => {
+        panel.webview.html = '<h1>Count ' + msg.value + '</h1>';
+        panel.webview.postMessage({ type: 'restored-pong', value: msg.value });
+      });
+    },
+  });
+  vscode.commands.registerCommand('demo.disposeSerializer', () => {
+    if (serializerRegistration) serializerRegistration.dispose();
+  });
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "serializer-demo",
+        &json!({
+            "name": "serializer-demo",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "index.js",
+            "activationEvents": ["onWebviewPanel:demo.serializer"],
+            "contributes": {
+                "commands": [
+                    { "command": "demo.disposeSerializer", "title": "Dispose Serializer" }
+                ]
+            }
+        }),
+        "index.js",
+        source,
+    );
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    let _ = h.wait_ready(timeout);
+    assert!(h
+        .host
+        .restore_webview_panel("webview-restored-1", "demo.serializer", "Old Title", json!({"count": 3})));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "restored:demo.serializer:3:Old Title")
+    })
+    .expect("serializer should be activated and receive state");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::WebviewUpdate { panel_id, html }
+            if panel_id == "webview-restored-1" && html.contains("Restored 3"))
+    })
+    .expect("restored panel html update should keep the supplied panel id");
+
+    assert!(h.host.webview_message(
+        "webview-restored-1",
+        json!({"type": "inc", "value": 4})
+    ));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::WebviewUpdate { panel_id, html }
+            if panel_id == "webview-restored-1" && html.contains("Count 4"))
+    })
+    .expect("messages should reach the restored panel");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::WebviewPostMessage { panel_id, message }
+            if panel_id == "webview-restored-1" && *message == json!({"type": "restored-pong", "value": 4}))
+    })
+    .expect("restored panel postMessage should reach the parent");
+
+    assert!(h.host.execute_command("demo.disposeSerializer", 61));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::CommandResult { request_id: 61, .. })
+    });
+    assert!(h
+        .host
+        .restore_webview_panel("webview-restored-2", "demo.serializer", "No Serializer", json!({})));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Log { message } if message.contains("no webview panel serializer registered"))
+    })
+    .expect("disposed serializer should not restore panels");
+
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn debug_shim_breakpoints_sessions_and_promises() {
     let root = temp_root("debug-shim");
     let extensions_dir = root.join("extensions");

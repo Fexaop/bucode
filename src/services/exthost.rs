@@ -791,6 +791,18 @@ pub enum ExtHostMessage {
     /// handlers (lazily activating `onUri` extensions).
     #[serde(rename = "handleUri")]
     HandleUri { uri: String },
+    /// Restore a serialized webview panel through a registered
+    /// `window.registerWebviewPanelSerializer` provider (lazily activating
+    /// `onWebviewPanel:<viewType>` extensions).
+    #[serde(rename = "restoreWebviewPanel")]
+    RestoreWebviewPanel {
+        #[serde(rename = "panelId")]
+        panel_id: String,
+        #[serde(rename = "viewType")]
+        view_type: String,
+        title: String,
+        state: Value,
+    },
     /// Ask extension language providers (`vscode.languages.register*Provider`)
     /// to answer a request for an open document. `kind` selects the provider
     /// family (completion, hover, definition, documentSymbol, formatting,
@@ -1639,6 +1651,22 @@ impl ExtensionHost {
     pub fn handle_uri(&self, uri: &str) -> bool {
         self.send(ExtHostMessage::HandleUri {
             uri: uri.to_string(),
+        })
+    }
+
+    /// Restore a serialized webview panel through its registered serializer.
+    pub fn restore_webview_panel(
+        &self,
+        panel_id: &str,
+        view_type: &str,
+        title: &str,
+        state: Value,
+    ) -> bool {
+        self.send(ExtHostMessage::RestoreWebviewPanel {
+            panel_id: panel_id.to_string(),
+            view_type: view_type.to_string(),
+            title: title.to_string(),
+            state,
         })
     }
 

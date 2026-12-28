@@ -1585,6 +1585,36 @@ impl Workbench {
         cx.notify();
     }
 
+    /// Restore a serialized webview panel from persisted state. The extension
+    /// host activates `onWebviewPanel:<viewType>` and invokes the registered
+    /// `WebviewPanelSerializer`; subsequent updates arrive as normal
+    /// `WebviewUpdate` events keyed by `panel_id`.
+    pub fn restore_webview_panel(
+        &mut self,
+        panel_id: &str,
+        view_type: &str,
+        title: &str,
+        state: Value,
+        cx: &mut Context<Self>,
+    ) {
+        self.ext_webviews.insert(
+            panel_id.to_string(),
+            super::ExtWebviewPanel {
+                id: panel_id.to_string(),
+                view_type: view_type.to_string(),
+                title: title.to_string(),
+                ..Default::default()
+            },
+        );
+        self.active_webview = Some(panel_id.to_string());
+        self.settings_open = false;
+        self.focus = FocusArea::Editor;
+        if let Some(host) = self.exthost.clone() {
+            host.restore_webview_panel(panel_id, view_type, title, state);
+        }
+        cx.notify();
+    }
+
     pub(crate) fn close_ext_webview(&mut self, panel_id: &str, cx: &mut Context<Self>) {
         self.ext_webviews.remove(panel_id);
         if self.active_webview.as_deref() == Some(panel_id) {

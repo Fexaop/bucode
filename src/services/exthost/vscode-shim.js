@@ -162,6 +162,8 @@ function standaloneBridge() {
     unregisterChatParticipant() {},
     registerUriHandler() {},
     unregisterUriHandler() {},
+    registerWebviewPanelSerializer() {},
+    unregisterWebviewPanelSerializer() {},
   };
 }
 
@@ -1987,6 +1989,9 @@ bridge.dispatch = {
   },
   handleUri(uriString) {
     return fireUriHandler(uriString);
+  },
+  restoreWebviewPanel(panelId, viewType, title, state) {
+    return restoreWebviewPanelApi(panelId, viewType, title, state);
   },
   activeEditorChanged(snapshot) {
     cachedActiveKey = null;
@@ -4242,6 +4247,11 @@ function createTreeView(viewId, options) {
 
 function createWebviewPanelApi(viewType, title, showOptions, options) {
   const panelId = String(bridge.createWebviewPanel(String(viewType), String(title), showOptions || {}));
+  return buildWebviewPanel(panelId, viewType, title, showOptions, options);
+}
+
+function buildWebviewPanel(panelId, viewType, title, showOptions, options) {
+  panelId = String(panelId);
   const receiveEmitter = new EventEmitter();
   const disposeEmitter = new EventEmitter();
   const viewStateEmitter = new EventEmitter();
@@ -4313,6 +4323,52 @@ function createWebviewPanelApi(viewType, title, showOptions, options) {
     viewStateEmitter.dispose();
   });
   return panel;
+}
+
+const webviewPanelSerializers = new Map();
+
+function registerWebviewPanelSerializer(viewType, serializer) {
+  if (!serializer || typeof serializer !== 'object') {
+    throw new Error('registerWebviewPanelSerializer requires a serializer object');
+  }
+  const id = String(viewType);
+  const token = {};
+  webviewPanelSerializers.set(id, { serializer, token });
+  if (typeof bridge.registerWebviewPanelSerializer === 'function') {
+    bridge.registerWebviewPanelSerializer(id, token);
+  }
+  return new Disposable(() => {
+    const entry = webviewPanelSerializers.get(id);
+    if (entry && entry.token === token) webviewPanelSerializers.delete(id);
+    if (typeof bridge.unregisterWebviewPanelSerializer === 'function') {
+      bridge.unregisterWebviewPanelSerializer(id, token);
+    }
+  });
+}
+
+async function restoreWebviewPanelApi(panelId, viewType, title, state) {
+  const id = String(viewType);
+  const entry = webviewPanelSerializers.get(id);
+  if (!entry || !entry.serializer || typeof entry.serializer.deserializeWebviewPanel !== 'function') {
+    return false;
+  }
+  const panel = buildWebviewPanel(
+    String(panelId),
+    id,
+    title === undefined || title === null ? '' : String(title),
+    { viewColumn: ViewColumn.One },
+    {}
+  );
+  try {
+    await entry.serializer.deserializeWebviewPanel(panel, state);
+  } catch (err) {
+    try {
+      bridge.log(`webview panel serializer '${id}' failed: ${err && err.stack ? err.stack : err}`);
+    } catch (_err) {
+      // ignore
+    }
+  }
+  return true;
 }
 
 const webviewViews = new Map();
@@ -5219,8 +5275,8 @@ const window = {
   registerWebviewViewProvider(viewId, provider, options) {
     return registerWebviewViewProvider(viewId, provider, options);
   },
-  registerWebviewPanelSerializer(_viewType, _serializer) {
-    return noopDisposable();
+  registerWebviewPanelSerializer(viewType, serializer) {
+    return registerWebviewPanelSerializer(viewType, serializer);
   },
   registerCustomEditorProvider(_viewType, _provider, _options) {
     return noopDisposable();
