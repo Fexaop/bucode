@@ -1407,6 +1407,39 @@ fn move_and_copy_line_commands_update_buffer() {
 }
 
 #[test]
+fn insert_line_commands_update_buffer() {
+    let dir = temp_dir("insert-line");
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "one\ntwo\nthree").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(1, 1), false);
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.insert_line_above", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "one\n\ntwo\nthree");
+        assert_eq!(wb(&h, cx).docs[0].doc.cursor(), Position::new(1, 0));
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.insert_line_below", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "one\n\n\ntwo\nthree");
+        assert_eq!(wb(&h, cx).docs[0].doc.cursor(), Position::new(2, 0));
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.undo", window, cx);
+            wb.execute_command("edit.undo", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "one\ntwo\nthree");
+    });
+}
+
+#[test]
 fn settings_keybindings_and_theme_palette() {
     let dir = temp_dir("config");
     std::fs::write(dir.join("a.txt"), "hello\n").unwrap();

@@ -2375,6 +2375,46 @@ impl TextDocument {
                 (c, c)
             }
         };
+        let (text, cursor) = self.newline_edit_for(s);
+        self.commit(s, e, &text, Selection::new(cursor), Coalesce::None);
+    }
+
+    /// Insert a line above the cursor line, matching VS Code's Insert Line
+    /// Above command (`editor.action.insertLineBefore`). On the first line a
+    /// bare newline is inserted at the top; otherwise the new line inherits
+    /// the auto-indent rules of the previous line.
+    pub fn insert_line_above(&mut self) -> bool {
+        let line = self.cursor().line;
+        if line == 0 {
+            self.commit(
+                Position::new(0, 0),
+                Position::new(0, 0),
+                "\n",
+                Selection::new(Position::new(0, 0)),
+                Coalesce::None,
+            );
+            return true;
+        }
+        let target = Position::new(line - 1, self.line_len(line - 1));
+        let (text, cursor) = self.newline_edit_for(target);
+        self.commit(target, target, &text, Selection::new(cursor), Coalesce::None);
+        true
+    }
+
+    /// Insert a line below the cursor line, matching VS Code's Insert Line
+    /// Below command (`editor.action.insertLineAfter`).
+    pub fn insert_line_below(&mut self) -> bool {
+        let line = self.cursor().line;
+        let target = Position::new(line, self.line_len(line));
+        let (text, cursor) = self.newline_edit_for(target);
+        self.commit(target, target, &text, Selection::new(cursor), Coalesce::None);
+        true
+    }
+
+    /// Compute the auto-indented newline replacement and resulting cursor for
+    /// an insert at `s`. Shared by Enter and Insert Line Above/Below so the
+    /// language indentation rules stay identical.
+    fn newline_edit_for(&self, s: Position) -> (String, Position) {
         let config = self.language.language_configuration();
         let on_enter_rules = config
             .as_ref()
@@ -2459,8 +2499,7 @@ impl TextDocument {
                     }
                 };
                 let text = format!("\n{indent}{append}{trailing}");
-                self.commit(s, e, &text, Selection::new(cursor), Coalesce::None);
-                return;
+                return (text, cursor);
             }
         }
 
@@ -2578,11 +2617,11 @@ impl TextDocument {
         if extra && closes {
             let text = format!("\n{first_indent}\n{base_indent}");
             let cursor = Position::new(s.line + 1, first_indent.chars().count());
-            self.commit(s, e, &text, Selection::new(cursor), Coalesce::None);
+            (text, cursor)
         } else {
             let text = format!("\n{first_indent}");
             let cursor = Position::new(s.line + 1, first_indent.chars().count());
-            self.commit(s, e, &text, Selection::new(cursor), Coalesce::None);
+            (text, cursor)
         }
     }
 
@@ -3472,6 +3511,85 @@ mod tests {
         assert_eq!(d.cursor(), Position::new(1, 1));
         assert!(d.redo());
         assert_eq!(d.text(), "a\nb\nb\nc");
+    }
+
+    #[test]
+    fn insert_line_above_and_below_match_vscode() {
+        // Cursor on line 1 inserts a blank first line and lands on it.
+        let mut d = doc("First line\nSecond line\nThird line");
+        d.set_cursor(Position::new(0, 3), false);
+        assert!(d.insert_line_above());
+        assert_eq!(d.text(), "\nFirst line\nSecond line\nThird line");
+        assert_eq!(d.cursor(), Position::new(0, 0));
+
+        // Cursor on lines 2 and 3 inserts the blank line above that line.
+        let mut b = doc("First line\nSecond line\nThird line");
+        b.set_cursor(Position::new(1, 3), false);
+        assert!(b.insert_line_above());
+        assert_eq!(b.text(), "First line\n\nSecond line\nThird line");
+        assert_eq!(b.cursor(), Position::new(1, 0));
+
+        let mut c = doc("First line\nSecond line\nThird line");
+        c.set_cursor(Position::new(2, 3), false);
+        assert!(c.insert_line_above());
+        assert_eq!(c.text(), "First line\nSecond line\n\nThird line");
+        assert_eq!(c.cursor(), Position::new(2, 0));
+
+        // Insert below on each line places the cursor on the new blank line.
+        let mut a1 = doc("First line\nSecond line\nThird line");
+        a1.set_cursor(Position::new(0, 3), false);
+        assert!(a1.insert_line_below());
+        assert_eq!(a1.text(), "First line\n\nSecond line\nThird line");
+        assert_eq!(a1.cursor(), Position::new(1, 0));
+
+        let mut a2 = doc("First line\nSecond line\nThird line");
+        a2.set_cursor(Position::new(1, 3), false);
+        assert!(a2.insert_line_below());
+        assert_eq!(a2.text(), "First line\nSecond line\n\nThird line");
+        assert_eq!(a2.cursor(), Position::new(2, 0));
+
+        let mut a3 = doc("First line\nSecond line\nThird line");
+        a3.set_cursor(Position::new(2, 3), false);
+        assert!(a3.insert_line_below());
+        assert_eq!(a3.text(), "First line\nSecond line\nThird line\n");
+        assert_eq!(a3.cursor(), Position::new(3, 0));
+    }
+
+    #[test]
+    fn insert_line_uses_auto_indent_and_one_undo_step() {
+        // Insert above the body line follows the opening brace indent rule.
+        let mut r = doc("fn main() {\n    let x = 1;\n}");
+        r.set_cursor(Position::new(1, 6), false);
+        assert!(r.insert_line_above());
+        assert_eq!(r.text(), "fn main() {\n    \n    let x = 1;\n}");
+        assert_eq!(r.cursor(), Position::new(1, 4));
+
+        // Insert below the opening brace indents the new line as well.
+        let mut b = doc("fn main() {\n    let x = 1;\n}");
+        b.set_cursor(Position::new(0, 5), false);
+        assert!(b.insert_line_below());
+        assert_eq!(b.text(), "fn main() {\n    \n    let x = 1;\n}");
+        assert_eq!(b.cursor(), Position::new(1, 4));
+
+        // First-line insert is a literal newline without re-indenting.
+        let mut top = doc("    indented\nx");
+        top.set_cursor(Position::new(0, 2), false);
+        assert!(top.insert_line_above());
+        assert_eq!(top.text(), "\n    indented\nx");
+        assert_eq!(top.cursor(), Position::new(0, 0));
+
+        // Undo restores the original selection, and the whole insert is one
+        // undo entry.
+        let mut u = doc("one\ntwo");
+        let original = Selection::between(Position::new(1, 1), Position::new(1, 3));
+        u.set_selection(original.anchor, original.cursor);
+        assert!(u.insert_line_above());
+        assert_eq!(u.text(), "one\n\ntwo");
+        assert!(u.undo());
+        assert_eq!(u.text(), "one\ntwo");
+        assert_eq!(u.selection, original);
+        assert!(u.redo());
+        assert_eq!(u.text(), "one\n\ntwo");
     }
 
     #[test]

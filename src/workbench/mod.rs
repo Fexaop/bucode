@@ -4066,6 +4066,20 @@ impl Workbench {
                 self.ensure_cursor_visible();
             }
             "edit.delete_line" => self.delete_selected_lines(),
+            "edit.insert_line_above" => {
+                if let Some(open) = self.active_doc_mut() {
+                    open.doc.insert_line_above();
+                }
+                self.ensure_cursor_visible();
+                self.lsp_after_editor_edit(None, cx);
+            }
+            "edit.insert_line_below" => {
+                if let Some(open) = self.active_doc_mut() {
+                    open.doc.insert_line_below();
+                }
+                self.ensure_cursor_visible();
+                self.lsp_after_editor_edit(None, cx);
+            }
             "edit.move_line_up" => {
                 let changed = self
                     .active_doc_mut()

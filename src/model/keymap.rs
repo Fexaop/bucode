@@ -995,6 +995,22 @@ mod tests {
     }
 
     #[test]
+    fn insert_line_above_and_below_chords_are_editor_only() {
+        let km = Keymap::with_defaults();
+        for (key, command) in [
+            ("ctrl+shift+enter", "edit.insert_line_above"),
+            ("ctrl+enter", "edit.insert_line_below"),
+        ] {
+            let chord = Chord::parse(key).unwrap();
+            assert_eq!(
+                km.lookup(&[chord.clone()], &ctx_editor()),
+                Lookup::Exact(command.into())
+            );
+            assert_eq!(km.lookup(&[chord], &KeyContext::default()), Lookup::None);
+        }
+    }
+
+    #[test]
     fn shift_alt_a_toggles_block_comment_in_editor() {
         let km = Keymap::with_defaults();
         let chord = Chord::parse("shift+alt+a").unwrap();

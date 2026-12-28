@@ -340,6 +340,18 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Ctrl+Shift+K"),
     },
     Command {
+        id: "edit.insert_line_above",
+        title: "Insert Line Above",
+        group: CommandGroup::Edit,
+        keybinding: Some("Ctrl+Shift+Enter"),
+    },
+    Command {
+        id: "edit.insert_line_below",
+        title: "Insert Line Below",
+        group: CommandGroup::Edit,
+        keybinding: Some("Ctrl+Enter"),
+    },
+    Command {
         id: "edit.move_line_up",
         title: "Move Line Up",
         group: CommandGroup::Edit,
