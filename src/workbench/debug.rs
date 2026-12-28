@@ -32,6 +32,8 @@ use super::{
 const MAX_DEBUG_OUTPUT: usize = 2000;
 const MAX_DEBUG_OUTPUT_LINE_BYTES: usize = 2048;
 const MAX_DEBUG_OUTPUT_BYTES: usize = 256 * 1024;
+const MAX_BREAKPOINT_LOG_OUTPUT_BYTES: usize = 64 * 1024;
+const MAX_WATCH_EXPRESSIONS: usize = 100;
 pub const VARIABLE_PAGE_SIZE: usize = 100;
 const COMPOUND_GENERATION_BIT: u64 = 1 << 63;
 
@@ -1470,6 +1472,9 @@ pub struct DebugState {
     pub(crate) edit_watch_target: Option<usize>,
     pending_set_variables: HashMap<i64, (i64, String)>,
     pub output: Vec<String>,
+    /// Running sum of `output` line lengths, maintained incrementally so
+    /// trimming does not re-scan the whole buffer on every log line.
+    output_bytes: usize,
     /// True when the last debug output line was extended by `DebugConsole.append`
     /// and has not yet been terminated by a newline.
     console_partial: bool,
@@ -1560,6 +1565,7 @@ impl Default for DebugState {
             edit_watch_target: None,
             pending_set_variables: HashMap::new(),
             output: Vec::new(),
+            output_bytes: 0,
             console_partial: false,
             breakpoints: BreakpointStore::default(),
             function_breakpoints: Vec::new(),
@@ -1860,7 +1866,10 @@ impl DebugState {
 
     pub fn add_watch(&mut self, expression: &str) -> bool {
         let expression = expression.trim();
-        if expression.is_empty() || self.watch.iter().any(|w| w.expression == expression) {
+        if expression.is_empty()
+            || self.watch.len() >= MAX_WATCH_EXPRESSIONS
+            || self.watch.iter().any(|w| w.expression == expression)
+        {
             return false;
         }
         self.watch.push(WatchEntry {
@@ -1954,13 +1963,35 @@ impl DebugState {
         }
     }
 
+    fn append_output_line(&mut self, line: String) {
+        self.output_bytes = self.output_bytes.saturating_add(line.len());
+        self.output.push(line);
+    }
+
+    fn append_to_last_output_line(&mut self, text: &str) {
+        if let Some(last) = self.output.last_mut() {
+            let before = last.len();
+            append_bounded_line(last, text);
+            self.output_bytes = self.output_bytes.saturating_add(last.len() - before);
+        } else {
+            self.append_output_line(bound_debug_line(text));
+        }
+    }
+
+    pub(crate) fn clear_output(&mut self) {
+        self.output.clear();
+        self.output_bytes = 0;
+        self.console_partial = false;
+    }
+
     fn push_output(&mut self, text: &str) {
         let clean = strip_ansi(text).replace('\r', "");
         for line in clean.split('\n') {
             if line.is_empty() && clean.ends_with('\n') {
                 continue;
             }
-            self.output.push(bound_debug_line(line));
+            let line = bound_debug_line(line);
+            self.append_output_line(line);
         }
         self.trim_output();
         self.console_partial = false;
@@ -1969,12 +2000,13 @@ impl DebugState {
     fn trim_output(&mut self) {
         if self.output.len() > MAX_DEBUG_OUTPUT {
             let drop = self.output.len() - MAX_DEBUG_OUTPUT;
-            self.output.drain(..drop);
+            for line in self.output.drain(..drop) {
+                self.output_bytes = self.output_bytes.saturating_sub(line.len());
+            }
         }
-        let mut total: usize = self.output.iter().map(String::len).sum();
         let mut drop = 0usize;
-        while total > MAX_DEBUG_OUTPUT_BYTES && drop < self.output.len() {
-            total -= self.output[drop].len();
+        while self.output_bytes > MAX_DEBUG_OUTPUT_BYTES && drop < self.output.len() {
+            self.output_bytes = self.output_bytes.saturating_sub(self.output[drop].len());
             drop += 1;
         }
         if drop > 0 {
@@ -1989,11 +2021,7 @@ impl DebugState {
         let clean = strip_ansi(text).replace('\r', "");
         if newline {
             if self.console_partial {
-                if let Some(last) = self.output.last_mut() {
-                    append_bounded_line(last, &clean);
-                } else {
-                    self.output.push(bound_debug_line(&clean));
-                }
+                self.append_to_last_output_line(&clean);
                 self.console_partial = false;
                 self.trim_output();
             } else {
@@ -2005,14 +2033,10 @@ impl DebugState {
             return;
         }
         if self.console_partial {
-            if let Some(last) = self.output.last_mut() {
-                append_bounded_line(last, &clean);
-            } else {
-                self.output.push(bound_debug_line(&clean));
-                self.console_partial = true;
-            }
+            self.append_to_last_output_line(&clean);
         } else {
-            self.output.push(bound_debug_line(&clean));
+            let line = bound_debug_line(&clean);
+            self.append_output_line(line);
             self.console_partial = true;
         }
         self.trim_output();
@@ -2088,6 +2112,24 @@ impl DebugState {
         self.reset_watch_results();
         deferred_acks
     }
+}
+
+/// Append to a breakpoint logpoint expansion without letting a hostile
+/// template or adapter consume unbounded memory before console trimming.
+fn append_bounded_log_output(target: &mut String, text: &str) {
+    if target.len() >= MAX_BREAKPOINT_LOG_OUTPUT_BYTES {
+        return;
+    }
+    let room = MAX_BREAKPOINT_LOG_OUTPUT_BYTES - target.len();
+    if text.len() <= room {
+        target.push_str(text);
+        return;
+    }
+    let mut end = room;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    target.push_str(&text[..end]);
 }
 
 /// Truncate a single debug console line on a UTF-8 boundary.
@@ -5484,8 +5526,7 @@ impl Workbench {
         self.debug.session_name = Some(display_name.unwrap_or_else(|| config.name.clone()));
         self.debug.session_type = Some(config.kind.clone());
         self.debug.no_debug = no_debug;
-        self.debug.output.clear();
-        self.debug.console_partial = false;
+        self.debug.clear_output();
         self.sidebar = SidebarView::Run;
         self.sidebar_visible = true;
         self.focus = FocusArea::Explorer;
@@ -6062,7 +6103,7 @@ impl Workbench {
                         match &check.log_parts[check.log_index] {
                             BpLogPart::Literal(text) => {
                                 let text = text.clone();
-                                check.log_output.push_str(&text);
+                                append_bounded_log_output(&mut check.log_output, &text);
                                 check.log_index += 1;
                             }
                             BpLogPart::Expr(expr) => {
@@ -6089,7 +6130,7 @@ impl Workbench {
                         return;
                     }
                     if let Some(check) = self.debug.pending_bp_check.as_mut() {
-                        check.log_output.push_str("<no-client>");
+                        append_bounded_log_output(&mut check.log_output, "<no-client>");
                         check.log_index += 1;
                     }
                     continue;
@@ -6317,7 +6358,7 @@ impl Workbench {
                         match &check.log_parts[check.log_index] {
                             BpLogPart::Literal(text) => {
                                 let text = text.clone();
-                                check.log_output.push_str(&text);
+                                append_bounded_log_output(&mut check.log_output, &text);
                                 check.log_index += 1;
                             }
                             BpLogPart::Expr(expr) => {
@@ -6584,7 +6625,10 @@ impl Workbench {
                         }
                         DapPending::EvaluateBpLog => {
                             if let Some(check) = self.debug.pending_bp_check.as_mut() {
-                                check.log_output.push_str(&format!("<error: {msg}>"));
+                                append_bounded_log_output(
+                                    &mut check.log_output,
+                                    &format!("<error: {msg}>"),
+                                );
                                 check.log_index += 1;
                             }
                             self.advance_breakpoint_check();
@@ -6865,7 +6909,7 @@ impl Workbench {
                     DapPending::EvaluateBpLog => {
                         let result = parse_dap_evaluate_result(&resp).result;
                         if let Some(check) = self.debug.pending_bp_check.as_mut() {
-                            check.log_output.push_str(&result);
+                            append_bounded_log_output(&mut check.log_output, &result);
                             check.log_index += 1;
                         }
                         self.advance_breakpoint_check();
@@ -7115,6 +7159,12 @@ impl Workbench {
         args: &Value,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        // A reverse start arrives from an already-running adapter; reject it
+        // while any other launch is resolving so pending state and responses
+        // cannot be clobbered.
+        if self.debug.has_pending_start() || self.debug.pending_ext_start_request.is_some() {
+            return Err("startDebugging: another debug launch is already in progress".into());
+        }
         let config_value = args
             .get("configuration")
             .ok_or_else(|| "startDebugging requires a configuration object".to_string())?;
@@ -7467,7 +7517,10 @@ impl Workbench {
                                 .get_mut(index)
                                 .and_then(|child| child.pending_bp_check.as_mut())
                             {
-                                check.log_output.push_str(&format!("<error: {msg}>"));
+                                append_bounded_log_output(
+                                    &mut check.log_output,
+                                    &format!("<error: {msg}>"),
+                                );
                                 check.log_index += 1;
                             }
                             self.advance_child_breakpoint_check(index);
@@ -7814,7 +7867,7 @@ impl Workbench {
                             .get_mut(index)
                             .and_then(|child| child.pending_bp_check.as_mut())
                         {
-                            check.log_output.push_str(&result);
+                            append_bounded_log_output(&mut check.log_output, &result);
                             check.log_index += 1;
                         }
                         self.advance_child_breakpoint_check(index);
@@ -9071,6 +9124,39 @@ mod tests {
         assert_eq!(state.output.len(), 2);
         assert!(state.output[1].len() <= MAX_DEBUG_OUTPUT_LINE_BYTES);
         assert!(state.console_partial);
+    }
+
+    #[test]
+    fn breakpoint_log_output_and_watch_list_are_bounded() {
+        let mut output = String::new();
+        let chunk = "x".repeat(1024);
+        for _ in 0..200 {
+            append_bounded_log_output(&mut output, &chunk);
+        }
+        assert!(output.len() <= MAX_BREAKPOINT_LOG_OUTPUT_BYTES);
+        append_bounded_log_output(&mut output, "日本語");
+        assert!(output.len() <= MAX_BREAKPOINT_LOG_OUTPUT_BYTES);
+
+        let mut state = DebugState::default();
+        for i in 0..MAX_WATCH_EXPRESSIONS {
+            assert!(state.add_watch(&format!("value_{i}")));
+        }
+        assert!(!state.add_watch("value_over_limit"));
+        assert_eq!(state.watch.len(), MAX_WATCH_EXPRESSIONS);
+    }
+
+    #[test]
+    fn debug_output_running_total_stays_consistent() {
+        let mut state = DebugState::default();
+        state.push_output(&"a".repeat(100));
+        state.push_console_append("tail", false);
+        state.push_console_append("more", true);
+        let total: usize = state.output.iter().map(String::len).sum();
+        assert_eq!(state.output_bytes, total);
+        state.clear_output();
+        assert_eq!(state.output_bytes, 0);
+        assert!(state.output.is_empty());
+        assert!(!state.console_partial);
     }
 
     #[test]

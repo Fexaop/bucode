@@ -1932,7 +1932,7 @@ impl Workbench {
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
-                            this.debug.output.clear();
+                            this.debug.clear_output();
                             this.debug.console_input.clear();
                             cx.notify();
                         }),
