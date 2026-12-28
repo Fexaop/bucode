@@ -15,6 +15,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
@@ -438,15 +439,46 @@ fn compile_filename_pattern(pattern: &str) -> Option<GlobMatcher> {
     Some(glob.compile_matcher())
 }
 
+/// Grammars come from extension packages and are untrusted: bound the file
+/// before parsing so a huge or special file cannot exhaust memory or block.
+const MAX_GRAMMAR_BYTES: u64 = 16 * 1024 * 1024;
+
+fn read_grammar_bytes(path: &Path) -> Result<Vec<u8>, String> {
+    let meta = fs::metadata(path).map_err(|e| format!("{e}"))?;
+    if !meta.file_type().is_file() {
+        return Err("grammar path is not a regular file".to_string());
+    }
+    if meta.len() > MAX_GRAMMAR_BYTES {
+        return Err(format!("grammar exceeds {MAX_GRAMMAR_BYTES} bytes"));
+    }
+    let file = fs::File::open(path).map_err(|e| format!("{e}"))?;
+    let meta = file.metadata().map_err(|e| format!("{e}"))?;
+    if !meta.file_type().is_file() {
+        return Err("grammar path is not a regular file".to_string());
+    }
+    if meta.len() > MAX_GRAMMAR_BYTES {
+        return Err(format!("grammar exceeds {MAX_GRAMMAR_BYTES} bytes"));
+    }
+    let mut bytes = Vec::with_capacity(meta.len().min(64 * 1024) as usize);
+    file.take(MAX_GRAMMAR_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("{e}"))?;
+    if bytes.len() as u64 > MAX_GRAMMAR_BYTES {
+        return Err(format!("grammar exceeds {MAX_GRAMMAR_BYTES} bytes"));
+    }
+    Ok(bytes)
+}
+
 fn load_grammar_json(path: &Path) -> Result<serde_json::Value, String> {
-    let bytes = fs::read(path).map_err(|e| format!("{e}"))?;
+    let bytes = read_grammar_bytes(path)?;
     let text = String::from_utf8_lossy(&bytes).into_owned();
     let trimmed = text.trim_start();
     if trimmed.starts_with("bplist")
         || trimmed.starts_with("<?xml")
         || text.contains("<plist")
     {
-        let value = plist::Value::from_file(path).map_err(|e| format!("{e}"))?;
+        let value = plist::Value::from_reader(std::io::Cursor::new(&bytes))
+            .map_err(|e| format!("{e}"))?;
         serde_json::to_value(&value).map_err(|e| format!("{e}"))
     } else {
         super::settings::parse_jsonc_ast(&text)?
@@ -462,12 +494,216 @@ fn is_sublime_syntax(value: &serde_json::Value) -> bool {
             .is_some()
 }
 
+/// Sanitize a raw Sublime-syntax JSON value in place: drop includes that
+/// point at scopes outside the allowed set (self or in-progress grammars can
+/// otherwise form cross-grammar cycles) and break local context include
+/// cycles, matching the TextMate converter's guarantees.
+fn sanitize_sublime_syntax(
+    value: &mut serde_json::Value,
+    self_scope: &str,
+    known_scopes: &HashSet<String>,
+) {
+    let Some(contexts) = value.get_mut("contexts").and_then(|c| c.as_object_mut()) else {
+        return;
+    };
+    let mut names: Vec<String> = contexts.keys().cloned().collect();
+    names.sort();
+    let present: HashSet<String> = names.iter().cloned().collect();
+    let index: HashMap<String, usize> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| (name.clone(), i))
+        .collect();
+    fn collect_includes(value: &serde_json::Value, out: &mut Vec<String>) {
+        match value {
+            serde_json::Value::Object(map) => {
+                if let Some(raw) = map.get("include").and_then(serde_json::Value::as_str) {
+                    out.push(raw.trim().to_string());
+                }
+                for child in map.values() {
+                    collect_includes(child, out);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    collect_includes(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut edges: Vec<Vec<String>> = Vec::with_capacity(names.len());
+    for name in &names {
+        let mut includes = Vec::new();
+        if let Some(ctx) = contexts.get(name) {
+            collect_includes(ctx, &mut includes);
+        }
+        let mut local = Vec::new();
+        for raw in includes {
+            let base = raw.split('#').next().unwrap_or("").trim();
+            if base.is_empty()
+                || base.starts_with("scope:")
+                || base.ends_with(".sublime-syntax")
+            {
+                continue;
+            }
+            if present.contains(base) {
+                local.push(base.to_string());
+            }
+        }
+        edges.push(local);
+    }
+    let mut drop_targets: Vec<HashSet<String>> = vec![HashSet::new(); names.len()];
+    let mut color = vec![0u8; names.len()];
+    for start in 0..names.len() {
+        if color[start] != 0 {
+            continue;
+        }
+        color[start] = 1;
+        let mut stack: Vec<(usize, usize)> = vec![(start, 0)];
+        while let Some(frame) = stack.last_mut() {
+            let node = frame.0;
+            let Some(target_name) = edges[node].get(frame.1).cloned() else {
+                color[node] = 2;
+                stack.pop();
+                continue;
+            };
+            frame.1 += 1;
+            let Some(&target) = index.get(&target_name) else {
+                continue;
+            };
+            match color[target] {
+                0 => {
+                    color[target] = 1;
+                    stack.push((target, 0));
+                }
+                1 => {
+                    drop_targets[node].insert(target_name);
+                }
+                _ => {}
+            }
+        }
+    }
+    fn include_allowed(
+        raw: &str,
+        source: Option<&str>,
+        drop_targets: Option<&HashSet<String>>,
+        present: &HashSet<String>,
+        self_scope: &str,
+        known_scopes: &HashSet<String>,
+    ) -> bool {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return false;
+        }
+        let base = raw.split('#').next().unwrap_or("").trim();
+        if let Some(scope) = base.strip_prefix("scope:") {
+            return scope != self_scope && known_scopes.contains(scope);
+        }
+        if base.ends_with(".sublime-syntax") {
+            return false;
+        }
+        if !present.contains(base) {
+            return false;
+        }
+        if let Some(drops) = drop_targets {
+            if drops.contains(base) {
+                return false;
+            }
+        }
+        let _ = source;
+        true
+    }
+    fn filter_value(
+        value: &mut serde_json::Value,
+        source: Option<&str>,
+        drop_targets: Option<&HashSet<String>>,
+        present: &HashSet<String>,
+        self_scope: &str,
+        known_scopes: &HashSet<String>,
+    ) {
+        match value {
+            serde_json::Value::Array(items) => {
+                items.retain_mut(|item| {
+                    if let Some(map) = item.as_object() {
+                        if let Some(raw) = map.get("include").and_then(|v| v.as_str()) {
+                            if !include_allowed(
+                                raw,
+                                source,
+                                drop_targets,
+                                present,
+                                self_scope,
+                                known_scopes,
+                            ) {
+                                return false;
+                            }
+                        }
+                    }
+                    filter_value(
+                        item,
+                        source,
+                        drop_targets,
+                        present,
+                        self_scope,
+                        known_scopes,
+                    );
+                    true
+                });
+            }
+            serde_json::Value::Object(map) => {
+                if let Some(raw) = map.get("include").and_then(|v| v.as_str()) {
+                    if !include_allowed(
+                        raw,
+                        source,
+                        drop_targets,
+                        present,
+                        self_scope,
+                        known_scopes,
+                    ) {
+                        map.remove("include");
+                    }
+                }
+                for child in map.values_mut() {
+                    filter_value(
+                        child,
+                        source,
+                        drop_targets,
+                        present,
+                        self_scope,
+                        known_scopes,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    for (i, name) in names.iter().enumerate() {
+        let drops = drop_targets.get(i).filter(|d| !d.is_empty());
+        if let Some(ctx) = contexts.get_mut(name) {
+            filter_value(
+                ctx,
+                Some(name),
+                drops,
+                &present,
+                self_scope,
+                known_scopes,
+            );
+        }
+    }
+}
+
 fn grammar_definition_from_value(
-    value: &serde_json::Value,
+    value: &mut serde_json::Value,
     scope: &str,
     known_scopes: &HashSet<String>,
 ) -> Result<SyntaxDefinition, String> {
     if is_sublime_syntax(value) {
+        let self_scope = value
+            .get("scope")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(scope)
+            .to_string();
+        sanitize_sublime_syntax(value, &self_scope, known_scopes);
         let content = serde_json::to_string(value).map_err(|e| format!("{e}"))?;
         SyntaxDefinition::load_from_str(&content, true, Some(scope)).map_err(|e| format!("{e}"))
     } else {
@@ -745,6 +981,7 @@ fn ensure_grammar_scope_loaded(reg: &mut LanguageRegistry, target_scope: &str) {
         reg: &mut LanguageRegistry,
         scope: &str,
         known_scopes: &HashSet<String>,
+        in_progress: &mut HashSet<String>,
         loaded_any: &mut bool,
     ) {
         if reg.loaded_grammar_scopes.contains(scope)
@@ -756,13 +993,15 @@ fn ensure_grammar_scope_loaded(reg: &mut LanguageRegistry, target_scope: &str) {
             return;
         };
         reg.attempted_grammar_scopes.insert(scope.to_string());
-        let value = match load_grammar_json(&path) {
+        in_progress.insert(scope.to_string());
+        let mut value = match load_grammar_json(&path) {
             Ok(value) => value,
             Err(err) => {
                 eprintln!(
                     "bucode: failed to load grammar {} for {scope}: {err}",
                     path.display()
                 );
+                in_progress.remove(scope);
                 return;
             }
         };
@@ -770,10 +1009,19 @@ fn ensure_grammar_scope_loaded(reg: &mut LanguageRegistry, target_scope: &str) {
         collect_included_scopes(&value, &mut dependencies);
         for dep in dependencies {
             if dep != scope && reg.pending_grammars.contains_key(&dep) {
-                load_scope(reg, &dep, known_scopes, loaded_any);
+                load_scope(reg, &dep, known_scopes, in_progress, loaded_any);
             }
         }
-        match grammar_definition_from_value(&value, scope, known_scopes) {
+        // Do not let a grammar include scopes that are still on the load
+        // stack (including itself): mutual includes would form a cycle that
+        // syntect's recursive include follower does not detect.
+        let mut conversion_known = known_scopes.clone();
+        for pending in in_progress.iter() {
+            conversion_known.remove(pending);
+        }
+        let result = grammar_definition_from_value(&mut value, scope, &conversion_known);
+        in_progress.remove(scope);
+        match result {
             Ok(def) => {
                 let loaded_scope = def.scope.build_string();
                 reg.loaded_grammar_scopes.insert(loaded_scope);
@@ -790,7 +1038,8 @@ fn ensure_grammar_scope_loaded(reg: &mut LanguageRegistry, target_scope: &str) {
     }
 
     let mut loaded_any = false;
-    load_scope(reg, target_scope, &known_scopes, &mut loaded_any);
+    let mut in_progress = HashSet::new();
+    load_scope(reg, target_scope, &known_scopes, &mut in_progress, &mut loaded_any);
     if loaded_any {
         rebuild_custom_syntax_set(reg);
     }
@@ -1603,7 +1852,17 @@ impl SyntaxHighlighter {
             return &self.last_tokens;
         };
         let mut k = idx.min(self.valid_states);
+        if self.reuse_until == 0 {
+            // No convergence-reuse window is active: cached token vectors
+            // beyond the valid state boundary belong to an older parse.
+            let valid = self.valid_states;
+            self.token_cache.retain(|&line, _| line <= valid);
+        }
         while k <= idx && k < line_count {
+            // Line `k` is being re-tokenized now; drop any old candidate
+            // vector so a later lookup cannot return tokens from the previous
+            // parse state.
+            self.token_cache.remove(&k);
             let Some(mut state) = self.states[k].clone() else {
                 // Should not happen inside 0..=valid_states; recover from 0.
                 k = 0;
@@ -1885,6 +2144,101 @@ mod tests {
         let mut h = SyntaxHighlighter::new(lang);
         h.set_language(lang, rope.line_count());
         h.tokens_for(&rope, 0).iter().map(|t| t.kind).collect()
+    }
+
+    #[test]
+    fn grammar_reader_bounds_size_and_rejects_non_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "bucode-grammar-reader-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        assert!(read_grammar_bytes(&dir).is_err());
+        let big = dir.join("big.tmLanguage.json");
+        let file = fs::File::create(&big).unwrap();
+        file.set_len(MAX_GRAMMAR_BYTES + 1).unwrap();
+        let err = read_grammar_bytes(&big).unwrap_err();
+        assert!(err.contains("exceeds"), "{err}");
+        let ok = dir.join("ok.json");
+        fs::write(&ok, br#"{"scopeName":"source.ok"}"#).unwrap();
+        assert_eq!(
+            read_grammar_bytes(&ok).unwrap(),
+            br#"{"scopeName":"source.ok"}"#
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sublime_sanitizer_drops_self_external_and_cyclic_includes() {
+        let mut value = serde_json::json!({
+            "scope": "source.sanitize",
+            "contexts": {
+                "main": [
+                    { "include": "scope:source.sanitize" },
+                    { "include": "scope:source.allowed" },
+                    { "include": "scope:source.denied" },
+                    { "include": "other.sublime-syntax" },
+                    { "include": "missing" },
+                    { "include": "loop_a" },
+                    { "match": "ok", "name": "keyword.ok" }
+                ],
+                "loop_a": [{ "include": "loop_b" }],
+                "loop_b": [
+                    { "include": "loop_a" },
+                    { "match": "x", "name": "scope.x" }
+                ]
+            }
+        });
+        let known: HashSet<String> = ["source.sanitize", "source.allowed"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        sanitize_sublime_syntax(&mut value, "source.sanitize", &known);
+        let includes = |ctx: &str| -> Vec<String> {
+            value["contexts"][ctx]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|item| {
+                    item.get("include")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                })
+                .collect()
+        };
+        assert_eq!(
+            includes("main"),
+            vec!["scope:source.allowed".to_string(), "loop_a".to_string()]
+        );
+        assert_eq!(includes("loop_a"), vec!["loop_b".to_string()]);
+        assert!(includes("loop_b").is_empty());
+        assert_eq!(value["contexts"]["loop_b"][0]["match"], "x");
+    }
+
+    #[test]
+    fn reparsing_never_returns_stale_cached_tokens() {
+        let mut rope = Rope::from_str("let a = 1;\nlet b = 2;\nlet c = 3;");
+        let mut h = SyntaxHighlighter::new(Language::Rust);
+        h.set_language(Language::Rust, rope.line_count());
+        let first = h.tokens_for(&rope, 1).to_vec();
+        assert!(first.iter().any(|t| t.kind == TokenKind::Keyword));
+        let _ = h.tokens_for(&rope, 2).to_vec();
+        assert!(h.token_cache.contains_key(&1));
+        // Edit line 0 into an unterminated block comment and register two
+        // edits before rendering. That ends the convergence-reuse window while
+        // pre-edit cached token vectors are still sitting in token_cache.
+        let end = rope.line_end(0);
+        rope.replace(0, end, "/*");
+        h.on_single_line_edit(0);
+        h.on_single_line_edit(0);
+        assert_eq!(h.reuse_until, 0);
+        let _ = h.tokens_for(&rope, 2).to_vec();
+        let line1 = h.tokens_for(&rope, 1).to_vec();
+        assert!(
+            line1.iter().all(|t| t.kind == TokenKind::Comment),
+            "stale cached tokens returned: {line1:?}"
+        );
     }
 
     #[test]

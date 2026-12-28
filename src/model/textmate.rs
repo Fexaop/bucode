@@ -459,6 +459,7 @@ fn sanitize_context_includes(contexts: &mut HashMap<String, Yaml>) {
 
 struct Converter<'a> {
     known_scopes: &'a HashSet<String>,
+    self_scope: String,
     repo_keys: HashSet<String>,
     contexts: Vec<(String, Yaml)>,
     next_synthetic_id: usize,
@@ -467,7 +468,7 @@ struct Converter<'a> {
 }
 
 impl<'a> Converter<'a> {
-    fn new(grammar: &Value, known_scopes: &'a HashSet<String>) -> Self {
+    fn new(grammar: &Value, known_scopes: &'a HashSet<String>, self_scope: String) -> Self {
         let mut repo_keys = HashSet::new();
         if let Some(repo) = grammar.get("repository").and_then(Value::as_object) {
             for key in repo.keys() {
@@ -476,6 +477,7 @@ impl<'a> Converter<'a> {
         }
         Converter {
             known_scopes,
+            self_scope,
             repo_keys,
             contexts: Vec::new(),
             next_synthetic_id: 1,
@@ -604,13 +606,13 @@ impl<'a> Converter<'a> {
         }
         if let Some(rest) = raw.strip_prefix("scope:") {
             let base = rest.split('#').next().unwrap_or("");
-            if self.known_scopes.contains(base) {
+            if base != self.self_scope && self.known_scopes.contains(base) {
                 return Some(raw.to_string());
             }
             return None;
         }
         let base = raw.split('#').next().unwrap_or("");
-        if base.is_empty() || !self.known_scopes.contains(base) {
+        if base.is_empty() || base == self.self_scope || !self.known_scopes.contains(base) {
             return None;
         }
         Some(format!("scope:{raw}"))
@@ -846,7 +848,11 @@ pub fn convert_textmate(
     {
         return Err("not a TextMate grammar".to_string());
     }
-    let converter = Converter::new(grammar, known_scopes);
+    let self_scope = grammar
+        .get("scopeName")
+        .and_then(scope_string)
+        .unwrap_or_else(|| fallback_scope.trim().to_string());
+    let converter = Converter::new(grammar, known_scopes, self_scope);
     converter.build(grammar, fallback_name, fallback_scope)
 }
 
@@ -981,6 +987,31 @@ mod tests {
     }
 
     #[test]
+    fn drops_external_include_of_own_scope() {
+        let grammar = json!({
+            "name": "Self",
+            "scopeName": "source.self",
+            "patterns": [
+                { "include": "source.self" },
+                { "include": "scope:source.self#sub" },
+                { "match": "go", "name": "keyword.control.self" }
+            ]
+        });
+        let known = HashSet::from(["source.self".to_string()]);
+        let def = convert_textmate(&grammar, "Self", "source.self", &known).expect("convert");
+        let mut builder = SyntaxSet::new().into_builder();
+        builder.add(def);
+        let set = builder.build();
+        assert!(set.find_unlinked_contexts().is_empty());
+        let syntax = set
+            .find_syntax_by_scope(Scope::new("source.self").unwrap())
+            .expect("syntax by scope");
+        let mut state = ParseState::new(syntax);
+        let pieces = scopes_by_text(&set, &mut state, "go\n");
+        assert!(scope_for(&pieces, "go").contains("keyword.control.self"));
+    }
+
+    #[test]
     fn sanitizes_inline_comments_and_rewrites_posix_classes() {
         assert_eq!(
             strip_inline_comments(r"a(?# note \) still)a").as_deref(),
@@ -1020,7 +1051,7 @@ mod tests {
     fn caches_validated_regexes_per_grammar() {
         let grammar = json!({});
         let known = HashSet::new();
-        let mut converter = Converter::new(&grammar, &known);
+        let mut converter = Converter::new(&grammar, &known, "source.test".to_string());
         assert_eq!(
             converter.valid_regex(r"//.*$"),
             Some(r"//.*$".to_string())
