@@ -443,6 +443,30 @@ impl Workbench {
                 cx,
             ));
         }
+        if setting_matches(&query, "Trim Trailing Whitespace", "Trims trailing whitespace when saving a file.", "files.trimTrailingWhitespace") {
+            rows.push(self.bool_setting_row(
+                scope,
+                "settings-row-trim-trailing-whitespace",
+                "Trim Trailing Whitespace",
+                "Trims trailing whitespace when saving a file.",
+                "files.trimTrailingWhitespace",
+                s.trim_trailing_whitespace,
+                false,
+                cx,
+            ));
+        }
+        if setting_matches(&query, "Trim Trailing Whitespace In Regex And Strings", "Removes trailing whitespace from multiline strings and regexes on save or when running Trim Trailing Whitespace.", "files.trimTrailingWhitespaceInRegexAndStrings") {
+            rows.push(self.bool_setting_row(
+                scope,
+                "settings-row-trim-trailing-whitespace-regex-strings",
+                "Trim Trailing Whitespace In Regex And Strings",
+                "Removes trailing whitespace from multiline strings and regexes on save or when running Trim Trailing Whitespace.",
+                "files.trimTrailingWhitespaceInRegexAndStrings",
+                s.trim_trailing_whitespace_in_regex_and_strings,
+                false,
+                cx,
+            ));
+        }
         if !rows.is_empty() {
             let mut cat = div().class("settings-category").child(
                 div().class("settings-category-title").child("Files"),
@@ -581,6 +605,10 @@ impl Workbench {
                     "editor.lineNumbers" => this.settings.line_numbers,
                     "breadcrumbs.enabled" => this.settings.breadcrumbs,
                     "editor.formatOnSave" => this.settings.format_on_save,
+                    "files.trimTrailingWhitespace" => this.settings.trim_trailing_whitespace,
+                    "files.trimTrailingWhitespaceInRegexAndStrings" => {
+                        this.settings.trim_trailing_whitespace_in_regex_and_strings
+                    }
                     _ => value,
                 };
                 let next = if string_value {

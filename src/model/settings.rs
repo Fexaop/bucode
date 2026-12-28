@@ -145,6 +145,12 @@ pub struct Settings {
     pub auto_save_delay_ms: u64,
     /// `editor.formatOnSave`: ask the language server to format before saving.
     pub format_on_save: bool,
+    /// `files.trimTrailingWhitespace`: trim spaces and tabs before saving.
+    pub trim_trailing_whitespace: bool,
+    /// `files.trimTrailingWhitespaceInRegexAndStrings`: trim trailing
+    /// whitespace inside multiline strings and regexes on save and by the
+    /// Trim Trailing Whitespace command.
+    pub trim_trailing_whitespace_in_regex_and_strings: bool,
     /// Extra names ignored by the file tree and search (`bucode.filesExclude`,
     /// or string keys of VS Code's `files.exclude` map).
     pub files_exclude: Vec<String>,
@@ -175,6 +181,8 @@ impl Default for Settings {
             auto_save: "off".to_string(),
             auto_save_delay_ms: 1000,
             format_on_save: false,
+            trim_trailing_whitespace: false,
+            trim_trailing_whitespace_in_regex_and_strings: true,
             files_exclude: Vec::new(),
             search_exclude: Vec::new(),
             terminal_shell: None,
@@ -419,6 +427,25 @@ impl Settings {
                 s.format_on_save = b;
             }
         }
+        if let Some(val) = Self::lookup(
+            v,
+            &["files.trimTrailingWhitespace", "trimTrailingWhitespace"],
+        ) {
+            if let Some(b) = val.as_bool() {
+                s.trim_trailing_whitespace = b;
+            }
+        }
+        if let Some(val) = Self::lookup(
+            v,
+            &[
+                "files.trimTrailingWhitespaceInRegexAndStrings",
+                "trimTrailingWhitespaceInRegexAndStrings",
+            ],
+        ) {
+            if let Some(b) = val.as_bool() {
+                s.trim_trailing_whitespace_in_regex_and_strings = b;
+            }
+        }
         if let Some(val) = Self::lookup(v, &["bucode.filesExclude", "files.exclude"]) {
             s.files_exclude = string_list(val);
         }
@@ -483,6 +510,11 @@ fn normalize_alias_keys(value: &mut Value) {
         &["files.autoSave", "autoSave", "auto_save"],
         &["files.autoSaveDelay", "autoSaveDelay"],
         &["editor.formatOnSave", "formatOnSave"],
+        &["files.trimTrailingWhitespace", "trimTrailingWhitespace"],
+        &[
+            "files.trimTrailingWhitespaceInRegexAndStrings",
+            "trimTrailingWhitespaceInRegexAndStrings",
+        ],
         &["bucode.filesExclude", "files.exclude"],
         &["bucode.searchExclude", "search.exclude"],
         &["bucode.terminalShell", "terminal.integrated.shell"],
@@ -677,6 +709,8 @@ mod tests {
                 "editor.wordWrap": "on",
                 "files.autoSave": "afterDelay",
                 "files.autoSaveDelay": 250,
+                "files.trimTrailingWhitespace": true,
+                "files.trimTrailingWhitespaceInRegexAndStrings": false,
                 "files.exclude": { "*.log": true, "keep": false },
                 "bucode.lspServers": { "rust": ["rust-analyzer"] },
                 "bucode.terminalShell": "/bin/bash",
@@ -697,6 +731,8 @@ mod tests {
         assert_eq!(s.theme, Theme::Light);
         assert_eq!(s.auto_save, "afterDelay");
         assert_eq!(s.auto_save_delay_ms, 250);
+        assert!(s.trim_trailing_whitespace);
+        assert!(!s.trim_trailing_whitespace_in_regex_and_strings);
         assert_eq!(s.files_exclude, vec!["*.log".to_string()]);
         assert_eq!(s.search_exclude, vec!["*.lock".to_string()]);
         assert_eq!(s.lsp_servers["rust"], vec!["rust-analyzer".to_string()]);
