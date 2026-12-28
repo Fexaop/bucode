@@ -1973,6 +1973,390 @@ exports.activate = function () {
 }
 
 #[test]
+fn pseudoterminal_terminals_forward_open_input_resize_and_close() {
+    let root = temp_root("pseudoterminal");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    let source = r#"
+const vscode = require('vscode');
+let current;
+let second;
+exports.activate = function () {
+  vscode.window.onDidCloseTerminal((t) => {
+    const code = t.exitStatus && typeof t.exitStatus.code === 'number' ? t.exitStatus.code : 'none';
+    vscode.window.showInformationMessage('closed-terminal:' + t.name + ':' + code);
+  });
+  vscode.commands.registerCommand('demo.startPty', () => {
+    const write = new vscode.EventEmitter();
+    const close = new vscode.EventEmitter();
+    const name = new vscode.EventEmitter();
+    current = vscode.window.createTerminal({
+      name: 'Pty Demo',
+      pty: {
+        onDidWrite: write.event,
+        onDidClose: close.event,
+        onDidChangeName: name.event,
+        open(initial) {
+          vscode.window.showInformationMessage(
+            'pty-open:' + initial.columns + 'x' + initial.rows
+          );
+          write.fire('hello pty\r\n');
+        },
+        close() {
+          vscode.window.showInformationMessage('pty-close-called');
+        },
+        handleInput(data) {
+          vscode.window.showInformationMessage('pty-input:' + JSON.stringify(data));
+          write.fire('echo:' + data);
+        },
+        setDimensions(d) {
+          vscode.window.showInformationMessage('pty-dims:' + d.columns + 'x' + d.rows);
+        },
+      },
+    });
+    vscode.commands.registerCommand('demo.ptySendText', () => {
+      current.sendText('typed', false);
+    });
+    vscode.commands.registerCommand('demo.ptyRename', () => {
+      name.fire('Renamed Pty');
+      vscode.window.showInformationMessage('pty-name:' + current.name);
+    });
+    vscode.commands.registerCommand('demo.ptyFinish', () => close.fire(7));
+    vscode.commands.registerCommand('demo.startSecondPty', () => {
+      second = vscode.window.createTerminal({
+        name: 'Second Pty',
+        pty: {
+          onDidWrite: new vscode.EventEmitter().event,
+          open() {
+            vscode.window.showInformationMessage('second-open');
+          },
+          close() {
+            vscode.window.showInformationMessage('second-close-called');
+          },
+        },
+      });
+      second.show();
+    });
+    current.show();
+  });
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "pty-demo",
+        &json!({
+            "name": "pty-demo",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "index.js",
+            "activationEvents": ["onCommand:demo.startPty"],
+            "contributes": {
+                "commands": [
+                    { "command": "demo.startPty", "title": "Start Pty" },
+                    { "command": "demo.ptySendText", "title": "Pty Send Text" },
+                    { "command": "demo.ptyRename", "title": "Pty Rename" },
+                    { "command": "demo.ptyFinish", "title": "Pty Finish" },
+                    { "command": "demo.startSecondPty", "title": "Start Second Pty" }
+                ]
+            }
+        }),
+        "index.js",
+        source,
+    );
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    let _ = h.wait_ready(timeout);
+
+    assert!(h.host.execute_command("demo.startPty", 91));
+    let pty_id = match h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::TerminalCreate { name, pty: true, .. } if name == "Pty Demo")
+        })
+        .expect("pty terminal create event")
+    {
+        ExtHostEvent::TerminalCreate { id, .. } => id,
+        other => unreachable!("unexpected: {other:?}"),
+    };
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::TerminalShow { id, .. } if *id == pty_id)
+    })
+    .expect("pty terminal show event");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::CommandResult { request_id: 91, ok: true, .. })
+    });
+
+    assert!(h.host.terminal_pty_open(pty_id, 24, 80));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "pty-open:80x24")
+    })
+    .expect("pty open receives initial dimensions");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::TerminalPtyWrite { id, data } if *id == pty_id && data == "hello pty\r\n")
+    })
+    .expect("pty onDidWrite output should reach the parent");
+
+    assert!(h.host.terminal_pty_input(pty_id, "ping"));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "pty-input:\"ping\"")
+    })
+    .expect("parent input should reach pty handleInput");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::TerminalPtyWrite { id, data } if *id == pty_id && data == "echo:ping")
+    })
+    .expect("pty echo should reach the parent");
+
+    assert!(h.host.terminal_pty_resize(pty_id, 30, 100));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "pty-dims:100x30")
+    })
+    .expect("resize should reach pty setDimensions");
+
+    assert!(h.host.execute_command("demo.ptySendText", 92));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "pty-input:\"typed\"")
+    })
+    .expect("Terminal.sendText on a pty terminal goes to handleInput");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::TerminalPtyWrite { id, data } if *id == pty_id && data == "echo:typed")
+    })
+    .expect("pty response to sendText");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::CommandResult { request_id: 92, ok: true, .. })
+    });
+
+    assert!(h.host.execute_command("demo.ptyRename", 93));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "pty-name:Renamed Pty")
+    })
+    .expect("onDidChangeName should update terminal.name");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::CommandResult { request_id: 93, ok: true, .. })
+    });
+
+    assert!(h.host.execute_command("demo.ptyFinish", 94));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::TerminalPtyExit { id, code: Some(7) } if *id == pty_id)
+    })
+    .expect("pty closeEmitter should notify parent with exit code");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "closed-terminal:Renamed Pty:7")
+    })
+    .expect("onDidCloseTerminal should fire with exit status");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::CommandResult { request_id: 94, ok: true, .. })
+    });
+
+    assert!(h.host.execute_command("demo.startSecondPty", 95));
+    let second_id = match h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::TerminalCreate { name, pty: true, .. } if name == "Second Pty")
+        })
+        .expect("second pty create")
+    {
+        ExtHostEvent::TerminalCreate { id, .. } => id,
+        other => unreachable!("unexpected: {other:?}"),
+    };
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::TerminalShow { id, .. } if *id == second_id)
+    })
+    .expect("second pty show");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::CommandResult { request_id: 95, ok: true, .. })
+    });
+    assert!(h.host.terminal_pty_open(second_id, 20, 60));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "second-open")
+    })
+    .expect("second pty open");
+    assert!(h.host.terminal_pty_close(second_id));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "second-close-called")
+    })
+    .expect("parent close should call pty.close");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "closed-terminal:Second Pty:none")
+    })
+    .expect("parent close should fire onDidCloseTerminal");
+
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn custom_execution_tasks_run_pseudoterminal_and_report_exit_code() {
+    let root = temp_root("custom-execution-task");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    let source = r#"
+const vscode = require('vscode');
+let closeEmitter;
+exports.activate = function () {
+  vscode.tasks.registerTaskProvider('custom', {
+    provideTasks() {
+      return [
+        new vscode.Task(
+          { type: 'custom', label: 'custom' },
+          vscode.TaskScope.Workspace,
+          'Custom Task',
+          'custom',
+          new vscode.CustomExecution(async (definition) => {
+            const writeEmitter = new vscode.EventEmitter();
+            closeEmitter = new vscode.EventEmitter();
+            vscode.window.showInformationMessage('custom-callback:' + definition.label);
+            return {
+              onDidWrite: writeEmitter.event,
+              onDidClose: closeEmitter.event,
+              open(dimensions) {
+                vscode.window.showInformationMessage(
+                  'custom-open:' + dimensions.columns + 'x' + dimensions.rows
+                );
+                writeEmitter.fire('custom running\r\n');
+              },
+              close() {
+                vscode.window.showInformationMessage('custom-pty-close');
+              },
+              handleInput(data) {
+                writeEmitter.fire('got:' + data);
+              },
+            };
+          })
+        ),
+      ];
+    },
+  });
+  vscode.tasks.onDidStartTask((e) => {
+    vscode.window.showInformationMessage('custom-start:' + e.execution.task.name);
+  });
+  vscode.tasks.onDidEndTaskProcess((e) => {
+    vscode.window.showInformationMessage(
+      'custom-end:' + e.execution.task.name + ':' + (e.exitCode === undefined ? 'undef' : e.exitCode)
+    );
+  });
+  vscode.commands.registerCommand('demo.runCustom', async () => {
+    const tasks = await vscode.tasks.fetchTasks({ type: 'custom' });
+    await vscode.tasks.executeTask(tasks[0]);
+    vscode.window.showInformationMessage('custom-active:' + vscode.tasks.taskExecutions.length);
+  });
+  vscode.commands.registerCommand('demo.finishCustom', () => {
+    if (closeEmitter) closeEmitter.fire(3);
+  });
+  vscode.commands.registerCommand('demo.customCount', () => {
+    vscode.window.showInformationMessage('custom-count:' + vscode.tasks.taskExecutions.length);
+  });
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "custom-task",
+        &json!({
+            "name": "custom-task",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "index.js",
+            "activationEvents": [
+                "onCommand:demo.runCustom",
+                "onCommand:demo.finishCustom",
+                "onCommand:demo.customCount"
+            ],
+            "contributes": {
+                "commands": [
+                    { "command": "demo.runCustom", "title": "Run Custom" },
+                    { "command": "demo.finishCustom", "title": "Finish Custom" },
+                    { "command": "demo.customCount", "title": "Custom Count" }
+                ]
+            }
+        }),
+        "index.js",
+        source,
+    );
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    let _ = h.wait_ready(timeout);
+
+    assert!(h.host.execute_command("demo.runCustom", 101));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "custom-callback:custom")
+    })
+    .expect("custom execution callback should receive the task definition");
+    let pty_id = match h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::TerminalCreate { name, pty: true, .. } if name == "Custom Task")
+        })
+        .expect("custom task pty terminal create")
+    {
+        ExtHostEvent::TerminalCreate { id, .. } => id,
+        other => unreachable!("unexpected: {other:?}"),
+    };
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::TerminalShow { id, .. } if *id == pty_id)
+    })
+    .expect("custom task terminal show");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "custom-start:Custom Task")
+    })
+    .expect("custom task start event");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "custom-active:1")
+    })
+    .expect("custom task execution should be tracked as active");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::CommandResult { request_id: 101, ok: true, .. })
+    });
+
+    assert!(h.host.terminal_pty_open(pty_id, 24, 80));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "custom-open:80x24")
+    })
+    .expect("custom pty open");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::TerminalPtyWrite { id, data } if *id == pty_id && data == "custom running\r\n")
+    })
+    .expect("custom pty output");
+    assert!(h.host.terminal_pty_input(pty_id, "q"));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::TerminalPtyWrite { id, data } if *id == pty_id && data == "got:q")
+    })
+    .expect("custom pty input");
+
+    assert!(h.host.execute_command("demo.finishCustom", 102));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::TerminalPtyExit { id, code: Some(3) } if *id == pty_id)
+    })
+    .expect("custom pty close code should reach parent");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "custom-end:Custom Task:3")
+    })
+    .expect("custom task process end event should carry exit code");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::CommandResult { request_id: 102, ok: true, .. })
+    });
+
+    assert!(h.host.execute_command("demo.customCount", 103));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "custom-count:0")
+    })
+    .expect("finished custom task should be removed from active executions");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::CommandResult { request_id: 103, ok: true, .. })
+    });
+
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn debug_shim_breakpoints_sessions_and_promises() {
     let root = temp_root("debug-shim");
     let extensions_dir = root.join("extensions");
@@ -5150,7 +5534,9 @@ exports.activate = function (context) {
             shell_path,
             shell_args,
             env,
+            pty,
         } => {
+            assert!(!pty);
             assert_eq!(name, "ExtSh");
             assert_eq!(cwd, Some(workspace.clone()));
             assert_eq!(shell_path.as_deref(), Some("/bin/sh"));

@@ -109,6 +109,8 @@ function standaloneBridge() {
     terminalShow() {},
     terminalHide() {},
     terminalDispose() {},
+    terminalPtyWrite() {},
+    terminalPtyExit() {},
     registerCommand() {},
     unregisterCommand() {},
     executeCommand() {
@@ -2034,6 +2036,18 @@ bridge.dispatch = {
   },
   launchTerminalProfile(id) {
     return launchTerminalProfileImpl(id);
+  },
+  terminalPtyOpen(id, rows, cols) {
+    return openTerminalPty(id, rows, cols);
+  },
+  terminalPtyInput(id, data) {
+    return inputTerminalPty(id, data);
+  },
+  terminalPtyResize(id, rows, cols) {
+    return resizeTerminalPty(id, rows, cols);
+  },
+  terminalPtyClose(id) {
+    return closeTerminalPty(id);
   },
   activeEditorChanged(snapshot) {
     cachedActiveKey = null;
@@ -5097,7 +5111,16 @@ class TerminalProfile {
   }
 }
 
+const TerminalExitReason = {
+  Unknown: 0,
+  Shutdown: 1,
+  Process: 2,
+  User: 3,
+  Extension: 4,
+};
+
 const terminals = [];
+const ptyTerminals = new Map(); // terminal id -> Terminal with Pseudoterminal
 let activeTerminal;
 const onDidOpenTerminalEmitter = new EventEmitter();
 const onDidCloseTerminalEmitter = new EventEmitter();
@@ -5112,42 +5135,56 @@ class Terminal {
         : options && typeof options === 'object'
           ? options
           : {};
+    const pty =
+      opts.pty && typeof opts.pty === 'object' && typeof opts.pty.open === 'function'
+        ? opts.pty
+        : undefined;
     this._id = typeof bridge.nextId === 'function' ? bridge.nextId() : Date.now();
     this.name = typeof opts.name === 'string' && opts.name ? opts.name : 'terminal';
     this.creationOptions = opts;
     this.processId = Promise.resolve(undefined);
     this.exitStatus = undefined;
     this.state = { isInteractedWith: false };
+    this._pty = pty;
+    this._ptyOpen = false;
+    this._ptyInputQueue = [];
     this._disposed = false;
+    this._disposing = false;
     this._closeEmitter = new EventEmitter();
     this._stateEmitter = new EventEmitter();
     this.onDidClose = this._closeEmitter.event;
     this.onDidChangeTerminalState = this._stateEmitter.event;
 
-    const cwd = opts.cwd ? pathOfUriOrPath(opts.cwd) : undefined;
-    let shellPath;
-    let shellArgs = [];
-    if (typeof opts.shellPath === 'string') shellPath = opts.shellPath;
-    else if (opts.shell && typeof opts.shell === 'object' && typeof opts.shell.path === 'string') {
-      shellPath = opts.shell.path;
-    }
-    if (Array.isArray(opts.shellArgs)) shellArgs = opts.shellArgs.map(String);
-    else if (opts.shell && typeof opts.shell === 'object' && Array.isArray(opts.shell.args)) {
-      shellArgs = opts.shell.args.map(String);
-    }
-    const env = {};
-    if (opts.env && typeof opts.env === 'object') {
-      for (const [key, value] of Object.entries(opts.env)) {
-        if (value !== undefined && value !== null) env[key] = String(value);
+    if (pty) {
+      this._bridgeOptions = { name: this.name, pty: true };
+      this._bindPtyEvents(pty);
+      ptyTerminals.set(this._id, this);
+    } else {
+      const cwd = opts.cwd ? pathOfUriOrPath(opts.cwd) : undefined;
+      let shellPath;
+      let shellArgs = [];
+      if (typeof opts.shellPath === 'string') shellPath = opts.shellPath;
+      else if (opts.shell && typeof opts.shell === 'object' && typeof opts.shell.path === 'string') {
+        shellPath = opts.shell.path;
       }
+      if (Array.isArray(opts.shellArgs)) shellArgs = opts.shellArgs.map(String);
+      else if (opts.shell && typeof opts.shell === 'object' && Array.isArray(opts.shell.args)) {
+        shellArgs = opts.shell.args.map(String);
+      }
+      const env = {};
+      if (opts.env && typeof opts.env === 'object') {
+        for (const [key, value] of Object.entries(opts.env)) {
+          if (value !== undefined && value !== null) env[key] = String(value);
+        }
+      }
+      this._bridgeOptions = {
+        name: this.name,
+        cwd,
+        shellPath: typeof shellPath === 'string' ? shellPath : undefined,
+        shellArgs,
+        env,
+      };
     }
-    this._bridgeOptions = {
-      name: this.name,
-      cwd,
-      shellPath: typeof shellPath === 'string' ? shellPath : undefined,
-      shellArgs,
-      env,
-    };
     if (typeof bridge.terminalCreate === 'function') {
       bridge.terminalCreate(this._id, this._bridgeOptions);
     }
@@ -5155,6 +5192,156 @@ class Terminal {
     activeTerminal = this;
     onDidOpenTerminalEmitter.fire(this);
     onDidChangeActiveTerminalEmitter.fire(this);
+  }
+  _bindPtyEvents(pty) {
+    if (typeof pty.onDidWrite === 'function') {
+      try {
+        pty.onDidWrite((data) => {
+          if (this._disposed || !this._ptyOpen) return;
+          if (typeof bridge.terminalPtyWrite === 'function') {
+            bridge.terminalPtyWrite(
+              this._id,
+              data === undefined || data === null ? '' : String(data)
+            );
+          }
+        });
+      } catch (err) {
+        try {
+          bridge.log(`terminal pty onDidWrite failed: ${err && err.stack ? err.stack : err}`);
+        } catch (_err) {
+          // ignore
+        }
+      }
+    }
+    if (typeof pty.onDidClose === 'function') {
+      try {
+        pty.onDidClose((code) => {
+          if (this._disposed || this._disposing || !this._ptyOpen) return;
+          const exitCode = typeof code === 'number' && Number.isFinite(code) ? code : undefined;
+          this._finishClose({
+            code: exitCode,
+            reason: TerminalExitReason.Process,
+            notifyParent: true,
+          });
+        });
+      } catch (err) {
+        try {
+          bridge.log(`terminal pty onDidClose failed: ${err && err.stack ? err.stack : err}`);
+        } catch (_err) {
+          // ignore
+        }
+      }
+    }
+    if (typeof pty.onDidChangeName === 'function') {
+      try {
+        pty.onDidChangeName((name) => {
+          if (this._disposed) return;
+          if (typeof name === 'string' && name) this.name = name;
+        });
+      } catch (_err) {
+        // ignore
+      }
+    }
+  }
+  _openPty(rows, cols) {
+    if (!this._pty || this._ptyOpen || this._disposed || this._disposing) return;
+    const columns = Math.max(1, Number(cols) || 80);
+    const numRows = Math.max(1, Number(rows) || 24);
+    this._ptyOpen = true;
+    try {
+      this._pty.open({ columns, rows: numRows });
+    } catch (err) {
+      try {
+        bridge.log(`terminal pty open failed: ${err && err.stack ? err.stack : err}`);
+      } catch (_err) {
+        // ignore
+      }
+    }
+    const queued = this._ptyInputQueue;
+    this._ptyInputQueue = [];
+    for (const data of queued) this._ptyHandleInput(data);
+  }
+  _resizePty(rows, cols) {
+    if (!this._pty || !this._ptyOpen || this._disposed) return;
+    if (typeof this._pty.setDimensions !== 'function') return;
+    const dimensions = {
+      columns: Math.max(1, Number(cols) || 80),
+      rows: Math.max(1, Number(rows) || 24),
+    };
+    try {
+      this._pty.setDimensions(dimensions);
+    } catch (err) {
+      try {
+        bridge.log(`terminal pty setDimensions failed: ${err && err.stack ? err.stack : err}`);
+      } catch (_err) {
+        // ignore
+      }
+    }
+  }
+  _ptyInput(data) {
+    if (!this._pty || this._disposed || this._disposing) return;
+    const text = String(data === undefined || data === null ? '' : data);
+    if (!this._ptyOpen) {
+      this._ptyInputQueue.push(text);
+      return;
+    }
+    this._ptyHandleInput(text);
+  }
+  _ptyHandleInput(text) {
+    if (!this._pty || !this._ptyOpen || this._disposed) return;
+    if (typeof this._pty.handleInput !== 'function') return;
+    try {
+      this._pty.handleInput(text);
+    } catch (err) {
+      try {
+        bridge.log(`terminal pty handleInput failed: ${err && err.stack ? err.stack : err}`);
+      } catch (_err) {
+        // ignore
+      }
+    }
+  }
+  _closeFromParent() {
+    if (!this._pty || this._disposed || this._disposing) return;
+    this._disposing = true;
+    try {
+      if (this._ptyOpen && typeof this._pty.close === 'function') this._pty.close();
+    } catch (err) {
+      try {
+        bridge.log(`terminal pty close failed: ${err && err.stack ? err.stack : err}`);
+      } catch (_err) {
+        // ignore
+      }
+    }
+    if (!this._disposed) {
+      this._finishClose({
+        code: undefined,
+        reason: TerminalExitReason.User,
+        notifyParent: false,
+      });
+    }
+    this._disposing = false;
+  }
+  _finishClose({ code, reason, notifyParent }) {
+    if (this._disposed) return;
+    this._disposed = true;
+    this._ptyOpen = false;
+    if (!this.exitStatus) this.exitStatus = { code, reason };
+    ptyTerminals.delete(this._id);
+    if (notifyParent && typeof bridge.terminalPtyExit === 'function') {
+      bridge.terminalPtyExit(this._id, code);
+    }
+    const idx = terminals.indexOf(this);
+    if (idx >= 0) terminals.splice(idx, 1);
+    const wasActive = activeTerminal === this;
+    if (wasActive) activeTerminal = terminals.length > 0 ? terminals[terminals.length - 1] : undefined;
+    try {
+      this._closeEmitter.fire(this);
+    } catch (_err) {
+      // ignore listener failures
+    }
+    this._stateEmitter.dispose();
+    onDidCloseTerminalEmitter.fire(this);
+    if (wasActive) onDidChangeActiveTerminalEmitter.fire(activeTerminal);
   }
   _markInteracted() {
     if (this.state.isInteractedWith) return;
@@ -5165,6 +5352,11 @@ class Terminal {
   sendText(text, addNewline) {
     if (this._disposed) return;
     this._markInteracted();
+    if (this._pty) {
+      const raw = text === undefined || text === null ? '' : String(text);
+      this._ptyInput(addNewline === false ? raw : `${raw}\r`);
+      return;
+    }
     if (typeof bridge.terminalSendText === 'function') {
       bridge.terminalSendText(this._id, text, addNewline !== false);
     }
@@ -5183,22 +5375,50 @@ class Terminal {
     if (typeof bridge.terminalHide === 'function') bridge.terminalHide(this._id);
   }
   dispose() {
-    if (this._disposed) return;
-    this._disposed = true;
-    if (typeof bridge.terminalDispose === 'function') bridge.terminalDispose(this._id);
-    const idx = terminals.indexOf(this);
-    if (idx >= 0) terminals.splice(idx, 1);
-    const wasActive = activeTerminal === this;
-    if (wasActive) activeTerminal = terminals.length > 0 ? terminals[terminals.length - 1] : undefined;
-    try {
-      this._closeEmitter.fire(this);
-    } catch (_err) {
-      // ignore listener failures
+    if (this._disposed || this._disposing) return;
+    this._disposing = true;
+    if (this._pty && this._ptyOpen) {
+      try {
+        if (typeof this._pty.close === 'function') this._pty.close();
+      } catch (err) {
+        try {
+          bridge.log(`terminal pty dispose close failed: ${err && err.stack ? err.stack : err}`);
+        } catch (_err) {
+          // ignore
+        }
+      }
     }
-    this._stateEmitter.dispose();
-    onDidCloseTerminalEmitter.fire(this);
-    if (wasActive) onDidChangeActiveTerminalEmitter.fire(activeTerminal);
+    if (!this.exitStatus) {
+      this.exitStatus = { code: undefined, reason: TerminalExitReason.Extension };
+    }
+    if (typeof bridge.terminalDispose === 'function') bridge.terminalDispose(this._id);
+    this._finishClose({
+      code: undefined,
+      reason: TerminalExitReason.Extension,
+      notifyParent: false,
+    });
+    this._disposing = false;
   }
+}
+
+function openTerminalPty(id, rows, cols) {
+  const terminal = ptyTerminals.get(Number(id));
+  if (terminal) terminal._openPty(rows, cols);
+}
+
+function inputTerminalPty(id, data) {
+  const terminal = ptyTerminals.get(Number(id));
+  if (terminal) terminal._ptyInput(data);
+}
+
+function resizeTerminalPty(id, rows, cols) {
+  const terminal = ptyTerminals.get(Number(id));
+  if (terminal) terminal._resizePty(rows, cols);
+}
+
+function closeTerminalPty(id) {
+  const terminal = ptyTerminals.get(Number(id));
+  if (terminal) terminal._closeFromParent();
 }
 
 const window = {
@@ -5809,7 +6029,7 @@ async function executeTaskImpl(task) {
   let terminal;
   let ended = false;
   let executionId = 0;
-  const finishTask = (disposeTerminal) => {
+  const finishTask = (disposeTerminal, exitCode) => {
     if (ended) return;
     ended = true;
     const idx = activeTaskExecutions.indexOf(taskExecution);
@@ -5827,7 +6047,10 @@ async function executeTaskImpl(task) {
       // ignore
     }
     try {
-      onDidEndTaskProcessEmitter.fire({ execution: taskExecution, exitCode: undefined });
+      onDidEndTaskProcessEmitter.fire({
+        execution: taskExecution,
+        exitCode: typeof exitCode === 'number' ? exitCode : undefined,
+      });
     } catch (_err) {
       // ignore
     }
@@ -5835,7 +6058,7 @@ async function executeTaskImpl(task) {
   const taskExecution = {
     task: resolved,
     terminate() {
-      finishTask(true);
+      finishTask(true, undefined);
     },
   };
   const taskName =
@@ -5875,7 +6098,24 @@ async function executeTaskImpl(task) {
     });
     terminal.show();
   } else if (execution instanceof CustomExecution) {
-    throw new Error('CustomExecution tasks require a pseudoterminal and are not supported yet');
+    if (typeof execution.callback !== 'function') {
+      throw new Error('CustomExecution requires a callback returning a pseudoterminal');
+    }
+    const pty = await Promise.resolve(
+      execution.callback(resolved.definition || {})
+    );
+    if (!pty || typeof pty !== 'object' || typeof pty.open !== 'function') {
+      throw new Error('CustomExecution callback must return a Pseudoterminal');
+    }
+    terminal = window.createTerminal({ name: taskName, pty });
+    terminal.show();
+    terminal.onDidClose(() => {
+      const exitCode =
+        terminal && terminal.exitStatus && typeof terminal.exitStatus.code === 'number'
+          ? terminal.exitStatus.code
+          : undefined;
+      finishTask(false, exitCode);
+    });
   } else {
     throw new Error('Task execution type is not supported');
   }
@@ -6774,6 +7014,7 @@ const api = {
   TextEditor,
   TextEditorEdit,
   Terminal,
+  TerminalExitReason,
   MarkdownString,
   SnippetString,
   CompletionItem,

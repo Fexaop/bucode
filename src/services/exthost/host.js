@@ -1979,6 +1979,19 @@ const bridge = {
     if (opts.shellPath) msg.shellPath = String(opts.shellPath);
     if (Array.isArray(opts.shellArgs)) msg.shellArgs = opts.shellArgs.map(String);
     if (opts.env && typeof opts.env === 'object') msg.env = opts.env;
+    if (opts.pty === true) msg.pty = true;
+    send(msg);
+  },
+  terminalPtyWrite(id, data) {
+    send({
+      type: 'terminalPtyWrite',
+      id: Number(id) || 0,
+      data: String(data === undefined || data === null ? '' : data),
+    });
+  },
+  terminalPtyExit(id, code) {
+    const msg = { type: 'terminalPtyExit', id: Number(id) || 0 };
+    if (typeof code === 'number' && Number.isFinite(code)) msg.code = code;
     send(msg);
   },
   terminalSendText(id, text, addNewline) {
@@ -2246,6 +2259,10 @@ const bridge = {
     launchTerminalProfile() {
       return false;
     },
+    terminalPtyOpen() {},
+    terminalPtyInput() {},
+    terminalPtyResize() {},
+    terminalPtyClose() {},
     progressCancel() {},
     themeChanged() {},
     logLevelChanged() {},
@@ -4191,6 +4208,37 @@ function handleLine(line) {
         break;
       case 'launchTerminalProfile':
         handleLaunchTerminalProfile(msg);
+        break;
+      case 'terminalPtyOpen':
+        if (bridge.dispatch && typeof bridge.dispatch.terminalPtyOpen === 'function') {
+          bridge.dispatch.terminalPtyOpen(
+            Number(msg.id) || 0,
+            Number(msg.rows) || 0,
+            Number(msg.cols) || 0
+          );
+        }
+        break;
+      case 'terminalPtyInput':
+        if (bridge.dispatch && typeof bridge.dispatch.terminalPtyInput === 'function') {
+          bridge.dispatch.terminalPtyInput(
+            Number(msg.id) || 0,
+            String(msg.data === undefined || msg.data === null ? '' : msg.data)
+          );
+        }
+        break;
+      case 'terminalPtyResize':
+        if (bridge.dispatch && typeof bridge.dispatch.terminalPtyResize === 'function') {
+          bridge.dispatch.terminalPtyResize(
+            Number(msg.id) || 0,
+            Number(msg.rows) || 0,
+            Number(msg.cols) || 0
+          );
+        }
+        break;
+      case 'terminalPtyClose':
+        if (bridge.dispatch && typeof bridge.dispatch.terminalPtyClose === 'function') {
+          bridge.dispatch.terminalPtyClose(Number(msg.id) || 0);
+        }
         break;
       case 'languageRequest':
         handleLanguageRequest(msg);

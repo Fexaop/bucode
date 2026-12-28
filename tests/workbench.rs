@@ -6580,6 +6580,165 @@ exports.activate = function (context) {
 }
 
 #[test]
+fn extension_pseudoterminal_renders_accepts_input_and_closes() {
+    let dir = temp_dir("ext-pty-wb");
+    let initial = dir.join("open.txt");
+    std::fs::write(&initial, "hello\n").unwrap();
+    let cfg = temp_config("ext-pty-wb");
+    let ext_dir = cfg.join("extensions").join("wb-pty");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("package.json"),
+        r#"{
+            "name": "wb-pty",
+            "displayName": "WB Pty",
+            "version": "0.1.0",
+            "main": "./extension.js",
+            "activationEvents": [
+                "onCommand:wb.ptyStart",
+                "onCommand:wb.ptyFinish"
+            ],
+            "contributes": {
+                "commands": [
+                    { "command": "wb.ptyStart", "title": "WB Pty Start" },
+                    { "command": "wb.ptyFinish", "title": "WB Pty Finish" }
+                ]
+            }
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("extension.js"),
+        r#"
+const vscode = require('vscode');
+let terminal;
+let closeEmitter;
+exports.activate = function (context) {
+  context.subscriptions.push(vscode.commands.registerCommand('wb.ptyStart', function () {
+    const writeEmitter = new vscode.EventEmitter();
+    closeEmitter = new vscode.EventEmitter();
+    terminal = vscode.window.createTerminal({
+      name: 'WB Pty',
+      pty: {
+        onDidWrite: writeEmitter.event,
+        onDidClose: closeEmitter.event,
+        open: function (dimensions) {
+          writeEmitter.fire('PTY_READY ' + dimensions.columns + 'x' + dimensions.rows + '\r\n');
+        },
+        close: function () {
+          require('fs').writeFileSync(vscode.workspace.rootPath + '/closed.txt', 'closed');
+        },
+        handleInput: function (data) {
+          writeEmitter.fire('IN:' + data);
+        }
+      }
+    });
+    terminal.show(false);
+  }));
+  context.subscriptions.push(vscode.commands.registerCommand('wb.ptyFinish', function () {
+    if (closeEmitter) closeEmitter.fire(5);
+  }));
+};
+"#,
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(20);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&initial), &cfg);
+        let w = h.id;
+        let ready = pump_until(cx, w, &h, timeout, |wb| {
+            wb.exthost_ready
+                && wb
+                    .ext_commands
+                    .iter()
+                    .any(|c| c.command == "wb.ptyStart" && c.title == "WB Pty Start")
+        });
+        assert!(
+            ready,
+            "extension host did not become ready; status: {:?}",
+            wb(&h, cx).status_message
+        );
+        for _ in 0..3 {
+            cx.draw(w);
+            cx.run_pending();
+            cx.run_pending();
+        }
+        trigger_palette_command(cx, w, "WB Pty Start");
+        let started = pump_until(cx, w, &h, timeout, |wb| {
+            wb.panel_visible
+                && wb.terminal.as_ref().is_some_and(|t| {
+                    t.ext_pty_id.is_some() && t.model.all_text().contains("PTY_READY")
+                })
+        });
+        assert!(
+            started,
+            "extension pty did not render; screen: {:?} status: {:?}",
+            wb(&h, cx).terminal.as_ref().map(|t| t.model.all_text()),
+            wb(&h, cx).status_message
+        );
+        assert_eq!(wb(&h, cx).focus, bucode::workbench::FocusArea::Terminal);
+
+        type_str(cx, w, "xyz");
+        cx.draw(w);
+        let echoed = pump_until(cx, w, &h, timeout, |wb| {
+            wb.terminal.as_ref().is_some_and(|t| {
+                let text = t.model.all_text();
+                text.contains("IN:x") && text.contains("IN:y") && text.contains("IN:z")
+            })
+        });
+        assert!(
+            echoed,
+            "typed input did not reach pty; screen: {:?}",
+            wb(&h, cx).terminal.as_ref().map(|t| t.model.all_text())
+        );
+
+        trigger_palette_command(cx, w, "WB Pty Finish");
+        let exited = pump_until(cx, w, &h, timeout, |wb| {
+            wb.terminal.as_ref().is_some_and(|t| t.exited == Some(5))
+        });
+        assert!(
+            exited,
+            "pty close should mark the terminal exited; state: {:?}",
+            wb(&h, cx).terminal.as_ref().map(|t| t.exited)
+        );
+
+        // A fresh pty can be killed from the workbench, which calls its close.
+        trigger_palette_command(cx, w, "WB Pty Start");
+        let restarted = pump_until(cx, w, &h, timeout, |wb| {
+            wb.terminal.as_ref().is_some_and(|t| {
+                t.ext_pty_id.is_some()
+                    && t.exited.is_none()
+                    && t.model.all_text().contains("PTY_READY")
+            })
+        });
+        assert!(
+            restarted,
+            "second pty did not render; screen: {:?}",
+            wb(&h, cx).terminal.as_ref().map(|t| t.model.all_text())
+        );
+        let kill = cx.element_bounds(w, "panel-terminal-kill").expect("kill button");
+        cx.simulate_click(w, kill.origin.x + kill.size.width / 2.0, kill.origin.y + kill.size.height / 2.0);
+        cx.draw(w);
+        let closed_file = dir.join("closed.txt");
+        let killed = pump_until(cx, w, &h, timeout, |wb| {
+            wb.terminal.as_ref().is_some_and(|t| t.exited == Some(0))
+                && closed_file.is_file()
+        });
+        cx.run_pending();
+        cx.draw(w);
+        assert!(
+            killed,
+            "killing the pty terminal should call pty.close; exited={:?} pty={:?} closed_file={}",
+            wb(&h, cx).terminal.as_ref().map(|t| t.exited),
+            wb(&h, cx).terminal.as_ref().and_then(|t| t.ext_pty_id),
+            closed_file.is_file()
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn extension_chat_participants_stream_followups_and_cancel() {
     let dir = temp_dir("ext-chat");
     let file = dir.join("sample.txt");

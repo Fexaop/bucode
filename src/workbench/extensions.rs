@@ -39,6 +39,7 @@ pub(super) struct ExtTerminalState {
     shell_path: Option<String>,
     shell_args: Vec<String>,
     env: Vec<(String, String)>,
+    pty: bool,
 }
 
 /// A pending inline completion request, keyed by extension-host request id.
@@ -1138,6 +1139,7 @@ impl Workbench {
                 shell_path,
                 shell_args,
                 env,
+                pty,
             } => {
                 let cwd = cwd.map(|p| self.ext_resolved_path(&p));
                 self.ext_terminals.insert(
@@ -1148,6 +1150,7 @@ impl Workbench {
                         shell_path,
                         shell_args,
                         env: env.into_iter().collect(),
+                        pty,
                     },
                 );
             }
@@ -1161,12 +1164,7 @@ impl Workbench {
                     if add_newline {
                         payload.push('\r');
                     }
-                    if let Some(view) = self.terminal.as_mut() {
-                        if let Some(session) = &view.session {
-                            session.write(payload.as_bytes());
-                        }
-                        view.scroll_back = 0;
-                    }
+                    self.send_terminal_input(&payload);
                 }
             }
             ExtHostEvent::TerminalShow { id, preserve_focus } => {
@@ -1205,6 +1203,34 @@ impl Workbench {
                         }
                     }
                 }
+            }
+            ExtHostEvent::TerminalPtyWrite { id, data } => {
+                let mut replies: Vec<u8> = Vec::new();
+                if let Some(view) = self.terminal.as_mut() {
+                    if view.ext_pty_id == Some(id) && view.exited.is_none() {
+                        view.model.feed(data.as_bytes());
+                        replies = view.model.take_responses();
+                        let max = view.model.scrollback_len();
+                        view.scroll_back = view.scroll_back.min(max);
+                    }
+                }
+                if !replies.is_empty() {
+                    if let Some(host) = &self.exthost {
+                        host.terminal_pty_input(id, String::from_utf8_lossy(&replies).into_owned());
+                    }
+                }
+                cx.notify();
+            }
+            ExtHostEvent::TerminalPtyExit { id, code } => {
+                if let Some(view) = self.terminal.as_mut() {
+                    if view.ext_pty_id == Some(id) {
+                        view.exited = Some(code.unwrap_or(-1));
+                    }
+                }
+                if self.ext_terminal_active == Some(id) {
+                    self.ext_terminal_active = None;
+                }
+                cx.notify();
             }
             ExtHostEvent::DebugStart {
                 request_id,
@@ -2530,18 +2556,26 @@ impl Workbench {
         let Some(state) = self.ext_terminals.get(&id).cloned() else {
             return false;
         };
-        let running = self
-            .terminal
-            .as_ref()
-            .is_some_and(|view| view.exited.is_none() && view.session.is_some());
+        let running = self.terminal.as_ref().is_some_and(|view| {
+            view.exited.is_none()
+                && if state.pty {
+                    view.ext_pty_id == Some(id)
+                } else {
+                    view.ext_pty_id.is_none() && view.session.is_some()
+                }
+        });
         if self.ext_terminal_active != Some(id) || !running {
-            self.start_extension_terminal(
-                state.shell_path.as_deref(),
-                &state.shell_args,
-                state.cwd,
-                state.env,
-                cx,
-            );
+            if state.pty {
+                self.start_extension_pty_terminal(id, cx);
+            } else {
+                self.start_extension_terminal(
+                    state.shell_path.as_deref(),
+                    &state.shell_args,
+                    state.cwd,
+                    state.env,
+                    cx,
+                );
+            }
             self.ext_terminal_active = Some(id);
         }
         let _ = &state.name;

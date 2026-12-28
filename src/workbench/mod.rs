@@ -458,6 +458,9 @@ impl PanelTab {
 pub struct TerminalView {
     pub model: TerminalModel,
     pub session: Option<TerminalSession>,
+    /// When set, this view is backed by an extension pseudoterminal
+    /// (`window.createTerminal({ pty })`) rather than a local PTY process.
+    pub ext_pty_id: Option<i64>,
     pub rows: usize,
     pub cols: usize,
     pub generation: u64,

@@ -163,6 +163,7 @@ impl Workbench {
                 self.terminal = Some(TerminalView {
                     model,
                     session: Some(session),
+                    ext_pty_id: None,
                     rows,
                     cols,
                     generation,
@@ -179,6 +180,7 @@ impl Workbench {
                 self.terminal = Some(TerminalView {
                     model,
                     session: None,
+                    ext_pty_id: None,
                     rows,
                     cols,
                     generation,
@@ -190,6 +192,81 @@ impl Workbench {
                     menu_pos: None,
                 });
             }
+        }
+    }
+
+    /// Start (or switch to) an extension pseudoterminal terminal. The
+    /// terminal model is fed through `TerminalPtyWrite` events and keystrokes
+    /// are forwarded through `terminal_pty_input` messages.
+    pub(super) fn start_extension_pty_terminal(&mut self, id: i64, cx: &mut Context<Self>) {
+        if let Some(old) = self.terminal.take() {
+            if let Some(session) = old.session {
+                session.kill();
+            }
+        }
+        self.terminal_generation += 1;
+        let generation = self.terminal_generation;
+        let rows = self.terminal_rows_hint() as usize;
+        let cols = self.terminal_cols_hint() as usize;
+        let model = TerminalModel::new(rows, cols);
+        self.terminal = Some(TerminalView {
+            model,
+            session: None,
+            ext_pty_id: Some(id),
+            rows,
+            cols,
+            generation,
+            exited: None,
+            scroll_back: 0,
+            selection_anchor: None,
+            selection_head: None,
+            selecting: false,
+            menu_pos: None,
+        });
+        if let Some(host) = &self.exthost {
+            host.terminal_pty_open(id, rows as u16, cols as u16);
+        }
+        cx.notify();
+    }
+
+    /// Route input to the active terminal: a local PTY session or an
+    /// extension-controlled pseudoterminal.
+    pub(super) fn send_terminal_input(&mut self, data: &str) {
+        let mut session = None;
+        let mut pty_id = None;
+        if let Some(view) = self.terminal.as_mut() {
+            view.scroll_back = 0;
+            if let Some(active) = &view.session {
+                session = Some(active.clone());
+            } else {
+                pty_id = view.ext_pty_id;
+            }
+        }
+        if let Some(session) = session {
+            session.write(data.as_bytes());
+        } else if let Some(id) = pty_id {
+            if let Some(host) = &self.exthost {
+                host.terminal_pty_input(id, data);
+            }
+        }
+    }
+
+    pub(super) fn send_terminal_input_bytes(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let session = self
+            .terminal
+            .as_mut()
+            .and_then(|view| {
+                view.scroll_back = 0;
+                view.session.clone()
+            });
+        if let Some(session) = session {
+            session.write(bytes);
+        } else {
+            let text = String::from_utf8_lossy(bytes).into_owned();
+            self.send_terminal_input(&text);
         }
     }
 
@@ -280,19 +357,23 @@ impl Workbench {
             return false;
         };
         let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
-        if let Some(view) = self.terminal.as_mut() {
-            if let Some(session) = &view.session {
-                if view.model.bracketed_paste {
-                    session.write(b"\x1b[200~");
-                    session.write(normalized.as_bytes());
-                    session.write(b"\x1b[201~");
+        let target = self
+            .terminal
+            .as_ref()
+            .map(|view| (view.session.is_some(), view.ext_pty_id.is_some(), view.model.bracketed_paste));
+        if let Some((has_session, has_pty, bracketed)) = target {
+            if has_session || has_pty {
+                let payload = if bracketed {
+                    format!("\x1b[200~{normalized}\x1b[201~")
                 } else {
-                    session.write(normalized.as_bytes());
+                    normalized
+                };
+                self.send_terminal_input(&payload);
+                if let Some(view) = self.terminal.as_mut() {
+                    view.selection_anchor = None;
+                    view.selection_head = None;
+                    view.menu_pos = None;
                 }
-                view.scroll_back = 0;
-                view.selection_anchor = None;
-                view.selection_head = None;
-                view.menu_pos = None;
                 return true;
             }
         }
@@ -323,14 +404,25 @@ impl Workbench {
     }
 
     fn terminal_kill(&mut self) {
+        let mut pty_id = None;
         if let Some(view) = self.terminal.as_mut() {
             if let Some(session) = view.session.take() {
                 session.kill();
             }
+            pty_id = view.ext_pty_id;
             view.exited = Some(0);
             view.selection_anchor = None;
             view.selection_head = None;
             view.menu_pos = None;
+        }
+        if let Some(id) = pty_id {
+            if let Some(host) = &self.exthost {
+                host.terminal_pty_close(id);
+            }
+            self.ext_terminals.remove(&id);
+            if self.ext_terminal_active == Some(id) {
+                self.ext_terminal_active = None;
+            }
         }
     }
 
@@ -479,12 +571,7 @@ impl Workbench {
             }
         };
         if let Some(bytes) = bytes {
-            if let Some(view) = self.terminal.as_mut() {
-                if let Some(session) = &view.session {
-                    session.write(&bytes);
-                }
-                view.scroll_back = 0;
-            }
+            self.send_terminal_input_bytes(&bytes);
         }
         cx.notify();
     }
@@ -925,6 +1012,7 @@ impl Workbench {
             .clamp(20, 500) as usize;
         let rows = (((body_h - 12.0) / TERM_LINE_H).floor() as i64)
             .clamp(4, 200) as usize;
+        let mut pty_resize = None;
         if let Some(view) = self.terminal.as_mut() {
             if view.cols != cols || view.rows != rows {
                 view.model.resize(rows, cols);
@@ -932,9 +1020,16 @@ impl Workbench {
                 view.rows = rows;
                 if let Some(session) = &view.session {
                     session.resize(rows as u16, cols as u16);
+                } else if let Some(id) = view.ext_pty_id {
+                    pty_resize = Some((id, rows as u16, cols as u16));
                 }
                 let max_back = view.model.scrollback_len();
                 view.scroll_back = view.scroll_back.min(max_back);
+            }
+        }
+        if let Some((id, rows, cols)) = pty_resize {
+            if let Some(host) = &self.exthost {
+                host.terminal_pty_resize(id, rows, cols);
             }
         }
         let Some(view) = self.terminal.as_ref() else {

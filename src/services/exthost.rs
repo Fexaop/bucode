@@ -808,6 +808,19 @@ pub enum ExtHostMessage {
     /// `onTerminalProfile:<id>` extensions).
     #[serde(rename = "launchTerminalProfile")]
     LaunchTerminalProfile { id: String },
+    /// The workbench opened an extension pseudoterminal terminal; call its
+    /// `Pseudoterminal.open(dimensions)` and start forwarding pty events.
+    #[serde(rename = "terminalPtyOpen")]
+    TerminalPtyOpen { id: i64, rows: u16, cols: u16 },
+    /// User input (or generated VT reply) for an extension pseudoterminal.
+    #[serde(rename = "terminalPtyInput")]
+    TerminalPtyInput { id: i64, data: String },
+    /// Panel dimensions changed for an extension pseudoterminal.
+    #[serde(rename = "terminalPtyResize")]
+    TerminalPtyResize { id: i64, rows: u16, cols: u16 },
+    /// The workbench closed/was asked to close an extension pseudoterminal.
+    #[serde(rename = "terminalPtyClose")]
+    TerminalPtyClose { id: i64 },
     /// Ask extension language providers (`vscode.languages.register*Provider`)
     /// to answer a request for an open document. `kind` selects the provider
     /// family (completion, hover, definition, documentSymbol, formatting,
@@ -1030,7 +1043,8 @@ pub enum ExtHostEvent {
         channel: String,
         preserve_focus: bool,
     },
-    /// `window.createTerminal(...)`.
+    /// `window.createTerminal(...)`. `pty` is true for extension-controlled
+    /// terminals created with `ExtensionTerminalOptions` (`options.pty`).
     TerminalCreate {
         id: i64,
         name: String,
@@ -1038,6 +1052,7 @@ pub enum ExtHostEvent {
         shell_path: Option<String>,
         shell_args: Vec<String>,
         env: std::collections::BTreeMap<String, String>,
+        pty: bool,
     },
     /// `terminal.sendText(text, addNewline)`.
     TerminalSendText {
@@ -1048,6 +1063,11 @@ pub enum ExtHostEvent {
     TerminalShow { id: i64, preserve_focus: bool },
     TerminalHide { id: i64 },
     TerminalDispose { id: i64 },
+    /// Extension pseudoterminal output (`Pseudoterminal.onDidWrite`).
+    TerminalPtyWrite { id: i64, data: String },
+    /// Extension pseudoterminal closed (`Pseudoterminal.onDidClose`) with an
+    /// optional exit code.
+    TerminalPtyExit { id: i64, code: Option<i32> },
     /// `vscode.debug.startDebugging(folder, nameOrConfiguration)`.
     DebugStart {
         request_id: i64,
@@ -1682,6 +1702,29 @@ impl ExtensionHost {
         })
     }
 
+    /// Open an extension pseudoterminal with initial dimensions.
+    pub fn terminal_pty_open(&self, id: i64, rows: u16, cols: u16) -> bool {
+        self.send(ExtHostMessage::TerminalPtyOpen { id, rows, cols })
+    }
+
+    /// Deliver input to an extension pseudoterminal (user typing or VT reply).
+    pub fn terminal_pty_input(&self, id: i64, data: impl Into<String>) -> bool {
+        self.send(ExtHostMessage::TerminalPtyInput {
+            id,
+            data: data.into(),
+        })
+    }
+
+    /// Notify an extension pseudoterminal that the terminal was resized.
+    pub fn terminal_pty_resize(&self, id: i64, rows: u16, cols: u16) -> bool {
+        self.send(ExtHostMessage::TerminalPtyResize { id, rows, cols })
+    }
+
+    /// Close an extension pseudoterminal from the workbench side.
+    pub fn terminal_pty_close(&self, id: i64) -> bool {
+        self.send(ExtHostMessage::TerminalPtyClose { id })
+    }
+
     /// Ask extension language providers for a document request. Positions are
     /// 0-based lines and UTF-16 character offsets. The reply arrives as
     /// [`ExtHostEvent::LanguageResponse`] with the same `id`.
@@ -2162,6 +2205,26 @@ struct RawTerminalCreate {
     shell_args: Vec<String>,
     #[serde(default)]
     env: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pty: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawTerminalPtyWrite {
+    #[serde(default)]
+    id: i64,
+    #[serde(default)]
+    data: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawTerminalPtyExit {
+    #[serde(default)]
+    id: i64,
+    #[serde(default)]
+    code: Option<i32>,
 }
 
 #[derive(Deserialize)]
@@ -2635,6 +2698,7 @@ fn parse_event(value: Value) -> Result<Option<ExtHostEvent>, String> {
                 shell_path: raw.shell_path,
                 shell_args: raw.shell_args,
                 env: raw.env,
+                pty: raw.pty,
             }
         }
         "terminalSendText" => {
@@ -2663,6 +2727,22 @@ fn parse_event(value: Value) -> Result<Option<ExtHostEvent>, String> {
             let raw: RawTerminalId = serde_json::from_value(value)
                 .map_err(|e| format!("bad terminalDispose event: {e}"))?;
             ExtHostEvent::TerminalDispose { id: raw.id }
+        }
+        "terminalPtyWrite" => {
+            let raw: RawTerminalPtyWrite = serde_json::from_value(value)
+                .map_err(|e| format!("bad terminalPtyWrite event: {e}"))?;
+            ExtHostEvent::TerminalPtyWrite {
+                id: raw.id,
+                data: raw.data,
+            }
+        }
+        "terminalPtyExit" => {
+            let raw: RawTerminalPtyExit = serde_json::from_value(value)
+                .map_err(|e| format!("bad terminalPtyExit event: {e}"))?;
+            ExtHostEvent::TerminalPtyExit {
+                id: raw.id,
+                code: raw.code,
+            }
         }
         "startDebugging" => {
             let raw: RawDebugStart = serde_json::from_value(value)
