@@ -82,6 +82,7 @@ enum WatcherMsg {
 struct WatcherControl {
     stopped: Arc<AtomicBool>,
     wake: SyncSender<WatcherMsg>,
+    thread: Option<thread::JoinHandle<()>>,
 }
 
 pub struct FileWatcher {
@@ -116,7 +117,7 @@ impl FileWatcher {
         let notify_tx = wake_tx.clone();
         let stopped = Arc::new(AtomicBool::new(false));
         let thread_stopped = Arc::clone(&stopped);
-        thread::Builder::new()
+        let thread = thread::Builder::new()
             .name("bucode-watcher".into())
             .spawn(move || {
                 run_watcher(root, callback, ready, event_rx, notify_tx, thread_stopped)
@@ -126,6 +127,7 @@ impl FileWatcher {
             control: Some(WatcherControl {
                 stopped,
                 wake: wake_tx,
+                thread: Some(thread),
             }),
         })
     }
@@ -253,11 +255,17 @@ fn run_watcher<F>(
 
 impl Drop for FileWatcher {
     fn drop(&mut self) {
-        if let Some(control) = self.control.take() {
+        if let Some(mut control) = self.control.take() {
             control.stopped.store(true, Ordering::Release);
             // If the queue is full the flag above is observed on the next
             // loop iteration; otherwise this wakes an idle watcher promptly.
             let _ = control.wake.try_send(WatcherMsg::Stop);
+            // Join so the watcher, its inotify handle, and its callback Arc do
+            // not outlive the owner. The stop flag and wake message make the
+            // thread exit without waiting for the debounce deadline.
+            if let Some(thread) = control.thread.take() {
+                let _ = thread.join();
+            }
         }
     }
 }
