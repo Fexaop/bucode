@@ -1990,6 +1990,215 @@ exports.activate = function () {
 }
 
 #[test]
+fn virtual_document_and_filesystem_providers_work() {
+    let root = temp_root("providers");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+
+    let source = r#"
+const vscode = require('vscode');
+
+exports.activate = function () {
+  let content = 'first-content';
+  const changeEmitter = new vscode.EventEmitter();
+  const contentDisposable = vscode.workspace.registerTextDocumentContentProvider('vtest', {
+    onDidChange: changeEmitter.event,
+    provideTextDocumentContent(uri) {
+      return content + '@' + uri.path;
+    },
+  });
+
+  const files = new Map();
+  const dirs = new Set(['/']);
+  const fsDisposable = vscode.workspace.registerFileSystemProvider('memfs', {
+    watch() { return new vscode.Disposable(() => {}); },
+    stat(uri) {
+      if (files.has(uri.path)) {
+        const data = files.get(uri.path);
+        return { type: vscode.FileType.File, ctime: 1, mtime: 2, size: data.length };
+      }
+      if (dirs.has(uri.path)) {
+        return { type: vscode.FileType.Directory, ctime: 1, mtime: 2, size: 0 };
+      }
+      throw vscode.FileSystemError.FileNotFound(uri);
+    },
+    readDirectory(uri) {
+      const prefix = uri.path.endsWith('/') ? uri.path : uri.path + '/';
+      const result = [];
+      for (const p of files.keys()) {
+        if (p.startsWith(prefix) && !p.slice(prefix.length).includes('/')) {
+          result.push([p.slice(prefix.length), vscode.FileType.File]);
+        }
+      }
+      for (const p of dirs) {
+        if (p.startsWith(prefix) && p !== prefix && !p.slice(prefix.length).includes('/')) {
+          result.push([p.slice(prefix.length), vscode.FileType.Directory]);
+        }
+      }
+      return result.sort((a, b) => a[0].localeCompare(b[0]));
+    },
+    createDirectory(uri) { dirs.add(uri.path); },
+    readFile(uri) {
+      if (!files.has(uri.path)) throw vscode.FileSystemError.FileNotFound(uri);
+      return files.get(uri.path);
+    },
+    writeFile(uri, data) { files.set(uri.path, new Uint8Array(data)); },
+    delete(uri, options) {
+      if (files.delete(uri.path)) return;
+      if (dirs.delete(uri.path)) return;
+      throw vscode.FileSystemError.FileNotFound(uri);
+    },
+    rename(oldUri, newUri, options) {
+      if (!files.has(oldUri.path)) throw vscode.FileSystemError.FileNotFound(oldUri);
+      files.set(newUri.path, files.get(oldUri.path));
+      files.delete(oldUri.path);
+    },
+    copy(source, target, options) {
+      if (!files.has(source.path)) throw vscode.FileSystemError.FileNotFound(source);
+      files.set(target.path, new Uint8Array(files.get(source.path)));
+    },
+  }, { isWritable: true });
+
+  const roDisposable = vscode.workspace.registerFileSystemProvider('romem', {
+    watch() { return new vscode.Disposable(() => {}); },
+    stat() { return { type: vscode.FileType.File, ctime: 0, mtime: 0, size: 0 }; },
+    readDirectory() { return []; },
+    createDirectory() {},
+    readFile() { return new Uint8Array(); },
+    writeFile() {},
+    delete() {},
+    rename() {},
+    copy() {},
+  }, { isWritable: false });
+
+  (async () => {
+    try {
+      const uri = vscode.Uri.parse('vtest:/note.txt');
+      const doc = await vscode.workspace.openTextDocument(uri);
+      const listed = vscode.workspace.textDocuments.some(
+        (d) => d.uri.toString() === 'vtest:/note.txt'
+      );
+      const byString = await vscode.workspace.openTextDocument('vtest:/note.txt');
+      vscode.window.showInformationMessage(
+        'vcontent:' + doc.uri.scheme + '|' + doc.getText() + '|' + listed + '|' + byString.getText()
+      );
+
+      const changed = new Promise((resolve) => {
+        const sub = vscode.workspace.onDidChangeTextDocument((event) => {
+          if (event.document.uri.toString() === uri.toString()) {
+            sub.dispose();
+            resolve(event.document.getText() + '|' + event.document.version);
+          }
+        });
+      });
+      content = 'second';
+      changeEmitter.fire(uri);
+      const changedText = await Promise.race([
+        changed,
+        new Promise((resolve) => setTimeout(() => resolve('timeout'), 2000)),
+      ]);
+      vscode.window.showInformationMessage('vchanged:' + changedText);
+
+      const dirUri = vscode.Uri.parse('memfs:/dir');
+      await vscode.workspace.fs.createDirectory(dirUri);
+      const aUri = vscode.Uri.parse('memfs:/dir/a.txt');
+      const bUri = vscode.Uri.parse('memfs:/dir/b.txt');
+      const cUri = vscode.Uri.parse('memfs:/dir/c.txt');
+      await vscode.workspace.fs.writeFile(aUri, Buffer.from('hello'));
+      await vscode.workspace.fs.appendFile(aUri, Buffer.from('-more'));
+      const read = Buffer.from(await vscode.workspace.fs.readFile(aUri)).toString();
+      const st = await vscode.workspace.fs.stat(aUri);
+      const entries = (await vscode.workspace.fs.readDirectory(dirUri))
+        .map((e) => e[0] + ':' + e[1])
+        .join(',');
+      await vscode.workspace.fs.copy(aUri, bUri, { overwrite: true });
+      await vscode.workspace.fs.rename(bUri, cUri, { overwrite: true });
+      const cText = (await vscode.workspace.openTextDocument(cUri)).getText();
+      await vscode.workspace.fs.delete(aUri);
+      const remaining = (await vscode.workspace.fs.readDirectory(dirUri))
+        .map((e) => e[0])
+        .join(',');
+      vscode.window.showInformationMessage(
+        'vfs:' + read + '|' + st.type + '|' + st.size + '|' + entries + '|' + cText + '|' +
+        remaining + '|' + vscode.workspace.fs.isWritableFileSystem('memfs') + ':' +
+        vscode.workspace.fs.isWritableFileSystem('romem') + ':' +
+        vscode.workspace.fs.isWritableFileSystem('file') + ':' +
+        String(vscode.workspace.fs.isWritableFileSystem('nope'))
+      );
+
+      const viaString = await vscode.workspace.openTextDocument('memfs:/dir/c.txt');
+      vscode.window.showInformationMessage(
+        'vfsstr:' + viaString.getText() + ':' + viaString.uri.scheme
+      );
+
+      contentDisposable.dispose();
+      fsDisposable.dispose();
+      roDisposable.dispose();
+      vscode.window.showInformationMessage(
+        'vdisposed:' + vscode.workspace.fs.isWritableFileSystem('memfs') + ':' +
+        vscode.workspace.fs.isWritableFileSystem('romem')
+      );
+    } catch (err) {
+      vscode.window.showErrorMessage('vfail:' + (err && err.stack ? err.stack : err));
+    }
+  })();
+};
+"#;
+
+    write_extension(
+        &extensions_dir,
+        "providers",
+        &json!({
+            "name": "providers-ext",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "index.js",
+            "activationEvents": ["onStartupFinished"]
+        }),
+        "index.js",
+        source,
+    );
+
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace.clone()),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    h.wait_ready(timeout);
+
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "vcontent:"),
+        "vcontent:vtest|first-content@/note.txt|true|first-content@/note.txt"
+    );
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "vchanged:"),
+        "vchanged:second@/note.txt|2"
+    );
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "vfs:"),
+        "vfs:hello-more|1|10|a.txt:1|hello-more|c.txt|true:false:true:undefined"
+    );
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "vfsstr:"),
+        "vfsstr:hello-more:memfs"
+    );
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "vdisposed:"),
+        "vdisposed:undefined:undefined"
+    );
+    let failed = h.wait_for(Duration::from_millis(100), |e| {
+        matches!(e, ExtHostEvent::Message { level, text } if level == "error" && text.starts_with("vfail:"))
+    });
+    assert!(failed.is_none(), "provider fixture failed: {failed:?}");
+
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn extension_inline_completion_provider_protocol() {
     let root = temp_root("inline");
     let extensions_dir = root.join("extensions");
@@ -2022,7 +2231,7 @@ exports.activate = function () {
       const first = new vscode.InlineCompletionItem(
         'hello world',
         new vscode.Range(0, 1, 0, 3),
-        new vscode.Command('Run Inline', 'sample.inlineCommand', [7, 'x'])
+        new vscode.Command('Run Inline', 'sample.inlineCommand', 7, 'x')
       );
       first.filterText = 'hello';
       first.completeBracketPairs = true;

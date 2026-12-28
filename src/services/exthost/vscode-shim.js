@@ -1136,7 +1136,10 @@ class TextLine {
 class TextDocument {
   constructor(snapshot) {
     this._text = snapshot.text === undefined || snapshot.text === null ? '' : String(snapshot.text);
-    this.uri = Uri.file(snapshot.path);
+    this.uri =
+      snapshot.uri && typeof snapshot.uri === 'object' && typeof snapshot.uri.scheme === 'string'
+        ? Uri.from(snapshot.uri)
+        : Uri.file(snapshot.path);
     this.fileName = String(snapshot.path);
     this.languageId = snapshot.languageId || 'plaintext';
     this.version = typeof snapshot.version === 'number' ? snapshot.version : 1;
@@ -1251,8 +1254,15 @@ function selectionFromSnapshot(selection) {
   return new Selection(asPosition(anchor), asPosition(active));
 }
 
+function documentSnapshotBase(snapshot) {
+  if (snapshot && snapshot.uri && typeof snapshot.uri === 'object' && typeof snapshot.uri.scheme === 'string') {
+    return Uri.from(snapshot.uri).toString();
+  }
+  return String(snapshot && snapshot.path !== undefined && snapshot.path !== null ? snapshot.path : '');
+}
+
 function documentCacheKey(snapshot) {
-  return `${snapshot.path}\u0000${snapshot.languageId || ''}\u0000${snapshot.version || 0}\u0000${
+  return `${documentSnapshotBase(snapshot)}\u0000${snapshot.languageId || ''}\u0000${snapshot.version || 0}\u0000${
     snapshot.text === undefined || snapshot.text === null ? '' : snapshot.text
   }`;
 }
@@ -1264,9 +1274,10 @@ function documentFromSnapshot(snapshot) {
   const key = documentCacheKey(snapshot);
   const hit = documentCache.get(key);
   if (hit) return hit;
-  // Drop the previous cached entry for this path.
+  // Drop the previous cached entry for this document.
+  const base = documentSnapshotBase(snapshot);
   for (const cachedKey of documentCache.keys()) {
-    if (cachedKey.startsWith(`${snapshot.path}\u0000`)) documentCache.delete(cachedKey);
+    if (cachedKey.startsWith(`${base}\u0000`)) documentCache.delete(cachedKey);
   }
   const doc = new TextDocument(snapshot);
   documentCache.set(key, doc);
@@ -1832,8 +1843,9 @@ bridge.dispatch = {
   documentClosed(snapshot) {
     if (!snapshot || !snapshot.path) return;
     const key = documentCacheKey(snapshot);
+    const base = documentSnapshotBase(snapshot);
     const doc = documentCache.get(key) || documentFromSnapshot(snapshot);
-    if (cachedActiveKey && cachedActiveKey.startsWith(`${snapshot.path}\u0000`)) {
+    if (cachedActiveKey && cachedActiveKey.startsWith(`${base}\u0000`)) {
       cachedActiveKey = null;
       cachedEditor = null;
     }
@@ -1841,7 +1853,7 @@ bridge.dispatch = {
       if (doc) onDidCloseTextDocumentEmitter.fire(doc);
     } finally {
       for (const cachedKey of documentCache.keys()) {
-        if (cachedKey.startsWith(`${snapshot.path}\u0000`)) documentCache.delete(cachedKey);
+        if (cachedKey.startsWith(`${base}\u0000`)) documentCache.delete(cachedKey);
       }
     }
   },
@@ -4936,6 +4948,175 @@ const window = {
   onDidChangeTerminalState: onDidChangeTerminalStateEmitter.event,
 };
 
+// ---------------------------------------------------------------------------
+// Virtual documents and custom file system providers
+// ---------------------------------------------------------------------------
+
+const textDocumentContentProviders = new Map(); // scheme -> entry
+const fileSystemProviders = new Map(); // scheme -> entry
+const virtualDocuments = new Map(); // uri string -> snapshot
+
+function uriFromUnknown(value) {
+  if (value instanceof Uri) return value;
+  if (typeof value === 'string') return Uri.parse(value);
+  if (value && typeof value === 'object') {
+    if (typeof value.scheme === 'string' && typeof value.path === 'string') {
+      return new Uri(
+        value.scheme,
+        typeof value.authority === 'string' ? value.authority : '',
+        value.path,
+        typeof value.query === 'string' ? value.query : '',
+        typeof value.fragment === 'string' ? value.fragment : ''
+      );
+    }
+    if (typeof value.fsPath === 'string') return Uri.file(value.fsPath);
+    if (typeof value.path === 'string') return Uri.file(value.path);
+  }
+  return undefined;
+}
+
+function providerForUri(method, uri) {
+  if (!uri || uri.scheme === 'file') return undefined;
+  const entry = fileSystemProviders.get(uri.scheme);
+  if (!entry) return undefined;
+  const provider = entry.provider || {};
+  if (typeof provider[method] !== 'function') return undefined;
+  return provider;
+}
+
+function virtualDocumentSnapshot(uri) {
+  const key = uri.toString();
+  const prev = virtualDocuments.get(key);
+  const path = uri.path || key;
+  const snapshot = {
+    path,
+    uri: uri.toJSON(),
+    languageId: prev ? prev.languageId : languageIdForPath(path),
+    version: prev ? prev.version : 1,
+    text: prev ? prev.text : '',
+  };
+  virtualDocuments.set(key, snapshot);
+  return snapshot;
+}
+
+async function fetchVirtualText(entry, uri) {
+  const source = new CancellationTokenSource();
+  try {
+    const text = await Promise.resolve(entry.provider.provideTextDocumentContent(uri, source.token));
+    return text === undefined || text === null ? '' : String(text);
+  } finally {
+    try {
+      source.dispose();
+    } catch (_err) {
+      // ignore
+    }
+  }
+}
+
+async function openVirtualDocument(uri, useFileSystem) {
+  const key = uri.toString();
+  const prev = virtualDocuments.get(key);
+  const entry = textDocumentContentProviders.get(uri.scheme);
+  let text = prev ? prev.text : '';
+  if (!useFileSystem && entry) {
+    text = await fetchVirtualText(entry, uri);
+  } else if (useFileSystem) {
+    const provider = providerForUri('readFile', uri);
+    if (provider) {
+      const bytes = await Promise.resolve(provider.readFile(uri));
+      text = bytes === undefined || bytes === null ? '' : Buffer.from(bytes).toString('utf8');
+    }
+  }
+  const changed = !prev || prev.text !== text;
+  const snapshot = virtualDocumentSnapshot(uri);
+  if (changed) {
+    snapshot.text = text;
+    if (prev) snapshot.version = prev.version + 1;
+    virtualDocuments.set(key, snapshot);
+  }
+  return documentFromSnapshot(snapshot) || new TextDocument(snapshot);
+}
+
+async function refreshVirtualDocument(uri) {
+  const key = uri.toString();
+  const entry = textDocumentContentProviders.get(uri.scheme);
+  if (!entry) return;
+  const prev = virtualDocuments.get(key);
+  if (!prev) return;
+  const text = await fetchVirtualText(entry, uri);
+  if (prev.text === text) return;
+  const snapshot = virtualDocumentSnapshot(uri);
+  snapshot.text = text;
+  snapshot.version = prev.version + 1;
+  virtualDocuments.set(key, snapshot);
+  const doc = documentFromSnapshot(snapshot) || new TextDocument(snapshot);
+  onDidChangeTextDocumentEmitter.fire({
+    document: doc,
+    contentChanges: [],
+    reason: undefined,
+  });
+}
+
+function registerTextDocumentContentProvider(scheme, provider) {
+  const key = String(scheme === undefined || scheme === null ? '' : scheme);
+  if (!key) throw new Error('Text document content provider scheme must be non-empty');
+  if (!provider || typeof provider !== 'object') {
+    throw new Error('Text document content provider must be an object');
+  }
+  const entry = { provider, changeSub: undefined };
+  textDocumentContentProviders.set(key, entry);
+  if (typeof provider.onDidChange === 'function') {
+    try {
+      entry.changeSub = provider.onDidChange((uri) => {
+        if (uri === undefined || uri === null) {
+          for (const docKey of Array.from(virtualDocuments.keys())) {
+            const parsed = Uri.parse(docKey);
+            if (parsed.scheme === key) {
+              refreshVirtualDocument(parsed).catch((err) =>
+                bridge.log(`content provider refresh failed: ${err && err.stack ? err.stack : err}`)
+              );
+            }
+          }
+          return;
+        }
+        const target = uriFromUnknown(uri);
+        if (target && target.scheme === key) {
+          refreshVirtualDocument(target).catch((err) =>
+            bridge.log(`content provider refresh failed: ${err && err.stack ? err.stack : err}`)
+          );
+        }
+      });
+    } catch (_err) {
+      entry.changeSub = undefined;
+    }
+  }
+  return new Disposable(() => {
+    if (textDocumentContentProviders.get(key) === entry) {
+      textDocumentContentProviders.delete(key);
+    }
+    if (entry.changeSub && typeof entry.changeSub.dispose === 'function') {
+      try {
+        entry.changeSub.dispose();
+      } catch (_err) {
+        // ignore
+      }
+    }
+  });
+}
+
+function registerFileSystemProvider(scheme, provider, options) {
+  const key = String(scheme === undefined || scheme === null ? '' : scheme);
+  if (!key) throw new Error('File system provider scheme must be non-empty');
+  if (!provider || typeof provider !== 'object') {
+    throw new Error('File system provider must be an object');
+  }
+  const entry = { provider, options: options && typeof options === 'object' ? options : {} };
+  fileSystemProviders.set(key, entry);
+  return new Disposable(() => {
+    if (fileSystemProviders.get(key) === entry) fileSystemProviders.delete(key);
+  });
+}
+
 const workspace = {
   isTrusted: true,
   onDidGrantWorkspaceTrust: new EventEmitter().event,
@@ -4956,16 +5137,30 @@ const workspace = {
     return undefined;
   },
   get textDocuments() {
-    const snapshots = bridge.getDocuments ? bridge.getDocuments() : [];
-    return (snapshots || [])
-      .map((snapshot) => documentFromSnapshot(snapshot))
-      .filter(Boolean);
+    const snapshots = (bridge.getDocuments ? bridge.getDocuments() : []) || [];
+    const docs = snapshots.map((snapshot) => documentFromSnapshot(snapshot)).filter(Boolean);
+    const seen = new Set(snapshots.map((snapshot) => documentSnapshotBase(snapshot)));
+    for (const snapshot of virtualDocuments.values()) {
+      const base = documentSnapshotBase(snapshot);
+      if (seen.has(base)) continue;
+      const doc = documentFromSnapshot(snapshot);
+      if (doc) docs.push(doc);
+    }
+    return docs;
   },
   getConfiguration,
   openTextDocument(uriOrPathOrOptions) {
     let path;
     let languageId = 'plaintext';
     if (typeof uriOrPathOrOptions === 'string') {
+      const parsed = Uri.parse(uriOrPathOrOptions);
+      if (
+        parsed.scheme !== 'file' &&
+        (textDocumentContentProviders.has(parsed.scheme) || fileSystemProviders.has(parsed.scheme))
+      ) {
+        const useFs = !textDocumentContentProviders.has(parsed.scheme);
+        return openVirtualDocument(parsed, useFs);
+      }
       path = uriOrPathOrOptions;
     } else if (uriOrPathOrOptions && typeof uriOrPathOrOptions === 'object') {
       if (Object.prototype.hasOwnProperty.call(uriOrPathOrOptions, 'language') && typeof uriOrPathOrOptions.content === 'string') {
@@ -4975,6 +5170,11 @@ const workspace = {
           documentFromSnapshot({ path, languageId, text: uriOrPathOrOptions.content, version: 1 }) ||
             new TextDocument({ path, languageId, text: uriOrPathOrOptions.content, version: 1 })
         );
+      }
+      const uri = uriFromUnknown(uriOrPathOrOptions);
+      if (uri && uri.scheme !== 'file') {
+        const useFs = !textDocumentContentProviders.has(uri.scheme) && fileSystemProviders.has(uri.scheme);
+        return openVirtualDocument(uri, useFs);
       }
       path = pathOfUriOrPath(uriOrPathOrOptions);
     }
@@ -5118,23 +5318,46 @@ const workspace = {
   },
   fs: {
     async readFile(uri) {
+      const provider = providerForUri('readFile', uriFromUnknown(uri));
+      if (provider) return new Uint8Array(await Promise.resolve(provider.readFile(uriFromUnknown(uri))));
       const path = pathOfUriOrPath(uri);
       if (!path) throw new Error('fs.readFile requires a file URI');
       return new Uint8Array(await nodeFsPromises.readFile(path));
     },
     async writeFile(uri, content) {
+      const provider = providerForUri('writeFile', uriFromUnknown(uri));
+      if (provider) {
+        return Promise.resolve(provider.writeFile(uriFromUnknown(uri), new Uint8Array(content), { create: true, overwrite: true }));
+      }
       const path = pathOfUriOrPath(uri);
       if (!path) throw new Error('fs.writeFile requires a file URI');
       await nodeFsPromises.mkdir(nodePath.dirname(path), { recursive: true });
       await nodeFsPromises.writeFile(path, Buffer.from(content));
     },
     async appendFile(uri, content) {
+      const provider = providerForUri('writeFile', uriFromUnknown(uri));
+      if (provider) {
+        const target = uriFromUnknown(uri);
+        let existing = new Uint8Array();
+        try {
+          existing = new Uint8Array(await Promise.resolve(provider.readFile(target)));
+        } catch (_err) {
+          existing = new Uint8Array();
+        }
+        const addition = new Uint8Array(content);
+        const merged = new Uint8Array(existing.length + addition.length);
+        merged.set(existing, 0);
+        merged.set(addition, existing.length);
+        return Promise.resolve(provider.writeFile(target, merged, { create: true, overwrite: true }));
+      }
       const path = pathOfUriOrPath(uri);
       if (!path) throw new Error('fs.appendFile requires a file URI');
       await nodeFsPromises.mkdir(nodePath.dirname(path), { recursive: true });
       await nodeFsPromises.appendFile(path, Buffer.from(content));
     },
     async stat(uri) {
+      const provider = providerForUri('stat', uriFromUnknown(uri));
+      if (provider) return Promise.resolve(provider.stat(uriFromUnknown(uri)));
       const path = pathOfUriOrPath(uri);
       if (!path) throw new Error('fs.stat requires a file URI');
       const stat = await nodeFsPromises.stat(path);
@@ -5146,6 +5369,8 @@ const workspace = {
       };
     },
     async readDirectory(uri) {
+      const provider = providerForUri('readDirectory', uriFromUnknown(uri));
+      if (provider) return Promise.resolve(provider.readDirectory(uriFromUnknown(uri)));
       const path = pathOfUriOrPath(uri);
       if (!path) throw new Error('fs.readDirectory requires a directory URI');
       const entries = await nodeFsPromises.readdir(path, { withFileTypes: true });
@@ -5158,16 +5383,35 @@ const workspace = {
         .sort((a, b) => String(a[0]).localeCompare(String(b[0])));
     },
     async createDirectory(uri) {
+      const provider = providerForUri('createDirectory', uriFromUnknown(uri));
+      if (provider) return Promise.resolve(provider.createDirectory(uriFromUnknown(uri)));
       const path = pathOfUriOrPath(uri);
       if (!path) throw new Error('fs.createDirectory requires a directory URI');
       await nodeFsPromises.mkdir(path, { recursive: true });
     },
     async delete(uri, options) {
+      const provider = providerForUri('delete', uriFromUnknown(uri));
+      if (provider) {
+        return Promise.resolve(
+          provider.delete(uriFromUnknown(uri), {
+            recursive: Boolean(options && options.recursive),
+            useTrash: Boolean(options && options.useTrash),
+          })
+        );
+      }
       const path = pathOfUriOrPath(uri);
       if (!path) throw new Error('fs.delete requires a file URI');
       await nodeFsPromises.rm(path, { recursive: Boolean(options && options.recursive), force: true });
     },
     async rename(source, target, options) {
+      const provider = providerForUri('rename', uriFromUnknown(source));
+      if (provider) {
+        return Promise.resolve(
+          provider.rename(uriFromUnknown(source), uriFromUnknown(target), {
+            overwrite: Boolean(options && options.overwrite),
+          })
+        );
+      }
       const from = pathOfUriOrPath(source);
       const to = pathOfUriOrPath(target);
       if (!from || !to) throw new Error('fs.rename requires file URIs');
@@ -5185,6 +5429,24 @@ const workspace = {
       await nodeFsPromises.rename(from, to);
     },
     async copy(source, target, options) {
+      const providerSource = uriFromUnknown(source);
+      const providerTarget = uriFromUnknown(target);
+      if (providerSource && providerTarget && providerSource.scheme === providerTarget.scheme) {
+        const provider = providerForUri('copy', providerSource);
+        if (provider) {
+          return Promise.resolve(
+            provider.copy(providerSource, providerTarget, {
+              overwrite: Boolean(options && options.overwrite),
+            })
+          );
+        }
+        const readProvider = providerForUri('readFile', providerSource);
+        const writeProvider = providerForUri('writeFile', providerTarget);
+        if (readProvider && writeProvider) {
+          const bytes = new Uint8Array(await Promise.resolve(readProvider.readFile(providerSource)));
+          return Promise.resolve(writeProvider.writeFile(providerTarget, bytes, { create: true, overwrite: true }));
+        }
+      }
       const from = pathOfUriOrPath(source);
       const to = pathOfUriOrPath(target);
       if (!from || !to) throw new Error('fs.copy requires file URIs');
@@ -5201,6 +5463,13 @@ const workspace = {
       await nodeFsPromises.mkdir(nodePath.dirname(to), { recursive: true });
       await nodeFsPromises.cp(from, to, { recursive: true });
     },
+    isWritableFileSystem(scheme) {
+      const key = String(scheme || '');
+      if (key === 'file') return true;
+      const entry = fileSystemProviders.get(key);
+      if (!entry) return undefined;
+      return entry.options && entry.options.isWritable !== undefined ? Boolean(entry.options.isWritable) : true;
+    },
   },
   createFileSystemWatcher(_globPattern) {
     return {
@@ -5216,11 +5485,11 @@ const workspace = {
   registerUriHandler() {
     return noopDisposable();
   },
-  registerTextDocumentContentProvider() {
-    return noopDisposable();
+  registerTextDocumentContentProvider(scheme, provider) {
+    return registerTextDocumentContentProvider(scheme, provider);
   },
-  registerFileSystemProvider() {
-    return noopDisposable();
+  registerFileSystemProvider(scheme, provider, options) {
+    return registerFileSystemProvider(scheme, provider, options);
   },
   onDidChangeConfiguration: onDidChangeConfigurationEmitter.event,
   onDidOpenTextDocument: onDidOpenTextDocumentEmitter.event,
