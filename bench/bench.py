@@ -242,15 +242,22 @@ def quit_app(win_id, root_pid, pids, timeout=30.0):
     started = time.time()
     xwin.send_quit(win_id)
     deadline = started + timeout
-    while time.time() < deadline:
+    next_scan = started
+    while True:
         if not any(alive(pid) for pid in tracked):
             return time.time() - started
-        # catch children spawned after the snapshot
-        listed = sampler.list_processes()
-        members = sampler.grow({key for key in listed if key[0] == root_pid}, listed)
-        tracked |= {pid for pid, _ in members}
-        time.sleep(0.05)
-    return None
+        now = time.time()
+        if now >= deadline:
+            return None
+        if now >= next_scan:
+            # Catch children spawned after the snapshot; rescanning all of
+            # /proc every 50 ms while polling pids every 5 ms keeps the floor
+            # of this measurement around 5 ms instead of ~65 ms.
+            listed = sampler.list_processes()
+            members = sampler.grow({key for key in listed if key[0] == root_pid}, listed)
+            tracked |= {pid for pid, _ in members}
+            next_scan = now + 0.05
+        time.sleep(0.005)
 
 
 class App:
