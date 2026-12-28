@@ -8,6 +8,15 @@
 | **rscode** | 1.151.0.5 (official Linux x64 release) | `RSCode-linux-x64/rscode` (116 MiB) |
 | **VS Code** | 1.150.0 (system Electron package) | `/usr/share/code/code` (214 MiB) |
 
+> **Historical note (2026-12-28):** These 2026-12-25 rows predate the harness
+> fixes listed in [README.md](README.md#method-revisions-and-historical-comparability)
+> (sampler-before-launch, 5 ms quit polling, full environment isolation, metadata
+> and openfile fixes), so do not compare new runs directly with them. Xvfb was
+> not a controlled software-rendering environment (editors can initialize host
+> GPU backends under it), and bucode's package/install sizes exclude its external
+> Bun runtime required for the extension host; the current `footprint.py`
+> reports that runtime separately.
+
 ## Matched configuration
 
 Earlier runs were not like-for-like: bucode had no extensions installed, so
