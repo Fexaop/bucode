@@ -753,6 +753,11 @@ impl Workbench {
         };
         self.clear_theme_preview();
         self.focus = FocusArea::Editor;
+        if state.mode == PaletteMode::QuickPick && state.items.get(idx).is_none() {
+            self.resolve_ext_quick_pick(None);
+            cx.notify();
+            return;
+        }
         if let Some(item) = state.items.get(idx) {
             match item.payload.clone() {
                 PalettePayload::Command(id) => {
@@ -1164,24 +1169,40 @@ impl Workbench {
         match state.action {
             ConfirmAction::CloseTab(idx, group) => {
                 if save {
-                    let has_path = self.docs.get(idx).is_some_and(|o| o.doc.path.is_some());
-                    if has_path {
-                        if let Some(open) = self.docs.get_mut(idx) {
-                            match open.doc.save() {
-                                Ok(()) => {
-                                    self.status_message =
-                                        Some(format!("Saved {}", open.doc.name()));
-                                }
-                                Err(e) => {
-                                    self.status_message = Some(format!("Save failed: {e}"));
-                                }
-                            }
+                    let outcome = self.docs.get_mut(idx).map(|open| {
+                        if open.doc.path.is_none() {
+                            return Ok(None);
                         }
-                        self.close_tab_in_group_now(idx, group);
-                    } else {
-                        // Untitled buffer: make it active and ask for a path.
-                        self.active = Some(idx);
-                        self.save_as_prompt();
+                        open.doc.save().map(|()| {
+                            let name = open.doc.name().to_string();
+                            let path = open.doc.path.clone();
+                            Some((name, path))
+                        })
+                    });
+                    match outcome {
+                        Some(Ok(Some((name, path)))) => {
+                            if !name.is_empty() {
+                                self.status_message = Some(format!("Saved {name}"));
+                            }
+                            if let Some(path) = path {
+                                self.on_saved_path(&path);
+                                self.lsp_did_save(&path);
+                                self.exthost_did_save(&path);
+                            }
+                            self.schedule_session_save();
+                            self.close_tab_in_group_now(idx, group);
+                        }
+                        Some(Err(e)) => {
+                            self.status_message = Some(format!("Save failed: {e}"));
+                            // Keep the tab open so the user can retry or save elsewhere.
+                            self.active = Some(idx);
+                        }
+                        Some(Ok(None)) => {
+                            // Untitled buffer: make it active and ask for a path.
+                            self.active = Some(idx);
+                            self.save_as_prompt();
+                        }
+                        None => {}
                     }
                 } else {
                     self.close_tab_in_group_now(idx, group);
@@ -1523,5 +1544,129 @@ impl Workbench {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(div().class("confirm-message").child(state.message.clone()))
             .child(buttons)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "bucode-overlay-unit-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn quick_pick_with_no_matches_resolves_cancelled() {
+        let cfg = temp_dir("quickpick");
+        Application::headless().run(|cx| {
+            let opts = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: point(px(0.0), px(0.0)),
+                    size: size(px(800.0), px(600.0)),
+                })),
+                ..Default::default()
+            };
+            let h = cx
+                .open_window(opts, |_, cx| {
+                    cx.new(|_| Workbench::new_with_config(None, Some(cfg.clone())))
+                })
+                .unwrap();
+            h.update(cx, |wb, window, cx| {
+                wb.ext_quick_pick = Some(crate::workbench::ExtQuickPickRequest {
+                    request_id: 7,
+                    items: vec![crate::services::exthost::ExtQuickPickItem {
+                        label: "Alpha".to_string(),
+                        ..Default::default()
+                    }],
+                    title: "Pick".to_string(),
+                    place_holder: String::new(),
+                    can_pick_many: false,
+                });
+                wb.open_palette(PaletteMode::QuickPick);
+                wb.rebuild_palette("no-match");
+                assert!(matches!(
+                    &wb.overlay,
+                    Overlay::Palette(state)
+                        if state.mode == PaletteMode::QuickPick && state.items.is_empty()
+                ));
+                wb.accept_palette_item(0, window, cx);
+                assert!(matches!(wb.overlay, Overlay::None));
+                assert!(wb.ext_quick_pick.is_none());
+                assert_eq!(wb.focus, FocusArea::Editor);
+            });
+        });
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn close_save_failure_keeps_tab_and_retry_succeeds() {
+        let dir = temp_dir("close-save");
+        let file = dir.join("doc.txt");
+        std::fs::write(&file, "hello").unwrap();
+        let blocked = dir.join("blocked");
+        std::fs::create_dir(&blocked).unwrap();
+        let cfg = dir.join("cfg");
+
+        Application::headless().run(|cx| {
+            let opts = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: point(px(0.0), px(0.0)),
+                    size: size(px(800.0), px(600.0)),
+                })),
+                ..Default::default()
+            };
+            let h = cx
+                .open_window(opts, |_, cx| {
+                    cx.new(|_| Workbench::new_with_config(None, Some(cfg.clone())))
+                })
+                .unwrap();
+            h.update(cx, |wb, window, cx| {
+                wb.load_file(&file);
+                wb.docs[0].doc.insert_text("!");
+                assert!(wb.docs[0].doc.dirty);
+                wb.docs[0].doc.path = Some(blocked.clone());
+                wb.session_dirty = false;
+                wb.overlay = Overlay::Confirm(ConfirmState {
+                    message: "Save?".to_string(),
+                    action: ConfirmAction::CloseTab(0, 0),
+                });
+                wb.confirm_choice(true, window, cx);
+                assert!(matches!(wb.overlay, Overlay::None));
+                assert_eq!(wb.docs.len(), 1);
+                assert_eq!(wb.active, Some(0));
+                assert!(wb.docs[0].doc.dirty);
+                assert!(wb
+                    .status_message
+                    .as_deref()
+                    .unwrap_or("")
+                    .starts_with("Save failed:"));
+                assert!(!wb.session_dirty);
+            });
+            h.update(cx, |wb, window, cx| {
+                wb.docs[0].doc.path = Some(file.clone());
+                wb.overlay = Overlay::Confirm(ConfirmState {
+                    message: "Save?".to_string(),
+                    action: ConfirmAction::CloseTab(0, 0),
+                });
+                wb.confirm_choice(true, window, cx);
+                assert!(matches!(wb.overlay, Overlay::None));
+                assert!(wb.docs.is_empty());
+                assert_eq!(wb.active, None);
+                assert!(wb
+                    .status_message
+                    .as_deref()
+                    .unwrap_or("")
+                    .starts_with("Saved "));
+                assert!(wb.session_dirty);
+            });
+        });
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "!hello");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
