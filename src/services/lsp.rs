@@ -660,6 +660,371 @@ pub fn parse_text_edits(result: &Value) -> Vec<TextEdit> {
         .collect()
 }
 
+// --------------------------------------------------------------------------
+// Extended language feature results (document/workspace providers)
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DocumentHighlight {
+    pub range: LspRange,
+    /// 1 = text, 2 = read, 3 = write (LSP numbering).
+    pub kind: u32,
+}
+
+pub fn parse_document_highlights(result: &Value) -> Vec<DocumentHighlight> {
+    let Some(items) = result.as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let range = serde_json::from_value::<LspRange>(item.get("range")?.clone()).ok()?;
+            let kind = item.get("kind").and_then(|v| v.as_u64()).unwrap_or(1).max(1) as u32;
+            Some(DocumentHighlight { range, kind })
+        })
+        .collect()
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SignatureParameter {
+    /// Parameter label text (substring of the signature when the provider
+    /// returned a `[start, end]` tuple).
+    pub label: String,
+    /// Character range of the label inside the signature label, when known.
+    pub label_range: Option<(usize, usize)>,
+    pub documentation: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SignatureInfo {
+    pub label: String,
+    pub documentation: String,
+    pub parameters: Vec<SignatureParameter>,
+    pub active_parameter: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SignatureHelp {
+    pub signatures: Vec<SignatureInfo>,
+    pub active_signature: u32,
+    pub active_parameter: u32,
+}
+
+fn markup_text(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        Value::Object(map) => map
+            .get("value")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        Value::Array(list) => list
+            .iter()
+            .map(markup_text)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+pub fn parse_signature_help(result: &Value) -> Option<SignatureHelp> {
+    let raw_signatures = result.get("signatures")?.as_array()?;
+    let mut signatures = Vec::new();
+    for raw in raw_signatures {
+        let label = raw
+            .get("label")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let documentation = raw
+            .get("documentation")
+            .map(markup_text)
+            .unwrap_or_default();
+        let mut parameters = Vec::new();
+        if let Some(raw_params) = raw.get("parameters").and_then(|v| v.as_array()) {
+            for param in raw_params {
+                let (param_label, label_range) = match param.get("label") {
+                    Some(Value::String(s)) => (s.clone(), None),
+                    Some(Value::Array(pair)) if pair.len() == 2 => {
+                        let start = pair[0].as_u64().unwrap_or(0) as u32;
+                        let end = pair[1].as_u64().unwrap_or(0) as u32;
+                        let sc = crate::model::document::char_col_from_utf16(&label, start);
+                        let ec = crate::model::document::char_col_from_utf16(&label, end);
+                        let text: String = label
+                            .chars()
+                            .skip(sc)
+                            .take(ec.saturating_sub(sc))
+                            .collect();
+                        (text, Some((sc, ec)))
+                    }
+                    _ => (String::new(), None),
+                };
+                let parameter_doc = param
+                    .get("documentation")
+                    .map(markup_text)
+                    .unwrap_or_default();
+                parameters.push(SignatureParameter {
+                    label: param_label,
+                    label_range,
+                    documentation: parameter_doc,
+                });
+            }
+        }
+        let active_parameter = raw
+            .get("activeParameter")
+            .and_then(|v| v.as_i64())
+            .filter(|v| *v >= 0)
+            .map(|v| v as u32);
+        signatures.push(SignatureInfo {
+            label,
+            documentation,
+            parameters,
+            active_parameter,
+        });
+    }
+    if signatures.is_empty() {
+        return None;
+    }
+    let index = |key: &str| {
+        result
+            .get(key)
+            .and_then(|v| v.as_i64())
+            .filter(|v| *v >= 0)
+            .map(|v| v as u32)
+            .unwrap_or(0)
+    };
+    Some(SignatureHelp {
+        signatures,
+        active_signature: index("activeSignature"),
+        active_parameter: index("activeParameter"),
+    })
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LspCommand {
+    pub title: String,
+    pub command: String,
+    pub arguments: Vec<Value>,
+}
+
+fn parse_command_link(value: &Value) -> Option<LspCommand> {
+    let obj = value.as_object()?;
+    let command = obj.get("command")?.as_str()?.to_string();
+    if command.is_empty() {
+        return None;
+    }
+    let title = obj
+        .get("title")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&command)
+        .to_string();
+    let arguments = obj
+        .get("arguments")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    Some(LspCommand {
+        title,
+        command,
+        arguments,
+    })
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct InlayHint {
+    pub position: LspPosition,
+    pub label: String,
+    pub kind: Option<u32>,
+    pub tooltip: String,
+    pub padding_left: bool,
+    pub padding_right: bool,
+    pub command: Option<LspCommand>,
+}
+
+fn inlay_label_text(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        Value::Object(map) => map
+            .get("value")
+            .map(|v| v.as_str().unwrap_or("").to_string())
+            .unwrap_or_default(),
+        Value::Array(list) => list
+            .iter()
+            .map(|part| match part {
+                Value::String(s) => s.clone(),
+                Value::Object(map) => map
+                    .get("value")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                _ => String::new(),
+            })
+            .collect::<Vec<_>>()
+            .join(""),
+        _ => String::new(),
+    }
+}
+
+pub fn parse_inlay_hints(result: &Value) -> Vec<InlayHint> {
+    let Some(items) = result.as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let position =
+                serde_json::from_value::<LspPosition>(item.get("position")?.clone()).ok()?;
+            let label = inlay_label_text(item.get("label").unwrap_or(&Value::Null));
+            if label.is_empty() {
+                return None;
+            }
+            let kind = item
+                .get("kind")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32);
+            let tooltip = item
+                .get("tooltip")
+                .map(markup_text)
+                .unwrap_or_default();
+            Some(InlayHint {
+                position,
+                label,
+                kind,
+                tooltip,
+                padding_left: item
+                    .get("paddingLeft")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                padding_right: item
+                    .get("paddingRight")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                command: item.get("command").and_then(parse_command_link),
+            })
+        })
+        .collect()
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CodeLens {
+    pub range: LspRange,
+    pub command: Option<LspCommand>,
+}
+
+pub fn parse_code_lenses(result: &Value) -> Vec<CodeLens> {
+    let Some(items) = result.as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let range = serde_json::from_value::<LspRange>(item.get("range")?.clone()).ok()?;
+            let command = item.get("command").and_then(parse_command_link);
+            Some(CodeLens { range, command })
+        })
+        .collect()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DocumentLink {
+    pub range: LspRange,
+    /// Raw target URI (file:// or external).
+    pub target: Option<String>,
+    /// Resolved filesystem path for `file://` targets.
+    pub path: Option<PathBuf>,
+    pub tooltip: String,
+}
+
+pub fn parse_document_links(result: &Value) -> Vec<DocumentLink> {
+    let Some(items) = result.as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let range = serde_json::from_value::<LspRange>(item.get("range")?.clone()).ok()?;
+            let target = item
+                .get("target")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let path = target.as_deref().and_then(path_from_uri);
+            let tooltip = item
+                .get("tooltip")
+                .map(markup_text)
+                .unwrap_or_default();
+            Some(DocumentLink {
+                range,
+                target,
+                path,
+                tooltip,
+            })
+        })
+        .collect()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FoldingRange {
+    pub start_line: usize,
+    pub end_line: usize,
+    pub kind: Option<String>,
+}
+
+pub fn parse_folding_ranges(result: &Value) -> Vec<FoldingRange> {
+    let Some(items) = result.as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let start = item.get("startLine")?.as_u64()? as usize;
+            let end = item.get("endLine")?.as_u64()? as usize;
+            if end <= start {
+                return None;
+            }
+            let kind = item
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            Some(FoldingRange {
+                start_line: start,
+                end_line: end,
+                kind,
+            })
+        })
+        .collect()
+}
+
+/// Parse `textDocument/selectionRange` results into per-position chains,
+/// innermost range first, outermost range last.
+pub fn parse_selection_ranges(result: &Value) -> Vec<Vec<LspRange>> {
+    fn collect(node: &Value, chain: &mut Vec<LspRange>) {
+        let Some(range_val) = node.get("range") else {
+            return;
+        };
+        let Ok(range) = serde_json::from_value::<LspRange>(range_val.clone()) else {
+            return;
+        };
+        chain.push(range);
+        if let Some(parent) = node.get("parent") {
+            collect(parent, chain);
+        }
+    }
+    let Some(items) = result.as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .map(|item| {
+            let mut chain = Vec::new();
+            collect(item, &mut chain);
+            chain
+        })
+        .filter(|chain| !chain.is_empty())
+        .collect()
+}
+
 // ==========================================================================
 // Client
 
@@ -1159,6 +1524,105 @@ mod tests {
         assert_eq!(edits.len(), 1);
         assert_eq!(edits[0].new_text, "x");
         assert_eq!(edits[0].range.end.line, 1);
+    }
+
+    #[test]
+    fn parses_extended_language_feature_results() {
+        let highlights = parse_document_highlights(&json!([
+            {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 5}}, "kind": 3},
+            {"range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 2}}}
+        ]));
+        assert_eq!(highlights.len(), 2);
+        assert_eq!(highlights[0].kind, 3);
+        assert_eq!(highlights[1].kind, 1);
+
+        let sig = parse_signature_help(&json!({
+            "signatures": [
+                {
+                    "label": "fn(a, b)",
+                    "documentation": {"kind": "markdown", "value": "sig doc"},
+                    "parameters": [
+                        {"label": "a", "documentation": "first"},
+                        {"label": [6, 7], "documentation": {"kind": "markdown", "value": "second"}}
+                    ],
+                    "activeParameter": 1
+                }
+            ],
+            "activeSignature": 0,
+            "activeParameter": 1
+        }))
+        .unwrap();
+        assert_eq!(sig.active_signature, 0);
+        assert_eq!(sig.active_parameter, 1);
+        assert_eq!(sig.signatures[0].label, "fn(a, b)");
+        assert_eq!(sig.signatures[0].documentation, "sig doc");
+        assert_eq!(sig.signatures[0].parameters[0].label, "a");
+        assert_eq!(sig.signatures[0].parameters[0].documentation, "first");
+        assert_eq!(sig.signatures[0].parameters[1].label, "b");
+        assert_eq!(sig.signatures[0].parameters[1].label_range, Some((6, 7)));
+        assert_eq!(sig.signatures[0].active_parameter, Some(1));
+        assert!(parse_signature_help(&json!({"signatures": []})).is_none());
+
+        let hints = parse_inlay_hints(&json!([
+            {
+                "position": {"line": 0, "character": 5},
+                "label": ": string",
+                "kind": 1,
+                "tooltip": "tip",
+                "paddingLeft": true,
+                "command": {"title": "Edit", "command": "sample.edit", "arguments": ["x"]}
+            }
+        ]));
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0].position, LspPosition { line: 0, character: 5 });
+        assert_eq!(hints[0].label, ": string");
+        assert_eq!(hints[0].kind, Some(1));
+        assert!(hints[0].padding_left);
+        assert_eq!(hints[0].command.as_ref().unwrap().command, "sample.edit");
+
+        let lenses = parse_code_lenses(&json!([
+            {
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 5}},
+                "command": {"title": "Run", "command": "sample.run", "arguments": [7]}
+            }
+        ]));
+        assert_eq!(lenses.len(), 1);
+        let cmd = lenses[0].command.as_ref().unwrap();
+        assert_eq!(cmd.title, "Run");
+        assert_eq!(cmd.command, "sample.run");
+        assert_eq!(cmd.arguments, vec![json!(7)]);
+
+        let links = parse_document_links(&json!([
+            {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 2}}, "target": "file:///tmp/link.rs", "tooltip": "open link"}
+        ]));
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].path, Some(PathBuf::from("/tmp/link.rs")));
+        assert_eq!(links[0].tooltip, "open link");
+
+        let folds = parse_folding_ranges(&json!([
+            {"startLine": 0, "endLine": 2, "kind": "region"},
+            {"startLine": 3, "endLine": 3}
+        ]));
+        assert_eq!(folds.len(), 1);
+        assert_eq!(folds[0].start_line, 0);
+        assert_eq!(folds[0].end_line, 2);
+        assert_eq!(folds[0].kind.as_deref(), Some("region"));
+
+        let chains = parse_selection_ranges(&json!([
+            {
+                "range": {"start": {"line": 0, "character": 1}, "end": {"line": 0, "character": 3}},
+                "parent": {
+                    "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 4}},
+                    "parent": {
+                        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 0}}
+                    }
+                }
+            }
+        ]));
+        assert_eq!(chains.len(), 1);
+        assert_eq!(chains[0].len(), 3);
+        assert_eq!(chains[0][0].start.character, 1);
+        assert_eq!(chains[0][2].end.line, 1);
     }
 
     #[test]

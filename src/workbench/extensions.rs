@@ -833,7 +833,11 @@ impl Workbench {
                         "completion" => serde_json::json!({ "items": [], "isIncomplete": false }),
                         "rename" => serde_json::json!({ "changes": {} }),
                         "definition" | "references" | "documentSymbol" | "formatting"
-                        | "rangeFormatting" | "codeAction" => serde_json::json!([]),
+                        | "rangeFormatting" | "codeAction" | "documentHighlight"
+                        | "inlayHints" | "codeLens" | "documentLink" | "foldingRange"
+                        | "selectionRange" | "workspaceSymbol" | "onTypeFormatting" => {
+                            serde_json::json!([])
+                        }
                         _ => Value::Null,
                     })
                 };
