@@ -1440,6 +1440,28 @@ fn insert_line_commands_update_buffer() {
 }
 
 #[test]
+fn delete_duplicate_lines_command_updates_buffer() {
+    let dir = temp_dir("delete-duplicates");
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "alpha\nbeta\nbeta\nalpha\n").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.delete_duplicate_lines", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "alpha\nbeta\n");
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.undo", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "alpha\nbeta\nbeta\nalpha\n");
+    });
+}
+
+#[test]
 fn settings_keybindings_and_theme_palette() {
     let dir = temp_dir("config");
     std::fs::write(dir.join("a.txt"), "hello\n").unwrap();

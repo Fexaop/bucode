@@ -2309,6 +2309,57 @@ impl TextDocument {
         }
     }
 
+    /// Remove duplicate lines in the selected line range. A single-line
+    /// selection (including a collapsed cursor) applies to the whole document,
+    /// matching VS Code's Delete Duplicate Lines command. Returns true when
+    /// the buffer changed.
+    pub fn delete_duplicate_lines(&mut self) -> bool {
+        if self.line_count() == 1 && self.line_len(0) == 0 {
+            return false;
+        }
+        let original = self.selection;
+        let (start, end) = original.normalized();
+        let whole_document = start.line == end.line;
+        let (first, last) = if whole_document {
+            (0, self.line_count() - 1)
+        } else {
+            (start.line, end.line.min(self.line_count() - 1))
+        };
+
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut kept: Vec<String> = Vec::new();
+        let mut changed = false;
+        for line in first..=last {
+            let text = self.line_owned(line);
+            if seen.insert(text.clone()) {
+                kept.push(text);
+            } else {
+                changed = true;
+            }
+        }
+        if !changed {
+            return false;
+        }
+
+        let replacement = kept.join("\n");
+        let replace_end = Position::new(last, self.line_len(last));
+        let selection_after = if whole_document {
+            original
+        } else {
+            let last_len = kept.last().map_or(0, |line| line.chars().count());
+            Selection::between(
+                Position::new(first, 0),
+                Position::new(first + kept.len().saturating_sub(1), last_len),
+            )
+        };
+        let edits = [(
+            Position::new(first, 0),
+            replace_end,
+            replacement.as_str(),
+        )];
+        self.apply_edits_atomic(&edits, selection_after)
+    }
+
     /// Apply disjoint edits as a single undo entry. `edits` must be ordered
     /// left-to-right by start position and non-overlapping.
     fn apply_edits_atomic(
@@ -3590,6 +3641,70 @@ mod tests {
         assert_eq!(u.selection, original);
         assert!(u.redo());
         assert_eq!(u.text(), "one\n\ntwo");
+    }
+
+    #[test]
+    fn delete_duplicate_lines_matches_vscode() {
+        // Selected line range keeps first occurrences in order and selects the
+        // deduplicated result.
+        let mut d = doc("alpha\nbeta\nbeta\nbeta\nalpha\nomicron");
+        d.set_selection(Position::new(0, 2), Position::new(5, 3));
+        assert!(d.delete_duplicate_lines());
+        assert_eq!(d.text(), "alpha\nbeta\nomicron");
+        assert_eq!(
+            d.selection,
+            Selection::between(Position::new(0, 0), Position::new(2, 7))
+        );
+
+        // Single-line selection applies to the whole document and keeps the
+        // selection.
+        let mut w = doc("alpha\nbeta\nbeta\nomicron\nalpha");
+        w.set_selection(Position::new(1, 0), Position::new(1, 2));
+        assert!(w.delete_duplicate_lines());
+        assert_eq!(w.text(), "alpha\nbeta\nomicron");
+        assert_eq!(
+            w.selection,
+            Selection::between(Position::new(1, 0), Position::new(1, 2))
+        );
+
+        // Duplicates outside the selected range are left untouched.
+        let mut m = doc("x\na\nx\na\nx");
+        m.set_selection(Position::new(1, 0), Position::new(3, 1));
+        assert!(m.delete_duplicate_lines());
+        assert_eq!(m.text(), "x\na\nx\nx");
+        assert_eq!(
+            m.selection,
+            Selection::between(Position::new(1, 0), Position::new(2, 1))
+        );
+        let mut m2 = doc("x\na\na\na\nx");
+        m2.set_selection(Position::new(1, 0), Position::new(3, 1));
+        assert!(m2.delete_duplicate_lines());
+        assert_eq!(m2.text(), "x\na\nx");
+        assert_eq!(
+            m2.selection,
+            Selection::between(Position::new(1, 0), Position::new(1, 1))
+        );
+
+        // No-op on empty buffers and buffers without duplicate lines.
+        let mut empty = doc("");
+        assert!(!empty.delete_duplicate_lines());
+        let mut unique = doc("a\nb\nc");
+        assert!(!unique.delete_duplicate_lines());
+        assert_eq!(unique.text(), "a\nb\nc");
+    }
+
+    #[test]
+    fn delete_duplicate_lines_is_one_undo_step() {
+        let mut d = doc("a\nb\nb\nc");
+        let original = Selection::between(Position::new(0, 0), Position::new(3, 1));
+        d.set_selection(original.anchor, original.cursor);
+        assert!(d.delete_duplicate_lines());
+        assert_eq!(d.text(), "a\nb\nc");
+        assert!(d.undo());
+        assert_eq!(d.text(), "a\nb\nb\nc");
+        assert_eq!(d.selection, original);
+        assert!(d.redo());
+        assert_eq!(d.text(), "a\nb\nc");
     }
 
     #[test]

@@ -376,6 +376,12 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Shift+Alt+Down"),
     },
     Command {
+        id: "edit.delete_duplicate_lines",
+        title: "Delete Duplicate Lines",
+        group: CommandGroup::Edit,
+        keybinding: None,
+    },
+    Command {
         id: "selection.select_all",
         title: "Select All",
         group: CommandGroup::Selection,
