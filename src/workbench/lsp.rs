@@ -19,10 +19,10 @@ use crate::model::document::{
 use crate::model::syntax::Language;
 use crate::services::lsp::{
     CompletionItem, Diagnostic, LspCallback, LspClient, LspEvent, LspPosition, LspRequestTag,
-    ServerSpec, TextEdit, WorkspaceEdit, command_available, parse_code_actions, parse_completion,
-    parse_document_highlights, parse_document_links, parse_hover, parse_inlay_hints,
-    parse_locations, parse_signature_help, parse_symbols, parse_text_edits, parse_workspace_edit,
-    uri_from_path,
+    ServerSpec, TextEdit, WorkspaceEdit, command_available, parse_code_actions, parse_code_lenses,
+    parse_completion, parse_document_highlights, parse_document_links, parse_hover,
+    parse_inlay_hints, parse_locations, parse_signature_help, parse_symbols, parse_text_edits,
+    parse_workspace_edit, uri_from_path,
 };
 
 use super::{CompletionState, HoverState, LINE_H, TEXT_PAD, Workbench};
@@ -289,6 +289,20 @@ impl Workbench {
         {
             self.link_requested = None;
         }
+        if self
+            .code_lens_requested
+            .as_ref()
+            .is_some_and(|(p, _)| *p == key)
+        {
+            self.code_lens_requested = None;
+        }
+        if self
+            .on_type_pending
+            .as_ref()
+            .is_some_and(|(p, _, _)| Self::diag_key(p) == key)
+        {
+            self.on_type_pending = None;
+        }
         if let Some(open) = self
             .docs
             .iter_mut()
@@ -297,6 +311,7 @@ impl Workbench {
             open.inlay_hints.clear();
             open.doc_highlights.clear();
             open.doc_links.clear();
+            open.code_lenses.clear();
         }
         self.references.retain(|loc| Self::diag_key(&loc.path) != key);
         if self
@@ -372,22 +387,28 @@ impl Workbench {
         self.inlay_requested = None;
         self.highlight_requested = None;
         self.link_requested = None;
+        self.code_lens_requested = None;
+        self.on_type_pending = None;
         for open in &mut self.docs {
             open.inlay_hints.clear();
             open.doc_highlights.clear();
             open.doc_links.clear();
+            open.code_lenses.clear();
         }
         self.references.clear();
         self.code_actions.clear();
         self.rename_target = None;
     }
 
-    /// Request document-scoped language features (inlay hints) when the active
-    /// document opens or changes. Called once per frame after LSP services are
-    /// ensured; responses populate per-document state and trigger a redraw.
+    /// Request document-scoped language features (inlay hints, highlights,
+    /// links, code lenses) when the active document opens/changes/moves, and
+    /// flush a pending on-type formatting trigger. Called once per frame after
+    /// LSP services and extension documents are synced; responses populate
+    /// per-document state and trigger a redraw.
     pub(super) fn poll_language_features(&mut self) {
         let Some(idx) = self.active else { return };
         let Some(path) = self.docs[idx].doc.path.clone() else {
+            self.on_type_pending = None;
             return;
         };
         let version = self.docs[idx].doc.version;
@@ -516,6 +537,113 @@ impl Workbench {
                 self.link_requested = Some((key.clone(), version));
             }
         }
+
+        // Code lenses: document-scoped, version keyed.
+        if !self
+            .code_lens_requested
+            .as_ref()
+            .is_some_and(|(p, v)| *p == key && *v == version)
+        {
+            self.docs[idx].code_lenses.clear();
+            let tag = LspRequestTag::CodeLens {
+                path: path.clone(),
+                version,
+            };
+            let sent = if let Some(client) = self.lsp_clients.get(&lang).cloned() {
+                client.request(
+                    "textDocument/codeLens",
+                    json!({ "textDocument": { "uri": uri_from_path(&path) } }),
+                    tag,
+                );
+                true
+            } else {
+                self.send_ext_language_request(
+                    "codeLens",
+                    &path,
+                    lang.lsp_id().unwrap_or("plaintext"),
+                    0,
+                    0,
+                    None,
+                    json!({}),
+                    tag,
+                )
+            };
+            if sent {
+                self.code_lens_requested = Some((key.clone(), version));
+            }
+        }
+
+        // Flush a queued on-type formatting trigger after document sync.
+        if let Some((pending_path, pending_version, ch)) = self.on_type_pending.take() {
+            if Self::diag_key(&pending_path) == key && pending_version == version {
+                self.send_on_type_formatting_request(idx, &path, lang, version, ch);
+            }
+        }
+    }
+
+    /// Queue an on-type formatting request for a typed character. The request
+    /// is sent from `poll_language_features` after document changes have been
+    /// synced to language servers and extension hosts.
+    pub(super) fn lsp_trigger_on_type_formatting(&mut self, ch: char) {
+        let Some(open) = self.active_doc() else { return };
+        if !open.extra_cursors.is_empty() {
+            return;
+        }
+        let Some(path) = open.doc.path.clone() else {
+            return;
+        };
+        self.on_type_pending = Some((path, open.doc.version, ch));
+    }
+
+    fn send_on_type_formatting_request(
+        &mut self,
+        idx: usize,
+        path: &Path,
+        lang: Language,
+        version: u64,
+        ch: char,
+    ) {
+        let pos = self.docs[idx].doc.cursor();
+        let line_text = self.docs[idx].doc.line(pos.line).into_owned();
+        let character = utf16_col(&line_text, pos.col);
+        let options = json!({ "tabSize": 4, "insertSpaces": true });
+        let ch_text = ch.to_string();
+        let tag = LspRequestTag::OnTypeFormatting {
+            path: path.to_path_buf(),
+            pos: LspPosition {
+                line: pos.line as u32,
+                character,
+            },
+            version,
+        };
+        if let Some(client) = self.lsp_clients.get(&lang).cloned() {
+            client.request(
+                "textDocument/onTypeFormatting",
+                json!({
+                    "textDocument": { "uri": uri_from_path(path) },
+                    "position": { "line": pos.line as u32, "character": character },
+                    "ch": ch_text,
+                    "options": options,
+                }),
+                tag,
+            );
+            return;
+        }
+        self.send_ext_language_request(
+            "onTypeFormatting",
+            path,
+            lang.lsp_id().unwrap_or("plaintext"),
+            pos.line as u32,
+            character,
+            None,
+            json!({
+                "ch": ch_text,
+                "triggerCharacter": ch_text.clone(),
+                "triggerKind": 2,
+                "options": options,
+            }),
+            tag,
+        );
     }
 
     // ---- requests -----------------------------------------------------------
@@ -1257,6 +1385,57 @@ impl Workbench {
                     return;
                 }
                 self.docs[idx].inlay_hints = parse_inlay_hints(&value);
+            }
+            LspRequestTag::CodeLens { path, version } => {
+                let Ok(value) = result else {
+                    return;
+                };
+                let key = Self::diag_key(&path);
+                let Some(idx) = self
+                    .docs
+                    .iter()
+                    .position(|o| o.doc.path.as_ref().is_some_and(|p| Self::diag_key(p) == key))
+                else {
+                    return;
+                };
+                if self.docs[idx].doc.version != version {
+                    return;
+                }
+                self.docs[idx].code_lenses = parse_code_lenses(&value);
+            }
+            LspRequestTag::OnTypeFormatting {
+                path,
+                pos: _,
+                version,
+            } => {
+                let Ok(value) = result else {
+                    return;
+                };
+                let Some(idx) = self.active else { return };
+                let key = Self::diag_key(&path);
+                if self.docs[idx]
+                    .doc
+                    .path
+                    .as_deref()
+                    .map(Self::diag_key)
+                    .as_deref()
+                    != Some(key.as_path())
+                {
+                    return;
+                }
+                if self.docs[idx].doc.version != version {
+                    return;
+                }
+                let edits = parse_text_edits(&value);
+                if edits.is_empty() {
+                    return;
+                }
+                apply_edits_to_doc(&mut self.docs[idx].doc, &edits);
+                self.docs[idx].max_line_cols =
+                    super::compute_max_line_cols(&self.docs[idx].doc);
+                let clamped = self.docs[idx].doc.clamp_pos(self.docs[idx].doc.cursor());
+                self.docs[idx].doc.set_cursor(clamped, false);
+                self.ensure_cursor_visible();
             }
             LspRequestTag::DocumentHighlight { path, version, pos } => {
                 let Ok(value) = result else {

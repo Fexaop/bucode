@@ -1090,6 +1090,28 @@ html, body {
   white-space: pre;
 }
 
+.code-lens {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  padding: 0 6px;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 11px;
+  color: var(--fg-dim);
+  cursor: pointer;
+  z-index: 5;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  border-radius: 3px;
+}
+
+.code-lens:hover {
+  color: var(--accent);
+  background: var(--hover);
+  text-decoration: underline;
+}
+
 .probe {
   position: absolute;
   left: -9999px;

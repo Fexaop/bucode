@@ -70,6 +70,15 @@ pub enum LspRequestTag {
         path: PathBuf,
         version: u64,
     },
+    CodeLens {
+        path: PathBuf,
+        version: u64,
+    },
+    OnTypeFormatting {
+        path: PathBuf,
+        pos: LspPosition,
+        version: u64,
+    },
     ExecuteCommand {
         command: String,
     },

@@ -855,6 +855,7 @@ impl Workbench {
             }
             "space" => {
                 self.multi_insert_text(" ");
+                self.lsp_trigger_on_type_formatting(' ');
                 self.ensure_cursor_visible();
             }
             _ => {
@@ -868,6 +869,10 @@ impl Workbench {
                             }
                             Some(')') => self.signature_help = None,
                             _ => {}
+                        }
+                        let mut chars = ch.chars();
+                        if let (Some(single), None) = (chars.next(), chars.next()) {
+                            self.lsp_trigger_on_type_formatting(single);
                         }
                         self.ensure_cursor_visible();
                     }
@@ -1896,6 +1901,7 @@ impl Workbench {
         let inlay_hints = std::mem::take(&mut self.docs[idx].inlay_hints);
         let doc_highlights = std::mem::take(&mut self.docs[idx].doc_highlights);
         let doc_links = std::mem::take(&mut self.docs[idx].doc_links);
+        let code_lenses = std::mem::take(&mut self.docs[idx].code_lenses);
         let row_count = wrap.as_ref().map(|w| w.row_count()).unwrap_or(line_count);
         let first_row =
             ((scroll_y / LINE_H).floor().max(0.0) as usize).min(row_count.saturating_sub(1));
@@ -2522,6 +2528,67 @@ impl Workbench {
         }
         layers.extend(line_els);
 
+        // code lenses: clickable labels right-aligned on visible rows, clear
+        // of the minimap and the line text.
+        if !code_lenses.is_empty() {
+            let right_margin = if self.settings.minimap { 94.0 } else { 24.0 };
+            let right_edge = (vp_w - right_margin).max(gutter_w + TEXT_PAD + 24.0);
+            let mut per_line_counts: HashMap<usize, usize> = HashMap::new();
+            let mut line_cursor: HashMap<usize, f32> = HashMap::new();
+            let mut lens_els: Vec<Div> = Vec::new();
+            for lens in &code_lenses {
+                let Some(cmd) = lens.command.as_ref() else {
+                    continue;
+                };
+                let line = lens.range.start.line as usize;
+                let Some(rv) = rows.iter().find(|rv| rv.line == line && rv.first_seg) else {
+                    continue;
+                };
+                let lens_idx = *per_line_counts.entry(line).or_insert(0);
+                per_line_counts.insert(line, lens_idx + 1);
+                let title = cmd.title.clone();
+                let lens_w = (title.chars().count() as f32 * char_w + 16.0)
+                    .max(28.0)
+                    .min((right_edge - gutter_w - TEXT_PAD).max(28.0));
+                let right = line_cursor.get(&line).copied().unwrap_or(right_edge);
+                let x = (right - lens_w).max(gutter_w + TEXT_PAD);
+                line_cursor.insert(line, (x - 8.0).max(gutter_w + TEXT_PAD));
+                let y = rv.row as f32 * LINE_H - scroll_y;
+                let command = cmd.command.clone();
+                let arguments = cmd.arguments.clone();
+                lens_els.push(
+                    div()
+                        .id(format!("code-lens-{line}-{lens_idx}"))
+                        .class("code-lens")
+                        .left(px(x))
+                        .top(px(y))
+                        .w(px(lens_w))
+                        .h(px(LINE_H))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.focus = FocusArea::Editor;
+                                if command.is_empty() {
+                                    let msg = "Code lens has no command".to_string();
+                                    this.status_message = Some(msg.clone());
+                                    this.push_output(msg);
+                                } else {
+                                    this.run_extension_command_with_args(
+                                        &command,
+                                        arguments.clone(),
+                                        cx,
+                                    );
+                                }
+                                cx.notify();
+                            }),
+                        )
+                        .child(span().class("code-lens-title").child(title)),
+                );
+            }
+            layers.extend(lens_els);
+        }
+
         // cursor
         if show_cursor && current_row >= first_row && current_row <= last_row {
             let y = current_row as f32 * LINE_H - scroll_y;
@@ -2757,6 +2824,7 @@ impl Workbench {
         self.docs[idx].inlay_hints = inlay_hints;
         self.docs[idx].doc_highlights = doc_highlights;
         self.docs[idx].doc_links = doc_links;
+        self.docs[idx].code_lenses = code_lenses;
         if self.settings.minimap {
             let minimap = self.render_minimap(idx, group, cx);
             viewport = viewport.child(minimap);

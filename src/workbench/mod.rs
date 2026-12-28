@@ -190,6 +190,8 @@ pub struct OpenDoc {
     pub doc_highlights: Vec<crate::services::lsp::DocumentHighlight>,
     /// Provider-computed document links (clickable ranges).
     pub doc_links: Vec<crate::services::lsp::DocumentLink>,
+    /// Provider-computed code lenses for this document.
+    pub code_lenses: Vec<crate::services::lsp::CodeLens>,
     /// Additional cursor positions for multi-cursor editing (the document's
     /// own cursor/selection is the primary cursor).
     pub extra_cursors: Vec<Position>,
@@ -667,6 +669,9 @@ pub struct Workbench {
     inlay_requested: Option<(PathBuf, u64)>,
     highlight_requested: Option<(PathBuf, u64, Position)>,
     link_requested: Option<(PathBuf, u64)>,
+    code_lens_requested: Option<(PathBuf, u64)>,
+    /// Pending on-type formatting trigger `(path, doc version, typed char)`.
+    on_type_pending: Option<(PathBuf, u64, char)>,
     pub symbols: Vec<crate::services::lsp::SymbolItem>,
     pub references: Vec<crate::services::lsp::LspLocation>,
     pub code_actions: Vec<crate::services::lsp::CodeAction>,
@@ -817,6 +822,8 @@ impl Workbench {
             inlay_requested: None,
             highlight_requested: None,
             link_requested: None,
+            code_lens_requested: None,
+            on_type_pending: None,
             symbols: Vec::new(),
             references: Vec::new(),
             code_actions: Vec::new(),
@@ -998,6 +1005,7 @@ impl Workbench {
                     inlay_hints: Vec::new(),
                     doc_highlights: Vec::new(),
                     doc_links: Vec::new(),
+                    code_lenses: Vec::new(),
                     extra_cursors: Vec::new(),
                 });
                 self.active = Some(idx);
@@ -1041,6 +1049,7 @@ impl Workbench {
             inlay_hints: Vec::new(),
             doc_highlights: Vec::new(),
             doc_links: Vec::new(),
+            code_lenses: Vec::new(),
             extra_cursors: Vec::new(),
         });
         self.active = Some(self.docs.len() - 1);
@@ -2648,6 +2657,7 @@ impl Workbench {
                             inlay_hints: Vec::new(),
                             doc_highlights: Vec::new(),
                             doc_links: Vec::new(),
+                            code_lenses: Vec::new(),
                             extra_cursors: Vec::new(),
                         })
                     }
@@ -2684,6 +2694,7 @@ impl Workbench {
                     inlay_hints: Vec::new(),
                     doc_highlights: Vec::new(),
                     doc_links: Vec::new(),
+                    code_lenses: Vec::new(),
                     extra_cursors: Vec::new(),
                 })
             } else {

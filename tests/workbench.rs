@@ -6805,3 +6805,200 @@ exports.activate = function () {
     let _ = std::fs::remove_dir_all(&cfg);
 }
 
+#[test]
+fn extension_code_lens_render_and_click_runs_command() {
+    let dir = temp_dir("ext-codelens");
+    let file = dir.join("sample.txt");
+    std::fs::write(&file, "first line\nsecond line\n").unwrap();
+    let cfg = temp_config("ext-codelens");
+    let ext_dir = cfg.join("extensions").join("lens-ext");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("package.json"),
+        r#"{
+            "name": "lens-ext",
+            "version": "0.1.0",
+            "main": "./index.js",
+            "activationEvents": ["onLanguage:plaintext"],
+            "contributes": {
+                "commands": [
+                    { "command": "lens.run", "title": "Run Lens" }
+                ]
+            }
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("index.js"),
+        r#"
+const vscode = require('vscode');
+exports.activate = function (context) {
+  context.subscriptions.push(vscode.commands.registerCommand('lens.run', function (arg) {
+    vscode.window.showInformationMessage('lens ran:' + arg);
+  }));
+  const provider = {
+    provideCodeLenses(document) {
+      return [
+        new vscode.CodeLens(
+          new vscode.Range(0, 0, 0, 5),
+          new vscode.Command('Run Lens', 'lens.run', 7)
+        ),
+        new vscode.CodeLens(new vscode.Range(1, 0, 1, 6))
+      ];
+    },
+    resolveCodeLens(lens) {
+      lens.command = new vscode.Command('Resolved Lens', 'lens.resolved');
+      return lens;
+    }
+  };
+  context.subscriptions.push(vscode.languages.registerCodeLensProvider('plaintext', provider));
+};
+"#,
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        assert!(pump_until(cx, w, &h, timeout, |wb| wb.exthost_ready));
+        for _ in 0..3 {
+            cx.draw(w);
+            cx.run_pending();
+        }
+        assert!(
+            pump_until(cx, w, &h, timeout, |wb| {
+                wb.docs[0].code_lenses.len() == 2
+                    && wb.docs[0]
+                        .code_lenses
+                        .iter()
+                        .all(|lens| lens.command.is_some())
+            }),
+            "code lenses did not arrive; lenses: {:?}, status: {:?}",
+            wb(&h, cx).docs[0].code_lenses,
+            wb(&h, cx).status_message
+        );
+        {
+            let wb = wb(&h, cx);
+            let first = wb.docs[0].code_lenses[0].command.as_ref().unwrap();
+            assert_eq!(first.title, "Run Lens");
+            assert_eq!(first.command, "lens.run");
+            assert_eq!(first.arguments, vec![serde_json::json!(7)]);
+            let resolved = wb.docs[0].code_lenses[1].command.as_ref().unwrap();
+            assert_eq!(resolved.title, "Resolved Lens");
+        }
+
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(1, 2), false);
+        })
+        .unwrap();
+        // Real user extensions may have queued toasts over the top-right of
+        // the editor; clear them so the lens click reaches the editor.
+        h.update(cx, |wb, _, _| wb.ext_notifications.clear()).unwrap();
+        cx.draw(w);
+        let b0 = cx
+            .element_bounds(w, "code-lens-0-0")
+            .expect("resolved code lens rendered on row 0");
+        let b1 = cx
+            .element_bounds(w, "code-lens-1-0")
+            .expect("resolved code lens rendered on row 1");
+        assert!(b1.origin.y > b0.origin.y, "lenses align with their rows");
+
+        cx.simulate_click(w, b0.origin.x + b0.size.width / 2.0, b0.origin.y + b0.size.height / 2.0);
+        cx.draw(w);
+        assert!(
+            pump_until(cx, w, &h, timeout, |wb| {
+                wb.status_message
+                    .as_deref()
+                    .is_some_and(|s| s.contains("lens ran:7"))
+                    || wb.lsp_output.iter().any(|line| line.contains("lens ran:7"))
+            }),
+            "code lens command did not run; output: {:?}, status: {:?}",
+            wb(&h, cx).lsp_output,
+            wb(&h, cx).status_message
+        );
+        // Clicking a lens must not move the editor cursor.
+        assert_eq!(wb(&h, cx).docs[0].doc.cursor(), Position::new(1, 2));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn extension_on_type_formatting_applies_edits_for_trigger_char() {
+    let dir = temp_dir("ext-ontype");
+    let file = dir.join("sample.txt");
+    std::fs::write(&file, "x\n").unwrap();
+    let cfg = temp_config("ext-ontype");
+    let ext_dir = cfg.join("extensions").join("ontype-ext");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("package.json"),
+        r#"{
+            "name": "ontype-ext",
+            "version": "0.1.0",
+            "main": "./index.js",
+            "activationEvents": ["onLanguage:plaintext"]
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("index.js"),
+        r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  vscode.languages.registerOnTypeFormattingEditProvider('plaintext', {
+    provideOnTypeFormattingEdits(document, position, ch, options) {
+      if (ch !== ';') {
+        return [];
+      }
+      const line = document.lineAt(position.line).text;
+      return [
+        vscode.TextEdit.replace(
+          new vscode.Range(position.line, 0, position.line, line.length),
+          'ON:' + ch + ':' + options.tabSize
+        )
+      ];
+    }
+  }, ';');
+};
+"#,
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        assert!(pump_until(cx, w, &h, timeout, |wb| wb.exthost_ready));
+        for _ in 0..3 {
+            cx.draw(w);
+            cx.run_pending();
+        }
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 1), false);
+        })
+        .unwrap();
+        cx.draw(w);
+        type_str(cx, w, ";");
+        cx.draw(w);
+        assert!(
+            pump_until(cx, w, &h, timeout, |wb| {
+                wb.docs[0].doc.line(0).as_ref() == "ON:;:4"
+            }),
+            "on-type formatting did not apply; text: {:?}, status: {:?}",
+            text_of(&h, cx, 0),
+            wb(&h, cx).status_message
+        );
+
+        // A non-trigger character still inserts text but receives no edits.
+        type_str(cx, w, "a");
+        cx.draw(w);
+        for _ in 0..8 {
+            cx.run_pending();
+            cx.draw(w);
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert_eq!(text_of(&h, cx, 0), "ON:;:4a\n");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
