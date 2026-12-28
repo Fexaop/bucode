@@ -1546,8 +1546,17 @@ impl Workbench {
                     .get(group)
                     .map(|g| g.tabs.as_slice())
                     .unwrap_or(&[]);
-                self.render_editor_group(group, active_idx, focused, tabs, cx)
-                    .style(css!("flex: 1; min-width: 0; min-height: 0;"))
+                let (left_peer, top_peer) = split.layout.group_edges(group);
+                self.render_editor_group(
+                    group,
+                    active_idx,
+                    focused,
+                    left_peer,
+                    top_peer,
+                    tabs,
+                    cx,
+                )
+                .style(css!("min-width: 0; min-height: 0;"))
             }
             EditorLayout::Split {
                 id,
@@ -1660,7 +1669,7 @@ impl Workbench {
             .on_double_click(cx.listener(move |this, _, _, cx| {
                 if let Some(split) = this.split.as_mut() {
                     if split.layout.equalize(node_id, boundary) {
-                        split.sync_legacy();
+                        split.sync_geometry();
                         this.schedule_session_save();
                     }
                 }
@@ -1673,15 +1682,21 @@ impl Workbench {
         group: usize,
         idx: Option<usize>,
         focused: bool,
+        left_peer: bool,
+        top_peer: bool,
         tabs: &[usize],
         cx: &mut Context<Self>,
     ) -> Div {
-        let class = match (focused, group > 0) {
-            (true, true) => "editor-group focused split-right",
-            (true, false) => "editor-group focused",
-            (false, true) => "editor-group split-right",
-            (false, false) => "editor-group",
-        };
+        let mut class = String::from("editor-group");
+        if focused {
+            class.push_str(" focused");
+        }
+        if left_peer {
+            class.push_str(" split-right");
+        }
+        if top_peer {
+            class.push_str(" split-below");
+        }
         let mut pane = div()
             .id(format!("editor-group-{group}"))
             .class(class)
@@ -1811,7 +1826,7 @@ impl Workbench {
     }
 
     pub(crate) fn render_editor_tab_menu_layer(&mut self, cx: &mut Context<Self>) -> Option<Div> {
-        let (_group, x, y) = self.editor_tab_menu?;
+        let (group, x, y) = self.editor_tab_menu?;
         let entries: [(&str, &str, &str, &str); 6] = [
             ("editor-tab-menu-split", "Split Editor Right", "Ctrl+\\", "view.split_editor"),
             (
@@ -1848,6 +1863,11 @@ impl Workbench {
                 .class("menu-row")
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.editor_tab_menu = None;
+                    // Menu actions are scoped to the group whose "More"
+                    // button opened the menu, even if another group had focus.
+                    if this.split.is_some() {
+                        this.focus_editor_group(group);
+                    }
                     this.execute_command(cmd, window, cx);
                 }))
                 .child(span().child(label.to_string()));
@@ -1989,9 +2009,7 @@ impl Workbench {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
-                            this.settings_open = false;
-                            this.active_webview = Some(pid_click.clone());
-                            this.focus = FocusArea::Editor;
+                            this.show_global_webview(&pid_click);
                             cx.notify();
                         }),
                     )

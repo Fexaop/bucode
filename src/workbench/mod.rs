@@ -819,6 +819,74 @@ impl EditorLayout {
             }
         }
     }
+
+    fn collect_heights(&self, height: f32, out: &mut [f32]) {
+        match self {
+            EditorLayout::Leaf(group) => {
+                if let Some(slot) = out.get_mut(*group) {
+                    *slot = height;
+                }
+            }
+            EditorLayout::Split {
+                orientation,
+                children,
+                weights,
+                ..
+            } => {
+                for (index, child) in children.iter().enumerate() {
+                    let weight = weights
+                        .get(index)
+                        .copied()
+                        .unwrap_or(1.0 / children.len().max(1) as f32);
+                    let child_height = if *orientation == SplitOrientation::Vertical {
+                        height * weight
+                    } else {
+                        height
+                    };
+                    child.collect_heights(child_height, out);
+                }
+            }
+        }
+    }
+
+    /// Whether the target leaf has a horizontal neighbour to its left and/or
+    /// a vertical neighbour above it. Used to place group divider borders from
+    /// the actual layout tree rather than a group-index heuristic.
+    fn group_edges(&self, target: usize) -> (bool, bool) {
+        match self {
+            EditorLayout::Leaf(group) if *group == target => (false, false),
+            EditorLayout::Leaf(_) => (false, false),
+            EditorLayout::Split {
+                orientation,
+                children,
+                ..
+            } => {
+                for (index, child) in children.iter().enumerate() {
+                    if !child.contains_group(target) {
+                        continue;
+                    }
+                    let (left, top) = child.group_edges(target);
+                    if index == 0 {
+                        return (left, top);
+                    }
+                    return match orientation {
+                        SplitOrientation::Horizontal => (true, top),
+                        SplitOrientation::Vertical => (left, true),
+                    };
+                }
+                (false, false)
+            }
+        }
+    }
+
+    fn contains_group(&self, target: usize) -> bool {
+        match self {
+            EditorLayout::Leaf(group) => *group == target,
+            EditorLayout::Split { children, .. } => {
+                children.iter().any(|child| child.contains_group(target))
+            }
+        }
+    }
 }
 
 /// Editor group state. `self.active` always points at the focused group's
@@ -838,6 +906,9 @@ pub struct EditorSplit {
     /// Effective width fraction for each group (for flat horizontal splits
     /// these match the splitter weights).
     pub ratios: Vec<f32>,
+    /// Effective height fraction for each group (for flat vertical splits
+    /// these match the splitter weights).
+    pub heights: Vec<f32>,
     pub layout: EditorLayout,
     next_layout_id: usize,
 }
@@ -853,6 +924,7 @@ impl EditorSplit {
             ratio: 1.0,
             groups: vec![EditorGroup { active, tabs }],
             ratios: vec![1.0],
+            heights: vec![1.0],
             layout: EditorLayout::Leaf(0),
             next_layout_id: 1,
         };
@@ -896,6 +968,7 @@ impl EditorSplit {
             self.active_group = 0;
             self.ratio = 1.0;
             self.ratios.clear();
+            self.heights.clear();
             return;
         }
         if self.active_group >= self.groups.len() {
@@ -909,9 +982,24 @@ impl EditorSplit {
             .get(1)
             .map(|g| g.tabs.clone())
             .unwrap_or_default();
+        self.sync_geometry();
+    }
+
+    /// Recompute width/height fractions after a splitter drag without cloning
+    /// the legacy primary/secondary tab lists on every pointer move.
+    fn sync_geometry(&mut self) {
+        if self.groups.is_empty() {
+            self.ratio = 1.0;
+            self.ratios.clear();
+            self.heights.clear();
+            return;
+        }
         let mut ratios = vec![0.0f32; self.groups.len()];
         self.layout.collect_widths(1.0, &mut ratios);
         self.ratios = ratios;
+        let mut heights = vec![0.0f32; self.groups.len()];
+        self.layout.collect_heights(1.0, &mut heights);
+        self.heights = heights;
         self.ratio = self.ratios.first().copied().unwrap_or(1.0);
     }
 
@@ -2392,6 +2480,25 @@ impl Workbench {
             split.active_group = group;
             split.set_active(group, active);
         }
+    }
+
+    /// Settings and webviews are rendered as global tabs outside the editor
+    /// split grid. Collapse any active split first so the split state never
+    /// remains hidden behind those views with stale group tabs and splitters.
+    pub(super) fn collapse_split_for_global_view(&mut self) {
+        if self.split.take().is_some() {
+            if matches!(self.resize_drag, Some(ResizeDrag::EditorSplit { .. })) {
+                self.resize_drag = None;
+            }
+            self.editor_tab_menu = None;
+        }
+    }
+
+    pub(super) fn show_global_webview(&mut self, panel_id: &str) {
+        self.collapse_split_for_global_view();
+        self.settings_open = false;
+        self.active_webview = Some(panel_id.to_string());
+        self.focus = FocusArea::Editor;
     }
 
     fn split_editor_group_with(&mut self, orientation: SplitOrientation) {
@@ -5072,7 +5179,7 @@ impl Workbench {
             ((y - self.geom.vp_y) / self.geom.vp_h.max(1.0)).clamp(0.0, 1.0)
         };
         if split.layout.adjust(node_id, boundary, rel) {
-            split.sync_legacy();
+            split.sync_geometry();
             self.schedule_session_save();
         }
     }
@@ -5386,6 +5493,22 @@ mod tests {
             scroll_x: 0.0,
             scroll_y: 0.0,
         }
+    }
+
+    #[test]
+    fn split_geometry_tracks_widths_heights_and_group_edges() {
+        let mut split = EditorSplit::single(vec![0], Some(0));
+        split.split_group(0, Some(0), SplitOrientation::Vertical);
+        assert_eq!(split.ratios, vec![1.0, 1.0]);
+        assert_eq!(split.heights, vec![0.5, 0.5]);
+        assert_eq!(split.layout.group_edges(0), (false, false));
+        assert_eq!(split.layout.group_edges(1), (false, true));
+
+        split.split_group(1, Some(0), SplitOrientation::Horizontal);
+        assert_eq!(split.ratios, vec![1.0, 0.5, 0.5]);
+        assert_eq!(split.heights, vec![0.5, 0.5, 0.5]);
+        assert_eq!(split.layout.group_edges(1), (false, true));
+        assert_eq!(split.layout.group_edges(2), (true, true));
     }
 
     #[test]

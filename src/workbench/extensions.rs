@@ -2796,9 +2796,7 @@ impl Workbench {
                         ..Default::default()
                     },
                 );
-                self.active_webview = Some(panel_id.clone());
-                self.settings_open = false;
-                self.focus = FocusArea::Editor;
+                self.show_global_webview(&panel_id);
                 self.status_message = Some(format!("Opened webview: {title}"));
                 self.push_output(format!("[webview {panel_id}] created '{title}'"));
             }
@@ -2815,8 +2813,7 @@ impl Workbench {
                             ..Default::default()
                         },
                     );
-                    self.active_webview = Some(panel_id);
-                    self.settings_open = false;
+                    self.show_global_webview(&panel_id);
                 }
             }
             ExtHostEvent::WebviewPostMessage { panel_id, message } => {
@@ -2829,9 +2826,7 @@ impl Workbench {
             }
             ExtHostEvent::WebviewReveal { panel_id } => {
                 if self.ext_webviews.contains_key(&panel_id) {
-                    self.active_webview = Some(panel_id);
-                    self.settings_open = false;
-                    self.focus = FocusArea::Editor;
+                    self.show_global_webview(&panel_id);
                 }
             }
             ExtHostEvent::WebviewDispose { panel_id } => {
@@ -3563,9 +3558,7 @@ impl Workbench {
                 ..Default::default()
             },
         );
-        self.active_webview = Some(panel_id.to_string());
-        self.settings_open = false;
-        self.focus = FocusArea::Editor;
+        self.show_global_webview(panel_id);
         if let Some(host) = self.exthost.clone() {
             host.restore_webview_panel(panel_id, view_type, title, state);
         }

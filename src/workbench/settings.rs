@@ -40,6 +40,7 @@ fn setting_matches(query: &str, label: &str, desc: &str, key: &str) -> bool {
 
 impl Workbench {
     pub fn open_settings_view(&mut self, cx: &mut Context<Self>) {
+        self.collapse_split_for_global_view();
         self.settings_open = true;
         self.active_webview = None;
         self.focus = FocusArea::Settings;

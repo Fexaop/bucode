@@ -10643,6 +10643,53 @@ fn split_editor_group_tab_ownership_shared_tab_close_and_collapse() {
     let _ = std::fs::remove_dir_all(&cfg);
 }
 
+#[test]
+fn tab_menu_actions_target_their_group_and_settings_collapses_split() {
+    let dir = temp_dir("split-menu-target");
+    let a = dir.join("a.py");
+    let b = dir.join("b.py");
+    std::fs::write(&a, "def a():\n    return 1\n").unwrap();
+    std::fs::write(&b, "def b():\n    return 2\n").unwrap();
+    let cfg = temp_config("split-menu-target");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&a), &cfg);
+        let w = h.id;
+        // Split once and open b.py in the focused secondary group.
+        cx.simulate_key_with(w, "\\", "\\", true, false);
+        cx.draw(w);
+        let row = cx.element_bounds(w, "tree-b.py").expect("b.py row");
+        cx.simulate_click(w, row.origin.x + 40.0, row.origin.y + 10.0);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).split.as_ref().unwrap().active_group, 1);
+
+        // Open the tab menu on the unfocused primary group and split it.
+        let more = cx.element_bounds(w, "tab-more-0").expect("group 0 more");
+        cx.simulate_click(w, more.origin.x + 8.0, more.origin.y + 12.0);
+        cx.draw(w);
+        let split_item = cx
+            .element_bounds(w, "editor-tab-menu-split")
+            .expect("split menu row");
+        cx.simulate_click(w, split_item.origin.x + 20.0, split_item.origin.y + 10.0);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let split = wb.split.as_ref().expect("three groups");
+            assert_eq!(split.group_count(), 3);
+            assert_eq!(split.active_group, 2);
+            assert_eq!(split.groups[2].tabs, vec![0], "split should duplicate a.py from group 0");
+            assert_eq!(wb.active, Some(0));
+        }
+
+        // Opening Settings collapses the hidden split grid consistently.
+        let settings = cx.element_bounds(w, "activity-Settings").unwrap();
+        cx.simulate_click(w, settings.origin.x + 20.0, settings.origin.y + 20.0);
+        cx.draw(w);
+        assert!(wb(&h, cx).settings_open);
+        assert!(wb(&h, cx).split.is_none());
+        assert!(cx.element_bounds(w, "settings-page").is_some());
+    });
+}
+
 fn write_mock_launch(dir: &Path) {
     let adapter = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/mock_dap.py");
     std::fs::create_dir_all(dir.join(".vscode")).unwrap();
