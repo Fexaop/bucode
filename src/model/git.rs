@@ -812,6 +812,7 @@ mod tests {
             vec!["config", "user.email", "test@example.com"],
             vec!["config", "user.name", "Test"],
             vec!["config", "commit.gpgsign", "false"],
+            vec!["config", "core.autocrlf", "false"],
         ] {
             let ok = Command::new("git")
                 .args(&args)
@@ -1092,8 +1093,20 @@ mod tests {
         stage(&root, "a.txt").unwrap();
         commit(&root, "initial").unwrap();
         let branch = query_status(&root).branch.unwrap();
+        // Force the first `git push` to fail so the publish fallback runs even
+        // when the developer's global config enables `push.autoSetupRemote`.
+        let set_push_default = |value: &str| {
+            let ok = Command::new("git")
+                .args(["config", "push.default", value])
+                .current_dir(&root)
+                .status()
+                .unwrap();
+            assert!(ok.success());
+        };
+        set_push_default("nothing");
         let published = push(&root).unwrap();
         assert_eq!(published, format!("Published branch {branch}"));
+        set_push_default("simple");
         // A second push now has an upstream and succeeds normally.
         assert!(push(&root).is_ok());
 
