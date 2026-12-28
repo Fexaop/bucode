@@ -13,11 +13,15 @@
 //! `MAX_SYNTAX_CHARS` skip tokenization entirely (like VS Code's large-file
 //! limits).
 
-use std::collections::HashMap;
-use std::path::Path;
-use std::sync::LazyLock;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, RwLock};
 
-use syntect::parsing::{ParseState, Scope, ScopeStack, ScopeStackOp, SyntaxReference, SyntaxSet};
+use regex::Regex;
+use syntect::parsing::{
+    ParseState, Scope, ScopeStack, ScopeStackOp, SyntaxDefinition, SyntaxReference, SyntaxSet,
+};
 
 use super::rope::Rope;
 
@@ -38,6 +42,880 @@ const RESYNC_LINES: usize = 48;
 const TOKEN_CACHE_LINES: usize = 512;
 
 static SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(two_face::syntax::extra_newlines);
+
+/// Metadata for a `contributes.languages` entry.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LanguageSpec {
+    pub id: String,
+    pub aliases: Vec<String>,
+    pub extensions: Vec<String>,
+    pub filenames: Vec<String>,
+    pub filename_patterns: Vec<String>,
+    pub configuration: Option<PathBuf>,
+}
+
+/// Metadata for a `contributes.grammars` entry.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GrammarSpec {
+    pub language: Option<String>,
+    pub scope_name: String,
+    pub path: PathBuf,
+}
+
+/// One auto-closing pair from a language configuration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AutoClosingPair {
+    pub open: String,
+    pub close: String,
+}
+
+/// Compiled indentation rules from a language configuration.
+#[derive(Clone, Debug, Default)]
+pub struct IndentationRules {
+    pub increase_indent: Option<Regex>,
+    pub decrease_indent: Option<Regex>,
+    pub indent_next_line: Option<Regex>,
+    pub unindented_line: Option<Regex>,
+}
+
+/// What pressing Enter should do with indentation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndentAction {
+    None,
+    Indent,
+    IndentOutdent,
+    Outdent,
+}
+
+impl Default for IndentAction {
+    fn default() -> Self {
+        IndentAction::None
+    }
+}
+
+/// Compiled `action` of an `onEnterRules` entry.
+#[derive(Clone, Debug, Default)]
+pub struct EnterAction {
+    pub indent_action: IndentAction,
+    pub append_text: Option<String>,
+    pub remove_text: usize,
+}
+
+/// One compiled `onEnterRules` entry.
+#[derive(Clone, Debug)]
+pub struct OnEnterRule {
+    pub before_text: Regex,
+    pub after_text: Option<Regex>,
+    pub previous_line_text: Option<Regex>,
+    pub action: EnterAction,
+}
+
+/// Compiled, effective language configuration (manifest merged with any
+/// runtime `languages.setLanguageConfiguration` override).
+#[derive(Clone, Debug, Default)]
+pub struct LanguageConfiguration {
+    pub line_comment: Option<&'static str>,
+    pub line_comment_no_indent: bool,
+    pub block_comment: Option<(String, String)>,
+    pub brackets: Option<Vec<(String, String)>>,
+    pub auto_closing_pairs: Option<Vec<AutoClosingPair>>,
+    pub word_pattern: Option<Regex>,
+    pub indentation_rules: Option<IndentationRules>,
+    pub on_enter_rules: Vec<OnEnterRule>,
+}
+
+struct CustomLanguageInfo {
+    id: &'static str,
+    name: &'static str,
+    badge: &'static str,
+}
+
+#[derive(Default)]
+struct LanguageRegistry {
+    custom: Vec<CustomLanguageInfo>,
+    by_id: HashMap<String, u32>,
+    by_ext: HashMap<String, u32>,
+    by_filename: HashMap<String, u32>,
+    patterns: Vec<(Regex, u32)>,
+    grammar_scope_by_lang: HashMap<String, String>,
+    pending_grammars: HashMap<String, PathBuf>,
+    loaded_grammar_defs: Vec<SyntaxDefinition>,
+    loaded_grammar_scopes: HashSet<String>,
+    attempted_grammar_scopes: HashSet<String>,
+    custom_syntax_set: Option<&'static SyntaxSet>,
+    manifest_configurations: HashMap<String, serde_json::Value>,
+    runtime_configurations: HashMap<String, serde_json::Value>,
+    compiled_configurations: HashMap<String, LanguageConfiguration>,
+}
+
+static LANGUAGE_REGISTRY: LazyLock<RwLock<LanguageRegistry>> =
+    LazyLock::new(|| RwLock::new(LanguageRegistry::default()));
+
+fn leak_str(value: String) -> &'static str {
+    Box::leak(value.into_boxed_str())
+}
+
+fn strip_jsonc(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let ch = bytes[i] as char;
+        if in_string {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == '/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+fn read_language_configuration_value(path: &Path) -> Option<serde_json::Value> {
+    let raw = fs::read_to_string(path).ok()?;
+    let cleaned = strip_jsonc(&raw);
+    let value: serde_json::Value = serde_json::from_str(&cleaned).ok()?;
+    value.is_object().then_some(value)
+}
+
+fn normalize_line_comment(raw: &str) -> Option<String> {
+    let trimmed = raw.trim_end();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(format!("{trimmed} "))
+    }
+}
+
+fn regex_source(value: &serde_json::Value) -> Option<String> {
+    if let Some(text) = value.as_str() {
+        return Some(text.to_string());
+    }
+    let obj = value.as_object()?;
+    obj.get("source").and_then(serde_json::Value::as_str).map(str::to_string)
+}
+
+fn compile_regex(source: &str) -> Option<Regex> {
+    Regex::new(source).ok()
+}
+
+fn parse_string_pair(value: &serde_json::Value) -> Option<(String, String)> {
+    let pair = value.as_array()?;
+    if pair.len() < 2 {
+        return None;
+    }
+    let open = pair[0].as_str()?.to_string();
+    let close = pair[1].as_str()?.to_string();
+    if open.is_empty() && close.is_empty() {
+        return None;
+    }
+    Some((open, close))
+}
+
+fn parse_on_enter_rule(value: &serde_json::Value) -> Option<OnEnterRule> {
+    let obj = value.as_object()?;
+    let before_text = compile_regex(&regex_source(obj.get("beforeText")?)?)?;
+    let after_text = match obj.get("afterText") {
+        Some(value) => Some(compile_regex(&regex_source(value)?)?),
+        None => None,
+    };
+    let previous_line_text = match obj.get("previousLineText") {
+        Some(value) => Some(compile_regex(&regex_source(value)?)?),
+        None => None,
+    };
+    let action_obj = obj.get("action")?.as_object()?;
+    let indent_action = match action_obj
+        .get("indentAction")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0)
+    {
+        1 => IndentAction::Indent,
+        2 => IndentAction::IndentOutdent,
+        3 => IndentAction::Outdent,
+        _ => IndentAction::None,
+    };
+    let append_text = action_obj
+        .get("appendText")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let remove_text = action_obj
+        .get("removeText")
+        .and_then(serde_json::Value::as_f64)
+        .unwrap_or(0.0)
+        .max(0.0) as usize;
+    Some(OnEnterRule {
+        before_text,
+        after_text,
+        previous_line_text,
+        action: EnterAction {
+            indent_action,
+            append_text,
+            remove_text,
+        },
+    })
+}
+
+fn compile_language_configuration(value: &serde_json::Value) -> LanguageConfiguration {
+    let mut out = LanguageConfiguration::default();
+    let Some(obj) = value.as_object() else {
+        return out;
+    };
+    if let Some(comments) = obj.get("comments").and_then(serde_json::Value::as_object) {
+        if let Some(line_comment) = comments.get("lineComment") {
+            if let Some(text) = line_comment.as_str() {
+                out.line_comment = normalize_line_comment(text).map(leak_str);
+            } else if let Some(rule) = line_comment.as_object() {
+                if let Some(text) = rule.get("comment").and_then(serde_json::Value::as_str) {
+                    out.line_comment = normalize_line_comment(text).map(leak_str);
+                }
+                out.line_comment_no_indent = rule
+                    .get("noIndent")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+            }
+        }
+        if let Some(pair) = comments
+            .get("blockComment")
+            .and_then(parse_string_pair)
+        {
+            out.block_comment = Some(pair);
+        }
+    }
+    if let Some(brackets) = obj.get("brackets").and_then(serde_json::Value::as_array) {
+        out.brackets = Some(brackets.iter().filter_map(parse_string_pair).collect());
+    }
+    if let Some(pairs) = obj
+        .get("autoClosingPairs")
+        .and_then(serde_json::Value::as_array)
+    {
+        let parsed = pairs
+            .iter()
+            .filter_map(|item| {
+                if let Some(pair) = parse_string_pair(item) {
+                    return Some(AutoClosingPair {
+                        open: pair.0,
+                        close: pair.1,
+                    });
+                }
+                let item = item.as_object()?;
+                let open = item.get("open")?.as_str()?.to_string();
+                let close = item.get("close")?.as_str()?.to_string();
+                if open.is_empty() && close.is_empty() {
+                    return None;
+                }
+                Some(AutoClosingPair { open, close })
+            })
+            .collect();
+        out.auto_closing_pairs = Some(parsed);
+    }
+    if let Some(source) = obj.get("wordPattern").and_then(regex_source) {
+        out.word_pattern = compile_regex(&source);
+    }
+    if let Some(rules) = obj
+        .get("indentationRules")
+        .and_then(serde_json::Value::as_object)
+    {
+        let regex = |key: &str| {
+            rules
+                .get(key)
+                .and_then(regex_source)
+                .and_then(|source| compile_regex(&source))
+        };
+        out.indentation_rules = Some(IndentationRules {
+            increase_indent: regex("increaseIndentPattern"),
+            decrease_indent: regex("decreaseIndentPattern"),
+            indent_next_line: regex("indentNextLinePattern"),
+            unindented_line: regex("unIndentedLinePattern"),
+        });
+    }
+    if let Some(rules) = obj.get("onEnterRules").and_then(serde_json::Value::as_array) {
+        out.on_enter_rules = rules.iter().filter_map(parse_on_enter_rule).collect();
+    }
+    out
+}
+
+fn merge_configuration_value(
+    base: Option<&serde_json::Value>,
+    overlay: Option<&serde_json::Value>,
+) -> Option<serde_json::Value> {
+    match (base, overlay) {
+        (None, None) => None,
+        (Some(base), None) => Some(base.clone()),
+        (None, Some(overlay)) => Some(overlay.clone()),
+        (Some(base), Some(overlay)) => {
+            let mut merged = base.clone();
+            if let (Some(base_obj), Some(overlay_obj)) =
+                (merged.as_object_mut(), overlay.as_object())
+            {
+                for (key, value) in overlay_obj {
+                    if matches!(key.as_str(), "comments" | "indentationRules") {
+                        if let (Some(base_nested), Some(overlay_nested)) = (
+                            base_obj.get_mut(key).and_then(serde_json::Value::as_object_mut),
+                            value.as_object(),
+                        ) {
+                            for (nested_key, nested_value) in overlay_nested {
+                                base_nested.insert(nested_key.clone(), nested_value.clone());
+                            }
+                            continue;
+                        }
+                    }
+                    base_obj.insert(key.clone(), value.clone());
+                }
+            } else {
+                merged = overlay.clone();
+            }
+            Some(merged)
+        }
+    }
+}
+
+fn effective_configuration_value(
+    reg: &LanguageRegistry,
+    key: &str,
+) -> Option<serde_json::Value> {
+    merge_configuration_value(
+        reg.manifest_configurations.get(key),
+        reg.runtime_configurations.get(key),
+    )
+}
+
+fn make_badge(id: &str, name: &str) -> String {
+    let source = if name.trim().is_empty() { id } else { name };
+    let words: Vec<&str> = source
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.len() <= 1 {
+        let word = words.first().copied().unwrap_or(source);
+        let mut out = String::new();
+        for ch in word.chars().take(2) {
+            out.extend(ch.to_uppercase());
+        }
+        return if out.is_empty() { "?".to_string() } else { out };
+    }
+    let mut out = String::new();
+    for word in words {
+        if let Some(ch) = word.chars().next() {
+            out.extend(ch.to_uppercase());
+            if out.chars().count() >= 3 {
+                break;
+            }
+        }
+    }
+    if out.is_empty() {
+        "?".to_string()
+    } else {
+        out
+    }
+}
+
+fn glob_body_to_regex(pattern: &str) -> String {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        match ch {
+            '*' => {
+                if i + 1 < chars.len() && chars[i + 1] == '*' {
+                    i += 1;
+                    if i + 1 < chars.len() && chars[i + 1] == '/' {
+                        i += 1;
+                        out.push_str("(?:.*/)?");
+                    } else {
+                        out.push_str(".*");
+                    }
+                } else {
+                    out.push_str("[^/]*");
+                }
+            }
+            '?' => out.push_str("[^/]"),
+            '{' => {
+                let mut depth = 0usize;
+                let mut close = None;
+                for (j, &c) in chars.iter().enumerate().skip(i) {
+                    if c == '{' {
+                        depth += 1;
+                    } else if c == '}' {
+                        depth -= 1;
+                        if depth == 0 {
+                            close = Some(j);
+                            break;
+                        }
+                    }
+                }
+                if let Some(end) = close {
+                    let inner: String = chars[i + 1..end].iter().collect();
+                    let options: Vec<String> = inner
+                        .split(',')
+                        .map(|part| format!("(?:{})", glob_body_to_regex(part)))
+                        .collect();
+                    out.push_str(&options.join("|"));
+                    i = end;
+                } else {
+                    out.push_str("\\{");
+                }
+            }
+            '[' => {
+                out.push('[');
+                i += 1;
+                if i < chars.len() && (chars[i] == '!' || chars[i] == '^') {
+                    out.push('^');
+                    i += 1;
+                }
+                while i < chars.len() && chars[i] != ']' {
+                    if chars[i] == '[' || chars[i] == '\\' {
+                        out.push('\\');
+                    }
+                    out.push(chars[i]);
+                    i += 1;
+                }
+                if i < chars.len() && chars[i] == ']' {
+                    out.push(']');
+                }
+            }
+            c if ".+()|^$\\\\".contains(c) => {
+                out.push('\\');
+                out.push(c);
+            }
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    out
+}
+
+fn compile_filename_pattern(pattern: &str) -> Option<Regex> {
+    let body = glob_body_to_regex(pattern.trim());
+    if body.is_empty() {
+        return None;
+    }
+    Regex::new(&format!("(?i)^{}$", body)).ok()
+}
+
+fn load_grammar_json(path: &Path) -> Result<serde_json::Value, String> {
+    let bytes = fs::read(path).map_err(|e| format!("{e}"))?;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let trimmed = text.trim_start();
+    if trimmed.starts_with("bplist")
+        || trimmed.starts_with("<?xml")
+        || text.contains("<plist")
+    {
+        let value = plist::Value::from_file(path).map_err(|e| format!("{e}"))?;
+        serde_json::to_value(&value).map_err(|e| format!("{e}"))
+    } else {
+        serde_json::from_str(&strip_jsonc(&text)).map_err(|e| format!("{e}"))
+    }
+}
+
+fn is_sublime_syntax(value: &serde_json::Value) -> bool {
+    value.get("scope").and_then(serde_json::Value::as_str).is_some()
+        && value
+            .get("contexts")
+            .and_then(serde_json::Value::as_object)
+            .is_some()
+}
+
+fn grammar_definition_from_value(
+    value: &serde_json::Value,
+    scope: &str,
+    known_scopes: &HashSet<String>,
+) -> Result<SyntaxDefinition, String> {
+    if is_sublime_syntax(value) {
+        let content = serde_json::to_string(value).map_err(|e| format!("{e}"))?;
+        SyntaxDefinition::load_from_str(&content, true, Some(scope)).map_err(|e| format!("{e}"))
+    } else {
+        super::textmate::convert_textmate(value, scope, scope, known_scopes)
+    }
+}
+
+fn collect_included_scopes(value: &serde_json::Value, out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            if let Some(raw) = map.get("include").and_then(serde_json::Value::as_str) {
+                let raw = raw.trim();
+                if !raw.starts_with('#') && !raw.starts_with('$') {
+                    let raw = raw.strip_prefix("scope:").unwrap_or(raw);
+                    let base = raw.split('#').next().unwrap_or("").trim();
+                    if !base.is_empty() && !base.starts_with('$') {
+                        out.push(base.to_string());
+                    }
+                }
+            }
+            for child in map.values() {
+                collect_included_scopes(child, out);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_included_scopes(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+impl LanguageRegistry {
+    fn register_language(&mut self, spec: &LanguageSpec) {
+        let id = spec.id.trim();
+        if id.is_empty() {
+            return;
+        }
+        let key = id.to_lowercase();
+        let idx = if let Some(&existing) = self.by_id.get(&key) {
+            existing
+        } else {
+            let idx = self.custom.len() as u32;
+            self.custom.push(CustomLanguageInfo {
+                id: "",
+                name: "",
+                badge: "",
+            });
+            idx
+        };
+        let aliases: Vec<String> = spec
+            .aliases
+            .iter()
+            .map(|a| a.trim().to_string())
+            .filter(|a| !a.is_empty())
+            .collect();
+        let name = aliases
+            .first()
+            .cloned()
+            .unwrap_or_else(|| id.to_string());
+        match spec
+            .configuration
+            .as_deref()
+            .and_then(read_language_configuration_value)
+        {
+            Some(value) => {
+                self.manifest_configurations.insert(key.clone(), value);
+            }
+            None => {
+                self.manifest_configurations.remove(&key);
+            }
+        }
+        self.compiled_configurations.remove(&key);
+        let previous = self.custom[idx as usize].id;
+        let leaked_id = if previous == id {
+            previous
+        } else {
+            leak_str(id.to_string())
+        };
+        self.custom[idx as usize] = CustomLanguageInfo {
+            id: leaked_id,
+            name: leak_str(name.clone()),
+            badge: leak_str(make_badge(id, &name)),
+        };
+        self.by_id.insert(key, idx);
+        self.by_ext.retain(|_, v| *v != idx);
+        self.by_filename.retain(|_, v| *v != idx);
+        self.patterns.retain(|(_, v)| *v != idx);
+        for raw in &spec.extensions {
+            let ext = raw.trim().trim_start_matches('.').to_lowercase();
+            if !ext.is_empty() {
+                self.by_ext.insert(ext, idx);
+            }
+        }
+        for raw in &spec.filenames {
+            let filename = raw.trim().to_lowercase();
+            if !filename.is_empty() {
+                self.by_filename.insert(filename, idx);
+            }
+        }
+        for raw in &spec.filename_patterns {
+            if let Some(re) = compile_filename_pattern(raw) {
+                self.patterns.push((re, idx));
+            }
+        }
+    }
+
+    fn match_path(&self, path: &Path) -> Option<u32> {
+        let filename = path.file_name()?.to_string_lossy();
+        if let Some(&idx) = self.by_filename.get(&filename.to_lowercase()) {
+            return Some(idx);
+        }
+        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+            if let Some(&idx) = self.by_ext.get(&ext.to_lowercase()) {
+                return Some(idx);
+            }
+        }
+        let full = path.to_string_lossy();
+        for (re, idx) in self.patterns.iter().rev() {
+            if re.is_match(&filename) || re.is_match(&full) {
+                return Some(*idx);
+            }
+        }
+        None
+    }
+}
+
+/// Register language and grammar contributions from enabled extensions.
+/// Language metadata updates immediately; grammar files are loaded lazily the
+/// first time a language needs its syntax. Loading every installed grammar up
+/// front is expensive (large TypeScript/JS grammars take seconds to compile),
+/// so only the grammars actually used are converted and linked.
+pub fn register_extension_languages(languages: &[LanguageSpec], grammars: &[GrammarSpec]) {
+    let mut reg = LANGUAGE_REGISTRY
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for spec in languages {
+        reg.register_language(spec);
+    }
+    for spec in grammars {
+        let scope = spec.scope_name.trim();
+        if scope.is_empty() {
+            continue;
+        }
+        reg.pending_grammars
+            .entry(scope.to_string())
+            .or_insert_with(|| spec.path.clone());
+        if let Some(lang) = spec
+            .language
+            .as_deref()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+        {
+            reg.grammar_scope_by_lang
+                .insert(lang.to_lowercase(), scope.to_string());
+        }
+    }
+}
+
+/// Apply (or clear, with `None`) a runtime language configuration override for
+/// `language_id`. The override is merged field-by-field over the language's
+/// manifest configuration and takes effect immediately for open documents.
+pub fn set_runtime_language_configuration(
+    language_id: &str,
+    configuration: Option<serde_json::Value>,
+) {
+    let key = language_id.trim().to_lowercase();
+    if key.is_empty() {
+        return;
+    }
+    let mut reg = LANGUAGE_REGISTRY
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match configuration {
+        Some(value) if value.is_object() => {
+            reg.runtime_configurations.insert(key.clone(), value);
+        }
+        _ => {
+            reg.runtime_configurations.remove(&key);
+        }
+    }
+    reg.compiled_configurations.remove(&key);
+}
+
+/// Drop all runtime language configuration overrides (extension host exit or
+/// workspace reset).
+pub fn clear_runtime_language_configurations() {
+    let mut reg = LANGUAGE_REGISTRY
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if reg.runtime_configurations.is_empty() {
+        return;
+    }
+    reg.runtime_configurations.clear();
+    reg.compiled_configurations.clear();
+}
+
+fn rebuild_custom_syntax_set(reg: &mut LanguageRegistry) {
+    let mut builder = two_face::syntax::extra_newlines().into_builder();
+    for def in &reg.loaded_grammar_defs {
+        builder.add(def.clone());
+    }
+    let built = builder.build();
+    let unlinked = built.find_unlinked_contexts();
+    if !unlinked.is_empty() {
+        eprintln!("bucode: unlinked grammar contexts: {unlinked:?}");
+    }
+    reg.custom_syntax_set = Some(Box::leak(Box::new(built)));
+}
+
+fn ensure_grammar_scope_loaded(reg: &mut LanguageRegistry, target_scope: &str) {
+    if reg.loaded_grammar_scopes.contains(target_scope)
+        || reg.attempted_grammar_scopes.contains(target_scope)
+    {
+        return;
+    }
+    let mut known_scopes: HashSet<String> = SYNTAX_SET
+        .syntaxes()
+        .iter()
+        .map(|syntax| syntax.scope.build_string())
+        .collect();
+    known_scopes.extend(reg.loaded_grammar_scopes.iter().cloned());
+    known_scopes.extend(reg.pending_grammars.keys().cloned());
+
+    fn load_scope(
+        reg: &mut LanguageRegistry,
+        scope: &str,
+        known_scopes: &HashSet<String>,
+        loaded_any: &mut bool,
+    ) {
+        if reg.loaded_grammar_scopes.contains(scope)
+            || reg.attempted_grammar_scopes.contains(scope)
+        {
+            return;
+        }
+        let Some(path) = reg.pending_grammars.get(scope).cloned() else {
+            return;
+        };
+        reg.attempted_grammar_scopes.insert(scope.to_string());
+        let value = match load_grammar_json(&path) {
+            Ok(value) => value,
+            Err(err) => {
+                eprintln!(
+                    "bucode: failed to load grammar {} for {scope}: {err}",
+                    path.display()
+                );
+                return;
+            }
+        };
+        let mut dependencies = Vec::new();
+        collect_included_scopes(&value, &mut dependencies);
+        for dep in dependencies {
+            if dep != scope && reg.pending_grammars.contains_key(&dep) {
+                load_scope(reg, &dep, known_scopes, loaded_any);
+            }
+        }
+        match grammar_definition_from_value(&value, scope, known_scopes) {
+            Ok(def) => {
+                let loaded_scope = def.scope.build_string();
+                reg.loaded_grammar_scopes.insert(loaded_scope);
+                reg.loaded_grammar_defs.push(def);
+                *loaded_any = true;
+            }
+            Err(err) => {
+                eprintln!(
+                    "bucode: failed to load grammar {} for {scope}: {err}",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    let mut loaded_any = false;
+    load_scope(reg, target_scope, &known_scopes, &mut loaded_any);
+    if loaded_any {
+        rebuild_custom_syntax_set(reg);
+    }
+}
+
+fn syntax_for_language(
+    lang: Language,
+) -> Option<(&'static SyntaxSet, &'static SyntaxReference)> {
+    let (custom_id, lang_id, grammar_scope) = {
+        let reg = LANGUAGE_REGISTRY
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let custom_id = match lang {
+            Language::Custom(idx) => reg
+                .custom
+                .get(idx as usize)
+                .map(|info| (info.id, idx as usize)),
+            _ => None,
+        };
+        let lang_id = match custom_id {
+            Some((id, _)) => Some(id),
+            None => lang.lsp_id(),
+        };
+        let grammar_scope = lang_id.and_then(|id| {
+            reg.grammar_scope_by_lang
+                .get(&id.to_lowercase())
+                .cloned()
+        });
+        (custom_id, lang_id.map(|id| id.to_string()), grammar_scope)
+    };
+    if let Some(scope) = grammar_scope.as_deref() {
+        let need_load = {
+            let reg = LANGUAGE_REGISTRY
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            !reg.loaded_grammar_scopes.contains(scope)
+                && !reg.attempted_grammar_scopes.contains(scope)
+                && reg.pending_grammars.contains_key(scope)
+        };
+        if need_load {
+            let mut reg = LANGUAGE_REGISTRY
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            ensure_grammar_scope_loaded(&mut reg, scope);
+        }
+    }
+    let reg = LANGUAGE_REGISTRY
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(ref id) = lang_id {
+        if let Some(scope_name) = reg.grammar_scope_by_lang.get(&id.to_lowercase()) {
+            if let Some(set) = reg.custom_syntax_set {
+                if let Ok(scope) = Scope::new(scope_name) {
+                    if let Some(syntax) = set.find_syntax_by_scope(scope) {
+                        return Some((set, syntax));
+                    }
+                }
+            }
+        }
+        if let Some((_, _)) = custom_id {
+            if let Some(set) = reg.custom_syntax_set {
+                if let Ok(scope) = Scope::new(id) {
+                    if let Some(syntax) = set.find_syntax_by_scope(scope) {
+                        return Some((set, syntax));
+                    }
+                }
+                if let Some(syntax) = set.find_syntax_by_token(id) {
+                    return Some((set, syntax));
+                }
+            }
+            if let Ok(scope) = Scope::new(id) {
+                if let Some(syntax) = SYNTAX_SET.find_syntax_by_scope(scope) {
+                    return Some((&SYNTAX_SET, syntax));
+                }
+            }
+            if let Some(syntax) = SYNTAX_SET.find_syntax_by_token(id) {
+                return Some((&SYNTAX_SET, syntax));
+            }
+        }
+    }
+    if let Some(ext) = lang.grammar_extension() {
+        if let Some(syntax) = SYNTAX_SET.find_syntax_by_extension(ext) {
+            return Some((&SYNTAX_SET, syntax));
+        }
+    }
+    None
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Language {
@@ -64,10 +942,12 @@ pub enum Language {
     Swift,
     Xml,
     Plain,
+    /// A language contributed by an extension (index into the registry).
+    Custom(u32),
 }
 
 impl Language {
-    pub fn from_path(path: &Path) -> Language {
+    fn builtin_from_path(path: &Path) -> Option<Language> {
         let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         let dockerfile = file_name.eq_ignore_ascii_case("dockerfile")
             || (file_name
@@ -77,13 +957,13 @@ impl Language {
         if dockerfile {
             // No dedicated badge; Dockerfile grammars exist in two-face and
             // the Shell badge is the closest fit.
-            return Language::Shell;
+            return Some(Language::Shell);
         }
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
         if ext.is_empty() {
-            return Language::Plain;
+            return None;
         }
-        if ext.eq_ignore_ascii_case("rs") {
+        Some(if ext.eq_ignore_ascii_case("rs") {
             Language::Rust
         } else if ext.eq_ignore_ascii_case("py")
             || ext.eq_ignore_ascii_case("pyi")
@@ -165,8 +1045,60 @@ impl Language {
         {
             Language::Xml
         } else {
-            Language::Plain
+            return None;
+        })
+    }
+
+    pub fn from_path(path: &Path) -> Language {
+        if let Some(builtin) = Self::builtin_from_path(path) {
+            return builtin;
         }
+        let reg = LANGUAGE_REGISTRY
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(idx) = reg.match_path(path) {
+            return Language::Custom(idx);
+        }
+        Language::Plain
+    }
+
+    pub fn from_id(id: &str) -> Language {
+        let lower = id.trim().to_lowercase();
+        for builtin in [
+            Language::Rust,
+            Language::Python,
+            Language::JavaScript,
+            Language::TypeScript,
+            Language::Json,
+            Language::Toml,
+            Language::Yaml,
+            Language::Markdown,
+            Language::C,
+            Language::Cpp,
+            Language::Go,
+            Language::Java,
+            Language::Html,
+            Language::Css,
+            Language::Shell,
+            Language::Ruby,
+            Language::Php,
+            Language::Sql,
+            Language::Lua,
+            Language::CSharp,
+            Language::Swift,
+            Language::Xml,
+        ] {
+            if builtin.lsp_id().is_some_and(|l| l.eq_ignore_ascii_case(&lower)) {
+                return builtin;
+            }
+        }
+        let reg = LANGUAGE_REGISTRY
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(&idx) = reg.by_id.get(&lower) {
+            return Language::Custom(idx);
+        }
+        Language::Plain
     }
 
     pub fn name(self) -> &'static str {
@@ -194,6 +1126,15 @@ impl Language {
             Language::Swift => "Swift",
             Language::Xml => "XML",
             Language::Plain => "Plain Text",
+            Language::Custom(idx) => {
+                let reg = LANGUAGE_REGISTRY
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                reg.custom
+                    .get(idx as usize)
+                    .map(|info| info.name)
+                    .unwrap_or("Plain Text")
+            }
         }
     }
 
@@ -223,6 +1164,15 @@ impl Language {
             Language::Swift => "SW",
             Language::Xml => "XML",
             Language::Plain => "",
+            Language::Custom(idx) => {
+                let reg = LANGUAGE_REGISTRY
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                reg.custom
+                    .get(idx as usize)
+                    .map(|info| info.badge)
+                    .unwrap_or("")
+            }
         }
     }
 
@@ -252,7 +1202,121 @@ impl Language {
             Language::Swift => Some("swift"),
             Language::Xml => Some("xml"),
             Language::Plain => None,
+            Language::Custom(idx) => {
+                let reg = LANGUAGE_REGISTRY
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                reg.custom
+                    .get(idx as usize)
+                    .map(|info| info.id)
+                    .filter(|id| !id.is_empty())
+            }
         }
+    }
+
+    fn language_id_key(self) -> Option<String> {
+        match self {
+            Language::Custom(idx) => {
+                let reg = LANGUAGE_REGISTRY
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                reg.custom
+                    .get(idx as usize)
+                    .map(|info| info.id)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_lowercase)
+            }
+            other => other.lsp_id().map(str::to_lowercase),
+        }
+    }
+
+    fn with_language_configuration<R>(
+        self,
+        f: impl FnOnce(Option<&LanguageConfiguration>) -> R,
+    ) -> R {
+        let Some(key) = self.language_id_key() else {
+            return f(None);
+        };
+        {
+            let reg = LANGUAGE_REGISTRY
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(config) = reg.compiled_configurations.get(&key) {
+                return f(Some(config));
+            }
+        }
+        let mut reg = LANGUAGE_REGISTRY
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !reg.compiled_configurations.contains_key(&key) {
+            if let Some(value) = effective_configuration_value(&reg, &key) {
+                let compiled = compile_language_configuration(&value);
+                reg.compiled_configurations.insert(key.clone(), compiled);
+            }
+        }
+        f(reg.compiled_configurations.get(&key))
+    }
+
+    /// Effective compiled language configuration (manifest contribution merged
+    /// with any active runtime `languages.setLanguageConfiguration` override).
+    pub fn language_configuration(self) -> Option<LanguageConfiguration> {
+        self.with_language_configuration(|config| config.cloned())
+    }
+
+    /// Line comment prefix for comment toggling, if the language has one.
+    pub fn line_comment(self) -> Option<&'static str> {
+        if let Some(comment) =
+            self.with_language_configuration(|config| config.and_then(|c| c.line_comment))
+        {
+            return Some(comment);
+        }
+        match self {
+            Language::Rust
+            | Language::C
+            | Language::Cpp
+            | Language::Go
+            | Language::Java
+            | Language::JavaScript
+            | Language::TypeScript
+            | Language::Json
+            | Language::CSharp
+            | Language::Swift => Some("// "),
+            Language::Python
+            | Language::Shell
+            | Language::Toml
+            | Language::Yaml
+            | Language::Ruby
+            | Language::Php
+            | Language::Sql
+            | Language::Lua => Some("# "),
+            Language::Html | Language::Css | Language::Markdown | Language::Xml | Language::Plain => {
+                None
+            }
+            Language::Custom(_) => None,
+        }
+    }
+
+    pub fn indent_folds(self) -> bool {
+        matches!(self, Language::Python | Language::Yaml)
+    }
+
+    pub fn brace_folds(self) -> bool {
+        matches!(
+            self,
+            Language::Rust
+                | Language::C
+                | Language::Cpp
+                | Language::JavaScript
+                | Language::TypeScript
+                | Language::Go
+                | Language::Java
+                | Language::Json
+                | Language::Html
+                | Language::Css
+                | Language::Php
+                | Language::CSharp
+                | Language::Swift
+        )
     }
 
     /// Extension token used to find the grammar in the TextMate set.
@@ -280,14 +1344,10 @@ impl Language {
             Language::CSharp => Some("cs"),
             Language::Swift => Some("swift"),
             Language::Xml => Some("xml"),
-            Language::Plain => None,
+            Language::Plain | Language::Custom(_) => None,
         }
     }
 
-    fn syntax_reference(self) -> Option<&'static SyntaxReference> {
-        let ext = self.grammar_extension()?;
-        SYNTAX_SET.find_syntax_by_extension(ext)
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -339,6 +1399,7 @@ struct LineState {
 pub struct SyntaxHighlighter {
     lang: Language,
     syntax: Option<&'static SyntaxReference>,
+    syntax_set: &'static SyntaxSet,
     /// `states[i]` is the state at the start of line `i`; `states[0..=valid_states]`
     /// are valid. `None` entries are stale and never read.
     states: Vec<Option<LineState>>,
@@ -357,9 +1418,14 @@ pub struct SyntaxHighlighter {
 
 impl SyntaxHighlighter {
     pub fn new(lang: Language) -> Self {
+        let (syntax_set, syntax) = match syntax_for_language(lang) {
+            Some((set, syntax)) => (set, Some(syntax)),
+            None => (&*SYNTAX_SET, None),
+        };
         SyntaxHighlighter {
             lang,
-            syntax: lang.syntax_reference(),
+            syntax,
+            syntax_set,
             states: Vec::new(),
             valid_states: 0,
             reuse_until: 0,
@@ -374,7 +1440,16 @@ impl SyntaxHighlighter {
 
     pub fn set_language(&mut self, lang: Language, line_count: usize) {
         self.lang = lang;
-        self.syntax = lang.syntax_reference();
+        match syntax_for_language(lang) {
+            Some((set, syntax)) => {
+                self.syntax_set = set;
+                self.syntax = Some(syntax);
+            }
+            None => {
+                self.syntax_set = &SYNTAX_SET;
+                self.syntax = None;
+            }
+        }
         self.reset(line_count);
     }
 
@@ -541,6 +1616,7 @@ impl SyntaxHighlighter {
             self.states.resize_with(idx + 2, || None);
         }
         let mut line_buf = std::mem::take(&mut self.line_buf);
+        let syntax_set = self.syntax_set;
         let mut k = idx.min(self.valid_states);
         while k <= idx && k < line_count {
             let Some(mut state) = self.states[k].clone() else {
@@ -559,7 +1635,7 @@ impl SyntaxHighlighter {
             line_buf.push_str(&line);
             line_buf.push('\n');
             let line_bytes = line_buf.len() - 1;
-            let ops = match state.parse.parse_line(&line_buf, &SYNTAX_SET) {
+            let ops = match state.parse.parse_line(&line_buf, syntax_set) {
                 Ok(ops) => ops,
                 Err(_) => Vec::new(),
             };
@@ -975,4 +2051,210 @@ mod tests {
         assert_eq!(Language::from_path(Path::new("Dockerfile")), Language::Shell);
         assert_eq!(Language::from_path(Path::new("a.unknown")), Language::Plain);
     }
+    #[test]
+    fn contributed_language_grammar_and_configuration_register() {
+        let dir = std::env::temp_dir().join(format!(
+            "bucode-syntax-lang-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("language-configuration.json");
+        fs::write(
+            &config_path,
+            r#"{
+                // JSONC comment allowed
+                "comments": { "lineComment": ";;" }
+            }"#,
+        )
+        .unwrap();
+        let grammar_path = dir.join("acme.tmLanguage.json");
+        fs::write(
+            &grammar_path,
+            serde_json::json!({
+                "name": "Acme Lang",
+                "scopeName": "source.bucode-acme-test",
+                "patterns": [
+                    { "name": "keyword.control.acme", "match": "\\blet\\b" },
+                    { "name": "comment.line.acme", "match": "//.*$" },
+                    {
+                        "name": "string.quoted.double.acme",
+                        "begin": "\"",
+                        "end": "\"",
+                        "patterns": [
+                            { "name": "constant.character.escape.acme", "match": "\\\\. " }
+                        ]
+                    },
+                    { "include": "source.bucode-other-missing#x" }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let language = LanguageSpec {
+            id: "bucode-acme-test".into(),
+            aliases: vec!["Acme Test".into(), "Acme".into()],
+            extensions: vec![".acmet".into()],
+            filenames: vec!["AcmeFile".into()],
+            filename_patterns: vec!["**/*.acmepat".into()],
+            configuration: Some(config_path),
+        };
+        let grammar = GrammarSpec {
+            language: Some("bucode-acme-test".into()),
+            scope_name: "source.bucode-acme-test".into(),
+            path: grammar_path,
+        };
+        register_extension_languages(&[language], &[grammar]);
+
+        let lang = Language::from_id("bucode-acme-test");
+        assert_eq!(lang, Language::from_path(Path::new("dir/sample.acmet")));
+        assert_eq!(lang, Language::from_path(Path::new("nested/AcmeFile")));
+        assert_eq!(lang, Language::from_path(Path::new("nested/file.acmepat")));
+        assert_eq!(Language::from_path(Path::new("main.rs")), Language::Rust);
+        assert_eq!(lang.name(), "Acme Test");
+        assert_eq!(lang.badge(), "AT");
+        assert_eq!(lang.lsp_id(), Some("bucode-acme-test"));
+        assert_eq!(lang.line_comment(), Some(";; "));
+
+        let lines = tokens_of(lang, "let x = \"a\\n\" // go");
+        let toks = &lines[0];
+        assert!(toks.iter().any(|(text, kind)| text == "let" && *kind == TokenKind::Control));
+        assert!(toks.iter().any(|(text, kind)| text == "// go" && *kind == TokenKind::Comment));
+        assert!(toks.iter().any(|(text, kind)| text.contains('"') && *kind == TokenKind::String));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn language_configuration_merges_manifest_and_runtime_and_parses_rules() {
+        let dir = std::env::temp_dir().join(format!(
+            "bucode-syntax-cfg-merge-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("language-configuration.json");
+        fs::write(
+            &config_path,
+            r#"{
+                // JSONC comments are accepted
+                "comments": {
+                    "lineComment": ";;",
+                    "blockComment": ["/*", "*/"]
+                },
+                "brackets": [["(", ")"], ["<", ">"]],
+                "autoClosingPairs": [{ "open": "<", "close": ">" }],
+                "wordPattern": "[A-Za-z]+",
+                "indentationRules": {
+                    "increaseIndentPattern": "^\\s*\\{$",
+                    "decreaseIndentPattern": "^\\s*\\}$",
+                    "indentNextLinePattern": "^\\s*=>$",
+                    "unIndentedLinePattern": "^\\s*#"
+                },
+                "onEnterRules": [
+                    {
+                        "beforeText": "^\\s*//",
+                        "action": { "indentAction": 0, "appendText": "// " }
+                    },
+                    {
+                        "beforeText": "a",
+                        "afterText": "b",
+                        "previousLineText": "c",
+                        "action": { "indentAction": 3, "removeText": 2 }
+                    },
+                    {
+                        "beforeText": "x",
+                        "action": { "indentAction": 99 }
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let spec = LanguageSpec {
+            id: "bucode-cfg-merge-test".into(),
+            aliases: vec!["Cfg Merge".into()],
+            configuration: Some(config_path),
+            ..Default::default()
+        };
+        register_extension_languages(&[spec], &[]);
+        let lang = Language::from_id("bucode-cfg-merge-test");
+        let config = lang.language_configuration().expect("manifest config");
+        assert_eq!(config.line_comment, Some(";; "));
+        assert_eq!(
+            config.block_comment,
+            Some(("/*".into(), "*/".into()))
+        );
+        assert_eq!(
+            config.brackets,
+            Some(vec![
+                ("(".into(), ")".into()),
+                ("<".into(), ">".into())
+            ])
+        );
+        assert_eq!(
+            config.auto_closing_pairs,
+            Some(vec![AutoClosingPair {
+                open: "<".into(),
+                close: ">".into()
+            }])
+        );
+        let word = config.word_pattern.as_ref().expect("word pattern");
+        assert!(word.is_match("abc"));
+        assert!(!word.is_match("123"));
+        let rules = config.indentation_rules.as_ref().expect("indent rules");
+        assert!(rules.increase_indent.as_ref().unwrap().is_match("  {"));
+        assert!(!rules.increase_indent.as_ref().unwrap().is_match("  { x"));
+        assert!(rules.decrease_indent.as_ref().unwrap().is_match("  }"));
+        assert!(rules.indent_next_line.as_ref().unwrap().is_match(" =>"));
+        assert!(rules.unindented_line.as_ref().unwrap().is_match("  # x"));
+        assert_eq!(config.on_enter_rules.len(), 3);
+        assert_eq!(config.on_enter_rules[0].action.indent_action, IndentAction::None);
+        assert_eq!(
+            config.on_enter_rules[0].action.append_text.as_deref(),
+            Some("// ")
+        );
+        assert!(config.on_enter_rules[0].after_text.is_none());
+        assert!(config.on_enter_rules[1].after_text.is_some());
+        assert!(config.on_enter_rules[1].previous_line_text.is_some());
+        assert_eq!(config.on_enter_rules[1].action.indent_action, IndentAction::Outdent);
+        assert_eq!(config.on_enter_rules[1].action.remove_text, 2);
+        assert_eq!(config.on_enter_rules[2].action.indent_action, IndentAction::None);
+
+        // Runtime registration merges field-by-field over the manifest config.
+        set_runtime_language_configuration(
+            "bucode-cfg-merge-test",
+            Some(serde_json::json!({
+                "comments": {
+                    "lineComment": { "comment": "##", "noIndent": true }
+                },
+                "onEnterRules": [
+                    { "beforeText": "(?!bad)ok", "action": { "indentAction": 1 } },
+                    { "beforeText": "^ok$", "action": { "indentAction": 1 } }
+                ]
+            })),
+        );
+        let runtime = lang.language_configuration().expect("runtime config");
+        assert_eq!(runtime.line_comment, Some("## "));
+        assert!(runtime.line_comment_no_indent);
+        assert_eq!(
+            runtime.block_comment,
+            Some(("/*".into(), "*/".into()))
+        );
+        assert_eq!(runtime.brackets, config.brackets);
+        assert_eq!(runtime.auto_closing_pairs, config.auto_closing_pairs);
+        assert!(runtime.word_pattern.is_some());
+        assert!(runtime.indentation_rules.is_some());
+        assert_eq!(runtime.on_enter_rules.len(), 1);
+        assert_eq!(
+            runtime.on_enter_rules[0].action.indent_action,
+            IndentAction::Indent
+        );
+
+        set_runtime_language_configuration("bucode-cfg-merge-test", None);
+        let restored = lang.language_configuration().expect("restored config");
+        assert_eq!(restored.line_comment, Some(";; "));
+        assert_eq!(restored.on_enter_rules.len(), 3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
 }

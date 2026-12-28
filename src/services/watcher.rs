@@ -4,16 +4,67 @@
 //! paths for a quiet period (250 ms) and invokes a UI-free callback. Access
 //! events (open/close/read) are ignored so reading files does not cause work.
 
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::thread;
 use std::time::Duration;
 
+use notify::event::ModifyKind;
 use notify::{Event, EventKind, RecursiveMode, Watcher};
 
-pub type WatchCallback = Arc<dyn Fn(Vec<PathBuf>) + Send + Sync>;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WatchEventKind {
+    Created,
+    Changed,
+    Deleted,
+}
+
+impl WatchEventKind {
+    /// Wire name used by the extension host (`create` / `change` / `delete`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WatchEventKind::Created => "create",
+            WatchEventKind::Changed => "change",
+            WatchEventKind::Deleted => "delete",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct WatchEvent {
+    pub path: PathBuf,
+    pub kind: WatchEventKind,
+}
+
+pub type WatchCallback = Arc<dyn Fn(Vec<WatchEvent>) + Send + Sync>;
+
+fn merge_kind(existing: WatchEventKind, incoming: WatchEventKind) -> WatchEventKind {
+    use WatchEventKind::*;
+    match (existing, incoming) {
+        (Deleted, Created) | (Created, Deleted) => incoming,
+        (Created, _) | (_, Created) => Created,
+        (Deleted, _) | (_, Deleted) => Deleted,
+        (Changed, Changed) => Changed,
+    }
+}
+
+fn classify_event(event: &Event, path: &Path) -> Option<WatchEventKind> {
+    match event.kind {
+        EventKind::Access(_) => None,
+        EventKind::Create(_) => Some(WatchEventKind::Created),
+        EventKind::Remove(_) => Some(WatchEventKind::Deleted),
+        EventKind::Modify(ModifyKind::Name(_)) => {
+            if path.exists() {
+                Some(WatchEventKind::Created)
+            } else {
+                Some(WatchEventKind::Deleted)
+            }
+        }
+        EventKind::Modify(_) => Some(WatchEventKind::Changed),
+        EventKind::Any | EventKind::Other => Some(WatchEventKind::Changed),
+    }
+}
 
 const DEBOUNCE: Duration = Duration::from_millis(250);
 
@@ -55,7 +106,8 @@ impl FileWatcher {
                     return;
                 }
                 let _ = ready_tx.send(Ok(()));
-                let mut pending: BTreeSet<PathBuf> = BTreeSet::new();
+                let mut pending: std::collections::BTreeMap<PathBuf, WatchEventKind> =
+                    std::collections::BTreeMap::new();
                 loop {
                     match stop_rx.try_recv() {
                         Ok(()) | Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
@@ -66,16 +118,26 @@ impl FileWatcher {
                             if matches!(event.kind, EventKind::Access(_)) {
                                 continue;
                             }
-                            for path in event.paths {
-                                pending.insert(path);
+                            for path in &event.paths {
+                                let Some(kind) = classify_event(&event, path) else {
+                                    continue;
+                                };
+                                pending
+                                    .entry(path.clone())
+                                    .and_modify(|existing| {
+                                        *existing = merge_kind(*existing, kind);
+                                    })
+                                    .or_insert(kind);
                             }
                         }
                         Ok(Err(_)) => {}
                         Err(RecvTimeoutError::Timeout) => {
                             if !pending.is_empty() {
-                                let paths: Vec<PathBuf> =
-                                    std::mem::take(&mut pending).into_iter().collect();
-                                callback(paths);
+                                let events: Vec<WatchEvent> = std::mem::take(&mut pending)
+                                    .into_iter()
+                                    .map(|(path, kind)| WatchEvent { path, kind })
+                                    .collect();
+                                callback(events);
                             }
                         }
                         Err(RecvTimeoutError::Disconnected) => break,
@@ -112,10 +174,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("bucode-watch-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let (tx, rx) = channel::<Vec<PathBuf>>();
+        let (tx, rx) = channel::<Vec<WatchEvent>>();
         let tx = Mutex::new(tx);
-        let cb: WatchCallback = Arc::new(move |paths| {
-            let _ = tx.lock().unwrap().send(paths);
+        let cb: WatchCallback = Arc::new(move |events| {
+            let _ = tx.lock().unwrap().send(events);
         });
         let watcher = FileWatcher::start(&dir, cb).unwrap();
         let file = dir.join("new.txt");
@@ -124,8 +186,11 @@ mod tests {
         let mut seen = false;
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline && !seen {
-            if let Ok(paths) = rx.recv_timeout(Duration::from_millis(200)) {
-                if paths.iter().any(|p| p.file_name() == Some("new.txt".as_ref())) {
+            if let Ok(events) = rx.recv_timeout(Duration::from_millis(200)) {
+                if events
+                    .iter()
+                    .any(|e| e.path.file_name() == Some("new.txt".as_ref()))
+                {
                     seen = true;
                 }
             }

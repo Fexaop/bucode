@@ -1,0 +1,127 @@
+app	round	long	window_s	ready_s	extension_s	cpu_s	idle_pct	quit_s	peak_anonymous_mib	peak_rss_mib	process_peaks_rss_mib	pss_mib	anonymous_mib	rss_mib	exthost_pss_mib	exthost_processes	agenthost_pss_mib	agenthost_processes	processes	threads	fds	main_pss_mib	largest_process_pss_mib	watches	max_load	swap_mib	error
+zed	1	1	0.277	1.966		2.23	0.53	0.064	75	356	388	321	75	346	0	0	0	0	1	81	110	321	321	714	2.1	6537	
+rscode	1	1	0.549	1.014	0.834	1.14	0.83	0.066	118	295	336	250	111	277	53	1	0	0	2	63	133	197	197	719	2.3	6415	
+bucode	1	1	0.031	0.25	0.056	0.33	0.0	0.065	25	86	90	69	23	79	40	1	0	0	2	20	24	29	40	716	2.5	6404	
+vscode	1	1	0.48	4.421	1.807	7.76	0.13	1.171	820	1849	2013	723	470	1484	53	1	177	2	12	239	460	95	183	752	2.6	6404	
+zed	2	1	0.297	1.932		2.12	0.53	0.065	74	354	386	320	74	344	0	0	0	0	1	81	108	320	320	714	2.4	6404	
+vscode	2	1	0.459	9.015	1.719	7.18	0.17	1.154	697	1712	1843	710	457	1472	53	1	163	2	12	239	467	94	184	752	2.3	6404	
+bucode	2	1	0.031	0.251	0.057	0.32	0.0	0.066	25	86	90	68	23	78	40	1	0	0	2	20	24	28	40	716	2.7	6283	
+rscode	2	1	0.684	1.185	1.003	1.31	0.93	0.067	116	293	347	249	111	276	53	1	0	0	2	63	133	196	196	719	2.7	6332	
+zed	3	1	0.298	1.969		2.29	0.6	0.065	75	358	377	320	75	345	0	0	0	0	1	81	112	320	320	714	3.1	6322	
+vscode	3	1	0.511	4.662	1.982	8.31	0.23	1.122	760	1790	1959	688	441	1445	52	1	148	2	12	240	461	95	182	752	2.8	6568	
+bucode	3	1	0.042	0.264	0.061	0.35	0.0	0.066	25	85	89	68	23	78	40	1	0	0	2	20	24	28	40	716	3.4	6561	
+rscode	3	1	0.632	2.673	0.965	1.37	0.87	0.066	118	294	348	249	112	277	53	1	0	0	2	63	133	196	196	719	3.0	6559	
+zed	4	0	0.328	1.964		2.22		0.069																	3.1		
+bucode	4	0	0.035	0.271	0.073	0.37		0.067																	3.4		
+rscode	4	0	0.623	1.05	0.93	1.28		0.067																	3.4		
+vscode	4	0	0.481	4.652	1.961	7.8		1.18																	3.4		
+zed	5	0	0.287	1.957		2.26		0.066																	3.4		
+bucode	5	0	0.031	0.255	0.056	0.31		0.065																	3.2		
+vscode	5	0	0.49	4.534	1.886	7.68		0.655																	3.2		
+rscode	5	0	0.581	2.653	0.919	1.31		0.065																	3.1		
+vscode	6	0	0.491	4.399	1.884	7.85		0.658																	2.9		
+bucode	6	0	0.031	0.26	0.06	0.33		0.067																	2.9		
+rscode	6	0	0.602	1.098	0.898	1.21		0.066																	2.7		
+zed	6	0	0.287	1.95		2.25		0.066																	2.8		
+
+# medians (long-run metrics from long runs)
+app	metric	median	runs
+bucode	window_s	0.031	6
+bucode	ready_s	0.2575	6
+bucode	extension_s	0.058499999999999996	6
+bucode	cpu_s	0.33	6
+bucode	quit_s	0.066	6
+bucode	idle_pct	0.0	3
+bucode	peak_anonymous_mib	25	3
+bucode	peak_rss_mib	86	3
+bucode	process_peaks_rss_mib	90	3
+bucode	pss_mib	68	3
+bucode	anonymous_mib	23	3
+bucode	rss_mib	78	3
+bucode	exthost_pss_mib	40	3
+bucode	exthost_processes	1	3
+bucode	agenthost_pss_mib	0	3
+bucode	agenthost_processes	0	3
+bucode	core_pss_mib	68	3
+bucode	processes	2	3
+bucode	threads	20	3
+bucode	fds	24	3
+bucode	main_pss_mib	28	3
+bucode	largest_process_pss_mib	40	3
+bucode	watches	716	3
+bucode	swap_mib	6404	3
+bucode	max_load	2.7	3
+rscode	window_s	0.6125	6
+rscode	ready_s	1.1415000000000002	6
+rscode	extension_s	0.9245000000000001	6
+rscode	cpu_s	1.295	6
+rscode	quit_s	0.066	6
+rscode	idle_pct	0.87	3
+rscode	peak_anonymous_mib	118	3
+rscode	peak_rss_mib	294	3
+rscode	process_peaks_rss_mib	347	3
+rscode	pss_mib	249	3
+rscode	anonymous_mib	111	3
+rscode	rss_mib	277	3
+rscode	exthost_pss_mib	53	3
+rscode	exthost_processes	1	3
+rscode	agenthost_pss_mib	0	3
+rscode	agenthost_processes	0	3
+rscode	core_pss_mib	249	3
+rscode	processes	2	3
+rscode	threads	63	3
+rscode	fds	133	3
+rscode	main_pss_mib	196	3
+rscode	largest_process_pss_mib	196	3
+rscode	watches	719	3
+rscode	swap_mib	6415	3
+rscode	max_load	2.7	3
+vscode	window_s	0.4855	6
+vscode	ready_s	4.593	6
+vscode	extension_s	1.8849999999999998	6
+vscode	cpu_s	7.779999999999999	6
+vscode	quit_s	1.138	6
+vscode	idle_pct	0.17	3
+vscode	peak_anonymous_mib	760	3
+vscode	peak_rss_mib	1790	3
+vscode	process_peaks_rss_mib	1959	3
+vscode	pss_mib	710	3
+vscode	anonymous_mib	457	3
+vscode	rss_mib	1472	3
+vscode	exthost_pss_mib	53	3
+vscode	exthost_processes	1	3
+vscode	agenthost_pss_mib	163	3
+vscode	agenthost_processes	2	3
+vscode	core_pss_mib	546	3
+vscode	processes	12	3
+vscode	threads	239	3
+vscode	fds	461	3
+vscode	main_pss_mib	95	3
+vscode	largest_process_pss_mib	183	3
+vscode	watches	752	3
+vscode	swap_mib	6404	3
+vscode	max_load	2.6	3
+zed	window_s	0.292	6
+zed	ready_s	1.9605000000000001	6
+zed	cpu_s	2.24	6
+zed	quit_s	0.0655	6
+zed	idle_pct	0.53	3
+zed	peak_anonymous_mib	75	3
+zed	peak_rss_mib	356	3
+zed	process_peaks_rss_mib	386	3
+zed	pss_mib	320	3
+zed	anonymous_mib	75	3
+zed	rss_mib	345	3
+zed	exthost_pss_mib	0	3
+zed	exthost_processes	0	3
+zed	agenthost_pss_mib	0	3
+zed	agenthost_processes	0	3
+zed	core_pss_mib	320	3
+zed	processes	1	3
+zed	threads	81	3
+zed	fds	110	3
+zed	main_pss_mib	320	3
+zed	largest_process_pss_mib	320	3
+zed	watches	714	3
+zed	swap_mib	6404	3
+zed	max_load	2.4	3

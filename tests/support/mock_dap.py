@@ -23,10 +23,14 @@ Two launch families are supported in one script:
 
 import json
 import os
+import re
+import socket
 import sys
 import time
 
 SEQ = 0
+STDIN = sys.stdin.buffer
+STDOUT = sys.stdout.buffer
 LOG_PATH = os.environ.get("MOCK_DAP_LOG")
 MODE = None  # selected on launch: "mock" or "bucode-mock"
 
@@ -44,7 +48,19 @@ MOCK = {
     "no_debug": False,
     "stop_on_entry": False,
     "legacy": bool(LOG_PATH),
+    "repeat": 0,
     "quit": False,
+    "overrides": {},
+    "nested": False,
+    "paged": False,
+    "mixed": False,
+    "namedPaged": False,
+    "functionBreakpoints": [],
+    "dataBreakpoints": [],
+    "exceptionFilters": [],
+    "reverseRun": None,
+    "reverseStart": None,
+    "customEvents": [],
 }
 
 
@@ -64,7 +80,7 @@ def log(event_name, data=None):
 def read_message():
     headers = {}
     while True:
-        line = sys.stdin.buffer.readline()
+        line = STDIN.readline()
         if not line:
             return None
         text = line.decode("utf-8", "replace")
@@ -75,7 +91,7 @@ def read_message():
     length = int(headers.get("content-length", "0"))
     if length <= 0:
         return None
-    data = sys.stdin.buffer.read(length)
+    data = STDIN.read(length)
     if not data:
         return None
     return json.loads(data.decode("utf-8"))
@@ -87,9 +103,10 @@ def send(obj):
     obj = dict(obj)
     obj["seq"] = SEQ
     data = json.dumps(obj, separators=(",", ":")).encode("utf-8")
-    sys.stdout.buffer.write(f"Content-Length: {len(data)}\r\n\r\n".encode("ascii"))
-    sys.stdout.buffer.write(data)
-    sys.stdout.buffer.flush()
+    STDOUT.write(f"Content-Length: {len(data)}\r\n\r\n".encode("ascii"))
+    STDOUT.write(data)
+    STDOUT.flush()
+    return SEQ
 
 
 def respond(req, body=None, success=True, message=None):
@@ -111,6 +128,12 @@ def event(name, body=None):
     if body is not None:
         msg["body"] = body
     send(msg)
+
+
+def send_reverse_request(command, arguments):
+    seq = send({"type": "request", "command": command, "arguments": arguments})
+    log("reverseRequest", {"command": command, "arguments": arguments, "seq": seq})
+    return seq
 
 
 # ---------------------------------------------------------------------------
@@ -160,6 +183,27 @@ def mock_evaluate(expression):
     expression = (expression or "").strip()
     if expression == "boom":
         return None
+    overrides = MOCK["overrides"]
+    x_value = overrides.get("1000:x")
+    name_value = overrides.get("1000:name")
+    if expression == "x" and x_value is not None:
+        return {"result": x_value, "type": "int", "variablesReference": 0}
+    if expression == "name" and name_value is not None:
+        return {"result": name_value, "type": "str", "variablesReference": 0}
+    if expression == "obj.a":
+        return {
+            "result": overrides.get("1002:a", "1"),
+            "type": "int",
+            "variablesReference": 0,
+        }
+    if expression == "obj":
+        return {
+            "result": "{a: 1, inner: {b: 2}}",
+            "type": "dict",
+            "variablesReference": 1002,
+            "indexedVariables": 0,
+            "namedVariables": 2,
+        }
     values = {
         "x": ("42", "int"),
         "x + 1": ("43", "int"),
@@ -186,7 +230,27 @@ def handle_mock(req):
                 "supportsConfigurationDoneRequest": True,
                 "supportsEvaluateForHovers": True,
                 "supportsTerminateRequest": True,
-                "supportsSetVariable": False,
+                "supportsSetVariable": True,
+                "supportsCompletionsRequest": True,
+                "completionTriggerCharacters": [".", "["],
+                "supportsFunctionBreakpoints": True,
+                "supportsDataBreakpoints": True,
+                "supportsConditionalBreakpoints": True,
+                "supportsHitConditionalBreakpoints": True,
+                "exceptionBreakpointFilters": [
+                    {
+                        "filter": "all",
+                        "label": "All Exceptions",
+                        "default": False,
+                    },
+                    {
+                        "filter": "uncaught",
+                        "label": "Uncaught Exceptions",
+                        "default": True,
+                        "supportsCondition": True,
+                        "conditionDescription": "Only break when the condition is true",
+                    },
+                ],
             },
         )
     elif command in ("launch", "attach"):
@@ -194,6 +258,31 @@ def handle_mock(req):
         MOCK["stop_line"] = 2
         MOCK["no_debug"] = bool(args.get("noDebug"))
         MOCK["stop_on_entry"] = bool(args.get("stopOnEntry"))
+        MOCK["overrides"] = {}
+        MOCK["reverseRun"] = (
+            dict(args.get("reverseRunInTerminal"))
+            if isinstance(args.get("reverseRunInTerminal"), dict)
+            else None
+        )
+        MOCK["reverseStart"] = (
+            dict(args.get("reverseStartDebugging"))
+            if isinstance(args.get("reverseStartDebugging"), dict)
+            else None
+        )
+        custom_events = args.get("customEvents")
+        MOCK["customEvents"] = (
+            [dict(item) for item in custom_events if isinstance(item, dict)]
+            if isinstance(custom_events, list)
+            else []
+        )
+        MOCK["nested"] = bool(args.get("nestedVariables"))
+        MOCK["paged"] = bool(args.get("pagedVariables"))
+        MOCK["mixed"] = bool(args.get("mixedVariables"))
+        MOCK["namedPaged"] = bool(args.get("namedPagedVariables"))
+        try:
+            MOCK["repeat"] = max(0, int(args.get("repeat", 0) or 0))
+        except (TypeError, ValueError):
+            MOCK["repeat"] = 0
         log(
             command,
             {
@@ -207,12 +296,29 @@ def handle_mock(req):
             },
         )
         respond(req, {})
+        if MOCK.get("reverseRun"):
+            reverse_run = dict(MOCK["reverseRun"])
+            if not reverse_run.get("cwd"):
+                program = MOCK.get("program") or ""
+                reverse_run["cwd"] = (
+                    os.path.dirname(program) if program else os.getcwd()
+                )
+            send_reverse_request("runInTerminal", reverse_run)
+        if MOCK.get("reverseStart"):
+            send_reverse_request("startDebugging", dict(MOCK["reverseStart"]))
         event("initialized", {})
     elif command == "setBreakpoints":
         source = args.get("source") or {}
         breakpoints = args.get("breakpoints") or []
         lines = [int(bp.get("line")) for bp in breakpoints if bp.get("line") is not None]
-        log("setBreakpoints", {"path": source.get("path"), "lines": lines})
+        log(
+            "setBreakpoints",
+            {
+                "path": source.get("path"),
+                "lines": lines,
+                "breakpoints": breakpoints,
+            },
+        )
         MOCK["breakpoints"] = lines
         respond(
             req,
@@ -230,8 +336,72 @@ def handle_mock(req):
         )
         event("output", {"category": "console", "output": f"Set breakpoints: lines={lines}\n"})
     elif command == "setExceptionBreakpoints":
-        log("setExceptionBreakpoints", {"filters": args.get("filters") or []})
-        respond(req, {"breakpoints": []})
+        filters = args.get("filters") or []
+        log("setExceptionBreakpoints", {"filters": filters})
+        MOCK["exceptionFilters"] = filters
+        respond(
+            req,
+            {
+                "breakpoints": [
+                    {"id": i + 1, "verified": True} for i, _ in enumerate(filters)
+                ]
+            },
+        )
+    elif command == "setFunctionBreakpoints":
+        breakpoints = args.get("breakpoints") or []
+        log("setFunctionBreakpoints", {"breakpoints": breakpoints})
+        MOCK["functionBreakpoints"] = breakpoints
+        result = []
+        for i, bp in enumerate(breakpoints):
+            name = str(bp.get("name", ""))
+            verified = name != "missing"
+            item = {"id": 100 + i, "verified": verified}
+            if not verified:
+                item["message"] = f"Function '{name}' not found"
+            result.append(item)
+        respond(req, {"breakpoints": result})
+    elif command == "setDataBreakpoints":
+        breakpoints = args.get("breakpoints") or []
+        log("setDataBreakpoints", {"breakpoints": breakpoints})
+        MOCK["dataBreakpoints"] = breakpoints
+        result = []
+        for i, bp in enumerate(breakpoints):
+            data_id = str(bp.get("dataId", ""))
+            verified = data_id != "invalid"
+            item = {"id": 200 + i, "verified": verified}
+            if not verified:
+                item["message"] = f"Data id '{data_id}' is not available"
+            result.append(item)
+        respond(req, {"breakpoints": result})
+    elif command == "dataBreakpointInfo":
+        name = str(args.get("name", ""))
+        log(
+            "dataBreakpointInfo",
+            {
+                "name": name,
+                "variablesReference": args.get("variablesReference"),
+            },
+        )
+        if name == "invalid":
+            respond(
+                req,
+                {
+                    "dataId": None,
+                    "description": "Not available",
+                    "accessTypes": [],
+                    "canPersist": False,
+                },
+            )
+        else:
+            respond(
+                req,
+                {
+                    "dataId": f"data:{name}",
+                    "description": f"Change of {name}",
+                    "accessTypes": ["read", "write"],
+                    "canPersist": True,
+                },
+            )
     elif command == "configurationDone":
         log("configurationDone")
         respond(req, {})
@@ -241,6 +411,11 @@ def handle_mock(req):
             event("terminated", {})
             return True
         event("output", {"category": "stdout", "output": "hello from mock\n"})
+        for custom_event in MOCK.get("customEvents", []):
+            name = str(custom_event.get("event", ""))
+            if name:
+                log("customEvent", {"event": name, "body": custom_event.get("body")})
+                event(name, custom_event.get("body"))
         bps = sorted(MOCK["breakpoints"])
         if MOCK["legacy"] or MOCK["stop_on_entry"] or not bps:
             MOCK["stop_line"] = 2
@@ -268,23 +443,129 @@ def handle_mock(req):
         )
     elif command == "variables":
         ref = args.get("variablesReference")
-        log("variables", {"variablesReference": ref})
+        log(
+            "variables",
+            {
+                "variablesReference": ref,
+                "filter": args.get("filter"),
+                "start": args.get("start"),
+                "count": args.get("count"),
+            },
+        )
+        overrides = MOCK["overrides"]
         if ref == 1000:
             variables = [
                 {
                     "name": "x",
-                    "value": "42",
+                    "value": overrides.get("1000:x", "42"),
                     "type": "int",
                     "variablesReference": 0,
                     "evaluateName": "x",
                 },
                 {
                     "name": "name",
-                    "value": '"mock"',
+                    "value": overrides.get("1000:name", '"mock"'),
                     "type": "str",
                     "variablesReference": 0,
                     "evaluateName": "name",
                 },
+            ]
+            if MOCK["nested"]:
+                variables.append(
+                    {
+                        "name": "obj",
+                        "value": "{a: 1, inner: {b: 2}}",
+                        "type": "dict",
+                        "variablesReference": 1002,
+                        "evaluateName": "obj",
+                    }
+                )
+            if MOCK["paged"]:
+                variables.append(
+                    {
+                        "name": "items",
+                        "value": "[235 items]",
+                        "type": "list",
+                        "variablesReference": 1200,
+                        "indexedVariables": 235,
+                        "namedVariables": 0,
+                    }
+                )
+            if MOCK["mixed"]:
+                variables.append(
+                    {
+                        "name": "mixed",
+                        "value": "{alpha, beta, ...}",
+                        "type": "dict/list",
+                        "variablesReference": 1202,
+                        "indexedVariables": 135,
+                        "namedVariables": 2,
+                    }
+                )
+            if MOCK["namedPaged"]:
+                variables.append(
+                    {
+                        "name": "named",
+                        "value": "[130 named]",
+                        "type": "dict",
+                        "variablesReference": 1203,
+                        "indexedVariables": 0,
+                        "namedVariables": 130,
+                    }
+                )
+        elif ref == 1200:
+            total = 235
+            start = int(args.get("start", 0) or 0)
+            count_arg = args.get("count")
+            count = total - start if count_arg is None else max(0, int(count_arg))
+            end = min(total, start + count)
+            variables = [
+                {
+                    "name": f"[{index}]",
+                    "value": str(index),
+                    "type": "int",
+                    "variablesReference": 0,
+                }
+                for index in range(start, end)
+            ]
+        elif ref == 1202:
+            filt = args.get("filter")
+            start = int(args.get("start", 0) or 0)
+            count_arg = args.get("count")
+            if filt == "named":
+                named = [
+                    {"name": "alpha", "value": "'A'", "type": "str", "variablesReference": 0},
+                    {"name": "beta", "value": "'B'", "type": "str", "variablesReference": 0},
+                ]
+                count = len(named) if count_arg is None else max(0, int(count_arg))
+                variables = named[start : start + count]
+            else:
+                total = 135
+                count = total - start if count_arg is None else max(0, int(count_arg))
+                end = min(total, start + count)
+                variables = [
+                    {
+                        "name": f"[{index}]",
+                        "value": str(index),
+                        "type": "int",
+                        "variablesReference": 0,
+                    }
+                    for index in range(start, end)
+                ]
+        elif ref == 1203:
+            total = 130
+            start = int(args.get("start", 0) or 0)
+            count_arg = args.get("count")
+            count = total - start if count_arg is None else max(0, int(count_arg))
+            end = min(total, start + count)
+            variables = [
+                {
+                    "name": f"key_{index}",
+                    "value": f"v{index}",
+                    "type": "str",
+                    "variablesReference": 0,
+                }
+                for index in range(start, end)
             ]
         elif ref == 1001:
             variables = [
@@ -295,9 +576,46 @@ def handle_mock(req):
                     "variablesReference": 0,
                 }
             ]
+        elif ref == 1002:
+            variables = [
+                {
+                    "name": "a",
+                    "value": overrides.get("1002:a", "1"),
+                    "type": "int",
+                    "variablesReference": 0,
+                    "evaluateName": "obj.a",
+                },
+                {
+                    "name": "inner",
+                    "value": "{b: 2}",
+                    "type": "dict",
+                    "variablesReference": 1003,
+                    "evaluateName": "obj.inner",
+                },
+            ]
+        elif ref == 1003:
+            variables = [
+                {
+                    "name": "b",
+                    "value": overrides.get("1003:b", "2"),
+                    "type": "int",
+                    "variablesReference": 0,
+                    "evaluateName": "obj.inner.b",
+                }
+            ]
         else:
             variables = []
         respond(req, {"variables": variables})
+    elif command == "setVariable":
+        ref = args.get("variablesReference")
+        name = str(args.get("name", ""))
+        value = str(args.get("value", ""))
+        log(
+            "setVariable",
+            {"variablesReference": ref, "name": name, "value": value},
+        )
+        MOCK["overrides"][f"{ref}:{name}"] = value
+        respond(req, {"value": value, "type": "int", "variablesReference": 0})
     elif command == "evaluate":
         expression = args.get("expression", "")
         log(
@@ -313,6 +631,65 @@ def handle_mock(req):
             respond(req, None, success=False, message="NameError: boom")
         else:
             respond(req, result)
+    elif command == "completions":
+        text = str(args.get("text") or "")
+        column = args.get("column")
+        try:
+            column = int(column)
+        except (TypeError, ValueError):
+            column = len(text) + 1
+        log(
+            "completions",
+            {"text": text, "column": column, "frameId": args.get("frameId")},
+        )
+        # `column` is 1-based; completion `start` offsets are 0-based character
+        # offsets into the request text (matching VS Code's debug console).
+        cursor = max(0, min(len(text), column - 1))
+        prefix = text[:cursor]
+        match = re.search(r"([A-Za-z_][A-Za-z0-9_]*)$", prefix)
+        qualifier = match.group(1) if match else ""
+        start = cursor - len(qualifier)
+        before = prefix[:start]
+        targets = []
+        if before.endswith("obj.inner."):
+            fields = [("b", "field", "int")]
+        elif before.endswith("obj."):
+            fields = [("a", "field", "int"), ("inner", "field", "dict")]
+        else:
+            fields = None
+        if fields is not None:
+            for label, kind, detail in fields:
+                if label.lower().startswith(qualifier.lower()):
+                    targets.append(
+                        {
+                            "label": label,
+                            "type": kind,
+                            "detail": detail,
+                            "start": start,
+                            "length": len(qualifier),
+                        }
+                    )
+        else:
+            candidates = [
+                ("x", "x", "variable", "int"),
+                ("x * 2", "x * 2", "text", "int"),
+                ("name", "name", "variable", "str"),
+                ("obj", "obj", "variable", "dict"),
+                ("echo:", "echo:", "text", "str"),
+            ]
+            for label, insert_text, kind, detail in candidates:
+                if label.lower().startswith(qualifier.lower()):
+                    item = {
+                        "label": label,
+                        "type": kind,
+                        "detail": detail,
+                        "start": start,
+                        "length": len(qualifier),
+                    }
+                    if insert_text != label:
+                        item["text"] = insert_text
+                    targets.append(item)
+        respond(req, {"targets": targets})
     elif command == "continue":
         log("continue", {"threadId": args.get("threadId")})
         respond(req, {"allThreadsContinued": True})
@@ -321,6 +698,10 @@ def handle_mock(req):
         next_bp = next((line for line in bps if line > MOCK["stop_line"]), None)
         if next_bp is not None:
             MOCK["stop_line"] = next_bp
+            mock_emit_stopped("breakpoint")
+        elif MOCK["repeat"] > 0 and bps:
+            MOCK["repeat"] -= 1
+            MOCK["stop_line"] = bps[0]
             mock_emit_stopped("breakpoint")
         else:
             event("output", {"category": "stdout", "output": "Program finished\n"})
@@ -580,13 +961,24 @@ def handle_remote(req):
     return False
 
 
-def main():
+def run_session():
     global MODE
-    log("started", {"pid": os.getpid(), "env": os.environ.get("MOCK_DAP_MODE", "")})
     while True:
         req = read_message()
         if req is None:
             break
+        if req.get("type") == "response":
+            log(
+                "reverseResponse",
+                {
+                    "command": req.get("command"),
+                    "request_seq": req.get("request_seq"),
+                    "success": req.get("success"),
+                    "message": req.get("message"),
+                    "body": req.get("body"),
+                },
+            )
+            continue
         if req.get("type") != "request":
             continue
         command = req.get("command", "")
@@ -601,15 +993,34 @@ def main():
             else:
                 # Requests before launch (normally initialize).
                 log("initialize", {"adapterID": args.get("adapterID")})
-                respond(
-                    req,
-                    {
-                        "supportsConfigurationDoneRequest": True,
-                        "supportsEvaluateForHovers": True,
-                        "supportsSetVariable": False,
-                        "supportsTerminateRequest": True,
-                    },
-                )
+                capabilities = {
+                    "supportsConfigurationDoneRequest": True,
+                    "supportsEvaluateForHovers": True,
+                    "supportsSetVariable": False,
+                    "supportsTerminateRequest": True,
+                }
+                if args.get("adapterID") == "mock":
+                    capabilities["supportsCompletionsRequest"] = True
+                    capabilities["completionTriggerCharacters"] = [".", "["]
+                    capabilities["supportsFunctionBreakpoints"] = True
+                    capabilities["supportsDataBreakpoints"] = True
+                    capabilities["supportsConditionalBreakpoints"] = True
+                    capabilities["supportsHitConditionalBreakpoints"] = True
+                    capabilities["exceptionBreakpointFilters"] = [
+                        {
+                            "filter": "all",
+                            "label": "All Exceptions",
+                            "default": False,
+                        },
+                        {
+                            "filter": "uncaught",
+                            "label": "Uncaught Exceptions",
+                            "default": True,
+                            "supportsCondition": True,
+                            "conditionDescription": "Only break when the condition is true",
+                        },
+                    ]
+                respond(req, capabilities)
                 done = False
         except Exception as error:  # pragma: no cover - diagnostic aid
             log("adapter-error", {"error": repr(error)})
@@ -618,6 +1029,48 @@ def main():
         if done:
             break
     log("exit")
+
+
+def main():
+    global STDIN, STDOUT, MODE
+    tcp_port = None
+    if "--tcp" in sys.argv:
+        index = sys.argv.index("--tcp")
+        tcp_port = int(sys.argv[index + 1]) if index + 1 < len(sys.argv) else 0
+    MODE = None
+    log(
+        "started",
+        {
+            "pid": os.getpid(),
+            "env": os.environ.get("MOCK_DAP_MODE", ""),
+            "descEnv": os.environ.get("DESC_ENV", ""),
+        },
+    )
+    if tcp_port is not None:
+        server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.bind(("127.0.0.1", tcp_port))
+        server.listen(1)
+        actual_port = server.getsockname()[1]
+        print(f"PORT {actual_port}", flush=True)
+        conn, _addr = server.accept()
+        try:
+            STDIN = conn.makefile("rb")
+            STDOUT = conn.makefile("wb")
+            run_session()
+        finally:
+            try:
+                STDIN.close()
+            except Exception:
+                pass
+            try:
+                STDOUT.close()
+            except Exception:
+                pass
+            conn.close()
+            server.close()
+    else:
+        run_session()
 
 
 if __name__ == "__main__":

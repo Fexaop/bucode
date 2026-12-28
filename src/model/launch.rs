@@ -4,19 +4,46 @@
 //! accepts `.bucode/launch.json` (same format, higher priority for matching
 //! names). The parser is JSONC-tolerant via the shared settings helper.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
 use super::settings::parse_jsonc;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LaunchInputOption {
+    pub label: String,
+    pub value: String,
+    pub description: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LaunchInput {
+    pub id: String,
+    /// `promptString`, `pickString`, or `command`.
+    pub kind: String,
+    pub description: Option<String>,
+    pub default: Option<String>,
+    pub password: bool,
+    pub options: Vec<LaunchInputOption>,
+    pub command: Option<String>,
+    pub args: Value,
+    pub source: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct LaunchWorkspace {
+    pub configurations: Vec<LaunchConfig>,
+    pub inputs: Vec<LaunchInput>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct LaunchConfig {
     pub name: String,
     /// Debug adapter type, e.g. `python`, `cppdbg`, `gdb`, or a custom type.
     pub kind: String,
-    /// `launch` or `attach`.
+    /// `launch` or `attach` (or `compound` for compounds).
     pub request: String,
     pub program: Option<String>,
     pub args: Vec<String>,
@@ -31,6 +58,18 @@ pub struct LaunchConfig {
     pub raw: Value,
     /// File that defined this configuration.
     pub source: Option<PathBuf>,
+    /// Member configuration names for a compound launch.
+    pub compound: Vec<String>,
+    /// Whether the compound stops all sessions when one ends.
+    pub stop_all: bool,
+    /// Optional compound preLaunchTask field.
+    pub pre_launch_task: Option<String>,
+}
+
+impl LaunchConfig {
+    pub fn is_compound(&self) -> bool {
+        self.request == "compound" || !self.compound.is_empty()
+    }
 }
 
 fn string_list(value: Option<&Value>) -> Vec<String> {
@@ -111,13 +150,149 @@ fn parse_one(value: &Value, source: Option<&Path>) -> Option<LaunchConfig> {
         stop_on_entry,
         raw: value.clone(),
         source: source.map(Path::to_path_buf),
+        compound: Vec::new(),
+        stop_all: false,
+        pre_launch_task: obj
+            .get("preLaunchTask")
+            .and_then(Value::as_str)
+            .map(str::to_string),
     })
 }
 
-/// Parse a JSONC launch file body.
-pub fn parse_launch_json(text: &str, source: Option<&Path>) -> Result<Vec<LaunchConfig>, String> {
+fn scalar_string(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text.clone()),
+        Value::Number(number) => Some(number.to_string()),
+        Value::Bool(flag) => Some(flag.to_string()),
+        _ => None,
+    }
+}
+
+fn parse_input(value: &Value, source: Option<&Path>) -> Option<LaunchInput> {
+    let obj = value.as_object()?;
+    let id = obj.get("id").and_then(Value::as_str)?.trim().to_string();
+    if id.is_empty() {
+        return None;
+    }
+    let kind = obj
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("promptString")
+        .to_string();
+    let description = obj
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let default = obj.get("default").and_then(scalar_string);
+    let password = obj
+        .get("password")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut options = Vec::new();
+    if let Some(items) = obj.get("options").and_then(Value::as_array) {
+        for item in items {
+            match item {
+                Value::String(text) => options.push(LaunchInputOption {
+                    label: text.clone(),
+                    value: text.clone(),
+                    description: None,
+                }),
+                Value::Object(map) => {
+                    let raw_label = map.get("label").and_then(scalar_string);
+                    let raw_value = map.get("value").and_then(scalar_string);
+                    let label = raw_label
+                        .clone()
+                        .or_else(|| raw_value.clone())
+                        .unwrap_or_default();
+                    if label.is_empty() {
+                        continue;
+                    }
+                    options.push(LaunchInputOption {
+                        value: raw_value.unwrap_or_else(|| label.clone()),
+                        label,
+                        description: map
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    Some(LaunchInput {
+        id,
+        kind,
+        description,
+        default,
+        password,
+        options,
+        command: obj
+            .get("command")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        args: obj.get("args").cloned().unwrap_or(Value::Null),
+        source: source.map(Path::to_path_buf),
+    })
+}
+
+fn parse_compound(value: &Value, source: Option<&Path>) -> Option<LaunchConfig> {
+    let obj = value.as_object()?;
+    let name = obj
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("Compound")
+        .to_string();
+    Some(LaunchConfig {
+        name,
+        kind: "compound".to_string(),
+        request: "compound".to_string(),
+        program: None,
+        args: Vec::new(),
+        cwd: None,
+        env: BTreeMap::new(),
+        adapter_command: Vec::new(),
+        stop_on_entry: false,
+        raw: value.clone(),
+        source: source.map(Path::to_path_buf),
+        compound: string_list(obj.get("configurations")),
+        stop_all: obj
+            .get("stopAll")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        pre_launch_task: obj
+            .get("preLaunchTask")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    })
+}
+
+/// Parse a single configuration object. Objects with a `configurations` array
+/// (or `type`/`request` equal to `compound`) are parsed as compounds, matching
+/// entries in a launch file's `compounds` array; all other objects are parsed
+/// as normal launch/attach configurations.
+pub fn parse_configuration_value(value: &Value, source: Option<&Path>) -> Option<LaunchConfig> {
+    let obj = value.as_object()?;
+    let is_compound = obj.contains_key("configurations")
+        || obj.get("type").and_then(Value::as_str) == Some("compound")
+        || obj.get("request").and_then(Value::as_str) == Some("compound");
+    if is_compound {
+        parse_compound(value, source)
+    } else {
+        parse_one(value, source)
+    }
+}
+
+/// Parse a JSONC launch file into configurations (including compounds) and
+/// input definitions.
+pub fn parse_launch_file(
+    text: &str,
+    source: Option<&Path>,
+) -> Result<LaunchWorkspace, String> {
     let value = parse_jsonc(text).map_err(|e| format!("{e}"))?;
-    let configs = if let Some(list) = value.get("configurations").and_then(|v| v.as_array()) {
+    let mut configurations = if let Some(list) =
+        value.get("configurations").and_then(|v| v.as_array())
+    {
         list.iter()
             .filter_map(|v| parse_one(v, source))
             .collect::<Vec<_>>()
@@ -126,29 +301,63 @@ pub fn parse_launch_json(text: &str, source: Option<&Path>) -> Result<Vec<Launch
     } else {
         Vec::new()
     };
-    Ok(configs)
+    if let Some(list) = value.get("compounds").and_then(|v| v.as_array()) {
+        configurations.extend(list.iter().filter_map(|v| parse_compound(v, source)));
+    }
+    let inputs = value
+        .get("inputs")
+        .and_then(|v| v.as_array())
+        .map(|list| {
+            list.iter()
+                .filter_map(|v| parse_input(v, source))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    Ok(LaunchWorkspace {
+        configurations,
+        inputs,
+    })
 }
 
-/// Load launch configurations from `.vscode/launch.json` followed by
-/// `.bucode/launch.json`. Entries with the same name in `.bucode` win.
-pub fn load_launch_configs(root: &Path) -> (Vec<LaunchConfig>, Option<String>) {
+/// Parse a JSONC launch file body.
+pub fn parse_launch_json(text: &str, source: Option<&Path>) -> Result<Vec<LaunchConfig>, String> {
+    parse_launch_file(text, source).map(|workspace| workspace.configurations)
+}
+
+/// Load launch configurations, compounds, and inputs from
+/// `.vscode/launch.json` followed by `.bucode/launch.json`. Entries with the
+/// same name/id in `.bucode` win.
+pub fn load_launch_workspace(root: &Path) -> (LaunchWorkspace, Option<String>) {
     let candidates = [
         root.join(".vscode").join("launch.json"),
         root.join(".bucode").join("launch.json"),
     ];
-    let mut configs: Vec<LaunchConfig> = Vec::new();
+    let mut workspace = LaunchWorkspace::default();
     let mut error: Option<String> = None;
     for path in candidates {
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };
-        match parse_launch_json(&text, Some(&path)) {
-            Ok(list) => {
-                for cfg in list {
-                    if let Some(pos) = configs.iter().position(|c| c.name == cfg.name) {
-                        configs[pos] = cfg;
+        match parse_launch_file(&text, Some(&path)) {
+            Ok(parsed) => {
+                for cfg in parsed.configurations {
+                    if let Some(pos) = workspace
+                        .configurations
+                        .iter()
+                        .position(|c| c.name == cfg.name)
+                    {
+                        workspace.configurations[pos] = cfg;
                     } else {
-                        configs.push(cfg);
+                        workspace.configurations.push(cfg);
+                    }
+                }
+                for input in parsed.inputs {
+                    if let Some(pos) =
+                        workspace.inputs.iter().position(|i| i.id == input.id)
+                    {
+                        workspace.inputs[pos] = input;
+                    } else {
+                        workspace.inputs.push(input);
                     }
                 }
             }
@@ -157,12 +366,21 @@ pub fn load_launch_configs(root: &Path) -> (Vec<LaunchConfig>, Option<String>) {
             }
         }
     }
-    (configs, error)
+    (workspace, error)
+}
+
+/// Load launch configurations (including compounds) from `.vscode/launch.json`
+/// followed by `.bucode/launch.json`. Entries with the same name in `.bucode`
+/// win.
+pub fn load_launch_configs(root: &Path) -> (Vec<LaunchConfig>, Option<String>) {
+    let (workspace, error) = load_launch_workspace(root);
+    (workspace.configurations, error)
 }
 
 struct VariableContext<'a> {
     workspace: Option<&'a Path>,
     file: Option<&'a Path>,
+    inputs: Option<&'a BTreeMap<String, String>>,
 }
 
 fn variable_value(name: &str, ctx: &VariableContext<'_>) -> Option<String> {
@@ -196,9 +414,15 @@ fn variable_value(name: &str, ctx: &VariableContext<'_>) -> Option<String> {
             .map(|s| format!(".{}", s.to_string_lossy())),
         "pathSeparator" => Some(std::path::MAIN_SEPARATOR.to_string()),
         "userHome" => std::env::var("HOME").ok(),
-        other => other
-            .strip_prefix("env:")
-            .and_then(|key| std::env::var(key).ok()),
+        other => {
+            if let Some(key) = other.strip_prefix("env:") {
+                std::env::var(key).ok()
+            } else if let Some(id) = other.strip_prefix("input:") {
+                ctx.inputs.and_then(|inputs| inputs.get(id).cloned())
+            } else {
+                None
+            }
+        }
     }
 }
 
@@ -252,8 +476,139 @@ pub fn substitute_launch_vars(
     let ctx = VariableContext {
         workspace: workspace_root,
         file: active_file,
+        inputs: None,
     };
     resolve_string(text, &ctx)
+}
+
+/// Like [`substitute_launch_vars`], also resolving `${input:id}` placeholders
+/// from a previously prompted input map.
+pub fn substitute_launch_vars_with_inputs(
+    text: &str,
+    workspace_root: Option<&Path>,
+    active_file: Option<&Path>,
+    inputs: &BTreeMap<String, String>,
+) -> String {
+    let ctx = VariableContext {
+        workspace: workspace_root,
+        file: active_file,
+        inputs: Some(inputs),
+    };
+    resolve_string(text, &ctx)
+}
+
+/// Placeholder input ids referenced by a configuration, in encounter order and
+/// deduplicated.
+pub fn config_input_refs(config: &LaunchConfig) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut push_str = |text: &str, out: &mut Vec<String>, seen: &mut BTreeSet<String>| {
+        let mut rest = text;
+        while let Some(start) = rest.find("${input:") {
+            let after = &rest[start + "${input:".len()..];
+            let Some(end) = after.find('}') else {
+                break;
+            };
+            let id = after[..end].trim().to_string();
+            if !id.is_empty() && seen.insert(id.clone()) {
+                out.push(id);
+            }
+            rest = &after[end + 1..];
+        }
+    };
+    fn walk(
+        value: &Value,
+        out: &mut Vec<String>,
+        seen: &mut BTreeSet<String>,
+        push_str: &mut impl FnMut(&str, &mut Vec<String>, &mut BTreeSet<String>),
+    ) {
+        match value {
+            Value::String(text) => push_str(text, out, seen),
+            Value::Array(items) => {
+                for item in items {
+                    walk(item, out, seen, push_str);
+                }
+            }
+            Value::Object(map) => {
+                for item in map.values() {
+                    walk(item, out, seen, push_str);
+                }
+            }
+            _ => {}
+        }
+    }
+    for part in &config.adapter_command {
+        push_str(part, &mut out, &mut seen);
+    }
+    if let Some(program) = &config.program {
+        push_str(program, &mut out, &mut seen);
+    }
+    for arg in &config.args {
+        push_str(arg, &mut out, &mut seen);
+    }
+    if let Some(cwd) = &config.cwd {
+        push_str(cwd, &mut out, &mut seen);
+    }
+    for value in config.env.values() {
+        push_str(value, &mut out, &mut seen);
+    }
+    for member in &config.compound {
+        push_str(member, &mut out, &mut seen);
+    }
+    walk(&config.raw, &mut out, &mut seen, &mut push_str);
+    out
+}
+
+/// Resolve workspace variables and `${input:id}` values inside an arbitrary
+/// JSON value (used for command-input arguments).
+pub fn resolve_launch_value(
+    value: &Value,
+    workspace_root: Option<&Path>,
+    active_file: Option<&Path>,
+    inputs: &BTreeMap<String, String>,
+) -> Value {
+    let ctx = VariableContext {
+        workspace: workspace_root,
+        file: active_file,
+        inputs: Some(inputs),
+    };
+    resolve_value(value, &ctx)
+}
+
+/// Resolve workspace variables and `${input:id}` values across all fields of a
+/// launch configuration before starting it.
+pub fn resolve_launch_config(
+    config: &LaunchConfig,
+    workspace_root: Option<&Path>,
+    active_file: Option<&Path>,
+    inputs: &BTreeMap<String, String>,
+) -> LaunchConfig {
+    let ctx = VariableContext {
+        workspace: workspace_root,
+        file: active_file,
+        inputs: Some(inputs),
+    };
+    let sub = |text: &str| resolve_string(text, &ctx);
+    LaunchConfig {
+        name: sub(&config.name),
+        kind: sub(&config.kind),
+        request: sub(&config.request),
+        program: config.program.as_deref().map(sub),
+        args: config.args.iter().map(|arg| sub(arg)).collect(),
+        cwd: config.cwd.as_deref().map(sub),
+        env: config
+            .env
+            .iter()
+            .map(|(key, value)| (key.clone(), sub(value)))
+            .collect(),
+        adapter_command: config.adapter_command.iter().map(|part| sub(part)).collect(),
+        stop_on_entry: config.stop_on_entry,
+        raw: resolve_value(&config.raw, &ctx),
+        source: config.source.clone(),
+        compound: config.compound.iter().map(|name| sub(name)).collect(),
+        stop_all: config.stop_all,
+        pre_launch_task: config.pre_launch_task.as_deref().map(sub),
+    }
 }
 
 /// Infer a debug adapter command from the launch configuration type when no
@@ -287,6 +642,7 @@ pub fn launch_arguments(
     let ctx = VariableContext {
         workspace: workspace_root,
         file: active_file,
+        inputs: None,
     };
     let resolved_raw = resolve_value(&config.raw, &ctx);
     let mut map: Map<String, Value> = resolved_raw
@@ -374,6 +730,34 @@ mod tests {
     }
 
     #[test]
+    fn parses_inline_compound_configuration_value() {
+        let value = serde_json::json!({
+            "name": "Inline Compound",
+            "request": "compound",
+            "configurations": ["Alpha", "Beta"],
+            "stopAll": true
+        });
+        let config = parse_configuration_value(&value, None).unwrap();
+        assert!(config.is_compound());
+        assert_eq!(config.name, "Inline Compound");
+        assert_eq!(config.compound, vec!["Alpha", "Beta"]);
+        assert!(config.stop_all);
+        let normal = parse_configuration_value(
+            &serde_json::json!({
+                "name": "Inline Launch",
+                "type": "mock",
+                "request": "attach",
+                "program": "main.rs"
+            }),
+            None,
+        )
+        .unwrap();
+        assert!(!normal.is_compound());
+        assert_eq!(normal.request, "attach");
+        assert_eq!(normal.kind, "mock");
+    }
+
+    #[test]
     fn loads_bucode_launch_overrides() {
         let dir = std::env::temp_dir().join(format!("bucode-launch-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -404,5 +788,96 @@ mod tests {
     fn infers_known_adapter_commands() {
         assert_eq!(infer_adapter_command("gdb").unwrap(), vec!["gdb", "-i=dap"]);
         assert!(infer_adapter_command("unknown").is_err());
+    }
+
+    #[test]
+    fn parses_inputs_compounds_and_resolves_input_vars() {
+        let text = r#"{
+            "version": "0.2.0",
+            "inputs": [
+                {
+                    "id": "greeting",
+                    "type": "promptString",
+                    "description": "Greeting",
+                    "default": "hello"
+                },
+                {
+                    "id": "mode",
+                    "type": "pickString",
+                    "options": [
+                        "fast",
+                        { "label": "Safe", "value": "safe", "description": "Slow path" }
+                    ]
+                }
+            ],
+            "configurations": [
+                {
+                    "name": "App",
+                    "type": "mock",
+                    "request": "launch",
+                    "program": "${workspaceFolder}/app",
+                    "args": ["--msg", "${input:greeting}", "--mode", "${input:mode}"],
+                    "env": { "MODE": "${input:mode}" }
+                }
+            ],
+            "compounds": [
+                {
+                    "name": "All",
+                    "configurations": ["App"],
+                    "stopAll": true
+                }
+            ]
+        }"#;
+        let workspace = parse_launch_file(text, None).unwrap();
+        assert_eq!(workspace.inputs.len(), 2);
+        assert_eq!(workspace.inputs[0].kind, "promptString");
+        assert_eq!(workspace.inputs[0].default.as_deref(), Some("hello"));
+        assert_eq!(workspace.inputs[1].kind, "pickString");
+        assert_eq!(workspace.inputs[1].options.len(), 2);
+        assert_eq!(workspace.inputs[1].options[1].value, "safe");
+        assert_eq!(
+            workspace.inputs[1].options[1].description.as_deref(),
+            Some("Slow path")
+        );
+        assert_eq!(workspace.configurations.len(), 2);
+        let app = &workspace.configurations[0];
+        assert_eq!(
+            config_input_refs(app),
+            vec!["greeting".to_string(), "mode".to_string()]
+        );
+        let compound = &workspace.configurations[1];
+        assert!(compound.is_compound());
+        assert_eq!(compound.compound, vec!["App"]);
+        assert!(compound.stop_all);
+
+        let mut inputs = BTreeMap::new();
+        inputs.insert("greeting".to_string(), "hi".to_string());
+        inputs.insert("mode".to_string(), "safe".to_string());
+        let resolved = resolve_launch_config(
+            app,
+            Some(Path::new("/tmp/project")),
+            None,
+            &inputs,
+        );
+        assert_eq!(resolved.program.as_deref(), Some("/tmp/project/app"));
+        assert_eq!(resolved.args, vec!["--msg", "hi", "--mode", "safe"]);
+        assert_eq!(resolved.env["MODE"], "safe");
+        let args = launch_arguments(
+            &resolved,
+            Some(Path::new("/tmp/project")),
+            None,
+            false,
+        );
+        assert_eq!(args["args"][1], "hi");
+        assert_eq!(args["env"]["MODE"], "safe");
+        assert_eq!(
+            substitute_launch_vars_with_inputs(
+                "${input:greeting}-${input:mode}",
+                None,
+                None,
+                &inputs
+            ),
+            "hi-safe"
+        );
     }
 }

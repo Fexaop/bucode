@@ -1,0 +1,22 @@
+{
+  "date": "2026-12-27 12:42:24 IST",
+  "python": "3.14.10",
+  "apps": {
+    "bucode": {
+      "version": "bucode 0.2.0",
+      "binary": "/home/gunit/Documents/bucode/target/release/bucode"
+    },
+    "rscode": {
+      "version": "1.151.0.5",
+      "binary": "/tmp/rscode-release/RSCode-linux-x64/rscode"
+    },
+    "vscode": {
+      "version": "1.150.0",
+      "binary": "/usr/share/code/code"
+    },
+    "zed": {
+      "version": "1.32.0",
+      "binary": "/usr/lib/zed/zed-editor"
+    }
+  }
+}

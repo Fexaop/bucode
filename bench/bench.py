@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""Benchmark bucode against rscode and VS Code on Linux, using rscode's definitions.
+"""Benchmark bucode against rscode, VS Code and Zed on Linux, using rscode's definitions.
 
 Apples to apples: no editor loads bundled extensions (VS Code gets an empty
 built-in extensions dir; rscode keeps only the two theme packages it needs to
-start), and all three get the same user settings, the same workspace and the
-same test extension (bench/fixtures/extensions/bench-first-call) installed and
-activated at launch. The extension host therefore runs in every editor, and its
-first answer from the main thread is timed. VS Code 1.150's built-in agent host
-(copilot-runtime) cannot be turned off with flags or settings; it is included
-in the totals and reported separately.
+start), and all VS Code-family editors get the same user settings, the same
+workspace and the same test extension (bench/fixtures/extensions/bench-first-call)
+installed and activated at launch. The extension host therefore runs in every
+VS Code-family editor, and its first answer from the main thread is timed.
+Zed does not implement the VS Code extension API, so it runs with a clean
+profile and no test extension; its extension time is n/a and its extension-host
+memory is 0. VS Code 1.150's built-in agent host (copilot-runtime) cannot be
+turned off with flags or settings; it is included in the totals and reported
+separately.
 
 Metrics (rscode docs/performance.md, "Whole app, measured from outside"):
   window_s     launch -> first on-screen window wider than 400 px
@@ -23,15 +26,17 @@ Metrics (rscode docs/performance.md, "Whole app, measured from outside"):
   processes    processes in the tree at the end of the idle window
   exthost      PSS of extension-host processes at the end of the idle window (MiB)
   agenthost    PSS of VS Code's built-in agent-host processes at the end of the idle
-               window (MiB; 0 for bucode and rscode)
+               window (MiB; 0 for bucode, rscode and Zed)
+  threads/fds  threads and open file descriptors in the tree at the end of the idle window
+  pss detail   main process PSS and largest single-process PSS at the end of the idle window
 
-All three editors open the same folder, each with its own user-data dir, warm
+All editors open the same folder, each with its own user-data dir, warm
 file cache, one warm-up run not counted, randomised order per round. Windows
 open on a private Xvfb display, never on the live desktop.
 
     python3 bench/bench.py --folder <dir> --runs 6 --long-runs 3
 
-Environment: BUCODE, RSCODE, VSCODE override the editor binaries.
+Environment: BUCODE, RSCODE, VSCODE, ZED override the editor binaries.
 """
 import argparse
 import json
@@ -61,6 +66,7 @@ REPO = os.path.dirname(HERE)
 DEFAULT_BUCODE = os.path.join(REPO, 'target', 'release', 'bucode')
 DEFAULT_RSCODE = '/tmp/rscode-release/RSCode-linux-x64/rscode'
 DEFAULT_VSCODE = '/usr/share/code/code'
+DEFAULT_ZED = '/usr/lib/zed/zed-editor'
 
 
 def log(msg):
@@ -198,6 +204,8 @@ class App:
     def command(self, data_dir, folder):
         if self.name == 'bucode':
             return [self.binary, folder]
+        if self.name == 'zed':
+            return [self.binary, '--user-data-dir', f'{data_dir}/user-data', folder]
         cmd = [self.binary, *self.flags]
         if self.name == 'vscode':
             cmd += ['--builtin-extensions-dir', f'{data_dir}/builtin-extensions',
@@ -216,6 +224,12 @@ class App:
             env['HOME'] = f'{data_dir}/home'
         elif self.name == 'rscode':
             env['VSCODE_GPUI_EXTENSIONS'] = f'{data_dir}/builtin-extensions'
+        elif self.name == 'zed':
+            # Keep config, state, caches and logs entirely inside the scratch dir.
+            env['HOME'] = f'{data_dir}/home'
+            env['XDG_CONFIG_HOME'] = f'{data_dir}/config'
+            env['XDG_DATA_HOME'] = f'{data_dir}/data'
+            env['XDG_CACHE_HOME'] = f'{data_dir}/cache'
         return env
 
 
@@ -231,6 +245,31 @@ def prepare_data_dir(app, data, settings=None):
     os.makedirs(os.path.join(data, 'home'), exist_ok=True)
     with open(os.path.join(user_data, 'User', 'settings.json'), 'w') as file:
         json.dump(SETTINGS if settings is None else settings, file)
+    if app.name == 'zed':
+        # Zed is not a VS Code extension host and ignores VS Code settings.
+        # With --user-data-dir, Zed reads config from <user-data-dir>/config.
+        # Disable AI, telemetry, auto-update and extension auto-install for a
+        # quiet, matched "no extensions" profile; map the benchmark's
+        # solid-caret setting to Zed's own key and pre-trust workspaces so the
+        # first-run restricted-mode prompt does not block the editor.
+        os.makedirs(os.path.join(user_data, 'config'), exist_ok=True)
+        os.makedirs(os.path.join(data, 'config'), exist_ok=True)
+        for sub in ('data', 'cache'):
+            os.makedirs(os.path.join(data, sub), exist_ok=True)
+        zed_settings = {
+            'disable_ai': True,
+            'auto_update': False,
+            'telemetry': {'diagnostics': False, 'metrics': False},
+            'auto_install_extensions': {'html': False},
+            'suggest_extensions': False,
+            'session': {'trust_all_worktrees': True},
+            'title_bar': {'show_onboarding_banner': False},
+        }
+        if settings and 'editor.cursorBlinking' in settings:
+            zed_settings['cursor_blink'] = False
+        with open(os.path.join(user_data, 'config', 'settings.json'), 'w') as file:
+            json.dump(zed_settings, file)
+        return data
     shutil.copytree(FIXTURE, os.path.join(extensions, 'bench-first-call'))
     if app.name == 'rscode':
         source = os.path.join(os.path.dirname(app.binary), 'resources', 'app', 'extensions')
@@ -252,6 +291,16 @@ def detect_version(binary):
                 return json.load(file).get('version', 'unknown')
         except (OSError, ValueError):
             pass
+    if os.path.basename(binary).startswith('zed-editor'):
+        cli = shutil.which('zeditor') or shutil.which('zed')
+        if cli:
+            try:
+                out = subprocess.run([cli, '--version'], capture_output=True, text=True, timeout=10).stdout
+                found = re.search(r'Zed\s+([0-9][^\s–-]*)', out)
+                if found:
+                    return found.group(1)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
     try:
         out = subprocess.run([binary, '--version'], capture_output=True, text=True, timeout=10).stdout
     except (OSError, subprocess.TimeoutExpired):
@@ -269,6 +318,7 @@ def make_apps(selected):
             '--no-sandbox', '--disable-dev-shm-usage',
             '--disable-extension', 'GitHub.copilot-chat',
         ]),
+        'zed': (env.get('ZED', DEFAULT_ZED), []),
     }
     if not os.path.isdir(FIXTURE):
         sys.exit(f'bench: missing test extension: {FIXTURE}')
@@ -317,6 +367,21 @@ class Xvfb:
                 self.proc.kill()
 
 
+def read_tree_detail(pids):
+    """Threads, open FDs and per-process memory details from /proc."""
+    threads = fds = 0
+    for pid in pids:
+        try:
+            threads += len(os.listdir(f'/proc/{pid}/task'))
+        except OSError:
+            pass
+        try:
+            fds += len(os.listdir(f'/proc/{pid}/fd'))
+        except OSError:
+            pass
+    return threads, fds
+
+
 def run_once(app, data_dir, folder, env, long_run, args, scratch, round_index):
     cpu_log = os.path.join(data_dir, f'cpu-{round_index}.log')
     app_log_path = os.path.join(scratch, 'logs', f'{app.name}-{round_index}.log')
@@ -353,18 +418,19 @@ def run_once(app, data_dir, folder, env, long_run, args, scratch, round_index):
         metrics['window_s'] = round(shown - start, 3)
         metrics['ready_s'] = round(ready_at - start, 3)
         metrics['cpu_s'] = round(cpu_at_ready, 3)
-        extension_deadline = time.time() + 180.0
-        while True:
-            text = read_text(marker).strip()
-            if text:
-                try:
-                    metrics['extension_s'] = round(float(text) - start, 3)
-                    break
-                except ValueError:
-                    pass
-            if time.time() >= extension_deadline:
-                raise TimeoutError('test extension did not answer within 180 s')
-            time.sleep(0.05)
+        if app.name != 'zed':
+            extension_deadline = time.time() + 180.0
+            while True:
+                text = read_text(marker).strip()
+                if text:
+                    try:
+                        metrics['extension_s'] = round(float(text) - start, 3)
+                        break
+                    except ValueError:
+                        pass
+                if time.time() >= extension_deadline:
+                    raise TimeoutError('test extension did not answer within 180 s')
+                time.sleep(0.05)
         if long_run:
             target = start + args.idle_from
             while time.time() < target:
@@ -390,6 +456,11 @@ def run_once(app, data_dir, folder, env, long_run, args, scratch, round_index):
                         'anonymous_mib', 'rss_mib', 'swap_mib', 'watches', 'max_load', 'processes',
                         'exthost_pss_mib', 'exthost_processes', 'agenthost_pss_mib', 'agenthost_processes'):
                 metrics[key] = info[key]
+            metrics['threads'], metrics['fds'] = read_tree_detail(pids)
+            process_pss = [pss for _, pss, _ in info['_processes_detail']]
+            metrics['main_pss_mib'] = next(
+                (pss for pid, pss, _ in info['_processes_detail'] if pid == proc.pid), 0)
+            metrics['largest_process_pss_mib'] = max(process_pss, default=0)
             with open(os.path.join(scratch, 'logs', f'{app.name}-{round_index}.procs'), 'w') as file:
                 for pid, pss, cmdline in sorted(info['_processes_detail'], key=lambda v: -v[1]):
                     file.write(f'{pid}\t{pss}\t{cmdline}\n')
@@ -445,13 +516,15 @@ def run_once(app, data_dir, folder, env, long_run, args, scratch, round_index):
 COLUMNS = ['app', 'round', 'long', 'window_s', 'ready_s', 'extension_s', 'cpu_s', 'idle_pct', 'quit_s',
            'peak_anonymous_mib', 'peak_rss_mib', 'process_peaks_rss_mib', 'pss_mib', 'anonymous_mib',
            'rss_mib', 'exthost_pss_mib', 'exthost_processes', 'agenthost_pss_mib',
-           'agenthost_processes', 'processes', 'watches', 'max_load', 'swap_mib', 'error']
+           'agenthost_processes', 'processes', 'threads', 'fds', 'main_pss_mib',
+           'largest_process_pss_mib', 'watches', 'max_load', 'swap_mib', 'error']
 
 MEDIAN_COLUMNS_ALL = ['window_s', 'ready_s', 'extension_s', 'cpu_s', 'quit_s']
 MEDIAN_COLUMNS_LONG = ['idle_pct', 'peak_anonymous_mib', 'peak_rss_mib', 'process_peaks_rss_mib',
                        'pss_mib', 'anonymous_mib', 'rss_mib', 'exthost_pss_mib', 'exthost_processes',
                        'agenthost_pss_mib', 'agenthost_processes', 'core_pss_mib',
-                       'processes', 'watches', 'swap_mib', 'max_load']
+                       'processes', 'threads', 'fds', 'main_pss_mib', 'largest_process_pss_mib',
+                       'watches', 'swap_mib', 'max_load']
 
 
 def median(values):
@@ -509,8 +582,12 @@ def print_report(summary, apps, meta):
         ('core_pss_mib', 'PSS at idle excluding agent host (MiB)', 0),
         ('anonymous_mib', 'Anonymous at idle (MiB)', 0),
         ('rss_mib', 'RSS at idle (MiB)', 0),
+        ('main_pss_mib', 'Main process PSS (MiB)', 0),
+        ('largest_process_pss_mib', 'Largest process PSS (MiB)', 0),
         ('exthost_pss_mib', 'Extension host PSS (MiB)', 0),
         ('processes', 'Processes at idle', 0),
+        ('threads', 'Threads at idle', 0),
+        ('fds', 'Open file descriptors at idle', 0),
     ]
     header = '| Metric | ' + ' | '.join(app.name for app in apps) + ' |'
     sep = '|---|' + '|'.join('---:' for _ in apps) + '|'
@@ -540,7 +617,7 @@ def main():
     parser.add_argument('--max-load', type=float, default=10.0)
     parser.add_argument('--load-wait', type=float, default=120.0)
     parser.add_argument('--seed', type=int, default=20261224)
-    parser.add_argument('--apps', default='bucode,rscode,vscode')
+    parser.add_argument('--apps', default='bucode,rscode,vscode,zed')
     parser.add_argument('--out', default=os.path.join(HERE, 'results', 'latest.tsv'))
     parser.add_argument('--no-xvfb', action='store_true',
                         help='use the existing $DISPLAY instead of a private Xvfb (opens windows on your live desktop)')
@@ -593,8 +670,10 @@ def main():
                 if 'error' in row:
                     log(f'  -> {row["error"]}')
                 else:
-                    log('  -> window {window_s:.2f}s ready {ready_s:.2f}s cpu {cpu_s:.2f}s quit {quit_s:.2f}s'
-                        .format(**row))
+                    ext = (f' ext {row["extension_s"]:.2f}s'
+                           if row.get('extension_s') is not None else '')
+                    log('  -> window {window_s:.2f}s ready {ready_s:.2f}s{ext} cpu {cpu_s:.2f}s quit {quit_s:.2f}s'
+                        .format(**row, ext=ext))
                 if not warmup:
                     rows.append(row)
 
@@ -616,7 +695,8 @@ def main():
             'idle_seconds': args.idle_seconds,
             'settings': SETTINGS,
             'fixture': os.path.relpath(FIXTURE, REPO),
-            'configuration': 'matched: no bundled extensions, same test extension activated in every app',
+            'configuration': 'matched: no bundled extensions, same test extension in bucode/rscode/VS Code; '
+                             'Zed has no VS Code extension API so it runs clean without the fixture',
             'apps': {app.name: {'version': app.version, 'binary': app.binary, 'flags': app.flags}
                      for app in apps},
             'python': platform.python_version(),

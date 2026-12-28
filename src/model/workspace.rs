@@ -5,6 +5,8 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use fancy_regex::Regex;
+
 pub const IGNORED_DIRS: &[&str] = &[
     ".git",
     "node_modules",
@@ -467,6 +469,51 @@ pub fn search_text_options(
     )
 }
 
+/// Options for a workspace text search.
+#[derive(Clone, Debug, Default)]
+pub struct SearchOptions {
+    pub case_sensitive: bool,
+    pub whole_word: bool,
+    /// Treat the query as a regular expression (`fancy-regex` syntax).
+    pub regex: bool,
+    /// Comma-separated or pre-split include globs (relative paths/file names).
+    pub include: Vec<String>,
+    /// Additional exclude globs applied on top of workspace excludes.
+    pub exclude: Vec<String>,
+}
+
+fn search_path_matches(pattern: &str, name: &str, rel: &str) -> bool {
+    let pat = pattern.trim().trim_start_matches("./");
+    if pat.is_empty() {
+        return false;
+    }
+    if let Some(open) = pat.find('{') {
+        if let Some(close_rel) = pat[open + 1..].find('}') {
+            let close = open + 1 + close_rel;
+            let prefix = &pat[..open];
+            let suffix = &pat[close + 1..];
+            return pat[open + 1..close].split(',').any(|alt| {
+                search_path_matches(&format!("{prefix}{alt}{suffix}"), name, rel)
+            });
+        }
+    }
+    let norm = pat.strip_prefix("**/").unwrap_or(pat);
+    if norm.ends_with('/') {
+        return rel.starts_with(norm)
+            || rel.starts_with(&format!("{}/", norm.trim_end_matches('/')));
+    }
+    if !norm.contains('*') && !norm.contains('?') {
+        return name == norm
+            || rel == norm
+            || rel.starts_with(&format!("{}/", norm.trim_end_matches('/')));
+    }
+    if norm.contains('/') {
+        glob_match(norm, rel) || glob_match(norm.trim_end_matches("/**"), rel)
+    } else {
+        glob_match(norm, name)
+    }
+}
+
 /// Same as [`search_text_options`] but over a pre-collected file list (the
 /// workbench reuses its cached workspace file index to avoid re-walking the
 /// directory tree on every debounced query).
@@ -479,36 +526,96 @@ pub fn search_text_in_files(
     case_sensitive: bool,
     whole_word: bool,
 ) -> Vec<SearchHit> {
+    search_text_in_files_with_options(
+        root,
+        files,
+        query,
+        limit,
+        excludes,
+        &SearchOptions {
+            case_sensitive,
+            whole_word,
+            ..Default::default()
+        },
+    )
+    .unwrap_or_default()
+}
+
+/// Search a pre-collected file list with regex, whole-word/case options and
+/// include/exclude glob filters. Invalid regular expressions return an error.
+pub fn search_text_in_files_with_options(
+    root: &Path,
+    files: &[PathBuf],
+    query: &str,
+    limit: usize,
+    excludes: &[String],
+    options: &SearchOptions,
+) -> Result<Vec<SearchHit>, String> {
     let query = query.trim();
     if query.is_empty() || limit == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let needle = if case_sensitive {
+    let regex = if options.regex {
+        let pattern = if options.case_sensitive {
+            query.to_string()
+        } else {
+            format!("(?i){query}")
+        };
+        Some(
+            Regex::new(&pattern)
+                .map_err(|error| format!("Invalid regular expression: {error}"))?,
+        )
+    } else {
+        None
+    };
+    let includes: Vec<String> = options
+        .include
+        .iter()
+        .map(|pattern| pattern.trim().to_string())
+        .filter(|pattern| !pattern.is_empty())
+        .collect();
+    let mut all_excludes: Vec<String> = excludes
+        .iter()
+        .map(|pattern| pattern.trim().to_string())
+        .filter(|pattern| !pattern.is_empty())
+        .collect();
+    for pattern in &options.exclude {
+        let trimmed = pattern.trim();
+        if !trimmed.is_empty() && !all_excludes.iter().any(|existing| existing == trimmed) {
+            all_excludes.push(trimmed.to_string());
+        }
+    }
+    let needle = if options.case_sensitive {
         query.to_string()
     } else {
         query.to_lowercase()
     };
     let finder = memchr::memmem::Finder::new(query.as_bytes());
     let ascii_query = query.is_ascii();
-    let has_excludes = !excludes.is_empty();
+    let has_excludes = !all_excludes.is_empty();
     let mut hits = Vec::new();
     for path in files {
         if hits.len() >= limit {
             break;
         }
-        if has_excludes {
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy())
-                .unwrap_or_default();
-            let rel_path = path
-                .strip_prefix(root)
-                .ok()
-                .map(|p| p.to_string_lossy());
-            let rel = rel_path.as_deref().unwrap_or(name.as_ref());
-            if is_excluded(&name, rel, excludes) {
-                continue;
-            }
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy())
+            .unwrap_or_default();
+        let rel_owned = path
+            .strip_prefix(root)
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned());
+        let rel = rel_owned.as_deref().unwrap_or(name.as_ref());
+        if !includes.is_empty()
+            && !includes
+                .iter()
+                .any(|pattern| search_path_matches(pattern, &name, rel))
+        {
+            continue;
+        }
+        if has_excludes && is_excluded(&name, rel, &all_excludes) {
+            continue;
         }
         let Ok(meta) = std::fs::metadata(path) else {
             continue;
@@ -529,12 +636,38 @@ pub fn search_text_in_files(
                 break;
             }
             let mut line_hits = 0usize;
-            if line.is_ascii() && ascii_query {
+            if let Some(regex) = &regex {
+                for found in regex.find_iter(line).flatten() {
+                    if found.end() <= found.start() {
+                        continue;
+                    }
+                    if options.whole_word
+                        && !is_word_boundary(line, found.start(), found.end())
+                    {
+                        continue;
+                    }
+                    let col = line
+                        .get(..found.start())
+                        .map(|prefix| prefix.chars().count())
+                        .unwrap_or(0);
+                    let preview = line.trim().chars().take(200).collect();
+                    hits.push(SearchHit {
+                        path: path.clone(),
+                        line: li,
+                        col,
+                        preview,
+                    });
+                    line_hits += 1;
+                    if hits.len() >= limit || line_hits >= 50 {
+                        break;
+                    }
+                }
+            } else if line.is_ascii() && ascii_query {
                 let hay = line.as_bytes();
                 let qbytes = query.as_bytes();
                 let mut from = 0usize;
                 while from <= hay.len() {
-                    let (bstart, bend) = if case_sensitive {
+                    let (bstart, bend) = if options.case_sensitive {
                         let Some(rel) = finder.find(&hay[from..]) else {
                             break;
                         };
@@ -566,7 +699,7 @@ pub fn search_text_in_files(
                         from = end.max(start + 1);
                         (start, end)
                     };
-                    if whole_word && !is_word_boundary_bytes(hay, bstart, bend) {
+                    if options.whole_word && !is_word_boundary_bytes(hay, bstart, bend) {
                         continue;
                     }
                     let preview = line.trim().chars().take(200).collect();
@@ -582,7 +715,7 @@ pub fn search_text_in_files(
                     }
                 }
             } else {
-                let hay = if case_sensitive {
+                let hay = if options.case_sensitive {
                     Cow::Borrowed(line)
                 } else {
                     Cow::Owned(line.to_lowercase())
@@ -596,11 +729,9 @@ pub fn search_text_in_files(
                     let byte = from + rel;
                     let end = byte + needle.len();
                     from = end.max(byte + 1);
-                    if whole_word && !is_word_boundary(line, byte, end) {
+                    if options.whole_word && !is_word_boundary(line, byte, end) {
                         continue;
                     }
-                    // Byte offset to char column in the original line (for
-                    // lowercasing that changes byte length fall back safely).
                     let col = line
                         .get(..byte)
                         .map(|prefix| prefix.chars().count())
@@ -623,7 +754,7 @@ pub fn search_text_in_files(
             }
         }
     }
-    hits
+    Ok(hits)
 }
 
 #[cfg(test)]
@@ -717,6 +848,67 @@ mod tests {
         assert!(glob_match("**/*.log", "a/b/c.log"));
         assert!(glob_match("target/**", "target/debug/x"));
         assert!(!glob_match("*.rs", "main.py"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_options_support_regex_and_include_exclude_filters() {
+        let dir = temp_workspace("search-options");
+        std::fs::write(
+            dir.join("src/main.rs"),
+            "alpha1 alpha22\nBETA beta\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("notes.txt"), "alpha1\n").unwrap();
+        let files = collect_files_ex(&dir, 1000, &[]);
+        let options = SearchOptions {
+            regex: true,
+            include: vec!["*.rs".into()],
+            ..Default::default()
+        };
+        let hits = search_text_in_files_with_options(
+            &dir, &files, r"alpha\d+", 100, &[], &options,
+        )
+        .unwrap();
+        assert_eq!(hits.len(), 2);
+        assert!(hits.iter().all(|hit| hit.path.ends_with("main.rs")));
+        assert_eq!(hits[0].col, 0);
+        assert_eq!(hits[1].col, 7);
+        let options = SearchOptions {
+            regex: true,
+            case_sensitive: true,
+            include: vec!["*.rs".into()],
+            ..Default::default()
+        };
+        let hits = search_text_in_files_with_options(
+            &dir, &files, "alpha|BETA", 100, &[], &options,
+        )
+        .unwrap();
+        assert_eq!(hits.len(), 3);
+        let options = SearchOptions {
+            regex: true,
+            whole_word: true,
+            exclude: vec!["src/**".into(), "*.txt".into()],
+            ..Default::default()
+        };
+        let hits = search_text_in_files_with_options(
+            &dir, &files, "alpha", 100, &[], &options,
+        )
+        .unwrap();
+        assert!(hits.is_empty());
+        assert!(search_text_in_files_with_options(
+            &dir,
+            &files,
+            "(",
+            100,
+            &[],
+            &SearchOptions {
+                regex: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_err()
+        .contains("Invalid regular expression"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

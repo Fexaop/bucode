@@ -14,17 +14,23 @@ use blenderui::prelude::*;
 use serde_json::json;
 
 use crate::model::document::{
-    Position, TextDocument, char_col_from_utf16, display_col, utf16_col,
+    Position, TextDocument, byte_of_col, char_col_from_utf16, display_col, utf16_col,
 };
-use crate::model::syntax::Language;
+use crate::model::syntax::{Language, TokenKind};
 use crate::services::lsp::{
-    CompletionItem, Diagnostic, LspCallback, LspClient, LspEvent, LspPosition, LspRequestTag,
-    ServerSpec, TextEdit, WorkspaceEdit, command_available, parse_code_actions, parse_completion,
-    parse_hover, parse_locations, parse_symbols, parse_text_edits, parse_workspace_edit,
-    uri_from_path,
+    CompletionItem, Diagnostic, LspCallback, LspClient, LspEvent, LspLocation, LspPosition,
+    LspRange, LspRequestTag, ServerSpec, SignatureHelpData, TextEdit, WorkspaceEdit,
+    command_available, parse_code_actions, parse_color_informations, parse_color_presentations,
+    parse_completion, parse_document_highlights, parse_document_links, parse_folding_ranges,
+    parse_hover, parse_locations, parse_selection_ranges, parse_signature_help, parse_symbols,
+    parse_text_edits, parse_workspace_edit, uri_from_path,
 };
 
-use super::{CompletionState, HoverState, LINE_H, TEXT_PAD, Workbench};
+use super::{
+    CodeLensSpan, CompletionState, ExtLanguagePending, HoverState, InlayHintSpan, LINE_H,
+    SelectionChainState, SelectionDirection, SelectionPendingState, SemanticTokenSpan,
+    SignatureHelpState, TEXT_PAD, Workbench,
+};
 
 const MAX_COMPLETION_ROWS: usize = 12;
 
@@ -46,6 +52,62 @@ fn default_server_command(lang: Language) -> Option<Vec<String>> {
 
 fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
+}
+
+fn selection_range_positions(doc: &TextDocument, range: LspRange) -> (Position, Position) {
+    let max_line = doc.line_count().saturating_sub(1);
+    let start_line = (range.start.line as usize).min(max_line);
+    let end_line = (range.end.line as usize).min(max_line);
+    let start_text = doc.line(start_line);
+    let end_text = doc.line(end_line);
+    let start = Position::new(
+        start_line,
+        char_col_from_utf16(&start_text, range.start.character),
+    );
+    let end = Position::new(
+        end_line,
+        char_col_from_utf16(&end_text, range.end.character),
+    );
+    if start <= end {
+        (start, end)
+    } else {
+        (end, start)
+    }
+}
+
+fn range_strictly_contains(outer: (Position, Position), inner: (Position, Position)) -> bool {
+    outer != inner && outer.0 <= inner.0 && inner.1 <= outer.1
+}
+
+fn sort_selection_chain(chain: &mut Vec<LspRange>) {
+    chain.sort_by(|a, b| {
+        b.start
+            .line
+            .cmp(&a.start.line)
+            .then_with(|| b.start.character.cmp(&a.start.character))
+            .then_with(|| a.end.line.cmp(&b.end.line))
+            .then_with(|| a.end.character.cmp(&b.end.character))
+    });
+    chain.dedup();
+}
+
+fn signature_help_state(help: SignatureHelpData, pos: Position, path: PathBuf) -> SignatureHelpState {
+    let selected_signature = help
+        .active_signature
+        .min(help.signatures.len().saturating_sub(1));
+    let active_parameter = help
+        .signatures
+        .get(selected_signature)
+        .and_then(|sig| sig.active_parameter)
+        .unwrap_or(help.active_parameter);
+    SignatureHelpState {
+        data: help.clone(),
+        help,
+        pos,
+        path,
+        selected_signature,
+        active_parameter,
+    }
 }
 
 impl Workbench {
@@ -260,6 +322,73 @@ impl Workbench {
         {
             self.hover = None;
         }
+        if self
+            .signature_help
+            .as_ref()
+            .is_some_and(|s| Self::diag_key(&s.path) == key)
+        {
+            self.signature_help = None;
+        }
+        if self
+            .highlight_requested
+            .as_ref()
+            .is_some_and(|(p, _, _)| *p == key)
+        {
+            self.highlight_requested = None;
+        }
+        if self
+            .link_requested
+            .as_ref()
+            .is_some_and(|(p, _)| *p == key)
+        {
+            self.link_requested = None;
+        }
+        if self
+            .on_type_pending
+            .as_ref()
+            .is_some_and(|(p, _, _)| Self::diag_key(p) == key)
+        {
+            self.on_type_pending = None;
+        }
+        if self
+            .color_requested
+            .as_ref()
+            .is_some_and(|(p, _)| *p == key)
+        {
+            self.color_requested = None;
+        }
+        if self
+            .fold_ranges_requested
+            .as_ref()
+            .is_some_and(|(p, _)| *p == key)
+        {
+            self.fold_ranges_requested = None;
+        }
+        if self
+            .selection_chain
+            .as_ref()
+            .is_some_and(|s| s.path_key == key)
+        {
+            self.selection_chain = None;
+        }
+        if self
+            .selection_pending
+            .as_ref()
+            .is_some_and(|p| p.path_key == key)
+        {
+            self.selection_pending = None;
+        }
+        if let Some(open) = self
+            .docs
+            .iter_mut()
+            .find(|o| o.doc.path.as_ref().is_some_and(|p| Self::diag_key(p) == key))
+        {
+            open.doc_highlights.clear();
+            open.doc_links.clear();
+            open.color_infos.clear();
+            open.provider_fold_ranges.clear();
+            open.provider_fold_ranges_version = None;
+        }
         self.references.retain(|loc| Self::diag_key(&loc.path) != key);
         if self
             .rename_target
@@ -330,12 +459,351 @@ impl Workbench {
         self.diagnostics.clear();
         self.completion = None;
         self.hover = None;
+        self.signature_help = None;
+        self.signature_help_pending = false;
+        self.signature_help_pending_trigger = None;
+        self.highlight_requested = None;
+        self.link_requested = None;
+        self.on_type_pending = None;
+        self.color_requested = None;
+        self.fold_ranges_requested = None;
+        self.selection_chain = None;
+        self.selection_pending = None;
+        for open in &mut self.docs {
+            open.doc_highlights.clear();
+            open.doc_links.clear();
+            open.color_infos.clear();
+            open.provider_fold_ranges.clear();
+            open.provider_fold_ranges_version = None;
+        }
         self.references.clear();
         self.code_actions.clear();
         self.rename_target = None;
     }
 
     // ---- requests -----------------------------------------------------------
+
+    /// Poll document-scoped language providers (highlights, links, colors)
+    /// for the active document. Inlay hints, code lenses, semantic tokens and
+    /// folding ranges are polled through the extension-host pending requests
+    /// in `refresh_active_wrap`; direct LSP folding is intentionally absent.
+    pub(super) fn poll_document_language_features(&mut self) {
+        let Some(idx) = self.active else { return };
+        let Some(path) = self.docs[idx].doc.path.clone() else {
+            self.on_type_pending = None;
+            return;
+        };
+        let version = self.docs[idx].doc.version;
+        let lang = self.docs[idx].doc.language;
+        let key = Self::diag_key(&path);
+        let language_id = lang.lsp_id().unwrap_or("plaintext");
+
+        // Document highlights: cursor + version keyed.
+        let cursor = self.docs[idx].doc.cursor();
+        if !self
+            .highlight_requested
+            .as_ref()
+            .is_some_and(|(p, v, c)| *p == key && *v == version && *c == cursor)
+        {
+            self.docs[idx].doc_highlights.clear();
+            let line_text = self.docs[idx].doc.line(cursor.line).into_owned();
+            let character = utf16_col(&line_text, cursor.col);
+            let tag = LspRequestTag::DocumentHighlight {
+                path: path.clone(),
+                version,
+                pos: cursor,
+            };
+            let sent = if let Some(client) = self.lsp_clients.get(&lang).cloned() {
+                client.request(
+                    "textDocument/documentHighlight",
+                    json!({
+                        "textDocument": { "uri": uri_from_path(&path) },
+                        "position": { "line": cursor.line, "character": character },
+                    }),
+                    tag,
+                );
+                true
+            } else {
+                self.send_ext_language_request(
+                    "documentHighlight",
+                    &path,
+                    language_id,
+                    cursor.line as u32,
+                    character,
+                    None,
+                    json!({}),
+                    tag,
+                )
+            };
+            if sent {
+                self.highlight_requested = Some((key.clone(), version, cursor));
+            }
+        }
+
+        // Document links: document-scoped, version keyed.
+        if !self
+            .link_requested
+            .as_ref()
+            .is_some_and(|(p, v)| *p == key && *v == version)
+        {
+            self.docs[idx].doc_links.clear();
+            let tag = LspRequestTag::DocumentLink {
+                path: path.clone(),
+                version,
+            };
+            let sent = if let Some(client) = self.lsp_clients.get(&lang).cloned() {
+                client.request(
+                    "textDocument/documentLink",
+                    json!({ "textDocument": { "uri": uri_from_path(&path) } }),
+                    tag,
+                );
+                true
+            } else {
+                self.send_ext_language_request(
+                    "documentLink",
+                    &path,
+                    language_id,
+                    0,
+                    0,
+                    None,
+                    json!({}),
+                    tag,
+                )
+            };
+            if sent {
+                self.link_requested = Some((key.clone(), version));
+            }
+        }
+
+        // Colors: document-scoped, version keyed.
+        self.poll_document_colors(idx, &path, &key, version, lang);
+    }
+
+    fn poll_document_colors(
+        &mut self,
+        idx: usize,
+        path: &Path,
+        key: &Path,
+        version: u64,
+        lang: Language,
+    ) {
+        if self
+            .color_requested
+            .as_ref()
+            .is_some_and(|(p, v)| p.as_path() == key && *v == version)
+        {
+            return;
+        }
+        self.docs[idx].color_infos.clear();
+        let tag = LspRequestTag::DocumentColor {
+            path: path.to_path_buf(),
+            version,
+        };
+        let sent = if let Some(client) = self.lsp_clients.get(&lang).cloned() {
+            client.request(
+                "textDocument/documentColor",
+                json!({ "textDocument": { "uri": uri_from_path(path) } }),
+                tag,
+            );
+            true
+        } else {
+            self.send_ext_language_request(
+                "documentColor",
+                path,
+                lang.lsp_id().unwrap_or("plaintext"),
+                0,
+                0,
+                None,
+                json!({}),
+                tag,
+            )
+        };
+        if sent {
+            self.color_requested = Some((key.to_path_buf(), version));
+        }
+    }
+
+    /// Queue an on-type formatting request for a typed character. The request
+    /// is sent from `flush_pending_on_type_formatting` after document changes
+    /// have been synced to language servers and extension hosts.
+    pub(super) fn lsp_trigger_on_type_formatting(&mut self, ch: char) {
+        let Some(open) = self.active_doc() else { return };
+        if !open.extra_cursors.is_empty() {
+            return;
+        }
+        let Some(path) = open.doc.path.clone() else {
+            return;
+        };
+        self.on_type_pending = Some((path, open.doc.version, ch));
+    }
+
+    pub(super) fn flush_pending_on_type_formatting(&mut self) {
+        let Some((pending_path, pending_version, ch)) = self.on_type_pending.take() else {
+            return;
+        };
+        let Some(idx) = self.active else { return };
+        let version = self.docs[idx].doc.version;
+        let Some(path) = self.docs[idx].doc.path.clone() else {
+            return;
+        };
+        if Self::diag_key(&pending_path) == Self::diag_key(&path) && pending_version == version {
+            let lang = self.docs[idx].doc.language;
+            self.send_on_type_formatting_request(idx, &path, lang, version, ch);
+        }
+    }
+
+    fn send_on_type_formatting_request(
+        &mut self,
+        idx: usize,
+        path: &Path,
+        lang: Language,
+        version: u64,
+        ch: char,
+    ) {
+        let pos = self.docs[idx].doc.cursor();
+        let line_text = self.docs[idx].doc.line(pos.line).into_owned();
+        let character = utf16_col(&line_text, pos.col);
+        let options = json!({ "tabSize": 4, "insertSpaces": true });
+        let ch_text = ch.to_string();
+        let tag = LspRequestTag::OnTypeFormatting {
+            path: path.to_path_buf(),
+            pos: LspPosition {
+                line: pos.line as u32,
+                character,
+            },
+            version,
+        };
+        if let Some(client) = self.lsp_clients.get(&lang).cloned() {
+            client.request(
+                "textDocument/onTypeFormatting",
+                json!({
+                    "textDocument": { "uri": uri_from_path(path) },
+                    "position": { "line": pos.line as u32, "character": character },
+                    "ch": ch_text,
+                    "options": options,
+                }),
+                tag,
+            );
+            return;
+        }
+        self.send_ext_language_request(
+            "onTypeFormatting",
+            path,
+            lang.lsp_id().unwrap_or("plaintext"),
+            pos.line as u32,
+            character,
+            None,
+            json!({
+                "ch": ch_text,
+                "triggerCharacter": ch_text.clone(),
+                "triggerKind": 2,
+                "options": options,
+            }),
+            tag,
+        );
+    }
+
+    /// Request a color presentation for the color decorator at `color_idx` in
+    /// document `idx`; the first returned presentation's edits are applied.
+    pub(super) fn lsp_request_color_presentation(&mut self, idx: usize, color_idx: usize) {
+        let Some(open) = self.docs.get(idx) else {
+            return;
+        };
+        let Some(info) = open.color_infos.get(color_idx).cloned() else {
+            return;
+        };
+        let Some(path) = open.doc.path.clone() else {
+            return;
+        };
+        let version = open.doc.version;
+        let lang = open.doc.language;
+        let range = info.range;
+        let color = info.color;
+        let tag = LspRequestTag::ColorPresentation {
+            path: path.clone(),
+            range,
+            version,
+        };
+        if let Some(client) = self.lsp_clients.get(&lang).cloned() {
+            client.request(
+                "textDocument/colorPresentation",
+                json!({
+                    "textDocument": { "uri": uri_from_path(&path) },
+                    "color": {
+                        "red": color.red,
+                        "green": color.green,
+                        "blue": color.blue,
+                        "alpha": color.alpha,
+                    },
+                    "range": range,
+                }),
+                tag,
+            );
+            return;
+        }
+        let context = json!({
+            "color": {
+                "red": color.red,
+                "green": color.green,
+                "blue": color.blue,
+                "alpha": color.alpha,
+            },
+            "range": range,
+        });
+        if !self.send_ext_language_request(
+            "colorPresentation",
+            &path,
+            lang.lsp_id().unwrap_or("plaintext"),
+            range.start.line,
+            range.start.character,
+            Some((range.end.line, range.end.character)),
+            context,
+            tag,
+        ) {
+            self.status_message = Some("No color provider available".into());
+        }
+    }
+
+    /// Open the document link containing `pos`, if any. Local file targets
+    /// load in the editor; other targets are surfaced in the status bar.
+    pub(super) fn open_document_link_at(&mut self, pos: Position) -> bool {
+        let Some(idx) = self.active else { return false };
+        if self.docs[idx].doc_links.is_empty() {
+            return false;
+        }
+        let line_text = self.docs[idx].doc.line(pos.line).into_owned();
+        let ucol = utf16_col(&line_text, pos.col);
+        let uline = pos.line as u32;
+        let link = self.docs[idx]
+            .doc_links
+            .iter()
+            .find(|link| {
+                let r = &link.range;
+                let after_start = uline > r.start.line
+                    || (uline == r.start.line && ucol >= r.start.character);
+                let before_end = uline < r.end.line
+                    || (uline == r.end.line && ucol <= r.end.character);
+                after_start && before_end
+            })
+            .cloned();
+        let Some(link) = link else { return false };
+        if let Some(path) = link.path {
+            if path.exists() {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
+                self.load_file(&path);
+                self.status_message = Some(format!("Opened link: {name}"));
+                return true;
+            }
+        }
+        if let Some(target) = link.target {
+            self.status_message = Some(format!("Link: {target}"));
+            return true;
+        }
+        false
+    }
 
     fn active_doc_lsp_target(&self) -> Option<(usize, PathBuf, Language, Position)> {
         let idx = self.active?;
@@ -346,91 +814,297 @@ impl Workbench {
 
     pub(super) fn lsp_goto_definition(&mut self, cx: &mut Context<Self>) {
         self.ensure_lsp_services(cx);
-        let Some((_, path, lang, pos)) = self.active_doc_lsp_target() else {
+        let Some((idx, path, lang, pos)) = self.active_doc_lsp_target() else {
             return;
         };
-        let Some(client) = self.lsp_clients.get(&lang).cloned() else {
-            self.status_message = Some(format!("No language server for {}", lang.name()));
-            return;
-        };
-        let Some(idx) = self.active else { return };
         let line_text = self.docs[idx].doc.line(pos.line).into_owned();
         let character = utf16_col(&line_text, pos.col);
-        client.request(
-            "textDocument/definition",
-            json!({
-                "textDocument": { "uri": uri_from_path(&path) },
-                "position": { "line": pos.line, "character": character },
-            }),
-            LspRequestTag::Definition { path, pos },
+        let sent_lsp = if let Some(client) = self.lsp_clients.get(&lang).cloned() {
+            client.request(
+                "textDocument/definition",
+                json!({
+                    "textDocument": { "uri": uri_from_path(&path) },
+                    "position": { "line": pos.line, "character": character },
+                }),
+                LspRequestTag::Definition { path: path.clone(), pos },
+            );
+            true
+        } else {
+            false
+        };
+        let sent_ext = self.request_ext_language(
+            "definition",
+            &path,
+            Some(pos),
+            ExtLanguagePending::Definition {
+                path: path.clone(),
+                pos,
+            },
         );
+        if !sent_lsp && !sent_ext {
+            self.status_message = Some(format!("No language server for {}", lang.name()));
+        }
     }
 
     pub(super) fn lsp_trigger_completion(&mut self, cx: &mut Context<Self>) {
         self.ensure_lsp_services(cx);
-        let Some((_, path, lang, pos)) = self.active_doc_lsp_target() else {
+        let Some((idx, path, lang, pos)) = self.active_doc_lsp_target() else {
             return;
         };
-        let Some(client) = self.lsp_clients.get(&lang).cloned() else {
-            self.status_message = Some(format!("No language server for {}", lang.name()));
-            return;
-        };
-        let Some(idx) = self.active else { return };
         let line_text = self.docs[idx].doc.line(pos.line).into_owned();
         let character = utf16_col(&line_text, pos.col);
         self.completion = None;
-        client.request(
-            "textDocument/completion",
-            json!({
-                "textDocument": { "uri": uri_from_path(&path) },
-                "position": { "line": pos.line, "character": character },
-            }),
-            LspRequestTag::Completion { path, pos },
+        let sent_lsp = if let Some(client) = self.lsp_clients.get(&lang).cloned() {
+            client.request(
+                "textDocument/completion",
+                json!({
+                    "textDocument": { "uri": uri_from_path(&path) },
+                    "position": { "line": pos.line, "character": character },
+                }),
+                LspRequestTag::Completion { path: path.clone(), pos },
+            );
+            true
+        } else {
+            false
+        };
+        let sent_ext = self.request_ext_language(
+            "completion",
+            &path,
+            Some(pos),
+            ExtLanguagePending::Completion {
+                path: path.clone(),
+                pos,
+            },
         );
+        if !sent_lsp && !sent_ext {
+            self.status_message = Some(format!("No language server for {}", lang.name()));
+        }
     }
 
     pub(super) fn lsp_request_hover(&mut self, cx: &mut Context<Self>) {
         self.ensure_lsp_services(cx);
-        let Some((_, path, lang, pos)) = self.active_doc_lsp_target() else {
+        let Some((idx, path, lang, pos)) = self.active_doc_lsp_target() else {
             return;
         };
-        let Some(client) = self.lsp_clients.get(&lang).cloned() else {
-            self.status_message = Some(format!("No language server for {}", lang.name()));
-            return;
-        };
-        let Some(idx) = self.active else { return };
         let line_text = self.docs[idx].doc.line(pos.line).into_owned();
         let character = utf16_col(&line_text, pos.col);
-        client.request(
-            "textDocument/hover",
-            json!({
-                "textDocument": { "uri": uri_from_path(&path) },
-                "position": { "line": pos.line, "character": character },
-            }),
-            LspRequestTag::Hover { path, pos },
+        let sent_lsp = if let Some(client) = self.lsp_clients.get(&lang).cloned() {
+            client.request(
+                "textDocument/hover",
+                json!({
+                    "textDocument": { "uri": uri_from_path(&path) },
+                    "position": { "line": pos.line, "character": character },
+                }),
+                LspRequestTag::Hover { path: path.clone(), pos },
+            );
+            true
+        } else {
+            false
+        };
+        let sent_ext = self.request_ext_language(
+            "hover",
+            &path,
+            Some(pos),
+            ExtLanguagePending::Hover {
+                path: path.clone(),
+                pos,
+            },
         );
+        if !sent_lsp && !sent_ext {
+            self.status_message = Some(format!("No language server for {}", lang.name()));
+        }
+    }
+
+    pub(super) fn lsp_request_signature_help(&mut self, cx: &mut Context<Self>) {
+        self.lsp_trigger_signature_help(1, None, cx);
+    }
+
+    /// Request parameter hints from the language server or an extension
+    /// signature help provider (`trigger_kind`: 1 invoke, 2 trigger character).
+    pub(super) fn lsp_trigger_signature_help(
+        &mut self,
+        trigger_kind: u32,
+        trigger_character: Option<char>,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_lsp_services(cx);
+        let Some((idx, path, lang, pos)) = self.active_doc_lsp_target() else {
+            return;
+        };
+        let line_text = self.docs[idx].doc.line(pos.line).into_owned();
+        let character = utf16_col(&line_text, pos.col);
+        let trigger_text = trigger_character.map(|c| c.to_string());
+        if let Some(client) = self.lsp_clients.get(&lang).cloned() {
+            let mut context = json!({ "triggerKind": trigger_kind, "isRetrigger": false });
+            if let Some(ch) = &trigger_text {
+                context["triggerCharacter"] = json!(ch);
+            }
+            client.request(
+                "textDocument/signatureHelp",
+                json!({
+                    "textDocument": { "uri": uri_from_path(&path) },
+                    "position": { "line": pos.line, "character": character },
+                    "context": context,
+                }),
+                LspRequestTag::SignatureHelp {
+                    path: path.clone(),
+                    pos,
+                },
+            );
+            return;
+        }
+        let mut context = json!({ "triggerKind": trigger_kind });
+        if let Some(ch) = &trigger_text {
+            context["triggerCharacter"] = json!(ch);
+        }
+        let sent_ext = self.request_ext_language_with_context(
+            "signatureHelp",
+            &path,
+            Some(pos),
+            context,
+            ExtLanguagePending::SignatureHelp {
+                path: path.clone(),
+                pos,
+            },
+        );
+        if !sent_ext {
+            self.status_message = Some(format!("No language server for {}", lang.name()));
+        }
+    }
+
+    pub(super) fn maybe_trigger_signature_help(
+        &mut self,
+        ch: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(ch, "(" | ",") {
+            // Defer to after document sync in the next render so providers see
+            // the inserted trigger character instead of the previous snapshot.
+            self.signature_help_pending = true;
+            self.signature_help_pending_trigger = Some((2, ch.chars().next()));
+            cx.notify();
+        }
+    }
+
+    pub(super) fn flush_pending_signature_help(&mut self, cx: &mut Context<Self>) {
+        if self.signature_help_pending {
+            self.signature_help_pending = false;
+            let (kind, ch) = self
+                .signature_help_pending_trigger
+                .take()
+                .unwrap_or((1, None));
+            self.lsp_trigger_signature_help(kind, ch, cx);
+        }
+    }
+
+    /// Keys while the signature help popup is open. Returns true when consumed.
+    pub(super) fn signature_help_key(&mut self, e: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        let key = e.keystroke.key.as_str();
+        let shift = e.keystroke.modifiers.shift;
+        match key {
+            "Escape" => {
+                self.signature_help = None;
+                self.signature_help_pending = false;
+                cx.notify();
+                true
+            }
+            "Up" | "Down" => {
+                let Some(state) = self.signature_help.as_mut() else {
+                    return false;
+                };
+                let count = state.help.signatures.len();
+                if count <= 1 {
+                    return false;
+                }
+                let up = key == "Up";
+                if up {
+                    state.selected_signature = if state.selected_signature == 0 {
+                        count - 1
+                    } else {
+                        state.selected_signature - 1
+                    };
+                } else {
+                    state.selected_signature = (state.selected_signature + 1) % count;
+                }
+                let sig = &state.help.signatures[state.selected_signature];
+                state.active_parameter = sig
+                    .active_parameter
+                    .unwrap_or(state.help.active_parameter);
+                state.data.active_signature = state.selected_signature;
+                state.data.active_parameter = state.active_parameter;
+                state.help.active_signature = state.selected_signature;
+                state.help.active_parameter = state.active_parameter;
+                cx.notify();
+                true
+            }
+            "Tab" | "ISO_Left_Tab" | "BackTab" => {
+                let Some(state) = self.signature_help.as_mut() else {
+                    return false;
+                };
+                let Some(sig) = state.help.signatures.get(
+                    state
+                        .selected_signature
+                        .min(state.help.signatures.len().saturating_sub(1)),
+                ) else {
+                    return false;
+                };
+                let count = sig.parameters.len();
+                if count == 0 {
+                    return false;
+                }
+                if shift || key != "Tab" {
+                    state.active_parameter = if state.active_parameter == 0 {
+                        count - 1
+                    } else {
+                        state.active_parameter - 1
+                    };
+                } else {
+                    state.active_parameter = (state.active_parameter + 1) % count;
+                }
+                state.data.active_parameter = state.active_parameter;
+                state.help.active_parameter = state.active_parameter;
+                cx.notify();
+                true
+            }
+            _ => false,
+        }
     }
 
     pub(super) fn lsp_request_formatting_for(&mut self, idx: usize, path: PathBuf, save_after: bool) {
-        let Some(open) = self.docs.get(idx) else {
-            return;
-        };
-        let Some(client) = self.lsp_clients.get(&open.doc.language).cloned() else {
-            if save_after {
-                self.formatting_before_save = true;
-                self.save_doc(idx);
-                self.formatting_before_save = false;
+        let sent_lsp = if let Some(open) = self.docs.get(idx) {
+            if let Some(client) = self.lsp_clients.get(&open.doc.language).cloned() {
+                client.request(
+                    "textDocument/formatting",
+                    json!({
+                        "textDocument": { "uri": uri_from_path(&path) },
+                        "options": { "tabSize": 4, "insertSpaces": true },
+                    }),
+                    LspRequestTag::Formatting {
+                        path: path.clone(),
+                        save_after,
+                    },
+                );
+                true
+            } else {
+                false
             }
-            return;
+        } else {
+            false
         };
-        client.request(
-            "textDocument/formatting",
-            json!({
-                "textDocument": { "uri": uri_from_path(&path) },
-                "options": { "tabSize": 4, "insertSpaces": true },
-            }),
-            LspRequestTag::Formatting { path, save_after },
+        let sent_ext = self.request_ext_language(
+            "formatting",
+            &path,
+            None,
+            ExtLanguagePending::Formatting {
+                path: path.clone(),
+                save_after,
+            },
         );
+        if !sent_lsp && !sent_ext && save_after {
+            self.formatting_before_save = true;
+            self.save_doc(idx);
+            self.formatting_before_save = false;
+        }
     }
 
     pub(super) fn lsp_request_symbols(&mut self, cx: &mut Context<Self>) {
@@ -438,15 +1112,63 @@ impl Workbench {
         let Some((_, path, lang, _)) = self.active_doc_lsp_target() else {
             return;
         };
-        let Some(client) = self.lsp_clients.get(&lang).cloned() else {
-            self.status_message = Some(format!("No language server for {}", lang.name()));
-            return;
+        let sent_lsp = if let Some(client) = self.lsp_clients.get(&lang).cloned() {
+            client.request(
+                "textDocument/documentSymbol",
+                json!({ "textDocument": { "uri": uri_from_path(&path) } }),
+                LspRequestTag::DocumentSymbol { path: path.clone() },
+            );
+            true
+        } else {
+            false
         };
-        client.request(
-            "textDocument/documentSymbol",
-            json!({ "textDocument": { "uri": uri_from_path(&path) } }),
-            LspRequestTag::DocumentSymbol { path },
+        let sent_ext = self.request_ext_language(
+            "documentSymbol",
+            &path,
+            None,
+            ExtLanguagePending::DocumentSymbol { path: path.clone() },
         );
+        if !sent_lsp && !sent_ext {
+            self.status_message = Some(format!("No language server for {}", lang.name()));
+        }
+    }
+
+    pub(super) fn lsp_request_workspace_symbols(&mut self, cx: &mut Context<Self>) {
+        self.ensure_lsp_services(cx);
+        let lang = self
+            .active_doc()
+            .map(|o| o.doc.language)
+            .unwrap_or(Language::Plain);
+        let query = String::new();
+        let tag = LspRequestTag::WorkspaceSymbol {
+            query: query.clone(),
+        };
+        let mut sent = false;
+        let clients: Vec<LspClient> = self.lsp_clients.values().cloned().collect();
+        for client in clients {
+            client.request(
+                "workspace/symbol",
+                json!({ "query": query }),
+                tag.clone(),
+            );
+            sent = true;
+        }
+        if self.send_ext_language_request(
+            "workspaceSymbol",
+            Path::new(""),
+            lang.lsp_id().unwrap_or("plaintext"),
+            0,
+            0,
+            None,
+            json!({ "query": query }),
+            tag,
+        ) {
+            sent = true;
+        }
+        if !sent {
+            self.status_message =
+                Some("No language server available for workspace symbols".into());
+        }
     }
 
     pub(super) fn lsp_format_document(&mut self, cx: &mut Context<Self>) {
@@ -454,22 +1176,223 @@ impl Workbench {
         let Some((idx, path, lang, _)) = self.active_doc_lsp_target() else {
             return;
         };
-        let Some(client) = self.lsp_clients.get(&lang).cloned() else {
-            self.status_message = Some(format!("No language server for {}", lang.name()));
-            return;
+        let sent_lsp = if let Some(client) = self.lsp_clients.get(&lang).cloned() {
+            client.request(
+                "textDocument/formatting",
+                json!({
+                    "textDocument": { "uri": uri_from_path(&path) },
+                    "options": { "tabSize": 4, "insertSpaces": true },
+                }),
+                LspRequestTag::Formatting {
+                    path: path.clone(),
+                    save_after: false,
+                },
+            );
+            true
+        } else {
+            false
         };
-        client.request(
-            "textDocument/formatting",
-            json!({
-                "textDocument": { "uri": uri_from_path(&path) },
-                "options": { "tabSize": 4, "insertSpaces": true },
-            }),
-            LspRequestTag::Formatting {
-                path,
+        let sent_ext = self.request_ext_language(
+            "formatting",
+            &path,
+            None,
+            ExtLanguagePending::Formatting {
+                path: path.clone(),
                 save_after: false,
             },
         );
         let _ = idx;
+        if !sent_lsp && !sent_ext {
+            self.status_message = Some(format!("No language server for {}", lang.name()));
+        }
+    }
+
+    pub(super) fn lsp_format_selection(&mut self, cx: &mut Context<Self>) {
+        self.ensure_lsp_services(cx);
+        let Some((idx, path, lang, _)) = self.active_doc_lsp_target() else {
+            return;
+        };
+        let Some((start, end)) = self.docs[idx].doc.selected_range() else {
+            self.status_message = Some("No selection to format".into());
+            return;
+        };
+        let start_line = self.docs[idx].doc.line(start.line).into_owned();
+        let end_line = self.docs[idx].doc.line(end.line).into_owned();
+        let start_char = utf16_col(&start_line, start.col);
+        let end_char = utf16_col(&end_line, end.col);
+        let sent_lsp = if let Some(client) = self.lsp_clients.get(&lang).cloned() {
+            client.request(
+                "textDocument/rangeFormatting",
+                json!({
+                    "textDocument": { "uri": uri_from_path(&path) },
+                    "range": {
+                        "start": { "line": start.line, "character": start_char },
+                        "end": { "line": end.line, "character": end_char },
+                    },
+                    "options": { "tabSize": 4, "insertSpaces": true },
+                }),
+                LspRequestTag::RangeFormatting { path: path.clone() },
+            );
+            true
+        } else {
+            false
+        };
+        let sent_ext = self.request_ext_language_in_range(
+            "rangeFormatting",
+            &path,
+            None,
+            Some((start, end)),
+            ExtLanguagePending::FormattingRange { path: path.clone() },
+        );
+        if !sent_lsp && !sent_ext {
+            self.status_message = Some(format!("No language server for {}", lang.name()));
+        }
+    }
+
+    fn apply_selection_range(&mut self, idx: usize, range: LspRange) {
+        {
+            let open = &mut self.docs[idx];
+            let (start, end) = selection_range_positions(&open.doc, range);
+            open.doc.set_selection(start, end);
+        }
+        self.ensure_cursor_visible();
+    }
+
+    pub(super) fn expand_selection_range(&mut self, cx: &mut Context<Self>) {
+        self.step_selection_range(SelectionDirection::Expand, cx);
+    }
+
+    pub(super) fn shrink_selection_range(&mut self, cx: &mut Context<Self>) {
+        self.step_selection_range(SelectionDirection::Shrink, cx);
+    }
+
+    fn step_selection_range(&mut self, direction: SelectionDirection, cx: &mut Context<Self>) {
+        self.ensure_lsp_services(cx);
+        let Some(idx) = self.active else { return };
+        let Some(path) = self.docs[idx].doc.path.clone() else {
+            self.status_message = Some("No language server for untitled document".into());
+            cx.notify();
+            return;
+        };
+        let version = self.docs[idx].doc.version;
+        let key = Self::diag_key(&path);
+        let selection = self.docs[idx].doc.selection;
+        let base = selection.normalized();
+        if let Some(state) = self.selection_chain.clone() {
+            let valid = state.path_key == key && state.version == version;
+            if valid {
+                if let Some(active_range) = state.chain.get(state.index).copied() {
+                    let active = selection_range_positions(&self.docs[idx].doc, active_range);
+                    if active == base {
+                        match direction {
+                            SelectionDirection::Expand => {
+                                let next = state
+                                    .chain
+                                    .iter()
+                                    .enumerate()
+                                    .skip(state.index + 1)
+                                    .find(|(_, range)| {
+                                        let r = selection_range_positions(
+                                            &self.docs[idx].doc,
+                                            **range,
+                                        );
+                                        range_strictly_contains(r, active)
+                                    })
+                                    .map(|(i, _)| i);
+                                if let Some(index) = next {
+                                    let range = state.chain[index];
+                                    self.apply_selection_range(idx, range);
+                                    if let Some(chain_state) = self.selection_chain.as_mut() {
+                                        chain_state.index = index;
+                                    }
+                                    self.status_message = Some("Expanded selection".into());
+                                } else {
+                                    self.status_message = Some("No larger selection".into());
+                                }
+                                cx.notify();
+                                return;
+                            }
+                            SelectionDirection::Shrink => {
+                                let prev = (0..state.index).rev().find(|&i| {
+                                    let r = selection_range_positions(
+                                        &self.docs[idx].doc,
+                                        state.chain[i],
+                                    );
+                                    range_strictly_contains(active, r)
+                                });
+                                if let Some(index) = prev {
+                                    let range = state.chain[index];
+                                    self.apply_selection_range(idx, range);
+                                    if let Some(chain_state) = self.selection_chain.as_mut() {
+                                        chain_state.index = index;
+                                    }
+                                    self.status_message = Some("Shrank selection".into());
+                                } else {
+                                    let cursor = self.docs[idx].doc.clamp_pos(state.cursor);
+                                    self.docs[idx].doc.set_cursor(cursor, false);
+                                    self.selection_chain = None;
+                                    self.ensure_cursor_visible();
+                                    self.status_message = Some("Shrank selection".into());
+                                }
+                                cx.notify();
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // No usable chain: ask the provider at the current cursor.
+        let cursor = self.docs[idx].doc.cursor();
+        let line_text = self.docs[idx].doc.line(cursor.line).into_owned();
+        let character = utf16_col(&line_text, cursor.col);
+        let lsp_pos = LspPosition {
+            line: cursor.line as u32,
+            character,
+        };
+        let tag = LspRequestTag::SelectionRange {
+            path: path.clone(),
+            pos: lsp_pos,
+            version,
+        };
+        self.selection_chain = None;
+        self.selection_pending = Some(SelectionPendingState {
+            path_key: key,
+            version,
+            pos: lsp_pos,
+            direction,
+            base,
+            cursor,
+        });
+        let lang = self.docs[idx].doc.language;
+        if let Some(client) = self.lsp_clients.get(&lang).cloned() {
+            client.request(
+                "textDocument/selectionRange",
+                json!({
+                    "textDocument": { "uri": uri_from_path(&path) },
+                    "positions": [{ "line": lsp_pos.line, "character": lsp_pos.character }],
+                }),
+                tag,
+            );
+            return;
+        }
+        let context = json!({
+            "positions": [{ "line": lsp_pos.line, "character": lsp_pos.character }],
+        });
+        if !self.send_ext_language_request(
+            "selectionRange",
+            &path,
+            lang.lsp_id().unwrap_or("plaintext"),
+            lsp_pos.line,
+            lsp_pos.character,
+            None,
+            context,
+            tag,
+        ) {
+            self.selection_pending = None;
+            self.status_message = Some(format!("No language server for {}", lang.name()));
+            cx.notify();
+        }
     }
 
     fn active_path_matches(&self, path: &Path) -> bool {
@@ -512,7 +1435,7 @@ impl Workbench {
         let Some((path, lang, pos)) = self.active_lsp_target() else {
             return;
         };
-        if !self.lsp_clients.contains_key(&lang) {
+        if !self.lsp_clients.contains_key(&lang) && !self.exthost_ready {
             self.status_message = Some(format!("No language server for {}", lang.name()));
             return;
         }
@@ -533,23 +1456,38 @@ impl Workbench {
             self.status_message = Some("Rename cancelled".into());
             return;
         }
-        let Some(client) = self.lsp_clients.get(&lang).cloned() else {
-            self.status_message = Some(format!("No language server for {}", lang.name()));
+        if let Some(client) = self.lsp_clients.get(&lang).cloned() {
+            client.request(
+                "textDocument/rename",
+                json!({
+                    "textDocument": { "uri": uri_from_path(&path) },
+                    "position": { "line": pos.line, "character": pos.character },
+                    "newName": new_name,
+                }),
+                LspRequestTag::Rename {
+                    path,
+                    pos,
+                    new_name: new_name.to_string(),
+                },
+            );
             return;
-        };
-        client.request(
-            "textDocument/rename",
-            json!({
-                "textDocument": { "uri": uri_from_path(&path) },
-                "position": { "line": pos.line, "character": pos.character },
-                "newName": new_name,
-            }),
+        }
+        if !self.send_ext_language_request(
+            "rename",
+            &path,
+            lang.lsp_id().unwrap_or("plaintext"),
+            pos.line,
+            pos.character,
+            None,
+            json!({ "newName": new_name }),
             LspRequestTag::Rename {
-                path,
+                path: path.clone(),
                 pos,
                 new_name: new_name.to_string(),
             },
-        );
+        ) {
+            self.status_message = Some(format!("No language server for {}", lang.name()));
+        }
     }
 
     pub(super) fn lsp_find_references(&mut self, cx: &mut Context<Self>) {
@@ -560,26 +1498,39 @@ impl Workbench {
         let Some((path, lang, pos)) = self.active_lsp_target() else {
             return;
         };
-        let Some(client) = self.lsp_clients.get(&lang).cloned() else {
-            self.status_message = Some(format!("No language server for {}", lang.name()));
-            return;
-        };
         let Some(open) = self.active_doc() else {
             return;
         };
         let lsp_pos = Self::resolved_lsp_position(open, pos);
-        client.request(
-            "textDocument/references",
-            json!({
-                "textDocument": { "uri": uri_from_path(&path) },
-                "position": { "line": lsp_pos.line, "character": lsp_pos.character },
-                "context": { "includeDeclaration": true },
-            }),
-            LspRequestTag::References {
-                path,
-                pos: lsp_pos,
+        let sent_lsp = if let Some(client) = self.lsp_clients.get(&lang).cloned() {
+            client.request(
+                "textDocument/references",
+                json!({
+                    "textDocument": { "uri": uri_from_path(&path) },
+                    "position": { "line": lsp_pos.line, "character": lsp_pos.character },
+                    "context": { "includeDeclaration": true },
+                }),
+                LspRequestTag::References {
+                    path: path.clone(),
+                    pos: lsp_pos,
+                },
+            );
+            true
+        } else {
+            false
+        };
+        let sent_ext = self.request_ext_language(
+            "references",
+            &path,
+            Some(pos),
+            ExtLanguagePending::References {
+                path: path.clone(),
+                pos,
             },
         );
+        if !sent_lsp && !sent_ext {
+            self.status_message = Some(format!("No language server for {}", lang.name()));
+        }
     }
 
     pub(super) fn lsp_code_actions(&mut self, cx: &mut Context<Self>) {
@@ -588,10 +1539,6 @@ impl Workbench {
             return;
         }
         let Some((path, lang, cursor)) = self.active_lsp_target() else {
-            return;
-        };
-        let Some(client) = self.lsp_clients.get(&lang).cloned() else {
-            self.status_message = Some(format!("No language server for {}", lang.name()));
             return;
         };
         let Some(open) = self.active_doc() else {
@@ -608,21 +1555,42 @@ impl Workbench {
             })
             .map(|d| d.to_lsp_json())
             .collect();
-        client.request(
-            "textDocument/codeAction",
-            json!({
-                "textDocument": { "uri": uri_from_path(&path) },
-                "range": {
-                    "start": { "line": start_lsp.line, "character": start_lsp.character },
-                    "end": { "line": end_lsp.line, "character": end_lsp.character },
+        if let Some(client) = self.lsp_clients.get(&lang).cloned() {
+            client.request(
+                "textDocument/codeAction",
+                json!({
+                    "textDocument": { "uri": uri_from_path(&path) },
+                    "range": {
+                        "start": { "line": start_lsp.line, "character": start_lsp.character },
+                        "end": { "line": end_lsp.line, "character": end_lsp.character },
+                    },
+                    "context": { "diagnostics": diagnostics },
+                }),
+                LspRequestTag::CodeAction {
+                    path,
+                    pos: start_lsp,
                 },
-                "context": { "diagnostics": diagnostics },
+            );
+            return;
+        }
+        if !self.send_ext_language_request(
+            "codeAction",
+            &path,
+            lang.lsp_id().unwrap_or("plaintext"),
+            start_lsp.line,
+            start_lsp.character,
+            Some((end_lsp.line, end_lsp.character)),
+            json!({
+                "diagnostics": diagnostics,
+                "triggerKind": 1,
             }),
             LspRequestTag::CodeAction {
-                path,
+                path: path.clone(),
                 pos: start_lsp,
             },
-        );
+        ) {
+            self.status_message = Some(format!("No language server for {}", lang.name()));
+        }
     }
 
     pub(super) fn send_lsp_command(
@@ -664,7 +1632,18 @@ impl Workbench {
         let mut command_name = None;
         if let Some((command, arguments)) = action.command.clone() {
             command_name = Some(command.clone());
-            command_sent = self.send_lsp_command(command, arguments);
+            let is_extension_command = self
+                .ext_commands
+                .iter()
+                .any(|contrib| contrib.command == command);
+            let language = self.active_doc().map(|open| open.doc.language);
+            let has_lsp_client = language.is_some_and(|lang| self.lsp_clients.contains_key(&lang));
+            if is_extension_command || (!has_lsp_client && self.exthost_ready) {
+                self.run_extension_command_with_args(&command, arguments, cx);
+                command_sent = true;
+            } else {
+                command_sent = self.send_lsp_command(command, arguments);
+            }
         }
         if let Some(status) = edit_status {
             self.status_message = Some(status);
@@ -735,7 +1714,300 @@ impl Workbench {
         stats
     }
 
-    fn on_lsp_response(&mut self, tag: LspRequestTag, result: Result<serde_json::Value, String>) {
+    fn show_completion_items(&mut self, items: Vec<CompletionItem>, path: PathBuf, pos: Position) {
+        let key = Self::diag_key(&path);
+        let matches_active = self
+            .active_doc()
+            .and_then(|o| o.doc.path.as_ref())
+            .is_some_and(|p| Self::diag_key(p) == key);
+        if !matches_active {
+            return;
+        }
+        if items.is_empty() {
+            if self.completion.is_none() {
+                self.status_message = Some("No suggestions".into());
+            }
+            return;
+        }
+        let Some(idx) = self.active else { return };
+        let line_text = self.docs[idx].doc.line(pos.line).into_owned();
+        let mut col = pos.col.min(line_text.chars().count());
+        while col > 0 && is_word_char(line_text.chars().nth(col - 1).unwrap_or(' ')) {
+            col -= 1;
+        }
+        let mut merged = items;
+        if let Some(existing) = self.completion.take() {
+            if Self::diag_key(&existing.path) == key && existing.pos == pos {
+                let mut all = existing.items;
+                all.extend(merged);
+                merged = all;
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        merged.retain(|item| seen.insert((item.label.clone(), item.insert_text.clone())));
+        let filtered: Vec<usize> = (0..merged.len()).collect();
+        self.completion = Some(CompletionState {
+            items: merged,
+            filtered,
+            selected: 0,
+            query: String::new(),
+            prefix_start: Position::new(pos.line, col),
+            pos,
+            path,
+        });
+    }
+
+    fn show_hover_text(&mut self, path: PathBuf, pos: Position, text: String) {
+        self.hover = Some(HoverState { text, pos, path });
+    }
+
+    fn apply_definition_locations(&mut self, locations: Vec<LspLocation>) {
+        let Some(loc) = locations.first() else {
+            self.status_message = Some("No definition found".into());
+            return;
+        };
+        let target = loc.path.clone();
+        let line = loc.range.start.line as usize;
+        let utf16 = loc.range.start.character;
+        self.load_file(&target);
+        if let Some(idx) = self.active {
+            let line_count = self.docs[idx].doc.line_count();
+            let line = line.min(line_count.saturating_sub(1));
+            let line_text = self.docs[idx].doc.line(line).into_owned();
+            let col = char_col_from_utf16(&line_text, utf16);
+            self.docs[idx].doc.set_cursor(Position::new(line, col), false);
+            self.docs[idx].scroll_y =
+                (line as f32 * LINE_H - self.geom.vp_h * 0.35).max(0.0);
+            self.clamp_scroll();
+            self.ensure_cursor_visible();
+            self.status_message = Some(format!(
+                "Definition: {}:{}",
+                self.docs[idx].doc.name(),
+                line + 1
+            ));
+        }
+    }
+
+    fn show_reference_locations(&mut self, path: &Path, locations: Vec<LspLocation>) {
+        if !self.active_path_matches(path) {
+            return;
+        }
+        if locations.is_empty() {
+            self.references.clear();
+            self.status_message = Some("No references found".into());
+            return;
+        }
+        self.references = locations;
+        self.open_palette(super::PaletteMode::References);
+    }
+
+    fn finish_formatting(
+        &mut self,
+        path: &Path,
+        edits: Vec<TextEdit>,
+        save_after: bool,
+    ) {
+        if !edits.is_empty() {
+            self.apply_formatting_edits(path, &edits, "Formatted document");
+        }
+        if save_after {
+            let idx = self.docs.iter().position(|o| {
+                o.doc
+                    .path
+                    .as_ref()
+                    .is_some_and(|p| Self::diag_key(p) == Self::diag_key(path))
+            });
+            if let Some(idx) = idx {
+                self.formatting_before_save = true;
+                self.save_doc(idx);
+                self.formatting_before_save = false;
+            }
+        }
+    }
+
+    pub(super) fn on_ext_language_response(
+        &mut self,
+        pending: super::ExtLanguagePending,
+        result: serde_json::Value,
+    ) {
+        use super::ExtLanguagePending;
+        match pending {
+            ExtLanguagePending::Completion { path, pos } => {
+                if result.is_null() {
+                    if self.completion.is_none() {
+                        self.status_message = Some("No suggestions".into());
+                    }
+                    return;
+                }
+                let items = parse_completion(&result);
+                self.show_completion_items(items, path, pos);
+            }
+            ExtLanguagePending::Hover { path, pos } => {
+                let text = parse_hover(&result).or_else(|| {
+                    result
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_string)
+                });
+                match text {
+                    Some(text) => self.show_hover_text(path, pos, text),
+                    None => {
+                        if self.hover.is_none() {
+                            self.status_message = Some("No hover information".into());
+                        }
+                    }
+                }
+            }
+            ExtLanguagePending::Definition { path: _, pos: _ } => {
+                let locations = parse_locations(&result);
+                self.apply_definition_locations(locations);
+            }
+            ExtLanguagePending::References { path, pos: _ } => {
+                let locations = parse_locations(&result);
+                self.show_reference_locations(&path, locations);
+            }
+            ExtLanguagePending::DocumentSymbol { path } => {
+                let uri = uri_from_path(&path);
+                let symbols = parse_symbols(&result, Some(&uri));
+                if symbols.is_empty() {
+                    self.status_message = Some("No symbols found".into());
+                    return;
+                }
+                self.symbols = symbols;
+                self.open_palette(super::PaletteMode::Symbols);
+            }
+            ExtLanguagePending::Formatting { path, save_after } => {
+                let edits = parse_text_edits(&result);
+                self.finish_formatting(&path, edits, save_after);
+            }
+            ExtLanguagePending::FormattingRange { path } => {
+                let edits = parse_text_edits(&result);
+                if !edits.is_empty() {
+                    self.apply_formatting_edits(&path, &edits, "Formatted selection");
+                }
+            }
+            ExtLanguagePending::FoldingRanges { path, version } => {
+                if result.is_null() {
+                    return;
+                }
+                let key = Self::diag_key(&path);
+                let Some(idx) = self.docs.iter().position(|o| {
+                    o.doc
+                        .path
+                        .as_ref()
+                        .is_some_and(|p| Self::diag_key(p) == key)
+                }) else {
+                    return;
+                };
+                if self.docs[idx].doc.version != version {
+                    return;
+                }
+                let line_count = self.docs[idx].doc.line_count();
+                let ranges = parse_folding_ranges(&result, line_count);
+                self.docs[idx].extension_folds = Some((version, ranges));
+                self.docs[idx].fold_ranges_version = None;
+                self.docs[idx].wrap_key = None;
+                if self.active == Some(idx) {
+                    self.refresh_active_wrap();
+                }
+            }
+            ExtLanguagePending::SemanticTokens { path, version } => {
+                if result.is_null() {
+                    return;
+                }
+                let key = Self::diag_key(&path);
+                let Some(idx) = self.docs.iter().position(|o| {
+                    o.doc
+                        .path
+                        .as_ref()
+                        .is_some_and(|p| Self::diag_key(p) == key)
+                }) else {
+                    return;
+                };
+                if self.docs[idx].doc.version != version {
+                    return;
+                }
+                let tokens = parse_semantic_tokens(&result, &self.docs[idx].doc);
+                self.docs[idx].semantic_tokens = Some((version, tokens));
+            }
+            ExtLanguagePending::SignatureHelp { path, pos } => {
+                if result.is_null() {
+                    if self.signature_help.as_ref().is_some_and(|s| {
+                        Self::diag_key(&s.path) == Self::diag_key(&path) && s.pos == pos
+                    }) {
+                        self.signature_help = None;
+                    }
+                    return;
+                }
+                let Some(data) = parse_signature_help(&result) else {
+                    if self.signature_help.as_ref().is_some_and(|s| {
+                        Self::diag_key(&s.path) == Self::diag_key(&path) && s.pos == pos
+                    }) {
+                        self.signature_help = None;
+                    }
+                    return;
+                };
+                if !self.active_path_matches(&path) {
+                    return;
+                }
+                self.signature_help = Some(signature_help_state(data, pos, path));
+            }
+            ExtLanguagePending::InlayHints { path, version } => {
+                if result.is_null() {
+                    return;
+                }
+                let key = Self::diag_key(&path);
+                let Some(idx) = self.docs.iter().position(|o| {
+                    o.doc
+                        .path
+                        .as_ref()
+                        .is_some_and(|p| Self::diag_key(p) == key)
+                }) else {
+                    return;
+                };
+                if self.docs[idx].doc.version != version {
+                    return;
+                }
+                let hints = parse_inlay_hints(&result, &self.docs[idx].doc);
+                self.docs[idx].inlay_hints = Some((version, hints));
+            }
+            ExtLanguagePending::CodeLenses { path, version } => {
+                if result.is_null() {
+                    return;
+                }
+                let key = Self::diag_key(&path);
+                let Some(idx) = self.docs.iter().position(|o| {
+                    o.doc
+                        .path
+                        .as_ref()
+                        .is_some_and(|p| Self::diag_key(p) == key)
+                }) else {
+                    return;
+                };
+                if self.docs[idx].doc.version != version {
+                    return;
+                }
+                let lenses = parse_code_lenses(&result, &self.docs[idx].doc);
+                self.docs[idx].code_lenses = Some((version, lenses));
+            }
+        }
+    }
+
+    pub(super) fn execute_code_lens_command(
+        &mut self,
+        command: &str,
+        arguments: Vec<serde_json::Value>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if crate::model::commands::find(command).is_some() {
+            self.execute_command(command, window, cx);
+        } else {
+            self.run_extension_command_with_args(command, arguments, cx);
+        }
+    }
+
+    pub(super) fn on_lsp_response(&mut self, tag: LspRequestTag, result: Result<serde_json::Value, String>) {
         match tag {
             LspRequestTag::Completion { path, pos } => {
                 let Ok(value) = result else {
@@ -751,8 +2023,33 @@ impl Workbench {
                 if !matches_active {
                     return;
                 }
+                let same_popup = self.completion.as_ref().is_some_and(|existing| {
+                    Self::diag_key(&existing.path) == key && existing.pos == pos
+                });
                 if items.is_empty() {
-                    self.status_message = Some("No suggestions".into());
+                    if !same_popup {
+                        self.status_message = Some("No suggestions".into());
+                    }
+                    return;
+                }
+                if same_popup {
+                    if let Some(existing) = self.completion.as_mut() {
+                        for item in items {
+                            let duplicate = existing.items.iter().any(|have| {
+                                have.label == item.label
+                                    && have.detail == item.detail
+                                    && have.insert_text == item.insert_text
+                            });
+                            if !duplicate {
+                                existing.items.push(item);
+                            }
+                        }
+                        if existing.query.is_empty() {
+                            existing.filtered = (0..existing.items.len()).collect();
+                        } else {
+                            Self::refilter_completion(existing);
+                        }
+                    }
                     return;
                 }
                 let Some(idx) = self.active else { return };
@@ -780,6 +2077,27 @@ impl Workbench {
                 match parse_hover(&value) {
                     Some(text) => self.hover = Some(HoverState { text, pos, path }),
                     None => self.status_message = Some("No hover information".into()),
+                }
+            }
+            LspRequestTag::SignatureHelp { path, pos } => {
+                let Ok(value) = result else {
+                    self.status_message = Some("Signature help request failed".into());
+                    if self.signature_help.as_ref().is_some_and(|s| {
+                        Self::diag_key(&s.path) == Self::diag_key(&path) && s.pos == pos
+                    }) {
+                        self.signature_help = None;
+                    }
+                    return;
+                };
+                if !self.active_path_matches(&path) {
+                    return;
+                }
+                if let Some(help) = parse_signature_help(&value) {
+                    self.signature_help = Some(signature_help_state(help, pos, path));
+                } else if self.signature_help.as_ref().is_some_and(|s| {
+                    Self::diag_key(&s.path) == Self::diag_key(&path) && s.pos == pos
+                }) {
+                    self.signature_help = None;
                 }
             }
             LspRequestTag::Definition { path: _, pos: _ } => {
@@ -823,7 +2141,7 @@ impl Workbench {
                 };
                 if let Ok(_) = result {
                     if !edits.is_empty() {
-                        self.apply_formatting_edits(&path, &edits);
+                        self.apply_formatting_edits(&path, &edits, "Formatted document");
                     }
                 }
                 if save_after {
@@ -838,6 +2156,18 @@ impl Workbench {
                         self.save_doc(idx);
                         self.formatting_before_save = false;
                     }
+                }
+            }
+            LspRequestTag::RangeFormatting { path } => {
+                let edits = match &result {
+                    Ok(value) => parse_text_edits(value),
+                    Err(e) => {
+                        self.status_message = Some(format!("Formatting failed: {e}"));
+                        Vec::new()
+                    }
+                };
+                if result.is_ok() && !edits.is_empty() {
+                    self.apply_formatting_edits(&path, &edits, "Formatted selection");
                 }
             }
             LspRequestTag::DocumentSymbol { path } => {
@@ -915,6 +2245,241 @@ impl Workbench {
                 self.code_actions = actions;
                 self.open_palette(super::PaletteMode::CodeActions);
             }
+            LspRequestTag::DocumentHighlight { path, version, pos } => {
+                let Ok(value) = result else {
+                    return;
+                };
+                let key = Self::diag_key(&path);
+                let Some(idx) = self
+                    .docs
+                    .iter()
+                    .position(|o| o.doc.path.as_ref().is_some_and(|p| Self::diag_key(p) == key))
+                else {
+                    return;
+                };
+                if self.docs[idx].doc.version != version {
+                    return;
+                }
+                if self.active == Some(idx) && self.docs[idx].doc.cursor() != pos {
+                    return;
+                }
+                self.docs[idx].doc_highlights = parse_document_highlights(&value);
+            }
+            LspRequestTag::DocumentLink { path, version } => {
+                let Ok(value) = result else {
+                    return;
+                };
+                let key = Self::diag_key(&path);
+                let Some(idx) = self
+                    .docs
+                    .iter()
+                    .position(|o| o.doc.path.as_ref().is_some_and(|p| Self::diag_key(p) == key))
+                else {
+                    return;
+                };
+                if self.docs[idx].doc.version != version {
+                    return;
+                }
+                self.docs[idx].doc_links = parse_document_links(&value);
+            }
+            LspRequestTag::OnTypeFormatting {
+                path,
+                pos: _,
+                version,
+            } => {
+                let Ok(value) = result else {
+                    return;
+                };
+                let Some(idx) = self.active else { return };
+                let key = Self::diag_key(&path);
+                if self.docs[idx]
+                    .doc
+                    .path
+                    .as_deref()
+                    .map(Self::diag_key)
+                    .as_deref()
+                    != Some(key.as_path())
+                {
+                    return;
+                }
+                if self.docs[idx].doc.version != version {
+                    return;
+                }
+                let edits = parse_text_edits(&value);
+                if edits.is_empty() {
+                    return;
+                }
+                apply_edits_to_doc(&mut self.docs[idx].doc, &edits);
+                self.docs[idx].max_line_cols =
+                    super::compute_max_line_cols(&self.docs[idx].doc);
+                let clamped = self.docs[idx].doc.clamp_pos(self.docs[idx].doc.cursor());
+                self.docs[idx].doc.set_cursor(clamped, false);
+                self.ensure_cursor_visible();
+            }
+            LspRequestTag::SelectionRange {
+                path,
+                pos,
+                version,
+            } => {
+                let key = Self::diag_key(&path);
+                let Ok(value) = result else {
+                    if self.selection_pending.as_ref().is_some_and(|pending| {
+                        pending.path_key == key
+                            && pending.version == version
+                            && pending.pos == pos
+                    }) {
+                        self.selection_pending = None;
+                        self.status_message = Some("Selection range request failed".into());
+                    }
+                    return;
+                };
+                let Some(pending) = self.selection_pending.as_ref() else {
+                    return;
+                };
+                if pending.path_key != key || pending.version != version || pending.pos != pos {
+                    return;
+                }
+                let pending = self.selection_pending.take().unwrap();
+                if !self.active_path_matches(&path) {
+                    return;
+                }
+                let Some(idx) = self
+                    .docs
+                    .iter()
+                    .position(|o| o.doc.path.as_ref().is_some_and(|p| Self::diag_key(p) == key))
+                else {
+                    return;
+                };
+                if self.docs[idx].doc.version != version {
+                    return;
+                }
+                let mut chains = parse_selection_ranges(&value);
+                let Some(mut chain) = chains.drain(..).next() else {
+                    self.status_message = Some("No selection range available".into());
+                    return;
+                };
+                sort_selection_chain(&mut chain);
+                if chain.is_empty() {
+                    self.status_message = Some("No selection range available".into());
+                    return;
+                }
+                let base = pending.base;
+                match pending.direction {
+                    SelectionDirection::Expand => {
+                        let candidate = chain.iter().position(|range| {
+                            let r = selection_range_positions(&self.docs[idx].doc, *range);
+                            range_strictly_contains(r, base)
+                        });
+                        if let Some(index) = candidate {
+                            self.apply_selection_range(idx, chain[index]);
+                            self.selection_chain = Some(SelectionChainState {
+                                path_key: key,
+                                version,
+                                chain,
+                                index,
+                                cursor: pending.cursor,
+                            });
+                            self.status_message = Some("Expanded selection".into());
+                        } else {
+                            self.status_message = Some("No larger selection".into());
+                        }
+                    }
+                    SelectionDirection::Shrink => {
+                        let mut candidate = None;
+                        for (index, range) in chain.iter().enumerate() {
+                            let r = selection_range_positions(&self.docs[idx].doc, *range);
+                            if r != base && range_strictly_contains(base, r) {
+                                candidate = Some(index);
+                            }
+                        }
+                        if let Some(index) = candidate {
+                            self.apply_selection_range(idx, chain[index]);
+                            self.selection_chain = Some(SelectionChainState {
+                                path_key: key,
+                                version,
+                                chain,
+                                index,
+                                cursor: pending.cursor,
+                            });
+                            self.status_message = Some("Shrank selection".into());
+                        } else if base.0 != base.1 {
+                            let cursor = self.docs[idx].doc.clamp_pos(pending.cursor);
+                            self.docs[idx].doc.set_cursor(cursor, false);
+                            self.selection_chain = None;
+                            self.ensure_cursor_visible();
+                            self.status_message = Some("Shrank selection".into());
+                        } else {
+                            self.status_message = Some("No smaller selection".into());
+                        }
+                    }
+                }
+            }
+            LspRequestTag::WorkspaceSymbol { query: _ } => {
+                let Ok(value) = result else {
+                    self.status_message = Some("Workspace symbols request failed".into());
+                    return;
+                };
+                let syms = parse_symbols(&value, None);
+                if syms.is_empty() {
+                    self.status_message = Some("No workspace symbols found".into());
+                    return;
+                }
+                self.symbols = syms;
+                self.open_palette(super::PaletteMode::Symbols);
+            }
+            LspRequestTag::DocumentColor { path, version } => {
+                let Ok(value) = result else {
+                    return;
+                };
+                let key = Self::diag_key(&path);
+                let Some(idx) = self
+                    .docs
+                    .iter()
+                    .position(|o| o.doc.path.as_ref().is_some_and(|p| Self::diag_key(p) == key))
+                else {
+                    return;
+                };
+                if self.docs[idx].doc.version != version {
+                    return;
+                }
+                self.docs[idx].color_infos = parse_color_informations(&value);
+            }
+            LspRequestTag::ColorPresentation {
+                path, version, ..
+            } => {
+                let Ok(value) = result else {
+                    self.status_message = Some("Color presentation failed".into());
+                    return;
+                };
+                let key = Self::diag_key(&path);
+                let Some(idx) = self
+                    .docs
+                    .iter()
+                    .position(|o| o.doc.path.as_ref().is_some_and(|p| Self::diag_key(p) == key))
+                else {
+                    return;
+                };
+                if self.docs[idx].doc.version != version {
+                    return;
+                }
+                let presentations = parse_color_presentations(&value);
+                let Some(first) = presentations.first() else {
+                    self.status_message = Some("No color presentations".into());
+                    return;
+                };
+                let mut edits: Vec<TextEdit> = Vec::new();
+                if let Some(edit) = &first.text_edit {
+                    edits.push(edit.clone());
+                }
+                edits.extend(first.additional_text_edits.iter().cloned());
+                if edits.is_empty() {
+                    self.status_message = Some(format!("Color presentation: {}", first.label));
+                    return;
+                }
+                apply_edits_to_doc(&mut self.docs[idx].doc, &edits);
+                self.ensure_cursor_visible();
+                self.status_message = Some(format!("Color applied: {}", first.label));
+            }
             LspRequestTag::ExecuteCommand { command } => match result {
                 Ok(_) => self.status_message = Some(format!("Command completed: {command}")),
                 Err(e) => self.status_message = Some(format!("Command failed: {e}")),
@@ -922,7 +2487,12 @@ impl Workbench {
         }
     }
 
-    fn apply_formatting_edits(&mut self, path: &Path, edits: &[crate::services::lsp::TextEdit]) {
+    fn apply_formatting_edits(
+        &mut self,
+        path: &Path,
+        edits: &[crate::services::lsp::TextEdit],
+        status: &str,
+    ) {
         let key = Self::diag_key(path);
         let Some(idx) = self
             .docs
@@ -933,7 +2503,7 @@ impl Workbench {
         };
         apply_edits_to_doc(&mut self.docs[idx].doc, edits);
         self.ensure_cursor_visible();
-        self.status_message = Some("Formatted document".into());
+        self.status_message = Some(status.to_string());
     }
 
     // ---- completion ---------------------------------------------------------
@@ -1228,20 +2798,176 @@ impl Workbench {
         Some(box_el)
     }
 
+    pub(super) fn render_signature_popup(&mut self, cx: &mut Context<Self>) -> Option<Div> {
+        let state = self.signature_help.clone()?;
+        let idx = self.active?;
+        let open = &self.docs[idx];
+        if open.doc.path.as_ref().map(|p| Self::diag_key(p))
+            != Some(Self::diag_key(&state.path))
+        {
+            return None;
+        }
+        let vp_w = self.geom.vp_w;
+        let vp_h = self.geom.vp_h;
+        let line_idx = state.pos.line.min(open.doc.line_count().saturating_sub(1));
+        let line = open.doc.line(line_idx).into_owned();
+        let disp = display_col(&line, state.pos.col);
+        let x = (self.gutter_w + TEXT_PAD + disp as f32 * self.char_w - open.scroll_x)
+            .clamp(4.0, (vp_w - 480.0).max(4.0));
+        let sig_idx = state
+            .selected_signature
+            .min(state.help.signatures.len().saturating_sub(1));
+        let sig = &state.help.signatures[sig_idx];
+        let param_idx = state.active_parameter;
+        let param = sig.parameters.get(param_idx);
+        let sig_doc = sig.documentation.as_str();
+        let param_doc = param.map(|p| p.documentation.as_str()).unwrap_or("");
+        let visible_sigs = state.help.signatures.len().min(4);
+        let est_h = visible_sigs as f32 * 20.0
+            + (if state.help.signatures.len() > 1 { 16.0 } else { 0.0 })
+            + 16.0
+            + if !sig_doc.trim().is_empty() { 38.0 } else { 0.0 }
+            + if !param_doc.trim().is_empty() { 34.0 } else { 0.0 };
+        let mut y = state.pos.line as f32 * LINE_H - open.scroll_y + LINE_H + 2.0;
+        if y + est_h > vp_h - 4.0 {
+            y = (y - est_h - LINE_H).max(4.0);
+        }
+        let mut popup = div()
+            .id("signature-popup")
+            .class("signature-popup")
+            .left(px(x))
+            .top(px(y))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        for (si, signature) in state.help.signatures.iter().enumerate().take(4) {
+            let active = si == sig_idx;
+            let class = if active {
+                "signature-row active"
+            } else {
+                "signature-row"
+            };
+            let mut row = div().id(format!("signature-row-{si}")).class(class);
+            let label_chars: Vec<char> = signature.label.chars().collect();
+            let highlight = if active {
+                param.and_then(|p| {
+                    if let Some((start, end)) = p.label_range {
+                        if start < end && end <= label_chars.len() {
+                            return Some((start, end));
+                        }
+                    }
+                    if p.label.is_empty() {
+                        return None;
+                    }
+                    let needle: Vec<char> = p.label.chars().collect();
+                    label_chars
+                        .windows(needle.len())
+                        .position(|window| window == needle.as_slice())
+                        .map(|start| (start, start + needle.len()))
+                })
+            } else {
+                None
+            };
+            match highlight {
+                Some((start, end)) => {
+                    let before: String = label_chars[..start].iter().collect();
+                    let before_empty = before.is_empty();
+                    let mid: String = label_chars[start..end].iter().collect();
+                    let after: String = label_chars[end..].iter().collect();
+                    if !before_empty {
+                        let span_el = if active {
+                            span()
+                                .id("signature-label")
+                                .class("signature-label")
+                                .child(before)
+                        } else {
+                            span().class("signature-label").child(before)
+                        };
+                        row = row.child(span_el);
+                    }
+                    row = row.child(
+                        span()
+                            .id("signature-active-param")
+                            .class("signature-active-param")
+                            .child(mid),
+                    );
+                    if !after.is_empty() {
+                        let span_el = if active && before_empty {
+                            span()
+                                .id("signature-label")
+                                .class("signature-label")
+                                .child(after)
+                        } else {
+                            span().class("signature-label").child(after)
+                        };
+                        row = row.child(span_el);
+                    }
+                }
+                None => {
+                    let span_el = if active {
+                        span()
+                            .id("signature-label")
+                            .class("signature-label")
+                            .child(signature.label.clone())
+                    } else {
+                        span().class("signature-label").child(signature.label.clone())
+                    };
+                    row = row.child(span_el);
+                }
+            }
+            popup = popup.child(row);
+        }
+        if state.help.signatures.len() > 1 {
+            popup = popup.child(
+                div()
+                    .id("signature-count")
+                    .class("signature-count")
+                    .child(format!(
+                        "{} of {}",
+                        sig_idx + 1,
+                        state.help.signatures.len()
+                    )),
+            );
+        }
+        if !sig_doc.trim().is_empty() {
+            let mut doc_el = div().id("signature-doc").class("signature-doc");
+            for doc_line in sig_doc.lines().take(2) {
+                doc_el = doc_el.child(div().class("signature-doc-line").child(doc_line.to_string()));
+            }
+            popup = popup.child(doc_el);
+        }
+        if !param_doc.trim().is_empty() {
+            let mut doc_el = div().id("signature-param-doc").class("signature-doc");
+            for doc_line in param_doc.lines().take(2) {
+                doc_el = doc_el.child(div().class("signature-doc-line").child(doc_line.to_string()));
+            }
+            popup = popup.child(doc_el);
+        }
+        let _ = cx;
+        Some(popup)
+    }
+
     // ---- diagnostics helpers ------------------------------------------------
 
     pub fn diagnostics_for(&self, path: &Path) -> Vec<Diagnostic> {
-        if let Some(hit) = self.diagnostics.get(path) {
-            return hit.clone();
-        }
         let key = Self::diag_key(path);
-        self.diagnostics.get(&key).cloned().unwrap_or_default()
+        let mut out = if let Some(hit) = self.diagnostics.get(path) {
+            hit.clone()
+        } else {
+            self.diagnostics.get(&key).cloned().unwrap_or_default()
+        };
+        if let Some(extra) = self.task_diagnostics.get(&key) {
+            out.extend(extra.iter().cloned());
+        }
+        out
     }
 
     pub fn workspace_diagnostic_counts(&self) -> (usize, usize) {
         let mut errors = 0usize;
         let mut warnings = 0usize;
-        for list in self.diagnostics.values() {
+        for list in self
+            .diagnostics
+            .values()
+            .chain(self.task_diagnostics.values())
+        {
             for d in list {
                 if d.is_error() {
                     errors += 1;
@@ -1259,6 +2985,267 @@ struct WorkspaceEditStats {
     files: usize,
     edits: usize,
     errors: Vec<String>,
+}
+
+/// Map standard LSP/VS Code semantic token types to editor token kinds.
+fn semantic_token_kind(name: &str) -> Option<TokenKind> {
+    match name {
+        "namespace" => Some(TokenKind::Type),
+        "type" | "class" | "enum" | "interface" | "struct" | "typeParameter" => {
+            Some(TokenKind::Type)
+        }
+        "parameter" | "variable" => Some(TokenKind::Variable),
+        "property" | "label" => Some(TokenKind::Property),
+        "enumMember" | "event" => Some(TokenKind::Constant),
+        "function" | "method" => Some(TokenKind::Function),
+        "macro" => Some(TokenKind::Macro),
+        "keyword" | "modifier" => Some(TokenKind::Keyword),
+        "comment" => Some(TokenKind::Comment),
+        "string" | "regexp" => Some(TokenKind::String),
+        "number" => Some(TokenKind::Number),
+        "operator" => Some(TokenKind::Operator),
+        "decorator" => Some(TokenKind::Attribute),
+        _ => None,
+    }
+}
+
+/// Decode normalized code lenses into line/character spans clipped to the
+/// document. Lenses without a command target are ignored.
+pub(super) fn parse_code_lenses(
+    result: &serde_json::Value,
+    doc: &TextDocument,
+) -> Vec<CodeLensSpan> {
+    let Some(items) = result
+        .get("lenses")
+        .and_then(serde_json::Value::as_array)
+        .or_else(|| result.as_array())
+    else {
+        return Vec::new();
+    };
+    let line_count = doc.line_count();
+    let mut lenses = Vec::with_capacity(items.len().min(1024));
+    for item in items {
+        if lenses.len() >= 5000 {
+            break;
+        }
+        let Some(range) = item.get("range") else {
+            continue;
+        };
+        let Some(start) = range.get("start") else {
+            continue;
+        };
+        let Some(end) = range.get("end") else {
+            continue;
+        };
+        let Some(line) = start.get("line").and_then(serde_json::Value::as_u64) else {
+            continue;
+        };
+        let Some(character) = start
+            .get("character")
+            .and_then(serde_json::Value::as_u64)
+        else {
+            continue;
+        };
+        let Some(command) = item.get("command") else {
+            continue;
+        };
+        let Some(command_id) = command
+            .get("command")
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        let title = command
+            .get("title")
+            .and_then(serde_json::Value::as_str)
+            .filter(|title| !title.is_empty())
+            .unwrap_or(command_id)
+            .to_string();
+        let arguments = command
+            .get("arguments")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let line = line as usize;
+        if line >= line_count {
+            continue;
+        }
+        let end_line = end
+            .get("line")
+            .and_then(serde_json::Value::as_u64)
+            .map(|v| (v as usize).min(line_count.saturating_sub(1)))
+            .unwrap_or(line);
+        let end_character = end
+            .get("character")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(character);
+        let start_text = doc.line(line);
+        let end_text = doc.line(end_line);
+        let col = char_col_from_utf16(&start_text, character.min(u32::MAX as u64) as u32);
+        let end_col = char_col_from_utf16(
+            &end_text,
+            end_character.min(u32::MAX as u64) as u32,
+        );
+        lenses.push(CodeLensSpan {
+            line,
+            col,
+            end_line,
+            end_col,
+            title,
+            command: command_id.to_string(),
+            arguments,
+        });
+    }
+    lenses.sort_by_key(|lens| (lens.line, lens.col));
+    lenses
+}
+
+/// Decode normalized inlay hints (`position` in UTF-16 columns) into
+/// character-column spans clipped to the document.
+pub(super) fn parse_inlay_hints(
+    result: &serde_json::Value,
+    doc: &TextDocument,
+) -> Vec<InlayHintSpan> {
+    let Some(items) = result
+        .get("hints")
+        .and_then(serde_json::Value::as_array)
+        .or_else(|| result.as_array())
+    else {
+        return Vec::new();
+    };
+    let line_count = doc.line_count();
+    let mut hints = Vec::with_capacity(items.len().min(4096));
+    for item in items {
+        if hints.len() >= 10_000 {
+            break;
+        }
+        let Some(position) = item.get("position") else {
+            continue;
+        };
+        let Some(line) = position.get("line").and_then(serde_json::Value::as_u64) else {
+            continue;
+        };
+        let Some(character) = position
+            .get("character")
+            .and_then(serde_json::Value::as_u64)
+        else {
+            continue;
+        };
+        let Some(label) = item.get("label").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        if label.is_empty() {
+            continue;
+        }
+        let line = line as usize;
+        if line >= line_count {
+            continue;
+        }
+        let text = doc.line(line);
+        let col = char_col_from_utf16(&text, character.min(u32::MAX as u64) as u32);
+        let kind = item
+            .get("kind")
+            .and_then(serde_json::Value::as_u64)
+            .map(|v| v as u32);
+        let padding_left = item
+            .get("paddingLeft")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let padding_right = item
+            .get("paddingRight")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let tooltip = match item.get("tooltip") {
+            Some(serde_json::Value::String(text)) => text.clone(),
+            Some(serde_json::Value::Object(obj)) => obj
+                .get("value")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            _ => String::new(),
+        };
+        hints.push(InlayHintSpan {
+            line,
+            col,
+            label: label.to_string(),
+            kind,
+            padding_left,
+            padding_right,
+            tooltip,
+        });
+    }
+    hints.sort_by_key(|hint| (hint.line, hint.col));
+    hints
+}
+
+/// Decode normalized semantic tokens from the extension host (`line`,
+/// `start`/`length` in UTF-16 units, `type` name) into byte-offset spans.
+pub(super) fn parse_semantic_tokens(
+    result: &serde_json::Value,
+    doc: &TextDocument,
+) -> Vec<SemanticTokenSpan> {
+    let Some(items) = result
+        .get("tokens")
+        .and_then(serde_json::Value::as_array)
+        .or_else(|| result.as_array())
+    else {
+        return Vec::new();
+    };
+    let line_count = doc.line_count();
+    let mut spans = Vec::with_capacity(items.len().min(4096));
+    for item in items {
+        if spans.len() >= 100_000 {
+            break;
+        }
+        let Some(line) = item.get("line").and_then(serde_json::Value::as_u64) else {
+            continue;
+        };
+        let Some(start16) = item.get("start").and_then(serde_json::Value::as_u64) else {
+            continue;
+        };
+        let Some(length16) = item.get("length").and_then(serde_json::Value::as_u64) else {
+            continue;
+        };
+        let Some(type_name) = item
+            .get("type")
+            .or_else(|| item.get("tokenType"))
+            .and_then(serde_json::Value::as_str)
+        else {
+            continue;
+        };
+        if length16 == 0 {
+            continue;
+        }
+        let Some(kind) = semantic_token_kind(type_name) else {
+            continue;
+        };
+        let line = line as usize;
+        if line >= line_count {
+            continue;
+        }
+        let text = doc.line(line);
+        let start_col = char_col_from_utf16(&text, start16.min(u32::MAX as u64) as u32);
+        let end16 = start16
+            .saturating_add(length16)
+            .min(u32::MAX as u64) as u32;
+        let end_col = char_col_from_utf16(&text, end16);
+        if end_col <= start_col {
+            continue;
+        }
+        let start = byte_of_col(&text, start_col);
+        let end = byte_of_col(&text, end_col);
+        if end > start {
+            spans.push(SemanticTokenSpan {
+                line,
+                start,
+                end,
+                kind,
+            });
+        }
+    }
+    spans.sort_by_key(|span| (span.line, span.start));
+    spans
 }
 
 /// Apply LSP TextEdits to a document: convert UTF-16 ranges against the
@@ -1283,5 +3270,118 @@ fn apply_edits_to_doc(doc: &mut TextDocument, edits: &[TextEdit]) {
     converted.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
     for (start, end, text) in converted {
         doc.apply_edit(start, end, &text);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_code_lenses_and_commands() {
+        let doc = TextDocument::from_text(None, "a😀bc\nsecond\n");
+        let result = json!({
+            "lenses": [
+                {
+                    "range": {"start": {"line": 0, "character": 3}, "end": {"line": 0, "character": 4}},
+                    "command": {"title": "Run", "command": "lens.run", "arguments": [1, "x"]}
+                },
+                {
+                    "range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 2}},
+                    "command": {"command": "lens.fallback"}
+                },
+                {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}},
+                {"range": {"start": {"line": 9, "character": 0}, "end": {"line": 9, "character": 1}},
+                 "command": {"title": "Out", "command": "lens.out"}}
+            ]
+        });
+        let lenses = parse_code_lenses(&result, &doc);
+        assert_eq!(lenses.len(), 2);
+        assert_eq!(lenses[0].line, 0);
+        assert_eq!(lenses[0].col, 2);
+        assert_eq!(lenses[0].end_line, 0);
+        assert_eq!(lenses[0].end_col, 3);
+        assert_eq!(lenses[0].title, "Run");
+        assert_eq!(lenses[0].command, "lens.run");
+        assert_eq!(lenses[0].arguments, vec![json!(1), json!("x")]);
+        assert_eq!(lenses[1].line, 1);
+        assert_eq!(lenses[1].title, "lens.fallback");
+        assert!(parse_code_lenses(&json!(null), &doc).is_empty());
+    }
+
+    #[test]
+    fn parses_inlay_hints_with_utf16_positions() {
+        let doc = TextDocument::from_text(None, "a😀bc\nsecond\n");
+        let result = json!({
+            "hints": [
+                {"position": {"line": 0, "character": 3}, "label": ": i32", "kind": 1, "paddingLeft": true, "tooltip": "Type"},
+                {"position": {"line": 1, "character": 2}, "label": "name: &str", "kind": 2, "paddingRight": true},
+                {"position": {"line": 9, "character": 0}, "label": ": ignored"},
+                {"position": {"line": 0, "character": 0}, "label": ""}
+            ]
+        });
+        let hints = parse_inlay_hints(&result, &doc);
+        assert_eq!(hints.len(), 2);
+        assert_eq!(
+            hints[0],
+            InlayHintSpan {
+                line: 0,
+                col: 2,
+                label: ": i32".into(),
+                kind: Some(1),
+                padding_left: true,
+                padding_right: false,
+                tooltip: "Type".into(),
+            }
+        );
+        assert_eq!(hints[1].line, 1);
+        assert_eq!(hints[1].col, 2);
+        assert_eq!(hints[1].label, "name: &str");
+        assert_eq!(hints[1].kind, Some(2));
+        assert!(hints[1].padding_right);
+        assert!(parse_inlay_hints(&json!(null), &doc).is_empty());
+    }
+
+    #[test]
+    fn parses_semantic_tokens_with_utf16_offsets() {
+        let doc = TextDocument::from_text(None, "a😀bc\nsecond\n");
+        let result = json!({
+            "tokens": [
+                {"line": 0, "start": 1, "length": 2, "type": "variable", "modifiers": []},
+                {"line": 0, "start": 3, "length": 1, "type": "function", "modifiers": []},
+                {"line": 0, "start": 0, "length": 1, "type": "unknownType", "modifiers": []},
+                {"line": 1, "start": 0, "length": 6, "type": "keyword", "modifiers": []},
+                {"line": 99, "start": 0, "length": 1, "type": "variable", "modifiers": []}
+            ]
+        });
+        let spans = parse_semantic_tokens(&result, &doc);
+        assert_eq!(spans.len(), 3);
+        assert_eq!(
+            spans[0],
+            SemanticTokenSpan {
+                line: 0,
+                start: 1,
+                end: 5,
+                kind: TokenKind::Variable,
+            }
+        );
+        assert_eq!(
+            spans[1],
+            SemanticTokenSpan {
+                line: 0,
+                start: 5,
+                end: 6,
+                kind: TokenKind::Function,
+            }
+        );
+        assert_eq!(
+            spans[2],
+            SemanticTokenSpan {
+                line: 1,
+                start: 0,
+                end: 6,
+                kind: TokenKind::Keyword,
+            }
+        );
     }
 }

@@ -57,6 +57,7 @@ impl Workbench {
                     .expect("Bucode Classic built-in icon theme")
             });
         self.active_icon_theme = icon;
+        self.sync_exthost_theme();
     }
 
     /// Load `contributes.themes` and `contributes.iconThemes` from discovered

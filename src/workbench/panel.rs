@@ -7,14 +7,26 @@ use std::sync::Arc;
 use blenderui::prelude::*;
 
 use crate::model::document::{Position, char_col_from_utf16};
+use crate::model::task::{TaskProblem, TaskProblemMatcherSet};
 use crate::model::terminal::{Cell, TermColor, TerminalModel};
+use crate::services::lsp::{Diagnostic, LspPosition, LspRange};
 use crate::services::pty::{TerminalCallback, TerminalEvent, TerminalSession, TerminalSpec};
 
 use super::{
-    FONT_SIZE, FocusArea, PanelTab, TERM_FONT, TERM_LINE_H, TerminalView, Workbench,
+    ExtTerminal, FONT_SIZE, FocusArea, PanelTab, TaskTerminal, TERM_FONT, TERM_LINE_H,
+    TerminalView, Workbench,
 };
 
 const PANEL_HEADER_H: f32 = 30.0;
+
+struct PreparedTask {
+    execution_id: String,
+    label: String,
+    is_background: bool,
+    is_custom: bool,
+    problem_matcher: Option<TaskProblemMatcherSet>,
+    spec: Option<TerminalSpec>,
+}
 
 fn ansi256_rgb(i: u8) -> (u8, u8, u8) {
     match i {
@@ -34,6 +46,55 @@ fn ansi256_rgb(i: u8) -> (u8, u8, u8) {
     }
 }
 
+pub(super) fn shell_quote_arg(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_-./:@%+=,".contains(c))
+    {
+        arg.to_string()
+    } else {
+        format!("'{}'", arg.replace('\'', "'\\''"))
+    }
+}
+
+/// Run an external-terminal command detached from the integrated PTY/UI.
+/// Returns the spawned process id; a waiter thread reaps the child.
+fn spawn_external_terminal(spec: &TerminalSpec) -> Result<u32, String> {
+    use std::process::{Command, Stdio};
+    if spec.command.is_empty() {
+        return Err("empty external terminal command".into());
+    }
+    let mut cmd = Command::new(&spec.command[0]);
+    if spec.command.len() > 1 {
+        cmd.args(&spec.command[1..]);
+    }
+    if let Some(cwd) = &spec.cwd {
+        if cwd.is_dir() {
+            cmd.current_dir(cwd);
+        }
+    }
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("COLORTERM", "truecolor");
+    for key in &spec.env_remove {
+        cmd.env_remove(key);
+    }
+    for (key, value) in &spec.env {
+        cmd.env(key, value);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("spawn {}: {e}", spec.command[0]))?;
+    let pid = child.id();
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(pid)
+}
+
 fn term_rgb(r: u8, g: u8, b: u8) -> Rgba {
     rgb(((r as u32) << 16) | ((g as u32) << 8) | b as u32)
 }
@@ -42,11 +103,9 @@ impl Workbench {
     // ---- terminal lifecycle -------------------------------------------------
 
     pub(super) fn ensure_terminal(&mut self, cx: &mut Context<Self>) {
-        if self
-            .terminal
-            .as_ref()
-            .is_some_and(|t| t.exited.is_none() && t.session.is_some())
-        {
+        if self.terminal.as_ref().is_some_and(|t| {
+            t.exited.is_none() && (t.session.is_some() || self.task_is_custom)
+        }) {
             return;
         }
         let spec = TerminalSpec::shell(
@@ -59,6 +118,11 @@ impl Workbench {
     }
 
     pub(super) fn restart_terminal(&mut self, cx: &mut Context<Self>) {
+        if self.task_is_custom {
+            if let Some(id) = self.task_execution_id.clone() {
+                self.on_task_terminate(&id, cx);
+            }
+        }
         if let Some(old) = self.terminal.take() {
             if let Some(session) = old.session {
                 session.kill();
@@ -78,6 +142,7 @@ impl Workbench {
             command,
             cwd: cwd.or_else(|| self.workspace.root.clone()),
             env: Vec::new(),
+            env_remove: Vec::new(),
             rows: self.terminal_rows_hint(),
             cols: self.terminal_cols_hint(),
         };
@@ -85,6 +150,176 @@ impl Workbench {
         self.panel_tab = PanelTab::Terminal;
         self.focus = FocusArea::Terminal;
         self.start_terminal_spec(spec, cx);
+    }
+
+    /// Start (or switch to) an extension-created terminal described by
+    /// `window.createTerminal`.
+    pub(super) fn start_extension_terminal(
+        &mut self,
+        shell_path: Option<&str>,
+        shell_args: &[String],
+        cwd: Option<PathBuf>,
+        env: Vec<(String, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        let cwd = cwd.or_else(|| self.workspace.root.clone());
+        let rows = self.terminal_rows_hint();
+        let cols = self.terminal_cols_hint();
+        let spec = match shell_path.map(str::trim).filter(|p| !p.is_empty()) {
+            Some(path) => {
+                let mut command = vec![path.to_string()];
+                command.extend(shell_args.iter().cloned());
+                TerminalSpec {
+                    command,
+                    cwd,
+                    env,
+                    env_remove: Vec::new(),
+                    rows,
+                    cols,
+                }
+            }
+            None => {
+                let mut spec = TerminalSpec::shell(
+                    self.settings.terminal_shell.as_deref(),
+                    cwd,
+                    rows,
+                    cols,
+                );
+                spec.command.extend(shell_args.iter().cloned());
+                spec.env = env;
+                spec
+            }
+        };
+        self.start_terminal_spec(spec, cx);
+    }
+
+    /// Handle an adapter-initiated DAP `runInTerminal` request by spawning the
+    /// requested command in bucode's integrated PTY terminal.
+    pub(super) fn debug_run_in_terminal(
+        &mut self,
+        args: &serde_json::Value,
+        cx: &mut Context<Self>,
+    ) -> Result<serde_json::Value, String> {
+        let argv: Vec<String> = args
+            .get("args")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| "runInTerminal requires an args array".to_string())?
+            .iter()
+            .map(|value| {
+                value
+                    .as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| value.to_string())
+            })
+            .collect();
+        if argv.is_empty() {
+            return Err("runInTerminal requires a non-empty args array".into());
+        }
+        let root = self.workspace.root.clone();
+        let cwd = args
+            .get("cwd")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|cwd| !cwd.is_empty())
+            .map(|cwd| {
+                let path = PathBuf::from(cwd);
+                if path.is_absolute() {
+                    path
+                } else if let Some(root) = &root {
+                    root.join(path)
+                } else {
+                    path
+                }
+            })
+            .or(root);
+        let kind = args
+            .get("kind")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|kind| !kind.is_empty())
+            .unwrap_or("integrated");
+        if kind != "integrated" && kind != "external" {
+            return Err(format!("runInTerminal kind '{kind}' is not supported"));
+        }
+        let mut env: Vec<(String, String)> = Vec::new();
+        let mut env_remove: Vec<String> = Vec::new();
+        if let Some(map) = args.get("env").and_then(serde_json::Value::as_object) {
+            for (key, value) in map {
+                match value {
+                    serde_json::Value::String(text) => {
+                        env.push((key.clone(), text.clone()));
+                    }
+                    serde_json::Value::Null => env_remove.push(key.clone()),
+                    _ => {}
+                }
+            }
+        }
+        let rows = self.terminal_rows_hint();
+        let cols = self.terminal_cols_hint();
+        let args_can_shell = args
+            .get("argsCanBeInterpretedByShell")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let spec = if args_can_shell {
+            let mut spec = TerminalSpec::shell(
+                self.settings.terminal_shell.as_deref(),
+                cwd,
+                rows,
+                cols,
+            );
+            spec.env = env;
+            spec.env_remove = env_remove;
+            spec.command.push("-c".into());
+            spec.command.push(
+                argv.iter()
+                    .map(|arg| shell_quote_arg(arg))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            );
+            spec
+        } else {
+            TerminalSpec {
+                command: argv,
+                cwd,
+                env,
+                env_remove,
+                rows,
+                cols,
+            }
+        };
+        if kind == "external" {
+            let pid = spawn_external_terminal(&spec)?;
+            return Ok(serde_json::json!({
+                "processId": pid,
+                "shellProcessId": pid,
+            }));
+        }
+        let title = args
+            .get("title")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .map(str::to_string);
+        self.panel_visible = true;
+        self.panel_tab = PanelTab::Terminal;
+        self.ext_terminal_id = None;
+        self.ext_terminal_name = title;
+        self.start_terminal_spec(spec, cx);
+        let pid = self
+            .terminal
+            .as_ref()
+            .and_then(|view| view.session.as_ref())
+            .and_then(|session| session.pid());
+        match pid {
+            Some(pid) => Ok(serde_json::json!({
+                "processId": pid,
+                "shellProcessId": pid,
+            })),
+            None => Err(self
+                .status_message
+                .clone()
+                .unwrap_or_else(|| "failed to start terminal".to_string())),
+        }
     }
 
     fn terminal_rows_hint(&self) -> u16 {
@@ -113,7 +348,7 @@ impl Workbench {
             let sender = sender.clone();
             sender.send(move |app| {
                 weak.update(app, |wb, cx| {
-                    wb.on_terminal_event(generation, event);
+                    wb.on_terminal_event(generation, event, cx);
                     cx.notify();
                 });
             });
@@ -123,6 +358,7 @@ impl Workbench {
                 self.terminal = Some(TerminalView {
                     model,
                     session: Some(session),
+                    ext_pty_id: None,
                     rows,
                     cols,
                     generation,
@@ -139,6 +375,7 @@ impl Workbench {
                 self.terminal = Some(TerminalView {
                     model,
                     session: None,
+                    ext_pty_id: None,
                     rows,
                     cols,
                     generation,
@@ -153,28 +390,1046 @@ impl Workbench {
         }
     }
 
-    pub(super) fn on_terminal_event(&mut self, generation: u64, event: TerminalEvent) {
-        let Some(view) = self.terminal.as_mut() else {
+    /// Create a terminal for an extension-provided pseudoterminal
+    /// (`window.createTerminal({ pty })`). Output arrives via
+    /// `TerminalPtyWrite`; input and resize are forwarded to the shim.
+    pub(super) fn ext_terminal_create_pty(
+        &mut self,
+        id: String,
+        name: String,
+        pty_id: i64,
+        cx: &mut Context<Self>,
+    ) {
+        self.terminal_generation += 1;
+        let generation = self.terminal_generation;
+        let rows = self.terminal_rows_hint().max(1) as usize;
+        let cols = self.terminal_cols_hint().max(1) as usize;
+        let model = TerminalModel::new(rows, cols);
+        let view = TerminalView {
+            model,
+            session: None,
+            ext_pty_id: Some(pty_id),
+            rows,
+            cols,
+            generation,
+            exited: None,
+            scroll_back: 0,
+            selection_anchor: None,
+            selection_head: None,
+            selecting: false,
+            menu_pos: None,
+        };
+        if self.ext_terminal_id.is_some() || self.task_execution_id.is_some() {
+            self.ext_terminals.push(ExtTerminal { id, name, view });
+        } else {
+            self.terminal = Some(view);
+            self.ext_terminal_id = Some(id);
+            self.ext_terminal_name = Some(name);
+        }
+        if let Some(host) = &self.exthost {
+            host.terminal_pty_open(pty_id, rows as u16, cols as u16);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn ext_terminal_create(
+        &mut self,
+        id: String,
+        name: String,
+        shell_path: Option<String>,
+        shell_args: Vec<String>,
+        cwd: Option<PathBuf>,
+        env: std::collections::HashMap<String, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let cwd = cwd.or_else(|| self.workspace.root.clone());
+        let mut spec = TerminalSpec::shell(
+            shell_path.as_deref(),
+            cwd,
+            self.terminal_rows_hint(),
+            self.terminal_cols_hint(),
+        );
+        spec.command.extend(shell_args);
+        spec.env = env.into_iter().collect();
+        if self.ext_terminal_id.is_some() || self.task_execution_id.is_some() {
+            self.terminal_generation += 1;
+            let generation = self.terminal_generation;
+            let rows = spec.rows.max(1) as usize;
+            let cols = spec.cols.max(1) as usize;
+            let model = TerminalModel::new(rows, cols);
+            let sender = cx.ui_sender();
+            let weak = cx.weak_entity();
+            let callback: TerminalCallback = Arc::new(move |event| {
+                let sender = sender.clone();
+                sender.send(move |app| {
+                    weak.update(app, |wb, cx| {
+                        wb.on_terminal_event(generation, event, cx);
+                        cx.notify();
+                    });
+                });
+            });
+            let (session, exited) = match TerminalSession::spawn(&spec, callback) {
+                Ok(session) => (Some(session), None),
+                Err(error) => {
+                    self.status_message = Some(format!("Terminal failed: {error}"));
+                    (None, Some(-1))
+                }
+            };
+            self.ext_terminals.push(ExtTerminal {
+                id,
+                name,
+                view: TerminalView {
+                    model,
+                    session,
+                    ext_pty_id: None,
+                    rows,
+                    cols,
+                    generation,
+                    exited,
+                    scroll_back: 0,
+                    selection_anchor: None,
+                    selection_head: None,
+                    selecting: false,
+                    menu_pos: None,
+                },
+            });
+            cx.notify();
+            return;
+        }
+        self.start_terminal_spec(spec, cx);
+        self.ext_terminal_id = Some(id);
+        self.ext_terminal_name = Some(name);
+        cx.notify();
+    }
+
+    pub(super) fn ext_terminal_send_text(
+        &mut self,
+        id: &str,
+        text: &str,
+        add_new_line: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let mut bytes = text.as_bytes().to_vec();
+        if add_new_line {
+            bytes.push(b'\r');
+        }
+        if self.ext_terminal_id.as_deref() == Some(id) {
+            let pty_id = if let Some(view) = self.terminal.as_mut() {
+                if let Some(session) = &view.session {
+                    session.write(&bytes);
+                    view.scroll_back = 0;
+                    None
+                } else {
+                    view.ext_pty_id
+                }
+            } else {
+                None
+            };
+            if let (Some(pty_id), Some(host)) = (pty_id, &self.exthost) {
+                host.terminal_pty_input(pty_id, String::from_utf8_lossy(&bytes).into_owned());
+            }
+        } else if let Some(terminal) = self
+            .ext_terminals
+            .iter_mut()
+            .find(|terminal| terminal.id == id)
+        {
+            let pty_id = if let Some(session) = &terminal.view.session {
+                session.write(&bytes);
+                terminal.view.scroll_back = 0;
+                None
+            } else {
+                terminal.view.ext_pty_id
+            };
+            if let (Some(pty_id), Some(host)) = (pty_id, &self.exthost) {
+                host.terminal_pty_input(pty_id, String::from_utf8_lossy(&bytes).into_owned());
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn ext_terminal_show(
+        &mut self,
+        id: &str,
+        preserve_focus: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ext_terminal_id.as_deref() != Some(id) {
+            if !self.ext_terminals.iter().any(|terminal| terminal.id == id) {
+                return;
+            }
+            self.select_ext_terminal(id, preserve_focus);
+            cx.notify();
+            return;
+        }
+        self.panel_visible = true;
+        self.panel_tab = PanelTab::Terminal;
+        if !preserve_focus {
+            self.focus = FocusArea::Terminal;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn ext_terminal_hide(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.ext_terminal_id.as_deref() != Some(id) {
+            return;
+        }
+        self.panel_visible = false;
+        if self.focus == FocusArea::Terminal {
+            self.focus = FocusArea::Editor;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn ext_terminal_dispose(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.ext_terminal_id.as_deref() == Some(id) {
+            if let Some(view) = self.terminal.take() {
+                if let Some(session) = view.session {
+                    session.kill();
+                }
+                if let Some(pty_id) = view.ext_pty_id {
+                    if let Some(host) = &self.exthost {
+                        host.terminal_pty_close(pty_id);
+                    }
+                }
+            }
+            self.ext_terminal_id = None;
+            self.ext_terminal_name = None;
+            if !self.ext_terminals.is_empty() {
+                let next = self.ext_terminals.remove(0);
+                self.terminal = Some(next.view);
+                self.ext_terminal_id = Some(next.id);
+                self.ext_terminal_name = Some(next.name);
+                self.task_execution_id = None;
+                self.task_label = None;
+                self.task_is_background = false;
+                self.task_is_custom = false;
+                self.task_problem_matcher = None;
+                self.panel_visible = true;
+                self.panel_tab = PanelTab::Terminal;
+            } else {
+                if self.panel_tab == PanelTab::Terminal {
+                    self.panel_visible = false;
+                }
+                if self.focus == FocusArea::Terminal {
+                    self.focus = FocusArea::Editor;
+                }
+            }
+        } else if let Some(index) = self
+            .ext_terminals
+            .iter()
+            .position(|terminal| terminal.id == id)
+        {
+            let terminal = self.ext_terminals.remove(index);
+            if let Some(session) = terminal.view.session {
+                session.kill();
+            }
+            if let Some(pty_id) = terminal.view.ext_pty_id {
+                if let Some(host) = &self.exthost {
+                    host.terminal_pty_close(pty_id);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn select_ext_terminal(&mut self, id: &str, preserve_focus: bool) {
+        let Some(index) = self
+            .ext_terminals
+            .iter()
+            .position(|terminal| terminal.id == id)
+        else {
             return;
         };
-        if view.generation != generation {
+        let next = self.ext_terminals.remove(index);
+        let old_view = self.terminal.take();
+        let old_ext_id = self.ext_terminal_id.take();
+        let old_ext_name = self.ext_terminal_name.take();
+        let old_task_id = self.task_execution_id.take();
+        let old_task_label = self.task_label.take();
+        let old_background = self.task_is_background;
+        let old_custom = self.task_is_custom;
+        let old_matcher = self.task_problem_matcher.take();
+        self.terminal = Some(next.view);
+        self.ext_terminal_id = Some(next.id);
+        self.ext_terminal_name = Some(next.name);
+        self.task_execution_id = None;
+        self.task_label = None;
+        self.task_is_background = false;
+        self.task_is_custom = false;
+        self.task_problem_matcher = None;
+        if let Some(view) = old_view {
+            if let Some(old_id) = old_ext_id {
+                self.ext_terminals.push(ExtTerminal {
+                    id: old_id,
+                    name: old_ext_name.unwrap_or_else(|| "Terminal".to_string()),
+                    view,
+                });
+            } else if old_task_id.is_some() {
+                self.task_terminals.push(TaskTerminal {
+                    execution_id: old_task_id.unwrap_or_default(),
+                    label: old_task_label.unwrap_or_else(|| "Task".to_string()),
+                    is_background: old_background,
+                    is_custom: old_custom,
+                    closed: view.exited.is_some(),
+                    problem_matcher: old_matcher,
+                    view,
+                });
+            }
+        }
+        self.panel_visible = true;
+        self.panel_tab = PanelTab::Terminal;
+        if !preserve_focus {
+            self.focus = FocusArea::Terminal;
+        }
+    }
+
+    fn prepare_task(
+        &self,
+        execution_id: String,
+        task: crate::services::exthost::ExtTaskExecution,
+        rows: u16,
+        cols: u16,
+    ) -> Result<PreparedTask, String> {
+        let label = if task.name.trim().is_empty() {
+            "Task".to_string()
+        } else {
+            task.name.clone()
+        };
+        let cwd = task
+            .cwd
+            .clone()
+            .map(|path| {
+                if path.is_absolute() {
+                    path
+                } else if let Some(root) = &self.workspace.root {
+                    root.join(path)
+                } else {
+                    path
+                }
+            })
+            .or_else(|| self.workspace.root.clone());
+        let problem_matcher = TaskProblemMatcherSet::new(
+            &task.problem_matcher_defs,
+            cwd.as_deref(),
+            self.workspace.root.as_deref(),
+        );
+        let problem_matcher = (!problem_matcher.is_empty()).then_some(problem_matcher);
+        let is_background = task.is_background;
+        if task.kind == "custom" {
+            return Ok(PreparedTask {
+                execution_id,
+                label,
+                is_background,
+                is_custom: true,
+                problem_matcher,
+                spec: None,
+            });
+        }
+        let spec = match task.kind.as_str() {
+            "process" => {
+                let program = task
+                    .process
+                    .or(task.command)
+                    .filter(|p| !p.trim().is_empty())
+                    .ok_or_else(|| "process task has no executable".to_string())?;
+                let mut command = vec![program];
+                command.extend(task.args);
+                TerminalSpec {
+                    command,
+                    cwd,
+                    env: task.env.into_iter().collect(),
+                    env_remove: Vec::new(),
+                    rows,
+                    cols,
+                }
+            }
+            "shell" => {
+                let shell = task
+                    .shell_path
+                    .or_else(|| self.settings.terminal_shell.clone());
+                let mut spec = TerminalSpec::shell(shell.as_deref(), cwd, rows, cols);
+                spec.command.extend(task.shell_args);
+                let line = if let Some(line) = task
+                    .command_line
+                    .filter(|line| !line.trim().is_empty())
+                {
+                    line
+                } else if let Some(command) = task.command.filter(|cmd| !cmd.trim().is_empty()) {
+                    let mut line = shell_quote_arg(&command);
+                    for arg in &task.args {
+                        line.push(' ');
+                        line.push_str(&shell_quote_arg(arg));
+                    }
+                    line
+                } else {
+                    return Err("shell task has no command".to_string());
+                };
+                spec.command.push(if cfg!(windows) { "/C" } else { "-c" }.to_string());
+                spec.command.push(line);
+                spec.env = task.env.into_iter().collect();
+                spec
+            }
+            other => return Err(format!("unsupported task execution kind: {other}")),
+        };
+        Ok(PreparedTask {
+            execution_id,
+            label,
+            is_background,
+            is_custom: false,
+            problem_matcher,
+            spec: Some(spec),
+        })
+    }
+
+    pub(super) fn start_extension_task(
+        &mut self,
+        execution_id: String,
+        task: crate::services::exthost::ExtTaskExecution,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let rows = self.terminal_rows_hint();
+        let cols = self.terminal_cols_hint();
+        let prepared = self.prepare_task(execution_id, task, rows, cols)?;
+        if self.task_execution_id.is_some() {
+            return self.start_extra_task(prepared, cx);
+        }
+        self.start_primary_task(prepared, cx)
+    }
+
+    fn start_primary_task(
+        &mut self,
+        prepared: PreparedTask,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.ext_terminal_id = None;
+        self.ext_terminal_name = None;
+        self.task_diagnostics.clear();
+        self.task_is_background = prepared.is_background;
+        self.task_is_custom = prepared.is_custom;
+        self.task_problem_matcher = prepared.problem_matcher;
+        if prepared.is_custom {
+            self.start_custom_task_terminal(cx);
+            self.task_execution_id = Some(prepared.execution_id);
+            self.task_label = Some(prepared.label.clone());
+            self.panel_visible = true;
+            self.panel_tab = PanelTab::Terminal;
+            self.focus = FocusArea::Terminal;
+            return Ok(());
+        }
+        let Some(spec) = prepared.spec else {
+            return Err("task has no execution".to_string());
+        };
+        self.start_terminal_spec(spec, cx);
+        let started = self
+            .terminal
+            .as_ref()
+            .is_some_and(|view| view.session.is_some() && view.exited.is_none());
+        if !started {
+            self.task_problem_matcher = None;
+            self.task_is_background = false;
+            self.task_is_custom = false;
+            return Err("failed to start task process".to_string());
+        }
+        self.task_execution_id = Some(prepared.execution_id);
+        self.task_label = Some(prepared.label.clone());
+        self.panel_visible = true;
+        self.panel_tab = PanelTab::Terminal;
+        self.focus = FocusArea::Terminal;
+        Ok(())
+    }
+
+    fn start_extra_task(
+        &mut self,
+        prepared: PreparedTask,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.terminal_generation += 1;
+        let generation = self.terminal_generation;
+        let rows = self
+            .terminal
+            .as_ref()
+            .map(|view| view.rows)
+            .unwrap_or_else(|| self.terminal_rows_hint().max(1) as usize);
+        let cols = self
+            .terminal
+            .as_ref()
+            .map(|view| view.cols)
+            .unwrap_or_else(|| self.terminal_cols_hint().max(1) as usize);
+        let model = TerminalModel::new(rows, cols);
+        let session = if prepared.is_custom {
+            None
+        } else {
+            let Some(spec) = prepared.spec else {
+                return Err("task has no execution".to_string());
+            };
+            let sender = cx.ui_sender();
+            let weak = cx.weak_entity();
+            let callback: TerminalCallback = Arc::new(move |event| {
+                let sender = sender.clone();
+                sender.send(move |app| {
+                    weak.update(app, |wb, cx| {
+                        wb.on_terminal_event(generation, event, cx);
+                        cx.notify();
+                    });
+                });
+            });
+            Some(
+                TerminalSession::spawn(&spec, callback)
+                    .map_err(|error| format!("failed to start task process: {error}"))?,
+            )
+        };
+        self.task_terminals.push(TaskTerminal {
+            execution_id: prepared.execution_id,
+            label: prepared.label,
+            is_background: prepared.is_background,
+            is_custom: prepared.is_custom,
+            closed: false,
+            problem_matcher: prepared.problem_matcher,
+            view: TerminalView {
+                model,
+                session,
+                ext_pty_id: None,
+                rows,
+                cols,
+                generation,
+                exited: None,
+                scroll_back: 0,
+                selection_anchor: None,
+                selection_head: None,
+                selecting: false,
+                menu_pos: None,
+            },
+        });
+        if self.task_terminals.len() > 8 {
+            if let Some(index) = self
+                .task_terminals
+                .iter()
+                .position(|terminal| terminal.closed)
+            {
+                self.task_terminals.remove(index);
+            }
+        }
+        self.panel_visible = true;
+        self.panel_tab = PanelTab::Terminal;
+        self.focus = FocusArea::Terminal;
+        Ok(())
+    }
+
+    fn start_custom_task_terminal(&mut self, _cx: &mut Context<Self>) {
+        if let Some(old) = self.terminal.take() {
+            if let Some(session) = old.session {
+                session.kill();
+            }
+        }
+        self.terminal_generation += 1;
+        let generation = self.terminal_generation;
+        let rows = self.terminal_rows_hint().max(1) as usize;
+        let cols = self.terminal_cols_hint().max(1) as usize;
+        let model = TerminalModel::new(rows, cols);
+        self.terminal = Some(TerminalView {
+            model,
+            session: None,
+            ext_pty_id: None,
+            rows,
+            cols,
+            generation,
+            exited: None,
+            scroll_back: 0,
+            selection_anchor: None,
+            selection_head: None,
+            selecting: false,
+            menu_pos: None,
+        });
+    }
+
+    fn feed_terminal_bytes(&mut self, bytes: &[u8]) {
+        let replies = {
+            let Some(view) = self.terminal.as_mut() else {
+                return;
+            };
+            view.model.feed(bytes);
+            let replies = view.model.take_responses();
+            let max = view.model.scrollback_len();
+            view.scroll_back = view.scroll_back.min(max);
+            replies
+        };
+        if !replies.is_empty() {
+            if let Some(view) = self.terminal.as_ref() {
+                if let Some(session) = &view.session {
+                    session.write(&replies);
+                }
+            }
+        }
+        let problems = if self.task_execution_id.is_some() {
+            self.task_problem_matcher
+                .as_mut()
+                .map(|matcher| matcher.feed_bytes(bytes))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        self.apply_task_problems(problems);
+    }
+
+    fn apply_task_problems(&mut self, problems: Vec<TaskProblem>) {
+        for problem in problems {
+            let end_line = problem.end_line.unwrap_or(problem.line);
+            let end_column = problem
+                .end_column
+                .unwrap_or(problem.column.saturating_add(1));
+            let key = Self::diag_key(&problem.path);
+            let diag = Diagnostic {
+                range: LspRange {
+                    start: LspPosition {
+                        line: problem.line.min(u32::MAX as usize) as u32,
+                        character: problem.column.min(u32::MAX as usize) as u32,
+                    },
+                    end: LspPosition {
+                        line: end_line.min(u32::MAX as usize) as u32,
+                        character: end_column.min(u32::MAX as usize) as u32,
+                    },
+                },
+                severity: Some(problem.severity.clamp(1, 4)),
+                code: problem.code.map(serde_json::Value::String),
+                source: Some(problem.source),
+                message: problem.message,
+                tags: None,
+            };
+            self.task_diagnostics.entry(key).or_default().push(diag);
+        }
+    }
+
+    fn finish_task_problem_output(&mut self) {
+        let problems = self
+            .task_problem_matcher
+            .as_mut()
+            .map(|matcher| matcher.finish())
+            .unwrap_or_default();
+        self.apply_task_problems(problems);
+        self.task_problem_matcher = None;
+    }
+
+    pub(super) fn on_custom_task_output(&mut self, execution_id: &str, text: &str) {
+        if self.task_execution_id.as_deref() == Some(execution_id) {
+            self.feed_terminal_bytes(text.as_bytes());
+            return;
+        }
+        let Some(index) = self
+            .task_terminals
+            .iter()
+            .position(|terminal| terminal.execution_id == execution_id)
+        else {
+            return;
+        };
+        let problems = {
+            let terminal = &mut self.task_terminals[index];
+            if terminal.closed {
+                return;
+            }
+            terminal.view.model.feed(text.as_bytes());
+            let _ = terminal.view.model.take_responses();
+            let max = terminal.view.model.scrollback_len();
+            terminal.view.scroll_back = terminal.view.scroll_back.min(max);
+            terminal
+                .problem_matcher
+                .as_mut()
+                .map(|matcher| matcher.feed_bytes(text.as_bytes()))
+                .unwrap_or_default()
+        };
+        self.apply_task_problems(problems);
+    }
+
+    pub(super) fn on_task_close(
+        &mut self,
+        execution_id: &str,
+        exit_code: Option<i32>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.task_execution_id.as_deref() == Some(execution_id) {
+            self.finish_task_problem_output();
+            if let Some(view) = self.terminal.as_mut() {
+                view.exited = Some(exit_code.unwrap_or(0));
+                view.session = None;
+                view.selection_anchor = None;
+                view.selection_head = None;
+                view.menu_pos = None;
+            }
+            let id = self.task_execution_id.take();
+            self.task_label = None;
+            self.task_is_custom = false;
+            self.task_is_background = false;
+            if let Some(id) = id {
+                if let Some(host) = &self.exthost {
+                    host.notify_task_ended(&id, exit_code);
+                }
+                self.debug_prelaunch_task_exited(&id, exit_code, cx);
+            }
+            return;
+        }
+        let Some(index) = self
+            .task_terminals
+            .iter()
+            .position(|terminal| terminal.execution_id == execution_id)
+        else {
+            return;
+        };
+        let problems = {
+            let terminal = &mut self.task_terminals[index];
+            if terminal.closed {
+                return;
+            }
+            terminal.closed = true;
+            let problems = terminal
+                .problem_matcher
+                .as_mut()
+                .map(|matcher| matcher.finish())
+                .unwrap_or_default();
+            terminal.problem_matcher = None;
+            terminal.view.exited = Some(exit_code.unwrap_or(0));
+            terminal.view.session = None;
+            terminal.view.selection_anchor = None;
+            terminal.view.selection_head = None;
+            terminal.view.menu_pos = None;
+            problems
+        };
+        self.apply_task_problems(problems);
+        if let Some(host) = &self.exthost {
+            host.notify_task_ended(execution_id, exit_code);
+        }
+        self.debug_prelaunch_task_exited(execution_id, exit_code, cx);
+    }
+
+    pub(super) fn on_task_terminate(&mut self, execution_id: &str, cx: &mut Context<Self>) {
+        if self.task_execution_id.as_deref() == Some(execution_id) {
+            if self.task_is_custom {
+                self.finish_task_problem_output();
+                if let Some(view) = self.terminal.as_mut() {
+                    view.exited = Some(0);
+                }
+                let id = self.task_execution_id.take();
+                self.task_label = None;
+                self.task_is_custom = false;
+                self.task_is_background = false;
+                if let Some(id) = id {
+                    if let Some(host) = &self.exthost {
+                        host.notify_task_ended(&id, None);
+                    }
+                    self.debug_prelaunch_task_exited(&id, None, cx);
+                }
+            } else if let Some(view) = self.terminal.as_mut() {
+                if let Some(session) = view.session.take() {
+                    session.kill();
+                }
+            }
+            return;
+        }
+        let Some(index) = self
+            .task_terminals
+            .iter()
+            .position(|terminal| terminal.execution_id == execution_id)
+        else {
+            return;
+        };
+        let terminal = &mut self.task_terminals[index];
+        if terminal.closed {
+            return;
+        }
+        if terminal.is_custom {
+            terminal.closed = true;
+            let problems = terminal
+                .problem_matcher
+                .as_mut()
+                .map(|matcher| matcher.finish())
+                .unwrap_or_default();
+            terminal.problem_matcher = None;
+            terminal.view.exited = Some(0);
+            if let Some(host) = &self.exthost {
+                host.notify_task_ended(execution_id, None);
+            }
+            self.apply_task_problems(problems);
+            self.debug_prelaunch_task_exited(execution_id, None, cx);
+        } else if let Some(session) = terminal.view.session.take() {
+            session.kill();
+        }
+    }
+
+    pub(super) fn on_terminal_event(
+        &mut self,
+        generation: u64,
+        event: TerminalEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self
+            .terminal
+            .as_ref()
+            .is_some_and(|view| view.generation == generation);
+        if !current {
+            if self
+                .task_terminals
+                .iter()
+                .any(|terminal| terminal.view.generation == generation)
+            {
+                self.on_extra_terminal_event(generation, event, cx);
+            } else {
+                self.on_extra_ext_terminal_event(generation, event, cx);
+            }
             return;
         }
         match event {
             TerminalEvent::Output(bytes) => {
-                view.model.feed(&bytes);
-                let replies = view.model.take_responses();
-                if !replies.is_empty() {
-                    if let Some(session) = &view.session {
-                        session.write(&replies);
-                    }
-                }
-                let max = view.model.scrollback_len();
-                view.scroll_back = view.scroll_back.min(max);
+                self.feed_terminal_bytes(&bytes);
             }
             TerminalEvent::Exited(code) => {
+                if let Some(view) = self.terminal.as_mut() {
+                    view.exited = Some(code.unwrap_or(-1));
+                    view.session = None;
+                }
+                self.finish_task_problem_output();
+                self.task_is_custom = false;
+                self.task_is_background = false;
+                let finished_task = self.task_execution_id.take();
+                if finished_task.is_some() {
+                    self.task_label = None;
+                }
+                if let Some(execution_id) = finished_task {
+                    if let Some(host) = &self.exthost {
+                        host.notify_task_ended(&execution_id, code);
+                    }
+                    self.debug_prelaunch_task_exited(&execution_id, code, cx);
+                }
+            }
+        }
+    }
+
+    pub(super) fn on_extra_terminal_event(
+        &mut self,
+        generation: u64,
+        event: TerminalEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self
+            .task_terminals
+            .iter()
+            .position(|terminal| terminal.view.generation == generation)
+        else {
+            return;
+        };
+        match event {
+            TerminalEvent::Output(bytes) => {
+                let replies = {
+                    let terminal = &mut self.task_terminals[index];
+                    if terminal.closed {
+                        return;
+                    }
+                    terminal.view.model.feed(&bytes);
+                    let replies = terminal.view.model.take_responses();
+                    let max = terminal.view.model.scrollback_len();
+                    terminal.view.scroll_back = terminal.view.scroll_back.min(max);
+                    replies
+                };
+                if !replies.is_empty() {
+                    if let Some(terminal) = self.task_terminals.get(index) {
+                        if let Some(session) = &terminal.view.session {
+                            session.write(&replies);
+                        }
+                    }
+                }
+                let problems = {
+                    let terminal = &mut self.task_terminals[index];
+                    terminal
+                        .problem_matcher
+                        .as_mut()
+                        .map(|matcher| matcher.feed_bytes(&bytes))
+                        .unwrap_or_default()
+                };
+                self.apply_task_problems(problems);
+            }
+            TerminalEvent::Exited(code) => {
+                let (execution_id, problems) = {
+                    let terminal = &mut self.task_terminals[index];
+                    if terminal.closed {
+                        return;
+                    }
+                    terminal.closed = true;
+                    terminal.view.exited = Some(code.unwrap_or(-1));
+                    terminal.view.session = None;
+                    let problems = terminal
+                        .problem_matcher
+                        .as_mut()
+                        .map(|matcher| matcher.finish())
+                        .unwrap_or_default();
+                    terminal.problem_matcher = None;
+                    (terminal.execution_id.clone(), problems)
+                };
+                self.apply_task_problems(problems);
+                if let Some(host) = &self.exthost {
+                    host.notify_task_ended(&execution_id, code);
+                }
+                self.debug_prelaunch_task_exited(&execution_id, code, cx);
+            }
+        }
+    }
+
+    pub(crate) fn select_task_terminal(&mut self, index: usize) {
+        if index >= self.task_terminals.len() {
+            return;
+        }
+        let mut selected = self.task_terminals.remove(index);
+        let old_view = self.terminal.replace(selected.view);
+        let old_execution_id = self.task_execution_id.take();
+        let old_label = self.task_label.take();
+        let old_background = self.task_is_background;
+        let old_custom = self.task_is_custom;
+        let old_matcher = self.task_problem_matcher.take();
+        self.task_execution_id = (!selected.closed).then(|| selected.execution_id.clone());
+        self.task_label = (!selected.closed).then(|| selected.label.clone());
+        self.task_is_background = selected.is_background;
+        self.task_is_custom = selected.is_custom;
+        self.task_problem_matcher = selected.problem_matcher.take();
+        if let Some(view) = old_view {
+            let label = old_label.unwrap_or_else(|| {
+                if old_execution_id.is_none() {
+                    "Terminal".to_string()
+                } else {
+                    "Task".to_string()
+                }
+            });
+            self.task_terminals.push(TaskTerminal {
+                execution_id: old_execution_id.unwrap_or_default(),
+                label,
+                is_background: old_background,
+                is_custom: old_custom,
+                closed: view.exited.is_some(),
+                problem_matcher: old_matcher,
+                view,
+            });
+        }
+        self.ext_terminal_id = None;
+        self.ext_terminal_name = None;
+    }
+
+    fn on_extra_ext_terminal_event(
+        &mut self,
+        generation: u64,
+        event: TerminalEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self
+            .ext_terminals
+            .iter()
+            .position(|terminal| terminal.view.generation == generation)
+        else {
+            return;
+        };
+        match event {
+            TerminalEvent::Output(bytes) => {
+                let replies = {
+                    let terminal = &mut self.ext_terminals[index];
+                    terminal.view.model.feed(&bytes);
+                    let replies = terminal.view.model.take_responses();
+                    let max = terminal.view.model.scrollback_len();
+                    terminal.view.scroll_back = terminal.view.scroll_back.min(max);
+                    replies
+                };
+                if !replies.is_empty() {
+                    if let Some(terminal) = self.ext_terminals.get(index) {
+                        if let Some(session) = &terminal.view.session {
+                            session.write(&replies);
+                        }
+                    }
+                }
+            }
+            TerminalEvent::Exited(code) => {
+                if let Some(terminal) = self.ext_terminals.get_mut(index) {
+                    terminal.view.exited = Some(code.unwrap_or(-1));
+                    terminal.view.session = None;
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn write_terminal_input(&mut self, bytes: &[u8]) -> bool {
+        let custom_id = if self.task_is_custom {
+            self.task_execution_id.clone()
+        } else {
+            None
+        };
+        let mut pty_id = None;
+        let mut wrote = false;
+        if let Some(view) = self.terminal.as_mut() {
+            if let Some(session) = &view.session {
+                session.write(bytes);
+                wrote = true;
+            } else if view.ext_pty_id.is_some() {
+                pty_id = view.ext_pty_id;
+            }
+            if custom_id.is_some() || pty_id.is_some() {
+                view.scroll_back = 0;
+            }
+        }
+        if let Some(id) = pty_id {
+            if let Some(host) = &self.exthost {
+                wrote |= host.terminal_pty_input(id, String::from_utf8_lossy(bytes).into_owned());
+            }
+        }
+        if let Some(id) = custom_id {
+            if let Some(host) = &self.exthost {
+                wrote |= host.notify_task_input(&id, &String::from_utf8_lossy(bytes));
+            }
+        }
+        wrote
+    }
+
+    pub(super) fn on_ext_pty_write(&mut self, id: i64, data: &str) {
+        let mut replies: Vec<u8> = Vec::new();
+        let mut matched = false;
+        if let Some(view) = self.terminal.as_mut() {
+            if view.ext_pty_id == Some(id) && view.exited.is_none() {
+                view.model.feed(data.as_bytes());
+                replies = view.model.take_responses();
+                let max = view.model.scrollback_len();
+                view.scroll_back = view.scroll_back.min(max);
+                matched = true;
+            }
+        }
+        if !matched {
+            if let Some(terminal) = self
+                .ext_terminals
+                .iter_mut()
+                .find(|terminal| terminal.view.ext_pty_id == Some(id))
+            {
+                let view = &mut terminal.view;
+                if view.exited.is_none() {
+                    view.model.feed(data.as_bytes());
+                    replies = view.model.take_responses();
+                    let max = view.model.scrollback_len();
+                    view.scroll_back = view.scroll_back.min(max);
+                }
+            }
+        }
+        if !replies.is_empty() {
+            if let Some(host) = &self.exthost {
+                host.terminal_pty_input(id, String::from_utf8_lossy(&replies).into_owned());
+            }
+        }
+    }
+
+    pub(super) fn on_ext_pty_exit(&mut self, id: i64, code: Option<i32>) {
+        let mut matched = false;
+        if let Some(view) = self.terminal.as_mut() {
+            if view.ext_pty_id == Some(id) {
                 view.exited = Some(code.unwrap_or(-1));
-                view.session = None;
+                matched = true;
+            }
+        }
+        if !matched {
+            if let Some(terminal) = self
+                .ext_terminals
+                .iter_mut()
+                .find(|terminal| terminal.view.ext_pty_id == Some(id))
+            {
+                terminal.view.exited = Some(code.unwrap_or(-1));
             }
         }
     }
@@ -240,20 +1495,37 @@ impl Workbench {
             return false;
         };
         let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
-        if let Some(view) = self.terminal.as_mut() {
-            if let Some(session) = &view.session {
-                if view.model.bracketed_paste {
-                    session.write(b"\x1b[200~");
-                    session.write(normalized.as_bytes());
-                    session.write(b"\x1b[201~");
-                } else {
-                    session.write(normalized.as_bytes());
+        if self.task_is_custom && self.task_execution_id.is_some() {
+            if self.write_terminal_input(normalized.as_bytes()) {
+                if let Some(view) = self.terminal.as_mut() {
+                    view.scroll_back = 0;
+                    view.selection_anchor = None;
+                    view.selection_head = None;
+                    view.menu_pos = None;
                 }
-                view.scroll_back = 0;
-                view.selection_anchor = None;
-                view.selection_head = None;
-                view.menu_pos = None;
                 return true;
+            }
+            return false;
+        }
+        let target = self
+            .terminal
+            .as_ref()
+            .map(|view| (view.session.is_some(), view.ext_pty_id.is_some(), view.model.bracketed_paste));
+        if let Some((has_session, has_pty, bracketed)) = target {
+            if has_session || has_pty {
+                let payload = if bracketed {
+                    format!("\x1b[200~{normalized}\x1b[201~")
+                } else {
+                    normalized
+                };
+                if self.write_terminal_input(payload.as_bytes()) {
+                    if let Some(view) = self.terminal.as_mut() {
+                        view.selection_anchor = None;
+                        view.selection_head = None;
+                        view.menu_pos = None;
+                    }
+                    return true;
+                }
             }
         }
         false
@@ -282,15 +1554,27 @@ impl Workbench {
         }
     }
 
-    fn terminal_kill(&mut self) {
+    fn terminal_kill(&mut self, cx: &mut Context<Self>) {
+        if self.task_is_custom {
+            if let Some(id) = self.task_execution_id.clone() {
+                self.on_task_terminate(&id, cx);
+            }
+        }
+        let mut pty_id = None;
         if let Some(view) = self.terminal.as_mut() {
             if let Some(session) = view.session.take() {
                 session.kill();
             }
+            pty_id = view.ext_pty_id;
             view.exited = Some(0);
             view.selection_anchor = None;
             view.selection_head = None;
             view.menu_pos = None;
+        }
+        if let Some(id) = pty_id {
+            if let Some(host) = &self.exthost {
+                host.terminal_pty_close(id);
+            }
         }
     }
 
@@ -439,12 +1723,7 @@ impl Workbench {
             }
         };
         if let Some(bytes) = bytes {
-            if let Some(view) = self.terminal.as_mut() {
-                if let Some(session) = &view.session {
-                    session.write(&bytes);
-                }
-                view.scroll_back = 0;
-            }
+            self.write_terminal_input(&bytes);
         }
         cx.notify();
     }
@@ -472,7 +1751,12 @@ impl Workbench {
     // ---- panel rendering ----------------------------------------------------
 
     pub(super) fn render_panel(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let total_diags: usize = self.diagnostics.values().map(|v| v.len()).sum();
+        let total_diags: usize = self
+            .diagnostics
+            .values()
+            .chain(self.task_diagnostics.values())
+            .map(|v| v.len())
+            .sum();
         let tab_btn = |id: &'static str, tab: PanelTab, label: String, cx: &mut Context<Self>| {
             let active = self.panel_tab == tab;
             let class = if active {
@@ -487,6 +1771,7 @@ impl Workbench {
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
+                        this.debug_cancel_console_completions();
                         this.panel_tab = tab;
                         match tab {
                             PanelTab::Terminal => {
@@ -496,10 +1781,13 @@ impl Workbench {
                             PanelTab::DebugConsole => {
                                 this.focus = FocusArea::DebugConsole;
                             }
+                            PanelTab::Chat => {
+                                this.focus = FocusArea::Chat;
+                            }
                             _ => {
                                 if matches!(
                                     this.focus,
-                                    FocusArea::Terminal | FocusArea::DebugConsole
+                                    FocusArea::Terminal | FocusArea::DebugConsole | FocusArea::Chat
                                 ) {
                                     this.focus = FocusArea::Editor;
                                 }
@@ -524,6 +1812,12 @@ impl Workbench {
                 PanelTab::Output,
                 "Output".to_string(),
                 cx,
+            ))
+            .child(tab_btn(
+                "panel-tab-chat",
+                PanelTab::Chat,
+                "Chat".to_string(),
+                cx,
             ));
         if self.debug.has_console() {
             let debug_active = self.panel_tab == PanelTab::DebugConsole;
@@ -540,6 +1834,7 @@ impl Workbench {
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
+                            this.debug_cancel_console_completions();
                             this.panel_tab = PanelTab::DebugConsole;
                             this.focus = FocusArea::DebugConsole;
                             cx.notify();
@@ -553,11 +1848,15 @@ impl Workbench {
                     ),
             );
         }
+        let terminal_tab_label = self
+            .ext_terminal_name
+            .clone()
+            .unwrap_or_else(|| self.terminal_shell_label());
         header = header
             .child(tab_btn(
                 "panel-tab-terminal",
                 PanelTab::Terminal,
-                format!(">_ {}", self.terminal_shell_label()),
+                format!(">_ {terminal_tab_label}"),
                 cx,
             ))
             .child(div().class("panel-spacer"));
@@ -637,7 +1936,7 @@ impl Workbench {
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
-                                this.terminal_kill();
+                                this.terminal_kill(cx);
                                 cx.notify();
                             }),
                         )
@@ -698,7 +1997,7 @@ impl Workbench {
                     cx.listener(|this, _, _, cx| {
                         cx.stop_propagation();
                         this.panel_visible = false;
-                        if matches!(this.focus, FocusArea::Terminal | FocusArea::DebugConsole) {
+                        if matches!(this.focus, FocusArea::Terminal | FocusArea::DebugConsole | FocusArea::Chat) {
                             this.focus = FocusArea::Editor;
                         }
                         cx.notify();
@@ -712,6 +2011,7 @@ impl Workbench {
             PanelTab::Output => self.render_output_body(cx),
             PanelTab::DebugConsole => self.render_debug_console_body(cx),
             PanelTab::Terminal => self.render_terminal_body(cx),
+            PanelTab::Chat => self.render_chat_body(cx),
         };
         div()
             .class("panel")
@@ -722,7 +2022,7 @@ impl Workbench {
 
     fn render_problems_body(&mut self, cx: &mut Context<Self>) -> Div {
         let mut items: Vec<(PathBuf, crate::services::lsp::Diagnostic)> = Vec::new();
-        for (path, list) in &self.diagnostics {
+        for (path, list) in self.diagnostics.iter().chain(self.task_diagnostics.iter()) {
             for diag in list {
                 items.push((path.clone(), diag.clone()));
             }
@@ -809,6 +2109,58 @@ impl Workbench {
             }
         }
         let focused = self.focus == FocusArea::DebugConsole;
+        if !focused && self.debug.console_completions.is_some() {
+            self.debug_cancel_console_completions();
+        }
+        let mut suggestions: Option<Div> = None;
+        if focused {
+            if let Some(state) = self.debug.console_completions.clone() {
+                let mut list = div()
+                    .id("debug-console-completions")
+                    .class("debug-console-suggest");
+                if state.filtered.is_empty() {
+                    list = list
+                        .child(div().class("completion-empty").child("No suggestions"));
+                } else {
+                    let selected = state.selected.min(state.filtered.len() - 1);
+                    let start = selected
+                        .saturating_sub(4)
+                        .min(state.filtered.len().saturating_sub(8));
+                    let end = (start + 8).min(state.filtered.len());
+                    for pos in start..end {
+                        let item_index = state.filtered[pos];
+                        let item = &state.items[item_index];
+                        let class = if pos == selected {
+                            "completion-row active"
+                        } else {
+                            "completion-row"
+                        };
+                        let mut row = div()
+                            .id(format!("debug-completion-row-{item_index}"))
+                            .class(class)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.debug_accept_console_completion(item_index, cx);
+                                }),
+                            );
+                        if !item.kind.is_empty() {
+                            row = row
+                                .child(span().class("completion-kind").child(item.kind.clone()));
+                        }
+                        row = row
+                            .child(span().class("completion-label").child(item.label.clone()));
+                        if !item.detail.is_empty() {
+                            row = row
+                                .child(span().class("completion-detail").child(item.detail.clone()));
+                        }
+                        list = list.child(row);
+                    }
+                }
+                suggestions = Some(list);
+            }
+        }
         let mut input = span().class("debug-console-input");
         if self.debug.console_input.is_empty() {
             input = input.child(span().class("placeholder").child("Evaluate expression"));
@@ -836,11 +2188,14 @@ impl Workbench {
             )
             .child(span().class("debug-console-prompt").child(">"))
             .child(input);
-        div()
+        let mut body = div()
             .id("panel-body")
             .class("panel-body panel-output panel-debug-console debug-console")
-            .child(lines)
-            .child(row)
+            .child(lines);
+        if let Some(suggestions) = suggestions {
+            body = body.child(suggestions);
+        }
+        body.child(row)
     }
 
     fn render_output_body(&self, _cx: &mut Context<Self>) -> Div {
@@ -875,7 +2230,41 @@ impl Workbench {
             .clamp(20, 500) as usize;
         let rows = (((body_h - 12.0) / TERM_LINE_H).floor() as i64)
             .clamp(4, 200) as usize;
+        let mut pty_resize = None;
         if let Some(view) = self.terminal.as_mut() {
+            if view.cols != cols || view.rows != rows {
+                view.model.resize(rows, cols);
+                view.cols = cols;
+                view.rows = rows;
+                if let Some(session) = &view.session {
+                    session.resize(rows as u16, cols as u16);
+                } else if let Some(id) = view.ext_pty_id {
+                    pty_resize = Some((id, rows as u16, cols as u16));
+                }
+                let max_back = view.model.scrollback_len();
+                view.scroll_back = view.scroll_back.min(max_back);
+            }
+        }
+        if let Some((id, rows, cols)) = pty_resize {
+            if let Some(host) = &self.exthost {
+                host.terminal_pty_resize(id, rows, cols);
+            }
+        }
+        for terminal in &mut self.task_terminals {
+            let view = &mut terminal.view;
+            if view.cols != cols || view.rows != rows {
+                view.model.resize(rows, cols);
+                view.cols = cols;
+                view.rows = rows;
+                if let Some(session) = &view.session {
+                    session.resize(rows as u16, cols as u16);
+                }
+                let max_back = view.model.scrollback_len();
+                view.scroll_back = view.scroll_back.min(max_back);
+            }
+        }
+        for terminal in &mut self.ext_terminals {
+            let view = &mut terminal.view;
             if view.cols != cols || view.rows != rows {
                 view.model.resize(rows, cols);
                 view.cols = cols;
@@ -1063,8 +2452,55 @@ impl Workbench {
         let menu_pos = view.menu_pos;
         let mut body = div()
             .id("panel-body")
-            .class("panel-body panel-terminal")
-            .child(terminal);
+            .class("panel-body panel-terminal");
+        if !self.task_terminals.is_empty() || !self.ext_terminals.is_empty() {
+            let primary_label = self
+                .ext_terminal_name
+                .clone()
+                .or_else(|| self.task_label.clone())
+                .unwrap_or_else(|| self.terminal_shell_label());
+            let mut tabs = div()
+                .id("task-terminal-tabs")
+                .class("task-terminal-tabs")
+                .child(
+                    div()
+                        .id("task-terminal-tab-primary")
+                        .class("task-terminal-tab active")
+                        .child(primary_label),
+                );
+            for (index, terminal) in self.task_terminals.iter().enumerate() {
+                let label = terminal.label.clone();
+                tabs = tabs.child(
+                    div()
+                        .id(format!("task-terminal-tab-{index}"))
+                        .class("task-terminal-tab")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.select_task_terminal(index);
+                            cx.notify();
+                        }))
+                        .child(label),
+                );
+            }
+            for terminal in &self.ext_terminals {
+                let id = terminal.id.clone();
+                let label = terminal.name.clone();
+                let tab_id = format!("ext-terminal-tab-{id}");
+                tabs = tabs.child(
+                    div()
+                        .id(tab_id)
+                        .class("task-terminal-tab")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.ext_terminal_show(&id, false, cx);
+                            cx.notify();
+                        }))
+                        .child(label),
+                );
+            }
+            body = body.child(tabs);
+        }
+        body = body.child(terminal);
         if let Some((mx, my)) = menu_pos {
             let menu_item = |id: &'static str, label: &'static str| {
                 div()

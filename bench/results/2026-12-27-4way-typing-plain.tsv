@@ -1,0 +1,68 @@
+app	round	keys	timeouts	sample_lines	sample_bytes	min_ms	median_ms	mean_ms	p90_ms	p95_ms	p99_ms	max_ms	stdev_ms	saved	error
+zed	1	40	0	200	9090	4.31	49.23	48.18	50.81	51.7	63.33	63.33	7.66	1	
+rscode	1	40	0	200	9090	4.89	34.04	32.88	35.54	35.59	40.86	40.86	5.56	1	
+bucode	1	40	0	200	9090	2.19	2.5	2.64	2.92	3.09	5.83	5.83	0.6	1	
+vscode	1	40	0	200	9090	7.2	7.84	8.94	9.71	10.38	38.94	38.94	4.94	1	
+zed	2	40	0	200	9090	19.42	47.09	46.9	50.84	51.08	51.35	51.35	5.06	1	
+bucode	2	40	0	200	9090	2.32	2.45	2.58	2.76	2.87	5.27	5.27	0.47	1	
+vscode	2	40	0	200	9090	8.74	9.51	10.48	10.77	12.55	38.1	38.1	4.57	1	
+rscode	2	40	0	200	9090	3.96	34.6	32.88	36.56	37.4	40.89	40.89	6.7	1	
+bucode	3	40	0	200	9090	2.21	2.39	2.47	2.73	2.82	3.37	3.37	0.23	1	
+rscode	3	40	0	200	9090	4.26	33.91	32.79	35.38	35.52	42.27	42.27	5.87	1	
+zed	3	40	0	200	9090	17.7	51.38	50.43	52.28	52.55	53.96	53.96	5.54	1	
+vscode	3	40	0	200	9090	6.32	6.81	8.25	8.81	10.76	38.77	38.77	5.34	1	
+zed	4	40	0	200	9090	0.79	46.47	44.96	47.78	48.2	49.6	49.6	8.43	1	
+vscode	4	40	0	200	9090	7.02	7.68	8.8	9.38	9.49	42.03	42.03	5.44	1	
+rscode	4	40	0	200	9090	5.83	34.59	32.92	35.95	36.7	40.24	40.24	5.97	1	
+bucode	4	40	0	200	9090	2.23	2.43	2.51	2.85	2.91	3.22	3.22	0.25	1	
+rscode	5	40	0	200	9090	5.1	33.77	32.68	35.63	37.1	38.48	38.48	5.68	1	
+vscode	5	40	0	200	9090	8.81	9.57	10.46	10.82	11.14	39.02	39.02	4.67	1	
+bucode	5	40	0	200	9090	2.24	2.54	2.62	2.78	2.92	6.02	6.02	0.58	1	
+zed	5	40	0	200	9090	2.16	50.71	49.38	51.28	52.11	54.06	54.06	7.74	1	
+
+# summary (all key presses pooled)
+app	metric	value	runs	errors
+bucode	min_ms	2.19	5	0
+bucode	median_ms	2.46	5	0
+bucode	mean_ms	2.57	5	0
+bucode	p90_ms	2.83	5	0
+bucode	p95_ms	3.0	5	0
+bucode	p99_ms	5.27	5	0
+bucode	max_ms	6.02	5	0
+bucode	stdev_ms	0.46	5	0
+bucode	run_median_min_ms	2.39	5	0
+bucode	run_median_max_ms	2.54	5	0
+bucode	keys	200	5	0
+rscode	min_ms	3.96	5	0
+rscode	median_ms	34.26	5	0
+rscode	mean_ms	32.83	5	0
+rscode	p90_ms	35.86	5	0
+rscode	p95_ms	37.1	5	0
+rscode	p99_ms	40.86	5	0
+rscode	max_ms	42.27	5	0
+rscode	stdev_ms	5.91	5	0
+rscode	run_median_min_ms	33.77	5	0
+rscode	run_median_max_ms	34.6	5	0
+rscode	keys	200	5	0
+vscode	min_ms	6.32	5	0
+vscode	median_ms	8.81	5	0
+vscode	mean_ms	9.39	5	0
+vscode	p90_ms	10.39	5	0
+vscode	p95_ms	11.14	5	0
+vscode	p99_ms	38.94	5	0
+vscode	max_ms	42.03	5	0
+vscode	stdev_ms	5.04	5	0
+vscode	run_median_min_ms	6.81	5	0
+vscode	run_median_max_ms	9.57	5	0
+vscode	keys	200	5	0
+zed	min_ms	0.79	5	0
+zed	median_ms	49.55	5	0
+zed	mean_ms	47.97	5	0
+zed	p90_ms	51.67	5	0
+zed	p95_ms	52.11	5	0
+zed	p99_ms	53.96	5	0
+zed	max_ms	63.33	5	0
+zed	stdev_ms	7.2	5	0
+zed	run_median_min_ms	46.47	5	0
+zed	run_median_max_ms	51.38	5	0
+zed	keys	200	5	0

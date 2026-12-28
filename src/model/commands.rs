@@ -98,6 +98,12 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Ctrl+\\"),
     },
     Command {
+        id: "view.split_editor_down",
+        title: "Split Editor Down",
+        group: CommandGroup::View,
+        keybinding: Some("Ctrl+K Ctrl+\\"),
+    },
+    Command {
         id: "view.close_editor_group",
         title: "Close Editor Group",
         group: CommandGroup::View,
@@ -146,16 +152,34 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Ctrl+Space"),
     },
     Command {
+        id: "editor.action.inlineSuggest.trigger",
+        title: "Trigger Inline Suggestion",
+        group: CommandGroup::Edit,
+        keybinding: Some("Alt+\\"),
+    },
+    Command {
         id: "editor.hover",
         title: "Show Hover",
         group: CommandGroup::Edit,
         keybinding: Some("Ctrl+K Ctrl+I"),
     },
     Command {
+        id: "editor.signature_help",
+        title: "Trigger Parameter Hints",
+        group: CommandGroup::Edit,
+        keybinding: Some("Ctrl+Shift+Space"),
+    },
+    Command {
         id: "editor.format",
         title: "Format Document",
         group: CommandGroup::Edit,
         keybinding: Some("Shift+Alt+F"),
+    },
+    Command {
+        id: "editor.format_selection",
+        title: "Format Selection",
+        group: CommandGroup::Edit,
+        keybinding: Some("Ctrl+K Ctrl+F"),
     },
     Command {
         id: "editor.rename",
@@ -230,6 +254,18 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Ctrl+A"),
     },
     Command {
+        id: "editor.expand_selection_range",
+        title: "Expand Selection",
+        group: CommandGroup::Selection,
+        keybinding: Some("Shift+Alt+Right"),
+    },
+    Command {
+        id: "editor.shrink_selection_range",
+        title: "Shrink Selection",
+        group: CommandGroup::Selection,
+        keybinding: Some("Shift+Alt+Left"),
+    },
+    Command {
         id: "view.command_palette",
         title: "Show All Commands",
         group: CommandGroup::View,
@@ -284,6 +320,12 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Ctrl+Shift+O"),
     },
     Command {
+        id: "go.workspace_symbol",
+        title: "Go to Symbol in Workspace...",
+        group: CommandGroup::Go,
+        keybinding: Some("Ctrl+T"),
+    },
+    Command {
         id: "go.to_line",
         title: "Go to Line/Column...",
         group: CommandGroup::Go,
@@ -334,6 +376,12 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "debug.create_launch",
         title: "Create launch.json",
+        group: CommandGroup::Run,
+        keybinding: None,
+    },
+    Command {
+        id: "debug.add_inline_breakpoint",
+        title: "Add Inline Breakpoint",
         group: CommandGroup::Run,
         keybinding: None,
     },
@@ -456,6 +504,12 @@ pub const COMMANDS: &[Command] = &[
         title: "Show Debug Console",
         group: CommandGroup::View,
         keybinding: Some("Ctrl+Shift+Y"),
+    },
+    Command {
+        id: "view.chat",
+        title: "Show Chat",
+        group: CommandGroup::View,
+        keybinding: Some("Ctrl+Alt+I"),
     },
     Command {
         id: "terminal.toggle",

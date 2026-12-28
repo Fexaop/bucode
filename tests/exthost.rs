@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use bucode::services::exthost::{
     ActiveEditorSnapshot, CommandContribution, ExtDebugBreakpoint, ExtDebugSession, ExtEdit,
-    ExtHostEvent, ExtHostMessage, ExtPosition, ExtTextChange, ExtensionHost,
-    ExtensionHostOptions, ExtensionInfo,
+    ExtFileOperation, ExtHostEvent, ExtHostMessage, ExtPosition, ExtSelection, ExtTextChange,
+    ExtWorkspaceTextEdit, ExtensionHost, ExtensionHostOptions, ExtensionInfo,
 };
 use serde_json::{Value, json};
 
@@ -167,6 +167,41 @@ fn command_exists(commands: &[CommandContribution], id: &str) -> Option<CommandC
     commands.iter().find(|c| c.command == id).cloned()
 }
 
+fn wait_language_response(
+    h: &mut HostHarness,
+    id: i64,
+    timeout: Duration,
+) -> (String, bool, bool, Value, Option<String>) {
+    let event = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::LanguageResponse { request_id, .. } if *request_id == id)
+        })
+        .unwrap_or_else(|| panic!("timed out waiting for language response {id}"));
+    match event {
+        ExtHostEvent::LanguageResponse {
+            kind,
+            matched,
+            ok,
+            result,
+            error,
+            ..
+        } => (kind, matched, ok, result, error),
+        other => unreachable!("unexpected event: {other:?}"),
+    }
+}
+
+fn wait_info_message(h: &mut HostHarness, timeout: Duration, prefix: &str) -> String {
+    let event = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::Message { level, text } if level == "info" && text.starts_with(prefix))
+        })
+        .unwrap_or_else(|| panic!("timed out waiting for message '{prefix}'; events: {:?}", h.events));
+    match event {
+        ExtHostEvent::Message { text, .. } => text,
+        other => unreachable!("unexpected: {other:?}"),
+    }
+}
+
 fn process_gone(pid: u32) -> bool {
     let stat = Path::new("/proc").join(pid.to_string());
     if !stat.exists() {
@@ -266,6 +301,7 @@ fn host_runs_fixture_extension_end_to_end() {
                 request_id,
                 ok,
                 error,
+                ..
             } => {
                 result = Some((request_id, ok, error));
             }
@@ -370,6 +406,7 @@ fn activation_error_extension_does_not_kill_host() {
             request_id,
             ok,
             error,
+            ..
         } => {
             assert_eq!(request_id, 7);
             assert!(!ok);
@@ -459,6 +496,14 @@ exports.activate = function () {
       'changed:' + event.document.getText() + ':' + event.document.lineCount + ':' + event.document.languageId + ':' + event.document.version
     );
   });
+  const closedSub = vscode.workspace.onDidCloseTextDocument(function (doc) {
+    vscode.window.showInformationMessage(
+      'closed:' + doc.uri.fsPath + ':' + vscode.workspace.textDocuments.length
+    );
+  });
+  void openedSub;
+  void changedSub;
+  void closedSub;
 
   vscode.commands.registerCommand('sample.config', function () {
     const cfg = vscode.workspace.getConfiguration('sample');
@@ -589,6 +634,21 @@ exports.activate = function () {
         other => unreachable!("unexpected: {other:?}"),
     }
 
+    // Closing removes the document from workspace.textDocuments and fires
+    // onDidCloseTextDocument with the final snapshot.
+    assert!(h.host.did_close(&doc_path));
+    let closed = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::Message { text, .. } if text.starts_with("closed:"))
+        })
+        .expect("did_close should fire onDidCloseTextDocument");
+    match closed {
+        ExtHostEvent::Message { text, .. } => {
+            assert_eq!(text, format!("closed:{}:0", doc_path.display()));
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+
     let code = h.shutdown_and_wait(timeout);
     assert_eq!(code, Some(0));
     let _ = fs::remove_dir_all(&root);
@@ -682,10 +742,292 @@ fn default_extensions_dirs_include_workspace_local_dir() {
 }
 
 #[test]
+fn ui_messages_quick_pick_and_input_box_round_trip() {
+    let root = temp_root("ui");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    let source = r#"
+const vscode = require('vscode');
+
+exports.activate = function () {
+  vscode.commands.registerCommand('sample.ui', async function () {
+    const action = await vscode.window.showInformationMessage('pick action', 'One', { title: 'Two' });
+    vscode.window.showInformationMessage('action:' + (typeof action === 'string' ? action : action && action.title));
+    const picked = await vscode.window.showQuickPick(['alpha', { label: 'beta', description: 'second' }], { placeHolder: 'pick one', title: 'Pick' });
+    vscode.window.showInformationMessage('picked:' + (typeof picked === 'string' ? picked : picked && picked.label));
+    const typed = await vscode.window.showInputBox({ prompt: 'name?', placeHolder: 'type it', value: 'pre' });
+    vscode.window.showInformationMessage('typed:' + typed);
+    return true;
+  });
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "ui",
+        &json!({
+            "name": "ui-ext",
+            "version": "1.0.0",
+            "main": "index.js",
+            "activationEvents": ["onCommand:sample.ui"],
+            "contributes": { "commands": [{ "command": "sample.ui", "title": "UI" }] }
+        }),
+        "index.js",
+        source,
+    );
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    h.wait_ready(timeout);
+    assert!(h.host.execute_command("sample.ui", 91));
+    let mut messages = Vec::new();
+    let mut saw_action = false;
+    let mut saw_pick = false;
+    let mut saw_input = false;
+    let mut command_ok = None;
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline && command_ok.is_none() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let event = match h.rx.recv_timeout(remaining) {
+            Ok(event) => event,
+            Err(_) => break,
+        };
+        match event {
+            ExtHostEvent::UiRequest {
+                request_id,
+                kind,
+                message,
+                title,
+                prompt,
+                placeholder,
+                value,
+                password,
+                can_pick_many,
+                items,
+                ..
+            } if kind == "message" => {
+                saw_action = true;
+                assert_eq!(message, "pick action");
+                let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+                assert_eq!(labels, vec!["One", "Two"]);
+                h.host.respond_ui(request_id, json!(1));
+            }
+            ExtHostEvent::UiRequest {
+                request_id,
+                kind,
+                title,
+                placeholder,
+                can_pick_many,
+                items,
+                ..
+            } if kind == "quickPick" => {
+                saw_pick = true;
+                assert_eq!(title, "Pick");
+                assert_eq!(placeholder, "pick one");
+                assert!(!can_pick_many);
+                assert_eq!(items.len(), 2);
+                assert_eq!(items[0].label, "alpha");
+                assert_eq!(items[1].label, "beta");
+                assert_eq!(items[1].description, "second");
+                h.host.respond_ui(request_id, json!(1));
+            }
+            ExtHostEvent::UiRequest {
+                request_id,
+                kind,
+                prompt,
+                placeholder,
+                value,
+                password,
+                ..
+            } if kind == "inputBox" => {
+                saw_input = true;
+                assert_eq!(prompt, "name?");
+                assert_eq!(placeholder, "type it");
+                assert_eq!(value, "pre");
+                assert!(!password);
+                h.host
+                    .respond_ui(request_id, Value::String("typed value".into()));
+            }
+            ExtHostEvent::Message { text, .. } => messages.push(text),
+            ExtHostEvent::CommandResult {
+                request_id,
+                ok,
+                error,
+                ..
+            } => {
+                assert_eq!(request_id, 91);
+                assert!(ok, "ui command failed: {error:?}");
+                command_ok = Some(ok);
+            }
+            other => h.events.push(other),
+        }
+    }
+    assert!(saw_action && saw_pick && saw_input);
+    assert_eq!(command_ok, Some(true));
+    assert!(messages.iter().any(|m| m == "action:Two"), "{messages:?}");
+    assert!(messages.iter().any(|m| m == "picked:beta"), "{messages:?}");
+    assert!(
+        messages.iter().any(|m| m == "typed:typed value"),
+        "{messages:?}"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn terminal_api_creates_sends_text_shows_and_disposes() {
+    let root = temp_root("term-api");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    let source = r#"
+const vscode = require('vscode');
+
+exports.activate = function () {
+  vscode.commands.registerCommand('sample.term', function () {
+    const terminal = vscode.window.createTerminal({
+      name: 'Ext Term',
+      shellPath: '/bin/sh',
+      shellArgs: ['-l'],
+      cwd: '/tmp',
+      env: { FOO: 'bar' },
+    });
+    vscode.window.showInformationMessage('term:' + vscode.window.terminals.length + ':' + (vscode.window.terminals[0] === terminal));
+    terminal.show(true);
+    terminal.sendText('hello', true);
+    terminal.sendText('prompt', false);
+    const closed = [];
+    terminal.onDidClose(() => closed.push('closed'));
+    terminal.dispose();
+    vscode.window.showInformationMessage('after:' + vscode.window.terminals.length + ':' + String(vscode.window.activeTerminal) + ':' + closed.join(','));
+    return true;
+  });
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "term",
+        &json!({
+            "name": "term-ext",
+            "version": "1.0.0",
+            "main": "index.js",
+            "activationEvents": ["onCommand:sample.term"],
+            "contributes": { "commands": [{ "command": "sample.term", "title": "Terminal" }] }
+        }),
+        "index.js",
+        source,
+    );
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    h.wait_ready(timeout);
+    assert!(h.host.execute_command("sample.term", 71));
+    let mut messages = Vec::new();
+    let mut terminal_id: Option<i64> = None;
+    let mut saw_create = false;
+    let mut saw_show = false;
+    let mut saw_text = false;
+    let mut saw_dispose = false;
+    let mut command_ok = None;
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline && command_ok.is_none() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let event = match h.rx.recv_timeout(remaining) {
+            Ok(event) => event,
+            Err(_) => break,
+        };
+        match event {
+            ExtHostEvent::TerminalCreate {
+                id,
+                name,
+                shell_path,
+                shell_args,
+                cwd,
+                env,
+                pty: _,
+            } => {
+                saw_create = true;
+                assert_eq!(name, "Ext Term");
+                assert_eq!(shell_path.as_deref(), Some("/bin/sh"));
+                assert_eq!(shell_args, vec!["-l"]);
+                assert_eq!(cwd.as_deref(), Some(std::path::Path::new("/tmp")));
+                assert_eq!(env.get("FOO").map(String::as_str), Some("bar"));
+                terminal_id = Some(id);
+            }
+            ExtHostEvent::TerminalShow {
+                id,
+                preserve_focus,
+            } => {
+                saw_show = true;
+                assert_eq!(Some(id), terminal_id);
+                assert!(preserve_focus);
+            }
+            ExtHostEvent::TerminalSendText {
+                id,
+                text,
+                add_newline,
+            } => {
+                saw_text = true;
+                assert_eq!(Some(id), terminal_id);
+                if text == "hello" {
+                    assert!(add_newline);
+                } else {
+                    assert_eq!(text, "prompt");
+                    assert!(!add_newline);
+                }
+            }
+            ExtHostEvent::TerminalDispose { id } => {
+                saw_dispose = true;
+                assert_eq!(Some(id), terminal_id);
+            }
+            ExtHostEvent::Message { text, .. } => messages.push(text),
+            ExtHostEvent::CommandResult {
+                request_id,
+                ok,
+                error,
+                ..
+            } => {
+                assert_eq!(request_id, 71);
+                assert!(ok, "terminal command failed: {error:?}");
+                command_ok = Some(ok);
+            }
+            other => h.events.push(other),
+        }
+    }
+    assert!(saw_create && saw_show && saw_text && saw_dispose);
+    assert_eq!(command_ok, Some(true));
+    assert!(messages.iter().any(|m| m == "term:1:true"), "{messages:?}");
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.starts_with("after:0:undefined:closed")),
+        "{messages:?}"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn send_serializes_messages_for_protocol() {
     // The enum serialization is part of the stdin protocol contract.
     let value = serde_json::to_value(ExtHostMessage::AckEdit { id: 3, ok: true }).unwrap();
     assert_eq!(value, json!({ "type": "ackEdit", "id": 3, "ok": true }));
+    let value = serde_json::to_value(ExtHostMessage::AckSettingUpdate {
+        id: 4,
+        ok: false,
+        error: Some("denied".into()),
+    })
+    .unwrap();
+    assert_eq!(
+        value,
+        json!({ "type": "ackSettingUpdate", "id": 4, "ok": false, "error": "denied" })
+    );
     let value = serde_json::to_value(ExtHostMessage::DidChange {
         path: PathBuf::from("/tmp/a"),
         text: "x".into(),
@@ -813,7 +1155,13 @@ exports.activate = function (context) {
         .wait_for(timeout, |e| matches!(e, ExtHostEvent::SettingUpdate { .. }))
         .expect("configuration.update should notify the workbench");
     match update {
-        ExtHostEvent::SettingUpdate { key, value, target } => {
+        ExtHostEvent::SettingUpdate {
+            request_id,
+            key,
+            value,
+            target,
+        } => {
+            assert!(request_id > 0);
             assert_eq!(key, "sample.value");
             assert_eq!(value, json!("updated"));
             assert_eq!(target, None);
@@ -826,7 +1174,13 @@ exports.activate = function (context) {
         })
         .expect("workspace configuration.update should notify the workbench");
     match ws_update {
-        ExtHostEvent::SettingUpdate { key, value, target } => {
+        ExtHostEvent::SettingUpdate {
+            request_id,
+            key,
+            value,
+            target,
+        } => {
+            assert!(request_id > 0);
             assert_eq!(key, "sample.workspaceSetting");
             assert_eq!(value, json!("ws"));
             assert_eq!(target, Some(2));
@@ -834,11 +1188,21 @@ exports.activate = function (context) {
         other => unreachable!("unexpected: {other:?}"),
     }
     let opened = h
-        .wait_for(timeout, |e| matches!(e, ExtHostEvent::OpenDocument { .. }))
-        .expect("vscode.openWith should emit OpenDocument instead of failing");
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::ShowDocument { .. }))
+        .expect("vscode.openWith should emit ShowDocument instead of failing");
     match opened {
-        ExtHostEvent::OpenDocument { path } => {
+        ExtHostEvent::ShowDocument {
+            request_id,
+            path,
+            selection,
+            preserve_focus,
+            preview,
+        } => {
             assert_eq!(path, workspace.join("disk.txt"));
+            assert_eq!(selection, None);
+            assert!(!preserve_focus);
+            assert!(!preview);
+            assert!(h.host.ack_request(request_id, true, None));
         }
         other => unreachable!("unexpected: {other:?}"),
     }
@@ -1174,6 +1538,1432 @@ exports.activate = function (context) {
 }
 
 #[test]
+fn webview_view_providers_resolve_lazily_and_message_both_ways() {
+    let root = temp_root("webview-view");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    let source = r#"
+const vscode = require('vscode');
+let providerRegistration;
+exports.activate = function () {
+  providerRegistration = vscode.window.registerWebviewViewProvider('demo.webviewView', {
+    async resolveWebviewView(webviewView, context, token) {
+      webviewView.webview.options = { enableScripts: true };
+      webviewView.title = 'Demo Webview View';
+      webviewView.description = 'Resolved provider view';
+      webviewView.webview.onDidReceiveMessage((msg) => {
+        vscode.window.showInformationMessage('view-msg:' + msg.type + ':' + msg.data);
+        webviewView.webview.html = '<h1>View Updated</h1><p>Got ' + msg.data + '</p>';
+        webviewView.webview.postMessage({ type: 'view-pong', data: msg.data });
+      });
+      webviewView.onDidDispose(() => {
+        vscode.window.showInformationMessage('view-disposed');
+      });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      webviewView.webview.html = '<html><body><h1>View Content</h1><button id="view-ping" data-message="ping">Ping View</button></body></html>';
+      vscode.window.showInformationMessage(
+        'view-resolved:' + webviewView.viewType + ':' + webviewView.visible + ':' + webviewView.title
+      );
+      webviewView.show();
+    },
+  });
+  vscode.commands.registerCommand('demo.disposeViewProvider', () => {
+    if (providerRegistration) providerRegistration.dispose();
+  });
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "webview-view",
+        &json!({
+            "name": "webview-view",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "index.js",
+            "activationEvents": ["onView:demo.webviewView"],
+            "contributes": {
+                "commands": [{ "command": "demo.disposeViewProvider", "title": "Dispose View Provider" }],
+                "views": {
+                    "explorer": [
+                        { "id": "demo.webviewView", "name": "Demo Webview View", "type": "webview" }
+                    ]
+                }
+            }
+        }),
+        "index.js",
+        source,
+    );
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    let (extensions, _) = h.wait_ready(timeout);
+    assert_eq!(extensions[0].views[0].kind, "webview");
+    // No provider exists until the view is resolved.
+    assert!(h.host.resolve_webview_view("demo.webviewView"));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::WebviewViewUpdate { view_id, html } if view_id == "demo.webviewView" && html.contains("View Content"))
+    })
+    .expect("webview view html update");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "view-resolved:demo.webviewView:true:Demo Webview View")
+    })
+    .expect("provider should see WebviewView fields");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::WebviewViewShow { view_id } if view_id == "demo.webviewView")
+    })
+    .expect("webviewView.show should emit show event");
+
+    assert!(h
+        .host
+        .webview_view_message("demo.webviewView", json!({"type": "click", "id": "view-ping", "data": "ping"})));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "view-msg:click:ping")
+    })
+    .expect("extension receives webview view message");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::WebviewViewPostMessage { view_id, message }
+            if view_id == "demo.webviewView" && *message == json!({"type": "view-pong", "data": "ping"}))
+    })
+    .expect("webview view postMessage event");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::WebviewViewUpdate { view_id, html } if view_id == "demo.webviewView" && html.contains("View Updated"))
+    })
+    .expect("webview view html update after message");
+
+    assert!(h.host.execute_command("demo.disposeViewProvider", 9));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "view-disposed")
+    })
+    .expect("provider disposal should dispose the WebviewView");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::CommandResult { request_id: 9, .. })
+    });
+
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn uri_handlers_activate_lazily_and_receive_parsed_uris() {
+    let root = temp_root("uri-handler");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    let source = r#"
+const vscode = require('vscode');
+let registration;
+exports.activate = function () {
+  registration = vscode.window.registerUriHandler({
+    async handleUri(uri) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      vscode.window.showInformationMessage(
+        'uri:' +
+          uri.scheme +
+          ':' +
+          uri.authority +
+          ':' +
+          uri.path +
+          ':' +
+          uri.query +
+          ':' +
+          uri.fragment +
+          ':' +
+          uri.toString()
+      );
+    },
+  });
+  vscode.commands.registerCommand('demo.disposeUriHandler', () => {
+    if (registration) registration.dispose();
+  });
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "uri-demo",
+        &json!({
+            "name": "uri-demo",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "index.js",
+            "activationEvents": ["onUri"],
+            "contributes": {
+                "commands": [
+                    { "command": "demo.disposeUriHandler", "title": "Dispose URI Handler" }
+                ]
+            }
+        }),
+        "index.js",
+        source,
+    );
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    let _ = h.wait_ready(timeout);
+    assert!(h
+        .host
+        .handle_uri("bucode://acme/auth/callback?code=abc&state=1#frag"));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text
+            == "uri:bucode:acme:/auth/callback:code=abc&state=1:frag:bucode://acme/auth/callback?code=abc&state=1#frag")
+    })
+    .expect("URI handler should receive the parsed URI");
+
+    assert!(h.host.execute_command("demo.disposeUriHandler", 51));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::CommandResult { request_id: 51, .. })
+    });
+    assert!(h.host.handle_uri("bucode://acme/after-dispose"));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Log { message } if message.contains("no URI handler registered"))
+    })
+    .expect("disposed URI handler should not be called");
+
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn webview_panel_serializers_restore_panels_and_can_be_disposed() {
+    let root = temp_root("webview-serializer");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    let source = r#"
+const vscode = require('vscode');
+let serializerRegistration;
+exports.activate = function () {
+  serializerRegistration = vscode.window.registerWebviewPanelSerializer('demo.serializer', {
+    async deserializeWebviewPanel(panel, state) {
+      vscode.window.showInformationMessage(
+        'restored:' + panel.viewType + ':' + state.count + ':' + panel.title
+      );
+      panel.title = 'Restored ' + state.count;
+      panel.webview.html = '<h1>Restored ' + state.count + '</h1><button id="restored-btn">Count</button>';
+      panel.webview.onDidReceiveMessage((msg) => {
+        panel.webview.html = '<h1>Count ' + msg.value + '</h1>';
+        panel.webview.postMessage({ type: 'restored-pong', value: msg.value });
+      });
+    },
+  });
+  vscode.commands.registerCommand('demo.disposeSerializer', () => {
+    if (serializerRegistration) serializerRegistration.dispose();
+  });
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "serializer-demo",
+        &json!({
+            "name": "serializer-demo",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "index.js",
+            "activationEvents": ["onWebviewPanel:demo.serializer"],
+            "contributes": {
+                "commands": [
+                    { "command": "demo.disposeSerializer", "title": "Dispose Serializer" }
+                ]
+            }
+        }),
+        "index.js",
+        source,
+    );
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    let _ = h.wait_ready(timeout);
+    assert!(h
+        .host
+        .restore_webview_panel("webview-restored-1", "demo.serializer", "Old Title", json!({"count": 3})));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "restored:demo.serializer:3:Old Title")
+    })
+    .expect("serializer should be activated and receive state");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::WebviewUpdate { panel_id, html }
+            if panel_id == "webview-restored-1" && html.contains("Restored 3"))
+    })
+    .expect("restored panel html update should keep the supplied panel id");
+
+    assert!(h.host.webview_message(
+        "webview-restored-1",
+        json!({"type": "inc", "value": 4})
+    ));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::WebviewUpdate { panel_id, html }
+            if panel_id == "webview-restored-1" && html.contains("Count 4"))
+    })
+    .expect("messages should reach the restored panel");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::WebviewPostMessage { panel_id, message }
+            if panel_id == "webview-restored-1" && *message == json!({"type": "restored-pong", "value": 4}))
+    })
+    .expect("restored panel postMessage should reach the parent");
+
+    assert!(h.host.execute_command("demo.disposeSerializer", 61));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::CommandResult { request_id: 61, .. })
+    });
+    assert!(h
+        .host
+        .restore_webview_panel("webview-restored-2", "demo.serializer", "No Serializer", json!({})));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Log { message } if message.contains("no webview panel serializer registered"))
+    })
+    .expect("disposed serializer should not restore panels");
+
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn task_providers_fetch_and_execute_shell_and_process_tasks() {
+    let root = temp_root("tasks");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    let provider_source = r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  vscode.tasks.registerTaskProvider('demo', {
+    provideTasks() {
+      const root = vscode.workspace.workspaceFolders[0].uri.fsPath;
+      const build = new vscode.Task(
+        { type: 'demo', label: 'build' },
+        vscode.TaskScope.Workspace,
+        'Build Demo',
+        'demo',
+        new vscode.ShellExecution('echo', ['build', 'with space'], { cwd: root, env: { DEMO: 'yes' } }),
+        '$demo'
+      );
+      build.group = vscode.TaskGroup.Build;
+      build.detail = 'Builds demo';
+      const proc = new vscode.Task(
+        { type: 'demo', label: 'proc' },
+        vscode.TaskScope.Workspace,
+        'Process Demo',
+        'demo',
+        new vscode.ProcessExecution('/bin/echo', ['hello'], { env: { PROC: '1' } })
+      );
+      proc.isBackground = true;
+      return [build, proc];
+    },
+    resolveTask(task) {
+      return task;
+    },
+  });
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "task-provider",
+        &json!({
+            "name": "task-provider",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "index.js",
+            "activationEvents": ["onTaskType:demo"],
+            "contributes": {}
+        }),
+        "index.js",
+        provider_source,
+    );
+    let runner_source = r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  const started = [];
+  const ended = [];
+  let firstExecution;
+  let secondExecution;
+  vscode.tasks.onDidStartTask((e) => {
+    started.push(e.execution.task.name);
+    const group = e.execution.task.group ? e.execution.task.group.id : '-';
+    const detail = e.execution.task.detail || 'none';
+    vscode.window.showInformationMessage('task-start:' + e.execution.task.name + ':' + group + ':' + detail);
+  });
+  vscode.tasks.onDidEndTask((e) => {
+    ended.push(e.execution.task.name);
+    vscode.window.showInformationMessage(
+      'task-end:' + e.execution.task.name + ':' + started.length + ':' + ended.length
+    );
+  });
+  vscode.commands.registerCommand('demo.runTasks', async () => {
+    const provider = vscode.extensions.getExtension('acme.task-provider');
+    vscode.window.showInformationMessage('provider-before:' + provider.isActive);
+    const tasks = await vscode.tasks.fetchTasks({ type: 'demo' });
+    vscode.window.showInformationMessage(
+      'tasks:' +
+        tasks
+          .map(
+            (t) =>
+              t.name +
+              '/' +
+              (t.group ? t.group.id : '-') +
+              '/' +
+              (t.detail || 'none') +
+              '/' +
+              t.problemMatchers.join('|') +
+              '/' +
+              t.isBackground
+          )
+          .join(',')
+    );
+    vscode.window.showInformationMessage('provider-after:' + provider.isActive);
+    firstExecution = await vscode.tasks.executeTask(tasks[0]);
+    vscode.window.showInformationMessage(
+      'active:' + vscode.tasks.taskExecutions.length + ':' + firstExecution.task.name
+    );
+    secondExecution = await vscode.tasks.executeTask(tasks[1]);
+    vscode.window.showInformationMessage(
+      'active2:' + vscode.tasks.taskExecutions.length + ':' + secondExecution.task.name
+    );
+  });
+  vscode.commands.registerCommand('demo.terminateFirst', () => {
+    if (firstExecution) firstExecution.terminate();
+  });
+  vscode.commands.registerCommand('demo.disposeTaskProvider', async () => {
+    const provider = vscode.extensions.getExtension('acme.task-provider');
+    vscode.window.showInformationMessage('provider-active:' + provider.isActive);
+    // Disposing happens through the provider command registered below.
+    await vscode.commands.executeCommand('demo.disposeProviderRegistration');
+    const remaining = await vscode.tasks.fetchTasks({ type: 'demo' });
+    vscode.window.showInformationMessage('after-dispose:' + remaining.length);
+  });
+};
+"#;
+    // Add provider disposal command to the provider extension.
+    let mut provider_with_dispose = provider_source.replace(
+        "  vscode.tasks.registerTaskProvider('demo', {",
+        "  const registration = vscode.tasks.registerTaskProvider('demo', {"
+    );
+    provider_with_dispose = provider_with_dispose.replace(
+        "    resolveTask(task) {\n      return task;\n    },\n  });",
+        "    resolveTask(task) {\n      return task;\n    },\n  });\n  vscode.commands.registerCommand('demo.disposeProviderRegistration', () => registration.dispose());"
+    );
+    // Overwrite provider extension with disposal command registered.
+    write_extension(
+        &extensions_dir,
+        "task-provider",
+        &json!({
+            "name": "task-provider",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "index.js",
+            "activationEvents": ["onTaskType:demo"],
+            "contributes": {}
+        }),
+        "index.js",
+        &provider_with_dispose,
+    );
+    write_extension(
+        &extensions_dir,
+        "task-runner",
+        &json!({
+            "name": "task-runner",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "index.js",
+            "activationEvents": [
+                "onCommand:demo.runTasks",
+                "onCommand:demo.terminateFirst",
+                "onCommand:demo.disposeTaskProvider"
+            ],
+            "contributes": {
+                "commands": [
+                    { "command": "demo.runTasks", "title": "Run Tasks" },
+                    { "command": "demo.terminateFirst", "title": "Terminate First Task" },
+                    { "command": "demo.disposeTaskProvider", "title": "Dispose Task Provider" }
+                ]
+            }
+        }),
+        "index.js",
+        runner_source,
+    );
+
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace.clone()),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    let _ = h.wait_ready(timeout);
+    assert!(h.host.execute_command("demo.runTasks", 71));
+
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "provider-before:false")
+    })
+    .expect("task provider extension starts inactive");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. }
+            if text == "tasks:Build Demo/build/Builds demo/$demo/false,Process Demo/-/none//true")
+    })
+    .expect("fetchTasks should return provider tasks");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "provider-after:true")
+    })
+    .expect("fetchTasks should activate onTaskType extensions");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. }
+            if text == "task-start:Build Demo:build:Builds demo")
+    })
+    .expect("shell task start event");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. }
+            if text == "task-start:Process Demo:-:none")
+    })
+    .expect("process task start event");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "active2:2:Process Demo")
+    })
+    .expect("both task executions should be tracked");
+
+    let build_id = match h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::TerminalCreate { name, .. } if name == "Build Demo")
+        })
+        .expect("shell task terminal")
+    {
+        ExtHostEvent::TerminalCreate {
+            id, cwd, env, ..
+        } => {
+            assert_eq!(cwd.as_deref(), Some(workspace.as_path()));
+            assert_eq!(env.get("DEMO").map(String::as_str), Some("yes"));
+            id
+        }
+        _ => unreachable!(),
+    };
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::TerminalSendText { text, .. } if text == "echo build 'with space'")
+    })
+    .expect("shell task command sent to terminal");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::TerminalCreate { name, shell_path, shell_args, env, .. }
+            if name == "Process Demo"
+                && shell_path.as_deref() == Some("/bin/echo")
+                && shell_args == &vec!["hello".to_string()]
+                && env.get("PROC").map(String::as_str) == Some("1"))
+    })
+    .expect("process task terminal");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::TerminalShow { .. })
+    })
+    .expect("task terminals should be revealed");
+
+    assert!(h.host.execute_command("demo.terminateFirst", 72));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::TerminalDispose { id } if *id == build_id)
+    })
+    .expect("terminating task should dispose its terminal");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "task-end:Build Demo:2:1")
+    })
+    .expect("task end event after termination");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::CommandResult { request_id: 72, ok: true, .. })
+    });
+
+    assert!(h.host.execute_command("demo.disposeTaskProvider", 73));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "provider-active:true")
+    })
+    .expect("provider stays active after registration disposal");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "after-dispose:0")
+    })
+    .expect("disposed task provider should stop returning tasks");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::CommandResult { request_id: 73, ok: true, .. })
+    });
+
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn terminal_profile_providers_launch_lazily_and_can_be_disposed() {
+    let root = temp_root("terminal-profile");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    let provider_source = r#"
+const vscode = require('vscode');
+let registration;
+exports.activate = function () {
+  registration = vscode.window.registerTerminalProfileProvider('acme.shell', {
+    async provideTerminalProfile(token) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      vscode.window.showInformationMessage(
+        'profile-request:' + token.isCancellationRequested
+      );
+      return new vscode.TerminalProfile({
+        name: 'Demo Profile',
+        shellPath: '/bin/sh',
+        shellArgs: ['-l'],
+        cwd: vscode.workspace.workspaceFolders[0].uri,
+        env: { PROFILE_MARK: 'ok' },
+      });
+    },
+  });
+  vscode.commands.registerCommand('provider.disposeProfile', () => registration.dispose());
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "profile-demo",
+        &json!({
+            "name": "profile-demo",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "index.js",
+            "activationEvents": ["onTerminalProfile:acme.shell"],
+            "contributes": {
+                "commands": [
+                    { "command": "provider.disposeProfile", "title": "Dispose Profile" }
+                ]
+            }
+        }),
+        "index.js",
+        provider_source,
+    );
+    let observer_source = r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  vscode.commands.registerCommand('demo.profileActive', () => {
+    const ext = vscode.extensions.getExtension('acme.profile-demo');
+    vscode.window.showInformationMessage('profile-active:' + ext.isActive);
+  });
+  vscode.commands.registerCommand('demo.disposeProfile', async () => {
+    await vscode.commands.executeCommand('provider.disposeProfile');
+    vscode.window.showInformationMessage('profile-disposed');
+  });
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "profile-observer",
+        &json!({
+            "name": "profile-observer",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "index.js",
+            "activationEvents": [
+                "onCommand:demo.profileActive",
+                "onCommand:demo.disposeProfile"
+            ],
+            "contributes": {
+                "commands": [
+                    { "command": "demo.profileActive", "title": "Profile Active" },
+                    { "command": "demo.disposeProfile", "title": "Dispose Profile" }
+                ]
+            }
+        }),
+        "index.js",
+        observer_source,
+    );
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace.clone()),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    let _ = h.wait_ready(timeout);
+
+    assert!(h.host.execute_command("demo.profileActive", 81));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "profile-active:false")
+    })
+    .expect("profile provider extension should start inactive");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::CommandResult { request_id: 81, ok: true, .. })
+    });
+
+    assert!(h.host.launch_terminal_profile("acme.shell"));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "profile-request:false")
+    })
+    .expect("profile provider should resolve");
+    h.wait_for(timeout, |e| {
+        matches!(
+            e,
+            ExtHostEvent::TerminalCreate {
+                name,
+                cwd,
+                shell_path,
+                shell_args,
+                env,
+                ..
+            } if name == "Demo Profile"
+                && cwd.as_deref() == Some(workspace.as_path())
+                && shell_path.as_deref() == Some("/bin/sh")
+                && shell_args == &vec!["-l".to_string()]
+                && env.get("PROFILE_MARK").map(String::as_str) == Some("ok")
+        )
+    })
+    .expect("terminal profile should create a terminal with provider options");
+    h.wait_for(timeout, |e| matches!(e, ExtHostEvent::TerminalShow { .. }))
+        .expect("launched profile terminal should be shown");
+
+    assert!(h.host.execute_command("demo.profileActive", 82));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "profile-active:true")
+    })
+    .expect("launching a profile should activate its extension");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::CommandResult { request_id: 82, ok: true, .. })
+    });
+
+    assert!(h.host.execute_command("demo.disposeProfile", 83));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "profile-disposed")
+    })
+    .expect("observer should dispose the provider registration");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::CommandResult { request_id: 83, ok: true, .. })
+    });
+    assert!(h.host.launch_terminal_profile("acme.shell"));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Log { message }
+            if message.contains("no terminal profile provider registered for acme.shell"))
+    })
+    .expect("disposed profile provider should log a missing-provider error");
+
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn pseudoterminal_terminals_forward_open_input_resize_and_close() {
+    let root = temp_root("pseudoterminal");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    let source = r#"
+const vscode = require('vscode');
+let current;
+let second;
+exports.activate = function () {
+  vscode.window.onDidCloseTerminal((t) => {
+    const code = t.exitStatus && typeof t.exitStatus.code === 'number' ? t.exitStatus.code : 'none';
+    vscode.window.showInformationMessage('closed-terminal:' + t.name + ':' + code);
+  });
+  vscode.commands.registerCommand('demo.startPty', () => {
+    const write = new vscode.EventEmitter();
+    const close = new vscode.EventEmitter();
+    const name = new vscode.EventEmitter();
+    current = vscode.window.createTerminal({
+      name: 'Pty Demo',
+      pty: {
+        onDidWrite: write.event,
+        onDidClose: close.event,
+        onDidChangeName: name.event,
+        open(initial) {
+          vscode.window.showInformationMessage(
+            'pty-open:' + initial.columns + 'x' + initial.rows
+          );
+          write.fire('hello pty\r\n');
+        },
+        close() {
+          vscode.window.showInformationMessage('pty-close-called');
+        },
+        handleInput(data) {
+          vscode.window.showInformationMessage('pty-input:' + JSON.stringify(data));
+          write.fire('echo:' + data);
+        },
+        setDimensions(d) {
+          vscode.window.showInformationMessage('pty-dims:' + d.columns + 'x' + d.rows);
+        },
+      },
+    });
+    vscode.commands.registerCommand('demo.ptySendText', () => {
+      current.sendText('typed', false);
+    });
+    vscode.commands.registerCommand('demo.ptyRename', () => {
+      name.fire('Renamed Pty');
+      vscode.window.showInformationMessage('pty-name:' + current.name);
+    });
+    vscode.commands.registerCommand('demo.ptyFinish', () => close.fire(7));
+    vscode.commands.registerCommand('demo.startSecondPty', () => {
+      second = vscode.window.createTerminal({
+        name: 'Second Pty',
+        pty: {
+          onDidWrite: new vscode.EventEmitter().event,
+          open() {
+            vscode.window.showInformationMessage('second-open');
+          },
+          close() {
+            vscode.window.showInformationMessage('second-close-called');
+          },
+        },
+      });
+      second.show();
+    });
+    current.show();
+  });
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "pty-demo",
+        &json!({
+            "name": "pty-demo",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "index.js",
+            "activationEvents": ["onCommand:demo.startPty"],
+            "contributes": {
+                "commands": [
+                    { "command": "demo.startPty", "title": "Start Pty" },
+                    { "command": "demo.ptySendText", "title": "Pty Send Text" },
+                    { "command": "demo.ptyRename", "title": "Pty Rename" },
+                    { "command": "demo.ptyFinish", "title": "Pty Finish" },
+                    { "command": "demo.startSecondPty", "title": "Start Second Pty" }
+                ]
+            }
+        }),
+        "index.js",
+        source,
+    );
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    let _ = h.wait_ready(timeout);
+
+    assert!(h.host.execute_command("demo.startPty", 91));
+    let pty_id = match h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::TerminalCreate { name, pty: true, .. } if name == "Pty Demo")
+        })
+        .expect("pty terminal create event")
+    {
+        ExtHostEvent::TerminalCreate { id, .. } => id,
+        other => unreachable!("unexpected: {other:?}"),
+    };
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::TerminalShow { id, .. } if *id == pty_id)
+    })
+    .expect("pty terminal show event");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::CommandResult { request_id: 91, ok: true, .. })
+    });
+
+    assert!(h.host.terminal_pty_open(pty_id, 24, 80));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "pty-open:80x24")
+    })
+    .expect("pty open receives initial dimensions");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::TerminalPtyWrite { id, data } if *id == pty_id && data == "hello pty\r\n")
+    })
+    .expect("pty onDidWrite output should reach the parent");
+
+    assert!(h.host.terminal_pty_input(pty_id, "ping"));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "pty-input:\"ping\"")
+    })
+    .expect("parent input should reach pty handleInput");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::TerminalPtyWrite { id, data } if *id == pty_id && data == "echo:ping")
+    })
+    .expect("pty echo should reach the parent");
+
+    assert!(h.host.terminal_pty_resize(pty_id, 30, 100));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "pty-dims:100x30")
+    })
+    .expect("resize should reach pty setDimensions");
+
+    assert!(h.host.execute_command("demo.ptySendText", 92));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "pty-input:\"typed\"")
+    })
+    .expect("Terminal.sendText on a pty terminal goes to handleInput");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::TerminalPtyWrite { id, data } if *id == pty_id && data == "echo:typed")
+    })
+    .expect("pty response to sendText");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::CommandResult { request_id: 92, ok: true, .. })
+    });
+
+    assert!(h.host.execute_command("demo.ptyRename", 93));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "pty-name:Renamed Pty")
+    })
+    .expect("onDidChangeName should update terminal.name");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::CommandResult { request_id: 93, ok: true, .. })
+    });
+
+    assert!(h.host.execute_command("demo.ptyFinish", 94));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::TerminalPtyExit { id, code: Some(7) } if *id == pty_id)
+    })
+    .expect("pty closeEmitter should notify parent with exit code");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "closed-terminal:Renamed Pty:7")
+    })
+    .expect("onDidCloseTerminal should fire with exit status");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::CommandResult { request_id: 94, ok: true, .. })
+    });
+
+    assert!(h.host.execute_command("demo.startSecondPty", 95));
+    let second_id = match h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::TerminalCreate { name, pty: true, .. } if name == "Second Pty")
+        })
+        .expect("second pty create")
+    {
+        ExtHostEvent::TerminalCreate { id, .. } => id,
+        other => unreachable!("unexpected: {other:?}"),
+    };
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::TerminalShow { id, .. } if *id == second_id)
+    })
+    .expect("second pty show");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::CommandResult { request_id: 95, ok: true, .. })
+    });
+    assert!(h.host.terminal_pty_open(second_id, 20, 60));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "second-open")
+    })
+    .expect("second pty open");
+    assert!(h.host.terminal_pty_close(second_id));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "second-close-called")
+    })
+    .expect("parent close should call pty.close");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "closed-terminal:Second Pty:none")
+    })
+    .expect("parent close should fire onDidCloseTerminal");
+
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn custom_execution_tasks_run_pseudoterminal_and_report_exit_code() {
+    let root = temp_root("custom-execution-task");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    let source = r#"
+const vscode = require('vscode');
+let closeEmitter;
+exports.activate = function () {
+  vscode.tasks.registerTaskProvider('custom', {
+    provideTasks() {
+      return [
+        new vscode.Task(
+          { type: 'custom', label: 'custom' },
+          vscode.TaskScope.Workspace,
+          'Custom Task',
+          'custom',
+          new vscode.CustomExecution(async (definition) => {
+            const writeEmitter = new vscode.EventEmitter();
+            closeEmitter = new vscode.EventEmitter();
+            vscode.window.showInformationMessage('custom-callback:' + definition.label);
+            return {
+              onDidWrite: writeEmitter.event,
+              onDidClose: closeEmitter.event,
+              open(dimensions) {
+                vscode.window.showInformationMessage(
+                  'custom-open:' + dimensions.columns + 'x' + dimensions.rows
+                );
+                writeEmitter.fire('custom running\r\n');
+              },
+              close() {
+                vscode.window.showInformationMessage('custom-pty-close');
+              },
+              handleInput(data) {
+                writeEmitter.fire('got:' + data);
+              },
+            };
+          })
+        ),
+      ];
+    },
+  });
+  vscode.tasks.onDidStartTask((e) => {
+    vscode.window.showInformationMessage('custom-start:' + e.execution.task.name);
+  });
+  vscode.tasks.onDidEndTaskProcess((e) => {
+    vscode.window.showInformationMessage(
+      'custom-end:' + e.execution.task.name + ':' + (e.exitCode === undefined ? 'undef' : e.exitCode)
+    );
+  });
+  vscode.commands.registerCommand('demo.runCustom', async () => {
+    const tasks = await vscode.tasks.fetchTasks({ type: 'custom' });
+    await vscode.tasks.executeTask(tasks[0]);
+    vscode.window.showInformationMessage('custom-active:' + vscode.tasks.taskExecutions.length);
+  });
+  vscode.commands.registerCommand('demo.finishCustom', () => {
+    if (closeEmitter) closeEmitter.fire(3);
+  });
+  vscode.commands.registerCommand('demo.customCount', () => {
+    vscode.window.showInformationMessage('custom-count:' + vscode.tasks.taskExecutions.length);
+  });
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "custom-task",
+        &json!({
+            "name": "custom-task",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "index.js",
+            "activationEvents": [
+                "onCommand:demo.runCustom",
+                "onCommand:demo.finishCustom",
+                "onCommand:demo.customCount"
+            ],
+            "contributes": {
+                "commands": [
+                    { "command": "demo.runCustom", "title": "Run Custom" },
+                    { "command": "demo.finishCustom", "title": "Finish Custom" },
+                    { "command": "demo.customCount", "title": "Custom Count" }
+                ]
+            }
+        }),
+        "index.js",
+        source,
+    );
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    let _ = h.wait_ready(timeout);
+
+    assert!(h.host.execute_command("demo.runCustom", 101));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "custom-callback:custom")
+    })
+    .expect("custom execution callback should receive the task definition");
+    let pty_id = match h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::TerminalCreate { name, pty: true, .. } if name == "Custom Task")
+        })
+        .expect("custom task pty terminal create")
+    {
+        ExtHostEvent::TerminalCreate { id, .. } => id,
+        other => unreachable!("unexpected: {other:?}"),
+    };
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::TerminalShow { id, .. } if *id == pty_id)
+    })
+    .expect("custom task terminal show");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "custom-start:Custom Task")
+    })
+    .expect("custom task start event");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "custom-active:1")
+    })
+    .expect("custom task execution should be tracked as active");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::CommandResult { request_id: 101, ok: true, .. })
+    });
+
+    assert!(h.host.terminal_pty_open(pty_id, 24, 80));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "custom-open:80x24")
+    })
+    .expect("custom pty open");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::TerminalPtyWrite { id, data } if *id == pty_id && data == "custom running\r\n")
+    })
+    .expect("custom pty output");
+    assert!(h.host.terminal_pty_input(pty_id, "q"));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::TerminalPtyWrite { id, data } if *id == pty_id && data == "got:q")
+    })
+    .expect("custom pty input");
+
+    assert!(h.host.execute_command("demo.finishCustom", 102));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::TerminalPtyExit { id, code: Some(3) } if *id == pty_id)
+    })
+    .expect("custom pty close code should reach parent");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "custom-end:Custom Task:3")
+    })
+    .expect("custom task process end event should carry exit code");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::CommandResult { request_id: 102, ok: true, .. })
+    });
+
+    assert!(h.host.execute_command("demo.customCount", 103));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "custom-count:0")
+    })
+    .expect("finished custom task should be removed from active executions");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::CommandResult { request_id: 103, ok: true, .. })
+    });
+
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn custom_editor_providers_resolve_text_and_custom_documents_lazily() {
+    let root = temp_root("custom-editors");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    let text_file = workspace.join("note.demo");
+    let doc_file = workspace.join("blob.bin");
+    fs::write(&text_file, "hello editor\n").unwrap();
+    fs::write(&doc_file, b"binary-ish").unwrap();
+    let provider_source = r#"
+const vscode = require('vscode');
+let textReg;
+let customReg;
+let openCalls = 0;
+let disposedCalls = 0;
+exports.activate = function () {
+  textReg = vscode.window.registerCustomEditorProvider('demo.textEditor', {
+    resolveCustomTextEditor(document, panel, token) {
+      vscode.window.showInformationMessage(
+        'text-resolve:' + document.languageId + ':' + document.getText().trim() + ':' +
+        panel.viewType + ':' + panel.title + ':' + token.isCancellationRequested
+      );
+      panel.webview.html = '<h1>Text ' + document.getText().trim() + '</h1>';
+      panel.webview.onDidReceiveMessage((msg) => {
+        if (msg && msg.type === 'ping') {
+          panel.webview.html = '<h1>Pong ' + msg.value + '</h1>';
+          panel.webview.postMessage({ type: 'pong', value: msg.value });
+        }
+      });
+      panel.onDidDispose(() => {
+        vscode.window.showInformationMessage('text-disposed:' + token.isCancellationRequested);
+      });
+    },
+  }, { webviewOptions: { retainContextWhenHidden: true } });
+  customReg = vscode.window.registerCustomEditorProvider('demo.customEditor', {
+    async openCustomDocument(uri, context, token) {
+      openCalls += 1;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      vscode.window.showInformationMessage(
+        'custom-doc-open:' + openCalls + ':' + context.backupId
+      );
+      return {
+        uri,
+        dispose() {
+          disposedCalls += 1;
+          vscode.window.showInformationMessage(
+            'custom-doc-disposed:' + uri.fsPath + ':' + disposedCalls
+          );
+        },
+      };
+    },
+    resolveCustomEditor(document, panel, token) {
+      vscode.window.showInformationMessage(
+        'custom-resolve:' + openCalls + ':' + document.uri.fsPath + ':' +
+        panel.viewType + ':' + token.isCancellationRequested
+      );
+      panel.webview.html = '<h1>Custom ' + document.uri.fsPath + '</h1>';
+      panel.webview.onDidReceiveMessage((msg) => {
+        if (msg && msg.type === 'echo') {
+          panel.webview.postMessage({ type: 'echoed', value: msg.value });
+        }
+      });
+      panel.onDidDispose(() => {
+        vscode.window.showInformationMessage('custom-panel-disposed');
+      });
+    },
+  });
+  vscode.commands.registerCommand('provider.disposeText', () => textReg.dispose());
+  vscode.commands.registerCommand('provider.disposeCustom', () => customReg.dispose());
+  vscode.commands.registerCommand('provider.docStats', () => {
+    vscode.window.showInformationMessage('doc-stats:' + openCalls + ':' + disposedCalls);
+  });
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "custom-editor",
+        &json!({
+            "name": "custom-editor",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "index.js",
+            "contributes": {
+                "customEditors": [
+                    {
+                        "viewType": "demo.textEditor",
+                        "displayName": "Demo Text",
+                        "selector": [{ "filenamePattern": "*.demo" }]
+                    },
+                    {
+                        "viewType": "demo.customEditor",
+                        "displayName": "Demo Custom",
+                        "selector": [{ "filenamePattern": "*.bin" }]
+                    }
+                ],
+                "commands": [
+                    { "command": "provider.disposeText", "title": "Dispose Text" },
+                    { "command": "provider.disposeCustom", "title": "Dispose Custom" },
+                    { "command": "provider.docStats", "title": "Doc Stats" }
+                ]
+            }
+        }),
+        "index.js",
+        provider_source,
+    );
+    let observer_source = r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  vscode.commands.registerCommand('demo.providerState', () => {
+    const ext = vscode.extensions.getExtension('acme.custom-editor');
+    vscode.window.showInformationMessage('provider-state:' + ext.isActive);
+  });
+  vscode.commands.registerCommand('demo.disposeProviders', async () => {
+    await vscode.commands.executeCommand('provider.disposeText');
+    await vscode.commands.executeCommand('provider.disposeCustom');
+    vscode.window.showInformationMessage('providers-disposed');
+  });
+  vscode.commands.registerCommand('demo.stats', async () => {
+    await vscode.commands.executeCommand('provider.docStats');
+  });
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "custom-observer",
+        &json!({
+            "name": "custom-observer",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "index.js",
+            "activationEvents": [
+                "onCommand:demo.providerState",
+                "onCommand:demo.disposeProviders",
+                "onCommand:demo.stats"
+            ],
+            "contributes": {
+                "commands": [
+                    { "command": "demo.providerState", "title": "Provider State" },
+                    { "command": "demo.disposeProviders", "title": "Dispose Providers" },
+                    { "command": "demo.stats", "title": "Stats" }
+                ]
+            }
+        }),
+        "index.js",
+        observer_source,
+    );
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace.clone()),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    let _ = h.wait_ready(timeout);
+
+    assert!(h.host.execute_command("demo.providerState", 201));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "provider-state:false")
+    })
+    .expect("custom editor provider extension should start inactive");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::CommandResult { request_id: 201, ok: true, .. })
+    });
+
+    assert!(h.host.open_custom_editor(
+        "ce-text-1",
+        "demo.textEditor",
+        text_file.clone(),
+        "Note Title"
+    ));
+    h.wait_for(timeout, |e| {
+        matches!(
+            e,
+            ExtHostEvent::Message { text, .. }
+                if text == "text-resolve:plaintext:hello editor:demo.textEditor:Note Title:false"
+        )
+    })
+    .expect("text custom editor provider should resolve with the synced document");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::WebviewUpdate { panel_id, html }
+            if panel_id == "ce-text-1" && html.contains("Text hello editor"))
+    })
+    .expect("text custom editor should update its webview");
+
+    assert!(h.host.execute_command("demo.providerState", 202));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "provider-state:true")
+    })
+    .expect("opening a custom editor should activate the contributing extension");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::CommandResult { request_id: 202, ok: true, .. })
+    });
+
+    assert!(h.host.webview_message("ce-text-1", json!({"type": "ping", "value": 5})));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::WebviewUpdate { panel_id, html }
+            if panel_id == "ce-text-1" && html.contains("Pong 5"))
+    })
+    .expect("custom editor webview should receive parent messages");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::WebviewPostMessage { panel_id, message }
+            if panel_id == "ce-text-1" && *message == json!({"type": "pong", "value": 5}))
+    })
+    .expect("custom editor webview should post messages to the parent");
+
+    assert!(h.host.dispose_webview("ce-text-1"));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "text-disposed:true")
+    })
+    .expect("disposing a text custom editor should cancel its token");
+
+    assert!(h.host.open_custom_editor(
+        "ce-doc-1",
+        "demo.customEditor",
+        doc_file.clone(),
+        "Blob"
+    ));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "custom-doc-open:1:undefined")
+    })
+    .expect("custom document should open once");
+    h.wait_for(timeout, |e| {
+        matches!(
+            e,
+            ExtHostEvent::Message { text, .. }
+                if *text == format!("custom-resolve:1:{}:demo.customEditor:false", doc_file.display())
+        )
+    })
+    .expect("custom editor should resolve with the custom document");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::WebviewUpdate { panel_id, html }
+            if panel_id == "ce-doc-1" && html.contains(&format!("Custom {}", doc_file.display())))
+    })
+    .expect("custom editor should set its webview html");
+
+    assert!(h.host.webview_message("ce-doc-1", json!({"type": "echo", "value": "hi"})));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::WebviewPostMessage { panel_id, message }
+            if panel_id == "ce-doc-1" && *message == json!({"type": "echoed", "value": "hi"}))
+    })
+    .expect("custom document editor should post messages to the parent");
+
+    assert!(h.host.open_custom_editor(
+        "ce-doc-2",
+        "demo.customEditor",
+        doc_file.clone(),
+        "Blob Two"
+    ));
+    h.wait_for(timeout, |e| {
+        matches!(
+            e,
+            ExtHostEvent::Message { text, .. }
+                if *text == format!("custom-resolve:1:{}:demo.customEditor:false", doc_file.display())
+        )
+    })
+    .expect("second editor should reuse the open custom document");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::WebviewUpdate { panel_id, html }
+            if panel_id == "ce-doc-2" && html.contains(&format!("Custom {}", doc_file.display())))
+    })
+    .expect("second custom editor should set its webview html");
+
+    assert!(h.host.execute_command("demo.stats", 203));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "doc-stats:1:0")
+    })
+    .expect("custom document should still be open twice");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::CommandResult { request_id: 203, ok: true, .. })
+    });
+
+    assert!(h.host.dispose_webview("ce-doc-1"));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "custom-panel-disposed")
+    })
+    .expect("disposing one custom editor panel should fire its dispose event");
+    assert!(h.host.execute_command("demo.stats", 204));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "doc-stats:1:0")
+    })
+    .expect("custom document should remain open while another panel still uses it");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::CommandResult { request_id: 204, ok: true, .. })
+    });
+
+    assert!(h.host.dispose_webview("ce-doc-2"));
+    h.wait_for(timeout, |e| {
+        matches!(
+            e,
+            ExtHostEvent::Message { text, .. }
+                if *text == format!("custom-doc-disposed:{}:1", doc_file.display())
+        )
+    })
+    .expect("custom document should dispose when its last editor closes");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "custom-panel-disposed")
+    })
+    .expect("second custom editor panel should dispose");
+
+    assert!(h.host.execute_command("demo.stats", 205));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "doc-stats:1:1")
+    })
+    .expect("custom document disposal should be counted once");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::CommandResult { request_id: 205, ok: true, .. })
+    });
+
+    assert!(h.host.execute_command("demo.disposeProviders", 206));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "providers-disposed")
+    })
+    .expect("provider registrations should be disposable");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::CommandResult { request_id: 206, ok: true, .. })
+    });
+    assert!(h.host.open_custom_editor(
+        "ce-missing",
+        "demo.textEditor",
+        text_file,
+        "Missing"
+    ));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Log { message }
+            if message.contains("no custom editor provider registered for demo.textEditor"))
+    })
+    .expect("disposed custom editor provider should log a missing-provider error");
+
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn debug_shim_breakpoints_sessions_and_promises() {
     let root = temp_root("debug-shim");
     let extensions_dir = root.join("extensions");
@@ -1217,7 +3007,14 @@ exports.activate = function () {
       bp.condition + ':' + bp.hitCondition + ':' + bp.logMessage + ':' +
       (bp.location.uri.fsPath === root + '/main.rs')
     );
-    vscode.debug.addBreakpoints([bp]);
+    const fnBp = new vscode.FunctionBreakpoint('compute', true, 'x > 2', '3');
+    vscode.window.showInformationMessage(
+      'fnbp:' + fnBp.id + ':' + fnBp.functionName + ':' + fnBp.enabled + ':' +
+      fnBp.condition + ':' + fnBp.hitCondition + ':' +
+      (fnBp instanceof vscode.FunctionBreakpoint) + ':' +
+      (fnBp instanceof vscode.Breakpoint) + ':' + fnBp.logMessage
+    );
+    vscode.debug.addBreakpoints([bp, fnBp]);
     await new Promise(function (resolve) { setTimeout(resolve, 50); });
     const before = vscode.debug.activeDebugSession;
     const ok = await vscode.debug.startDebugging(undefined, 'Mock Debug');
@@ -1231,12 +3028,27 @@ exports.activate = function () {
     vscode.window.showInformationMessage(
       'state:' + started.join('|') + ';' + terminated.join('|') + ';' +
       changes.join(',') + ';' + vscode.debug.breakpoints.length + ';' +
+      vscode.debug.breakpoints.map(function (item) {
+        return item instanceof vscode.FunctionBreakpoint
+          ? 'fn:' + item.functionName + ':' + item.verified
+          : 'src:' + item.location.range.start.line + ':' + item.verified;
+      }).join('|') + ';' +
       (vscode.debug.activeDebugSession ? 'active' : 'inactive')
     );
-    vscode.debug.removeBreakpoints([bp]);
+    vscode.debug.removeBreakpoints([bp, fnBp]);
     await new Promise(function (resolve) { setTimeout(resolve, 20); });
     vscode.window.showInformationMessage(
       'state2:' + changes.join(',') + ';' + vscode.debug.breakpoints.length
+    );
+    await new Promise(function (resolve) { setTimeout(resolve, 80); });
+    const serverBp = vscode.debug.breakpoints[0];
+    vscode.window.showInformationMessage(
+      'state3:' + changes.join(',') + ';' + vscode.debug.breakpoints.length + ';' +
+      (serverBp
+        ? (serverBp instanceof vscode.FunctionBreakpoint ? 'fn' : 'src') + ':' +
+          serverBp.id + ':' + serverBp.functionName + ':' + serverBp.enabled + ':' +
+          serverBp.condition + ':' + serverBp.hitCondition + ':' + serverBp.verified
+        : 'none')
     );
     return 'done';
   });
@@ -1277,9 +3089,10 @@ exports.activate = function () {
     let mut saw_remove = false;
     let mut command_ok: Option<bool> = None;
     let mut state2_seen = false;
+    let mut state3_seen = false;
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        if state2_seen && command_ok.is_some() {
+        if state2_seen && state3_seen && command_ok.is_some() {
             break;
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1291,6 +3104,24 @@ exports.activate = function () {
             ExtHostEvent::Message { text, .. } => {
                 if text.starts_with("state2:") {
                     state2_seen = true;
+                    h.host.send(ExtHostMessage::DebugState {
+                        active_session: None,
+                        breakpoints: vec![ExtDebugBreakpoint {
+                            id: "function:uiFn".into(),
+                            path: PathBuf::new(),
+                            line: 0,
+                            column: None,
+                            function_name: Some("uiFn".into()),
+                            enabled: false,
+                            verified: true,
+                            condition: Some("x > 10".into()),
+                            hit_condition: Some("1".into()),
+                            log_message: None,
+                        }],
+                    });
+                }
+                if text.starts_with("state3:") {
+                    state3_seen = true;
                 }
                 messages.push(text);
             }
@@ -1299,17 +3130,27 @@ exports.activate = function () {
                 breakpoints,
             } => {
                 saw_add = true;
-                assert_eq!(breakpoints.len(), 1, "breakpoints: {breakpoints:?}");
+                assert_eq!(breakpoints.len(), 2, "breakpoints: {breakpoints:?}");
                 let bp = &breakpoints[0];
                 assert_eq!(bp.path, bp_path);
                 assert_eq!(bp.line, 2);
+                assert_eq!(bp.function_name, None);
                 assert!(bp.enabled);
                 assert_eq!(bp.condition.as_deref(), Some("x > 1"));
                 assert_eq!(bp.hit_condition.as_deref(), Some("2"));
                 assert_eq!(bp.log_message.as_deref(), Some("log {x}"));
                 assert_eq!(bp.id, bp_id);
+                let fn_bp = &breakpoints[1];
+                assert_eq!(fn_bp.id, "function:compute");
+                assert!(fn_bp.path.as_os_str().is_empty());
+                assert_eq!(fn_bp.function_name.as_deref(), Some("compute"));
+                assert!(fn_bp.enabled);
+                assert_eq!(fn_bp.condition.as_deref(), Some("x > 2"));
+                assert_eq!(fn_bp.hit_condition.as_deref(), Some("3"));
+                assert_eq!(fn_bp.log_message, None);
                 current_bps = breakpoints.clone();
                 current_bps[0].verified = true;
+                current_bps[1].verified = true;
                 h.host.send(ExtHostMessage::AckDebug {
                     id: request_id,
                     ok: true,
@@ -1366,9 +3207,11 @@ exports.activate = function () {
                 breakpoints,
             } => {
                 saw_remove = true;
-                assert_eq!(breakpoints.len(), 1);
+                assert_eq!(breakpoints.len(), 2);
                 assert_eq!(breakpoints[0].path, bp_path);
                 assert_eq!(breakpoints[0].line, 2);
+                assert!(breakpoints[1].path.as_os_str().is_empty());
+                assert_eq!(breakpoints[1].function_name.as_deref(), Some("compute"));
                 current_bps.clear();
                 h.host.send(ExtHostMessage::AckDebug {
                     id: request_id,
@@ -1381,6 +3224,7 @@ exports.activate = function () {
                 request_id,
                 ok,
                 error,
+                ..
             } => {
                 assert_eq!(request_id, 77);
                 assert!(ok, "debug command failed: {error:?}");
@@ -1407,6 +3251,11 @@ exports.activate = function () {
         bp_msg.starts_with(&format!("bp:{bp_id}:2:true:x > 1:2:log {{x}}:true")),
         "bp message: {bp_msg}"
     );
+    let fn_bp_msg = find("fnbp:");
+    assert_eq!(
+        fn_bp_msg,
+        "fnbp:function:compute:compute:true:x > 2:3:true:true:undefined"
+    );
     assert_eq!(find("start:"), "start:true:none:Mock Debug");
     let state_msg = find("state:");
     assert!(
@@ -1421,13 +3270,4260 @@ exports.activate = function () {
         "terminated session missing: {state_msg}"
     );
     assert!(
-        state_msg.contains("1/0/0") && state_msg.contains("0/0/1"),
+        state_msg.contains("2/0/0") && state_msg.contains("0/0/2"),
         "breakpoint add/change events missing: {state_msg}"
     );
-    assert!(state_msg.ends_with(";1;inactive"), "state tail: {state_msg}");
+    assert!(
+        state_msg.contains(";2;") && state_msg.contains("fn:compute:true"),
+        "function breakpoint missing from shim snapshot: {state_msg}"
+    );
+    assert!(
+        state_msg.ends_with(";2;src:2:true|fn:compute:true;inactive"),
+        "state tail: {state_msg}"
+    );
     let state2 = find("state2:");
-    assert!(state2.contains("0/1/0"), "removed event missing: {state2}");
+    assert!(state2.contains("0/2/0"), "removed event missing: {state2}");
     assert!(state2.ends_with(";0"), "state2 tail: {state2}");
+    let state3 = find("state3:");
+    assert!(
+        state3.contains("2/0/0,0/0/2,0/2/0,1/0/0;1;fn:function:uiFn:uiFn:false:x > 10:1:true"),
+        "core->shim function add event/snapshot missing: {state3}"
+    );
+
+    let code = h.shutdown_and_wait(timeout);
+    assert_eq!(code, Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn shim_value_classes_and_namespaces_are_available() {
+    let root = temp_root("value-types");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+
+    let source = r#"
+const vscode = require('vscode');
+
+exports.activate = function () {
+  const ci = new vscode.CompletionItem('foo', vscode.CompletionItemKind.Function);
+  ci.detail = 'fn';
+  const list = new vscode.CompletionList([ci], true);
+  const hover = new vscode.Hover(new vscode.MarkdownString('**hi**'), new vscode.Range(0, 0, 0, 1));
+  const snippet = new vscode.SnippetString().appendText('x').appendTabstop(1);
+  const sym = new vscode.DocumentSymbol('Foo', 'class', vscode.SymbolKind.Class, new vscode.Range(0, 0, 2, 0), new vscode.Range(0, 0, 0, 3));
+  const action = new vscode.CodeAction('Fix', vscode.CodeActionKind.QuickFix.append('test'));
+  const icon = new vscode.ThemeIcon('zap', new vscode.ThemeColor('charts.red'));
+  const rel = new vscode.RelativePattern(vscode.Uri.file('/tmp'), '**/*.rs');
+  const cmd = new vscode.Command('Run', 'sample.run', 1);
+  const err = vscode.FileSystemError.FileNotFound('nope');
+  vscode.window.showInformationMessage([
+    vscode.version,
+    list.items.length,
+    list.isIncomplete,
+    hover.contents.length,
+    snippet.value,
+    sym.kind,
+    action.kind.value,
+    vscode.CodeActionKind.QuickFix.contains(action.kind),
+    icon.id,
+    icon.color.id,
+    rel.pattern,
+    cmd.command,
+    err.code,
+    vscode.TaskScope.Workspace,
+    typeof vscode.DocumentSymbol,
+    typeof vscode.CompletionItemKind,
+  ].join('|'));
+  return {};
+};
+"#;
+
+    write_extension(
+        &extensions_dir,
+        "values",
+        &json!({
+            "name": "values-ext",
+            "version": "0.1.0",
+            "main": "index.js",
+            "activationEvents": ["onStartupFinished"]
+        }),
+        "index.js",
+        source,
+    );
+
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    h.wait_ready(timeout);
+    let message = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::Message { text, .. } if text.starts_with("1.90.0|"))
+        })
+        .expect("activation should report constructed classes");
+    match message {
+        ExtHostEvent::Message { text, .. } => {
+            assert_eq!(
+                text,
+                "1.90.0|1|true|1|x$1|4|quickfix.test|true|zap|charts.red|**/*.rs|sample.run|FileNotFound|2|function|object"
+            );
+        }
+        _ => unreachable!(),
+    }
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn language_providers_are_bridged_and_normalized() {
+    let root = temp_root("language-providers");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+
+    let source = r#"
+const vscode = require('vscode');
+
+exports.activate = function () {
+  const selector = { language: 'langtest', scheme: 'file' };
+
+  vscode.languages.registerCompletionItemProvider(selector, {
+    provideCompletionItem(document, position, token, context) {
+      const item = new vscode.CompletionItem('hello', vscode.CompletionItemKind.Function);
+      item.detail = 'greeting';
+      item.documentation = new vscode.MarkdownString('**doc**');
+      item.insertText = 'hello()';
+      return new vscode.CompletionList([item], true);
+    }
+  }, '.');
+
+  vscode.languages.registerHoverProvider(selector, {
+    provideHover(document, position) {
+      return new vscode.Hover(new vscode.MarkdownString('**hover**'));
+    }
+  });
+
+  vscode.languages.registerDefinitionProvider(selector, {
+    provideDefinition(document, position) {
+      return new vscode.Location(vscode.Uri.file('/tmp/def.rs'), new vscode.Range(1, 2, 1, 5));
+    }
+  });
+
+  vscode.languages.registerReferenceProvider(selector, {
+    provideReferences(document, position, context) {
+      return [
+        new vscode.Location(vscode.Uri.file('/tmp/a.rs'), new vscode.Range(0, 0, 0, 1)),
+        new vscode.Location(vscode.Uri.file('/tmp/b.rs'), new vscode.Position(3, 4)),
+      ];
+    }
+  });
+
+  vscode.languages.registerDocumentSymbolProvider(selector, {
+    provideDocumentSymbols(document) {
+      return [new vscode.DocumentSymbol(
+        'Thing',
+        'struct',
+        vscode.SymbolKind.Struct,
+        new vscode.Range(0, 0, 2, 0),
+        new vscode.Range(0, 4, 0, 9)
+      )];
+    }
+  });
+
+  vscode.languages.registerDocumentFormattingEditProvider(selector, {
+    provideDocumentFormattingEdits(document, options) {
+      return [vscode.TextEdit.replace(new vscode.Range(0, 0, 0, 3), 'formatted:' + options.tabSize)];
+    }
+  });
+
+  vscode.languages.registerDocumentRangeFormattingEditProvider(selector, {
+    provideDocumentRangeFormattingEdits(document, range, options) {
+      return [vscode.TextEdit.replace(range, 'R')];
+    }
+  });
+
+  vscode.languages.registerCodeActionsProvider(selector, {
+    provideCodeActions(document, range, context) {
+      const action = new vscode.CodeAction('Fix thing', vscode.CodeActionKind.QuickFix);
+      action.isPreferred = true;
+      const edit = new vscode.WorkspaceEdit();
+      edit.replace(vscode.Uri.file(document.fileName), new vscode.Range(0, 0, 0, 1), 'F');
+      action.edit = edit;
+      const cmd = new vscode.CodeAction('Run command');
+      cmd.command = new vscode.Command('Run', 'sample.run', 3);
+      return [action, cmd];
+    }
+  });
+
+  vscode.languages.registerRenameProvider(selector, {
+    provideRenameEdits(document, position, newName) {
+      const edit = new vscode.WorkspaceEdit();
+      edit.replace(
+        vscode.Uri.file(document.fileName),
+        new vscode.Range(position.line, position.character, position.line, position.character + 1),
+        newName
+      );
+      return edit;
+    }
+  });
+
+  // Selectors that do not match the test document must be ignored.
+  vscode.languages.registerHoverProvider('mismatch', {
+    provideHover() {
+      return new vscode.Hover('wrong');
+    }
+  });
+  vscode.languages.registerDocumentSymbolProvider({ language: 'other' }, {
+    provideDocumentSymbols() {
+      return [];
+    }
+  });
+  return {};
+};
+"#;
+
+    write_extension(
+        &extensions_dir,
+        "languages",
+        &json!({
+            "name": "languages-ext",
+            "version": "0.1.0",
+            "main": "index.js",
+            "activationEvents": ["onStartupFinished"]
+        }),
+        "index.js",
+        source,
+    );
+
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace.clone()),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    h.wait_ready(timeout);
+
+    let doc_path = workspace.join("doc.langtest");
+    let doc_uri = format!("file://{}", doc_path.display());
+    assert!(h
+        .host
+        .did_open(&doc_path, "langtest", "hello world\nsecond line\n", 1));
+    let other_path = workspace.join("other.other");
+    assert!(h.host.did_open(&other_path, "other", "x", 1));
+
+    // Completion: CompletionList is unwrapped, kind converted to 1-based LSP.
+    assert!(h.host.request_language(
+        1,
+        "completion",
+        &doc_path,
+        "langtest",
+        0,
+        2,
+        None,
+        json!({ "triggerKind": 1, "triggerCharacter": "." }),
+    ));
+    let (kind, matched, ok, result, error) = wait_language_response(&mut h, 1, timeout);
+    assert_eq!(kind, "completion");
+    assert!(matched, "completion provider should match");
+    assert!(ok, "completion failed: {error:?}");
+    assert_eq!(result["isIncomplete"], json!(true));
+    let items = result["items"].as_array().expect("completion items array");
+    assert_eq!(items.len(), 1, "items: {items:?}");
+    assert_eq!(items[0]["label"], json!("hello"));
+    assert_eq!(items[0]["kind"], json!(3)); // CompletionItemKind.Function = 2 -> LSP 3
+    assert_eq!(items[0]["detail"], json!("greeting"));
+    assert_eq!(items[0]["documentation"], json!("**doc**"));
+    assert_eq!(items[0]["insertText"], json!("hello()"));
+
+    // Hover.
+    assert!(h
+        .host
+        .request_language(2, "hover", &doc_path, "langtest", 0, 1, None, json!({})));
+    let (kind, matched, ok, result, error) = wait_language_response(&mut h, 2, timeout);
+    assert_eq!(kind, "hover");
+    assert!(matched);
+    assert!(ok, "hover failed: {error:?}");
+    assert_eq!(result["contents"]["kind"], json!("markdown"));
+    assert_eq!(result["contents"]["value"], json!("**hover**"));
+
+    // Definition.
+    assert!(h
+        .host
+        .request_language(3, "definition", &doc_path, "langtest", 0, 1, None, json!({})));
+    let (_, matched, ok, result, error) = wait_language_response(&mut h, 3, timeout);
+    assert!(matched);
+    assert!(ok, "definition failed: {error:?}");
+    assert_eq!(
+        result,
+        json!([{
+            "uri": "file:///tmp/def.rs",
+            "range": {
+                "start": { "line": 1, "character": 2 },
+                "end": { "line": 1, "character": 5 }
+            }
+        }])
+    );
+
+    // References, including a zero-width range from a bare Position.
+    assert!(h
+        .host
+        .request_language(4, "references", &doc_path, "langtest", 0, 1, None, json!({})));
+    let (_, matched, ok, result, error) = wait_language_response(&mut h, 4, timeout);
+    assert!(matched);
+    assert!(ok, "references failed: {error:?}");
+    let refs = result.as_array().expect("references array");
+    assert_eq!(refs.len(), 2);
+    assert_eq!(refs[0]["uri"], json!("file:///tmp/a.rs"));
+    assert_eq!(refs[1]["uri"], json!("file:///tmp/b.rs"));
+    assert_eq!(
+        refs[1]["range"],
+        json!({
+            "start": { "line": 3, "character": 4 },
+            "end": { "line": 3, "character": 4 }
+        })
+    );
+
+    // Document symbols: SymbolKind.Struct is 22 in VS Code, 23 in LSP.
+    assert!(h.host.request_language(
+        5,
+        "documentSymbol",
+        &doc_path,
+        "langtest",
+        0,
+        0,
+        None,
+        json!({}),
+    ));
+    let (_, matched, ok, result, error) = wait_language_response(&mut h, 5, timeout);
+    assert!(matched);
+    assert!(ok, "documentSymbol failed: {error:?}");
+    assert_eq!(
+        result,
+        json!([{
+            "name": "Thing",
+            "detail": "struct",
+            "kind": 23,
+            "range": {
+                "start": { "line": 0, "character": 0 },
+                "end": { "line": 2, "character": 0 }
+            },
+            "selectionRange": {
+                "start": { "line": 0, "character": 4 },
+                "end": { "line": 0, "character": 9 }
+            }
+        }])
+    );
+
+    // Formatting passes options and returns TextEdit[].
+    assert!(h.host.request_language(
+        6,
+        "formatting",
+        &doc_path,
+        "langtest",
+        0,
+        0,
+        None,
+        json!({ "options": { "tabSize": 2, "insertSpaces": true } }),
+    ));
+    let (_, matched, ok, result, error) = wait_language_response(&mut h, 6, timeout);
+    assert!(matched);
+    assert!(ok, "formatting failed: {error:?}");
+    assert_eq!(
+        result,
+        json!([{
+            "range": {
+                "start": { "line": 0, "character": 0 },
+                "end": { "line": 0, "character": 3 }
+            },
+            "newText": "formatted:2"
+        }])
+    );
+
+    // Range formatting receives the requested end position.
+    assert!(h.host.request_language(
+        7,
+        "rangeFormatting",
+        &doc_path,
+        "langtest",
+        0,
+        1,
+        Some((1, 5)),
+        json!({ "options": { "tabSize": 4, "insertSpaces": true } }),
+    ));
+    let (_, matched, ok, result, error) = wait_language_response(&mut h, 7, timeout);
+    assert!(matched);
+    assert!(ok, "rangeFormatting failed: {error:?}");
+    assert_eq!(
+        result,
+        json!([{
+            "range": {
+                "start": { "line": 0, "character": 1 },
+                "end": { "line": 1, "character": 5 }
+            },
+            "newText": "R"
+        }])
+    );
+
+    // Code actions: one with a workspace edit, one with a command.
+    assert!(h.host.request_language(
+        8,
+        "codeAction",
+        &doc_path,
+        "langtest",
+        0,
+        0,
+        Some((0, 5)),
+        json!({ "diagnostics": [], "triggerKind": 1 }),
+    ));
+    let (_, matched, ok, result, error) = wait_language_response(&mut h, 8, timeout);
+    assert!(matched);
+    assert!(ok, "codeAction failed: {error:?}");
+    let actions = result.as_array().expect("actions array");
+    assert_eq!(actions.len(), 2, "actions: {actions:?}");
+    assert_eq!(actions[0]["title"], json!("Fix thing"));
+    assert_eq!(actions[0]["kind"], json!("quickfix"));
+    assert_eq!(actions[0]["isPreferred"], json!(true));
+    assert_eq!(
+        actions[0]["edit"]["changes"][&doc_uri],
+        json!([{
+            "range": {
+                "start": { "line": 0, "character": 0 },
+                "end": { "line": 0, "character": 1 }
+            },
+            "newText": "F"
+        }])
+    );
+    assert_eq!(actions[1]["title"], json!("Run command"));
+    assert_eq!(
+        actions[1]["command"],
+        json!({ "command": "sample.run", "arguments": [3] })
+    );
+
+    // Rename returns a WorkspaceEdit normalized to LSP `changes`.
+    assert!(h.host.request_language(
+        9,
+        "rename",
+        &doc_path,
+        "langtest",
+        0,
+        1,
+        None,
+        json!({ "newName": "renamed" }),
+    ));
+    let (_, matched, ok, result, error) = wait_language_response(&mut h, 9, timeout);
+    assert!(matched);
+    assert!(ok, "rename failed: {error:?}");
+    assert_eq!(
+        result["changes"][&doc_uri],
+        json!([{
+            "range": {
+                "start": { "line": 0, "character": 1 },
+                "end": { "line": 0, "character": 2 }
+            },
+            "newText": "renamed"
+        }])
+    );
+
+    // No provider matches the other document's language.
+    assert!(h
+        .host
+        .request_language(10, "hover", &other_path, "other", 0, 0, None, json!({})));
+    let (kind, matched, ok, result, _) = wait_language_response(&mut h, 10, timeout);
+    assert_eq!(kind, "hover");
+    assert!(!matched, "hover provider should not match language 'other'");
+    assert!(ok);
+    assert_eq!(result, Value::Null);
+
+    // The documentSymbol provider registered for 'other' does match and
+    // returns an empty list.
+    assert!(h.host.request_language(
+        11,
+        "documentSymbol",
+        &other_path,
+        "other",
+        0,
+        0,
+        None,
+        json!({}),
+    ));
+    let (_, matched, ok, result, _) = wait_language_response(&mut h, 11, timeout);
+    assert!(matched);
+    assert!(ok);
+    assert_eq!(result, json!([]));
+
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn extended_language_providers_are_bridged_and_normalized() {
+    let root = temp_root("language-providers-extra");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+
+    let source = r#"
+const vscode = require('vscode');
+
+exports.activate = function () {
+  const selector = { language: 'langtest', scheme: 'file' };
+
+  vscode.languages.registerDocumentHighlightProvider(selector, {
+    provideDocumentHighlights(document, position) {
+      return [
+        new vscode.DocumentHighlight(new vscode.Range(0, 0, 0, 5), vscode.DocumentHighlightKind.Write),
+        new vscode.DocumentHighlight(new vscode.Range(1, 0, 1, 2), vscode.DocumentHighlightKind.Read)
+      ];
+    }
+  });
+
+  vscode.languages.registerSignatureHelpProvider(selector, {
+    provideSignatureHelp(document, position, token, context) {
+      const sig = new vscode.SignatureInformation('fn(a, b)', new vscode.MarkdownString('sig **doc**'));
+      sig.parameters = [
+        new vscode.ParameterInformation('a', 'first'),
+        new vscode.ParameterInformation([5, 6], new vscode.MarkdownString('second'))
+      ];
+      const help = new vscode.SignatureHelp();
+      help.signatures = [sig];
+      help.activeSignature = 0;
+      help.activeParameter = context.triggerCharacter === ',' ? 1 : 0;
+      return help;
+    }
+  }, '(', ',');
+
+  vscode.languages.registerInlayHintsProvider(selector, {
+    provideInlayHints(document, range) {
+      const hint = new vscode.InlayHint(
+        new vscode.Position(0, 5),
+        [new vscode.InlayHintLabelPart(': '), new vscode.InlayHintLabelPart('string')],
+        vscode.InlayHintKind.Type
+      );
+      hint.tooltip = new vscode.MarkdownString('hint tip');
+      hint.paddingLeft = true;
+      return [hint];
+    }
+  });
+
+  vscode.languages.registerCodeLensProvider(selector, {
+    provideCodeLenses(document) {
+      const resolved = new vscode.CodeLens(
+        new vscode.Range(0, 0, 0, 5),
+        new vscode.Command('Run', 'sample.run', 7)
+      );
+      const pending = new vscode.CodeLens(new vscode.Range(1, 0, 1, 3));
+      return [resolved, pending];
+    },
+    resolveCodeLens(lens) {
+      lens.command = new vscode.Command('Resolved', 'sample.resolved');
+      return lens;
+    }
+  });
+
+  vscode.languages.registerDocumentLinkProvider(selector, {
+    provideDocumentLinks(document) {
+      const withTarget = new vscode.DocumentLink(
+        new vscode.Range(0, 0, 0, 2),
+        vscode.Uri.file('/tmp/link.rs')
+      );
+      withTarget.tooltip = 'open link';
+      const unresolved = new vscode.DocumentLink(new vscode.Range(0, 2, 0, 4));
+      return [withTarget, unresolved];
+    },
+    resolveDocumentLink(link) {
+      link.target = vscode.Uri.file('/tmp/resolved.rs');
+      return link;
+    }
+  });
+
+  vscode.languages.registerFoldingRangeProvider(selector, {
+    provideFoldingRanges(document) {
+      return [
+        new vscode.FoldingRange(0, 2, vscode.FoldingRangeKind.Region),
+        new vscode.FoldingRange(3, 5)
+      ];
+    }
+  });
+
+  vscode.languages.registerSelectionRangeProvider(selector, {
+    provideSelectionRanges(document, positions) {
+      return positions.map((pos) => {
+        const inner = new vscode.SelectionRange(new vscode.Range(pos.line, 0, pos.line, 4));
+        return new vscode.SelectionRange(new vscode.Range(0, 0, 2, 0), inner);
+      });
+    }
+  });
+
+  vscode.languages.registerOnTypeFormattingEditProvider(selector, {
+    provideOnTypeFormattingEdits(document, position, ch, options) {
+      return [
+        vscode.TextEdit.replace(
+          new vscode.Range(position.line, 0, position.line, 1),
+          'on:' + ch + ':' + options.tabSize
+        )
+      ];
+    }
+  }, '}', ';');
+
+  vscode.languages.registerWorkspaceSymbolProvider({
+    provideWorkspaceSymbols(query) {
+      return [
+        new vscode.SymbolInformation(
+          'Sym' + query,
+          vscode.SymbolKind.Function,
+          'mod',
+          new vscode.Location(vscode.Uri.file('/tmp/w.rs'), new vscode.Range(1, 0, 1, 4))
+        )
+      ];
+    }
+  });
+
+  vscode.languages.registerCallHierarchyProvider(selector, {
+    prepareCallHierarchy(document, position) {
+      return new vscode.CallHierarchyItem(
+        vscode.SymbolKind.Method,
+        'callee',
+        'Callee detail',
+        vscode.Uri.file('/tmp/call.rs'),
+        new vscode.Range(0, 0, 2, 0),
+        new vscode.Range(0, 4, 0, 10)
+      );
+    }
+  });
+
+  vscode.languages.registerDocumentSemanticTokensProvider(selector, {
+    provideDocumentSemanticTokens() {
+      const legend = new vscode.SemanticTokensLegend(['function', 'variable'], ['declaration']);
+      const builder = new vscode.SemanticTokensBuilder(legend);
+      builder.push(0, 0, 5, 'function', ['declaration']);
+      builder.push(0, 6, 1, 'variable', []);
+      return builder.build('rid-1');
+    }
+  }, new vscode.SemanticTokensLegend(['function', 'variable'], ['declaration']));
+
+  vscode.languages.registerDocumentRangeSemanticTokensProvider(selector, {
+    provideDocumentRangeSemanticTokens() {
+      return new vscode.SemanticTokens(Uint32Array.from([1, 2, 3, 0, 0]), 'rid-2');
+    }
+  }, new vscode.SemanticTokensLegend(['function'], []));
+
+  vscode.languages.registerColorProvider(selector, {
+    provideDocumentColors() {
+      return [
+        new vscode.ColorInformation(
+          new vscode.Range(0, 0, 0, 4),
+          new vscode.Color(1, 0.5, 0, 1)
+        )
+      ];
+    },
+    provideColorPresentations(color, context) {
+      const presentation = new vscode.ColorPresentation(
+        'rgb(' + color.red + ',' + color.green + ',' + color.blue + ',' + color.alpha + ')'
+      );
+      presentation.textEdit = vscode.TextEdit.replace(context.range, 'red');
+      return [presentation];
+    }
+  });
+
+  vscode.languages.registerLinkedEditingRangeProvider(selector, {
+    provideLinkedEditingRanges() {
+      return new vscode.LinkedEditingRanges(
+        [new vscode.Range(0, 0, 0, 1), new vscode.Range(0, 2, 0, 3)],
+        /[a-z]+/
+      );
+    }
+  });
+
+  vscode.languages.registerFoldingRangeProvider('other', {
+    provideFoldingRanges() {
+      return [new vscode.FoldingRange(0, 9)];
+    }
+  });
+
+  vscode.languages.registerDocumentHighlightProvider('errdoc', {
+    provideDocumentHighlights() {
+      throw new Error('boom');
+    }
+  });
+  return {};
+};
+"#;
+
+    write_extension(
+        &extensions_dir,
+        "languages-extra",
+        &json!({
+            "name": "languages-extra",
+            "version": "0.1.0",
+            "main": "index.js",
+            "activationEvents": ["onStartupFinished"]
+        }),
+        "index.js",
+        source,
+    );
+
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace.clone()),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    h.wait_ready(timeout);
+
+    let doc_path = workspace.join("doc.langtest");
+    let doc_uri = format!("file://{}", doc_path.display());
+    assert!(h
+        .host
+        .did_open(&doc_path, "langtest", "hello world\nsecond line\nthird\nfourth\nfifth\nsixth\n", 1));
+    let err_path = workspace.join("err.errdoc");
+    assert!(h.host.did_open(&err_path, "errdoc", "x", 1));
+
+    // Document highlights: kind converted from 0-based VS Code to 1-based LSP.
+    assert!(h.host.request_language(
+        1,
+        "documentHighlight",
+        &doc_path,
+        "langtest",
+        0,
+        1,
+        None,
+        json!({}),
+    ));
+    let (kind, matched, ok, result, error) = wait_language_response(&mut h, 1, timeout);
+    assert_eq!(kind, "documentHighlight");
+    assert!(matched);
+    assert!(ok, "documentHighlight failed: {error:?}");
+    assert_eq!(
+        result,
+        json!([
+            {
+                "range": {
+                    "start": { "line": 0, "character": 0 },
+                    "end": { "line": 0, "character": 5 }
+                },
+                "kind": 3
+            },
+            {
+                "range": {
+                    "start": { "line": 1, "character": 0 },
+                    "end": { "line": 1, "character": 2 }
+                },
+                "kind": 2
+            }
+        ])
+    );
+
+    // Signature help with trigger context and parameter labels (string/tuple).
+    assert!(h.host.request_language(
+        2,
+        "signatureHelp",
+        &doc_path,
+        "langtest",
+        0,
+        1,
+        None,
+        json!({ "triggerKind": 2, "triggerCharacter": "," }),
+    ));
+    let (_, matched, ok, result, error) = wait_language_response(&mut h, 2, timeout);
+    assert!(matched);
+    assert!(ok, "signatureHelp failed: {error:?}");
+    assert_eq!(result["activeSignature"], json!(0));
+    assert_eq!(result["activeParameter"], json!(1));
+    assert_eq!(result["signatures"][0]["label"], json!("fn(a, b)"));
+    assert_eq!(result["signatures"][0]["documentation"], json!("sig **doc**"));
+    assert_eq!(
+        result["signatures"][0]["parameters"][0],
+        json!({ "label": "a", "documentation": "first" })
+    );
+    assert_eq!(
+        result["signatures"][0]["parameters"][1],
+        json!({ "label": [5, 6], "documentation": "second" })
+    );
+
+    // Inlay hints join label parts; tooltip/padding/kind preserved.
+    assert!(h
+        .host
+        .request_language(3, "inlayHints", &doc_path, "langtest", 0, 0, Some((6, 0)), json!({})));
+    let (_, matched, ok, result, error) = wait_language_response(&mut h, 3, timeout);
+    assert!(matched);
+    assert!(ok, "inlayHints failed: {error:?}");
+    assert_eq!(
+        result,
+        json!([{
+            "position": { "line": 0, "character": 5 },
+            "label": ": string",
+            "kind": 1,
+            "tooltip": "hint tip",
+            "paddingLeft": true
+        }])
+    );
+
+    // Code lens computes and resolves lazy lenses.
+    assert!(h
+        .host
+        .request_language(4, "codeLens", &doc_path, "langtest", 0, 0, None, json!({})));
+    let (_, matched, ok, result, error) = wait_language_response(&mut h, 4, timeout);
+    assert!(matched);
+    assert!(ok, "codeLens failed: {error:?}");
+    assert_eq!(result.as_array().map(Vec::len), Some(2));
+    assert_eq!(
+        result[0],
+        json!({
+            "range": {
+                "start": { "line": 0, "character": 0 },
+                "end": { "line": 0, "character": 5 }
+            },
+            "command": { "title": "Run", "command": "sample.run", "arguments": [7] }
+        })
+    );
+    assert_eq!(result[1]["command"]["command"], json!("sample.resolved"));
+    assert_eq!(result[1]["command"]["title"], json!("Resolved"));
+
+    // Document links resolve target URIs lazily.
+    assert!(h
+        .host
+        .request_language(5, "documentLink", &doc_path, "langtest", 0, 0, None, json!({})));
+    let (_, matched, ok, result, error) = wait_language_response(&mut h, 5, timeout);
+    assert!(matched);
+    assert!(ok, "documentLink failed: {error:?}");
+    assert_eq!(
+        result[0],
+        json!({
+            "range": {
+                "start": { "line": 0, "character": 0 },
+                "end": { "line": 0, "character": 2 }
+            },
+            "target": "file:///tmp/link.rs",
+            "tooltip": "open link"
+        })
+    );
+    assert_eq!(result[1]["target"], json!("file:///tmp/resolved.rs"));
+
+    // Folding ranges normalize kind names and ignore mismatched selectors.
+    assert!(h
+        .host
+        .request_language(6, "foldingRange", &doc_path, "langtest", 0, 0, None, json!({})));
+    let (_, matched, ok, result, error) = wait_language_response(&mut h, 6, timeout);
+    assert!(matched);
+    assert!(ok, "foldingRange failed: {error:?}");
+    assert_eq!(
+        result,
+        json!([
+            { "startLine": 0, "endLine": 2, "kind": "region" },
+            { "startLine": 3, "endLine": 5 }
+        ])
+    );
+
+    // Selection ranges preserve the nested parent chain.
+    assert!(h.host.request_language(
+        7,
+        "selectionRange",
+        &doc_path,
+        "langtest",
+        1,
+        2,
+        None,
+        json!({ "positions": [{ "line": 1, "character": 2 }] }),
+    ));
+    let (_, matched, ok, result, error) = wait_language_response(&mut h, 7, timeout);
+    assert!(matched);
+    assert!(ok, "selectionRange failed: {error:?}");
+    assert_eq!(result[0]["range"]["start"], json!({ "line": 0, "character": 0 }));
+    assert_eq!(result[0]["parent"]["range"]["start"], json!({ "line": 1, "character": 0 }));
+    assert_eq!(result[0]["parent"]["range"]["end"], json!({ "line": 1, "character": 4 }));
+
+    // On-type formatting receives the trigger character and options.
+    assert!(h.host.request_language(
+        8,
+        "onTypeFormatting",
+        &doc_path,
+        "langtest",
+        1,
+        3,
+        None,
+        json!({ "triggerCharacter": "}", "options": { "tabSize": 2, "insertSpaces": true } }),
+    ));
+    let (_, matched, ok, result, error) = wait_language_response(&mut h, 8, timeout);
+    assert!(matched);
+    assert!(ok, "onTypeFormatting failed: {error:?}");
+    assert_eq!(
+        result,
+        json!([{
+            "range": {
+                "start": { "line": 1, "character": 0 },
+                "end": { "line": 1, "character": 1 }
+            },
+            "newText": "on:}:2"
+        }])
+    );
+
+    // Workspace symbols: single-provider registration defaults to selector '*'.
+    assert!(h.host.request_language(
+        9,
+        "workspaceSymbol",
+        Path::new(""),
+        "langtest",
+        0,
+        0,
+        None,
+        json!({ "query": "Query" }),
+    ));
+    let (_, matched, ok, result, error) = wait_language_response(&mut h, 9, timeout);
+    assert!(matched);
+    assert!(ok, "workspaceSymbol failed: {error:?}");
+    assert_eq!(
+        result[0],
+        json!({
+            "name": "SymQuery",
+            "kind": 12,
+            "containerName": "mod",
+            "location": {
+                "uri": "file:///tmp/w.rs",
+                "range": {
+                    "start": { "line": 1, "character": 0 },
+                    "end": { "line": 1, "character": 4 }
+                }
+            }
+        })
+    );
+
+    // Call hierarchy prepare.
+    assert!(h.host.request_language(
+        10,
+        "callHierarchy",
+        &doc_path,
+        "langtest",
+        0,
+        4,
+        None,
+        json!({}),
+    ));
+    let (_, matched, ok, result, error) = wait_language_response(&mut h, 10, timeout);
+    assert!(matched);
+    assert!(ok, "callHierarchy failed: {error:?}");
+    assert_eq!(
+        result[0],
+        json!({
+            "name": "callee",
+            "kind": 6,
+            "detail": "Callee detail",
+            "uri": "file:///tmp/call.rs",
+            "range": {
+                "start": { "line": 0, "character": 0 },
+                "end": { "line": 2, "character": 0 }
+            },
+            "selectionRange": {
+                "start": { "line": 0, "character": 4 },
+                "end": { "line": 0, "character": 10 }
+            }
+        })
+    );
+
+    // Semantic tokens encode deltas and carry legend/resultId.
+    assert!(h.host.request_language(
+        11,
+        "documentSemanticTokens",
+        &doc_path,
+        "langtest",
+        0,
+        0,
+        None,
+        json!({}),
+    ));
+    let (_, matched, ok, result, error) = wait_language_response(&mut h, 11, timeout);
+    assert!(matched);
+    assert!(ok, "semantic tokens failed: {error:?}");
+    assert_eq!(result["data"], json!([0, 0, 5, 0, 1, 0, 6, 1, 1, 0]));
+    assert_eq!(result["resultId"], json!("rid-1"));
+    assert_eq!(
+        result["legend"],
+        json!({ "tokenTypes": ["function", "variable"], "tokenModifiers": ["declaration"] })
+    );
+    assert!(h.host.request_language(
+        12,
+        "documentRangeSemanticTokens",
+        &doc_path,
+        "langtest",
+        0,
+        0,
+        Some((1, 0)),
+        json!({}),
+    ));
+    let (_, matched, ok, result, error) = wait_language_response(&mut h, 12, timeout);
+    assert!(matched);
+    assert!(ok, "range semantic tokens failed: {error:?}");
+    assert_eq!(result["data"], json!([1, 2, 3, 0, 0]));
+    assert_eq!(result["resultId"], json!("rid-2"));
+
+    // Document colors and color presentations share one registration.
+    assert!(h
+        .host
+        .request_language(13, "documentColor", &doc_path, "langtest", 0, 0, None, json!({})));
+    let (_, matched, ok, result, error) = wait_language_response(&mut h, 13, timeout);
+    assert!(matched);
+    assert!(ok, "documentColor failed: {error:?}");
+    assert_eq!(
+        result[0],
+        json!({
+            "range": {
+                "start": { "line": 0, "character": 0 },
+                "end": { "line": 0, "character": 4 }
+            },
+            "color": { "red": 1, "green": 0.5, "blue": 0, "alpha": 1 }
+        })
+    );
+    assert!(h.host.request_language(
+        14,
+        "colorPresentation",
+        &doc_path,
+        "langtest",
+        0,
+        0,
+        Some((0, 4)),
+        json!({
+            "color": { "red": 1, "green": 0.5, "blue": 0, "alpha": 1 },
+            "range": {
+                "start": { "line": 0, "character": 0 },
+                "end": { "line": 0, "character": 4 }
+            }
+        }),
+    ));
+    let (_, matched, ok, result, error) = wait_language_response(&mut h, 14, timeout);
+    assert!(matched);
+    assert!(ok, "colorPresentation failed: {error:?}");
+    assert_eq!(result[0]["label"], json!("rgb(1,0.5,0,1)"));
+    assert_eq!(result[0]["textEdit"]["newText"], json!("red"));
+
+    // Linked editing ranges include the word pattern source.
+    assert!(h.host.request_language(
+        15,
+        "linkedEditingRange",
+        &doc_path,
+        "langtest",
+        0,
+        0,
+        None,
+        json!({}),
+    ));
+    let (_, matched, ok, result, error) = wait_language_response(&mut h, 15, timeout);
+    assert!(matched);
+    assert!(ok, "linkedEditingRange failed: {error:?}");
+    assert_eq!(result["wordPattern"], json!("[a-z]+"));
+    assert_eq!(result["ranges"].as_array().map(Vec::len), Some(2));
+
+    // Provider errors are reported when every matching provider fails.
+    assert!(h.host.request_language(
+        16,
+        "documentHighlight",
+        &err_path,
+        "errdoc",
+        0,
+        0,
+        None,
+        json!({}),
+    ));
+    let (kind, matched, ok, result, error) = wait_language_response(&mut h, 16, timeout);
+    assert_eq!(kind, "documentHighlight");
+    assert!(matched);
+    assert!(!ok);
+    assert_eq!(error.as_deref(), Some("boom"));
+    assert_eq!(result, Value::Null);
+
+    let _ = doc_uri;
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+#[test]
+fn file_system_watchers_match_paths_and_emit_events() {
+    let root = temp_root("file-watchers");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+
+    let source = r#"
+const vscode = require('vscode');
+
+let txtWatcher;
+let ignoredWatcher;
+
+exports.activate = function () {
+  txtWatcher = vscode.workspace.createFileSystemWatcher(
+    new vscode.RelativePattern(vscode.Uri.file(vscode.workspace.rootPath), '**/*.txt')
+  );
+  txtWatcher.onDidCreate((uri) => vscode.window.showInformationMessage('txt-create:' + uri.fsPath));
+  txtWatcher.onDidChange((uri) => vscode.window.showInformationMessage('txt-change:' + uri.fsPath));
+  txtWatcher.onDidDelete((uri) => vscode.window.showInformationMessage('txt-delete:' + uri.fsPath));
+
+  ignoredWatcher = vscode.workspace.createFileSystemWatcher('ignored/**', true, false, false);
+  ignoredWatcher.onDidCreate((uri) => vscode.window.showInformationMessage('ignored-create:' + uri.fsPath));
+  ignoredWatcher.onDidChange((uri) => vscode.window.showInformationMessage('ignored-change:' + uri.fsPath));
+
+  vscode.commands.registerCommand('sample.disposeWatcher', () => {
+    txtWatcher.dispose();
+    ignoredWatcher.dispose();
+  });
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "watcher",
+        &json!({
+            "name": "watcher",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "index.js",
+            "activationEvents": ["*"],
+            "contributes": { "commands": [{ "command": "sample.disposeWatcher", "title": "Dispose" }] }
+        }),
+        "index.js",
+        source,
+    );
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace.clone()),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    h.wait_ready(timeout);
+    // Wait for eager activation to register the watchers.
+    assert!(h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Log { message } if message.contains("[acme.watcher] activated"))
+    }).is_some());
+
+    let txt = workspace.join("notes").join("a.txt");
+    assert!(h.host.file_system_event("create", &txt));
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "txt-create:"),
+        format!("txt-create:{}", txt.display())
+    );
+    assert!(h.host.file_system_event("change", &txt));
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "txt-change:"),
+        format!("txt-change:{}", txt.display())
+    );
+    assert!(h.host.file_system_event("create", &workspace.join("notes").join("a.md")));
+    let unexpected = h.wait_for(Duration::from_millis(250), |e| {
+        matches!(e, ExtHostEvent::Message { .. })
+    });
+    assert!(unexpected.is_none(), "non-matching pattern fired: {unexpected:?}");
+
+    let ignored = workspace.join("ignored").join("a.log");
+    assert!(h.host.file_system_event("create", &ignored));
+    let unexpected = h.wait_for(Duration::from_millis(250), |e| {
+        matches!(e, ExtHostEvent::Message { .. })
+    });
+    assert!(unexpected.is_none(), "ignored create event fired: {unexpected:?}");
+    assert!(h.host.file_system_event("change", &ignored));
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "ignored-change:"),
+        format!("ignored-change:{}", ignored.display())
+    );
+
+    assert!(h.host.file_system_event("delete", &txt));
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "txt-delete:"),
+        format!("txt-delete:{}", txt.display())
+    );
+
+    assert!(h.host.execute_command("sample.disposeWatcher", 1));
+    let done = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::CommandResult { request_id, .. } if *request_id == 1))
+        .expect("dispose command should finish");
+    assert!(matches!(done, ExtHostEvent::CommandResult { ok: true, .. }));
+    let timeout_delete = Duration::from_millis(250);
+    assert!(h.host.file_system_event("change", &txt));
+    let after = h.wait_for(timeout_delete, |e| {
+        matches!(e, ExtHostEvent::Message { .. })
+    });
+    assert!(after.is_none(), "disposed watcher fired: {after:?}");
+
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn virtual_document_and_filesystem_providers_work() {
+    let root = temp_root("providers");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+
+    let source = r#"
+const vscode = require('vscode');
+
+exports.activate = function () {
+  let content = 'first-content';
+  const changeEmitter = new vscode.EventEmitter();
+  const contentDisposable = vscode.workspace.registerTextDocumentContentProvider('vtest', {
+    onDidChange: changeEmitter.event,
+    provideTextDocumentContent(uri) {
+      return content + '@' + uri.path;
+    },
+  });
+
+  const files = new Map();
+  const dirs = new Set(['/']);
+  const fsDisposable = vscode.workspace.registerFileSystemProvider('memfs', {
+    watch() { return new vscode.Disposable(() => {}); },
+    stat(uri) {
+      if (files.has(uri.path)) {
+        const data = files.get(uri.path);
+        return { type: vscode.FileType.File, ctime: 1, mtime: 2, size: data.length };
+      }
+      if (dirs.has(uri.path)) {
+        return { type: vscode.FileType.Directory, ctime: 1, mtime: 2, size: 0 };
+      }
+      throw vscode.FileSystemError.FileNotFound(uri);
+    },
+    readDirectory(uri) {
+      const prefix = uri.path.endsWith('/') ? uri.path : uri.path + '/';
+      const result = [];
+      for (const p of files.keys()) {
+        if (p.startsWith(prefix) && !p.slice(prefix.length).includes('/')) {
+          result.push([p.slice(prefix.length), vscode.FileType.File]);
+        }
+      }
+      for (const p of dirs) {
+        if (p.startsWith(prefix) && p !== prefix && !p.slice(prefix.length).includes('/')) {
+          result.push([p.slice(prefix.length), vscode.FileType.Directory]);
+        }
+      }
+      return result.sort((a, b) => a[0].localeCompare(b[0]));
+    },
+    createDirectory(uri) { dirs.add(uri.path); },
+    readFile(uri) {
+      if (!files.has(uri.path)) throw vscode.FileSystemError.FileNotFound(uri);
+      return files.get(uri.path);
+    },
+    writeFile(uri, data) { files.set(uri.path, new Uint8Array(data)); },
+    delete(uri, options) {
+      if (files.delete(uri.path)) return;
+      if (dirs.delete(uri.path)) return;
+      throw vscode.FileSystemError.FileNotFound(uri);
+    },
+    rename(oldUri, newUri, options) {
+      if (!files.has(oldUri.path)) throw vscode.FileSystemError.FileNotFound(oldUri);
+      files.set(newUri.path, files.get(oldUri.path));
+      files.delete(oldUri.path);
+    },
+    copy(source, target, options) {
+      if (!files.has(source.path)) throw vscode.FileSystemError.FileNotFound(source);
+      files.set(target.path, new Uint8Array(files.get(source.path)));
+    },
+  }, { isWritable: true });
+
+  const roDisposable = vscode.workspace.registerFileSystemProvider('romem', {
+    watch() { return new vscode.Disposable(() => {}); },
+    stat() { return { type: vscode.FileType.File, ctime: 0, mtime: 0, size: 0 }; },
+    readDirectory() { return []; },
+    createDirectory() {},
+    readFile() { return new Uint8Array(); },
+    writeFile() {},
+    delete() {},
+    rename() {},
+    copy() {},
+  }, { isWritable: false });
+
+  (async () => {
+    try {
+      const uri = vscode.Uri.parse('vtest:/note.txt');
+      const doc = await vscode.workspace.openTextDocument(uri);
+      const listed = vscode.workspace.textDocuments.some(
+        (d) => d.uri.toString() === 'vtest:/note.txt'
+      );
+      const byString = await vscode.workspace.openTextDocument('vtest:/note.txt');
+      vscode.window.showInformationMessage(
+        'vcontent:' + doc.uri.scheme + '|' + doc.getText() + '|' + listed + '|' + byString.getText()
+      );
+
+      const changed = new Promise((resolve) => {
+        const sub = vscode.workspace.onDidChangeTextDocument((event) => {
+          if (event.document.uri.toString() === uri.toString()) {
+            sub.dispose();
+            resolve(event.document.getText() + '|' + event.document.version);
+          }
+        });
+      });
+      content = 'second';
+      changeEmitter.fire(uri);
+      const changedText = await Promise.race([
+        changed,
+        new Promise((resolve) => setTimeout(() => resolve('timeout'), 2000)),
+      ]);
+      vscode.window.showInformationMessage('vchanged:' + changedText);
+
+      const dirUri = vscode.Uri.parse('memfs:/dir');
+      await vscode.workspace.fs.createDirectory(dirUri);
+      const aUri = vscode.Uri.parse('memfs:/dir/a.txt');
+      const bUri = vscode.Uri.parse('memfs:/dir/b.txt');
+      const cUri = vscode.Uri.parse('memfs:/dir/c.txt');
+      await vscode.workspace.fs.writeFile(aUri, Buffer.from('hello'));
+      await vscode.workspace.fs.appendFile(aUri, Buffer.from('-more'));
+      const read = Buffer.from(await vscode.workspace.fs.readFile(aUri)).toString();
+      const st = await vscode.workspace.fs.stat(aUri);
+      const entries = (await vscode.workspace.fs.readDirectory(dirUri))
+        .map((e) => e[0] + ':' + e[1])
+        .join(',');
+      await vscode.workspace.fs.copy(aUri, bUri, { overwrite: true });
+      await vscode.workspace.fs.rename(bUri, cUri, { overwrite: true });
+      const cText = (await vscode.workspace.openTextDocument(cUri)).getText();
+      await vscode.workspace.fs.delete(aUri);
+      const remaining = (await vscode.workspace.fs.readDirectory(dirUri))
+        .map((e) => e[0])
+        .join(',');
+      vscode.window.showInformationMessage(
+        'vfs:' + read + '|' + st.type + '|' + st.size + '|' + entries + '|' + cText + '|' +
+        remaining + '|' + vscode.workspace.fs.isWritableFileSystem('memfs') + ':' +
+        vscode.workspace.fs.isWritableFileSystem('romem') + ':' +
+        vscode.workspace.fs.isWritableFileSystem('file') + ':' +
+        String(vscode.workspace.fs.isWritableFileSystem('nope'))
+      );
+
+      const viaString = await vscode.workspace.openTextDocument('memfs:/dir/c.txt');
+      vscode.window.showInformationMessage(
+        'vfsstr:' + viaString.getText() + ':' + viaString.uri.scheme
+      );
+
+      contentDisposable.dispose();
+      fsDisposable.dispose();
+      roDisposable.dispose();
+      vscode.window.showInformationMessage(
+        'vdisposed:' + vscode.workspace.fs.isWritableFileSystem('memfs') + ':' +
+        vscode.workspace.fs.isWritableFileSystem('romem')
+      );
+    } catch (err) {
+      vscode.window.showErrorMessage('vfail:' + (err && err.stack ? err.stack : err));
+    }
+  })();
+};
+"#;
+
+    write_extension(
+        &extensions_dir,
+        "providers",
+        &json!({
+            "name": "providers-ext",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "index.js",
+            "activationEvents": ["onStartupFinished"]
+        }),
+        "index.js",
+        source,
+    );
+
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace.clone()),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    h.wait_ready(timeout);
+
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "vcontent:"),
+        "vcontent:vtest|first-content@/note.txt|true|first-content@/note.txt"
+    );
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "vchanged:"),
+        "vchanged:second@/note.txt|2"
+    );
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "vfs:"),
+        "vfs:hello-more|1|10|a.txt:1|hello-more|c.txt|true:false:true:undefined"
+    );
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "vfsstr:"),
+        "vfsstr:hello-more:memfs"
+    );
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "vdisposed:"),
+        "vdisposed:undefined:undefined"
+    );
+    let failed = h.wait_for(Duration::from_millis(100), |e| {
+        matches!(e, ExtHostEvent::Message { level, text } if level == "error" && text.starts_with("vfail:"))
+    });
+    assert!(failed.is_none(), "provider fixture failed: {failed:?}");
+
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn extension_inline_completion_provider_protocol() {
+    let root = temp_root("inline");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+
+    let source = r#"
+const vscode = require('vscode');
+
+exports.activate = function () {
+  vscode.languages.registerInlineCompletionItemProvider('langtest', {
+    provideInlineCompletionItems(document, position, context, token) {
+      const selected = context.selectedCompletionInfo;
+      const selectedOk = selected ? selected.range instanceof vscode.Range : null;
+      vscode.window.showInformationMessage(
+        'inline-ctx:' + context.triggerKind + ':' +
+        (selected ? selected.text : 'none') + ':' +
+        (selected ? selectedOk + ':' + selected.range.start.line + ',' +
+          selected.range.start.character + '-' + selected.range.end.line + ',' +
+          selected.range.end.character : 'none') + ':' +
+        position.line + ',' + position.character + ':' + token.isCancellationRequested
+      );
+      if (document.getText().startsWith('ERROR')) {
+        throw new Error('boom-inline');
+      }
+      if (context.triggerKind === vscode.InlineCompletionTriggerKind.Automatic) {
+        return [new vscode.InlineCompletionItem(new vscode.SnippetString('auto ${1:x} $0'))];
+      }
+      const first = new vscode.InlineCompletionItem(
+        'hello world',
+        new vscode.Range(0, 1, 0, 3),
+        new vscode.Command('Run Inline', 'sample.inlineCommand', 7, 'x')
+      );
+      first.filterText = 'hello';
+      first.completeBracketPairs = true;
+      const second = new vscode.InlineCompletionItem(
+        new vscode.SnippetString('fn ${1:name}()'),
+        new vscode.Range(0, 0, 0, 0)
+      );
+      return new vscode.InlineCompletionList([first, second]);
+    }
+  });
+  vscode.languages.registerInlineCompletionItemProvider('other-inline', {
+    provideInlineCompletionItems() {
+      return [new vscode.InlineCompletionItem('wrong')];
+    }
+  });
+  return {};
+};
+"#;
+
+    write_extension(
+        &extensions_dir,
+        "inline-ext",
+        &json!({
+            "name": "inline-ext",
+            "version": "0.1.0",
+            "main": "index.js",
+            "activationEvents": ["onLanguage:langtest"]
+        }),
+        "index.js",
+        source,
+    );
+
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace.clone()),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    h.wait_ready(timeout);
+
+    let doc_path = workspace.join("doc.langtest");
+    assert!(h
+        .host
+        .did_open(&doc_path, "langtest", "hello world\nsecond line\n", 1));
+    let error_path = workspace.join("error.langtest");
+    assert!(h.host.did_open(&error_path, "langtest", "ERROR inline\n", 1));
+    let other_path = workspace.join("other.nomatch");
+    assert!(h.host.did_open(&other_path, "nomatch", "x\n", 1));
+
+    // Invoke: InlineCompletionList with range, command, filterText,
+    // completeBracketPairs and SnippetString normalization.
+    assert!(h.host.request_language(
+        1,
+        "inlineCompletion",
+        &doc_path,
+        "langtest",
+        0,
+        2,
+        None,
+        json!({
+            "triggerKind": 0,
+            "selectedCompletionInfo": {
+                "range": {
+                    "start": { "line": 0, "character": 1 },
+                    "end": { "line": 0, "character": 2 }
+                },
+                "text": "he"
+            }
+        }),
+    ));
+    let (kind, matched, ok, result, error) = wait_language_response(&mut h, 1, timeout);
+    assert_eq!(kind, "inlineCompletion");
+    assert!(matched, "inline provider should match langtest");
+    assert!(ok, "inline completion failed: {error:?}");
+    let items = result.as_array().expect("inline completion items array");
+    assert_eq!(items.len(), 2, "items: {items:?}");
+    assert_eq!(items[0]["insertText"], json!("hello world"));
+    assert_eq!(items[0]["filterText"], json!("hello"));
+    assert_eq!(items[0]["completeBracketPairs"], json!(true));
+    assert_eq!(
+        items[0]["range"],
+        json!({
+            "start": { "line": 0, "character": 1 },
+            "end": { "line": 0, "character": 3 }
+        })
+    );
+    assert_eq!(
+        items[0]["command"],
+        json!({
+            "command": "sample.inlineCommand",
+            "title": "Run Inline",
+            "arguments": [7, "x"]
+        })
+    );
+    assert_eq!(items[1]["insertText"], json!("fn ${1:name}()"));
+    assert_eq!(items[1]["snippet"], json!(true));
+    assert_eq!(
+        items[1]["range"],
+        json!({
+            "start": { "line": 0, "character": 0 },
+            "end": { "line": 0, "character": 0 }
+        })
+    );
+    let context_message = wait_info_message(&mut h, timeout, "inline-ctx:0:he:true:0,1-0,2:0,2:false");
+    assert!(context_message.starts_with("inline-ctx:"));
+
+    // Automatic trigger: array result shape, no range/command, snippet flag.
+    assert!(h.host.request_language(
+        2,
+        "inlineCompletion",
+        &doc_path,
+        "langtest",
+        0,
+        1,
+        None,
+        json!({ "triggerKind": 1 }),
+    ));
+    let (_, matched, ok, result, error) = wait_language_response(&mut h, 2, timeout);
+    assert!(matched);
+    assert!(ok, "automatic inline completion failed: {error:?}");
+    let auto_items = result.as_array().expect("auto items array");
+    assert_eq!(auto_items.len(), 1, "auto items: {auto_items:?}");
+    assert_eq!(auto_items[0]["insertText"], json!("auto ${1:x} $0"));
+    assert_eq!(auto_items[0]["snippet"], json!(true));
+    assert!(auto_items[0].get("range").is_none());
+    assert!(auto_items[0].get("command").is_none());
+    wait_info_message(&mut h, timeout, "inline-ctx:1:none:none:0,1:false");
+
+    // No provider matches the requested language/document.
+    assert!(h.host.request_language(
+        3,
+        "inlineCompletion",
+        &other_path,
+        "nomatch",
+        0,
+        0,
+        None,
+        json!({ "triggerKind": 0 }),
+    ));
+    let (kind, matched, ok, result, _) = wait_language_response(&mut h, 3, timeout);
+    assert_eq!(kind, "inlineCompletion");
+    assert!(!matched, "no inline provider should match nomatch");
+    assert!(ok);
+    assert_eq!(result, Value::Null);
+
+    // A throwing provider reports ok:false with its error message.
+    assert!(h.host.request_language(
+        4,
+        "inlineCompletion",
+        &error_path,
+        "langtest",
+        0,
+        0,
+        None,
+        json!({ "triggerKind": 0 }),
+    ));
+    let (_, matched, ok, result, error) = wait_language_response(&mut h, 4, timeout);
+    assert!(matched);
+    assert!(!ok, "throwing provider should fail");
+    assert_eq!(result, Value::Null);
+    assert!(
+        error.as_deref().unwrap_or("").contains("boom-inline"),
+        "error: {error:?}"
+    );
+
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn extension_storage_and_secrets_persist_across_restarts() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = temp_root("storage-persist");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    let storage_dir = root.join("User");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&storage_dir).unwrap();
+
+    let source = r#"
+const vscode = require('vscode');
+const fs = require('fs');
+const path = require('path');
+
+exports.activate = function (context) {
+  context.secrets.onDidChange((e) => {
+    vscode.window.showInformationMessage('secretChanged:' + e.key);
+  });
+  vscode.commands.registerCommand('sample.write', async () => {
+    await context.globalState.update('greeting', 'g1');
+    await context.workspaceState.update('opened', 'w1');
+    fs.writeFileSync(path.join(context.globalStoragePath, 'global-marker.txt'), 'g');
+    fs.writeFileSync(path.join(context.storagePath, 'workspace-marker.txt'), 'w');
+    fs.writeFileSync(path.join(context.logPath, 'log-marker.txt'), 'l');
+    await context.secrets.store('token', 's3cr3t');
+    vscode.window.showInformationMessage(
+      'paths:' + (context.globalStorageUri ? context.globalStorageUri.scheme : 'none') + ':' +
+      (context.storageUri && context.storageUri.fsPath === context.storagePath) + ':' +
+      context.extensionMode
+    );
+    return true;
+  });
+  vscode.commands.registerCommand('sample.read', async () => {
+    const greeting = context.globalState.get('greeting', 'none');
+    const opened = context.workspaceState.get('opened', 'none');
+    const token = await context.secrets.get('token');
+    vscode.window.showInformationMessage('persisted:' + greeting + ':' + opened + ':' + String(token));
+    return { greeting, opened, token };
+  });
+  vscode.commands.registerCommand('sample.clear', async () => {
+    await context.secrets.delete('token');
+    const token = await context.secrets.get('token');
+    vscode.window.showInformationMessage('cleared:' + String(token));
+  });
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "persist",
+        &json!({
+            "name": "persist",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "index.js",
+            "activationEvents": [
+                "onCommand:sample.write",
+                "onCommand:sample.read",
+                "onCommand:sample.clear"
+            ],
+            "contributes": {
+                "commands": [
+                    { "command": "sample.write", "title": "Write" },
+                    { "command": "sample.read", "title": "Read" },
+                    { "command": "sample.clear", "title": "Clear" }
+                ]
+            }
+        }),
+        "index.js",
+        source,
+    );
+
+    let timeout = Duration::from_secs(10);
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir.clone()),
+        workspace_root: Some(workspace.clone()),
+        storage_dir: Some(storage_dir.clone()),
+        ..Default::default()
+    });
+    h.wait_ready(timeout);
+
+    assert!(h.host.execute_command("sample.write", 1));
+    let changed = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::Message { text, .. } if text.starts_with("secretChanged:"))
+        })
+        .expect("secrets.onDidChange should fire on store");
+    match changed {
+        ExtHostEvent::Message { text, .. } => assert_eq!(text, "secretChanged:token"),
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    let paths = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::Message { text, .. } if text.starts_with("paths:"))
+        })
+        .expect("write command should report storage paths");
+    match paths {
+        ExtHostEvent::Message { text, .. } => assert_eq!(text, "paths:file:true:1"),
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    let result = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::CommandResult { request_id: 1, .. }))
+        .expect("write command result");
+    match result {
+        ExtHostEvent::CommandResult { ok, error, .. } => assert!(ok, "error: {error:?}"),
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+
+    // Files on disk are under the configured storage root.
+    let global_dir = storage_dir.join("globalStorage").join("acme.persist");
+    let workspace_dir_root = storage_dir.join("workspaceStorage");
+    let workspace_hash = fs::read_dir(&workspace_dir_root)
+        .unwrap()
+        .flatten()
+        .find(|e| e.path().is_dir())
+        .map(|e| e.path())
+        .expect("workspace storage hash directory");
+    let workspace_dir = workspace_hash.join("acme.persist");
+    let log_dir = storage_dir.join("logs").join("acme.persist");
+    assert!(global_dir.join("global-marker.txt").is_file());
+    assert!(workspace_dir.join("workspace-marker.txt").is_file());
+    assert!(log_dir.join("log-marker.txt").is_file());
+
+    let global_state: Value =
+        serde_json::from_str(&fs::read_to_string(global_dir.join("state.json")).unwrap()).unwrap();
+    assert_eq!(global_state["greeting"], json!("g1"));
+    let workspace_state: Value =
+        serde_json::from_str(&fs::read_to_string(workspace_dir.join("state.json")).unwrap())
+            .unwrap();
+    assert_eq!(workspace_state["opened"], json!("w1"));
+
+    let secrets_path = storage_dir
+        .join("globalStorage")
+        .join("_secrets")
+        .join("acme.persist.json");
+    assert!(secrets_path.is_file());
+    let mode = fs::metadata(&secrets_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "secrets file should be 0600");
+    let secrets: Value = serde_json::from_str(&fs::read_to_string(&secrets_path).unwrap()).unwrap();
+    assert_eq!(secrets["token"], json!("s3cr3t"));
+
+    // Restarting the host against the same workspace/storage reads the state back.
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace),
+        storage_dir: Some(storage_dir.clone()),
+        ..Default::default()
+    });
+    h.wait_ready(timeout);
+    assert!(h.host.execute_command("sample.read", 2));
+    let persisted = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::Message { text, .. } if text.starts_with("persisted:"))
+        })
+        .expect("read command should report persisted state");
+    match persisted {
+        ExtHostEvent::Message { text, .. } => assert_eq!(text, "persisted:g1:w1:s3cr3t"),
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    let result = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::CommandResult { request_id: 2, .. }))
+        .expect("read command result");
+    match result {
+        ExtHostEvent::CommandResult { ok, error, .. } => assert!(ok, "error: {error:?}"),
+        other => unreachable!("unexpected: {other:?}"),
+    }
+
+    assert!(h.host.execute_command("sample.clear", 3));
+    let deleted = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::Message { text, .. } if text.starts_with("secretChanged:"))
+        })
+        .expect("secrets.onDidChange should fire on delete");
+    match deleted {
+        ExtHostEvent::Message { text, .. } => assert_eq!(text, "secretChanged:token"),
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    let cleared = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::Message { text, .. } if text.starts_with("cleared:"))
+        })
+        .expect("clear command should report secret");
+    match cleared {
+        ExtHostEvent::Message { text, .. } => assert_eq!(text, "cleared:undefined"),
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::CommandResult { request_id: 3, .. })
+    });
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn activation_events_implicit_language_workspace_and_debug() {
+    let root = temp_root("activation-events");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(workspace.join("sub")).unwrap();
+    fs::write(workspace.join("marker.trigger"), "x").unwrap();
+
+    // No explicit activationEvents: implicit onCommand/onLanguage/onView from
+    // contributions must activate this extension.
+    write_extension(
+        &extensions_dir,
+        "implicit",
+        &json!({
+            "name": "implicit-ext",
+            "publisher": "acme",
+            "version": "1.0.0",
+            "main": "index.js",
+            "contributes": {
+                "commands": [{ "command": "implicit.run", "title": "Run" }],
+                "languages": [{ "id": "langtest", "extensions": [".langtest"] }],
+                "views": { "explorer": [{ "id": "implicit.view", "name": "Implicit View" }] }
+            }
+        }),
+        "index.js",
+        r#"
+const vscode = require('vscode');
+exports.activate = function (context) {
+  vscode.window.showInformationMessage('activated:implicit');
+  context.subscriptions.push(vscode.workspace.onDidOpenTextDocument((doc) => {
+    vscode.window.showInformationMessage('opened:' + doc.languageId);
+  }));
+  context.subscriptions.push(vscode.commands.registerCommand('implicit.run', () => 'implicit-ok'));
+  context.subscriptions.push(vscode.languages.registerHoverProvider('langtest', {
+    provideHover() { return new vscode.Hover('implicit-hover'); }
+  }));
+  context.subscriptions.push(vscode.window.registerTreeDataProvider('implicit.view', {
+    getTreeItem: (item) => item,
+    getChildren: () => [new vscode.TreeItem('Implicit Leaf')]
+  }));
+};
+"#,
+    );
+
+    write_extension(
+        &extensions_dir,
+        "workspace-match",
+        &json!({
+            "name": "workspace-match",
+            "publisher": "acme",
+            "version": "1.0.0",
+            "main": "index.js",
+            "activationEvents": ["workspaceContains:**/*.trigger"]
+        }),
+        "index.js",
+        r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  vscode.window.showInformationMessage('activated:workspace');
+};
+"#,
+    );
+
+    write_extension(
+        &extensions_dir,
+        "workspace-miss",
+        &json!({
+            "name": "workspace-miss",
+            "publisher": "acme",
+            "version": "1.0.0",
+            "main": "index.js",
+            "activationEvents": ["workspaceContains:**/*.never"]
+        }),
+        "index.js",
+        r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  vscode.window.showInformationMessage('activated:nomatch');
+};
+"#,
+    );
+
+    write_extension(
+        &extensions_dir,
+        "debug-resolve",
+        &json!({
+            "name": "debug-resolve",
+            "publisher": "acme",
+            "version": "1.0.0",
+            "main": "index.js",
+            "activationEvents": ["onDebugResolve:mock"]
+        }),
+        "index.js",
+        r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  vscode.window.showInformationMessage('activated:debug');
+};
+"#,
+    );
+
+    write_extension(
+        &extensions_dir,
+        "view-only",
+        &json!({
+            "name": "view-only",
+            "publisher": "acme",
+            "version": "1.0.0",
+            "main": "index.js",
+            "contributes": {
+                "views": { "explorer": [{ "id": "viewonly.view", "name": "View Only" }] }
+            }
+        }),
+        "index.js",
+        r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  vscode.window.showInformationMessage('activated:view');
+  vscode.window.registerTreeDataProvider('viewonly.view', {
+    getTreeItem: (item) => item,
+    getChildren: () => [new vscode.TreeItem('View Only Leaf')]
+  });
+};
+"#,
+    );
+
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace.clone()),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    h.wait_ready(timeout);
+
+    // Implicit onView from contributes.views activates when children are requested.
+    assert!(h.host.request_tree_children("viewonly.view", None, 3));
+    h.wait_for(timeout, |e| matches!(e, ExtHostEvent::Message { text, .. } if text == "activated:view"))
+        .expect("contributed view should implicitly activate extension on tree request");
+    let tree = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::TreeChildren { request_id: 3, .. }))
+        .expect("tree children response");
+    match tree {
+        ExtHostEvent::TreeChildren { items, error, .. } => {
+            assert!(error.is_none(), "tree error: {error:?}");
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].label, "View Only Leaf");
+        }
+        _ => unreachable!(),
+    }
+
+    // workspaceContains activation happens after Ready; non-matching stays off.
+    let matched = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::Message { text, .. } if text == "activated:workspace"))
+        .expect("workspaceContains matching extension should activate");
+    match matched {
+        ExtHostEvent::Message { text, .. } => assert_eq!(text, "activated:workspace"),
+        _ => unreachable!(),
+    }
+
+    // onLanguage fires on document open before onDidOpenTextDocument listeners,
+    // and the implicit language activation also makes the hover provider work.
+    let doc_path = workspace.join("doc.langtest");
+    assert!(h.host.did_open(&doc_path, "langtest", "hello\n", 1));
+    h.wait_for(timeout, |e| matches!(e, ExtHostEvent::Message { text, .. } if text == "activated:implicit"))
+        .expect("contributed language should implicitly activate extension on didOpen");
+    h.wait_for(timeout, |e| matches!(e, ExtHostEvent::Message { text, .. } if text == "opened:langtest"))
+        .expect("onDidOpenTextDocument should fire after onLanguage activation");
+    assert!(h
+        .host
+        .request_language(1, "hover", &doc_path, "langtest", 0, 0, None, json!({})));
+    let (_, matched_hover, ok, result, error) = wait_language_response(&mut h, 1, timeout);
+    assert!(matched_hover, "hover provider should match");
+    assert!(ok, "hover failed: {error:?}");
+    assert_eq!(result["contents"]["value"], json!("implicit-hover"));
+
+    // Implicit onCommand from contributes.commands (also activates any
+    // still-inactive in-progress extension on first command execution).
+    assert!(h.host.execute_command("implicit.run", 2));
+    let result_event = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::CommandResult { request_id: 2, .. }))
+        .expect("implicit command result");
+    match result_event {
+        ExtHostEvent::CommandResult { ok, error, .. } => assert!(ok, "implicit command failed: {error:?}"),
+        _ => unreachable!(),
+    }
+
+    // onDebugResolve:<type> activates when a matching debug session starts.
+    h.host.send(ExtHostMessage::DebugState {
+        active_session: Some(ExtDebugSession {
+            id: "debug-1".into(),
+            debug_type: "mock".into(),
+            name: "Mock".into(),
+            configuration: json!({ "type": "mock", "name": "Mock" }),
+            workspace_folder: Some(workspace.clone()),
+        }),
+        breakpoints: Vec::new(),
+    });
+    h.wait_for(timeout, |e| matches!(e, ExtHostEvent::Message { text, .. } if text == "activated:debug"))
+        .expect("onDebugResolve should activate extension");
+
+    // Give the workspace-contains scan time to settle, then verify the
+    // non-matching extension never activated.
+    std::thread::sleep(Duration::from_millis(200));
+    let unexpected = h.wait_for(Duration::from_millis(50), |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "activated:nomatch")
+    });
+    assert!(unexpected.is_none(), "non-matching workspaceContains extension activated");
+
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn contributed_configuration_defaults_inspect_language_and_update_ack() {
+    let root = temp_root("config-contrib");
+    let extensions_dir = root.join("extensions");
+    fs::create_dir_all(&extensions_dir).unwrap();
+
+    let manifest = json!({
+        "name": "cfg-contrib",
+        "publisher": "acme",
+        "version": "0.1.0",
+        "main": "index.js",
+        "activationEvents": ["onStartupFinished"],
+        "contributes": {
+            "commands": [{ "command": "sample.updateCfg", "title": "Update Settings" }],
+            "configuration": [{
+                "title": "Sample",
+                "properties": {
+                    "sample.mode": {
+                        "type": "string",
+                        "default": "balanced",
+                        "enum": ["fast", "balanced"],
+                        "description": "Mode"
+                    },
+                    "sample.pythonDefault": {
+                        "type": "number",
+                        "default": 4,
+                        "scope": "language-overridable",
+                        "description": "Per-language default"
+                    },
+                    "sample.pythonOnly": {
+                        "type": "number",
+                        "default": 4,
+                        "scope": "language-overridable"
+                    },
+                    "sample.onlyGeneral": {
+                        "type": "number",
+                        "default": 4,
+                        "scope": "language-overridable"
+                    },
+                    "sample.fixed": {
+                        "type": "number",
+                        "default": 10,
+                        "scope": "window"
+                    }
+                }
+            }],
+            "configurationDefaults": {
+                "python": {
+                    "sample.pythonDefault": 2,
+                    "sample.pythonOnly": 2,
+                    "sample.onlyGeneral": 2,
+                    "sample.fixed": 99
+                }
+            }
+        }
+    });
+
+    let source = r#"
+const vscode = require('vscode');
+exports.activate = function (context) {
+  const cfg = vscode.workspace.getConfiguration('sample');
+  const py = vscode.workspace.getConfiguration('sample', { languageId: 'python' });
+  const inspectMode = cfg.inspect('mode');
+  const inspectPy = py.inspect('pythonOnly');
+  const section = cfg.get();
+  vscode.window.showInformationMessage('initial:' + JSON.stringify({
+    mode: cfg.get('mode'),
+    missing: cfg.get('missing', 'fallback'),
+    hasMode: cfg.has('mode'),
+    hasNope: cfg.has('nope'),
+    globalPy: cfg.get('pythonOnly'),
+    pyPy: py.get('pythonOnly'),
+    pyDefault: py.get('pythonDefault'),
+    globalPyDefault: cfg.get('pythonDefault'),
+    onlyGeneral: py.get('onlyGeneral'),
+    pyFixed: py.get('fixed'),
+    sectionMode: section.mode,
+    inspectModeDefault: inspectMode.defaultValue,
+    inspectModeGlobal: inspectMode.globalValue === undefined ? 'undefined' : inspectMode.globalValue,
+    inspectPyDefault: inspectPy.defaultValue,
+    inspectPyLangDefault: inspectPy.defaultLanguageValue,
+    inspectPyGlobalLang: inspectPy.globalLanguageValue
+  }));
+  context.subscriptions.push(vscode.commands.registerCommand('sample.updateCfg', async () => {
+    await cfg.update('mode', 'fast');
+    const afterUpdate = cfg.get('mode');
+    await cfg.update('mode', undefined);
+    const afterDelete = cfg.get('mode');
+    let failure = 'none';
+    try {
+      await cfg.update('mode', 'broken');
+    } catch (err) {
+      failure = err && err.message ? err.message : String(err);
+    }
+    const afterFailure = cfg.get('mode');
+    vscode.window.showInformationMessage('updated:' + JSON.stringify({
+      afterUpdate, afterDelete, failure, afterFailure
+    }));
+  }));
+};
+"#;
+
+    write_extension(
+        &extensions_dir,
+        "cfg-contrib",
+        &manifest,
+        "index.js",
+        source,
+    );
+
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        settings: json!({
+            "sample.pythonOnly": 8,
+            "sample.onlyGeneral": 8,
+            "[python]": { "sample.pythonOnly": 6 }
+        }),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    h.wait_ready(timeout);
+
+    let initial = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::Message { text, .. } if text.starts_with("initial:"))
+        })
+        .expect("initial configuration summary");
+    let initial_json: serde_json::Value = match &initial {
+        ExtHostEvent::Message { text, .. } => {
+            serde_json::from_str(text.strip_prefix("initial:").unwrap()).unwrap()
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    };
+    assert_eq!(initial_json["mode"], "balanced");
+    assert_eq!(initial_json["missing"], "fallback");
+    assert_eq!(initial_json["hasMode"], true);
+    assert_eq!(initial_json["hasNope"], false);
+    assert_eq!(initial_json["globalPy"], 8);
+    assert_eq!(initial_json["pyPy"], 6, "language override wins over general explicit setting");
+    assert_eq!(initial_json["pyDefault"], 2, "language default applies when no explicit value");
+    assert_eq!(initial_json["globalPyDefault"], 4, "contributed default applies without language");
+    assert_eq!(initial_json["onlyGeneral"], 8, "explicit general setting beats language default");
+    assert_eq!(initial_json["pyFixed"], 10, "non-language-overridable default ignored");
+    assert_eq!(initial_json["sectionMode"], "balanced", "section get() includes defaults");
+    assert_eq!(initial_json["inspectModeDefault"], "balanced");
+    assert_eq!(initial_json["inspectModeGlobal"], "undefined");
+    assert_eq!(initial_json["inspectPyDefault"], 4);
+    assert_eq!(initial_json["inspectPyLangDefault"], 2);
+    assert_eq!(initial_json["inspectPyGlobalLang"], 6);
+
+    assert!(h.host.execute_command("sample.updateCfg", 44));
+
+    // First update succeeds: persist "fast" and send the refreshed snapshot
+    // back before acknowledging.
+    let first = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::SettingUpdate { .. }))
+        .expect("setting update 1");
+    let request_id = match first {
+        ExtHostEvent::SettingUpdate {
+            request_id,
+            key,
+            value,
+            target,
+        } => {
+            assert_eq!(key, "sample.mode");
+            assert_eq!(value, json!("fast"));
+            assert_eq!(target, None);
+            request_id
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    };
+    h.host.update_settings(json!({
+        "sample.pythonOnly": 8,
+        "sample.onlyGeneral": 8,
+        "[python]": { "sample.pythonOnly": 6 },
+        "sample.mode": "fast"
+    }));
+    assert!(h.host.ack_setting_update(request_id, true, None));
+
+    // Deleting by updating with undefined sends a null value.
+    let second = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::SettingUpdate { .. }))
+        .expect("setting update 2");
+    let request_id = match second {
+        ExtHostEvent::SettingUpdate {
+            request_id,
+            key,
+            value,
+            target,
+        } => {
+            assert_eq!(key, "sample.mode");
+            assert_eq!(value, serde_json::Value::Null);
+            assert_eq!(target, None);
+            request_id
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    };
+    h.host.update_settings(json!({
+        "sample.pythonOnly": 8,
+        "sample.onlyGeneral": 8,
+        "[python]": { "sample.pythonOnly": 6 }
+    }));
+    assert!(h.host.ack_setting_update(request_id, true, None));
+
+    // A rejected update restores the optimistic value and rejects update().
+    let third = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::SettingUpdate { .. }))
+        .expect("setting update 3");
+    let request_id = match third {
+        ExtHostEvent::SettingUpdate {
+            request_id,
+            key,
+            value,
+            target,
+        } => {
+            assert_eq!(key, "sample.mode");
+            assert_eq!(value, json!("broken"));
+            assert_eq!(target, None);
+            request_id
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    };
+    assert!(h
+        .host
+        .ack_setting_update(request_id, false, Some("permission denied".into())));
+
+    let updated = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::Message { text, .. } if text.starts_with("updated:"))
+        })
+        .expect("updated configuration summary");
+    let updated_json: serde_json::Value = match &updated {
+        ExtHostEvent::Message { text, .. } => {
+            serde_json::from_str(text.strip_prefix("updated:").unwrap()).unwrap()
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    };
+    assert_eq!(updated_json["afterUpdate"], "fast");
+    assert_eq!(updated_json["afterDelete"], "balanced");
+    assert_eq!(updated_json["failure"], "permission denied");
+    assert_eq!(updated_json["afterFailure"], "balanced");
+
+    let result = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::CommandResult { request_id: 44, .. })
+        })
+        .expect("update command result");
+    match result {
+        ExtHostEvent::CommandResult { ok, error, .. } => assert!(ok, "error: {error:?}"),
+        other => unreachable!("unexpected: {other:?}"),
+    }
+
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn contributed_keybindings_and_set_context_work() {
+    let root = temp_root("keybindings-context");
+    let extensions_dir = root.join("extensions");
+    fs::create_dir_all(&extensions_dir).unwrap();
+
+    let manifest = json!({
+        "name": "kb-ext",
+        "publisher": "acme",
+        "version": "0.1.0",
+        "main": "index.js",
+        "activationEvents": ["onStartupFinished"],
+        "contributes": {
+            "commands": [
+                { "command": "sample.setFlag", "title": "Set Flag" }
+            ],
+            "keybindings": [
+                {
+                    "key": "ctrl+alt+k",
+                    "command": "sample.setFlag",
+                    "when": "sample.flag && editorTextFocus",
+                    "mac": "cmd+alt+k",
+                    "linux": "ctrl+alt+l",
+                    "win": "ctrl+alt+w"
+                },
+                {
+                    "key": "ctrl+alt+x",
+                    "command": "sample.flagOn"
+                }
+            ]
+        }
+    });
+    let source = r#"
+const vscode = require('vscode');
+exports.activate = async function () {
+  await vscode.commands.executeCommand('setContext', 'sample.ready', true);
+  vscode.commands.registerCommand('sample.setFlag', async (value) => {
+    await vscode.commands.executeCommand('setContext', 'sample.flag', value);
+    return 'ok';
+  });
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "kb-ext",
+        &manifest,
+        "index.js",
+        source,
+    );
+
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    let (extensions, _commands) = h.wait_ready(timeout);
+    let kbs = &extensions[0].keybindings;
+    assert_eq!(kbs.len(), 2);
+    assert_eq!(kbs[0].key, "ctrl+alt+k");
+    assert_eq!(kbs[0].command, "sample.setFlag");
+    assert_eq!(kbs[0].when.as_deref(), Some("sample.flag && editorTextFocus"));
+    assert_eq!(kbs[0].mac.as_deref(), Some("cmd+alt+k"));
+    assert_eq!(kbs[0].linux.as_deref(), Some("ctrl+alt+l"));
+    assert_eq!(kbs[0].win.as_deref(), Some("ctrl+alt+w"));
+    assert_eq!(kbs[1].when, None);
+
+    let ready = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::ContextKey { key, .. } if key == "sample.ready")
+        })
+        .expect("activation setContext event");
+    match ready {
+        ExtHostEvent::ContextKey { key, value } => {
+            assert_eq!(key, "sample.ready");
+            assert_eq!(value, json!(true));
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+
+    assert!(h.host.execute_command_with_args(
+        "sample.setFlag",
+        vec![json!(true)],
+        61
+    ));
+    let flag = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::ContextKey { key, .. } if key == "sample.flag")
+        })
+        .expect("setFlag setContext event");
+    match flag {
+        ExtHostEvent::ContextKey { key, value } => {
+            assert_eq!(key, "sample.flag");
+            assert_eq!(value, json!(true));
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    let result = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::CommandResult { request_id: 61, .. })
+        })
+        .expect("command result");
+    match result {
+        ExtHostEvent::CommandResult { ok, error, .. } => assert!(ok, "error: {error:?}"),
+        other => unreachable!("unexpected: {other:?}"),
+    }
+
+    // Clearing the context key emits the new false value.
+    assert!(h.host.execute_command_with_args(
+        "sample.setFlag",
+        vec![json!(false)],
+        62
+    ));
+    let cleared = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::ContextKey { key, value } if key == "sample.flag" && *value == json!(false))
+        })
+        .expect("cleared context key event");
+    match cleared {
+        ExtHostEvent::ContextKey { value, .. } => assert_eq!(value, json!(false)),
+        other => unreachable!("unexpected: {other:?}"),
+    }
+
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+
+#[test]
+fn contributed_menus_and_uri_command_args_work() {
+    let root = temp_root("menus-uri");
+    let extensions_dir = root.join("extensions");
+    fs::create_dir_all(&extensions_dir).unwrap();
+
+    let manifest = json!({
+        "name": "menu-ext",
+        "publisher": "acme",
+        "version": "1.0.0",
+        "main": "index.js",
+        "activationEvents": ["onCommand:ext.ctx"],
+        "contributes": {
+            "commands": [
+                { "command": "ext.ctx", "title": "Context Command", "category": "Menu" }
+            ],
+            "menus": {
+                "editor/context": [
+                    { "command": "ext.ctx", "when": "resourceLangId == python", "group": "1_modification" },
+                    { "submenu": "ext.sub", "when": "editorTextFocus" }
+                ],
+                "commandPalette": [
+                    { "command": "ext.ctx", "when": "sample.enabled" }
+                ],
+                "explorer/context": [
+                    { "command": "ext.ctx", "group": "navigation" }
+                ]
+            }
+        }
+    });
+    let source = r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  vscode.commands.registerCommand('ext.ctx', function (uri) {
+    const isUri = uri instanceof vscode.Uri;
+    const value = isUri
+      ? `${uri.fsPath}:${uri.scheme}:${uri.query}:${uri.fragment}`
+      : String(uri);
+    return vscode.window.showInformationMessage(`ctx:${isUri ? 'uri' : 'plain'}:${value}`);
+  });
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "menu-ext",
+        &manifest,
+        "index.js",
+        source,
+    );
+
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    let (extensions, _commands) = h.wait_ready(timeout);
+    let menus = &extensions[0].menus;
+    assert_eq!(menus.len(), 4, "menus: {menus:?}");
+    let editor = menus
+        .iter()
+        .find(|m| m.location == "editor/context" && m.command == "ext.ctx")
+        .expect("editor/context command entry");
+    assert_eq!(editor.when.as_deref(), Some("resourceLangId == python"));
+    assert_eq!(editor.group.as_deref(), Some("1_modification"));
+    assert_eq!(editor.extension.as_deref(), Some("acme.menu-ext"));
+    let submenu = menus
+        .iter()
+        .find(|m| m.location == "editor/context" && m.submenu.as_deref() == Some("ext.sub"))
+        .expect("editor/context submenu entry");
+    assert_eq!(submenu.when.as_deref(), Some("editorTextFocus"));
+    let palette = menus
+        .iter()
+        .find(|m| m.location == "commandPalette")
+        .expect("commandPalette entry");
+    assert_eq!(palette.command, "ext.ctx");
+    assert_eq!(palette.when.as_deref(), Some("sample.enabled"));
+    let explorer = menus
+        .iter()
+        .find(|m| m.location == "explorer/context")
+        .expect("explorer/context entry");
+    assert_eq!(explorer.command, "ext.ctx");
+    assert_eq!(explorer.group.as_deref(), Some("navigation"));
+
+    assert!(h.host.execute_command_with_args(
+        "ext.ctx",
+        vec![json!({
+            "$bucodeUri": true,
+            "scheme": "file",
+            "authority": "",
+            "path": "/tmp/ctx/sample.py",
+            "query": "q=1",
+            "fragment": "frag"
+        })],
+        71
+    ));
+    let message = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::Message { .. }))
+        .unwrap_or_else(|| panic!("timed out waiting for message; buffered: {:?}", h.events));
+    match message {
+        ExtHostEvent::Message { text, .. } => {
+            assert_eq!(text, "ctx:uri:/tmp/ctx/sample.py:file:q=1:frag");
+        }
+        other => unreachable!("unexpected event: {other:?}"),
+    }
+    let result = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::CommandResult { request_id: 71, .. })
+        })
+        .expect("command result");
+    match result {
+        ExtHostEvent::CommandResult { ok, error, .. } => assert!(ok, "error: {error:?}"),
+        other => unreachable!("unexpected event: {other:?}"),
+    }
+
+    // A non-URI argument passes through untouched.
+    assert!(h.host.execute_command_with_args("ext.ctx", vec![json!("plain")], 72));
+    let message = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::Message { .. }))
+        .expect("plain message");
+    match message {
+        ExtHostEvent::Message { text, .. } => assert_eq!(text, "ctx:plain:plain"),
+        other => unreachable!("unexpected event: {other:?}"),
+    }
+
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn runtime_language_configurations_serialize_stack_and_enum_values() {
+    let root = temp_root("lang-config");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    let main = r#"
+const vscode = require('vscode');
+
+let full = null;
+let override = null;
+
+exports.activate = function () {
+  vscode.commands.registerCommand('langcfg.start', function () {
+    const enumText = [
+      vscode.IndentAction.None,
+      vscode.IndentAction.Indent,
+      vscode.IndentAction.IndentOutdent,
+      vscode.IndentAction.Outdent,
+    ].join(',') + ':' + [
+      vscode.SyntaxTokenType.Other,
+      vscode.SyntaxTokenType.Comment,
+      vscode.SyntaxTokenType.String,
+      vscode.SyntaxTokenType.RegEx,
+    ].join(',');
+    vscode.window.showInformationMessage('langcfg:enum:' + enumText);
+    full = vscode.languages.setLanguageConfiguration('acme-cfg-lang', {
+      comments: {
+        lineComment: { comment: ';;', noIndent: true },
+        blockComment: ['/*', '*/'],
+      },
+      brackets: [['{', '}'], ['(', ')']],
+      autoClosingPairs: [
+        { open: '"', close: '"', notIn: [vscode.SyntaxTokenType.String] },
+        ['(', ')'],
+      ],
+      wordPattern: /[A-Za-z_][A-Za-z0-9_]*/g,
+      indentationRules: {
+        increaseIndentPattern: /[{]$/,
+        decreaseIndentPattern: /^ *[}]/,
+        indentNextLinePattern: /=>$/,
+        unIndentedLinePattern: /^\s*#/,
+      },
+      onEnterRules: [{
+        beforeText: /^\s*fn /,
+        afterText: /^$/,
+        previousLineText: /^fn/,
+        action: {
+          indentAction: vscode.IndentAction.IndentOutdent,
+          appendText: ' * ',
+          removeText: 2,
+        },
+      }],
+    });
+    override = vscode.languages.setLanguageConfiguration('acme-cfg-lang', {
+      comments: { lineComment: '##' },
+      onEnterRules: [{
+        beforeText: /^x$/,
+        action: { indentAction: vscode.IndentAction.Outdent },
+      }],
+    });
+    vscode.window.showInformationMessage('langcfg:started');
+  });
+  vscode.commands.registerCommand('langcfg.disposeOverride', function () {
+    override.dispose();
+    vscode.window.showInformationMessage('langcfg:override-disposed');
+  });
+  vscode.commands.registerCommand('langcfg.disposeFull', function () {
+    full.dispose();
+    vscode.window.showInformationMessage('langcfg:full-disposed');
+  });
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "lang-config-ext",
+        &json!({
+            "name": "lang-config-ext",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "extension.js",
+            "activationEvents": ["onCommand:langcfg.start"],
+            "contributes": {
+                "commands": [
+                    { "command": "langcfg.start", "title": "Start" },
+                    { "command": "langcfg.disposeOverride", "title": "Dispose Override" },
+                    { "command": "langcfg.disposeFull", "title": "Dispose Full" }
+                ]
+            }
+        }),
+        "extension.js",
+        main,
+    );
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    h.wait_ready(timeout);
+
+    assert!(h.host.execute_command("langcfg.start", 1));
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "langcfg:enum:"),
+        "langcfg:enum:0,1,2,3:0,1,2,3"
+    );
+    let full_config = json!({
+        "comments": {
+            "lineComment": { "comment": ";;", "noIndent": true },
+            "blockComment": ["/*", "*/"]
+        },
+        "brackets": [["{", "}"], ["(", ")"]],
+        "autoClosingPairs": [
+            { "open": "\"", "close": "\"", "notIn": [2] },
+            { "open": "(", "close": ")" }
+        ],
+        "wordPattern": "[A-Za-z_][A-Za-z0-9_]*",
+        "indentationRules": {
+            "increaseIndentPattern": "[{]$",
+            "decreaseIndentPattern": "^ *[}]",
+            "indentNextLinePattern": "=>$",
+            "unIndentedLinePattern": "^\\s*#"
+        },
+        "onEnterRules": [{
+            "beforeText": "^\\s*fn ",
+            "afterText": "^$",
+            "previousLineText": "^fn",
+            "action": {
+                "indentAction": 2,
+                "appendText": " * ",
+                "removeText": 2
+            }
+        }]
+    });
+    let first = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::LanguageConfiguration { .. })
+        })
+        .expect("full language configuration event");
+    match first {
+        ExtHostEvent::LanguageConfiguration {
+            language_id,
+            configuration,
+        } => {
+            assert_eq!(language_id, "acme-cfg-lang");
+            assert_eq!(configuration, Some(full_config.clone()));
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    let second = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::LanguageConfiguration { .. })
+        })
+        .expect("override language configuration event");
+    match second {
+        ExtHostEvent::LanguageConfiguration {
+            language_id,
+            configuration,
+        } => {
+            assert_eq!(language_id, "acme-cfg-lang");
+            assert_eq!(
+                configuration,
+                Some(json!({
+                    "comments": { "lineComment": "##" },
+                    "onEnterRules": [{
+                        "beforeText": "^x$",
+                        "action": { "indentAction": 3 }
+                    }]
+                }))
+            );
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "langcfg:started"),
+        "langcfg:started"
+    );
+
+    assert!(h.host.execute_command("langcfg.disposeOverride", 2));
+    let restored = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::LanguageConfiguration { .. })
+        })
+        .expect("restored language configuration event");
+    match restored {
+        ExtHostEvent::LanguageConfiguration {
+            language_id,
+            configuration,
+        } => {
+            assert_eq!(language_id, "acme-cfg-lang");
+            assert_eq!(configuration, Some(full_config));
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "langcfg:override-disposed"),
+        "langcfg:override-disposed"
+    );
+
+    assert!(h.host.execute_command("langcfg.disposeFull", 3));
+    let cleared = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::LanguageConfiguration { .. })
+        })
+        .expect("cleared language configuration event");
+    match cleared {
+        ExtHostEvent::LanguageConfiguration {
+            language_id,
+            configuration,
+        } => {
+            assert_eq!(language_id, "acme-cfg-lang");
+            assert_eq!(configuration, None);
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "langcfg:full-disposed"),
+        "langcfg:full-disposed"
+    );
+
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn contributed_languages_and_grammars_are_reported_and_used_by_shim() {
+    let root = temp_root("lang-contrib");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(workspace.join("nested")).unwrap();
+    fs::write(workspace.join("sample.acmet"), "let x // hi\n").unwrap();
+    fs::write(workspace.join("AcmeFile"), "file\n").unwrap();
+    fs::write(workspace.join("nested/path.acmepat"), "pat\n").unwrap();
+    fs::write(workspace.join("doc.acme2"), "hi\n").unwrap();
+
+    let lang_dir = write_extension(
+        &extensions_dir,
+        "lang-ext",
+        &json!({
+            "name": "lang-ext",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "index.js",
+            "activationEvents": ["onStartupFinished"],
+            "contributes": {
+                "languages": [{
+                    "id": "acmelang",
+                    "aliases": ["Acme Lang", "Acme"],
+                    "extensions": [".acmet"],
+                    "filenames": ["AcmeFile"],
+                    "filenamePatterns": ["**/*.acmepat"],
+                    "configuration": "./language-configuration.json"
+                }],
+                "grammars": [{
+                    "language": "acmelang",
+                    "scopeName": "source.acmelang",
+                    "path": "./syntaxes/acme.tmLanguage.json"
+                }]
+            }
+        }),
+        "index.js",
+        r#"
+const vscode = require('vscode');
+const nodePath = require('path');
+exports.activate = async function () {
+  const root = vscode.workspace.workspaceFolders[0].uri.fsPath;
+  const langs = await vscode.languages.getLanguages();
+  const a = await vscode.workspace.openTextDocument(nodePath.join(root, 'sample.acmet'));
+  const b = await vscode.workspace.openTextDocument(nodePath.join(root, 'AcmeFile'));
+  const c = await vscode.workspace.openTextDocument(nodePath.join(root, 'nested', 'path.acmepat'));
+  const plain = await vscode.workspace.openTextDocument({ content: 'x', language: 'plaintext' });
+  vscode.window.showInformationMessage(
+    'langinfo:' + (langs.includes('acmelang') ? 'yes' : 'no') + ':' +
+    a.languageId + ':' + b.languageId + ':' + c.languageId + ':' + plain.languageId
+  );
+};
+"#,
+    );
+    fs::create_dir_all(lang_dir.join("syntaxes")).unwrap();
+    fs::write(
+        lang_dir.join("language-configuration.json"),
+        r#"{
+            // JSONC comment allowed
+            "comments": { "lineComment": "//" }
+        }"#,
+    )
+    .unwrap();
+    fs::write(
+        lang_dir.join("syntaxes/acme.tmLanguage.json"),
+        json!({
+            "name": "Acme Lang",
+            "scopeName": "source.acmelang",
+            "patterns": [
+                { "name": "keyword.control.acme", "match": "\\blet\\b" }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    write_extension(
+        &extensions_dir,
+        "lang-only",
+        &json!({
+            "name": "lang-only",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "index.js",
+            "contributes": {
+                "languages": [{
+                    "id": "acmelangtwo",
+                    "aliases": ["Acme Two"],
+                    "extensions": [".acme2"]
+                }]
+            }
+        }),
+        "index.js",
+        r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  vscode.window.showInformationMessage('activated:acme2');
+  vscode.workspace.onDidOpenTextDocument(function (doc) {
+    vscode.window.showInformationMessage('acme2-opened:' + doc.languageId);
+  });
+};
+"#,
+    );
+
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace.clone()),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    let (extensions, _commands) = h.wait_ready(timeout);
+    let ext = extensions
+        .iter()
+        .find(|e| e.id == "acme.lang-ext")
+        .expect("language extension should be listed");
+    assert_eq!(ext.languages.len(), 1);
+    let lang = &ext.languages[0];
+    assert_eq!(lang.id, "acmelang");
+    assert_eq!(lang.aliases, vec!["Acme Lang", "Acme"]);
+    assert_eq!(lang.extensions, vec![".acmet"]);
+    assert_eq!(lang.filenames, vec!["AcmeFile"]);
+    assert_eq!(lang.filename_patterns, vec!["**/*.acmepat"]);
+    assert_eq!(
+        lang.configuration.as_deref(),
+        Some(lang_dir.join("language-configuration.json").as_path())
+    );
+    assert_eq!(lang.extension.as_deref(), Some("acme.lang-ext"));
+    assert_eq!(ext.grammars.len(), 1);
+    let grammar = &ext.grammars[0];
+    assert_eq!(grammar.language.as_deref(), Some("acmelang"));
+    assert_eq!(grammar.scope_name, "source.acmelang");
+    assert_eq!(
+        grammar.path,
+        lang_dir.join("syntaxes/acme.tmLanguage.json")
+    );
+    assert_eq!(grammar.extension.as_deref(), Some("acme.lang-ext"));
+
+    let info = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::Message { text, .. } if text.starts_with("langinfo:"))
+        })
+        .expect("extension should report language info");
+    match info {
+        ExtHostEvent::Message { text, .. } => {
+            assert_eq!(
+                text,
+                "langinfo:yes:acmelang:acmelang:acmelang:plaintext"
+            );
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+
+    // A language contributed without explicit activationEvents gets implicit
+    // `onLanguage:<id>` activation when a document with that language opens.
+    let doc_path = workspace.join("doc.acme2");
+    assert!(h.host.did_open(&doc_path, "acmelangtwo", "hi\n", 1));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "activated:acme2")
+    })
+    .expect("implicit onLanguage should activate the language extension");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "acme2-opened:acmelangtwo")
+    })
+    .expect("onDidOpenTextDocument should see the contributed language id");
+
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn editor_workspace_clipboard_and_terminal_bridge_work() {
+    let root = temp_root("bridge");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    let main = r#"
+const vscode = require('vscode');
+const path = require('path');
+
+exports.activate = function (context) {
+  const report = (tag, value) => vscode.window.showInformationMessage('bridge:' + tag + ':' + value);
+  context.subscriptions.push(vscode.window.onDidChangeTextEditorSelection(function (event) {
+    const s = event.selections[0];
+    report('selection', s.anchor.line + ',' + s.anchor.character + '>' + s.active.line + ',' + s.active.character);
+  }));
+  context.subscriptions.push(vscode.commands.registerCommand('bridge.run', async function () {
+    const root = vscode.workspace.rootPath;
+    const uri = vscode.Uri.file(path.join(root, 'hello.txt'));
+    const editor = await vscode.window.showTextDocument(uri, {
+      selection: new vscode.Range(1, 0, 1, 4),
+      preserveFocus: true,
+      preview: false
+    });
+    report('open', editor.document.fileName + ':' + editor.document.getText() + ':' +
+      editor.selection.anchor.line + ',' + editor.selection.anchor.character + '-' +
+      editor.selection.active.line + ',' + editor.selection.active.character);
+    const saved = await editor.document.save();
+    report('saved', saved);
+    const all = await vscode.workspace.saveAll();
+    report('saveAll', all);
+    const edit = new vscode.WorkspaceEdit();
+    edit.replace(uri, new vscode.Range(0, 0, 0, 3), 'HEY');
+    const created = vscode.Uri.file(path.join(root, 'new.txt'));
+    const oldFile = vscode.Uri.file(path.join(root, 'old.txt'));
+    const deleted = vscode.Uri.file(path.join(root, 'gone.txt'));
+    edit.createFile(created, { overwrite: true });
+    edit.insert(created, new vscode.Position(0, 0), 'created!');
+    edit.renameFile(oldFile, vscode.Uri.file(path.join(root, 'moved.txt')), { overwrite: true });
+    edit.deleteFile(deleted, { ignoreIfNotExists: true });
+    const applied = await vscode.workspace.applyEdit(edit);
+    report('edit', applied);
+    await vscode.env.clipboard.writeText('clip-out');
+    const clip = await vscode.env.clipboard.readText();
+    report('clip', clip);
+    const term = vscode.window.createTerminal({
+      name: 'ExtSh',
+      cwd: root,
+      shellPath: '/bin/sh',
+      shellArgs: ['-l'],
+      env: { EXT_MARK: 'yes' }
+    });
+    term.sendText('echo ext-term', true);
+    term.show(false);
+    term.hide();
+    report('term', term.name + ':' + vscode.window.terminals.length + ':' +
+      (vscode.window.activeTerminal === term));
+    term.dispose();
+    const channel = vscode.window.createOutputChannel('Ext Log', { log: true });
+    channel.appendLine('plain line');
+    channel.info('info msg');
+    channel.logLevel = vscode.LogLevel.Trace;
+    channel.debug('debug', 1);
+    channel.warn('warn msg');
+    channel.error('error msg');
+    channel.show(true);
+    report('output', channel.name + ':' + channel.logLevel);
+    report('done', 'ok');
+  }));
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "bridge-ext",
+        &json!({
+            "name": "bridge-ext",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "extension.js",
+            "activationEvents": ["onCommand:bridge.run"],
+            "contributes": { "commands": [{ "command": "bridge.run", "title": "Bridge Run" }] }
+        }),
+        "extension.js",
+        main,
+    );
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace.clone()),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    h.wait_ready(timeout);
+    let hello_path = workspace.join("hello.txt");
+    assert!(h.host.did_open(
+        hello_path.clone(),
+        "plaintext".to_string(),
+        "hello\nworld".to_string(),
+        1
+    ));
+    assert!(h.host.set_active_editor(Some(
+        ActiveEditorSnapshot::new(&hello_path, "plaintext", "hello\nworld").with_version(1)
+    )));
+    assert!(h.host.execute_command("bridge.run", 77));
+
+    let show = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::ShowDocument { .. }))
+        .expect("showTextDocument request");
+    match show {
+        ExtHostEvent::ShowDocument {
+            request_id,
+            path,
+            selection,
+            preserve_focus,
+            preview,
+        } => {
+            assert_eq!(path, hello_path);
+            assert_eq!(
+                selection,
+                Some(ExtSelection::new(ExtPosition::new(1, 0), ExtPosition::new(1, 4)))
+            );
+            assert!(preserve_focus);
+            assert!(!preview);
+            assert!(h.host.set_active_editor(Some(
+                ActiveEditorSnapshot::new(&hello_path, "plaintext", "hello\nworld")
+                    .with_version(1)
+                    .with_selection(ExtSelection::new(
+                        ExtPosition::new(1, 0),
+                        ExtPosition::new(1, 4)
+                    ))
+            )));
+            assert!(h.host.ack_request(request_id, true, None));
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    let open = wait_info_message(&mut h, timeout, "bridge:open:");
+    assert!(
+        open.contains("hello\nworld") && open.ends_with(":1,0-1,4"),
+        "{open:?}"
+    );
+    let selection = wait_info_message(&mut h, timeout, "bridge:selection:");
+    assert_eq!(selection, "bridge:selection:1,0>1,4");
+
+    let save = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::SaveDocument { .. }))
+        .expect("document.save request");
+    match save {
+        ExtHostEvent::SaveDocument { request_id, path } => {
+            assert_eq!(path, hello_path);
+            assert!(h.host.ack_request(request_id, true, None));
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    assert_eq!(wait_info_message(&mut h, timeout, "bridge:saved:"), "bridge:saved:true");
+
+    let save_all = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::SaveAll { .. }))
+        .expect("saveAll request");
+    match save_all {
+        ExtHostEvent::SaveAll { request_id, paths } => {
+            assert!(paths.contains(&hello_path), "paths: {paths:?}");
+            assert!(h.host.ack_request(request_id, true, None));
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    assert_eq!(wait_info_message(&mut h, timeout, "bridge:saveAll:"), "bridge:saveAll:true");
+
+    let edit = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::ApplyWorkspaceEdit { .. }))
+        .expect("applyEdit request");
+    match edit {
+        ExtHostEvent::ApplyWorkspaceEdit {
+            request_id,
+            edits,
+            file_operations,
+        } => {
+            assert_eq!(
+                edits,
+                vec![
+                    ExtWorkspaceTextEdit {
+                        path: hello_path.clone(),
+                        start: ExtPosition::new(0, 0),
+                        end: ExtPosition::new(0, 3),
+                        text: "HEY".to_string(),
+                    },
+                    ExtWorkspaceTextEdit {
+                        path: workspace.join("new.txt"),
+                        start: ExtPosition::new(0, 0),
+                        end: ExtPosition::new(0, 0),
+                        text: "created!".to_string(),
+                    },
+                ]
+            );
+            assert_eq!(file_operations.len(), 3, "{file_operations:?}");
+            assert_eq!(
+                file_operations[0],
+                ExtFileOperation::Create {
+                    path: workspace.join("new.txt"),
+                    overwrite: true,
+                    ignore_if_exists: false,
+                }
+            );
+            assert_eq!(
+                file_operations[1],
+                ExtFileOperation::Rename {
+                    old_path: workspace.join("old.txt"),
+                    new_path: workspace.join("moved.txt"),
+                    overwrite: true,
+                }
+            );
+            assert_eq!(
+                file_operations[2],
+                ExtFileOperation::Delete {
+                    path: workspace.join("gone.txt"),
+                    recursive: false,
+                    ignore_if_not_exists: true,
+                }
+            );
+            assert!(h.host.ack_request(request_id, true, None));
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    assert_eq!(wait_info_message(&mut h, timeout, "bridge:edit:"), "bridge:edit:true");
+
+    let clip_write = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::ClipboardWrite { .. }))
+        .expect("clipboard.writeText request");
+    match clip_write {
+        ExtHostEvent::ClipboardWrite { request_id, text } => {
+            assert_eq!(text, "clip-out");
+            assert!(h.host.ack_request(request_id, true, None));
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    let clip_read = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::ClipboardRead { .. }))
+        .expect("clipboard.readText request");
+    match clip_read {
+        ExtHostEvent::ClipboardRead { request_id } => {
+            assert!(request_id > 0);
+            assert!(h.host.ack_request_value(
+                request_id,
+                true,
+                None,
+                Value::String("clip-in".to_string())
+            ));
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    assert_eq!(wait_info_message(&mut h, timeout, "bridge:clip:"), "bridge:clip:clip-in");
+
+    let create = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::TerminalCreate { .. }))
+        .expect("terminalCreate event");
+    let term_id = match create {
+        ExtHostEvent::TerminalCreate {
+            id,
+            name,
+            cwd,
+            shell_path,
+            shell_args,
+            env,
+            pty,
+        } => {
+            assert!(!pty);
+            assert_eq!(name, "ExtSh");
+            assert_eq!(cwd, Some(workspace.clone()));
+            assert_eq!(shell_path.as_deref(), Some("/bin/sh"));
+            assert_eq!(shell_args, vec!["-l".to_string()]);
+            assert_eq!(env.get("EXT_MARK").map(String::as_str), Some("yes"));
+            id
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    };
+    let send = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::TerminalSendText { .. }))
+        .expect("terminalSendText event");
+    match send {
+        ExtHostEvent::TerminalSendText {
+            id,
+            text,
+            add_newline,
+        } => {
+            assert_eq!(id, term_id);
+            assert_eq!(text, "echo ext-term");
+            assert!(add_newline);
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    let show = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::TerminalShow { .. }))
+        .expect("terminalShow event");
+    match show {
+        ExtHostEvent::TerminalShow { id, preserve_focus } => {
+            assert_eq!(id, term_id);
+            assert!(!preserve_focus);
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    let hide = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::TerminalHide { .. }))
+        .expect("terminalHide event");
+    assert!(matches!(hide, ExtHostEvent::TerminalHide { id } if id == term_id));
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "bridge:term:"),
+        "bridge:term:ExtSh:1:true"
+    );
+    let dispose = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::TerminalDispose { .. }))
+        .expect("terminalDispose event");
+    assert!(matches!(dispose, ExtHostEvent::TerminalDispose { id } if id == term_id));
+
+    let mut outputs = Vec::new();
+    let mut output_show = None;
+    let deadline = Instant::now() + timeout;
+    while (outputs.len() < 5 || output_show.is_none()) && Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let event = match h.rx.recv_timeout(remaining) {
+            Ok(event) => event,
+            Err(_) => break,
+        };
+        match event {
+            ExtHostEvent::Output { channel, text } if channel == "Ext Log" => {
+                outputs.push(text);
+            }
+            ExtHostEvent::OutputShow {
+                channel,
+                preserve_focus,
+            } if channel == "Ext Log" => {
+                output_show = Some(preserve_focus);
+            }
+            other => h.events.push(other),
+        }
+    }
+    assert_eq!(
+        outputs,
+        vec![
+            "plain line\n".to_string(),
+            "info msg\n".to_string(),
+            "debug 1\n".to_string(),
+            "warn msg\n".to_string(),
+            "error msg\n".to_string(),
+        ]
+    );
+    assert_eq!(output_show, Some(true));
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "bridge:output:"),
+        format!("bridge:output:Ext Log:{}", 1)
+    );
+    assert_eq!(wait_info_message(&mut h, timeout, "bridge:done:"), "bridge:done:ok");
+
+    let result = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::CommandResult { request_id: 77, .. })
+        })
+        .expect("command result");
+    match result {
+        ExtHostEvent::CommandResult { ok, error, .. } => assert!(ok, "error: {error:?}"),
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    let code = h.shutdown_and_wait(timeout);
+    assert_eq!(code, Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn compatibility_shims_env_l10n_language_status_and_quick_input_work() {
+    let root = temp_root("compat-shims");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    let main = r#"
+const vscode = require('vscode');
+
+exports.activate = function (context) {
+  const report = (tag, value) => vscode.window.showInformationMessage('compat:' + tag + ':' + value);
+  context.subscriptions.push(vscode.window.onDidChangeActiveColorTheme(function (theme) {
+    report('theme', theme.kind);
+  }));
+  context.subscriptions.push(vscode.commands.registerCommand('compat.run', async function () {
+    report('env', JSON.stringify({
+      appName: vscode.env.appName,
+      appHost: vscode.env.appHost,
+      uiKind: vscode.env.uiKind,
+      remoteName: vscode.env.remoteName === undefined ? 'undef' : vscode.env.remoteName,
+      shell: typeof vscode.env.shell === 'string' && vscode.env.shell.length > 0,
+      telemetry: vscode.env.isTelemetryEnabled,
+      logLevel: vscode.env.logLevel,
+      theme: vscode.window.activeColorTheme.kind,
+      focused: vscode.window.state.focused,
+      trusted: vscode.workspace.isTrusted
+    }));
+    report('l10n', [
+      vscode.l10n.t('Hi {0} {1}', 'A', 'B'),
+      vscode.l10n.t('Hi {name}', { name: 'Z' }),
+      vscode.l10n.t({ message: 'X {0}', args: ['Y'], comment: 'c' })
+    ].join('|'));
+    const opened = await vscode.env.openExternal(vscode.Uri.parse('https://example.com/docs'));
+    report('external', opened);
+    const externalUri = await vscode.env.asExternalUri(vscode.Uri.parse('http://localhost:1234/a?b=c'));
+    report('externalUri', externalUri.toString());
+
+    const item = vscode.languages.createLanguageStatusItem('compat.lang', { language: '*' });
+    item.name = 'Compat Lang';
+    item.text = 'Ready $(check)';
+    item.detail = 'Tooltip detail';
+    item.severity = vscode.LanguageStatusSeverity.Warning;
+    item.command = { command: 'compat.noop', title: 'Noop' };
+    report('status', item.id + ':' + item.severity);
+    item.text = 'Updated';
+    item.hide();
+    item.show();
+    item.dispose();
+
+    const pick = vscode.window.createQuickPick();
+    pick.items = [{ label: 'One' }, { label: 'Two', description: 'second' }];
+    let hidden = 0;
+    pick.onDidHide(function () { hidden++; });
+    const picked = await new Promise(function (resolve) {
+      pick.onDidAccept(function () {
+        resolve(pick.selectedItems.map(function (i) { return i.label; }).join(','));
+      });
+      pick.show();
+    });
+    report('pick', picked + ':' + hidden);
+
+    const box = vscode.window.createInputBox();
+    box.prompt = 'Type a value';
+    box.placeholder = 'value';
+    box.password = true;
+    const typed = await new Promise(function (resolve) {
+      box.onDidAccept(function () { resolve(box.value); });
+      box.show();
+    });
+    report('input', typed + ':' + box.password);
+    report('done', 'ok');
+  }));
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "compat-ext",
+        &json!({
+            "name": "compat-ext",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "extension.js",
+            "activationEvents": ["onCommand:compat.run"],
+            "contributes": { "commands": [{ "command": "compat.run", "title": "Compat Run" }] }
+        }),
+        "extension.js",
+        main,
+    );
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace),
+        theme_kind: Some("light".to_string()),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    h.wait_ready(timeout);
+    assert!(h.host.execute_command("compat.run", 88));
+
+    let env_line = wait_info_message(&mut h, timeout, "compat:env:");
+    let env_json: Value = serde_json::from_str(env_line.trim_start_matches("compat:env:")).unwrap();
+    assert_eq!(env_json["appName"], "bucode");
+    assert_eq!(env_json["appHost"], "desktop");
+    assert_eq!(env_json["uiKind"], 1);
+    assert_eq!(env_json["remoteName"], "undef");
+    assert_eq!(env_json["shell"], true);
+    assert_eq!(env_json["telemetry"], false);
+    assert_eq!(env_json["logLevel"], 3);
+    assert_eq!(env_json["theme"], 1);
+    assert_eq!(env_json["focused"], true);
+    assert_eq!(env_json["trusted"], true);
+
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "compat:l10n:"),
+        "compat:l10n:Hi A B|Hi Z|X Y"
+    );
+
+    let open = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::OpenExternal { .. }))
+        .expect("openExternal event");
+    match open {
+        ExtHostEvent::OpenExternal { request_id, uri } => {
+            assert_eq!(uri, "https://example.com/docs");
+            assert!(h.host.ack_request(request_id, true, None));
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "compat:external:"),
+        "compat:external:true"
+    );
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "compat:externalUri:"),
+        "compat:externalUri:http://localhost:1234/a?b=c"
+    );
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "compat:status:"),
+        "compat:status:compat.lang:1"
+    );
+
+    // Language status items are rendered through the status-bar bridge.
+    let status = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::StatusBar { id, text, visible, .. }
+                if id.starts_with("langstatus.") && text == "Updated" && *visible)
+        })
+        .expect("updated language status item");
+    match status {
+        ExtHostEvent::StatusBar { text, tooltip, command, visible, .. } => {
+            assert_eq!(text, "Updated");
+            assert_eq!(tooltip.as_deref(), Some("Tooltip detail"));
+            assert_eq!(command.as_deref(), Some("compat.noop"));
+            assert!(visible);
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    let disposed = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::StatusBar { id, visible, .. }
+                if id.starts_with("langstatus.") && !*visible)
+        })
+        .expect("disposed language status item");
+    assert!(matches!(disposed, ExtHostEvent::StatusBar { visible: false, .. }));
+
+    let pick = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::UiRequest { kind, .. } if kind == "quickPick")
+        })
+        .unwrap_or_else(|| panic!("quickPick request; buffered: {:?}", h.events));
+    match pick {
+        ExtHostEvent::UiRequest { request_id, items, .. } => {
+            assert_eq!(items.len(), 2);
+            assert_eq!(items[1].label, "Two");
+            assert!(h.host.send_ui_response(request_id, json!(1)));
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "compat:pick:"),
+        "compat:pick:Two:1"
+    );
+
+    let input = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::UiRequest { kind, .. } if kind == "inputBox"))
+        .expect("inputBox request");
+    match input {
+        ExtHostEvent::UiRequest { request_id, prompt, placeholder, password, .. } => {
+            assert_eq!(prompt, "Type a value");
+            assert_eq!(placeholder, "value");
+            assert!(password);
+            assert!(h.host.send_ui_response(request_id, json!("typed-value")));
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "compat:input:"),
+        "compat:input:typed-value:true"
+    );
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "compat:done:"),
+        "compat:done:ok"
+    );
+
+    let result = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::CommandResult { request_id: 88, .. })
+        })
+        .expect("command result");
+    match result {
+        ExtHostEvent::CommandResult { ok, error, .. } => assert!(ok, "error: {error:?}"),
+        other => unreachable!("unexpected: {other:?}"),
+    }
+
+    assert!(h.host.set_theme_kind("dark"));
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "compat:theme:"),
+        "compat:theme:2"
+    );
+    let code = h.shutdown_and_wait(timeout);
+    assert_eq!(code, Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn language_model_providers_streaming_tools_and_selectors_work() {
+    let root = temp_root("lm-api");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+
+    let provider = r#"
+const vscode = require('vscode');
+
+exports.activate = function () {
+  const provider = {
+    onDidChangeLanguageModelChatInformation: function () {
+      return { dispose() {} };
+    },
+    provideLanguageModelChatInformation: async function () {
+      return [
+        {
+          id: 'alpha',
+          name: 'Alpha Model',
+          family: 'alpha',
+          version: '1',
+          maxInputTokens: 4096,
+          maxOutputTokens: 1024,
+          capabilities: { toolCalling: true }
+        },
+        {
+          id: 'beta',
+          name: 'Beta Model',
+          family: 'beta',
+          version: '2',
+          maxInputTokens: 8192,
+          maxOutputTokens: 2048,
+          capabilities: {}
+        }
+      ];
+    },
+    provideLanguageModelChatResponse: async function (model, messages, options, progress) {
+      if (model.id === 'beta') {
+        throw new vscode.LanguageModelError('beta is blocked', 'Blocked');
+      }
+      const text = messages[messages.length - 1].content
+        .map(function (part) { return part.value || ''; })
+        .join('');
+      if (text.indexOf('stream') >= 0) {
+        progress.report(new vscode.LanguageModelTextPart('Hel'));
+        progress.report(new vscode.LanguageModelTextPart('lo'));
+        if (options.tools && options.tools.length > 0) {
+          progress.report(new vscode.LanguageModelToolCallPart('call-1', 'acme_echo', { text: 'hi' }));
+        }
+        return;
+      }
+      progress.report(new vscode.LanguageModelTextPart('Echo:' + text));
+    },
+    provideTokenCount: async function (model, text) {
+      if (typeof text === 'string') return text.length;
+      return (text.content || []).map(function (part) { return part.value || ''; }).join('').length;
+    }
+  };
+  vscode.lm.registerLanguageModelChatProvider('acme', provider);
+  vscode.lm.registerTool('acme_echo', {
+    async prepareInvocation(options) {
+      return { invocationMessage: 'Echo ' + options.input.text };
+    },
+    async invoke(options) {
+      return new vscode.LanguageModelToolResult([
+        new vscode.LanguageModelTextPart('echo:' + options.input.text)
+      ]);
+    }
+  });
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "lm-provider",
+        &json!({
+            "name": "lm-provider",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "extension.js",
+            "activationEvents": [],
+            "contributes": {
+                "languageModelChatProviders": [{
+                    "vendor": "acme",
+                    "displayName": "Acme Models"
+                }],
+                "languageModelTools": [{
+                    "name": "acme_echo",
+                    "tags": ["echo", "demo"],
+                    "displayName": "Echo",
+                    "modelDescription": "Echoes input text",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": { "text": { "type": "string" } },
+                        "required": ["text"]
+                    }
+                }]
+            }
+        }),
+        "extension.js",
+        provider,
+    );
+
+    let consumer = r#"
+const vscode = require('vscode');
+
+exports.activate = function (context) {
+  const report = (tag, value) => vscode.window.showInformationMessage('lm:' + tag + ':' + value);
+  context.subscriptions.push(vscode.commands.registerCommand('lm.run', async function () {
+    const providerExt = vscode.extensions.getExtension('acme.lm-provider');
+    const models = await vscode.lm.selectChatModels({ vendor: 'acme' });
+    report('activated', providerExt.isActive);
+    report('models', models.map(function (m) {
+      return m.id + '/' + m.family + '/' + m.maxInputTokens + '/' + m.capabilities.toolCalling;
+    }).join(','));
+    const alpha = await vscode.lm.selectChatModels({ vendor: 'acme', family: 'alpha' });
+    report('filtered', alpha.length + ':' + alpha[0].name);
+    const msg = vscode.LanguageModelChatMessage.User('world');
+    const response = await alpha[0].sendRequest([msg], {});
+    let streamed = '';
+    for await (const chunk of response.text) streamed += chunk;
+    report('text', streamed);
+
+    const tokens = await alpha[0].countTokens(msg);
+    const rawTokens = await alpha[0].countTokens('abcd');
+    report('tokens', tokens + ':' + rawTokens);
+
+    const tools = vscode.lm.tools;
+    report('tools', tools.map(function (t) {
+      return t.name + '|' + t.description + '|' + t.tags.join('+') + '|' + t.inputSchema.type;
+    }).join(','));
+
+    const stream = await alpha[0].sendRequest([vscode.LanguageModelChatMessage.User('stream')], {
+      tools: tools,
+      toolMode: vscode.LanguageModelChatToolMode.Auto
+    });
+    const parts = [];
+    for await (const part of stream.stream) {
+      if (part instanceof vscode.LanguageModelTextPart) parts.push('t:' + part.value);
+      else if (part instanceof vscode.LanguageModelToolCallPart) {
+        parts.push('c:' + part.callId + ':' + part.name + ':' + part.input.text);
+      }
+    }
+    report('stream', parts.join('|'));
+
+    const result = await vscode.lm.invokeTool('acme_echo', { input: { text: 'hello' } });
+    report('invoke', result.content.map(function (c) { return c.value; }).join(''));
+
+    const beta = await vscode.lm.selectChatModels({ vendor: 'acme', family: 'beta' });
+    try {
+      const r = await beta[0].sendRequest([msg], {});
+      for await (const _ of r.stream) {}
+      report('error', 'none');
+    } catch (err) {
+      report('error', (err instanceof vscode.LanguageModelError ? 'lm' : 'other') + ':' + err.code + ':' + err.message);
+    }
+
+    const source = new vscode.CancellationTokenSource();
+    source.cancel();
+    try {
+      await alpha[0].sendRequest([msg], {}, source.token);
+      report('cancel', 'none');
+    } catch (err) {
+      report('cancel', err instanceof vscode.CancellationError ? 'ok' : 'other');
+    }
+
+    const access = context.languageModelAccessInformation;
+    let accessChanges = 0;
+    const accessSub = access.onDidChange(function () { accessChanges++; });
+    report('access', access.canSendRequest(alpha[0]) + ':' + access.canSendRequest(undefined) + ':' + accessChanges);
+    accessSub.dispose();
+    report('done', 'ok');
+  }));
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "lm-consumer",
+        &json!({
+            "name": "lm-consumer",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "extension.js",
+            "activationEvents": ["onCommand:lm.run"],
+            "contributes": { "commands": [{ "command": "lm.run", "title": "LM Run" }] }
+        }),
+        "extension.js",
+        consumer,
+    );
+
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    h.wait_ready(timeout);
+    assert!(h.host.execute_command("lm.run", 91));
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "lm:activated:"),
+        "lm:activated:true"
+    );
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "lm:models:"),
+        "lm:models:alpha/alpha/4096/true,beta/beta/8192/undefined"
+    );
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "lm:filtered:"),
+        "lm:filtered:1:Alpha Model"
+    );
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "lm:text:"),
+        "lm:text:Echo:world"
+    );
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "lm:tokens:"),
+        "lm:tokens:5:4"
+    );
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "lm:tools:"),
+        "lm:tools:acme_echo|Echoes input text|echo+demo|object"
+    );
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "lm:stream:"),
+        "lm:stream:t:Hel|t:lo|c:call-1:acme_echo:hi"
+    );
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "lm:invoke:"),
+        "lm:invoke:echo:hello"
+    );
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "lm:error:"),
+        "lm:error:lm:Blocked:beta is blocked"
+    );
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "lm:cancel:"),
+        "lm:cancel:ok"
+    );
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "lm:access:"),
+        "lm:access:true:undefined:0"
+    );
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "lm:done:"),
+        "lm:done:ok"
+    );
+    let result = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::CommandResult { request_id: 91, .. })
+        })
+        .expect("command result");
+    match result {
+        ExtHostEvent::CommandResult { ok, error, .. } => assert!(ok, "error: {error:?}"),
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    let code = h.shutdown_and_wait(timeout);
+    assert_eq!(code, Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn builtin_local_language_model_provider_streams_and_calls_tools() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let mut bodies = Vec::new();
+        for request_index in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut data = Vec::new();
+            let mut buf = [0u8; 4096];
+            let header_end;
+            loop {
+                let n = stream.read(&mut buf).unwrap();
+                if n == 0 {
+                    return bodies;
+                }
+                data.extend_from_slice(&buf[..n]);
+                if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = pos + 4;
+                    break;
+                }
+            }
+            let headers = String::from_utf8_lossy(&data[..header_end]).to_string();
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    let lower = line.to_ascii_lowercase();
+                    lower
+                        .strip_prefix("content-length:")
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                })
+                .unwrap_or(0);
+            while data.len() < header_end + content_length {
+                let n = stream.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                data.extend_from_slice(&buf[..n]);
+            }
+            let body = String::from_utf8_lossy(&data[header_end..]).to_string();
+            bodies.push(body);
+            let sse = if request_index == 0 {
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Hi \"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"from local\"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"demo_tool\",\"arguments\":\"{\\\"x\\\":1}\"}}]}}]}\n\n",
+                    "data: [DONE]\n\n"
+                )
+            } else {
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\n",
+                    "data: [DONE]\n\n"
+                )
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+        bodies
+    });
+
+    let root = temp_root("lm-local");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    let main = r#"
+const vscode = require('vscode');
+
+exports.activate = function (context) {
+  const report = (tag, value) => vscode.window.showInformationMessage('local-lm:' + tag + ':' + value);
+  context.subscriptions.push(vscode.commands.registerCommand('local.run', async function () {
+    const models = await vscode.lm.selectChatModels({ vendor: 'localmock' });
+    report('models', models.map(function (m) { return m.id + '/' + m.detail + '/' + m.capabilities.toolCalling; }).join(','));
+    const model = models[0];
+    const response = await model.sendRequest(
+      [vscode.LanguageModelChatMessage.User('hi local')],
+      { tools: [{ name: 'demo_tool', description: 'Demo tool', inputSchema: { type: 'object' } }] }
+    );
+    let text = '';
+    const calls = [];
+    for await (const part of response.stream) {
+      if (part instanceof vscode.LanguageModelTextPart) text += part.value;
+      else if (part instanceof vscode.LanguageModelToolCallPart) {
+        calls.push(part.callId + ':' + part.name + ':' + part.input.x);
+      }
+    }
+    report('reply', text + '|' + calls.join(','));
+    const follow = await model.sendRequest([
+      vscode.LanguageModelChatMessage.User('hi local'),
+      vscode.LanguageModelChatMessage.Assistant([
+        new vscode.LanguageModelToolCallPart('call_1', 'demo_tool', { x: 1 })
+      ]),
+      vscode.LanguageModelChatMessage.User([
+        new vscode.LanguageModelToolResultPart('call_1', [new vscode.LanguageModelTextPart('tool-out')])
+      ])
+    ], {});
+    let followText = '';
+    for await (const part of follow.text) followText += part;
+    report('follow', followText);
+    report('tokens', await model.countTokens('12345'));
+    report('done', 'ok');
+  }));
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "local-consumer",
+        &json!({
+            "name": "local-consumer",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "extension.js",
+            "activationEvents": ["onCommand:local.run"],
+            "contributes": { "commands": [{ "command": "local.run", "title": "Local Run" }] }
+        }),
+        "extension.js",
+        main,
+    );
+    let settings = json!({
+        "bucode.lm.provider": "openai",
+        "bucode.lm.baseUrl": format!("http://127.0.0.1:{port}/v1"),
+        "bucode.lm.model": "mock-model",
+        "bucode.lm.vendor": "localmock",
+        "bucode.lm.maxInputTokens": 2048,
+        "bucode.lm.maxOutputTokens": 512
+    });
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace),
+        settings,
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    h.wait_ready(timeout);
+    assert!(h.host.execute_command("local.run", 92));
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "local-lm:models:"),
+        "local-lm:models:mock-model/OpenAI-compatible/true"
+    );
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "local-lm:reply:"),
+        "local-lm:reply:Hi from local|call_1:demo_tool:1"
+    );
+    // "12345" is 5 characters, approximated at ceil(5 / 4) = 2 tokens.
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "local-lm:follow:"),
+        "local-lm:follow:done"
+    );
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "local-lm:tokens:"),
+        "local-lm:tokens:2"
+    );
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "local-lm:done:"),
+        "local-lm:done:ok"
+    );
+    let result = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::CommandResult { request_id: 92, .. })
+        })
+        .expect("command result");
+    match result {
+        ExtHostEvent::CommandResult { ok, error, .. } => assert!(ok, "error: {error:?}"),
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    let bodies = server.join().unwrap();
+    assert_eq!(bodies.len(), 2);
+    let body = &bodies[0];
+    assert!(body.contains("\"model\":\"mock-model\""), "body: {body}");
+    assert!(body.contains("\"stream\":true"), "body: {body}");
+    assert!(body.contains("\"role\":\"user\""), "body: {body}");
+    assert!(body.contains("hi local"), "body: {body}");
+    assert!(body.contains("demo_tool"), "body: {body}");
+    let follow = &bodies[1];
+    assert!(follow.contains("\"tool_calls\""), "body: {follow}");
+    assert!(follow.contains("\"tool_call_id\":\"call_1\""), "body: {follow}");
+    assert!(follow.contains("tool-out"), "body: {follow}");
+    let code = h.shutdown_and_wait(timeout);
+    assert_eq!(code, Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn chat_participants_stream_followups_history_and_errors() {
+    let root = temp_root("chat");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+
+    let source = r#"
+const vscode = require('vscode');
+
+exports.activate = function () {
+  const participant = vscode.chat.createChatParticipant(
+    'acme.chat-ext.assistant',
+    async function (request, context, stream, token) {
+      stream.markdown('A:');
+      stream.progress('working');
+      stream.anchor(vscode.Uri.file('/tmp/sample.txt'), 'Sample File');
+      stream.reference(vscode.Uri.file('/tmp/ref.txt'));
+      stream.button({ title: 'Run Thing', command: 'chat.cmd', arguments: [1, 'two'] });
+      stream.filetree([{ name: 'src', children: [{ name: 'a.ts' }] }], vscode.Uri.file('/tmp'));
+      stream.push(new vscode.ChatResponseMarkdownPart('B'));
+      if (request.prompt === 'errorDetails') {
+        return { errorDetails: { message: 'bad prompt' }, metadata: { code: 7 } };
+      }
+      if (request.prompt === 'throw') {
+        throw new Error('kaboom');
+      }
+      if (request.prompt === 'cancel') {
+        await new Promise(function (resolve) {
+          const timer = setTimeout(resolve, 5000);
+          token.onCancellationRequested(function () {
+            clearTimeout(timer);
+            resolve();
+          });
+        });
+        stream.markdown('late');
+        return { metadata: { late: true } };
+      }
+      stream.markdown(
+        ': ' + context.history.length +
+        ' cmd=' + (request.command || '') +
+        ' prompt=' + request.prompt +
+        ' model=' + request.model
+      );
+      return { metadata: { history: context.history.length, prompt: request.prompt } };
+    }
+  );
+  participant.followupProvider = {
+    provideFollowups(result) {
+      return [{ prompt: 'second', label: 'Do Second', command: 'explain' }];
+    }
+  };
+  return { participant };
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "chat-ext",
+        &json!({
+            "name": "chat-ext",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "extension.js",
+            "activationEvents": [],
+            "contributes": {
+                "chatParticipants": [{
+                    "id": "acme.chat-ext.assistant",
+                    "name": "assistant",
+                    "fullName": "Acme Assistant",
+                    "description": "Chat fixture",
+                    "isSticky": true,
+                    "commands": [{
+                        "name": "explain",
+                        "title": "Explain",
+                        "description": "Explain something"
+                    }]
+                }]
+            }
+        }),
+        "extension.js",
+        source,
+    );
+
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    let (extensions, _) = h.wait_ready(timeout);
+    let participant = &extensions[0].chat_participants[0];
+    assert_eq!(participant.id, "acme.chat-ext.assistant");
+    assert_eq!(participant.name, "assistant");
+    assert_eq!(participant.full_name, "Acme Assistant");
+    assert_eq!(participant.description, "Chat fixture");
+    assert!(participant.is_sticky);
+    assert_eq!(participant.commands.len(), 1);
+    assert_eq!(participant.commands[0].name, "explain");
+    assert_eq!(participant.commands[0].title, "Explain");
+    assert_eq!(
+        participant.commands[0].description.as_deref(),
+        Some("Explain something")
+    );
+
+    let wait_part = |h: &mut HostHarness, request_id: i64, kind: &str| {
+        h.wait_for(timeout, |e| {
+            matches!(
+                e,
+                ExtHostEvent::ChatPart { request_id: rid, part }
+                    if *rid == request_id && part.kind == kind
+            )
+        })
+        .unwrap_or_else(|| panic!("missing chat part {kind} for {request_id}; events: {:?}", h.events))
+    };
+    let wait_done = |h: &mut HostHarness, request_id: i64| {
+        h.wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::ChatDone { request_id: rid, .. } if *rid == request_id)
+        })
+        .unwrap_or_else(|| panic!("missing chat done for {request_id}; events: {:?}", h.events))
+    };
+
+    // First request: lazy activation via chat participant contribution and all
+    // response part shapes, followups, metadata, and empty history.
+    assert!(h
+        .host
+        .send_chat_request(1, "acme.chat-ext.assistant", Some("explain"), "first"));
+    match wait_part(&mut h, 1, "markdown") {
+        ExtHostEvent::ChatPart { part, .. } => {
+            assert_eq!(part.kind, "markdown");
+            assert_eq!(part.text, "A:");
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    match wait_part(&mut h, 1, "progress") {
+        ExtHostEvent::ChatPart { part, .. } => assert_eq!(part.text, "working"),
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    match wait_part(&mut h, 1, "anchor") {
+        ExtHostEvent::ChatPart { part, .. } => {
+            assert_eq!(part.text, "Sample File");
+            assert!(part.uri.as_deref().unwrap_or("").ends_with("/tmp/sample.txt"));
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    match wait_part(&mut h, 1, "reference") {
+        ExtHostEvent::ChatPart { part, .. } => {
+            assert!(part.uri.as_deref().unwrap_or("").ends_with("/tmp/ref.txt"));
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    match wait_part(&mut h, 1, "button") {
+        ExtHostEvent::ChatPart { part, .. } => {
+            assert_eq!(part.command.as_deref(), Some("chat.cmd"));
+            assert_eq!(part.text, "Run Thing");
+            assert_eq!(part.args, vec![json!(1), json!("two")]);
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    match wait_part(&mut h, 1, "filetree") {
+        ExtHostEvent::ChatPart { part, .. } => assert_eq!(part.text, "src\n  a.ts"),
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    // Two remaining markdown parts: pushed "B" and prompt-dependent text.
+    let mut texts = Vec::new();
+    for _ in 0..2 {
+        match wait_part(&mut h, 1, "markdown") {
+            ExtHostEvent::ChatPart { part, .. } => texts.push(part.text),
+            other => unreachable!("unexpected: {other:?}"),
+        }
+    }
+    assert_eq!(texts[0], "B");
+    assert_eq!(
+        texts[1],
+        ": 0 cmd=explain prompt=first model=undefined"
+    );
+    let followups = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::ChatFollowups { request_id: 1, .. })
+        })
+        .expect("followups");
+    match followups {
+        ExtHostEvent::ChatFollowups { items, .. } => {
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].prompt, "second");
+            assert_eq!(items[0].title, "Do Second");
+            assert_eq!(items[0].command.as_deref(), Some("explain"));
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    match wait_done(&mut h, 1) {
+        ExtHostEvent::ChatDone {
+            ok,
+            error,
+            cancelled,
+            metadata,
+            ..
+        } => {
+            assert!(ok, "error: {error:?}");
+            assert_eq!(error, None);
+            assert!(!cancelled);
+            assert_eq!(metadata, json!({ "history": 0, "prompt": "first" }));
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+
+    // Second request sees the first request/response pair in context.history.
+    assert!(h
+        .host
+        .send_chat_request(2, "acme.chat-ext.assistant", None, "second"));
+    let mut second_text = String::new();
+    loop {
+        let event = h
+            .wait_for(timeout, |e| match e {
+                ExtHostEvent::ChatPart {
+                    request_id: 2,
+                    part,
+                } => part.kind == "markdown",
+                ExtHostEvent::ChatDone { request_id: 2, .. } => true,
+                _ => false,
+            })
+            .expect("second response event");
+        match event {
+            ExtHostEvent::ChatPart { part, .. } if part.text.starts_with(": ") => {
+                second_text = part.text;
+            }
+            ExtHostEvent::ChatDone { ok, metadata, .. } => {
+                assert!(ok);
+                assert_eq!(metadata, json!({ "history": 2, "prompt": "second" }));
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        second_text,
+        ": 2 cmd= prompt=second model=undefined"
+    );
+
+    // errorDetails becomes a failed ChatDone carrying metadata.
+    assert!(h
+        .host
+        .send_chat_request(3, "acme.chat-ext.assistant", None, "errorDetails"));
+    match wait_done(&mut h, 3) {
+        ExtHostEvent::ChatDone {
+            ok,
+            error,
+            metadata,
+            ..
+        } => {
+            assert!(!ok);
+            assert_eq!(error.as_deref(), Some("bad prompt"));
+            assert_eq!(metadata, json!({ "code": 7 }));
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+
+    // Thrown handler errors become a failed ChatDone.
+    assert!(h
+        .host
+        .send_chat_request(4, "acme.chat-ext.assistant", None, "throw"));
+    match wait_done(&mut h, 4) {
+        ExtHostEvent::ChatDone { ok, error, .. } => {
+            assert!(!ok);
+            assert!(error.as_deref().unwrap_or("").contains("kaboom"));
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+
+    // Cancellation resolves immediately with cancelled:true and suppresses
+    // late parts/done from the handler.
+    assert!(h
+        .host
+        .send_chat_request(5, "acme.chat-ext.assistant", None, "cancel"));
+    let _ = wait_part(&mut h, 5, "markdown");
+    assert!(h.host.cancel_chat(5));
+    match wait_done(&mut h, 5) {
+        ExtHostEvent::ChatDone {
+            ok,
+            error,
+            cancelled,
+            ..
+        } => {
+            assert!(!ok);
+            assert_eq!(error, None);
+            assert!(cancelled);
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    let late = h.wait_for(Duration::from_millis(200), |e| match e {
+        ExtHostEvent::ChatPart { request_id, part } => {
+            *request_id == 5 && part.text == "late"
+        }
+        ExtHostEvent::ChatDone { request_id, .. } => *request_id == 5,
+        _ => false,
+    });
+    assert!(late.is_none(), "cancelled request emitted late event: {late:?}");
+
+    // Unknown participant returns a clear error instead of hanging.
+    assert!(h.host.send_chat_request(6, "no.such.participant", None, "hi"));
+    match wait_done(&mut h, 6) {
+        ExtHostEvent::ChatDone { ok, error, .. } => {
+            assert!(!ok);
+            assert!(error
+                .as_deref()
+                .unwrap_or("")
+                .contains("no.such.participant"));
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
 
     let code = h.shutdown_and_wait(timeout);
     assert_eq!(code, Some(0));

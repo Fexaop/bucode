@@ -1,0 +1,215 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (for example v0.2.0); leave empty to publish nightly"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    name: Select release channel
+    runs-on: ubuntu-24.04
+    outputs:
+      channel: ${{ steps.release.outputs.channel }}
+      tag: ${{ steps.release.outputs.tag }}
+    steps:
+      - name: Select tag or nightly channel
+        id: release
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            tag="$REF_NAME"
+            channel=release
+          elif [[ -n "$INPUT_TAG" ]]; then
+            tag="$INPUT_TAG"
+            channel=release
+          else
+            tag=nightly
+            channel=nightly
+          fi
+          if [[ "$channel" == release && ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Release tag must look like vMAJOR.MINOR.PATCH (got: $tag)" >&2
+            exit 1
+          fi
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build ${{ matrix.platform }}
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux-x86_64
+            executable: bucode
+            archive: tar.gz
+          - os: windows-latest
+            platform: windows-x86_64
+            executable: bucode.exe
+            archive: zip
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config libx11-dev libwayland-dev \
+            libxkbcommon-dev wayland-protocols
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        run: cargo build --locked --release
+      - name: Check Linux binary starts
+        if: runner.os == 'Linux'
+        run: ./target/release/bucode --version
+      - name: Check Windows binary starts
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./target/release/bucode.exe --version
+      - name: Package Linux release
+        if: runner.os == 'Linux'
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          PLATFORM: ${{ matrix.platform }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="bucode-${RELEASE_TAG}-${PLATFORM}"
+          stage="dist/${name}"
+          mkdir -p "$stage"
+          cp target/release/bucode "$stage/"
+          cp -R assets "$stage/assets"
+          cp README.md LICENSE THIRD_PARTY_NOTICES.md "$stage/"
+          tar -C dist -czf "dist/${name}.tar.gz" "$name"
+      - name: Package Linux AppImage
+        if: runner.os == 'Linux'
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          PLATFORM: ${{ matrix.platform }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="bucode-${RELEASE_TAG}-${PLATFORM}"
+          mkdir -p dist
+          cat > bucode.desktop <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=bucode
+          Comment=A native Rust code editor
+          Exec=bucode %F
+          Icon=logo
+          Terminal=false
+          Categories=Development;IDE;
+          MimeType=text/plain;
+          EOF
+          curl -fsSL -o linuxdeploy.AppImage \
+            https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
+          chmod +x linuxdeploy.AppImage
+          APPIMAGE_EXTRACT_AND_RUN=1 ./linuxdeploy.AppImage \
+            --appdir AppDir \
+            --executable target/release/bucode \
+            --desktop-file bucode.desktop \
+            --icon-file assets/icons/logo.svg
+          cp -R assets AppDir/usr/bin/assets
+          cat > AppDir/AppRun <<'EOF'
+          #!/bin/sh
+          APPDIR="$(dirname "$(readlink -f "$0")")"
+          cd "$APPDIR/usr/bin"
+          exec "$APPDIR/usr/bin/bucode" "$@"
+          EOF
+          chmod +x AppDir/AppRun
+          ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 ./linuxdeploy.AppImage \
+            --appdir AppDir \
+            --output appimage
+          mv bucode-x86_64.AppImage "dist/${name}.AppImage"
+      - name: Package Windows release
+        if: runner.os == 'Windows'
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          PLATFORM: ${{ matrix.platform }}
+        shell: pwsh
+        run: |
+          $name = "bucode-$env:RELEASE_TAG-$env:PLATFORM"
+          $stage = "dist/$name"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item target/release/bucode.exe $stage/
+          Copy-Item -Recurse assets "$stage/assets"
+          Copy-Item README.md, LICENSE, THIRD_PARTY_NOTICES.md $stage/
+          Compress-Archive -Path $stage -DestinationPath "dist/$name.zip"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bucode-${{ matrix.platform }}
+          path: |
+            dist/bucode-${{ needs.prepare.outputs.tag }}-${{ matrix.platform }}.${{ matrix.archive }}
+            dist/bucode-${{ needs.prepare.outputs.tag }}-${{ matrix.platform }}.AppImage
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish ${{ needs.prepare.outputs.channel }} release
+    needs: [prepare, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: bucode-*
+          path: dist
+          merge-multiple: true
+      - name: Create checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum bucode-* > SHA256SUMS
+      - name: Publish nightly prerelease
+        if: needs.prepare.outputs.channel == 'nightly'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          gh release delete "$RELEASE_TAG" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$RELEASE_TAG" dist/* \
+            --prerelease \
+            --target "$COMMIT" \
+            --title "bucode nightly ($(date -u +%Y-%m-%d))" \
+            --notes "Automated nightly build from commit $COMMIT. This is a prerelease; use a versioned release for stable builds."
+      - name: Publish versioned release
+        if: needs.prepare.outputs.channel == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist/* --clobber
+          else
+            gh release create "$RELEASE_TAG" dist/* \
+              --target "$COMMIT" \
+              --title "bucode $RELEASE_TAG" \
+              --generate-notes
+          fi

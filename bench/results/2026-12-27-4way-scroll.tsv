@@ -1,0 +1,60 @@
+app	round	scrolls	timeouts	sample_lines	sample_bytes	min_ms	median_ms	mean_ms	p90_ms	p95_ms	p99_ms	max_ms	stdev_ms	error
+vscode	1	30	0	500	12778	6.68	9.16	9.6	11.14	12.9	20.42	20.42	2.46	
+rscode	1	30	0	500	12778	18.55	35.18	34.5	36.41	37.99	38.07	38.07	3.59	
+zed	1	30	0	500	12778	39.95	50.66	49.76	51.63	51.78	58.04	58.04	3.23	
+bucode	1	30	0	500	12778	3.98	4.49	4.76	5.88	6.55	6.56	6.56	0.77	
+vscode	2	30	0	500	12778	6.46	9.45	9.7	10.76	11.05	21.63	21.63	2.55	
+bucode	2	30	0	500	12778	3.82	4.47	5.07	6.75	7.37	8.5	8.5	1.22	
+rscode	2	30	0	500	12778	19.16	35.44	35.12	36.47	36.89	39.96	39.96	3.19	
+zed	2	30	0	500	12778	42.72	50.24	50.02	53.0	56.33	57.4	57.4	2.97	
+bucode	3	30	0	500	12778	3.77	4.5	4.78	5.99	6.56	6.66	6.66	0.88	
+zed	3	30	0	500	12778	40.33	50.33	49.48	51.84	52.41	53.48	53.48	2.91	
+vscode	3	30	0	500	12778	7.04	9.19	9.81	11.44	15.72	20.79	20.79	2.73	
+rscode	3	30	0	500	12778	22.91	34.82	34.47	36.4	37.24	37.26	37.26	2.47	
+
+# summary (all wheel notches pooled)
+app	metric	value	runs	errors
+bucode	min_ms	3.77	3	0
+bucode	median_ms	4.48	3	0
+bucode	mean_ms	4.87	3	0
+bucode	p90_ms	6.51	3	0
+bucode	p95_ms	6.66	3	0
+bucode	p99_ms	8.5	3	0
+bucode	max_ms	8.5	3	0
+bucode	stdev_ms	0.98	3	0
+bucode	run_median_min_ms	4.47	3	0
+bucode	run_median_max_ms	4.5	3	0
+bucode	scrolls	90	3	0
+rscode	min_ms	18.55	3	0
+rscode	median_ms	35.27	3	0
+rscode	mean_ms	34.7	3	0
+rscode	p90_ms	36.47	3	0
+rscode	p95_ms	37.26	3	0
+rscode	p99_ms	39.96	3	0
+rscode	max_ms	39.96	3	0
+rscode	stdev_ms	3.1	3	0
+rscode	run_median_min_ms	34.82	3	0
+rscode	run_median_max_ms	35.44	3	0
+rscode	scrolls	90	3	0
+vscode	min_ms	6.46	3	0
+vscode	median_ms	9.29	3	0
+vscode	mean_ms	9.7	3	0
+vscode	p90_ms	11.07	3	0
+vscode	p95_ms	12.9	3	0
+vscode	p99_ms	21.63	3	0
+vscode	max_ms	21.63	3	0
+vscode	stdev_ms	2.56	3	0
+vscode	run_median_min_ms	9.16	3	0
+vscode	run_median_max_ms	9.45	3	0
+vscode	scrolls	90	3	0
+zed	min_ms	39.95	3	0
+zed	median_ms	50.29	3	0
+zed	mean_ms	49.75	3	0
+zed	p90_ms	51.84	3	0
+zed	p95_ms	53.48	3	0
+zed	p99_ms	58.04	3	0
+zed	max_ms	58.04	3	0
+zed	stdev_ms	3.01	3	0
+zed	run_median_min_ms	50.24	3	0
+zed	run_median_max_ms	50.66	3	0
+zed	scrolls	90	3	0

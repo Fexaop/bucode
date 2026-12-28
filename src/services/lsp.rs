@@ -21,7 +21,7 @@ use std::thread;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::model::document::Position;
+use crate::model::document::{Position, char_col_from_utf16};
 
 pub type LspCallback = Arc<dyn Fn(LspEvent) + Send + Sync>;
 
@@ -39,7 +39,9 @@ pub enum LspRequestTag {
     Hover { path: PathBuf, pos: Position },
     Definition { path: PathBuf, pos: Position },
     Formatting { path: PathBuf, save_after: bool },
+    RangeFormatting { path: PathBuf },
     DocumentSymbol { path: PathBuf },
+    SignatureHelp { path: PathBuf, pos: Position },
     Rename {
         path: PathBuf,
         pos: LspPosition,
@@ -52,6 +54,37 @@ pub enum LspRequestTag {
     CodeAction {
         path: PathBuf,
         pos: LspPosition,
+    },
+    DocumentHighlight {
+        path: PathBuf,
+        version: u64,
+        pos: Position,
+    },
+    DocumentLink {
+        path: PathBuf,
+        version: u64,
+    },
+    OnTypeFormatting {
+        path: PathBuf,
+        pos: LspPosition,
+        version: u64,
+    },
+    SelectionRange {
+        path: PathBuf,
+        pos: LspPosition,
+        version: u64,
+    },
+    WorkspaceSymbol {
+        query: String,
+    },
+    DocumentColor {
+        path: PathBuf,
+        version: u64,
+    },
+    ColorPresentation {
+        path: PathBuf,
+        range: LspRange,
+        version: u64,
     },
     ExecuteCommand {
         command: String,
@@ -177,6 +210,29 @@ pub struct CompletionItem {
 pub struct LspLocation {
     pub path: PathBuf,
     pub range: LspRange,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignatureParameter {
+    pub label: String,
+    /// Character range of the label inside the signature label, when known.
+    pub label_range: Option<(usize, usize)>,
+    pub documentation: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignatureInformation {
+    pub label: String,
+    pub documentation: String,
+    pub parameters: Vec<SignatureParameter>,
+    pub active_parameter: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignatureHelpData {
+    pub signatures: Vec<SignatureInformation>,
+    pub active_signature: usize,
+    pub active_parameter: usize,
 }
 
 /// Parsed `WorkspaceEdit`: edits grouped by target file, first-seen order.
@@ -525,6 +581,100 @@ pub fn parse_hover(result: &Value) -> Option<String> {
     }
 }
 
+fn utf16_slice(text: &str, start: u64, end: u64) -> String {
+    if end <= start {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut unit = 0u64;
+    for ch in text.chars() {
+        let next = unit + ch.len_utf16() as u64;
+        if unit >= start && next <= end {
+            out.push(ch);
+        }
+        unit = next;
+        if unit >= end {
+            break;
+        }
+    }
+    out
+}
+
+/// Parse `textDocument/signatureHelp` responses or normalized signature help
+/// returned by extension providers.
+pub fn parse_signature_help(result: &Value) -> Option<SignatureHelpData> {
+    let items = result.get("signatures")?.as_array()?;
+    let mut signatures = Vec::with_capacity(items.len());
+    for item in items {
+        let label = item
+            .get("label")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if label.is_empty() {
+            continue;
+        }
+        let documentation = item
+            .get("documentation")
+            .map(documentation_text)
+            .unwrap_or_default();
+        let mut parameters = Vec::new();
+        if let Some(list) = item.get("parameters").and_then(Value::as_array) {
+            for param in list {
+                let raw_label = param.get("label").unwrap_or(&Value::Null);
+                let (label_text, label_range) = match raw_label {
+                    Value::String(text) => (text.clone(), None),
+                    Value::Array(pair) if pair.len() >= 2 => {
+                        let start = pair[0].as_u64().unwrap_or(0);
+                        let end = pair[1].as_u64().unwrap_or(0);
+                        let sc = char_col_from_utf16(&label, start as u32);
+                        let ec = char_col_from_utf16(&label, end as u32);
+                        let text: String = label.chars().skip(sc).take(ec.saturating_sub(sc)).collect();
+                        (text, Some((sc, ec)))
+                    }
+                    _ => (raw_label.as_str().unwrap_or("").to_string(), None),
+                };
+                let documentation = param
+                    .get("documentation")
+                    .map(documentation_text)
+                    .unwrap_or_default();
+                parameters.push(SignatureParameter {
+                    label: label_text,
+                    label_range,
+                    documentation,
+                });
+            }
+        }
+        let active_parameter = item
+            .get("activeParameter")
+            .and_then(Value::as_u64)
+            .map(|v| v as usize);
+        signatures.push(SignatureInformation {
+            label,
+            documentation,
+            parameters,
+            active_parameter,
+        });
+    }
+    if signatures.is_empty() {
+        return None;
+    }
+    let active_signature = result
+        .get("activeSignature")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let active_signature = active_signature.min(signatures.len() - 1);
+    let active_parameter = result
+        .get("activeParameter")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    Some(SignatureHelpData {
+        signatures,
+        active_signature,
+        active_parameter,
+    })
+}
+
 pub fn parse_locations(result: &Value) -> Vec<LspLocation> {
     fn one(v: &Value) -> Option<LspLocation> {
         let uri = v
@@ -658,6 +808,237 @@ pub fn parse_text_edits(result: &Value) -> Vec<TextEdit> {
         .iter()
         .filter_map(|v| serde_json::from_value::<TextEdit>(v.clone()).ok())
         .collect()
+}
+
+// --------------------------------------------------------------------------
+// Extended language feature results (document/workspace providers)
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DocumentHighlight {
+    pub range: LspRange,
+    /// 1 = text, 2 = read, 3 = write (LSP numbering).
+    pub kind: u32,
+}
+
+pub fn parse_document_highlights(result: &Value) -> Vec<DocumentHighlight> {
+    let Some(items) = result.as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let range = serde_json::from_value::<LspRange>(item.get("range")?.clone()).ok()?;
+            let kind = item.get("kind").and_then(|v| v.as_u64()).unwrap_or(1).max(1) as u32;
+            Some(DocumentHighlight { range, kind })
+        })
+        .collect()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DocumentLink {
+    pub range: LspRange,
+    /// Raw target URI (file:// or external).
+    pub target: Option<String>,
+    /// Resolved filesystem path for `file://` targets.
+    pub path: Option<PathBuf>,
+    pub tooltip: String,
+}
+
+pub fn parse_document_links(result: &Value) -> Vec<DocumentLink> {
+    let Some(items) = result.as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let range = serde_json::from_value::<LspRange>(item.get("range")?.clone()).ok()?;
+            let target = item
+                .get("target")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let path = target.as_deref().and_then(path_from_uri);
+            let tooltip = item
+                .get("tooltip")
+                .map(documentation_text)
+                .unwrap_or_default();
+            Some(DocumentLink {
+                range,
+                target,
+                path,
+                tooltip,
+            })
+        })
+        .collect()
+}
+
+/// Parse `textDocument/selectionRange` results into per-position chains,
+/// innermost range first, outermost range last.
+pub fn parse_selection_ranges(result: &Value) -> Vec<Vec<LspRange>> {
+    fn collect(node: &Value, chain: &mut Vec<LspRange>) {
+        let Some(range_val) = node.get("range") else {
+            return;
+        };
+        let Ok(range) = serde_json::from_value::<LspRange>(range_val.clone()) else {
+            return;
+        };
+        chain.push(range);
+        if let Some(parent) = node.get("parent") {
+            collect(parent, chain);
+        }
+    }
+    let Some(items) = result.as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .map(|item| {
+            let mut chain = Vec::new();
+            collect(item, &mut chain);
+            chain
+        })
+        .filter(|chain| !chain.is_empty())
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ColorValue {
+    pub red: f32,
+    pub green: f32,
+    pub blue: f32,
+    pub alpha: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColorInformation {
+    pub range: LspRange,
+    pub color: ColorValue,
+}
+
+pub fn parse_color_informations(result: &Value) -> Vec<ColorInformation> {
+    let Some(items) = result.as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let range = serde_json::from_value::<LspRange>(item.get("range")?.clone()).ok()?;
+            let color = item.get("color")?.as_object()?;
+            let channel = |key: &str, default: f32| {
+                color
+                    .get(key)
+                    .and_then(|v| v.as_f64())
+                    .map(|v| v as f32)
+                    .unwrap_or(default)
+            };
+            Some(ColorInformation {
+                range,
+                color: ColorValue {
+                    red: channel("red", 0.0),
+                    green: channel("green", 0.0),
+                    blue: channel("blue", 0.0),
+                    alpha: channel("alpha", 1.0),
+                },
+            })
+        })
+        .collect()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ColorPresentation {
+    pub label: String,
+    pub text_edit: Option<TextEdit>,
+    pub additional_text_edits: Vec<TextEdit>,
+}
+
+pub fn parse_color_presentations(result: &Value) -> Vec<ColorPresentation> {
+    let Some(items) = result.as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            if !item.is_object() {
+                return None;
+            }
+            let label = item
+                .get("label")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let text_edit = item
+                .get("textEdit")
+                .and_then(|v| serde_json::from_value::<TextEdit>(v.clone()).ok());
+            let additional_text_edits = item
+                .get("additionalTextEdits")
+                .and_then(|v| v.as_array())
+                .map(|edits| {
+                    edits
+                        .iter()
+                        .filter_map(|v| serde_json::from_value::<TextEdit>(v.clone()).ok())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            if label.is_empty() && text_edit.is_none() && additional_text_edits.is_empty() {
+                return None;
+            }
+            Some(ColorPresentation {
+                label,
+                text_edit,
+                additional_text_edits,
+            })
+        })
+        .collect()
+}
+
+/// Parse extension-provided folding ranges (`{start, end}` 0-based lines) into
+/// sorted, de-duplicated inclusive line ranges clipped to the document.
+pub fn parse_folding_ranges(result: &Value, line_count: usize) -> Vec<(usize, usize)> {
+    let Some(items) = result.as_array() else {
+        return Vec::new();
+    };
+    if line_count == 0 {
+        return Vec::new();
+    }
+    let last_line = line_count - 1;
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for item in items {
+        let start = item
+            .get("start")
+            .and_then(Value::as_i64)
+            .or_else(|| item.get("startLine").and_then(Value::as_i64));
+        let end = item
+            .get("end")
+            .and_then(Value::as_i64)
+            .or_else(|| item.get("endLine").and_then(Value::as_i64));
+        let (Some(start), Some(end)) = (start, end) else {
+            continue;
+        };
+        if start < 0 || end <= start {
+            continue;
+        }
+        let start = start as usize;
+        if start > last_line {
+            continue;
+        }
+        let end = (end as usize).min(last_line);
+        if end <= start {
+            continue;
+        }
+        ranges.push((start, end));
+    }
+    ranges.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        if let Some(last) = merged.last_mut() {
+            if last.0 == start {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    merged
 }
 
 // ==========================================================================
@@ -1159,6 +1540,65 @@ mod tests {
         assert_eq!(edits.len(), 1);
         assert_eq!(edits[0].new_text, "x");
         assert_eq!(edits[0].range.end.line, 1);
+    }
+
+    #[test]
+    fn parses_signature_help_and_parameter_offsets() {
+        let help = parse_signature_help(&json!({
+            "signatures": [
+                {
+                    "label": "fn f(a: i32, b: str) -> bool",
+                    "documentation": {"kind": "markdown", "value": "Does **f**."},
+                    "parameters": [
+                        {"label": [5, 11], "documentation": "first"},
+                        {"label": "b: str", "documentation": {"value": "second"}}
+                    ],
+                    "activeParameter": 1
+                },
+                {"label": "fn f() -> bool", "parameters": []}
+            ],
+            "activeSignature": 0,
+            "activeParameter": 1
+        }))
+        .unwrap();
+        assert_eq!(help.active_signature, 0);
+        assert_eq!(help.active_parameter, 1);
+        assert_eq!(help.signatures.len(), 2);
+        assert_eq!(help.signatures[0].label, "fn f(a: i32, b: str) -> bool");
+        assert_eq!(help.signatures[0].documentation, "Does **f**.");
+        assert_eq!(help.signatures[0].parameters[0].label, "a: i32");
+        assert_eq!(help.signatures[0].parameters[0].documentation, "first");
+        assert_eq!(help.signatures[0].parameters[1].label, "b: str");
+        assert_eq!(help.signatures[0].parameters[1].documentation, "second");
+        assert_eq!(help.signatures[0].active_parameter, Some(1));
+        let clamped = parse_signature_help(&json!({
+            "signatures": [{"label": "only"}],
+            "activeSignature": 99,
+            "activeParameter": 99
+        }))
+        .unwrap();
+        assert_eq!(clamped.active_signature, 0);
+        assert_eq!(clamped.active_parameter, 99);
+        assert!(parse_signature_help(&json!({"signatures": []})).is_none());
+    }
+
+    #[test]
+    fn parses_and_normalizes_folding_ranges() {
+        let ranges = parse_folding_ranges(
+            &json!([
+                {"start": 5, "end": 9},
+                {"start": 1, "end": 2, "kind": "region"},
+                {"start": 1, "end": 4},
+                {"start": 3, "end": 3},
+                {"start": 2, "end": 1},
+                {"start": 20, "end": 25},
+                {"start": 0, "end": 99}
+            ]),
+            8,
+        );
+        assert_eq!(ranges, vec![(0, 7), (1, 4), (5, 7)]);
+        assert!(parse_folding_ranges(&json!(null), 8).is_empty());
+        assert!(parse_folding_ranges(&json!([{"start": 0, "end": 2}]), 1).is_empty());
     }
 
     #[test]

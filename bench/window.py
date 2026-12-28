@@ -86,6 +86,14 @@ def wide_windows():
     return out
 
 
+def window_geometry(window):
+    """Return (x, y, width, height) for a window, or None if it disappeared."""
+    attributes = Attributes()
+    if not x11.XGetWindowAttributes(display(), c_ulong(window), byref(attributes)):
+        return None
+    return attributes.x, attributes.y, attributes.width, attributes.height
+
+
 def wait_new(before, timeout):
     """Wait for a wide window not in `before`. Returns (epoch, window id)."""
     deadline = time.time() + timeout

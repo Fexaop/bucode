@@ -460,6 +460,59 @@ pub fn write_workspace_setting(root: &Path, key: &str, value: Value) -> Result<(
     write_setting_file(&workspace_settings_path(root), key, value)
 }
 
+/// Remove one setting from a settings.json file. Missing files/keys are a
+/// no-op; malformed existing JSON is replaced with an empty object.
+pub fn delete_setting_file(path: &Path, key: &str) -> Result<(), String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.to_string()),
+    };
+    let mut root = parse_jsonc(&text).unwrap_or_else(|_| Value::Object(Map::new()));
+    if !root.is_object() {
+        root = Value::Object(Map::new());
+    }
+    if let Some(obj) = root.as_object_mut() {
+        let removed_flat = obj.remove(key).is_some();
+        if !removed_flat && key.contains('.') {
+            let parts: Vec<&str> = key.split('.').collect();
+            remove_nested_key(obj, &parts);
+        }
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let pretty = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
+    std::fs::write(path, format!("{pretty}\n")).map_err(|e| e.to_string())
+}
+
+fn remove_nested_key(map: &mut Map<String, Value>, parts: &[&str]) -> bool {
+    if parts.is_empty() {
+        return false;
+    }
+    if parts.len() == 1 {
+        return map.remove(parts[0]).is_some();
+    }
+    let Some(child) = map.get_mut(parts[0]).and_then(Value::as_object_mut) else {
+        return false;
+    };
+    let removed = remove_nested_key(child, &parts[1..]);
+    if child.is_empty() {
+        map.remove(parts[0]);
+    }
+    removed
+}
+
+/// Remove one setting from the user's `settings.json`.
+pub fn delete_user_setting(config: &Path, key: &str) -> Result<(), String> {
+    delete_setting_file(&user_settings_path(config), key)
+}
+
+/// Remove one setting from the workspace's `.bucode/settings.json`.
+pub fn delete_workspace_setting(root: &Path, key: &str) -> Result<(), String> {
+    delete_setting_file(&workspace_settings_path(root), key)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -559,6 +612,27 @@ mod tests {
         assert!(w.is_empty(), "{w:?}");
         assert!(s.word_wrap);
         assert_eq!(s.theme, Theme::Light);
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn delete_setting_removes_flat_and_nested_keys() {
+        let cfg = temp_dir("delete");
+        std::fs::create_dir_all(cfg.join("User")).unwrap();
+        let path = user_settings_path(&cfg);
+        std::fs::write(
+            &path,
+            r#"{ "editor.wordWrap": "on", "sample": { "nested": 1, "keep": 2 } }"#,
+        )
+        .unwrap();
+        delete_user_setting(&cfg, "editor.wordWrap").unwrap();
+        delete_user_setting(&cfg, "sample.nested").unwrap();
+        // Removing a missing key is a no-op and must not fail.
+        delete_user_setting(&cfg, "sample.missing").unwrap();
+        let root = parse_jsonc(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(root.get("editor.wordWrap").is_none());
+        assert_eq!(root["sample"]["keep"], 2);
+        assert!(root["sample"].get("nested").is_none());
         let _ = std::fs::remove_dir_all(&cfg);
     }
 }

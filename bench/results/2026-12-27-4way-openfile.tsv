@@ -1,0 +1,241 @@
+app	scenario	round	sample_lines	sample_bytes	window_s	ready_s	extension_s	cpu_s	quit_s	peak_anonymous_mib	peak_rss_mib	process_peaks_rss_mib	pss_mib	anonymous_mib	rss_mib	exthost_pss_mib	exthost_processes	agenthost_pss_mib	agenthost_processes	processes	threads	fds	main_pss_mib	largest_process_pss_mib	watches	max_load	error
+vscode	rust-500	1	500	12778	0.491	6.138	1.79	7.63	1.169	854	1874	1962	1105	854	1865	0	0	252	2	12	244	459	123	351	38	3.8	
+rscode	rust-500	1	500	12778	0.581	2.621	0.906	1.36	0.067	127	371	410	323	121	353	53	1	0	0	2	74	133	269	269	5	3.8	
+zed	rust-500	1	500	12778	0.308	1.953		1.35	0.065	80	355	355	330	80	355	0	0	0	0	1	84	121	330	330	5	3.5	
+bucode	rust-500	1	500	12778	0.062	0.063	0.049	0.1	0.067	33	90	90	80	33	90	41	1	0	0	2	30	25	39	41	21	3.4	
+vscode	rust-500	2	500	12778	0.503	4.404	1.779	7.65	0.655	842	1863	2021	1098	842	1859	0	0	239	2	12	248	460	125	352	38	3.8	
+bucode	rust-500	2	500	12778	0.062	0.124	0.043	0.1	0.065	33	90	90	80	33	89	41	1	0	0	2	31	25	39	41	21	3.6	
+rscode	rust-500	2	500	12778	0.591	1.103	0.903	1.32	0.065	127	371	408	323	121	353	53	1	0	0	2	74	133	269	269	5	3.6	
+zed	rust-500	2	500	12778	0.267	1.619		1.33	0.067	76	351	351	326	76	351	0	0	0	0	1	82	116	326	326	5	3.5	
+bucode	rust-500	3	500	12778	0.062	0.063	0.046	0.1	0.065	34	90	90	80	33	89	41	1	0	0	2	31	25	39	41	21	3.5	
+zed	rust-500	3	500	12778	0.287	2.335		1.35	0.066	80	356	356	330	80	356	0	0	0	0	1	83	117	330	330	5	3.3	
+vscode	rust-500	3	500	12778	0.494	4.371	1.774	7.46	0.661	846	1865	2019	1102	845	1861	0	0	245	2	12	245	460	122	352	38	3.1	
+rscode	rust-500	3	500	12778	0.602	1.175	0.92	1.37	0.065	128	372	399	323	121	354	54	1	0	0	2	74	133	269	269	5	3.1	
+vscode	rust-1m	1	40945	1048742	0.48	4.61	1.888	8.1	0.403	879	1899	2076	1132	879	1892	0	0	251	2	12	246	461	124	376	38	2.8	
+zed	rust-1m	1	40945	1048742	0.297	2.211		1.83	0.066	123	398	398	373	123	398	0	0	0	0	1	82	118	373	373	5	2.7	
+rscode	rust-1m	1	40945	1048742	0.601	2.656	0.98	1.79	0.066	145	389	426	337	136	368	56	1	0	0	2	74	133	281	281	5	2.7	
+bucode	rust-1m	1	40945	1048742	0.062	0.122	0.044	0.13	0.065	45	101	101	87	40	97	45	1	0	0	2	31	25	43	45	21	2.6	
+bucode	rust-1m	2	40945	1048742	0.062	0.12	0.045	0.11	0.065	45	102	102	88	40	97	45	1	0	0	2	31	25	43	45	21	2.5	
+vscode	rust-1m	2	40945	1048742	0.492	4.457	1.845	7.88	0.66	871	1891	1997	1128	871	1887	0	0	244	2	12	242	460	125	376	38	2.8	
+rscode	rust-1m	2	40945	1048742	0.601	2.462	1.006	1.7	0.065	144	389	426	338	136	368	56	1	0	0	2	74	133	282	282	5	2.6	
+zed	rust-1m	2	40945	1048742	0.307	1.616		1.81	0.065	125	402	412	376	125	402	0	0	0	0	1	84	119	376	376	5	2.6	
+rscode	rust-1m	3	40945	1048742	0.623	1.571	1.011	1.68	0.064	145	389	426	338	136	368	56	1	0	0	2	74	133	282	282	5	2.9	
+vscode	rust-1m	3	40945	1048742	0.49	4.462	1.844	7.84	0.66	863	1883	2043	1119	863	1880	0	0	243	2	12	245	460	122	369	38	3.6	
+bucode	rust-1m	3	40945	1048742	0.062	0.122	0.045	0.12	0.066	44	101	101	87	40	97	45	1	0	0	2	31	25	43	45	21	3.5	
+zed	rust-1m	3	40945	1048742	0.287	1.562		1.76	0.066	123	398	398	373	123	398	0	0	0	0	1	84	115	373	373	5	3.5	
+vscode	rust-5m	1	203809	5242882	0.501	5.775	2.013	8.34	0.401	941	1959	2064	1192	941	1952	0	0	249	2	12	244	458	122	424	38	3.7	
+bucode	rust-5m	1	203809	5242882	0.031	0.063	0.061	0.08	0.066	75	133	147	102	54	112	55	1	0	0	2	32	25	47	55	21	3.5	
+rscode	rust-5m	1	203809	5242882	0.623	1.641	1.235	1.9	0.066	219	451	492	400	199	432	58	1	0	0	2	74	133	342	342	5	3.3	
+zed	rust-5m	1	203809	5242882	0.266	2.503		3.7	0.066	313	588	588	562	313	588	0	0	0	0	1	84	119	562	562	5	3.3	
+bucode	rust-5m	2	203809	5242882	0.032	0.062	0.055	0.08	0.065	76	134	149	102	54	112	55	1	0	0	2	32	25	48	55	21	3.2	
+vscode	rust-5m	2	203809	5242882	0.48	5.621	1.859	7.78	0.665	890	1904	1998	1140	890	1898	0	0	185	2	12	244	460	123	435	38	3.5	
+zed	rust-5m	2	203809	5242882	0.319	5.521		5.78	0.071	491	787	803	738	481	780	0	0	0	0	2	115	128	576	576	5	3.3	
+rscode	rust-5m	2	203809	5242882	0.908	2.216	2.036	3.13	0.149	216	447	543	375	198	430	60	1	0	0	2	74	133	315	315	5	3.5	
+vscode	rust-5m	3	203809	5242882	0.616	7.065	2.385	10.63	1.212	871	1888	2133	1119	870	1880	0	0	177	2	12	245	458	119	429	38	3.6	
+zed	rust-5m	3	203809	5242882	0.373	2.907		5.7	0.068	442	729	763	664	430	719	0	0	0	0	2	115	126	536	536	5	3.8	
+bucode	rust-5m	3	203809	5242882	0.042	0.076	0.075	0.11	0.068	75	134	146	102	54	112	55	1	0	0	2	32	25	47	55	21	3.6	
+rscode	rust-5m	3	203809	5242882	0.985	2.173	1.852	2.52	0.137	215	447	513	373	198	430	59	1	0	0	2	74	133	314	314	5	3.6	
+
+# summary (medians per scenario)
+app	scenario	metric	median	runs	errors
+bucode	rust-500	window_s	0.062	3	0
+bucode	rust-500	ready_s	0.063	3	0
+bucode	rust-500	extension_s	0.046	3	0
+bucode	rust-500	cpu_s	0.1	3	0
+bucode	rust-500	quit_s	0.065	3	0
+bucode	rust-500	peak_anonymous_mib	33	3	0
+bucode	rust-500	peak_rss_mib	90	3	0
+bucode	rust-500	process_peaks_rss_mib	90	3	0
+bucode	rust-500	pss_mib	80	3	0
+bucode	rust-500	anonymous_mib	33	3	0
+bucode	rust-500	rss_mib	89	3	0
+bucode	rust-500	exthost_pss_mib	41	3	0
+bucode	rust-500	processes	2	3	0
+bucode	rust-500	threads	31	3	0
+bucode	rust-500	fds	25	3	0
+bucode	rust-500	main_pss_mib	39	3	0
+bucode	rust-500	largest_process_pss_mib	41	3	0
+bucode	rust-1m	window_s	0.062	3	0
+bucode	rust-1m	ready_s	0.122	3	0
+bucode	rust-1m	extension_s	0.045	3	0
+bucode	rust-1m	cpu_s	0.12	3	0
+bucode	rust-1m	quit_s	0.065	3	0
+bucode	rust-1m	peak_anonymous_mib	45	3	0
+bucode	rust-1m	peak_rss_mib	101	3	0
+bucode	rust-1m	process_peaks_rss_mib	101	3	0
+bucode	rust-1m	pss_mib	87	3	0
+bucode	rust-1m	anonymous_mib	40	3	0
+bucode	rust-1m	rss_mib	97	3	0
+bucode	rust-1m	exthost_pss_mib	45	3	0
+bucode	rust-1m	processes	2	3	0
+bucode	rust-1m	threads	31	3	0
+bucode	rust-1m	fds	25	3	0
+bucode	rust-1m	main_pss_mib	43	3	0
+bucode	rust-1m	largest_process_pss_mib	45	3	0
+bucode	rust-5m	window_s	0.032	3	0
+bucode	rust-5m	ready_s	0.063	3	0
+bucode	rust-5m	extension_s	0.061	3	0
+bucode	rust-5m	cpu_s	0.08	3	0
+bucode	rust-5m	quit_s	0.066	3	0
+bucode	rust-5m	peak_anonymous_mib	75	3	0
+bucode	rust-5m	peak_rss_mib	134	3	0
+bucode	rust-5m	process_peaks_rss_mib	147	3	0
+bucode	rust-5m	pss_mib	102	3	0
+bucode	rust-5m	anonymous_mib	54	3	0
+bucode	rust-5m	rss_mib	112	3	0
+bucode	rust-5m	exthost_pss_mib	55	3	0
+bucode	rust-5m	processes	2	3	0
+bucode	rust-5m	threads	32	3	0
+bucode	rust-5m	fds	25	3	0
+bucode	rust-5m	main_pss_mib	47	3	0
+bucode	rust-5m	largest_process_pss_mib	55	3	0
+rscode	rust-500	window_s	0.591	3	0
+rscode	rust-500	ready_s	1.175	3	0
+rscode	rust-500	extension_s	0.906	3	0
+rscode	rust-500	cpu_s	1.36	3	0
+rscode	rust-500	quit_s	0.065	3	0
+rscode	rust-500	peak_anonymous_mib	127	3	0
+rscode	rust-500	peak_rss_mib	371	3	0
+rscode	rust-500	process_peaks_rss_mib	408	3	0
+rscode	rust-500	pss_mib	323	3	0
+rscode	rust-500	anonymous_mib	121	3	0
+rscode	rust-500	rss_mib	353	3	0
+rscode	rust-500	exthost_pss_mib	53	3	0
+rscode	rust-500	processes	2	3	0
+rscode	rust-500	threads	74	3	0
+rscode	rust-500	fds	133	3	0
+rscode	rust-500	main_pss_mib	269	3	0
+rscode	rust-500	largest_process_pss_mib	269	3	0
+rscode	rust-1m	window_s	0.601	3	0
+rscode	rust-1m	ready_s	2.462	3	0
+rscode	rust-1m	extension_s	1.006	3	0
+rscode	rust-1m	cpu_s	1.7	3	0
+rscode	rust-1m	quit_s	0.065	3	0
+rscode	rust-1m	peak_anonymous_mib	145	3	0
+rscode	rust-1m	peak_rss_mib	389	3	0
+rscode	rust-1m	process_peaks_rss_mib	426	3	0
+rscode	rust-1m	pss_mib	338	3	0
+rscode	rust-1m	anonymous_mib	136	3	0
+rscode	rust-1m	rss_mib	368	3	0
+rscode	rust-1m	exthost_pss_mib	56	3	0
+rscode	rust-1m	processes	2	3	0
+rscode	rust-1m	threads	74	3	0
+rscode	rust-1m	fds	133	3	0
+rscode	rust-1m	main_pss_mib	282	3	0
+rscode	rust-1m	largest_process_pss_mib	282	3	0
+rscode	rust-5m	window_s	0.908	3	0
+rscode	rust-5m	ready_s	2.173	3	0
+rscode	rust-5m	extension_s	1.852	3	0
+rscode	rust-5m	cpu_s	2.52	3	0
+rscode	rust-5m	quit_s	0.137	3	0
+rscode	rust-5m	peak_anonymous_mib	216	3	0
+rscode	rust-5m	peak_rss_mib	447	3	0
+rscode	rust-5m	process_peaks_rss_mib	513	3	0
+rscode	rust-5m	pss_mib	375	3	0
+rscode	rust-5m	anonymous_mib	198	3	0
+rscode	rust-5m	rss_mib	430	3	0
+rscode	rust-5m	exthost_pss_mib	59	3	0
+rscode	rust-5m	processes	2	3	0
+rscode	rust-5m	threads	74	3	0
+rscode	rust-5m	fds	133	3	0
+rscode	rust-5m	main_pss_mib	315	3	0
+rscode	rust-5m	largest_process_pss_mib	315	3	0
+vscode	rust-500	window_s	0.494	3	0
+vscode	rust-500	ready_s	4.404	3	0
+vscode	rust-500	extension_s	1.779	3	0
+vscode	rust-500	cpu_s	7.63	3	0
+vscode	rust-500	quit_s	0.661	3	0
+vscode	rust-500	peak_anonymous_mib	846	3	0
+vscode	rust-500	peak_rss_mib	1865	3	0
+vscode	rust-500	process_peaks_rss_mib	2019	3	0
+vscode	rust-500	pss_mib	1102	3	0
+vscode	rust-500	anonymous_mib	845	3	0
+vscode	rust-500	rss_mib	1861	3	0
+vscode	rust-500	exthost_pss_mib	0	3	0
+vscode	rust-500	processes	12	3	0
+vscode	rust-500	threads	245	3	0
+vscode	rust-500	fds	460	3	0
+vscode	rust-500	main_pss_mib	123	3	0
+vscode	rust-500	largest_process_pss_mib	352	3	0
+vscode	rust-1m	window_s	0.49	3	0
+vscode	rust-1m	ready_s	4.462	3	0
+vscode	rust-1m	extension_s	1.845	3	0
+vscode	rust-1m	cpu_s	7.88	3	0
+vscode	rust-1m	quit_s	0.66	3	0
+vscode	rust-1m	peak_anonymous_mib	871	3	0
+vscode	rust-1m	peak_rss_mib	1891	3	0
+vscode	rust-1m	process_peaks_rss_mib	2043	3	0
+vscode	rust-1m	pss_mib	1128	3	0
+vscode	rust-1m	anonymous_mib	871	3	0
+vscode	rust-1m	rss_mib	1887	3	0
+vscode	rust-1m	exthost_pss_mib	0	3	0
+vscode	rust-1m	processes	12	3	0
+vscode	rust-1m	threads	245	3	0
+vscode	rust-1m	fds	460	3	0
+vscode	rust-1m	main_pss_mib	124	3	0
+vscode	rust-1m	largest_process_pss_mib	376	3	0
+vscode	rust-5m	window_s	0.501	3	0
+vscode	rust-5m	ready_s	5.775	3	0
+vscode	rust-5m	extension_s	2.013	3	0
+vscode	rust-5m	cpu_s	8.34	3	0
+vscode	rust-5m	quit_s	0.665	3	0
+vscode	rust-5m	peak_anonymous_mib	890	3	0
+vscode	rust-5m	peak_rss_mib	1904	3	0
+vscode	rust-5m	process_peaks_rss_mib	2064	3	0
+vscode	rust-5m	pss_mib	1140	3	0
+vscode	rust-5m	anonymous_mib	890	3	0
+vscode	rust-5m	rss_mib	1898	3	0
+vscode	rust-5m	exthost_pss_mib	0	3	0
+vscode	rust-5m	processes	12	3	0
+vscode	rust-5m	threads	244	3	0
+vscode	rust-5m	fds	458	3	0
+vscode	rust-5m	main_pss_mib	122	3	0
+vscode	rust-5m	largest_process_pss_mib	429	3	0
+zed	rust-500	window_s	0.287	3	0
+zed	rust-500	ready_s	1.953	3	0
+zed	rust-500	cpu_s	1.35	3	0
+zed	rust-500	quit_s	0.066	3	0
+zed	rust-500	peak_anonymous_mib	80	3	0
+zed	rust-500	peak_rss_mib	355	3	0
+zed	rust-500	process_peaks_rss_mib	355	3	0
+zed	rust-500	pss_mib	330	3	0
+zed	rust-500	anonymous_mib	80	3	0
+zed	rust-500	rss_mib	355	3	0
+zed	rust-500	exthost_pss_mib	0	3	0
+zed	rust-500	processes	1	3	0
+zed	rust-500	threads	83	3	0
+zed	rust-500	fds	117	3	0
+zed	rust-500	main_pss_mib	330	3	0
+zed	rust-500	largest_process_pss_mib	330	3	0
+zed	rust-1m	window_s	0.297	3	0
+zed	rust-1m	ready_s	1.616	3	0
+zed	rust-1m	cpu_s	1.81	3	0
+zed	rust-1m	quit_s	0.066	3	0
+zed	rust-1m	peak_anonymous_mib	123	3	0
+zed	rust-1m	peak_rss_mib	398	3	0
+zed	rust-1m	process_peaks_rss_mib	398	3	0
+zed	rust-1m	pss_mib	373	3	0
+zed	rust-1m	anonymous_mib	123	3	0
+zed	rust-1m	rss_mib	398	3	0
+zed	rust-1m	exthost_pss_mib	0	3	0
+zed	rust-1m	processes	1	3	0
+zed	rust-1m	threads	84	3	0
+zed	rust-1m	fds	118	3	0
+zed	rust-1m	main_pss_mib	373	3	0
+zed	rust-1m	largest_process_pss_mib	373	3	0
+zed	rust-5m	window_s	0.319	3	0
+zed	rust-5m	ready_s	2.907	3	0
+zed	rust-5m	cpu_s	5.7	3	0
+zed	rust-5m	quit_s	0.068	3	0
+zed	rust-5m	peak_anonymous_mib	442	3	0
+zed	rust-5m	peak_rss_mib	729	3	0
+zed	rust-5m	process_peaks_rss_mib	763	3	0
+zed	rust-5m	pss_mib	664	3	0
+zed	rust-5m	anonymous_mib	430	3	0
+zed	rust-5m	rss_mib	719	3	0
+zed	rust-5m	exthost_pss_mib	0	3	0
+zed	rust-5m	processes	2	3	0
+zed	rust-5m	threads	115	3	0
+zed	rust-5m	fds	126	3	0
+zed	rust-5m	main_pss_mib	562	3	0
+zed	rust-5m	largest_process_pss_mib	562	3	0

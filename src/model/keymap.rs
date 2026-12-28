@@ -129,44 +129,398 @@ fn display_key(key: &str) -> String {
 }
 
 /// Key state used by `when` clauses.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct KeyContext {
     pub editor_text_focus: bool,
+    pub editor_focus: bool,
     pub find_input_focus: bool,
+    pub find_widget_visible: bool,
     pub search_focus: bool,
     pub explorer_focus: bool,
+    pub sidebar_focus: bool,
     pub palette_focus: bool,
     pub terminal_focus: bool,
     pub panel_focus: bool,
+    pub input_focus: bool,
+    pub text_input_focus: bool,
+    pub has_selection: bool,
+    pub readonly: bool,
+    pub resource_language: String,
+    pub resource_scheme: String,
+    pub resource_filename: String,
+    pub resource_extname: String,
+    pub resource_dirname: String,
+    pub resource_path: String,
+    /// Dynamically set context keys (`setContext` / `vscode.commands.executeCommand`).
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+#[derive(Clone, Debug)]
+enum WhenValue {
+    Bool(bool),
+    Str(String),
+    Num(f64),
+}
+
+impl WhenValue {
+    fn from_json(value: &serde_json::Value) -> Self {
+        match value {
+            serde_json::Value::Bool(b) => WhenValue::Bool(*b),
+            serde_json::Value::String(s) => WhenValue::Str(s.clone()),
+            serde_json::Value::Number(n) => n
+                .as_f64()
+                .map(WhenValue::Num)
+                .unwrap_or(WhenValue::Bool(false)),
+            serde_json::Value::Null => WhenValue::Bool(false),
+            other => WhenValue::Str(other.to_string()),
+        }
+    }
+
+    fn truthy(&self) -> bool {
+        match self {
+            WhenValue::Bool(b) => *b,
+            WhenValue::Str(s) => !s.is_empty() && s != "false",
+            WhenValue::Num(n) => *n != 0.0 && !n.is_nan(),
+        }
+    }
+
+    fn as_string(&self) -> String {
+        match self {
+            WhenValue::Bool(b) => b.to_string(),
+            WhenValue::Str(s) => s.clone(),
+            WhenValue::Num(n) => {
+                if n.fract() == 0.0 {
+                    format!("{}", *n as i64)
+                } else {
+                    n.to_string()
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum WhenToken {
+    LParen,
+    RParen,
+    And,
+    Or,
+    Not,
+    Eq,
+    Neq,
+    Match,
+    NotMatch,
+    Word(String),
+    Str(String),
+}
+
+fn tokenize_when(input: &str) -> Vec<WhenToken> {
+    let chars: Vec<char> = input.chars().collect();
+    let mut tokens = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        let next = chars.get(i + 1).copied();
+        match (c, next) {
+            ('&', Some('&')) => {
+                tokens.push(WhenToken::And);
+                i += 2;
+            }
+            ('|', Some('|')) => {
+                tokens.push(WhenToken::Or);
+                i += 2;
+            }
+            ('=', Some('=')) => {
+                tokens.push(WhenToken::Eq);
+                i += 2;
+            }
+            ('=', Some('~')) => {
+                tokens.push(WhenToken::Match);
+                i += 2;
+            }
+            ('!', Some('=')) => {
+                tokens.push(WhenToken::Neq);
+                i += 2;
+            }
+            ('!', Some('~')) => {
+                tokens.push(WhenToken::NotMatch);
+                i += 2;
+            }
+            ('!', _) => {
+                tokens.push(WhenToken::Not);
+                i += 1;
+            }
+            ('(', _) => {
+                tokens.push(WhenToken::LParen);
+                i += 1;
+            }
+            (')', _) => {
+                tokens.push(WhenToken::RParen);
+                i += 1;
+            }
+            ('\'', _) | ('"', _) => {
+                let quote = c;
+                i += 1;
+                let mut value = String::new();
+                while i < chars.len() {
+                    let ch = chars[i];
+                    if ch == '\\' && i + 1 < chars.len() {
+                        value.push(chars[i + 1]);
+                        i += 2;
+                        continue;
+                    }
+                    if ch == quote {
+                        i += 1;
+                        break;
+                    }
+                    value.push(ch);
+                    i += 1;
+                }
+                tokens.push(WhenToken::Str(value));
+            }
+            ('/', _) => {
+                // A '//...' comment at the start of an expression is not
+                // part of the grammar; treat it as a regex if it closes.
+                let start = i;
+                i += 1;
+                let mut pattern = String::new();
+                let mut closed = false;
+                while i < chars.len() {
+                    let ch = chars[i];
+                    if ch == '\\' && i + 1 < chars.len() {
+                        pattern.push(ch);
+                        pattern.push(chars[i + 1]);
+                        i += 2;
+                        continue;
+                    }
+                    if ch == '/' {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                    pattern.push(ch);
+                    i += 1;
+                }
+                if !closed {
+                    i = start + 1;
+                    tokens.push(WhenToken::Word("/".to_string()));
+                    continue;
+                }
+                let mut flags = String::new();
+                while i < chars.len() && chars[i].is_ascii_alphabetic() {
+                    flags.push(chars[i]);
+                    i += 1;
+                }
+                let mut prefix = String::new();
+                for flag in ['i', 'm', 's'] {
+                    if flags.contains(flag) {
+                        prefix.push(flag);
+                    }
+                }
+                if !prefix.is_empty() {
+                    pattern = format!("(?{prefix}){pattern}");
+                }
+                tokens.push(WhenToken::Str(pattern));
+            }
+            _ => {
+                let start = i;
+                while i < chars.len() {
+                    let ch = chars[i];
+                    if ch.is_whitespace()
+                        || matches!(ch, '(' | ')' | '!' | '=' | '~' | '&' | '|')
+                    {
+                        break;
+                    }
+                    i += 1;
+                }
+                if i == start {
+                    i += 1;
+                    continue;
+                }
+                tokens.push(WhenToken::Word(chars[start..i].iter().collect()));
+            }
+        }
+    }
+    tokens
+}
+
+struct WhenParser<'a> {
+    tokens: &'a [WhenToken],
+    pos: usize,
+    ctx: &'a KeyContext,
+}
+
+impl<'a> WhenParser<'a> {
+    fn peek(&self) -> Option<&WhenToken> {
+        self.tokens.get(self.pos)
+    }
+
+    fn next(&mut self) -> Option<&WhenToken> {
+        let token = self.tokens.get(self.pos);
+        if token.is_some() {
+            self.pos += 1;
+        }
+        token
+    }
+
+    fn expr_or(&mut self) -> bool {
+        let mut left = self.expr_and();
+        while matches!(self.peek(), Some(WhenToken::Or)) {
+            self.pos += 1;
+            let right = self.expr_and();
+            left = left || right;
+        }
+        left
+    }
+
+    fn expr_and(&mut self) -> bool {
+        let mut left = self.expr_unary();
+        while matches!(self.peek(), Some(WhenToken::And)) {
+            self.pos += 1;
+            let right = self.expr_unary();
+            left = left && right;
+        }
+        left
+    }
+
+    fn expr_unary(&mut self) -> bool {
+        match self.peek() {
+            Some(WhenToken::Not) => {
+                self.pos += 1;
+                !self.expr_unary()
+            }
+            Some(WhenToken::LParen) => {
+                self.pos += 1;
+                let value = self.expr_or();
+                if matches!(self.peek(), Some(WhenToken::RParen)) {
+                    self.pos += 1;
+                }
+                value
+            }
+            _ => self.comparison(),
+        }
+    }
+
+    fn comparison(&mut self) -> bool {
+        let left = self.left_value();
+        let operator = match self.peek() {
+            Some(WhenToken::Eq) => Some(WhenToken::Eq),
+            Some(WhenToken::Neq) => Some(WhenToken::Neq),
+            Some(WhenToken::Match) => Some(WhenToken::Match),
+            Some(WhenToken::NotMatch) => Some(WhenToken::NotMatch),
+            _ => None,
+        };
+        if let Some(op) = operator {
+            self.pos += 1;
+            let right = self.right_value();
+            match op {
+                WhenToken::Eq => values_equal(&left, &right),
+                WhenToken::Neq => !values_equal(&left, &right),
+                WhenToken::Match => regex_matches(&left, &right),
+                WhenToken::NotMatch => !regex_matches(&left, &right),
+                _ => false,
+            }
+        } else {
+            left.truthy()
+        }
+    }
+
+    fn left_value(&mut self) -> WhenValue {
+        match self.next().cloned() {
+            Some(WhenToken::Word(word)) => match word.as_str() {
+                "true" => WhenValue::Bool(true),
+                "false" => WhenValue::Bool(false),
+                _ => self.ctx.lookup(&word),
+            },
+            Some(WhenToken::Str(value)) => WhenValue::Str(value),
+            _ => WhenValue::Bool(false),
+        }
+    }
+
+    fn right_value(&mut self) -> WhenValue {
+        match self.next().cloned() {
+            Some(WhenToken::Word(word)) => match word.as_str() {
+                "true" => WhenValue::Bool(true),
+                "false" => WhenValue::Bool(false),
+                _ => {
+                    if let Ok(num) = word.parse::<f64>() {
+                        WhenValue::Num(num)
+                    } else {
+                        WhenValue::Str(word)
+                    }
+                }
+            },
+            Some(WhenToken::Str(value)) => WhenValue::Str(value),
+            _ => WhenValue::Bool(false),
+        }
+    }
+}
+
+fn values_equal(a: &WhenValue, b: &WhenValue) -> bool {
+    match (a, b) {
+        (WhenValue::Bool(x), WhenValue::Bool(y)) => x == y,
+        (WhenValue::Num(x), WhenValue::Num(y)) => (x - y).abs() < f64::EPSILON,
+        (WhenValue::Str(x), WhenValue::Str(y)) => x == y,
+        _ => a.as_string() == b.as_string(),
+    }
+}
+
+fn regex_matches(value: &WhenValue, pattern: &WhenValue) -> bool {
+    let pattern = pattern.as_string();
+    regex::Regex::new(&pattern)
+        .map(|re| re.is_match(&value.as_string()))
+        .unwrap_or(false)
 }
 
 impl KeyContext {
-    pub fn eval(&self, when: &str) -> bool {
-        for clause in when.split("&&") {
-            let clause = clause.trim();
-            if clause.is_empty() {
-                continue;
-            }
-            let (negate, name) = match clause.strip_prefix('!') {
-                Some(rest) => (true, rest.trim()),
-                None => (false, clause),
-            };
-            let value = match name {
-                "editorTextFocus" => self.editor_text_focus,
-                "findInputFocus" => self.find_input_focus,
-                "searchInputFocus" => self.search_focus,
-                "explorerFocus" => self.explorer_focus,
-                "paletteFocus" => self.palette_focus,
-                "terminalFocus" => self.terminal_focus,
-                "panelFocus" => self.panel_focus,
-                "focus" if !negate => true,
-                _ => false,
-            };
-            if value == negate {
-                return false;
-            }
+    fn lookup(&self, key: &str) -> WhenValue {
+        if let Some(value) = self.extra.get(key) {
+            return WhenValue::from_json(value);
         }
-        true
+        let boolean = |value: bool| WhenValue::Bool(value);
+        match key {
+            "editorTextFocus" => boolean(self.editor_text_focus),
+            "editorFocus" => boolean(self.editor_focus),
+            "findInputFocus" => boolean(self.find_input_focus),
+            "findWidgetVisible" => boolean(self.find_widget_visible),
+            "searchInputFocus" | "searchFocus" => boolean(self.search_focus),
+            "explorerFocus" => boolean(self.explorer_focus),
+            "sideBarFocus" => boolean(self.sidebar_focus),
+            "paletteFocus" | "inQuickOpen" | "quickPickVisible" => boolean(self.palette_focus),
+            "terminalFocus" => boolean(self.terminal_focus),
+            "panelFocus" => boolean(self.panel_focus),
+            "inputFocus" => boolean(self.input_focus),
+            "textInputFocus" => boolean(self.text_input_focus),
+            "editorHasSelection" => boolean(self.has_selection),
+            "editorReadonly" => boolean(self.readonly),
+            "resourceLangId" | "editorLangId" => {
+                WhenValue::Str(self.resource_language.clone())
+            }
+            "resourceScheme" => WhenValue::Str(self.resource_scheme.clone()),
+            "resourceFilename" => WhenValue::Str(self.resource_filename.clone()),
+            "resourceExtname" => WhenValue::Str(self.resource_extname.clone()),
+            "resourceDirname" => WhenValue::Str(self.resource_dirname.clone()),
+            "resourcePath" => WhenValue::Str(self.resource_path.clone()),
+            "focus" => boolean(true),
+            _ => boolean(false),
+        }
+    }
+
+    pub fn eval(&self, when: &str) -> bool {
+        let tokens = tokenize_when(when);
+        if tokens.is_empty() {
+            return true;
+        }
+        WhenParser {
+            tokens: &tokens,
+            pos: 0,
+            ctx: self,
+        }
+        .expr_or()
     }
 }
 
@@ -224,6 +578,7 @@ fn default_bindings() -> Vec<Keybinding> {
             || cmd.id == "go.line_end"
             || cmd.id == "go.definition"
             || cmd.id == "go.symbol"
+            || cmd.id == "go.workspace_symbol"
         {
             Some("editorTextFocus".to_string())
         } else if cmd.id == "edit.find" {
@@ -266,6 +621,17 @@ pub fn parse_sequence(text: &str) -> Option<Vec<Chord>> {
     } else {
         Some(chords)
     }
+}
+
+/// One keybinding contributed by an extension manifest.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExtensionKeybinding {
+    pub key: String,
+    pub command: String,
+    pub when: Option<String>,
+    pub mac: Option<String>,
+    pub linux: Option<String>,
+    pub win: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -348,6 +714,61 @@ impl Keymap {
         warnings
     }
 
+    /// Register keybindings contributed by extension manifests. Call before
+    /// [`Self::load_user`] so the user's keybindings.json still wins.
+    pub fn load_extension_bindings(&mut self, bindings: &[ExtensionKeybinding]) -> Vec<String> {
+        let mut warnings = Vec::new();
+        for raw in bindings {
+            let command = raw.command.trim();
+            if command.is_empty() {
+                continue;
+            }
+            let platform_key = if cfg!(target_os = "macos") {
+                raw.mac.as_deref()
+            } else if cfg!(target_os = "windows") {
+                raw.win.as_deref()
+            } else {
+                raw.linux.as_deref()
+            };
+            let key = platform_key
+                .filter(|key| !key.trim().is_empty())
+                .unwrap_or(raw.key.as_str());
+            if key.trim().is_empty() {
+                continue;
+            }
+            let Some(keys) = parse_sequence(key) else {
+                warnings.push(format!(
+                    "extension keybinding for {}: cannot parse key {:?}",
+                    raw.command, key
+                ));
+                continue;
+            };
+            if let Some(removed) = command.strip_prefix('-') {
+                self.bindings.retain(|b| {
+                    !(b.keys == keys
+                        && b.command == removed
+                        && b.when.as_deref() == raw.when.as_deref())
+                });
+                continue;
+            }
+            self.bindings.retain(|b| {
+                !(b.keys == keys && b.when.as_deref() == raw.when.as_deref())
+            });
+            let label = keys
+                .iter()
+                .map(|c| c.display())
+                .collect::<Vec<_>>()
+                .join(" ");
+            self.labels.entry(command.to_string()).or_insert(label);
+            self.bindings.push(Keybinding {
+                keys,
+                command: command.to_string(),
+                when: raw.when.clone(),
+            });
+        }
+        warnings
+    }
+
     pub fn bindings(&self) -> &[Keybinding] {
         &self.bindings
     }
@@ -359,7 +780,8 @@ impl Keymap {
     /// Look up a chord sequence in the given context.
     pub fn lookup(&self, keys: &[Chord], ctx: &KeyContext) -> Lookup {
         let mut prefix = false;
-        for b in &self.bindings {
+        // Later bindings win: defaults < extension contributions < user.
+        for b in self.bindings.iter().rev() {
             if b.keys.len() < keys.len() || b.keys[..keys.len()] != *keys {
                 continue;
             }
@@ -494,6 +916,93 @@ mod tests {
             Lookup::Exact("edit.cut".into())
         );
         assert_eq!(km.lookup(&[x], &ctx_editor()), Lookup::Exact("edit.cut".into()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn when_evaluator_supports_rich_clauses() {
+        let mut ctx = KeyContext {
+            editor_text_focus: true,
+            resource_language: "python".into(),
+            resource_extname: ".py".into(),
+            resource_filename: "main.py".into(),
+            ..Default::default()
+        };
+        ctx.extra.insert("myFlag".into(), serde_json::json!(true));
+        ctx.extra.insert("myMode".into(), serde_json::json!("dark"));
+        assert!(ctx.eval("editorTextFocus && resourceLangId == python"));
+        assert!(!ctx.eval("editorTextFocus && resourceLangId == rust"));
+        assert!(ctx.eval("resourceExtname == .py || resourceLangId == rust"));
+        assert!(ctx.eval("!(resourceLangId == rust) && myFlag"));
+        assert!(ctx.eval("myMode == dark"));
+        assert!(ctx.eval("myMode != light"));
+        assert!(ctx.eval("resourceFilename =~ /\\.py$/"));
+        assert!(ctx.eval("resourceFilename =~ /\\.PY$/i"));
+        assert!(!ctx.eval("resourceFilename =~ /\\.rs$/"));
+        assert!(ctx.eval("resourceFilename !~ /\\.rs$/"));
+        assert!(ctx.eval("editorHasSelection == false"));
+        assert!(!ctx.eval("!editorTextFocus || missing"));
+        assert!(!ctx.eval("myFlag && (resourceExtname == .rs || myMode == light)"));
+    }
+
+    #[test]
+    fn extension_keybindings_load_between_defaults_and_user() {
+        let mut km = Keymap::with_defaults();
+        let bindings = [ExtensionKeybinding {
+            key: "ctrl+alt+k".into(),
+            command: "ext.run".into(),
+            when: Some("myFlag".into()),
+            mac: Some("cmd+alt+k".into()),
+            linux: Some("ctrl+alt+l".into()),
+            win: Some("ctrl+alt+w".into()),
+        }];
+        let warnings = km.load_extension_bindings(&bindings);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let platform_key = if cfg!(target_os = "macos") {
+            "cmd+alt+k"
+        } else if cfg!(target_os = "windows") {
+            "ctrl+alt+w"
+        } else {
+            "ctrl+alt+l"
+        };
+        let chord = Chord::parse(platform_key).unwrap();
+        let mut ctx = KeyContext::default();
+        // Without the required context the binding is inactive.
+        assert_eq!(km.lookup(&[chord.clone()], &ctx), Lookup::None);
+        ctx.extra.insert("myFlag".into(), serde_json::json!(true));
+        assert_eq!(
+            km.lookup(&[chord.clone()], &ctx),
+            Lookup::Exact("ext.run".into())
+        );
+        // Extension bindings win over defaults for the same key in matching contexts.
+        let mut km2 = Keymap::with_defaults();
+        km2.load_extension_bindings(&[ExtensionKeybinding {
+            key: "ctrl+shift+p".into(),
+            command: "ext.palette".into(),
+            when: Some("myFlag".into()),
+            ..Default::default()
+        }]);
+        let p = Chord::parse("ctrl+shift+p").unwrap();
+        assert_eq!(
+            km2.lookup(&[p.clone()], &ctx),
+            Lookup::Exact("ext.palette".into())
+        );
+        assert_eq!(
+            km2.lookup(&[p], &KeyContext::default()),
+            Lookup::Exact("view.command_palette".into())
+        );
+        // User keybindings still override extension contributions.
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("bucode-keys-ext-{}-{}", std::process::id(), n));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("keybindings.json");
+        std::fs::write(
+            &path,
+            format!(r#"[{{ "key": "{platform_key}", "command": "user.cmd" }}]"#),
+        )
+        .unwrap();
+        assert!(km.load_user(&path).is_empty());
+        assert_eq!(km.lookup(&[chord], &ctx), Lookup::Exact("user.cmd".into()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
