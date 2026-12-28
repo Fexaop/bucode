@@ -23,13 +23,18 @@ use crate::model::syntax::{Language, TokenKind};
 use crate::model::viewmap::WrapLayout;
 use crate::services::lsp::{
     CompletionItem, Diagnostic, LspCallback, LspClient, LspEvent, LspLocation, LspPosition,
-    LspRange, LspRequestTag, ServerSpec, SignatureHelpData, TextEdit, WorkspaceEdit,
-    command_available, parse_code_actions, parse_color_informations, parse_color_presentations,
+    LspRange, LspRequestTag, ResourceOperationKind, ServerSpec, SignatureHelpData, TextEdit,
+    WorkspaceEdit, command_available, parse_code_actions, parse_color_informations, parse_color_presentations,
     parse_completion_list, parse_document_highlights, parse_document_links, parse_folding_ranges,
     parse_hover, parse_locations, parse_selection_ranges, parse_signature_help, parse_symbols,
     parse_text_edits, parse_workspace_edit, uri_from_path,
 };
 
+use super::extensions::{
+    CreateOutcome, FileOpEffect, ResolvedFileOp, VirtualFs, canonical_path_key,
+    commit_file_operation, emit_extension_fs_event, rebase_path_through_effects,
+    resolve_workspace_edit_path, rollback_file_operation,
+};
 use super::{
     CodeLensSpan, CompletionState, ExtLanguagePending, HoverState, InlayHintSpan, LINE_H,
     SelectionChainState, SelectionDirection, SelectionPendingState, SemanticTokenSpan,
@@ -580,7 +585,7 @@ impl Workbench {
                         if !spawn_generation_matches(key, lang, generation) {
                             return;
                         }
-                        wb.on_lsp_event(lang, event);
+                        wb.on_lsp_event(lang, event, cx);
                         cx.notify();
                     });
                 });
@@ -615,7 +620,12 @@ impl Workbench {
         }
     }
 
-    pub(super) fn on_lsp_event(&mut self, lang: Language, event: LspEvent) {
+    pub(super) fn on_lsp_event(
+        &mut self,
+        lang: Language,
+        event: LspEvent,
+        cx: &mut Context<Self>,
+    ) {
         match event {
             LspEvent::Started { client } => {
                 if !self.lsp_spawning.remove(&lang) {
@@ -668,7 +678,7 @@ impl Workbench {
                 self.status_message = Some(format!("Language server ready: {}", lang.name()));
                 self.push_output(format!("LSP [{}] initialized", lang.name()));
             }
-            LspEvent::Response { tag, result } => self.on_lsp_response(tag, result),
+            LspEvent::Response { tag, result } => self.on_lsp_response(tag, result, cx),
             LspEvent::Diagnostics { path, diagnostics } => {
                 if diagnostics.is_empty() {
                     self.diagnostics.remove(&path);
@@ -1040,6 +1050,7 @@ impl Workbench {
         self.lsp_spawning.clear();
         self.lsp_failed.clear();
         self.lsp_open_docs.clear();
+        self.lsp_workspace_edit_generation = self.lsp_workspace_edit_generation.wrapping_add(1);
         self.diagnostics.clear();
         self.diagnostic_counts_cache.set(None);
         self.completion = None;
@@ -2694,33 +2705,31 @@ impl Workbench {
         let Some(action) = self.code_actions.get(idx).cloned() else {
             return;
         };
+        let command = action.command.clone();
         let mut edit_status = None;
+        let mut edit_scheduled = false;
         if let Some(edit) = &action.edit {
-            let stats = self.apply_workspace_edit(edit);
-            edit_status = Some(Self::format_workspace_edit_status(
-                &format!("Applied code action: {}", action.title),
-                &stats,
-            ));
+            let prefix = format!("Applied code action: {}", action.title);
+            let followup = command
+                .clone()
+                .map(|(command, arguments)| WorkspaceEditFollowup { command, arguments });
+            match self.apply_workspace_edit_async(edit.clone(), prefix.clone(), followup, cx) {
+                Ok(()) => edit_scheduled = true,
+                Err(error) => edit_status = Some(format!("{prefix} failed: {error}")),
+            }
         }
         let mut command_sent = false;
         let mut command_name = None;
-        if let Some((command, arguments)) = action.command.clone() {
-            command_name = Some(command.clone());
-            let is_extension_command = self
-                .ext_commands
-                .iter()
-                .any(|contrib| contrib.command == command);
-            let language = self.active_doc().map(|open| open.doc.language);
-            let has_lsp_client = language.is_some_and(|lang| self.lsp_clients.contains_key(&lang));
-            if is_extension_command || (!has_lsp_client && self.exthost_ready) {
-                self.run_extension_command_with_args(&command, arguments, cx);
-                command_sent = true;
-            } else {
-                command_sent = self.send_lsp_command(command, arguments);
+        if !edit_scheduled {
+            if let Some((command, arguments)) = command {
+                command_name = Some(command.clone());
+                command_sent = self.dispatch_code_action_command(command, arguments, cx);
             }
         }
         if let Some(status) = edit_status {
             self.status_message = Some(status);
+        } else if edit_scheduled {
+            self.status_message = Some(format!("Applying code action: {}", action.title));
         } else if let Some(command) = command_name {
             if command_sent {
                 self.status_message = Some(format!("Running command: {command}"));
@@ -2729,6 +2738,26 @@ impl Workbench {
             self.status_message = Some("Code action has no edit or command".into());
         }
         cx.notify();
+    }
+
+    fn dispatch_code_action_command(
+        &mut self,
+        command: String,
+        arguments: Vec<serde_json::Value>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let is_extension_command = self
+            .ext_commands
+            .iter()
+            .any(|contrib| contrib.command == command);
+        let language = self.active_doc().map(|open| open.doc.language);
+        let has_lsp_client = language.is_some_and(|lang| self.lsp_clients.contains_key(&lang));
+        if is_extension_command || (!has_lsp_client && self.exthost_ready) {
+            self.run_extension_command_with_args(&command, arguments, cx);
+            true
+        } else {
+            self.send_lsp_command(command, arguments)
+        }
     }
 
     fn format_workspace_edit_status(prefix: &str, stats: &WorkspaceEditStats) -> String {
@@ -2744,48 +2773,172 @@ impl Workbench {
         }
     }
 
-    /// Apply a parsed WorkspaceEdit to open buffers and unopened files on disk.
-    fn apply_workspace_edit(&mut self, edit: &WorkspaceEdit) -> WorkspaceEditStats {
-        let mut stats = WorkspaceEditStats::default();
-        let mut open_changed = false;
-        for (path, edits) in &edit.files {
-            if edits.is_empty() {
-                continue;
-            }
-            let key = Self::diag_key(path);
-            if let Some(idx) = self
-                .docs
-                .iter()
-                .position(|o| o.doc.path.as_ref().is_some_and(|p| Self::diag_key(p) == key))
-            {
-                apply_edits_to_doc(&mut self.docs[idx].doc, edits);
-                self.docs[idx].max_line_cols =
-                    super::compute_max_line_cols(&self.docs[idx].doc);
-                stats.files += 1;
-                stats.edits += edits.len();
-                open_changed = true;
-                continue;
-            }
-            match std::fs::read_to_string(path) {
-                Ok(text) => {
-                    let mut doc = TextDocument::from_text(Some(path.clone()), &text);
-                    apply_edits_to_doc(&mut doc, edits);
-                    match std::fs::write(path, doc.text()) {
-                        Ok(()) => {
-                            stats.files += 1;
-                            stats.edits += edits.len();
+    /// Validate and apply a parsed WorkspaceEdit. Disk reads/writes and file
+    /// operations run on a worker thread; open documents are updated on the UI
+    /// thread when the worker reports back.
+    fn apply_workspace_edit_async(
+        &mut self,
+        edit: WorkspaceEdit,
+        prefix: String,
+        followup: Option<WorkspaceEditFollowup>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let root_raw = self
+            .workspace
+            .root
+            .clone()
+            .ok_or_else(|| "workspace edit requires an open folder".to_string())?;
+        validate_workspace_edit_versions(&edit, |path| {
+            self.docs.iter().find_map(|open| {
+                open.doc
+                    .path
+                    .as_deref()
+                    .filter(|p| Self::same_path(p, path))
+                    .map(|_| open.doc.version)
+            })
+        })?;
+        let snapshots: Vec<OpenWorkspaceDocSnapshot> = self
+            .docs
+            .iter()
+            .filter_map(|open| {
+                let path = open.doc.path.clone()?;
+                Some(OpenWorkspaceDocSnapshot {
+                    path,
+                    version: open.doc.version,
+                    text: open.doc.text(),
+                })
+            })
+            .collect();
+        let generation = self.lsp_workspace_edit_generation;
+        let sender = cx.ui_sender();
+        let weak = cx.weak_entity();
+        thread::Builder::new()
+            .name("bucode-lsp-edit".into())
+            .spawn(move || {
+                let result = run_lsp_workspace_edit_worker(edit, root_raw.clone(), snapshots);
+                sender.send(move |app| {
+                    weak.update(app, move |wb, cx| {
+                        wb.finish_lsp_workspace_edit(
+                            prefix,
+                            root_raw,
+                            generation,
+                            followup,
+                            result,
+                            cx,
+                        );
+                    });
+                });
+            })
+            .map_err(|e| format!("cannot start workspace edit worker: {e}"))?;
+        Ok(())
+    }
+
+    fn finish_lsp_workspace_edit(
+        &mut self,
+        prefix: String,
+        root_raw: PathBuf,
+        generation: u64,
+        followup: Option<WorkspaceEditFollowup>,
+        result: Result<LspWorkspaceEditOutcome, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.lsp_workspace_edit_generation != generation
+            || self.workspace.root.as_deref() != Some(root_raw.as_path())
+        {
+            return;
+        }
+        let mut edit_status = None;
+        let mut stats_out = None;
+        match result {
+            Ok(outcome) => {
+                let mut stats = outcome.stats;
+                let mut open_changed = false;
+                for effect in &outcome.effects {
+                    match effect {
+                        FileOpEffect::Create { path, outcome } => match outcome {
+                            CreateOutcome::Created => {
+                                emit_extension_fs_event(&self.exthost, "create", path);
+                            }
+                            CreateOutcome::Overwritten => {
+                                emit_extension_fs_event(&self.exthost, "change", path);
+                            }
+                            CreateOutcome::Skipped => {}
+                        },
+                        FileOpEffect::Delete { path, existed } => {
+                            if *existed {
+                                emit_extension_fs_event(&self.exthost, "delete", path);
+                                self.close_open_docs_under_path(path);
+                            }
                         }
-                        Err(e) => stats.errors.push(format!("{}: {e}", path.display())),
+                        FileOpEffect::Rename {
+                            old_path,
+                            new_path,
+                            replaced,
+                        } => {
+                            if *replaced {
+                                emit_extension_fs_event(&self.exthost, "delete", new_path);
+                                self.close_open_docs_under_path(new_path);
+                            }
+                            emit_extension_fs_event(&self.exthost, "delete", old_path);
+                            self.rename_open_docs_under_path(old_path, new_path);
+                            emit_extension_fs_event(&self.exthost, "create", new_path);
+                        }
                     }
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => stats.errors.push(format!("{}: {e}", path.display())),
+                for path in &outcome.disk_changes {
+                    emit_extension_fs_event(&self.exthost, "change", path);
+                }
+                for plan in outcome.open_edits {
+                    let Some(idx) = self.docs.iter().position(|open| {
+                        open.doc
+                            .path
+                            .as_ref()
+                            .is_some_and(|p| canonical_path_key(p) == plan.path)
+                    }) else {
+                        stats.errors.push(format!(
+                            "document closed during workspace edit: {}",
+                            plan.path.display()
+                        ));
+                        continue;
+                    };
+                    if self.docs[idx].doc.version != plan.version {
+                        stats.errors.push(format!(
+                            "document changed during workspace edit: {}",
+                            plan.path.display()
+                        ));
+                        continue;
+                    }
+                    let edit_count = plan.edits.len();
+                    for (start, end, replacement) in plan.edits {
+                        self.docs[idx].doc.apply_edit(start, end, &replacement);
+                    }
+                    self.docs[idx].max_line_cols =
+                        super::compute_max_line_cols(&self.docs[idx].doc);
+                    stats.files += 1;
+                    stats.edits += edit_count;
+                    open_changed = true;
+                }
+                if open_changed {
+                    self.ensure_cursor_visible();
+                }
+                self.lsp_sync_changes();
+                self.sync_exthost_documents();
+                stats_out = Some(stats);
+            }
+            Err(error) => {
+                edit_status = Some(format!("{prefix} failed: {error}"));
             }
         }
-        if open_changed {
-            self.ensure_cursor_visible();
+        if let Some(followup) = followup {
+            let _ = self.dispatch_code_action_command(followup.command, followup.arguments, cx);
         }
-        stats
+        if let Some(stats) = stats_out {
+            edit_status = Some(Self::format_workspace_edit_status(&prefix, &stats));
+        }
+        if let Some(status) = edit_status {
+            self.status_message = Some(status);
+        }
+        cx.notify();
     }
 
     fn apply_completion_response(
@@ -3229,7 +3382,12 @@ impl Workbench {
         }
     }
 
-    pub(super) fn on_lsp_response(&mut self, tag: LspRequestTag, result: Result<serde_json::Value, String>) {
+    pub(super) fn on_lsp_response(
+        &mut self,
+        tag: LspRequestTag,
+        result: Result<serde_json::Value, String>,
+        cx: &mut Context<Self>,
+    ) {
         match tag {
             LspRequestTag::Completion {
                 path,
@@ -3377,11 +3535,14 @@ impl Workbench {
                     self.status_message = Some("No rename available".into());
                     return;
                 }
-                let stats = self.apply_workspace_edit(&edit);
-                self.status_message = Some(Self::format_workspace_edit_status(
-                    &format!("Renamed symbol to {new_name}"),
-                    &stats,
-                ));
+                if let Err(error) = self.apply_workspace_edit_async(
+                    edit,
+                    format!("Renamed symbol to {new_name}"),
+                    None,
+                    cx,
+                ) {
+                    self.status_message = Some(format!("Renamed symbol to {new_name} failed: {error}"));
+                }
             }
             LspRequestTag::References {
                 path, version, ..
@@ -4556,10 +4717,12 @@ pub(super) fn parse_semantic_tokens(
     spans
 }
 
-/// Apply LSP TextEdits to a document: convert UTF-16 ranges against the
-/// original text first, then apply bottom-up so earlier edits do not shift
-/// later ranges.
-fn apply_edits_to_doc(doc: &mut TextDocument, edits: &[TextEdit]) {
+/// Convert LSP TextEdits against the original document and return them sorted
+/// bottom-up so applying them in order does not shift later ranges.
+fn convert_lsp_workspace_text_edits(
+    doc: &TextDocument,
+    edits: &[TextEdit],
+) -> Vec<(Position, Position, String)> {
     let line_count = doc.line_count();
     let mut converted: Vec<(Position, Position, String)> = Vec::with_capacity(edits.len());
     for edit in edits {
@@ -4576,14 +4739,338 @@ fn apply_edits_to_doc(doc: &mut TextDocument, edits: &[TextEdit]) {
         ));
     }
     converted.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-    for (start, end, text) in converted {
+    converted
+}
+
+/// Apply LSP TextEdits to a document: convert UTF-16 ranges against the
+/// original text first, then apply bottom-up so earlier edits do not shift
+/// later ranges.
+fn apply_edits_to_doc(doc: &mut TextDocument, edits: &[TextEdit]) {
+    for (start, end, text) in convert_lsp_workspace_text_edits(doc, edits) {
         doc.apply_edit(start, end, &text);
     }
+}
+
+#[derive(Clone, Debug)]
+struct OpenWorkspaceDocSnapshot {
+    path: PathBuf,
+    version: u64,
+    text: String,
+}
+
+struct PlannedLspOpenEdits {
+    path: PathBuf,
+    version: u64,
+    edits: Vec<(Position, Position, String)>,
+}
+
+struct PlannedLspDiskWrite {
+    path: PathBuf,
+    content: String,
+    edits: usize,
+}
+
+struct LspWorkspaceEditOutcome {
+    effects: Vec<FileOpEffect>,
+    open_edits: Vec<PlannedLspOpenEdits>,
+    disk_changes: Vec<PathBuf>,
+    stats: WorkspaceEditStats,
+}
+
+#[derive(Clone, Debug)]
+struct WorkspaceEditFollowup {
+    command: String,
+    arguments: Vec<serde_json::Value>,
+}
+
+/// Reject a WorkspaceEdit whose versioned document changes target a document
+/// that is not open or has moved on since the server computed the edit.
+fn validate_workspace_edit_versions(
+    edit: &WorkspaceEdit,
+    mut find_version: impl FnMut(&Path) -> Option<u64>,
+) -> Result<(), String> {
+    for (path, expected) in &edit.versions {
+        match find_version(path) {
+            Some(actual) if actual == *expected => {}
+            Some(actual) => {
+                return Err(format!(
+                    "stale edit for {}: expected version {expected}, document is at {actual}",
+                    path.display()
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "edit targets a document that is not open: {}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Worker-thread half of applying an LSP WorkspaceEdit: validates that every
+/// path stays inside the workspace, preflights resource operations and text
+/// edits against an in-memory overlay, commits file operations, and writes
+/// unopened files. Returns the UI-thread plan for open documents and fs events.
+fn run_lsp_workspace_edit_worker(
+    edit: WorkspaceEdit,
+    root_raw: PathBuf,
+    open_docs: Vec<OpenWorkspaceDocSnapshot>,
+) -> Result<LspWorkspaceEditOutcome, String> {
+    let root = root_raw
+        .canonicalize()
+        .map_err(|e| format!("cannot resolve workspace root {}: {e}", root_raw.display()))?;
+
+    let mut resolved_ops: Vec<ResolvedFileOp> = Vec::with_capacity(edit.resource_operations.len());
+    for op in &edit.resource_operations {
+        match op.kind {
+            ResourceOperationKind::Create => {
+                let path = resolve_workspace_edit_path(&op.path, &root)?;
+                resolved_ops.push(ResolvedFileOp::Create {
+                    path,
+                    overwrite: op.overwrite,
+                    ignore_if_exists: op.ignore_if_exists,
+                });
+            }
+            ResourceOperationKind::Delete => {
+                let path = resolve_workspace_edit_path(&op.path, &root)?;
+                resolved_ops.push(ResolvedFileOp::Delete {
+                    path,
+                    recursive: op.recursive,
+                    ignore_if_not_exists: op.ignore_if_not_exists,
+                });
+            }
+            ResourceOperationKind::Rename => {
+                let destination = op
+                    .new_path
+                    .as_deref()
+                    .ok_or_else(|| "rename operation is missing a destination".to_string())?;
+                let old_path = resolve_workspace_edit_path(&op.path, &root)?;
+                let new_path = resolve_workspace_edit_path(destination, &root)?;
+                resolved_ops.push(ResolvedFileOp::Rename {
+                    old_path,
+                    new_path,
+                    overwrite: op.overwrite,
+                    ignore_if_exists: op.ignore_if_exists,
+                });
+            }
+        }
+    }
+
+    let mut vfs = VirtualFs::new(root.clone());
+    let mut effects: Vec<FileOpEffect> = Vec::new();
+    for op in &resolved_ops {
+        match op {
+            ResolvedFileOp::Create {
+                path,
+                overwrite,
+                ignore_if_exists,
+            } => {
+                let outcome = vfs.create_file(path, *overwrite, *ignore_if_exists)?;
+                effects.push(FileOpEffect::Create {
+                    path: path.clone(),
+                    outcome,
+                });
+            }
+            ResolvedFileOp::Delete {
+                path,
+                recursive,
+                ignore_if_not_exists,
+            } => {
+                let existed = vfs.delete_path(path, *recursive, *ignore_if_not_exists)?;
+                effects.push(FileOpEffect::Delete {
+                    path: path.clone(),
+                    existed,
+                });
+            }
+            ResolvedFileOp::Rename {
+                old_path,
+                new_path,
+                overwrite,
+                ignore_if_exists,
+            } => {
+                let (renamed, replaced) =
+                    vfs.rename_path(old_path, new_path, *overwrite, *ignore_if_exists)?;
+                if renamed {
+                    effects.push(FileOpEffect::Rename {
+                        old_path: old_path.clone(),
+                        new_path: new_path.clone(),
+                        replaced,
+                    });
+                }
+            }
+        }
+    }
+
+    // Simulate how open documents' paths change after the file ops.
+    let mut open_slots: Vec<Option<(PathBuf, usize)>> = open_docs
+        .iter()
+        .enumerate()
+        .map(|(idx, snapshot)| Some((canonical_path_key(&snapshot.path), idx)))
+        .collect();
+    for effect in &effects {
+        match effect {
+            FileOpEffect::Delete {
+                path,
+                existed: true,
+            } => {
+                for slot in open_slots.iter_mut() {
+                    if slot
+                        .as_ref()
+                        .is_some_and(|(p, _)| p == path || p.starts_with(path))
+                    {
+                        *slot = None;
+                    }
+                }
+            }
+            FileOpEffect::Rename {
+                old_path,
+                new_path,
+                replaced,
+            } => {
+                if *replaced {
+                    for slot in open_slots.iter_mut() {
+                        if let Some((p, _)) = slot.as_mut() {
+                            if *p != *old_path && (*p == *new_path || p.starts_with(new_path)) {
+                                *slot = None;
+                            }
+                        }
+                    }
+                }
+                for slot in open_slots.iter_mut() {
+                    let Some((p, _)) = slot.as_mut() else {
+                        continue;
+                    };
+                    let mapped = if *p == *old_path {
+                        Some(new_path.clone())
+                    } else {
+                        p.strip_prefix(old_path)
+                            .ok()
+                            .map(|rel| new_path.join(rel))
+                    };
+                    if let Some(mapped) = mapped {
+                        *p = mapped;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut groups: Vec<(PathBuf, Vec<TextEdit>)> = Vec::new();
+    for (raw_path, edits) in &edit.files {
+        if edits.is_empty() {
+            continue;
+        }
+        let path = resolve_workspace_edit_path(raw_path, &root)?;
+        let path = rebase_path_through_effects(&path, &effects).ok_or_else(|| {
+            format!(
+                "workspace edit targets a path removed by file operations: {}",
+                path.display()
+            )
+        })?;
+        if let Some((_, list)) = groups.iter_mut().find(|(existing, _)| existing == &path) {
+            list.extend(edits.iter().cloned());
+        } else {
+            groups.push((path, edits.clone()));
+        }
+    }
+
+    let mut planned_open: Vec<PlannedLspOpenEdits> = Vec::new();
+    let mut planned_disk: Vec<PlannedLspDiskWrite> = Vec::new();
+    for (path, list) in groups {
+        let open_slot = open_slots
+            .iter()
+            .position(|slot| slot.as_ref().is_some_and(|(p, _)| p == &path));
+        if let Some(open_slot) = open_slot {
+            let snapshot_idx = open_slots[open_slot]
+                .as_ref()
+                .map(|(_, idx)| *idx)
+                .expect("matched open slot");
+            let snapshot = &open_docs[snapshot_idx];
+            let doc = TextDocument::from_text(None, &snapshot.text);
+            let converted = convert_lsp_workspace_text_edits(&doc, &list);
+            planned_open.push(PlannedLspOpenEdits {
+                path,
+                version: snapshot.version,
+                edits: converted,
+            });
+            continue;
+        }
+        let bytes = vfs.read_file(&path)?;
+        let text = String::from_utf8(bytes)
+            .map_err(|_| format!("file is not valid UTF-8: {}", path.display()))?;
+        let mut doc = TextDocument::from_text(None, &text);
+        let converted = convert_lsp_workspace_text_edits(&doc, &list);
+        for (start, end, replacement) in &converted {
+            doc.apply_edit(*start, *end, replacement);
+        }
+        let content = doc.text();
+        vfs.write_file(&path, content.as_bytes().to_vec());
+        planned_disk.push(PlannedLspDiskWrite {
+            path,
+            content,
+            edits: list.len(),
+        });
+    }
+
+    // All validation succeeded: commit filesystem operations with rollback on
+    // partial failure.
+    let mut committed: Vec<&ResolvedFileOp> = Vec::new();
+    for op in &resolved_ops {
+        match commit_file_operation(op) {
+            Ok(()) => committed.push(op),
+            Err(error) => {
+                let mut message = error;
+                for previous in committed.iter().rev() {
+                    if let Err(rollback_error) = rollback_file_operation(previous) {
+                        message.push_str(&format!(
+                            "; workspace edit rollback failure: {rollback_error}"
+                        ));
+                    }
+                }
+                return Err(message);
+            }
+        }
+    }
+
+    let mut stats = WorkspaceEditStats::default();
+    let mut disk_changes = Vec::new();
+    for write in planned_disk {
+        let write_result = (|| -> Result<(), String> {
+            if let Some(parent) = write.path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+            }
+            std::fs::write(&write.path, write.content.as_bytes())
+                .map_err(|e| format!("failed to write {}: {e}", write.path.display()))
+        })();
+        match write_result {
+            Ok(()) => {
+                stats.files += 1;
+                stats.edits += write.edits;
+                disk_changes.push(write.path);
+            }
+            Err(error) => {
+                stats.errors.push(error);
+                break;
+            }
+        }
+    }
+
+    Ok(LspWorkspaceEditOutcome {
+        effects,
+        open_edits: planned_open,
+        disk_changes,
+        stats,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::lsp::ResourceOperation;
 
     #[test]
     fn parses_code_lenses_and_commands() {
@@ -5004,5 +5491,172 @@ mod tests {
         assert!(spawn_generation_matches(key, Language::Python, third));
         clear_lsp_thread_state(key);
         assert!(!spawn_generation_matches(key, Language::Python, third));
+    }
+
+    fn lsp_test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "bucode-lsp-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn workspace_edit_versions_reject_mismatch_and_unopened_documents() {
+        let path = PathBuf::from("/ws/a.py");
+        let mut edit = WorkspaceEdit::default();
+        edit.versions.insert(path.clone(), 4);
+        assert!(validate_workspace_edit_versions(&edit, |_| Some(4)).is_ok());
+
+        let err = validate_workspace_edit_versions(&edit, |_| Some(5)).unwrap_err();
+        assert!(err.contains("stale edit"), "unexpected error: {err}");
+        let err = validate_workspace_edit_versions(&edit, |_| None).unwrap_err();
+        assert!(err.contains("not open"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn workspace_edit_worker_rejects_paths_outside_workspace() {
+        let root = lsp_test_dir("escape-root");
+        let outside = lsp_test_dir("escape-outside");
+        let canonical_root = root.canonicalize().unwrap();
+        let mut edit = WorkspaceEdit::default();
+        edit.files.push((
+            canonical_root.join("../escape.py"),
+            vec![TextEdit {
+                range: LspRange {
+                    start: LspPosition { line: 0, character: 0 },
+                    end: LspPosition { line: 0, character: 0 },
+                },
+                new_text: "x".into(),
+            }],
+        ));
+        let err = run_lsp_workspace_edit_worker(edit, root.clone(), Vec::new())
+            .err()
+            .expect("outside path must be rejected");
+        assert!(err.contains("escapes workspace"), "unexpected error: {err}");
+
+        #[cfg(unix)]
+        {
+            let link = root.join("link");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            let mut edit = WorkspaceEdit::default();
+            edit.resource_operations.push(ResourceOperation {
+                kind: ResourceOperationKind::Create,
+                path: link.join("created.py"),
+                new_path: None,
+                overwrite: false,
+                ignore_if_exists: false,
+                ignore_if_not_exists: false,
+                recursive: false,
+            });
+            let err = run_lsp_workspace_edit_worker(edit, root.clone(), Vec::new())
+                .err()
+                .expect("symlink escape must be rejected");
+            assert!(err.contains("escapes workspace"), "unexpected error: {err}");
+            assert!(!outside.join("created.py").exists());
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn workspace_edit_worker_renames_and_rebases_open_and_disk_edits() {
+        let root = lsp_test_dir("rename-rebase");
+        let old = root.join("old.py");
+        let new = root.join("new.py");
+        let disk = root.join("disk.py");
+        std::fs::write(&old, "value = fmt_me\n").unwrap();
+        std::fs::write(&disk, "value = fmt_me\n").unwrap();
+        let canonical_old = old.canonicalize().unwrap();
+        let canonical_new = root.canonicalize().unwrap().join("new.py");
+        let canonical_disk = disk.canonicalize().unwrap();
+        let range = LspRange {
+            start: LspPosition { line: 0, character: 8 },
+            end: LspPosition { line: 0, character: 14 },
+        };
+        let mut edit = WorkspaceEdit::default();
+        edit.resource_operations.push(ResourceOperation {
+            kind: ResourceOperationKind::Rename,
+            path: canonical_old.clone(),
+            new_path: Some(canonical_new.clone()),
+            overwrite: true,
+            ignore_if_exists: false,
+            ignore_if_not_exists: false,
+            recursive: false,
+        });
+        edit.files.push((
+            canonical_old.clone(),
+            vec![TextEdit {
+                range: range.clone(),
+                new_text: "other".into(),
+            }],
+        ));
+        edit.files.push((
+            canonical_disk.clone(),
+            vec![TextEdit {
+                range,
+                new_text: "other".into(),
+            }],
+        ));
+        let open_docs = vec![OpenWorkspaceDocSnapshot {
+            path: old.clone(),
+            version: 7,
+            text: "value = fmt_me\n".into(),
+        }];
+
+        let outcome = run_lsp_workspace_edit_worker(edit, root.clone(), open_docs).unwrap();
+        assert_eq!(outcome.stats.files, 1);
+        assert_eq!(outcome.stats.edits, 1);
+        assert!(outcome.stats.errors.is_empty());
+        assert_eq!(outcome.effects.len(), 1);
+        assert!(matches!(
+            &outcome.effects[0],
+            FileOpEffect::Rename { old_path, new_path, replaced: false }
+                if old_path == &canonical_old && new_path == &canonical_new
+        ));
+        assert!(!old.exists());
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), "value = fmt_me\n");
+        assert_eq!(std::fs::read_to_string(&disk).unwrap(), "value = other\n");
+        assert_eq!(outcome.open_edits.len(), 1);
+        let plan = &outcome.open_edits[0];
+        assert_eq!(plan.path, canonical_new);
+        assert_eq!(plan.version, 7);
+        assert_eq!(plan.edits.len(), 1);
+        assert_eq!(plan.edits[0].0, Position::new(0, 8));
+        assert_eq!(plan.edits[0].1, Position::new(0, 14));
+        assert_eq!(plan.edits[0].2, "other");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn workspace_edit_worker_skips_ignored_existing_rename_destination() {
+        let root = lsp_test_dir("rename-ignore");
+        let old = root.join("old.py");
+        let new = root.join("new.py");
+        std::fs::write(&old, "old").unwrap();
+        std::fs::write(&new, "new").unwrap();
+        let mut edit = WorkspaceEdit::default();
+        edit.resource_operations.push(ResourceOperation {
+            kind: ResourceOperationKind::Rename,
+            path: old.canonicalize().unwrap(),
+            new_path: Some(root.canonicalize().unwrap().join("new.py")),
+            overwrite: false,
+            ignore_if_exists: true,
+            ignore_if_not_exists: false,
+            recursive: false,
+        });
+        let outcome = run_lsp_workspace_edit_worker(edit, root.clone(), Vec::new()).unwrap();
+        assert!(outcome.effects.is_empty());
+        assert_eq!(outcome.stats.files, 0);
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "old");
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), "new");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

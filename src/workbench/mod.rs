@@ -1815,6 +1815,8 @@ pub struct Workbench {
     /// Documents for which didOpen was sent to the language server, keyed by
     /// language and canonicalized path, storing the last synced version.
     lsp_open_docs: HashMap<(Language, PathBuf), u64>,
+    /// Invalidates in-flight workspace-edit workers when LSP state is torn down.
+    lsp_workspace_edit_generation: u64,
     pub diagnostics: HashMap<PathBuf, Vec<Diagnostic>>,
     pub completion: Option<CompletionState>,
     pub inline_completion: Option<InlineCompletionState>,
@@ -2064,6 +2066,7 @@ impl Workbench {
             lsp_spawning: HashSet::new(),
             lsp_failed: HashSet::new(),
             lsp_open_docs: HashMap::new(),
+            lsp_workspace_edit_generation: 0,
             diagnostics: HashMap::new(),
             diagnostic_counts_cache: std::cell::Cell::new(None),
             completion: None,

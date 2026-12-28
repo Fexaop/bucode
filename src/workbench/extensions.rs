@@ -477,7 +477,7 @@ enum VirtualEntry {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CreateOutcome {
+pub(super) enum CreateOutcome {
     Created,
     Overwritten,
     Skipped,
@@ -486,13 +486,13 @@ enum CreateOutcome {
 /// In-memory overlay used to preflight a workspace edit's file operations and
 /// text edits before touching disk or open documents. Disk contents are read
 /// lazily and only paths touched by the edit are materialized.
-struct VirtualFs {
+pub(super) struct VirtualFs {
     root: PathBuf,
     entries: HashMap<PathBuf, VirtualEntry>,
 }
 
 impl VirtualFs {
-    fn new(root: PathBuf) -> Self {
+    pub(super) fn new(root: PathBuf) -> Self {
         let mut entries = HashMap::new();
         entries.insert(root.clone(), VirtualEntry::Dir);
         Self { root, entries }
@@ -543,7 +543,7 @@ impl VirtualFs {
         self.kind(path) != VirtualKind::Missing
     }
 
-    fn read_file(&self, path: &Path) -> Result<Vec<u8>, String> {
+    pub(super) fn read_file(&self, path: &Path) -> Result<Vec<u8>, String> {
         if let Some(entry) = self.entries.get(path) {
             return match entry {
                 VirtualEntry::File(bytes) => Ok(bytes.clone()),
@@ -556,7 +556,7 @@ impl VirtualFs {
         std::fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))
     }
 
-    fn write_file(&mut self, path: &Path, bytes: Vec<u8>) {
+    pub(super) fn write_file(&mut self, path: &Path, bytes: Vec<u8>) {
         if path != self.root {
             self.entries.insert(path.to_path_buf(), VirtualEntry::File(bytes));
         }
@@ -605,7 +605,7 @@ impl VirtualFs {
         Ok(())
     }
 
-    fn create_file(
+    pub(super) fn create_file(
         &mut self,
         path: &Path,
         overwrite: bool,
@@ -661,7 +661,7 @@ impl VirtualFs {
         Ok(seen.into_iter().all(|child| !self.exists(&child)))
     }
 
-    fn delete_path(
+    pub(super) fn delete_path(
         &mut self,
         path: &Path,
         recursive: bool,
@@ -744,11 +744,12 @@ impl VirtualFs {
     }
 
     /// Returns `(renamed, replaced_existing)`.
-    fn rename_path(
+    pub(super) fn rename_path(
         &mut self,
         old: &Path,
         new: &Path,
         overwrite: bool,
+        ignore_if_exists: bool,
     ) -> Result<(bool, bool), String> {
         let old_kind = self.kind(old);
         if old_kind == VirtualKind::Missing {
@@ -766,6 +767,9 @@ impl VirtualFs {
         }
         let mut replaced = false;
         if self.exists(new) {
+            if ignore_if_exists {
+                return Ok((false, false));
+            }
             if !overwrite {
                 return Err(format!(
                     "destination already exists: {}",
@@ -810,14 +814,14 @@ impl VirtualFs {
 
 /// Canonicalize a path for identity comparisons, resolving an existing
 /// prefix through symlinks even after the leaf was deleted or moved.
-fn canonical_path_key(path: &Path) -> PathBuf {
+pub(super) fn canonical_path_key(path: &Path) -> PathBuf {
     canonicalize_with_missing(path).unwrap_or_else(|_| lexical_normalize(path))
 }
 
 /// Resolve a workspace-relative or absolute path and ensure the resulting
 /// canonical path (including symlink resolution of existing ancestors) stays
 /// inside the workspace root.
-fn resolve_workspace_edit_path(raw: &Path, root: &Path) -> Result<PathBuf, String> {
+pub(super) fn resolve_workspace_edit_path(raw: &Path, root: &Path) -> Result<PathBuf, String> {
     if raw.as_os_str().is_empty() {
         return Err("empty file path".to_string());
     }
@@ -833,7 +837,7 @@ fn resolve_workspace_edit_path(raw: &Path, root: &Path) -> Result<PathBuf, Strin
     Ok(canonical)
 }
 
-fn emit_extension_fs_event(host: &Option<ExtensionHost>, kind: &str, path: &Path) {
+pub(super) fn emit_extension_fs_event(host: &Option<ExtensionHost>, kind: &str, path: &Path) {
     if let Some(host) = host {
         host.file_system_event(kind, path);
     }
@@ -841,7 +845,7 @@ fn emit_extension_fs_event(host: &Option<ExtensionHost>, kind: &str, path: &Path
 
 /// Roll back a committed file operation. Best-effort: logs on failure but
 /// never returns an error to the caller (the original failure takes priority).
-fn rollback_file_operation(op: &ResolvedFileOp) -> Result<(), String> {
+pub(super) fn rollback_file_operation(op: &ResolvedFileOp) -> Result<(), String> {
     match op {
         ResolvedFileOp::Create { path, .. } => {
             if path.exists() {
@@ -892,7 +896,7 @@ fn rollback_file_operation(op: &ResolvedFileOp) -> Result<(), String> {
     Ok(())
 }
 
-fn commit_file_operation(op: &ResolvedFileOp) -> Result<(), String> {
+pub(super) fn commit_file_operation(op: &ResolvedFileOp) -> Result<(), String> {
     match op {
         ResolvedFileOp::Create {
             path,
@@ -946,6 +950,7 @@ fn commit_file_operation(op: &ResolvedFileOp) -> Result<(), String> {
             old_path,
             new_path,
             overwrite,
+            ignore_if_exists,
         } => {
             if !old_path.exists() {
                 return Err(format!("file not found: {}", old_path.display()));
@@ -954,6 +959,9 @@ fn commit_file_operation(op: &ResolvedFileOp) -> Result<(), String> {
                 return Ok(());
             }
             if new_path.exists() {
+                if *ignore_if_exists {
+                    return Ok(());
+                }
                 if !*overwrite {
                     return Err(format!(
                         "destination already exists: {}",
@@ -986,7 +994,7 @@ fn commit_file_operation(op: &ResolvedFileOp) -> Result<(), String> {
 }
 
 #[derive(Clone, Debug)]
-enum ResolvedFileOp {
+pub(super) enum ResolvedFileOp {
     Create {
         path: PathBuf,
         overwrite: bool,
@@ -1001,11 +1009,12 @@ enum ResolvedFileOp {
         old_path: PathBuf,
         new_path: PathBuf,
         overwrite: bool,
+        ignore_if_exists: bool,
     },
 }
 
 #[derive(Clone, Debug)]
-enum FileOpEffect {
+pub(super) enum FileOpEffect {
     Create {
         path: PathBuf,
         outcome: CreateOutcome,
@@ -1024,7 +1033,7 @@ enum FileOpEffect {
 /// Follow a filesystem path through the simulated file-operation effects.
 /// Returns `None` when a delete removes the path (and therefore any text edit
 /// targeting it is invalid).
-fn rebase_path_through_effects(
+pub(super) fn rebase_path_through_effects(
     path: &Path,
     effects: &[FileOpEffect],
 ) -> Option<PathBuf> {
@@ -2924,7 +2933,7 @@ impl Workbench {
                         _ => Value::Null,
                     })
                 };
-                self.on_lsp_response(tag, response);
+                self.on_lsp_response(tag, response, cx);
             }
             ExtHostEvent::OpenDocument { path } => {
                 let root = self.workspace.root.clone();
@@ -4763,7 +4772,7 @@ impl Workbench {
         Ok(converted)
     }
 
-    fn close_open_docs_under_path(&mut self, path: &Path) {
+    pub(super) fn close_open_docs_under_path(&mut self, path: &Path) {
         let mut indices: Vec<usize> = self
             .docs
             .iter()
@@ -4780,7 +4789,7 @@ impl Workbench {
         }
     }
 
-    fn rename_open_docs_under_path(&mut self, old: &Path, new: &Path) {
+    pub(super) fn rename_open_docs_under_path(&mut self, old: &Path, new: &Path) {
         let remaps: Vec<(usize, PathBuf, PathBuf)> = self
             .docs
             .iter()
@@ -4876,6 +4885,7 @@ impl Workbench {
                         old_path,
                         new_path,
                         overwrite: *overwrite,
+                        ignore_if_exists: false,
                     });
                 }
             }
@@ -4912,9 +4922,10 @@ impl Workbench {
                     old_path,
                     new_path,
                     overwrite,
+                    ignore_if_exists,
                 } => {
                     let (renamed, replaced) =
-                        vfs.rename_path(old_path, new_path, *overwrite)?;
+                        vfs.rename_path(old_path, new_path, *overwrite, *ignore_if_exists)?;
                     if renamed {
                         effects.push(FileOpEffect::Rename {
                             old_path: old_path.clone(),
