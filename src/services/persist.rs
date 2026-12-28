@@ -9,9 +9,20 @@ use std::time::Duration;
 
 pub const DEBOUNCE: Duration = Duration::from_millis(350);
 
-#[derive(Clone)]
 pub struct DebouncedWriter {
-    state: Arc<(Mutex<Option<(PathBuf, String)>>, Condvar)>,
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    state: Mutex<WriterState>,
+    cv: Condvar,
+}
+
+struct WriterState {
+    pending: Option<(PathBuf, String)>,
+    handles: usize,
+    shutdown: bool,
+    worker: Option<thread::JoinHandle<()>>,
 }
 
 impl Default for DebouncedWriter {
@@ -20,22 +31,76 @@ impl Default for DebouncedWriter {
     }
 }
 
+impl Clone for DebouncedWriter {
+    fn clone(&self) -> Self {
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.handles = state.handles.saturating_add(1);
+        drop(state);
+        DebouncedWriter {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
 impl DebouncedWriter {
+    /// Create a writer without starting its worker thread. The thread is
+    /// spawned on the first [`schedule`](Self::schedule), so merely constructing
+    /// a workbench (or opening the session saver) costs no thread at startup.
     pub fn new() -> Self {
-        let state = Arc::new((Mutex::new(None), Condvar::new()));
-        let worker = state.clone();
-        let _ = thread::Builder::new()
-            .name("bucode-writer".into())
-            .spawn(move || writer_loop(worker));
-        DebouncedWriter { state }
+        let inner = Arc::new(Inner {
+            state: Mutex::new(WriterState {
+                pending: None,
+                handles: 1,
+                shutdown: false,
+                worker: None,
+            }),
+            cv: Condvar::new(),
+        });
+        DebouncedWriter { inner }
     }
 
     /// Queue a write. Overwrites any pending snapshot for the worker.
     pub fn schedule(&self, path: PathBuf, contents: String) {
-        let (lock, cv) = &*self.state;
-        if let Ok(mut guard) = lock.lock() {
-            *guard = Some((path, contents));
-            cv.notify_one();
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.shutdown {
+            // The writer is shutting down (e.g. last owner dropping); write sync.
+            drop(state);
+            if let Err(e) = write_atomic(&path, &contents) {
+                eprintln!("bucode: failed to write {}: {e}", path.display());
+            }
+            return;
+        }
+        state.pending = Some((path, contents));
+        if state.worker.is_none() {
+            let weak = Arc::downgrade(&self.inner);
+            state.worker = thread::Builder::new()
+                .name("bucode-writer".into())
+                .spawn(move || writer_loop(weak))
+                .ok();
+        }
+        self.inner.cv.notify_one();
+    }
+
+    /// Write any queued snapshot synchronously and wait for it to complete.
+    pub fn flush_pending(&self) {
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((path, contents)) = state.pending.take() {
+            drop(state);
+            if let Err(e) = write_atomic(&path, &contents) {
+                eprintln!("bucode: failed to write {}: {e}", path.display());
+            }
         }
     }
 
@@ -45,45 +110,105 @@ impl DebouncedWriter {
     }
 }
 
-fn writer_loop(state: Arc<(Mutex<Option<(PathBuf, String)>>, Condvar)>) {
-    let (lock, cv) = &*state;
-    let mut guard = match lock.lock() {
+impl Drop for DebouncedWriter {
+    fn drop(&mut self) {
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.handles > 1 {
+            state.handles -= 1;
+            return;
+        }
+        state.handles = 0;
+        state.shutdown = true;
+        let worker = state.worker.take();
+        self.inner.cv.notify_all();
+        drop(state);
+        if let Some(handle) = worker {
+            let _ = handle.join();
+        }
+        // If a worker failed to start or panicked with a queued write, flush it.
+        let pending = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pending
+            .take();
+        if let Some((path, contents)) = pending {
+            if let Err(e) = write_atomic(&path, &contents) {
+                eprintln!("bucode: failed to write {}: {e}", path.display());
+            }
+        }
+    }
+}
+
+fn writer_loop(weak: std::sync::Weak<Inner>) {
+    let Some(inner) = weak.upgrade() else {
+        return;
+    };
+    let mut guard = match inner.state.lock() {
         Ok(g) => g,
         Err(poisoned) => poisoned.into_inner(),
     };
     loop {
-        while guard.is_none() {
-            guard = match cv.wait(guard) {
+        while guard.pending.is_none() && !guard.shutdown {
+            guard = match inner.cv.wait(guard) {
                 Ok(g) => g,
                 Err(poisoned) => poisoned.into_inner(),
             };
         }
-        let (mut path, mut contents) = guard.take().unwrap();
+        let Some((mut path, mut contents)) = guard.pending.take() else {
+            if guard.shutdown {
+                return;
+            }
+            continue;
+        };
+        let deadline = std::time::Instant::now() + DEBOUNCE;
         loop {
-            let (g, timeout) = match cv.wait_timeout(guard, DEBOUNCE) {
+            if guard.shutdown {
+                break;
+            }
+            let now = std::time::Instant::now();
+            let Some(remaining) = deadline.checked_duration_since(now) else {
+                break;
+            };
+            let (g, timeout) = match inner.cv.wait_timeout(guard, remaining) {
                 Ok(pair) => pair,
                 Err(poisoned) => poisoned.into_inner(),
             };
             guard = g;
-            if let Some(next) = guard.take() {
+            if let Some(next) = guard.pending.take() {
                 path = next.0;
                 contents = next.1;
-                continue;
             }
-            if timeout.timed_out() {
+            if timeout.timed_out() || guard.shutdown {
                 break;
             }
         }
+        let shutting_down = guard.shutdown;
         drop(guard);
-        let _ = write_atomic(&path, &contents);
-        guard = match lock.lock() {
+        if let Err(e) = write_atomic(&path, &contents) {
+            eprintln!("bucode: failed to write {}: {e}", path.display());
+        }
+        guard = match inner.state.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
+        if shutting_down {
+            return;
+        }
     }
 }
 
 pub fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
@@ -93,14 +218,36 @@ pub fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "bucode".to_string());
-    let tmp = path.with_file_name(format!(".{name}.tmp-{}", std::process::id()));
-    match std::fs::write(&tmp, contents).and_then(|_| std::fs::rename(&tmp, path)) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            Err(e)
+    let pid = std::process::id();
+    let mut last_err = None;
+    for _ in 0..128 {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_file_name(format!(".{name}.tmp-{pid}-{seq}"));
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(e);
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let result = file
+            .write_all(contents.as_bytes())
+            .and_then(|_| file.flush())
+            .and_then(|_| std::fs::rename(&tmp, path));
+        match result {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
         }
     }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("could not create unique temp file")))
 }
 
 #[cfg(test)]
@@ -134,6 +281,94 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "writer did not flush");
             thread::sleep(Duration::from_millis(20));
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn debounced_writer_spawns_worker_lazily() {
+        let writer = DebouncedWriter::new();
+        assert!(writer
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .worker
+            .is_none());
+        let dir = std::env::temp_dir().join(format!(
+            "bucode-persist-lazy-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("state.json");
+        writer.schedule(path.clone(), "lazy".into());
+        assert!(writer
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .worker
+            .is_some());
+        drop(writer);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "lazy");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn debounced_writer_flushes_pending_on_drop() {
+        let dir = std::env::temp_dir().join(format!(
+            "bucode-persist-drop-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("state.json");
+        let writer = DebouncedWriter::new();
+        writer.schedule(path.clone(), "queued".into());
+        drop(writer);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "queued");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_write_uses_unique_temp_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "bucode-persist-tmp-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.json");
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let path = path.clone();
+            handles.push(std::thread::spawn(move || {
+                for j in 0..10 {
+                    write_atomic(&path, &format!("{i}-{j}")).unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let contents = std::fs::read_to_string(&path).unwrap();
+        assert!(contents.contains('-'));
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files left behind: {leftovers:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
