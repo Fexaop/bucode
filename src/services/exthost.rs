@@ -808,6 +808,18 @@ pub enum ExtHostMessage {
     /// `onTerminalProfile:<id>` extensions).
     #[serde(rename = "launchTerminalProfile")]
     LaunchTerminalProfile { id: String },
+    /// Open a custom editor through its registered
+    /// `window.registerCustomEditorProvider` provider (lazily activating
+    /// `onCustomEditor:<viewType>` extensions).
+    #[serde(rename = "openCustomEditor")]
+    OpenCustomEditor {
+        #[serde(rename = "panelId")]
+        panel_id: String,
+        #[serde(rename = "viewType")]
+        view_type: String,
+        path: PathBuf,
+        title: String,
+    },
     /// The workbench opened an extension pseudoterminal terminal; call its
     /// `Pseudoterminal.open(dimensions)` and start forwarding pty events.
     #[serde(rename = "terminalPtyOpen")]
@@ -1699,6 +1711,22 @@ impl ExtensionHost {
     pub fn launch_terminal_profile(&self, id: &str) -> bool {
         self.send(ExtHostMessage::LaunchTerminalProfile {
             id: id.to_string(),
+        })
+    }
+
+    /// Open a custom editor panel through its registered provider.
+    pub fn open_custom_editor(
+        &self,
+        panel_id: &str,
+        view_type: &str,
+        path: impl Into<PathBuf>,
+        title: &str,
+    ) -> bool {
+        self.send(ExtHostMessage::OpenCustomEditor {
+            panel_id: panel_id.to_string(),
+            view_type: view_type.to_string(),
+            path: path.into(),
+            title: title.to_string(),
         })
     }
 

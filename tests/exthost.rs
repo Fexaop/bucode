@@ -2357,6 +2357,339 @@ exports.activate = function () {
 }
 
 #[test]
+fn custom_editor_providers_resolve_text_and_custom_documents_lazily() {
+    let root = temp_root("custom-editors");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    let text_file = workspace.join("note.demo");
+    let doc_file = workspace.join("blob.bin");
+    fs::write(&text_file, "hello editor\n").unwrap();
+    fs::write(&doc_file, b"binary-ish").unwrap();
+    let provider_source = r#"
+const vscode = require('vscode');
+let textReg;
+let customReg;
+let openCalls = 0;
+let disposedCalls = 0;
+exports.activate = function () {
+  textReg = vscode.window.registerCustomEditorProvider('demo.textEditor', {
+    resolveCustomTextEditor(document, panel, token) {
+      vscode.window.showInformationMessage(
+        'text-resolve:' + document.languageId + ':' + document.getText().trim() + ':' +
+        panel.viewType + ':' + panel.title + ':' + token.isCancellationRequested
+      );
+      panel.webview.html = '<h1>Text ' + document.getText().trim() + '</h1>';
+      panel.webview.onDidReceiveMessage((msg) => {
+        if (msg && msg.type === 'ping') {
+          panel.webview.html = '<h1>Pong ' + msg.value + '</h1>';
+          panel.webview.postMessage({ type: 'pong', value: msg.value });
+        }
+      });
+      panel.onDidDispose(() => {
+        vscode.window.showInformationMessage('text-disposed:' + token.isCancellationRequested);
+      });
+    },
+  }, { webviewOptions: { retainContextWhenHidden: true } });
+  customReg = vscode.window.registerCustomEditorProvider('demo.customEditor', {
+    async openCustomDocument(uri, context, token) {
+      openCalls += 1;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      vscode.window.showInformationMessage(
+        'custom-doc-open:' + openCalls + ':' + context.backupId
+      );
+      return {
+        uri,
+        dispose() {
+          disposedCalls += 1;
+          vscode.window.showInformationMessage(
+            'custom-doc-disposed:' + uri.fsPath + ':' + disposedCalls
+          );
+        },
+      };
+    },
+    resolveCustomEditor(document, panel, token) {
+      vscode.window.showInformationMessage(
+        'custom-resolve:' + openCalls + ':' + document.uri.fsPath + ':' +
+        panel.viewType + ':' + token.isCancellationRequested
+      );
+      panel.webview.html = '<h1>Custom ' + document.uri.fsPath + '</h1>';
+      panel.webview.onDidReceiveMessage((msg) => {
+        if (msg && msg.type === 'echo') {
+          panel.webview.postMessage({ type: 'echoed', value: msg.value });
+        }
+      });
+      panel.onDidDispose(() => {
+        vscode.window.showInformationMessage('custom-panel-disposed');
+      });
+    },
+  });
+  vscode.commands.registerCommand('provider.disposeText', () => textReg.dispose());
+  vscode.commands.registerCommand('provider.disposeCustom', () => customReg.dispose());
+  vscode.commands.registerCommand('provider.docStats', () => {
+    vscode.window.showInformationMessage('doc-stats:' + openCalls + ':' + disposedCalls);
+  });
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "custom-editor",
+        &json!({
+            "name": "custom-editor",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "index.js",
+            "contributes": {
+                "customEditors": [
+                    {
+                        "viewType": "demo.textEditor",
+                        "displayName": "Demo Text",
+                        "selector": [{ "filenamePattern": "*.demo" }]
+                    },
+                    {
+                        "viewType": "demo.customEditor",
+                        "displayName": "Demo Custom",
+                        "selector": [{ "filenamePattern": "*.bin" }]
+                    }
+                ],
+                "commands": [
+                    { "command": "provider.disposeText", "title": "Dispose Text" },
+                    { "command": "provider.disposeCustom", "title": "Dispose Custom" },
+                    { "command": "provider.docStats", "title": "Doc Stats" }
+                ]
+            }
+        }),
+        "index.js",
+        provider_source,
+    );
+    let observer_source = r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  vscode.commands.registerCommand('demo.providerState', () => {
+    const ext = vscode.extensions.getExtension('acme.custom-editor');
+    vscode.window.showInformationMessage('provider-state:' + ext.isActive);
+  });
+  vscode.commands.registerCommand('demo.disposeProviders', async () => {
+    await vscode.commands.executeCommand('provider.disposeText');
+    await vscode.commands.executeCommand('provider.disposeCustom');
+    vscode.window.showInformationMessage('providers-disposed');
+  });
+  vscode.commands.registerCommand('demo.stats', async () => {
+    await vscode.commands.executeCommand('provider.docStats');
+  });
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "custom-observer",
+        &json!({
+            "name": "custom-observer",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "index.js",
+            "activationEvents": [
+                "onCommand:demo.providerState",
+                "onCommand:demo.disposeProviders",
+                "onCommand:demo.stats"
+            ],
+            "contributes": {
+                "commands": [
+                    { "command": "demo.providerState", "title": "Provider State" },
+                    { "command": "demo.disposeProviders", "title": "Dispose Providers" },
+                    { "command": "demo.stats", "title": "Stats" }
+                ]
+            }
+        }),
+        "index.js",
+        observer_source,
+    );
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace.clone()),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    let _ = h.wait_ready(timeout);
+
+    assert!(h.host.execute_command("demo.providerState", 201));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "provider-state:false")
+    })
+    .expect("custom editor provider extension should start inactive");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::CommandResult { request_id: 201, ok: true, .. })
+    });
+
+    assert!(h.host.open_custom_editor(
+        "ce-text-1",
+        "demo.textEditor",
+        text_file.clone(),
+        "Note Title"
+    ));
+    h.wait_for(timeout, |e| {
+        matches!(
+            e,
+            ExtHostEvent::Message { text, .. }
+                if text == "text-resolve:plaintext:hello editor:demo.textEditor:Note Title:false"
+        )
+    })
+    .expect("text custom editor provider should resolve with the synced document");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::WebviewUpdate { panel_id, html }
+            if panel_id == "ce-text-1" && html.contains("Text hello editor"))
+    })
+    .expect("text custom editor should update its webview");
+
+    assert!(h.host.execute_command("demo.providerState", 202));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "provider-state:true")
+    })
+    .expect("opening a custom editor should activate the contributing extension");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::CommandResult { request_id: 202, ok: true, .. })
+    });
+
+    assert!(h.host.webview_message("ce-text-1", json!({"type": "ping", "value": 5})));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::WebviewUpdate { panel_id, html }
+            if panel_id == "ce-text-1" && html.contains("Pong 5"))
+    })
+    .expect("custom editor webview should receive parent messages");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::WebviewPostMessage { panel_id, message }
+            if panel_id == "ce-text-1" && *message == json!({"type": "pong", "value": 5}))
+    })
+    .expect("custom editor webview should post messages to the parent");
+
+    assert!(h.host.dispose_webview("ce-text-1"));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "text-disposed:true")
+    })
+    .expect("disposing a text custom editor should cancel its token");
+
+    assert!(h.host.open_custom_editor(
+        "ce-doc-1",
+        "demo.customEditor",
+        doc_file.clone(),
+        "Blob"
+    ));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "custom-doc-open:1:undefined")
+    })
+    .expect("custom document should open once");
+    h.wait_for(timeout, |e| {
+        matches!(
+            e,
+            ExtHostEvent::Message { text, .. }
+                if *text == format!("custom-resolve:1:{}:demo.customEditor:false", doc_file.display())
+        )
+    })
+    .expect("custom editor should resolve with the custom document");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::WebviewUpdate { panel_id, html }
+            if panel_id == "ce-doc-1" && html.contains(&format!("Custom {}", doc_file.display())))
+    })
+    .expect("custom editor should set its webview html");
+
+    assert!(h.host.webview_message("ce-doc-1", json!({"type": "echo", "value": "hi"})));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::WebviewPostMessage { panel_id, message }
+            if panel_id == "ce-doc-1" && *message == json!({"type": "echoed", "value": "hi"}))
+    })
+    .expect("custom document editor should post messages to the parent");
+
+    assert!(h.host.open_custom_editor(
+        "ce-doc-2",
+        "demo.customEditor",
+        doc_file.clone(),
+        "Blob Two"
+    ));
+    h.wait_for(timeout, |e| {
+        matches!(
+            e,
+            ExtHostEvent::Message { text, .. }
+                if *text == format!("custom-resolve:1:{}:demo.customEditor:false", doc_file.display())
+        )
+    })
+    .expect("second editor should reuse the open custom document");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::WebviewUpdate { panel_id, html }
+            if panel_id == "ce-doc-2" && html.contains(&format!("Custom {}", doc_file.display())))
+    })
+    .expect("second custom editor should set its webview html");
+
+    assert!(h.host.execute_command("demo.stats", 203));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "doc-stats:1:0")
+    })
+    .expect("custom document should still be open twice");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::CommandResult { request_id: 203, ok: true, .. })
+    });
+
+    assert!(h.host.dispose_webview("ce-doc-1"));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "custom-panel-disposed")
+    })
+    .expect("disposing one custom editor panel should fire its dispose event");
+    assert!(h.host.execute_command("demo.stats", 204));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "doc-stats:1:0")
+    })
+    .expect("custom document should remain open while another panel still uses it");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::CommandResult { request_id: 204, ok: true, .. })
+    });
+
+    assert!(h.host.dispose_webview("ce-doc-2"));
+    h.wait_for(timeout, |e| {
+        matches!(
+            e,
+            ExtHostEvent::Message { text, .. }
+                if *text == format!("custom-doc-disposed:{}:1", doc_file.display())
+        )
+    })
+    .expect("custom document should dispose when its last editor closes");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "custom-panel-disposed")
+    })
+    .expect("second custom editor panel should dispose");
+
+    assert!(h.host.execute_command("demo.stats", 205));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "doc-stats:1:1")
+    })
+    .expect("custom document disposal should be counted once");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::CommandResult { request_id: 205, ok: true, .. })
+    });
+
+    assert!(h.host.execute_command("demo.disposeProviders", 206));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "providers-disposed")
+    })
+    .expect("provider registrations should be disposable");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::CommandResult { request_id: 206, ok: true, .. })
+    });
+    assert!(h.host.open_custom_editor(
+        "ce-missing",
+        "demo.textEditor",
+        text_file,
+        "Missing"
+    ));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Log { message }
+            if message.contains("no custom editor provider registered for demo.textEditor"))
+    })
+    .expect("disposed custom editor provider should log a missing-provider error");
+
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn debug_shim_breakpoints_sessions_and_promises() {
     let root = temp_root("debug-shim");
     let extensions_dir = root.join("extensions");

@@ -169,6 +169,8 @@ function standaloneBridge() {
     unregisterUriHandler() {},
     registerWebviewPanelSerializer() {},
     unregisterWebviewPanelSerializer() {},
+    registerCustomEditorProvider() {},
+    unregisterCustomEditorProvider() {},
     registerTerminalProfileProvider() {},
     unregisterTerminalProfileProvider() {},
   };
@@ -2033,6 +2035,9 @@ bridge.dispatch = {
   },
   restoreWebviewPanel(panelId, viewType, title, state) {
     return restoreWebviewPanelApi(panelId, viewType, title, state);
+  },
+  openCustomEditor(panelId, viewType, path, title) {
+    return openCustomEditorApi(panelId, viewType, path, title);
   },
   launchTerminalProfile(id) {
     return launchTerminalProfileImpl(id);
@@ -4427,6 +4432,175 @@ async function restoreWebviewPanelApi(panelId, viewType, title, state) {
   return true;
 }
 
+const customEditorProviders = new Map(); // viewType -> { provider, options, token }
+const customEditorDocuments = new Map(); // `${viewType}\0${path}` -> { document, refs }
+
+function registerCustomEditorProviderImpl(viewType, provider, options) {
+  const id = String(viewType === undefined || viewType === null ? '' : viewType);
+  if (!id) throw new Error('registerCustomEditorProvider requires a viewType');
+  if (!provider || typeof provider !== 'object') {
+    throw new Error('registerCustomEditorProvider requires a provider object');
+  }
+  const isText = typeof provider.resolveCustomTextEditor === 'function';
+  const isCustom =
+    typeof provider.openCustomDocument === 'function' &&
+    typeof provider.resolveCustomEditor === 'function';
+  if (!isText && !isCustom) {
+    throw new Error(
+      'registerCustomEditorProvider requires resolveCustomTextEditor or openCustomDocument/resolveCustomEditor'
+    );
+  }
+  const token = {};
+  const entry = {
+    provider,
+    options: options && typeof options === 'object' ? options : {},
+    token,
+  };
+  customEditorProviders.set(id, entry);
+  if (typeof bridge.registerCustomEditorProvider === 'function') {
+    bridge.registerCustomEditorProvider(id, token);
+  }
+  return new Disposable(() => {
+    const current = customEditorProviders.get(id);
+    if (current && current.token === token) customEditorProviders.delete(id);
+    if (typeof bridge.unregisterCustomEditorProvider === 'function') {
+      bridge.unregisterCustomEditorProvider(id, token);
+    }
+  });
+}
+
+function customEditorTextDocument(path) {
+  const snapshot = typeof bridge.getDocument === 'function' ? bridge.getDocument(path) : undefined;
+  if (snapshot) {
+    const doc = documentFromSnapshot(snapshot);
+    if (doc) return doc;
+  }
+  let text = '';
+  try {
+    text = nodeFs.readFileSync(path, 'utf8');
+  } catch (_err) {
+    // Missing/unreadable files still resolve as an empty document so the
+    // provider can decide how to report the error.
+  }
+  const languageId = languageIdForPath(path);
+  const diskSnapshot = { path, languageId, text, version: 1 };
+  return documentFromSnapshot(diskSnapshot) || new TextDocument(diskSnapshot);
+}
+
+async function openCustomEditorApi(panelId, viewType, pathValue, title) {
+  const id = String(viewType === undefined || viewType === null ? '' : viewType);
+  const entry = customEditorProviders.get(id);
+  if (!entry || !entry.provider) return false;
+  const path = String(pathValue === undefined || pathValue === null ? '' : pathValue);
+  if (!path) return false;
+  const provider = entry.provider;
+  const panelTitle =
+    title === undefined || title === null || String(title) === ''
+      ? nodePath.basename(path) || id
+      : String(title);
+  const panel = buildWebviewPanel(
+    String(panelId),
+    id,
+    panelTitle,
+    { viewColumn: ViewColumn.One },
+    entry.options.webviewOptions && typeof entry.options.webviewOptions === 'object'
+      ? entry.options.webviewOptions
+      : {}
+  );
+  const tokenSource = new CancellationTokenSource();
+  let releaseDocument;
+  let cleaned = false;
+  panel.onDidDispose(() => {
+    if (cleaned) return;
+    cleaned = true;
+    try {
+      tokenSource.cancel();
+    } catch (_err) {
+      // ignore
+    }
+    try {
+      tokenSource.dispose();
+    } catch (_err) {
+      // ignore
+    }
+    if (releaseDocument) {
+      const release = releaseDocument;
+      releaseDocument = undefined;
+      try {
+        release();
+      } catch (err) {
+        try {
+          bridge.log(`custom editor document dispose failed: ${err && err.stack ? err.stack : err}`);
+        } catch (_err) {
+          // ignore
+        }
+      }
+    }
+  });
+  try {
+    if (typeof provider.resolveCustomTextEditor === 'function') {
+      const document = customEditorTextDocument(path);
+      if (!document) throw new Error(`cannot open custom editor document: ${path}`);
+      await Promise.resolve(
+        provider.resolveCustomTextEditor(document, panel, tokenSource.token)
+      );
+    } else if (
+      typeof provider.openCustomDocument === 'function' &&
+      typeof provider.resolveCustomEditor === 'function'
+    ) {
+      const uri = Uri.file(path);
+      const docKey = `${id}\u0000${path}`;
+      let docEntry = customEditorDocuments.get(docKey);
+      if (!docEntry) {
+        const opened = await Promise.resolve(
+          provider.openCustomDocument(
+            uri,
+            { backupId: undefined, untitledDocumentData: undefined },
+            tokenSource.token
+          )
+        );
+        if (!opened || typeof opened !== 'object') {
+          throw new Error('openCustomDocument must return a document object');
+        }
+        docEntry = { document: opened, refs: 0 };
+        customEditorDocuments.set(docKey, docEntry);
+      }
+      docEntry.refs += 1;
+      const entryRef = docEntry;
+      let released = false;
+      releaseDocument = () => {
+        if (released) return;
+        released = true;
+        const current = customEditorDocuments.get(docKey);
+        if (!current || current !== entryRef) return;
+        current.refs -= 1;
+        if (current.refs > 0) return;
+        customEditorDocuments.delete(docKey);
+        if (current.document && typeof current.document.dispose === 'function') {
+          current.document.dispose();
+        }
+      };
+      await Promise.resolve(
+        provider.resolveCustomEditor(docEntry.document, panel, tokenSource.token)
+      );
+    } else {
+      throw new Error('custom editor provider has no resolver');
+    }
+  } catch (err) {
+    try {
+      bridge.log(`custom editor '${id}' failed: ${err && err.stack ? err.stack : err}`);
+    } catch (_err) {
+      // ignore
+    }
+    try {
+      panel.dispose();
+    } catch (_err) {
+      // ignore
+    }
+  }
+  return true;
+}
+
 const webviewViews = new Map();
 
 function createWebviewViewApi(viewId) {
@@ -5546,8 +5720,8 @@ const window = {
   registerWebviewPanelSerializer(viewType, serializer) {
     return registerWebviewPanelSerializer(viewType, serializer);
   },
-  registerCustomEditorProvider(_viewType, _provider, _options) {
-    return noopDisposable();
+  registerCustomEditorProvider(viewType, provider, options) {
+    return registerCustomEditorProviderImpl(viewType, provider, options);
   },
   registerTreeDataProvider(viewId, provider) {
     return registerTreeDataProvider(viewId, provider);

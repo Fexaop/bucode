@@ -95,6 +95,7 @@ const state = {
   webviewViewProviders: new Map(), // viewId -> { provider, token, options }
   webviewViews: new Map(), // viewId -> { view, tokenSource, resolved, resolving }
   webviewPanelSerializers: new Map(), // viewType -> token
+  customEditorProviders: new Map(), // viewType -> token
   terminalProfileProviders: new Map(), // profile id -> token
   languageProviders: new Map(), // providerId -> { id, kind, selector, provider, token, extra }
   chatParticipants: new Map(), // participantId -> { id, participant, token }
@@ -2131,6 +2132,15 @@ const bridge = {
       state.webviewPanelSerializers.delete(id);
     }
   },
+  registerCustomEditorProvider(viewType, token) {
+    state.customEditorProviders.set(String(viewType), token);
+  },
+  unregisterCustomEditorProvider(viewType, token) {
+    const id = String(viewType);
+    if (state.customEditorProviders.get(id) === token) {
+      state.customEditorProviders.delete(id);
+    }
+  },
   registerTerminalProfileProvider(id, token) {
     state.terminalProfileProviders.set(String(id), token);
   },
@@ -2254,6 +2264,9 @@ const bridge = {
       return false;
     },
     restoreWebviewPanel() {
+      return false;
+    },
+    openCustomEditor() {
       return false;
     },
     launchTerminalProfile() {
@@ -2515,6 +2528,13 @@ function discoverExtensions() {
             for (const item of list) {
               if (item && typeof item.id === 'string' && item.id.trim()) {
                 addActivationEvent(`onView:${item.id.trim()}`);
+              }
+            }
+          }
+          if (Array.isArray(manifest.contributes.customEditors)) {
+            for (const item of manifest.contributes.customEditors) {
+              if (item && typeof item.viewType === 'string' && item.viewType.trim()) {
+                addActivationEvent(`onCustomEditor:${item.viewType.trim()}`);
               }
             }
           }
@@ -3720,6 +3740,38 @@ async function handleRestoreWebviewPanel(msg) {
   }
 }
 
+async function handleOpenCustomEditor(msg) {
+  const panelId = String(msg.panelId === undefined || msg.panelId === null ? '' : msg.panelId);
+  const viewType = String(msg.viewType === undefined || msg.viewType === null ? '' : msg.viewType);
+  const path = String(msg.path === undefined || msg.path === null ? '' : msg.path);
+  if (!panelId || !viewType || !path) return;
+  const activationEvent = `onCustomEditor:${viewType}`;
+  const candidates = state.extensions.filter(
+    (ext) =>
+      !ext.disabled &&
+      !ext.activated &&
+      !ext.failed &&
+      ext.activationEvents.includes(activationEvent)
+  );
+  for (const ext of candidates) {
+    await activateExtension(ext);
+  }
+  let opened = false;
+  if (bridge.dispatch && typeof bridge.dispatch.openCustomEditor === 'function') {
+    opened = Boolean(
+      await bridge.dispatch.openCustomEditor(
+        panelId,
+        viewType,
+        path,
+        msg.title === undefined || msg.title === null ? '' : String(msg.title)
+      )
+    );
+  }
+  if (!opened) {
+    log(`no custom editor provider registered for ${viewType}`);
+  }
+}
+
 async function handleLaunchTerminalProfile(msg) {
   const id = String(msg.id === undefined || msg.id === null ? '' : msg.id);
   if (!id) return;
@@ -4205,6 +4257,9 @@ function handleLine(line) {
         break;
       case 'restoreWebviewPanel':
         handleRestoreWebviewPanel(msg);
+        break;
+      case 'openCustomEditor':
+        handleOpenCustomEditor(msg);
         break;
       case 'launchTerminalProfile':
         handleLaunchTerminalProfile(msg);
