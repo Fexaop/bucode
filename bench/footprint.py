@@ -61,6 +61,27 @@ def install_paths(app):
     return [os.path.dirname(binary)], 'application directory'
 
 
+def dedupe_paths(paths):
+    """Drop duplicate or nested paths so a symlinked CLI target is not counted twice."""
+    unique = []
+    for path in paths:
+        candidate = os.path.abspath(path)
+        nested = False
+        for existing in unique:
+            if candidate == existing:
+                nested = True
+                break
+            try:
+                if os.path.commonpath([candidate, existing]) == existing:
+                    nested = True
+                    break
+            except ValueError:
+                pass
+        if not nested:
+            unique.append(candidate)
+    return unique
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--apps', default='bucode,rscode,vscode,zed')
@@ -71,6 +92,7 @@ def main():
     rows = []
     for app in apps:
         paths, note = install_paths(app)
+        paths = dedupe_paths(paths)
         total_bytes = 0
         total_files = 0
         for path in paths:

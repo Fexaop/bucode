@@ -172,7 +172,10 @@ def parse_sampler_output(text):
     keys = ['peak_anonymous_mib', 'peak_rss_mib', 'process_peaks_rss_mib', 'pss_mib', 'anonymous_mib',
             'rss_mib', 'swap_mib', 'watches', 'max_user_watches', 'max_load', 'processes',
             'exthost_pss_mib', 'exthost_processes', 'agenthost_pss_mib', 'agenthost_processes']
-    info = {key: (float(v) if key == 'max_load' else int(v)) for key, v in zip(keys, head)}
+    try:
+        info = {key: (float(v) if key == 'max_load' else int(v)) for key, v in zip(keys, head)}
+    except ValueError:
+        return None
     procs = []
     for line in lines[1:]:
         parts = line.split(' ', 2)
@@ -340,8 +343,16 @@ def make_apps(selected):
     }
     if not os.path.isdir(FIXTURE):
         sys.exit(f'bench: missing test extension: {FIXTURE}')
+    if not selected:
+        sys.exit(f'bench: no apps selected; choose from {", ".join(specs)}')
     apps = []
+    seen = set()
     for name in selected:
+        if name not in specs:
+            sys.exit(f'bench: unknown app {name!r}; choose from {", ".join(specs)}')
+        if name in seen:
+            sys.exit(f'bench: duplicate app {name!r}')
+        seen.add(name)
         binary, flags = specs[name]
         if not os.path.isfile(binary) or not os.access(binary, os.X_OK):
             sys.exit(f'bench: missing executable for {name}: {binary} (set {name.upper()})')
@@ -369,20 +380,28 @@ class Xvfb:
         deadline = time.time() + 5
         while time.time() < deadline:
             if self.proc.poll() is not None:
+                self.proc = None
                 sys.exit('bench: Xvfb exited during startup')
             if os.path.exists(f'/tmp/.X11-unix/X{number}'):
                 self.display = f':{number}'
                 return self.display
             time.sleep(0.05)
+        self.stop()
         sys.exit('bench: Xvfb did not create its socket in 5 s')
 
     def stop(self):
-        if self.proc is not None:
-            self.proc.terminate()
+        proc = self.proc
+        self.proc = None
+        if proc is not None:
+            proc.terminate()
             try:
-                self.proc.wait(timeout=2)
+                proc.wait(timeout=2)
             except subprocess.TimeoutExpired:
-                self.proc.kill()
+                proc.kill()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
 
 
 def read_tree_detail(pids):
@@ -419,15 +438,20 @@ def run_once(app, data_dir, folder, env, long_run, args, scratch, round_index):
         os.remove(marker)
     start = time.time()
     log_file = open(app_log_path, 'ab')
-    proc = subprocess.Popen(cmd, env=app_env, stdin=subprocess.DEVNULL, stdout=log_file,
-                            stderr=subprocess.STDOUT, start_new_session=True)
-    sampler_proc = subprocess.Popen(
-        [sys.executable, os.path.join(HERE, 'sampler.py'), 'watch', str(proc.pid), cpu_log, app_log_path],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-    )
+    try:
+        proc = subprocess.Popen(cmd, env=app_env, stdin=subprocess.DEVNULL, stdout=log_file,
+                                stderr=subprocess.STDOUT, start_new_session=True)
+    except Exception:
+        log_file.close()
+        raise
+    sampler_proc = None
     metrics = {'app': app.name, 'round': round_index, 'long': int(long_run)}
     win_id = None
     try:
+        sampler_proc = subprocess.Popen(
+            [sys.executable, os.path.join(HERE, 'sampler.py'), 'watch', str(proc.pid), cpu_log, app_log_path],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
         found = xwin.wait_new(before, 60.0)
         if found is None:
             raise TimeoutError('no window in 60 s')

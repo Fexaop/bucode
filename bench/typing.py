@@ -64,17 +64,22 @@ def run_once(app, data_dir, env, args, scratch, round_index):
     app_env['FOLDER'] = data_dir
     start = time.time()
     log_file = open(app_log_path, 'ab')
-    proc = subprocess.Popen(cmd, env=app_env, stdin=subprocess.DEVNULL, stdout=log_file,
-                            stderr=subprocess.STDOUT, start_new_session=True)
-    sampler_proc = subprocess.Popen(
-        [sys.executable, os.path.join(HERE, 'sampler.py'), 'watch', str(proc.pid), cpu_log, app_log_path],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-    )
+    try:
+        proc = subprocess.Popen(cmd, env=app_env, stdin=subprocess.DEVNULL, stdout=log_file,
+                                stderr=subprocess.STDOUT, start_new_session=True)
+    except Exception:
+        log_file.close()
+        raise
+    sampler_proc = None
     metrics = {'app': app.name, 'round': round_index,
                'sample_lines': sample_info['lines'], 'sample_bytes': sample_info['bytes']}
     probe = None
     win_id = None
     try:
+        sampler_proc = subprocess.Popen(
+            [sys.executable, os.path.join(HERE, 'sampler.py'), 'watch', str(proc.pid), cpu_log, app_log_path],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
         found = xwin.wait_new(before, 60.0)
         if found is None:
             raise TimeoutError('no window in 60 s')
@@ -247,6 +252,12 @@ def main():
     parser.add_argument('--keep', action='store_true', help='keep the scratch dir and app logs')
     args = parser.parse_args()
 
+    if args.runs < 1:
+        sys.exit('typing: --runs must be >= 1')
+    if args.warmup < 0:
+        sys.exit('typing: --warmup must be >= 0')
+    if args.keys < 1:
+        sys.exit('typing: --keys must be >= 1')
     apps = harness.make_apps([name.strip() for name in args.apps.split(',') if name.strip()])
     xvfb = None
     if not args.no_xvfb:

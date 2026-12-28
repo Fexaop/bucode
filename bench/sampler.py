@@ -37,7 +37,7 @@ def read(path):
     try:
         with open(path) as file:
             return file.read()
-    except (FileNotFoundError, ProcessLookupError, PermissionError):
+    except OSError:
         return ''
 
 

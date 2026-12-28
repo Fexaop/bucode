@@ -47,7 +47,7 @@ def run_once(app, data_dir, scenario, env, args, scratch, round_index):
     cpu_log = os.path.join(data_dir, f'cpu-open-{scenario}-{round_index}.log')
     app_log_path = os.path.join(scratch, 'logs', f'{app.name}-open-{scenario}-{round_index}.log')
     os.makedirs(os.path.dirname(app_log_path), exist_ok=True)
-    for path in (cpu_log,):
+    for path in (cpu_log, marker):
         if os.path.exists(path):
             os.remove(path)
     with open(sample, 'w') as file:
@@ -61,12 +61,13 @@ def run_once(app, data_dir, scenario, env, args, scratch, round_index):
     app_env['FOLDER'] = data_dir
     start = time.time()
     log_file = open(app_log_path, 'ab')
-    proc = subprocess.Popen(cmd, env=app_env, stdin=subprocess.DEVNULL, stdout=log_file,
-                            stderr=subprocess.STDOUT, start_new_session=True)
-    sampler_proc = subprocess.Popen(
-        [sys.executable, os.path.join(HERE, 'sampler.py'), 'watch', str(proc.pid), cpu_log, app_log_path],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-    )
+    try:
+        proc = subprocess.Popen(cmd, env=app_env, stdin=subprocess.DEVNULL, stdout=log_file,
+                                stderr=subprocess.STDOUT, start_new_session=True)
+    except Exception:
+        log_file.close()
+        raise
+    sampler_proc = None
     metrics = {
         'app': app.name,
         'scenario': scenario,
@@ -76,6 +77,10 @@ def run_once(app, data_dir, scenario, env, args, scratch, round_index):
     }
     win_id = None
     try:
+        sampler_proc = subprocess.Popen(
+            [sys.executable, os.path.join(HERE, 'sampler.py'), 'watch', str(proc.pid), cpu_log, app_log_path],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
         found = xwin.wait_new(before, 60.0)
         if found is None:
             raise TimeoutError('no window in 60 s')
@@ -241,7 +246,15 @@ def main():
     parser.add_argument('--keep', action='store_true')
     args = parser.parse_args()
 
+    if args.runs < 1:
+        sys.exit('openfile: --runs must be >= 1')
+    if args.warmup < 0:
+        sys.exit('openfile: --warmup must be >= 0')
+    if args.ready_timeout <= 0:
+        sys.exit('openfile: --ready-timeout must be > 0')
     scenarios = [s.strip() for s in args.scenarios.split(',') if s.strip()]
+    if not scenarios:
+        sys.exit(f'openfile: no scenarios selected; choose from {", ".join(SCENARIOS)}')
     unknown = [s for s in scenarios if s not in SCENARIOS]
     if unknown:
         sys.exit(f'openfile: unknown scenario(s): {", ".join(unknown)}; choose from {", ".join(SCENARIOS)}')

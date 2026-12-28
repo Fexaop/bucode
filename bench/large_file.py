@@ -18,6 +18,7 @@ one bounded linear pass; 25 MiB opens in under 0.1 s on this host. Scale up with
 import argparse
 import datetime
 import json
+import math
 import os
 import platform
 import re
@@ -51,9 +52,12 @@ def parse_sizes(text):
         part = part.strip()
         if not part:
             continue
-        value = float(part)
-        if value <= 0:
-            raise argparse.ArgumentTypeError(f"size must be > 0: {part}")
+        try:
+            value = float(part)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(f"invalid size: {part}") from exc
+        if not math.isfinite(value) or value <= 0:
+            raise argparse.ArgumentTypeError(f"size must be a positive finite number: {part}")
         out.append(int(value) if value.is_integer() else value)
     if not out:
         raise argparse.ArgumentTypeError("no sizes given")
@@ -161,7 +165,7 @@ def host_info():
 def build_binary(binary):
     log("building release binary (largefile-bench) ...")
     subprocess.run(
-        ["cargo", "build", "--release", "--bin", "largefile-bench"],
+        ["cargo", "build", "--locked", "--release", "--bin", "largefile-bench"],
         cwd=REPO,
         check=True,
     )
@@ -192,23 +196,40 @@ def run_one(binary, mb, edits):
         "--json",
     ]
     start = time.monotonic()
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    stdout = tempfile.TemporaryFile(mode="w+", encoding="utf-8")
+    stderr = tempfile.TemporaryFile(mode="w+", encoding="utf-8")
+    try:
+        proc = subprocess.Popen(cmd, stdout=stdout, stderr=stderr, text=True)
+    except Exception:
+        stdout.close()
+        stderr.close()
+        raise
     sampled_hwm_kib = 0
     sampled_rss_kib = 0
     samples = 0
-    while True:
-        status = sample_status(proc.pid)
-        if status is not None:
-            rss, hwm = status
-            sampled_rss_kib = max(sampled_rss_kib, rss)
-            sampled_hwm_kib = max(sampled_hwm_kib, hwm)
-            samples += 1
-        rc = proc.poll()
-        if rc is not None:
-            break
-        time.sleep(0.005)
-    out, err = proc.communicate()
-    wall_ms = (time.monotonic() - start) * 1000.0
+    try:
+        while True:
+            status = sample_status(proc.pid)
+            if status is not None:
+                rss, hwm = status
+                sampled_rss_kib = max(sampled_rss_kib, rss)
+                sampled_hwm_kib = max(sampled_hwm_kib, hwm)
+                samples += 1
+            rc = proc.poll()
+            if rc is not None:
+                break
+            time.sleep(0.005)
+        wall_ms = (time.monotonic() - start) * 1000.0
+        stdout.seek(0)
+        out = stdout.read()
+        stderr.seek(0)
+        err = stderr.read()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        stdout.close()
+        stderr.close()
     if rc != 0:
         raise RuntimeError(
             f"benchmark failed for {size_label(mb)} (exit {rc}):\n{err}\n{out}"
@@ -793,6 +814,8 @@ def main():
     else:
         out_path = DEFAULT_OUT
 
+    if args.edits <= 0:
+        ap.error("--edits must be > 0")
     if not args.skip_build:
         build_binary(args.binary)
     elif not args.binary.exists():
