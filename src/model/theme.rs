@@ -12,6 +12,7 @@
 //! Icons can be SVG/PNG files or font characters.
 
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -23,6 +24,7 @@ use super::settings::Theme;
 /// (keys are custom-property names without the leading `--`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LazyColorTheme {
+    pub(crate) root: PathBuf,
     pub(crate) extension_id: String,
     pub(crate) contribution_label: String,
     pub(crate) fallback_label: String,
@@ -73,6 +75,7 @@ impl ColorTheme {
         label: String,
         kind: Theme,
         path: PathBuf,
+        root: PathBuf,
         extension_id: String,
         contribution_label: String,
         fallback_label: String,
@@ -87,6 +90,7 @@ impl ColorTheme {
             is_builtin: false,
             css_cache: Arc::from(""),
             lazy: Some(LazyColorTheme {
+                root,
                 extension_id,
                 contribution_label,
                 fallback_label,
@@ -150,6 +154,55 @@ impl IconDefinition {
     }
 }
 
+/// Validate a CSS color from an untrusted icon theme before it is embedded
+/// into a declaration block. Only hex, rgb/hsl functions and color keywords
+/// are accepted; declaration separators and URLs are rejected.
+fn sanitize_css_color(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty() || value.len() > 64 {
+        return None;
+    }
+    if let Some(hex) = value.strip_prefix('#') {
+        let valid = matches!(hex.len(), 3 | 4 | 6 | 8)
+            && hex.bytes().all(|b| b.is_ascii_hexdigit());
+        return valid.then(|| value.to_string());
+    }
+    let lower = value.to_ascii_lowercase();
+    for prefix in ["rgb(", "rgba(", "hsl(", "hsla("] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            let Some(inner) = rest.strip_suffix(')') else {
+                return None;
+            };
+            let valid = !inner.is_empty()
+                && inner.len() <= 56
+                && inner.bytes().all(|b| {
+                    b.is_ascii_digit()
+                        || matches!(b, b'.' | b',' | b'%' | b' ' | b'/' | b'+' | b'-')
+                });
+            return valid.then(|| value.to_string());
+        }
+    }
+    if lower.len() <= 24 && lower.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return Some(value.to_string());
+    }
+    None
+}
+
+/// Validate a CSS font-size token from an untrusted icon theme. It is only
+/// emitted as a declaration value, so restrict it to dimension/keyword
+/// characters and reject separators, URLs and other functions.
+fn sanitize_css_font_size(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty() || value.len() > 24 {
+        return None;
+    }
+    let valid = value.bytes().all(|b| {
+        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'%' | b'+' | b'-')
+    });
+    (valid && value.bytes().any(|b| b.is_ascii_digit() || b.is_ascii_alphabetic()))
+        .then(|| value.to_string())
+}
+
 fn build_icon_definition(
     icon_path: Option<PathBuf>,
     font_character: Option<String>,
@@ -159,8 +212,10 @@ fn build_icon_definition(
 ) -> IconDefinition {
     let icon_path_css = icon_path
         .as_ref()
-        .filter(|path| path.exists())
+        .filter(|path| path.is_file())
         .map(|path| path.to_string_lossy().into_owned());
+    let font_color = font_color.and_then(|color| sanitize_css_color(&color));
+    let font_size = font_size.and_then(|size| sanitize_css_font_size(&size));
     let glyph_style = font_character.as_deref().and_then(|glyph| {
         if glyph.is_empty()
             || font_family.is_some()
@@ -294,6 +349,7 @@ impl FileLookupCache {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LazyIconTheme {
     pub(crate) path: PathBuf,
+    pub(crate) root: PathBuf,
     pub(crate) extension_id: String,
     pub(crate) contribution_label: String,
     pub(crate) fallback_label: String,
@@ -328,6 +384,7 @@ impl IconTheme {
         id: String,
         label: String,
         path: PathBuf,
+        root: PathBuf,
         extension_id: String,
         contribution_label: String,
         fallback_label: String,
@@ -338,6 +395,7 @@ impl IconTheme {
             is_builtin: false,
             lazy: Some(LazyIconTheme {
                 path,
+                root,
                 extension_id,
                 contribution_label,
                 fallback_label,
@@ -1257,7 +1315,11 @@ fn apply_token_entries(vars: &mut BTreeMap<String, String>, entries: &Value) {
         let Some(settings) = entry.get("settings") else {
             continue;
         };
-        let Some(fg) = settings.get("foreground").and_then(Value::as_str) else {
+        let Some(fg) = settings
+            .get("foreground")
+            .and_then(Value::as_str)
+            .and_then(sanitize_css_color)
+        else {
             continue;
         };
         let Some(scopes) = entry.get("scope") else {
@@ -1265,7 +1327,7 @@ fn apply_token_entries(vars: &mut BTreeMap<String, String>, entries: &Value) {
         };
         let mut apply_scope = |scope: &str| {
             for var in token_vars_for_scope(scope) {
-                vars.insert(var.to_string(), fg.to_string());
+                vars.insert(var.to_string(), fg.clone());
             }
         };
         match scopes {
@@ -1288,13 +1350,112 @@ fn apply_token_entries(vars: &mut BTreeMap<String, String>, entries: &Value) {
     }
 }
 
-fn load_theme_value(path: &Path, depth: u8) -> Result<Value, String> {
+const MAX_THEME_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+fn absolute_normalized(path: &Path) -> Option<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    Some(normalized)
+}
+
+/// Resolve `path` inside `root`, rejecting lexical traversal and symlinks that
+/// escape the extension directory. Missing paths are still rejected when they
+/// lexically escape; existing paths are returned canonicalized.
+fn resolve_within_root(path: &Path, root: &Path) -> Option<PathBuf> {
+    let root_abs = absolute_normalized(root)?;
+    let root_canon = std::fs::canonicalize(&root_abs).ok()?;
+    let candidate = if path.is_absolute() {
+        absolute_normalized(path)?
+    } else {
+        absolute_normalized(&root_abs.join(path))?
+    };
+    if !candidate.starts_with(&root_abs) && !candidate.starts_with(&root_canon) {
+        return None;
+    }
+    if candidate.exists() {
+        let canonical = std::fs::canonicalize(&candidate).ok()?;
+        if !canonical.starts_with(&root_canon) {
+            return None;
+        }
+        return Some(canonical);
+    }
+    Some(candidate)
+}
+
+/// Validate that an extension theme contribution path stays inside the
+/// extension's root directory, returning the resolved path when safe.
+pub(crate) fn resolve_theme_contribution_path(path: &Path, root: &Path) -> Option<PathBuf> {
+    if path.as_os_str().is_empty() || root.as_os_str().is_empty() {
+        return None;
+    }
+    resolve_within_root(path, root)
+}
+
+fn read_theme_text(path: &Path, root: Option<&Path>) -> Result<(PathBuf, String), String> {
+    let resolved = match root {
+        Some(root) => resolve_within_root(path, root)
+            .ok_or_else(|| format!("theme path outside extension root: {}", path.display()))?,
+        None => path.to_path_buf(),
+    };
+    let metadata = std::fs::metadata(&resolved)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    if !metadata.is_file() {
+        return Err(format!("read {}: not a regular file", path.display()));
+    }
+    let file = std::fs::File::open(&resolved)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    if !metadata.is_file() {
+        return Err(format!("read {}: not a regular file", path.display()));
+    }
+    if metadata.len() > MAX_THEME_FILE_BYTES {
+        return Err(format!(
+            "read {}: file exceeds {MAX_THEME_FILE_BYTES} byte limit",
+            path.display()
+        ));
+    }
+    let mut text = String::new();
+    file.take(MAX_THEME_FILE_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    if text.len() as u64 > MAX_THEME_FILE_BYTES {
+        return Err(format!(
+            "read {}: file exceeds {MAX_THEME_FILE_BYTES} byte limit",
+            path.display()
+        ));
+    }
+    Ok((resolved, text))
+}
+
+fn load_theme_value(
+    path: &Path,
+    root: Option<&Path>,
+    depth: u8,
+) -> Result<(PathBuf, Value), String> {
     if depth > 4 {
         return Err("theme include nesting too deep".into());
     }
-    let text = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    let mut value = super::settings::parse_jsonc(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let (resolved_path, text) = read_theme_text(path, root)?;
+    let mut value = super::settings::parse_jsonc(&text)
+        .map_err(|e| format!("{}: {e}", resolved_path.display()))?;
+    let dir = resolved_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."));
     // Resolve relative string tokenColors paths against the file that declared
     // them, before merging an included base theme into its child.
     absolutize_token_colors_path(&mut value, dir);
@@ -1303,12 +1464,17 @@ fn load_theme_value(path: &Path, depth: u8) -> Result<Value, String> {
         .and_then(Value::as_str)
         .map(str::to_string);
     let Some(include) = include else {
-        return Ok(value);
+        return Ok((resolved_path, value));
     };
-    let base_path = dir.join(include);
-    let mut base = load_theme_value(&base_path, depth + 1)?;
+    let include_path = Path::new(&include);
+    let base_path = if include_path.is_absolute() {
+        include_path.to_path_buf()
+    } else {
+        dir.join(include_path)
+    };
+    let (_, mut base) = load_theme_value(&base_path, root, depth + 1)?;
     merge_theme_values(&mut base, &value);
-    Ok(base)
+    Ok((resolved_path, base))
 }
 
 fn absolutize_token_colors_path(value: &mut Value, dir: &Path) {
@@ -1356,6 +1522,17 @@ pub fn parse_color_theme_json(
     fallback_label: &str,
     path: Option<PathBuf>,
 ) -> Result<ColorTheme, String> {
+    parse_color_theme_json_with_root(value, base_dir, None, id, fallback_label, path)
+}
+
+fn parse_color_theme_json_with_root(
+    value: &Value,
+    base_dir: &Path,
+    root: Option<&Path>,
+    id: &str,
+    fallback_label: &str,
+    path: Option<PathBuf>,
+) -> Result<ColorTheme, String> {
     let label = value
         .get("name")
         .and_then(Value::as_str)
@@ -1388,28 +1565,28 @@ pub fn parse_color_theme_json(
     let mut seen = std::collections::BTreeSet::new();
     if let Some(colors) = value.get("colors").and_then(Value::as_object) {
         for (key, raw) in colors {
-            let Some(color) = raw.as_str() else {
+            let Some(color) = raw.as_str().and_then(sanitize_css_color) else {
                 continue;
             };
             seen.insert(key.as_str());
             if let Some(var) = vscode_color_var(key) {
-                vars.insert(var.to_string(), color.to_string());
+                vars.insert(var.to_string(), color.clone());
             }
             if key == "sideBar.background" {
-                vars.insert("sidebar-bg".to_string(), color.to_string());
-                vars.insert("bg-alt".to_string(), color.to_string());
+                vars.insert("sidebar-bg".to_string(), color.clone());
+                vars.insert("bg-alt".to_string(), color.clone());
             }
             if key == "activityBar.background" {
-                vars.insert("activity-bg".to_string(), color.to_string());
+                vars.insert("activity-bg".to_string(), color.clone());
             }
             if key == "editor.foreground" {
-                vars.insert("tk-plain".to_string(), color.to_string());
+                vars.insert("tk-plain".to_string(), color.clone());
             }
             if key == "button.background" {
-                vars.insert("accent".to_string(), color.to_string());
+                vars.insert("accent".to_string(), color.clone());
             }
             if key == "editor.background" && !colors.contains_key("panel.background") {
-                vars.insert("panel-bg".to_string(), color.to_string());
+                vars.insert("panel-bg".to_string(), color.clone());
             }
         }
         let editor_bg = vars.get("bg").cloned().unwrap_or_else(|| "#1f1f1f".into());
@@ -1439,9 +1616,9 @@ pub fn parse_color_theme_json(
         }
         Some(Value::String(rel)) => {
             let token_path = base_dir.join(rel);
-            match std::fs::read_to_string(&token_path)
+            match read_theme_text(&token_path, root)
                 .ok()
-                .and_then(|text| super::settings::parse_jsonc(&text).ok())
+                .and_then(|(_, text)| super::settings::parse_jsonc(&text).ok())
             {
                 Some(entries) => apply_token_entries(&mut vars, &entries),
                 None => return Err(format!("cannot read tokenColors {}", token_path.display())),
@@ -1461,16 +1638,51 @@ pub fn parse_color_theme_json(
 
 /// Load a color theme from a JSON file path.
 pub fn load_color_theme_file(path: &Path, id: &str, fallback_label: &str) -> Result<ColorTheme, String> {
-    let value = load_theme_value(path, 0)?;
-    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
-    parse_color_theme_json(&value, base_dir, id, fallback_label, Some(path.to_path_buf()))
+    let (resolved_path, value) = load_theme_value(path, None, 0)?;
+    let base_dir = resolved_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."));
+    parse_color_theme_json_with_root(
+        &value,
+        base_dir,
+        None,
+        id,
+        fallback_label,
+        Some(path.to_path_buf()),
+    )
+}
+
+/// Load a color theme contributed by an extension, keeping `include`,
+/// `tokenColors` and all reads inside `root`.
+pub(crate) fn load_color_theme_file_in_root(
+    path: &Path,
+    root: &Path,
+    id: &str,
+    fallback_label: &str,
+) -> Result<ColorTheme, String> {
+    let (resolved_path, value) = load_theme_value(path, Some(root), 0)?;
+    let base_dir = resolved_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."));
+    parse_color_theme_json_with_root(
+        &value,
+        base_dir,
+        Some(root),
+        id,
+        fallback_label,
+        Some(path.to_path_buf()),
+    )
 }
 
 // ===========================================================================
 // Icon themes
 // ===========================================================================
 
-fn parse_icon_definitions(value: &Value, base_dir: &Path) -> BTreeMap<String, IconDefinition> {
+fn parse_icon_definitions(
+    value: &Value,
+    base_dir: &Path,
+    root: Option<&Path>,
+) -> BTreeMap<String, IconDefinition> {
     let mut out = BTreeMap::new();
     let Some(defs) = value.get("iconDefinitions").and_then(Value::as_object) else {
         return out;
@@ -1479,13 +1691,24 @@ fn parse_icon_definitions(value: &Value, base_dir: &Path) -> BTreeMap<String, Ic
         let Some(obj) = raw.as_object() else {
             continue;
         };
-        let icon_path = obj.get("iconPath").and_then(Value::as_str).map(|p| {
+        let icon_path = obj.get("iconPath").and_then(Value::as_str).and_then(|p| {
+            if p.trim().is_empty() {
+                return None;
+            }
             let path = Path::new(p);
-            if path.is_absolute() {
+            let resolved = if path.is_absolute() {
                 path.to_path_buf()
             } else {
                 base_dir.join(path)
+            };
+            let resolved = match root {
+                Some(root) => resolve_within_root(&resolved, root)?,
+                None => resolved,
+            };
+            if resolved.exists() && !resolved.is_file() {
+                return None;
             }
+            Some(resolved)
         });
         let font_character = obj
             .get("fontCharacter")
@@ -1545,6 +1768,16 @@ pub fn parse_icon_theme_json(
     id: &str,
     fallback_label: &str,
 ) -> Result<IconTheme, String> {
+    parse_icon_theme_json_with_root(value, base_dir, None, id, fallback_label)
+}
+
+fn parse_icon_theme_json_with_root(
+    value: &Value,
+    base_dir: &Path,
+    root: Option<&Path>,
+    id: &str,
+    fallback_label: &str,
+) -> Result<IconTheme, String> {
     let label = value
         .get("label")
         .or_else(|| value.get("name"))
@@ -1557,7 +1790,7 @@ pub fn parse_icon_theme_json(
         label,
         is_builtin: false,
         builtin_badges: false,
-        definitions: parse_icon_definitions(value, base_dir),
+        definitions: parse_icon_definitions(value, base_dir, root),
         file: value.get("file").and_then(Value::as_str).map(str::to_string),
         folder: value.get("folder").and_then(Value::as_str).map(str::to_string),
         folder_expanded: value
@@ -1576,10 +1809,30 @@ pub fn parse_icon_theme_json(
 
 /// Load an icon theme JSON file from disk.
 pub fn load_icon_theme_file(path: &Path, id: &str, fallback_label: &str) -> Result<IconTheme, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    let value = super::settings::parse_jsonc(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
-    parse_icon_theme_json(&value, base_dir, id, fallback_label)
+    let (resolved_path, text) = read_theme_text(path, None)?;
+    let value = super::settings::parse_jsonc(&text)
+        .map_err(|e| format!("{}: {e}", resolved_path.display()))?;
+    let base_dir = resolved_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."));
+    parse_icon_theme_json_with_root(&value, base_dir, None, id, fallback_label)
+}
+
+/// Load an icon theme contributed by an extension, keeping icon paths inside
+/// `root`.
+pub(crate) fn load_icon_theme_file_in_root(
+    path: &Path,
+    root: &Path,
+    id: &str,
+    fallback_label: &str,
+) -> Result<IconTheme, String> {
+    let (resolved_path, text) = read_theme_text(path, Some(root))?;
+    let value = super::settings::parse_jsonc(&text)
+        .map_err(|e| format!("{}: {e}", resolved_path.display()))?;
+    let base_dir = resolved_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."));
+    parse_icon_theme_json_with_root(&value, base_dir, Some(root), id, fallback_label)
 }
 
 fn glyph_icon_theme(
@@ -1789,6 +2042,44 @@ mod tests {
     }
 
     #[test]
+    fn extension_color_theme_rejects_css_injection_values() {
+        let value = serde_json::json!({
+            "name": "Injected",
+            "colors": {
+                "editor.background":
+                    "#101010; } body { background: url(https://evil.example/x) }",
+                "editor.foreground": "rgb(1, 2, 3)",
+                "sideBar.background": "red"
+            },
+            "tokenColors": [
+                {
+                    "scope": "comment",
+                    "settings": { "foreground": "#008800; background: url(x)" }
+                },
+                {
+                    "scope": "keyword",
+                    "settings": { "foreground": "hsl(120 50% 50%)" }
+                }
+            ]
+        });
+        let theme = parse_color_theme_json(
+            &value,
+            Path::new("/tmp"),
+            "ext.injected",
+            "Injected",
+            None,
+        )
+        .unwrap();
+        assert_eq!(theme.vars["bg"], "#1f1f1f");
+        assert_eq!(theme.vars["fg"], "rgb(1, 2, 3)");
+        assert_eq!(theme.vars["sidebar-bg"], "red");
+        assert_eq!(theme.vars["tk-comment"], "#6a9955");
+        assert_eq!(theme.vars["tk-keyword"], "hsl(120 50% 50%)");
+        assert!(!theme.css().contains("url("));
+        assert!(!theme.css().contains('}'));
+    }
+
+    #[test]
     fn parses_icon_theme_json_and_resolves_associations() {
         let dir = std::env::temp_dir().join(format!("bucode-icon-theme-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1887,6 +2178,7 @@ mod tests {
             "%theme%".to_string(),
             Theme::Dark,
             PathBuf::from("/missing/theme.json"),
+            PathBuf::from("/missing"),
             "ext".to_string(),
             "%theme%".to_string(),
             "%theme%".to_string(),
@@ -1929,6 +2221,7 @@ mod tests {
             "ext.icons".to_string(),
             "%icons%".to_string(),
             PathBuf::from("/missing/icons.json"),
+            PathBuf::from("/missing"),
             "ext".to_string(),
             "%icons%".to_string(),
             "%icons%".to_string(),
@@ -2084,6 +2377,209 @@ mod tests {
         assert_eq!(theme.vars.get("tk-comment").map(String::as_str), Some("#112233"));
         assert_eq!(theme.vars.get("bg").map(String::as_str), Some("#010203"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn icon_glyph_style_rejects_css_injection_from_untrusted_fields() {
+        let value = serde_json::json!({
+            "iconDefinitions": {
+                "bad": {
+                    "fontCharacter": "X",
+                    "fontColor": "#fff; background: url(https://evil.example/x)",
+                    "fontSize": "12px; position: fixed"
+                },
+                "bad_fn": {
+                    "fontCharacter": "F",
+                    "fontColor": "url(https://evil.example/x)"
+                },
+                "good": {
+                    "fontCharacter": "Y",
+                    "fontColor": "rgba(1, 2, 3, 0.5)",
+                    "fontSize": "150%"
+                },
+                "named": {
+                    "fontCharacter": "Z",
+                    "fontColor": "red",
+                    "fontSize": "1.2em"
+                }
+            }
+        });
+        let theme =
+            parse_icon_theme_json(&value, Path::new("/tmp"), "ext.icons", "Fallback").unwrap();
+        let bad = theme.definition("bad").unwrap();
+        assert_eq!(bad.font_color, None);
+        assert_eq!(bad.font_size, None);
+        let style = bad.glyph_style.as_deref().unwrap();
+        assert_eq!(style, "color: #cccccc;");
+        assert!(!style.contains("url"));
+        assert!(!style.contains("position"));
+
+        let bad_fn = theme.definition("bad_fn").unwrap();
+        assert_eq!(bad_fn.font_color, None);
+        assert_eq!(bad_fn.glyph_style.as_deref(), Some("color: #cccccc;"));
+
+        let good = theme.definition("good").unwrap();
+        assert_eq!(
+            good.glyph_style.as_deref(),
+            Some("color: rgba(1, 2, 3, 0.5);font-size: 150%;")
+        );
+        let named = theme.definition("named").unwrap();
+        assert_eq!(
+            named.glyph_style.as_deref(),
+            Some("color: red;font-size: 1.2em;")
+        );
+    }
+
+    #[test]
+    fn root_aware_color_theme_loader_rejects_paths_outside_extension_root() {
+        let base = std::env::temp_dir().join(format!(
+            "bucode-theme-root-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("ext");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(root.join("themes")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(
+            outside.join("secret.json"),
+            r##"{ "name": "Secret", "colors": { "editor.background": "#010203" } }"##,
+        )
+        .unwrap();
+        std::fs::write(
+            outside.join("tokens.json"),
+            r##"[{ "scope": "comment", "settings": { "foreground": "#112233" } }]"##,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("themes/tokens.json"),
+            r##"[{ "scope": "comment", "settings": { "foreground": "#445566" } }]"##,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("themes/valid.json"),
+            r##"{ "name": "Valid", "tokenColors": "tokens.json" }"##,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("themes/escape-include.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "name": "Escape Include",
+                "include": "../../outside/secret.json"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("themes/escape-tokens.json"),
+            r##"{ "name": "Escape Tokens", "tokenColors": "../../outside/tokens.json" }"##,
+        )
+        .unwrap();
+
+        let valid = load_color_theme_file_in_root(
+            &root.join("themes/valid.json"),
+            &root,
+            "valid",
+            "Valid",
+        )
+        .unwrap();
+        assert_eq!(
+            valid.vars.get("tk-comment").map(String::as_str),
+            Some("#445566")
+        );
+
+        assert!(load_color_theme_file_in_root(
+            &root.join("themes/escape-include.json"),
+            &root,
+            "escape",
+            "Escape",
+        )
+        .is_err());
+        assert!(load_color_theme_file_in_root(
+            &root.join("themes/escape-tokens.json"),
+            &root,
+            "escape-tokens",
+            "Escape",
+        )
+        .is_err());
+        assert!(load_color_theme_file_in_root(
+            &outside.join("secret.json"),
+            &root,
+            "outside",
+            "Outside",
+        )
+        .is_err());
+        assert!(resolve_theme_contribution_path(&outside.join("secret.json"), &root).is_none());
+        assert_eq!(
+            resolve_theme_contribution_path(&root.join("themes/valid.json"), &root),
+            Some(root.join("themes/valid.json").canonicalize().unwrap())
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn root_aware_icon_theme_loader_rejects_escaped_icon_paths() {
+        let base = std::env::temp_dir().join(format!(
+            "bucode-icon-root-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("ext");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(root.join("icons")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(root.join("icons/valid.svg"), "<svg/>").unwrap();
+        std::fs::write(outside.join("outside.svg"), "<svg/>").unwrap();
+        std::fs::write(
+            root.join("icons/theme.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "label": "Icons",
+                "iconDefinitions": {
+                    "valid": { "iconPath": "./valid.svg" },
+                    "relative_escape": { "iconPath": "../../outside/outside.svg" },
+                    "absolute_escape": { "iconPath": outside.join("outside.svg").to_string_lossy() }
+                },
+                "file": "valid"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let theme = load_icon_theme_file_in_root(
+            &root.join("icons/theme.json"),
+            &root,
+            "icons",
+            "Icons",
+        )
+        .unwrap();
+        let valid = theme.definition("valid").unwrap();
+        assert!(valid.icon_path.as_ref().is_some_and(|path| path.ends_with("icons/valid.svg")));
+        assert!(valid.icon_path_css.is_some());
+        assert!(theme.definition("relative_escape").is_none());
+        assert!(theme.definition("absolute_escape").is_none());
+
+        #[cfg(unix)]
+        {
+            let link = root.join("icons/link.svg");
+            std::os::unix::fs::symlink(outside.join("outside.svg"), &link).unwrap();
+            std::fs::write(
+                root.join("icons/link-theme.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "label": "Link Icons",
+                    "iconDefinitions": { "link": { "iconPath": "./link.svg" } }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let linked = load_icon_theme_file_in_root(
+                &root.join("icons/link-theme.json"),
+                &root,
+                "link-icons",
+                "Link Icons",
+            )
+            .unwrap();
+            assert!(linked.definition("link").is_none());
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

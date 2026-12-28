@@ -12,8 +12,8 @@ use crate::model::settings::Theme;
 use crate::model::syntax::Language;
 use crate::model::theme::{
     ColorTheme, IconDefinition, IconTheme, find_color_theme, find_color_theme_index,
-    find_icon_theme, find_icon_theme_index, load_color_theme_file, load_icon_theme_file,
-    theme_kind_for_ui_theme,
+    find_icon_theme, find_icon_theme_index, load_color_theme_file_in_root,
+    load_icon_theme_file_in_root, resolve_theme_contribution_path, theme_kind_for_ui_theme,
 };
 
 use super::{PalettePayload, Workbench};
@@ -70,6 +70,9 @@ impl Workbench {
     /// Re-resolve the active color and icon theme from settings. Called after
     /// settings load, palette selection and extension theme discovery.
     pub(super) fn apply_theme_state(&mut self) {
+        // A hover preview may point at an extension theme that just went away
+        // (or whose label changed); never keep a stale preview active.
+        self.clear_theme_preview();
         let color_name = self.settings.color_theme.clone();
         self.ensure_color_theme_loaded(&color_name);
         let icon_name = self.settings.icon_theme.clone();
@@ -121,7 +124,7 @@ impl Workbench {
             return true;
         };
         let id = theme.id.clone();
-        match load_color_theme_file(&path, &id, &meta.fallback_label) {
+        match load_color_theme_file_in_root(&path, &meta.root, &id, &meta.fallback_label) {
             Ok(theme) => {
                 let theme = theme.apply_contribution(&meta);
                 let label = theme.label.clone();
@@ -154,7 +157,7 @@ impl Workbench {
             return true;
         };
         let id = theme.id.clone();
-        match load_icon_theme_file(&meta.path, &id, &meta.fallback_label) {
+        match load_icon_theme_file_in_root(&meta.path, &meta.root, &id, &meta.fallback_label) {
             Ok(theme) => {
                 let theme = theme.apply_contribution(&meta);
                 let label = theme.label.clone();
@@ -253,7 +256,12 @@ impl Workbench {
                 continue;
             }
             for contribution in &ext.themes {
-                if contribution.path.as_os_str().is_empty() {
+                let Some(path) =
+                    resolve_theme_contribution_path(&contribution.path, &ext.path)
+                else {
+                    continue;
+                };
+                if !path.is_file() {
                     continue;
                 }
                 let id = if contribution.id.is_empty() {
@@ -277,7 +285,8 @@ impl Workbench {
                     id,
                     label,
                     kind,
-                    contribution.path.clone(),
+                    path,
+                    ext.path.clone(),
                     ext.id.clone(),
                     contribution.label.clone(),
                     fallback,
@@ -285,7 +294,12 @@ impl Workbench {
                 ));
             }
             for contribution in &ext.icon_themes {
-                if contribution.path.as_os_str().is_empty() {
+                let Some(path) =
+                    resolve_theme_contribution_path(&contribution.path, &ext.path)
+                else {
+                    continue;
+                };
+                if !path.is_file() {
                     continue;
                 }
                 let id = if contribution.id.is_empty() {
@@ -306,7 +320,8 @@ impl Workbench {
                 icon_themes.push(IconTheme::unloaded(
                     id,
                     label,
-                    contribution.path.clone(),
+                    path,
+                    ext.path.clone(),
                     ext.id.clone(),
                     contribution.label.clone(),
                     fallback,
@@ -543,5 +558,103 @@ mod tests {
         let first = shared_theme_decls(css);
         let second = shared_theme_decls(css);
         assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn apply_theme_state_clears_stale_previews() {
+        let cfg = std::env::temp_dir().join(format!(
+            "bucode-themes-preview-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&cfg);
+        let mut wb = Workbench::new_with_config(None, Some(cfg.clone()));
+        assert!(wb.preview_color_theme.is_none());
+        wb.preview_color_theme = wb.builtin_color_themes.first().cloned();
+        wb.preview_icon_theme = wb.builtin_icon_themes.first().cloned();
+        wb.apply_theme_state();
+        assert!(wb.preview_color_theme.is_none());
+        assert!(wb.preview_icon_theme.is_none());
+        drop(wb);
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn load_extension_themes_skips_paths_outside_extension_root() {
+        use crate::services::exthost::{
+            ExtensionInfo, IconThemeContribution, ThemeContribution,
+        };
+
+        let base = std::env::temp_dir().join(format!(
+            "bucode-themes-contribution-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("ext");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(root.join("themes")).unwrap();
+        std::fs::create_dir_all(root.join("icons")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(
+            root.join("themes/valid.json"),
+            r##"{ "name": "Valid Theme", "colors": { "editor.background": "#010203" } }"##,
+        )
+        .unwrap();
+        std::fs::write(root.join("icons/valid.svg"), "<svg/>").unwrap();
+        std::fs::write(
+            root.join("icons/theme.json"),
+            r##"{ "label": "Valid Icons", "iconDefinitions": { "a": { "iconPath": "./valid.svg" } }, "file": "a" }"##,
+        )
+        .unwrap();
+        std::fs::write(
+            outside.join("evil.json"),
+            r##"{ "name": "Evil", "colors": { "editor.background": "#ffffff" } }"##,
+        )
+        .unwrap();
+
+        let mut wb = Workbench::new_with_config(None, Some(base.join("cfg")));
+        let mut ext = ExtensionInfo {
+            id: "acme.themes".to_string(),
+            enabled: true,
+            path: root.clone(),
+            ..Default::default()
+        };
+        ext.themes.push(ThemeContribution {
+            id: "acme.valid".to_string(),
+            label: "Valid Theme".to_string(),
+            path: root.join("themes/valid.json"),
+            ..Default::default()
+        });
+        ext.themes.push(ThemeContribution {
+            id: "acme.evil".to_string(),
+            label: "Evil Theme".to_string(),
+            path: outside.join("evil.json"),
+            ..Default::default()
+        });
+        ext.themes.push(ThemeContribution {
+            id: "acme.missing".to_string(),
+            label: "Missing Theme".to_string(),
+            path: root.join("themes/missing.json"),
+            ..Default::default()
+        });
+        ext.icon_themes.push(IconThemeContribution {
+            id: "acme.icons".to_string(),
+            label: "Valid Icons".to_string(),
+            path: root.join("icons/theme.json"),
+            ..Default::default()
+        });
+        ext.icon_themes.push(IconThemeContribution {
+            id: "acme.evil-icons".to_string(),
+            label: "Evil Icons".to_string(),
+            path: outside.join("evil.json"),
+            ..Default::default()
+        });
+        wb.extensions.push(ext);
+        wb.load_extension_themes();
+        assert_eq!(wb.extension_color_themes.len(), 1);
+        assert_eq!(wb.extension_color_themes[0].label, "Valid Theme");
+        assert_eq!(wb.extension_icon_themes.len(), 1);
+        assert_eq!(wb.extension_icon_themes[0].label, "Valid Icons");
+        drop(wb);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
