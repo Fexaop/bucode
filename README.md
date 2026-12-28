@@ -39,12 +39,15 @@ process only when VS Code-style extensions are used.
 
 - Rope-backed documents, TextMate syntax highlighting, minimap, breadcrumbs,
   word wrap, folding, multi-cursor, find/replace, bracket matching, undo/redo,
-  auto-indent, and save/auto-save.
+  auto-indent, save/auto-save, and snippet expansion with nested
+  placeholders, choices, mirroring across repeated stops, regex/canonical
+  transforms, and tab-stop navigation.
 - LSP and extension-provider completion, hover, diagnostics, go-to-definition,
-  references, rename, code actions, formatting, document symbols, and
-  configurable indentation/comment/auto-closing/word rules from language
-  configuration. Rust, C/C++, Go, and TypeScript/JavaScript servers are
-  detected on `PATH`; configure others with `bucode.lspServers`.
+  references, rename, code actions, formatting, document symbols, signature
+  help, inlay hints, code lenses, and configurable
+  indentation/comment/auto-closing/word rules from language configuration.
+  Rust, C/C++, Go, and TypeScript/JavaScript servers are detected on `PATH`;
+  configure others with `bucode.lspServers`.
 - Inline completion providers render ghost text in the editor and accept or
   reject through VS Code-compatible commands and keybindings.
 - Split editor groups, per-workspace session restore, and configurable
@@ -55,8 +58,34 @@ process only when VS Code-style extensions are used.
 - Explorer, workspace search, Git source control, Run and Debug, Extensions,
   graphical Settings, Problems, Output, Debug Console, and an integrated PTY
   terminal.
-- DAP debugging with launch/attach configurations, breakpoints, stack,
-  variables, watches, stepping, and Debug Console evaluation.
+- DAP debugging with launch/attach configurations, compound launch
+  configurations with selectable child sessions (call stack, variables,
+  stepping/continue/pause), `${input:...}` promptString/pickString/command
+  prompts, source breakpoints with conditions, hit counts and logpoints,
+  inline source breakpoints at character columns, function breakpoints with
+  conditions, data breakpoints from variables,
+  persisted source/function/data breakpoints and exception-filter selections
+  per workspace, reverse `runInTerminal` (integrated or external kind, with
+  null env removal) and `startDebugging` (launch inputs and compounds)
+  requests, `preLaunchTask` gating from `tasks.json` (including
+  `dependsOn`/compound task chains, including parallel `dependsOrder`) or
+  extension task providers, stack,
+  expandable variables with named/indexed paging (including compound child
+  sessions) and set-value editing, editable and expandable watches, stepping,
+  and Debug Console evaluation with input history and adapter-driven
+  expression completion. The extension host's `vscode.debug` API mirrors the
+  active session and source/function breakpoints, including `FunctionBreakpoint`
+  construction, add/remove calls, conditions/hit conditions, inline
+  `SourceBreakpoint` columns and verification events, synchronized with the
+  core breakpoint store and DAP `setBreakpoints`/`setFunctionBreakpoints`. The shim also supports debug configuration
+  providers (`resolveDebugConfiguration`,
+  `resolveDebugConfigurationWithSubstitutedVariables`,
+  `provideDebugConfigurations`, F5 launch resolution), debug adapter
+  descriptor factories (`DebugAdapterExecutable` command/args/cwd/env and TCP
+  `DebugAdapterServer` descriptors, including compound children), debug
+  adapter trackers with raw
+  DAP message hooks, custom session events, `activeDebugConsole`
+  append/appendLine and active-session change events.
 - Built-in dark/light/high-contrast and popular color themes; VS Code-format
   color and icon themes can be loaded from extensions.
 - Open VSX search and local VSIX install/update/uninstall. Extension folders
@@ -67,7 +96,25 @@ process only when VS Code-style extensions are used.
   tree views, sidebar webview views, webview panels with serializers, URI
   handlers, virtual documents/filesystems, file watchers, custom editors, and
   status bar items.
-- File watching, async workspace search, and a native client-side title bar.
+  The extension host also supports notifications with action buttons,
+  `window.showQuickPick`, `window.showInputBox`, multiple concurrent extension
+  terminals (`createTerminal`, `sendText`, `show`, `dispose`, per-terminal
+  PTY/output and tab switching), snippet insertion (`TextEditor.insertSnippet`
+  / `SnippetString`), language providers for completion, hover, definition,
+  references, document symbols, document and range formatting, folding ranges,
+  semantic tokens (document/range providers with `SemanticTokensLegend` and
+  `SemanticTokensBuilder`), signature help (`SignatureHelp` /
+  `SignatureInformation` / `ParameterInformation`, auto-triggered on `(`/`,`
+  or via Trigger Parameter Hints), inline inlay hints (`InlayHint` /
+  `InlayHintKind` / `InlayHintLabelPart`, type/parameter labels with padding
+  and tooltips), clickable code lenses (`CodeLens`,
+  `registerCodeLensProvider` with optional `resolveCodeLens`), task providers
+  (`registerTaskProvider`, `fetchTasks`, `executeTask`) with shell/process/
+  custom executions, background flags, `TaskExecution.terminate()` and
+  contributed problem matchers feeding the Problems panel, and incremental
+  document sync.
+- File watching, async workspace search with case/whole-word/regex modes and
+  include/exclude glob filters, and a native client-side title bar.
 
 ## Installation
 
@@ -202,16 +249,42 @@ settings, themes, debugging, extensions, and VSIX/marketplace flows.
 The implementation is intentionally a focused workbench, not a complete VS
 Code clone. Current limitations include:
 
-- The extension shim implements a focused subset of the VS Code API. Webviews
-  render a native HTML subset and do not execute extension JavaScript;
-  extension providers cover common language features, with capability coverage
-  still narrower than full VS Code. The debug shim mirrors the active core
-  session and does not expose console/tracker APIs.
-- Debugging supports one stdio session; breakpoint conditions/logpoints,
-  variable editing/expansion, and several adapter features are not implemented.
-- Editor groups are limited to two; language features depend on the configured
-  LSP server or extension provider. Folding and syntax resynchronization are
-  heuristic in some cases.
+- The extension shim implements a focused subset of the VS Code API.
+  Webviews render a native HTML subset and do not execute extension
+  JavaScript; extension providers cover common language features, with
+  capability coverage still narrower than full VS Code. Chat participants,
+  language-model providers, tree views, sidebar webview views, webview panel
+  serializers, URI handlers, virtual documents/filesystems, file watchers,
+  custom editors, pseudoterminal terminals/tasks, and Open VSX
+  marketplace/VSIX installs are implemented with the limits described above.
+  The debug shim mirrors the active core session, debug configuration
+  providers, executable/TCP adapter descriptor factories, adapter trackers,
+  custom session events and the Debug Console API, though several adapter
+  features remain unimplemented.
+- Debugging runs a primary stdio session plus compound child sessions;
+  breakpoint conditions, hit conditions and logpoints are evaluated, expandable
+  variables with named/mixed indexed paging and `setVariable` editing are
+  supported, watch expressions can be edited and expanded into child variables,
+  `launch.json` supports `promptString`/`pickString`/`command` inputs and
+  compounds start member sessions concurrently with selectable per-child call
+  stacks, variables, stepping, console evaluation and watches, and the Debug
+  Console supports history recall and `completions` requests. Source, function,
+  data and exception-filter breakpoints are handled through DAP requests and
+  persisted in the workspace session file across restarts/reloads; adapter
+  `runInTerminal` launches integrated terminals, runs `kind: external` commands
+  detached outside the integrated terminal, and removes inherited env vars set
+  to null; `startDebugging` resolves launch inputs and inline or named
+  compounds into concurrent child sessions, while other reverse DAP requests
+  are declined cleanly; compound child sessions page variables and
+  `preLaunchTask` runs named shell/process tasks from `tasks.json` (including
+  nested `dependsOn` and compound task chains, with `dependsOrder: "sequence"`
+  barriers and `"parallel"` fan-out in concurrent task terminals) or extension
+  task providers before launch, though platform-specific task overrides and
+  extension-provider `dependsOn` composition are not implemented; `command`
+  inputs require an extension-host command.
+- Editor groups support nested horizontal/vertical grids (Split Editor Right/
+  Down). Language features depend on the configured LSP server or extension
+  provider. Folding and syntax resynchronization are heuristic in some cases.
 - Git is CLI-based; workspace search has file/result limits; the terminal is a
   focused VT100 implementation.
 - Linux/X11 is the primary tested platform. macOS is experimental, Windows is

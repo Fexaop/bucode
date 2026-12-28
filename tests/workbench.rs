@@ -8,8 +8,8 @@ use blenderui::prelude::*;
 use bucode::model::document::Position;
 use bucode::model::settings::Theme;
 use bucode::workbench::{
-    BREADCRUMB_H, InputPurpose, LINE_H, Overlay, PaletteMode, PanelTab, SidebarView, TAB_H,
-    TEXT_PAD, TITLE_H, Workbench,
+    BREADCRUMB_H, EditorLayout, InputPurpose, LINE_H, Overlay, PaletteMode, PanelTab,
+    SidebarView, SplitOrientation, TAB_H, TEXT_PAD, TITLE_H, Workbench,
 };
 
 static CONFIG_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -1819,6 +1819,6269 @@ exports.deactivate = function () {};
 }
 
 #[test]
+fn extension_notifications_quick_pick_and_input_box_work_in_workbench() {
+    let dir = temp_dir("exthost-ui");
+    let file = dir.join("sample.txt");
+    std::fs::write(&file, "hello").unwrap();
+    let cfg = temp_config("exthost-ui");
+    let ext_dir = cfg.join("extensions").join("ui-ext");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("package.json"),
+        r#"{
+            "name": "ui-ext",
+            "displayName": "UI Extension",
+            "version": "1.0.0",
+            "main": "./extension.js",
+            "activationEvents": ["onCommand:sample.ui"],
+            "contributes": {
+                "commands": [
+                    { "command": "sample.ui", "title": "UI", "category": "Sample" }
+                ]
+            }
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("extension.js"),
+        r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  vscode.commands.registerCommand('sample.ui', async () => {
+    const action = await vscode.window.showInformationMessage('Choose action', 'Apply', 'Dismiss');
+    vscode.window.showInformationMessage('action:' + action);
+    const picked = await vscode.window.showQuickPick(
+      ['Alpha', { label: 'Beta', description: 'second choice' }],
+      { placeHolder: 'Pick a target', title: 'Targets' }
+    );
+    vscode.window.showInformationMessage('pick:' + (typeof picked === 'string' ? picked : picked && picked.label));
+    const text = await vscode.window.showInputBox({ prompt: 'Enter value', placeHolder: 'value here', value: 'pre' });
+    vscode.window.showInformationMessage('input:' + text);
+    return 'done';
+  });
+};
+"#,
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        let ready = pump_until(cx, w, &h, timeout, |wb| {
+            wb.exthost_ready
+                && wb
+                    .ext_commands
+                    .iter()
+                    .any(|c| c.command == "sample.ui" && c.title == "UI")
+        });
+        assert!(ready, "extension host did not become ready");
+        let host = wb(&h, cx).exthost.clone().expect("extension host");
+        assert!(host.execute_command("sample.ui", 1));
+
+        // Actionable notification appears as a toast with clickable buttons.
+        let got_notify = pump_until(cx, w, &h, timeout, |wb| {
+            wb.ext_notifications
+                .iter()
+                .any(|n| n.message == "Choose action")
+        });
+        assert!(got_notify, "actionable notification did not arrive");
+        let (note_id, action_btn) = {
+            let wb = wb(&h, cx);
+            let note = wb
+                .ext_notifications
+                .iter()
+                .find(|n| n.message == "Choose action")
+                .expect("notification");
+            let id = note.request_id;
+            let bounds = cx
+                .element_bounds(w, &format!("ext-notification-{id}-action-0"))
+                .expect("notification action button");
+            (id, bounds)
+        };
+        assert!(
+            cx.element_bounds(w, &format!("ext-notification-{note_id}"))
+                .is_some()
+        );
+        cx.simulate_click(w, action_btn.origin.x + 8.0, action_btn.origin.y + 8.0);
+        cx.draw(w);
+        assert!(
+            !wb(&h, cx)
+                .ext_notifications
+                .iter()
+                .any(|n| n.request_id == note_id)
+        );
+
+        // The awaited promise resolves to the clicked item; its follow-up
+        // message arrives and the extension proceeds to QuickPick.
+        let got_pick = pump_until(cx, w, &h, timeout, |wb| {
+            matches!(
+                &wb.overlay,
+                Overlay::ExtPick(state) if state.kind == "quickPick" && state.title == "Targets"
+            )
+        });
+        assert!(got_pick, "QuickPick overlay did not open");
+        assert!(
+            wb(&h, cx)
+                .notifications
+                .iter()
+                .any(|n| n.text == "action:Apply")
+        );
+        let (items, placeholder) = {
+            let wb = wb(&h, cx);
+            let state = match &wb.overlay {
+                Overlay::ExtPick(state) => state,
+                _ => panic!("expected extension quick pick"),
+            };
+            let items = state.items.iter().map(|i| i.label.clone()).collect::<Vec<_>>();
+            (items, state.placeholder.clone())
+        };
+        assert_eq!(items, vec!["Alpha", "Beta"]);
+        assert_eq!(placeholder, "Pick a target");
+        // Filter the QuickPick and choose the second, object-typed item.
+        type_str(cx, w, "bet");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+
+        // InputBox reuses the input overlay, prefilled with options.value.
+        let got_input = pump_until(cx, w, &h, timeout, |wb| {
+            matches!(
+                &wb.overlay,
+                Overlay::ExtInput(state) if state.kind == "inputBox" && state.value == "pre"
+            )
+        });
+        assert!(got_input, "InputBox overlay did not open");
+        assert!(
+            wb(&h, cx)
+                .notifications
+                .iter()
+                .any(|n| n.text == "pick:Beta")
+        );
+        type_str(cx, w, "fix");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+
+        let got_result = pump_until(cx, w, &h, timeout, |wb| {
+            let has_output = wb
+                .notifications
+                .iter()
+                .any(|n| n.text == "input:prefix");
+            let handled = wb.docs[0].doc.text() == "hello"
+                && wb
+                    .lsp_output
+                    .iter()
+                    .any(|line| line.contains("typed") || line.contains("input:prefix"));
+            has_output && handled
+        });
+        assert!(
+            got_result,
+            "InputBox result did not reach the extension: notifications={:?}",
+            wb(&h, cx)
+                .notifications
+                .iter()
+                .map(|n| n.text.clone())
+                .collect::<Vec<_>>()
+        );
+        // Close a notification via its × button.
+        let final_id = {
+            let wb = wb(&h, cx);
+            wb.notifications
+                .iter()
+                .find(|n| n.text == "input:prefix")
+                .expect("input result notification")
+                .id
+        };
+        let close = cx
+            .element_bounds(w, &format!("notification-close-{final_id}"))
+            .expect("notification close button");
+        cx.simulate_click(w, close.origin.x + 8.0, close.origin.y + 8.0);
+        cx.draw(w);
+        assert!(
+            !wb(&h, cx)
+                .notifications
+                .iter()
+                .any(|n| n.id == final_id)
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn extension_terminal_api_runs_in_workbench_terminal_panel() {
+    let dir = temp_dir("exthost-term");
+    let file = dir.join("sample.txt");
+    std::fs::write(&file, "hello").unwrap();
+    let cfg = temp_config("exthost-term");
+    let ext_dir = cfg.join("extensions").join("term-ext");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("package.json"),
+        r#"{
+            "name": "term-ext",
+            "displayName": "Terminal Extension",
+            "version": "1.0.0",
+            "main": "./extension.js",
+            "activationEvents": ["onCommand:sample.term"],
+            "contributes": {
+                "commands": [
+                    { "command": "sample.term", "title": "Run in Terminal", "category": "Sample" },
+                    { "command": "sample.term.dispose", "title": "Dispose Terminal", "category": "Sample" }
+                ]
+            }
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("extension.js"),
+        r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  vscode.commands.registerCommand('sample.term', () => {
+    const terminal = vscode.window.createTerminal({
+      name: 'Ext Term',
+      shellPath: '/bin/sh',
+      cwd: vscode.workspace.rootPath,
+    });
+    terminal.show();
+    terminal.sendText('printf EXT_TERM_OK\\n');
+    return true;
+  });
+  vscode.commands.registerCommand('sample.term.dispose', () => {
+    for (const terminal of vscode.window.terminals) terminal.dispose();
+    vscode.window.showInformationMessage('terminals:' + vscode.window.terminals.length);
+    return true;
+  });
+};
+"#,
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        let ready = pump_until(cx, w, &h, timeout, |wb| {
+            wb.exthost_ready
+                && wb
+                    .ext_commands
+                    .iter()
+                    .any(|c| c.command == "sample.term")
+        });
+        assert!(ready, "extension host did not become ready");
+        let host = wb(&h, cx).exthost.clone().expect("extension host");
+        assert!(host.execute_command("sample.term", 1));
+        let output_seen = pump_until(cx, w, &h, timeout, |wb| {
+            wb.panel_visible
+                && wb.panel_tab == bucode::workbench::PanelTab::Terminal
+                && wb.ext_terminal_name.as_deref() == Some("Ext Term")
+                && wb
+                    .terminal
+                    .as_ref()
+                    .is_some_and(|t| t.model.all_text().contains("EXT_TERM_OK"))
+        });
+        assert!(
+            output_seen,
+            "extension terminal output missing: terminal={:?} panel_visible={} tab={:?}",
+            wb(&h, cx).terminal.as_ref().map(|t| t.model.all_text()),
+            wb(&h, cx).panel_visible,
+            wb(&h, cx).panel_tab
+        );
+        assert!(host.execute_command("sample.term.dispose", 2));
+        let disposed = pump_until(cx, w, &h, timeout, |wb| {
+            wb.terminal.is_none()
+                && wb.ext_terminal_id.is_none()
+                && wb
+                    .notifications
+                    .iter()
+                    .any(|n| n.text == "terminals:0")
+        });
+        assert!(
+            disposed,
+            "extension terminal was not disposed: terminal={} status={:?}",
+            wb(&h, cx).terminal.is_some(),
+            wb(&h, cx).status_message
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn multiple_extension_terminals_run_show_switch_and_dispose_independently() {
+    let dir = temp_dir("exthost-multi-term");
+    let file = dir.join("sample.txt");
+    std::fs::write(&file, "hello").unwrap();
+    let cfg = temp_config("exthost-multi-term");
+    let ext_dir = cfg.join("extensions").join("multi-term-ext");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("package.json"),
+        r#"{
+            "name": "multi-term-ext",
+            "displayName": "Multi Terminal Extension",
+            "version": "1.0.0",
+            "main": "./extension.js",
+            "activationEvents": ["*"],
+            "contributes": {
+                "commands": [
+                    { "command": "multi.create", "title": "Create Two Terminals" },
+                    { "command": "multi.show1", "title": "Show Terminal One" },
+                    { "command": "multi.show2", "title": "Show Terminal Two" },
+                    { "command": "multi.dispose1", "title": "Dispose Terminal One" },
+                    { "command": "multi.dispose2", "title": "Dispose Terminal Two" }
+                ]
+            }
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("extension.js"),
+        r#"
+const vscode = require('vscode');
+let one;
+let two;
+exports.activate = function () {
+  vscode.commands.registerCommand('multi.create', function () {
+    const root = vscode.workspace.rootPath;
+    one = vscode.window.createTerminal({ name: 'Term One', shellPath: '/bin/sh', cwd: root });
+    one.sendText("printf 'TERM_ONE_OK\\n'");
+    two = vscode.window.createTerminal({ name: 'Term Two', shellPath: '/bin/sh', cwd: root });
+    two.sendText("printf 'TERM_TWO_OK\\n'");
+    vscode.window.showInformationMessage('multi:created:' + vscode.window.terminals.length);
+    return true;
+  });
+  vscode.commands.registerCommand('multi.show1', function () {
+    one.show();
+    vscode.window.showInformationMessage(
+      'multi:show1:' + String(vscode.window.activeTerminal && vscode.window.activeTerminal.name)
+    );
+    return true;
+  });
+  vscode.commands.registerCommand('multi.show2', function () {
+    two.show();
+    vscode.window.showInformationMessage(
+      'multi:show2:' + String(vscode.window.activeTerminal && vscode.window.activeTerminal.name)
+    );
+    return true;
+  });
+  vscode.commands.registerCommand('multi.dispose1', function () {
+    one.dispose();
+    vscode.window.showInformationMessage('multi:disposed1:' + vscode.window.terminals.length);
+    return true;
+  });
+  vscode.commands.registerCommand('multi.dispose2', function () {
+    two.dispose();
+    vscode.window.showInformationMessage('multi:disposed2:' + vscode.window.terminals.length);
+    return true;
+  });
+};
+"#,
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        let ready = pump_until(cx, w, &h, timeout, |wb| {
+            wb.exthost_ready
+                && wb.ext_commands.iter().any(|c| c.command == "multi.create")
+        });
+        assert!(ready, "extension host did not become ready");
+        let host = wb(&h, cx).exthost.clone().expect("extension host");
+        assert!(host.execute_command("multi.create", 1));
+        let created = pump_until(cx, w, &h, timeout, |wb| {
+            wb.ext_terminal_name.as_deref() == Some("Term One")
+                && wb.ext_terminals.len() == 1
+                && wb.ext_terminals[0].name == "Term Two"
+                && wb
+                    .terminal
+                    .as_ref()
+                    .is_some_and(|view| view.model.all_text().contains("TERM_ONE_OK"))
+                && wb.ext_terminals[0]
+                    .view
+                    .model
+                    .all_text()
+                    .contains("TERM_TWO_OK")
+                && wb
+                    .notifications
+                    .iter()
+                    .any(|note| note.text == "multi:created:2")
+        });
+        assert!(
+            created,
+            "two extension terminals did not run concurrently: primary={:?} extras={:?} primary_text={:?} extra_text={:?} notes={:?}",
+            wb(&h, cx).ext_terminal_name,
+            wb(&h, cx)
+                .ext_terminals
+                .iter()
+                .map(|terminal| (terminal.id.clone(), terminal.name.clone()))
+                .collect::<Vec<_>>(),
+            wb(&h, cx)
+                .terminal
+                .as_ref()
+                .map(|view| view.model.all_text()),
+            wb(&h, cx)
+                .ext_terminals
+                .first()
+                .map(|terminal| terminal.view.model.all_text()),
+            wb(&h, cx)
+                .notifications
+                .iter()
+                .map(|note| note.text.clone())
+                .collect::<Vec<_>>()
+        );
+        // Show the second terminal: primary/secondary swap while both sessions
+        // keep their independent output.
+        assert!(host.execute_command("multi.show2", 2));
+        let shown_two = pump_until(cx, w, &h, timeout, |wb| {
+            wb.panel_visible
+                && wb.panel_tab == bucode::workbench::PanelTab::Terminal
+                && wb.ext_terminal_name.as_deref() == Some("Term Two")
+                && wb.ext_terminals.len() == 1
+                && wb.ext_terminals[0].name == "Term One"
+                && wb
+                    .terminal
+                    .as_ref()
+                    .is_some_and(|view| view.model.all_text().contains("TERM_TWO_OK"))
+                && wb.ext_terminals[0]
+                    .view
+                    .model
+                    .all_text()
+                    .contains("TERM_ONE_OK")
+                && wb
+                    .notifications
+                    .iter()
+                    .any(|note| note.text == "multi:show2:Term Two")
+        });
+        assert!(
+            shown_two,
+            "showing second extension terminal did not swap panes: primary={:?} extras={:?} texts={:?}/{ :?} notes={:?}",
+            wb(&h, cx).ext_terminal_name,
+            wb(&h, cx)
+                .ext_terminals
+                .iter()
+                .map(|terminal| (terminal.id.clone(), terminal.name.clone()))
+                .collect::<Vec<_>>(),
+            wb(&h, cx).terminal.as_ref().map(|view| view.model.all_text()),
+            wb(&h, cx)
+                .ext_terminals
+                .first()
+                .map(|terminal| terminal.view.model.all_text()),
+            wb(&h, cx)
+                .notifications
+                .iter()
+                .map(|note| note.text.clone())
+                .collect::<Vec<_>>()
+        );
+
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "task-terminal-tabs").is_some());
+        assert!(
+            cx.element_bounds(w, "ext-terminal-tab-ext-terminal-1")
+                .is_some(),
+            "extra extension terminal tab missing after show"
+        );
+
+        // Switching back to the first terminal works too.
+        assert!(host.execute_command("multi.show1", 3));
+        let shown_one = pump_until(cx, w, &h, timeout, |wb| {
+            wb.ext_terminal_name.as_deref() == Some("Term One")
+                && wb.ext_terminals.len() == 1
+                && wb.ext_terminals[0].name == "Term Two"
+                && wb
+                    .terminal
+                    .as_ref()
+                    .is_some_and(|view| view.model.all_text().contains("TERM_ONE_OK"))
+                && wb
+                    .notifications
+                    .iter()
+                    .any(|note| note.text == "multi:show1:Term One")
+        });
+        assert!(
+            shown_one,
+            "switching back to first terminal failed: primary={:?} extras={:?} notes={:?}",
+            wb(&h, cx).ext_terminal_name,
+            wb(&h, cx)
+                .ext_terminals
+                .iter()
+                .map(|terminal| terminal.name.clone())
+                .collect::<Vec<_>>(),
+            wb(&h, cx)
+                .notifications
+                .iter()
+                .map(|note| note.text.clone())
+                .collect::<Vec<_>>()
+        );
+
+        // Disposing the visible terminal promotes the other one; disposing the
+        // last removes the integrated terminal and closes the panel.
+        assert!(host.execute_command("multi.dispose1", 4));
+        let disposed_one = pump_until(cx, w, &h, timeout, |wb| {
+            wb.ext_terminal_name.as_deref() == Some("Term Two")
+                && wb.ext_terminals.is_empty()
+                && wb
+                    .terminal
+                    .as_ref()
+                    .is_some_and(|view| view.model.all_text().contains("TERM_TWO_OK"))
+                && wb
+                    .notifications
+                    .iter()
+                    .any(|note| note.text == "multi:disposed1:1")
+        });
+        assert!(
+            disposed_one,
+            "disposing first terminal did not promote second: primary={:?} extras={} notes={:?}",
+            wb(&h, cx).ext_terminal_name,
+            wb(&h, cx).ext_terminals.len(),
+            wb(&h, cx)
+                .notifications
+                .iter()
+                .map(|note| note.text.clone())
+                .collect::<Vec<_>>()
+        );
+        assert!(host.execute_command("multi.dispose2", 5));
+        let disposed_two = pump_until(cx, w, &h, timeout, |wb| {
+            wb.terminal.is_none()
+                && wb.ext_terminal_id.is_none()
+                && wb.ext_terminals.is_empty()
+                && wb
+                    .notifications
+                    .iter()
+                    .any(|note| note.text == "multi:disposed2:0")
+        });
+        assert!(
+            disposed_two,
+            "disposing final extension terminal left state behind: terminal={} primary={:?} extras={} notes={:?}",
+            wb(&h, cx).terminal.is_some(),
+            wb(&h, cx).ext_terminal_name,
+            wb(&h, cx).ext_terminals.len(),
+            wb(&h, cx)
+                .notifications
+                .iter()
+                .map(|note| note.text.clone())
+                .collect::<Vec<_>>()
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn extension_insert_snippet_places_tab_stops_and_escape_cancels() {
+    let dir = temp_dir("exthost-snippet");
+    let file = dir.join("sample.txt");
+    std::fs::write(&file, "").unwrap();
+    let cfg = temp_config("exthost-snippet");
+    let ext_dir = cfg.join("extensions").join("snippet-ext");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("package.json"),
+        r#"{
+            "name": "snippet-ext",
+            "displayName": "Snippet Extension",
+            "version": "1.0.0",
+            "main": "./extension.js",
+            "activationEvents": ["onCommand:sample.snippet"],
+            "contributes": {
+                "commands": [
+                    { "command": "sample.snippet", "title": "Insert Snippet", "category": "Sample" },
+                    { "command": "sample.snippet.cancel", "title": "Insert Cancel Snippet", "category": "Sample" }
+                ]
+            }
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("extension.js"),
+        r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  vscode.commands.registerCommand('sample.snippet', async () => {
+    const editor = vscode.window.activeTextEditor;
+    const snippet = new vscode.SnippetString()
+      .appendText('fn ')
+      .appendPlaceholder('name', 1)
+      .appendText('(')
+      .appendPlaceholder('arg', 2)
+      .appendText(') { ')
+      .appendTabstop(0)
+      .appendText(' }');
+    return await editor.insertSnippet(snippet);
+  });
+  vscode.commands.registerCommand('sample.snippet.cancel', async () => {
+    const editor = vscode.window.activeTextEditor;
+    return await editor.insertSnippet('X${1:one}Y${2:two}Z');
+  });
+};
+"#,
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        let ready = pump_until(cx, w, &h, timeout, |wb| {
+            wb.exthost_ready
+                && wb
+                    .ext_commands
+                    .iter()
+                    .any(|c| c.command == "sample.snippet")
+        });
+        assert!(ready, "extension host did not become ready");
+        let host = wb(&h, cx).exthost.clone().expect("extension host");
+        assert!(host.execute_command("sample.snippet", 1));
+        let inserted = pump_until(cx, w, &h, timeout, |wb| {
+            wb.docs[0].doc.text() == "fn name(arg) {  }" && wb.docs[0].doc.snippet_active()
+        });
+        assert!(
+            inserted,
+            "snippet was not inserted: text={:?} active={}",
+            wb(&h, cx).docs[0].doc.text(),
+            wb(&h, cx).docs[0].doc.snippet_active()
+        );
+        assert_eq!(text_of(&h, cx, 0), "fn name(arg) {  }");
+        assert_eq!(wb(&h, cx).docs[0].doc.selected_text(), "name");
+
+        // Typing fills the first placeholder; Tab moves to the next stop.
+        type_str(cx, w, "demo");
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "fn demo(arg) {  }");
+        cx.simulate_key(w, "", "Tab");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.selected_text(), "arg");
+        type_str(cx, w, "value");
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "fn demo(value) {  }");
+        cx.simulate_key(w, "", "Tab");
+        cx.draw(w);
+        assert!(!wb(&h, cx).docs[0].doc.snippet_active());
+        assert_eq!(wb(&h, cx).docs[0].doc.cursor(), Position::new(0, 17));
+
+        // A second snippet starts at the cursor; Escape cancels tab-stop mode
+        // without reverting any inserted text.
+        assert!(host.execute_command("sample.snippet.cancel", 2));
+        let cancel_ready = pump_until(cx, w, &h, timeout, |wb| {
+            wb.docs[0].doc.text().contains("XoneYtwoZ") && wb.docs[0].doc.snippet_active()
+        });
+        assert!(cancel_ready, "cancel snippet was not inserted");
+        assert_eq!(wb(&h, cx).docs[0].doc.selected_text(), "one");
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        let doc = &wb(&h, cx).docs[0].doc;
+        assert!(!doc.snippet_active());
+        assert!(doc.text().contains("XoneYtwoZ"));
+        // Tab now goes back to normal editor indentation, not snippet stops.
+        cx.simulate_key(w, "", "Tab");
+        cx.draw(w);
+        assert!(!wb(&h, cx).docs[0].doc.snippet_active());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn extension_snippets_support_nested_placeholders_mirrors_and_transforms() {
+    let dir = temp_dir("exthost-snippet-adv");
+    let file = dir.join("sample.txt");
+    std::fs::write(&file, "").unwrap();
+    let cfg = temp_config("exthost-snippet-adv");
+    let ext_dir = cfg.join("extensions").join("snippet-adv-ext");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("package.json"),
+        r#"{
+            "name": "snippet-adv-ext",
+            "displayName": "Advanced Snippet Extension",
+            "version": "1.0.0",
+            "main": "./extension.js",
+            "activationEvents": ["onStartupFinished"],
+            "contributes": {
+                "commands": [
+                    { "command": "adv.snippet.nested", "title": "Nested Snippet" },
+                    { "command": "adv.snippet.mirror", "title": "Mirror Snippet" }
+                ]
+            }
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("extension.js"),
+        r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  vscode.commands.registerCommand('adv.snippet.nested', async () => {
+    const editor = vscode.window.activeTextEditor;
+    const snippet = new vscode.SnippetString()
+      .appendText('X')
+      .appendPlaceholder((s) => s.appendPlaceholder('inner', 2), 1)
+      .appendText('Y')
+      .appendPlaceholder('tail', 3)
+      .appendText('Z');
+    return await editor.insertSnippet(snippet);
+  });
+  vscode.commands.registerCommand('adv.snippet.mirror', async () => {
+    const editor = vscode.window.activeTextEditor;
+    return await editor.insertSnippet(
+      '${1:name} / $1 / ${1/(.*)/${1:/upcase}/}'
+    );
+  });
+  vscode.window.showInformationMessage('snippet-adv-ready');
+};
+"#,
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        let ready = pump_until(cx, w, &h, timeout, |wb| {
+            wb.exthost_ready
+                && wb
+                    .lsp_output
+                    .iter()
+                    .any(|line| line.contains("snippet-adv-ready"))
+        });
+        assert!(ready, "advanced snippet extension did not activate");
+        let host = wb(&h, cx).exthost.clone().expect("extension host");
+
+        // Nested placeholder defaults use SnippetString callbacks.
+        assert!(host.execute_command("adv.snippet.nested", 1));
+        let inserted = pump_until(cx, w, &h, timeout, |wb| {
+            wb.docs[0].doc.text() == "XinnerYtailZ" && wb.docs[0].doc.snippet_active()
+        });
+        assert!(
+            inserted,
+            "nested snippet was not inserted: {:?}",
+            wb(&h, cx).docs[0].doc.text()
+        );
+        assert_eq!(wb(&h, cx).docs[0].doc.selected_text(), "inner");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Tab");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.selected_text(), "inner");
+        cx.simulate_key(w, "", "Tab");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.selected_text(), "tail");
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        assert!(!wb(&h, cx).docs[0].doc.snippet_active());
+
+        // Repeated tab stops mirror edits and dynamic transforms update.
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 0), false);
+            wb.docs[0].doc.select_all();
+            wb.docs[0].doc.insert_text("");
+        })
+        .unwrap();
+        assert!(host.execute_command("adv.snippet.mirror", 2));
+        let mirrored = pump_until(cx, w, &h, timeout, |wb| {
+            wb.docs[0].doc.text() == "name / name / NAME" && wb.docs[0].doc.snippet_active()
+        });
+        assert!(
+            mirrored,
+            "mirror snippet was not inserted: {:?}",
+            wb(&h, cx).docs[0].doc.text()
+        );
+        assert_eq!(wb(&h, cx).docs[0].doc.selected_text(), "name");
+        type_str(cx, w, "demo");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.text(), "demo / demo / DEMO");
+        cx.simulate_key(w, "", "Tab");
+        cx.draw(w);
+        assert!(!wb(&h, cx).docs[0].doc.snippet_active());
+        assert_eq!(wb(&h, cx).docs[0].doc.text(), "demo / demo / DEMO");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn extension_language_providers_drive_completion_hover_and_related_ui() {
+    let dir = temp_dir("exthost-providers");
+    let file = dir.join("sample.txt");
+    let target = dir.join("target.txt");
+    std::fs::write(&file, "ext_\nmarker\ngo_here\nthing\nother\n").unwrap();
+    std::fs::write(&target, "line0\ntarget line\n").unwrap();
+    let cfg = temp_config("exthost-providers");
+    let ext_dir = cfg.join("extensions").join("provider-ext");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("package.json"),
+        r#"{
+            "name": "provider-ext",
+            "displayName": "Provider Extension",
+            "version": "1.0.0",
+            "main": "./extension.js",
+            "activationEvents": ["onStartupFinished"]
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("extension.js"),
+        r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  vscode.languages.registerCompletionItemProvider('plaintext', {
+    provideCompletionItems(document, position) {
+      return [
+        new vscode.CompletionItem('ext_alpha', vscode.CompletionItemKind.Function),
+        {
+          label: 'ext_beta',
+          kind: vscode.CompletionItemKind.Variable,
+          detail: 'beta detail',
+          documentation: new vscode.MarkdownString('Beta docs'),
+        },
+      ];
+    },
+  });
+  vscode.languages.registerHoverProvider('plaintext', {
+    provideHover(document, position) {
+      return new vscode.Hover(
+        new vscode.MarkdownString('**Provider Hover**'),
+        new vscode.Range(position, position)
+      );
+    },
+  });
+  vscode.languages.registerDefinitionProvider('plaintext', {
+    provideDefinition(document, position) {
+      const root = vscode.workspace.rootPath;
+      return new vscode.Location(
+        vscode.Uri.file(root + '/target.txt'),
+        new vscode.Range(1, 0, 1, 0)
+      );
+    },
+  });
+  vscode.languages.registerReferenceProvider('plaintext', {
+    provideReferences(document, position) {
+      const path = vscode.workspace.rootPath + '/sample.txt';
+      return [
+        new vscode.Location(vscode.Uri.file(path), new vscode.Range(3, 0, 3, 5)),
+        new vscode.Location(vscode.Uri.file(path), new vscode.Range(0, 0, 0, 4)),
+      ];
+    },
+  });
+  vscode.languages.registerDocumentSymbolProvider('plaintext', {
+    provideDocumentSymbols(document) {
+      return [
+        {
+          name: 'alphaSymbol',
+          kind: vscode.SymbolKind.Function,
+          range: new vscode.Range(0, 0, 0, 4),
+          selectionRange: new vscode.Range(0, 0, 0, 4),
+        },
+      ];
+    },
+  });
+  vscode.languages.registerDocumentFormattingEditProvider('plaintext', {
+    provideDocumentFormattingEdits(document) {
+      return [
+        vscode.TextEdit.replace(
+          new vscode.Range(0, 0, 0, document.lineAt(0).text.length),
+          'FORMATTED'
+        ),
+      ];
+    },
+  });
+  vscode.window.showInformationMessage('providers-ready');
+};
+"#,
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        let ready = pump_until(cx, w, &h, timeout, |wb| {
+            wb.exthost_ready
+                && wb
+                    .lsp_output
+                    .iter()
+                    .any(|line| line.contains("providers-ready"))
+        });
+        assert!(ready, "language providers did not register");
+
+        // Completion provider items flow into the editor completion popup.
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 4), false);
+        })
+        .unwrap();
+        cx.draw(w);
+        cx.simulate_key_with(w, " ", "space", true, false);
+        cx.draw(w);
+        let got_completion = pump_until(cx, w, &h, timeout, |wb| wb.completion.is_some());
+        assert!(
+            got_completion,
+            "extension completion did not arrive; status={:?}",
+            wb(&h, cx).status_message
+        );
+        {
+            let wb = wb(&h, cx);
+            let completion = wb.completion.as_ref().unwrap();
+            assert_eq!(completion.items.len(), 2);
+            assert_eq!(completion.items[0].label, "ext_alpha");
+            assert_eq!(completion.items[0].kind, Some(3));
+            assert_eq!(completion.items[1].label, "ext_beta");
+            assert_eq!(completion.items[1].detail, "beta detail");
+            assert!(completion.items[1].documentation.contains("Beta docs"));
+        }
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "completion-popup").is_some());
+        // Filter with the popup's query and accept the second item.
+        type_str(cx, w, "beta");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).completion.as_ref().unwrap().filtered.len(), 1);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.line(0), "ext_beta");
+
+        // Hover provider text appears in the hover popup.
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(1, 2), false);
+        })
+        .unwrap();
+        cx.draw(w);
+        cx.simulate_key_with(w, "", "k", true, false);
+        cx.draw(w);
+        cx.simulate_key_with(w, "", "i", true, false);
+        cx.draw(w);
+        let got_hover = pump_until(cx, w, &h, timeout, |wb| wb.hover.is_some());
+        assert!(
+            got_hover,
+            "extension hover did not arrive; status={:?}",
+            wb(&h, cx).status_message
+        );
+        {
+            let wb = wb(&h, cx);
+            let hover = wb.hover.as_ref().unwrap();
+            assert!(hover.text.contains("Provider Hover"), "{}", hover.text);
+        }
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "hover-popup").is_some());
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        assert!(wb(&h, cx).hover.is_none());
+
+        // Definition provider jumps to the returned Location.
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(2, 1), false);
+        })
+        .unwrap();
+        cx.draw(w);
+        cx.simulate_key(w, "", "F12");
+        cx.draw(w);
+        let jumped = pump_until(cx, w, &h, timeout, |wb| {
+            wb.active_doc()
+                .is_some_and(|open| open.doc.path.as_deref() == Some(target.as_path()))
+                && wb.docs[wb.active.unwrap()].doc.cursor() == Position::new(1, 0)
+        });
+        assert!(
+            jumped,
+            "extension definition did not jump; status={:?}",
+            wb(&h, cx).status_message
+        );
+        h.update(cx, |wb, _, _| wb.load_file(&file)).unwrap();
+        cx.draw(w);
+
+        // References provider populates the References palette.
+        h.update(cx, |wb, _, _| {
+            wb.docs[wb.active.unwrap()].doc.set_cursor(Position::new(3, 1), false);
+        })
+        .unwrap();
+        cx.draw(w);
+        cx.simulate_key_with(w, "", "F12", false, true);
+        cx.draw(w);
+        let refs_open = pump_until(cx, w, &h, timeout, |wb| {
+            matches!(&wb.overlay, Overlay::Palette(s) if s.mode == PaletteMode::References && s.items.len() == 2)
+        });
+        assert!(
+            refs_open,
+            "extension references palette did not open; status={:?}",
+            wb(&h, cx).status_message
+        );
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+
+        // Document symbols provider populates the symbol palette.
+        cx.simulate_key_with(w, "", "o", true, true);
+        cx.draw(w);
+        let symbols_open = pump_until(cx, w, &h, timeout, |wb| {
+            matches!(&wb.overlay, Overlay::Palette(s) if s.mode == PaletteMode::Symbols
+                && s.items.iter().any(|item| item.label.contains("alphaSymbol")))
+        });
+        assert!(
+            symbols_open,
+            "extension symbols palette did not open; status={:?}",
+            wb(&h, cx).status_message
+        );
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+
+        // Formatting provider edits apply through the Format Document command.
+        cx.simulate_key_with(w, "", "p", true, true);
+        cx.draw(w);
+        type_str(cx, w, "format document");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let formatted = pump_until(cx, w, &h, timeout, |wb| {
+            wb.docs[0].doc.line(0) == "FORMATTED"
+        });
+        assert!(
+            formatted,
+            "extension formatting did not apply; status={:?} line={:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).docs[0].doc.line(0)
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn extension_folding_ranges_and_range_formatting_work() {
+    let dir = temp_dir("exthost-fold-format");
+    let file = dir.join("sample.txt");
+    std::fs::write(
+        &file,
+        "  alpha\n  one\n  two\n  three\n  beta\n  five\n  six\n",
+    )
+    .unwrap();
+    let cfg = temp_config("exthost-fold-format");
+    let ext_dir = cfg.join("extensions").join("fold-format-ext");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("package.json"),
+        r#"{
+            "name": "fold-format-ext",
+            "displayName": "Fold Format Extension",
+            "version": "1.0.0",
+            "main": "./extension.js",
+            "activationEvents": ["onStartupFinished"]
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("extension.js"),
+        r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  vscode.languages.registerFoldingRangeProvider('plaintext', {
+    provideFoldingRanges(document, context) {
+      return [
+        new vscode.FoldingRange(1, 3, vscode.FoldingRangeKind.Region),
+        new vscode.FoldingRange(5, 6),
+      ];
+    },
+  });
+  vscode.languages.registerDocumentRangeFormattingEditProvider('plaintext', {
+    provideDocumentRangeFormattingEdits(document, range, options) {
+      const lines = [];
+      for (let line = range.start.line; line <= range.end.line; line++) {
+        lines.push(document.lineAt(line).text.trim().toUpperCase());
+      }
+      return [
+        vscode.TextEdit.replace(
+          new vscode.Range(
+            range.start.line,
+            0,
+            range.end.line,
+            document.lineAt(range.end.line).text.length
+          ),
+          lines.join('\n')
+        ),
+      ];
+    },
+  });
+  vscode.window.showInformationMessage('fold-format-ready');
+};
+"#,
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        let ready = pump_until(cx, w, &h, timeout, |wb| {
+            wb.exthost_ready
+                && wb
+                    .lsp_output
+                    .iter()
+                    .any(|line| line.contains("fold-format-ready"))
+                && wb.foldable_at_line(1)
+                && wb.foldable_at_line(5)
+        });
+        assert!(
+            ready,
+            "folding range provider was not applied: output={:?} ranges={:?}",
+            wb(&h, cx).lsp_output,
+            wb(&h, cx).docs[0].fold_ranges
+        );
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].fold_ranges, vec![(1, 3), (5, 6)]);
+            assert!(!wb.foldable_at_line(0));
+            assert!(!wb.foldable_at_line(4));
+        }
+
+        // Provider ranges drive the gutter chevrons and folding.
+        cx.draw(w);
+        let chevron = cx
+            .element_bounds(w, "fold-toggle-1")
+            .expect("provider fold chevron on line 1");
+        cx.simulate_click(
+            w,
+            chevron.origin.x + chevron.size.width * 0.5,
+            chevron.origin.y + 8.0,
+        );
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.docs[0].folds.contains(&1), "provider fold toggled on");
+            assert_eq!(wb.active_row_count(), 6);
+        }
+        // Unfold to keep all lines visible for the selection-format assertion.
+        let chevron = cx
+            .element_bounds(w, "fold-toggle-1")
+            .expect("provider fold chevron after fold");
+        cx.simulate_click(
+            w,
+            chevron.origin.x + chevron.size.width * 0.5,
+            chevron.origin.y + 8.0,
+        );
+        cx.draw(w);
+        assert!(wb(&h, cx).docs[0].folds.is_empty());
+
+        // Select lines 1..=2 and run Format Selection from the palette.
+        h.update(cx, |wb, _, _| {
+            let doc = &mut wb.docs[0].doc;
+            doc.set_selection(Position::new(1, 0), Position::new(2, 5));
+        })
+        .unwrap();
+        cx.draw(w);
+        cx.simulate_key_with(w, "", "p", true, true);
+        cx.draw(w);
+        type_str(cx, w, "format selection");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let formatted = pump_until(cx, w, &h, timeout, |wb| {
+            wb.docs[0].doc.line(1) == "ONE"
+                && wb.docs[0].doc.line(2) == "TWO"
+                && wb.status_message.as_deref() == Some("Formatted selection")
+        });
+        assert!(
+            formatted,
+            "range formatting did not apply: lines={:?} status={:?}",
+            (0..wb(&h, cx).docs[0].doc.line_count())
+                .map(|i| wb(&h, cx).docs[0].doc.line(i).into_owned())
+                .collect::<Vec<_>>(),
+            wb(&h, cx).status_message
+        );
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.line(0), "  alpha");
+            assert_eq!(wb.docs[0].doc.line(1), "ONE");
+            assert_eq!(wb.docs[0].doc.line(2), "TWO");
+            assert_eq!(wb.docs[0].doc.line(3), "  three");
+            assert_eq!(wb.docs[0].doc.line(6), "  six");
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn extension_semantic_tokens_provider_overlays_editor_and_refreshes() {
+    use bucode::model::syntax::TokenKind;
+
+    let dir = temp_dir("exthost-semantic");
+    let file = dir.join("sample.rs");
+    std::fs::write(
+        &file,
+        "fn alpha() {\n    let beta = 1;\n    beta += 1;\n}\n",
+    )
+    .unwrap();
+    let cfg = temp_config("exthost-semantic");
+    let ext_dir = cfg.join("extensions").join("semantic-ext");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("package.json"),
+        r#"{
+            "name": "semantic-ext",
+            "displayName": "Semantic Extension",
+            "version": "1.0.0",
+            "main": "./extension.js",
+            "activationEvents": ["onStartupFinished"]
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("extension.js"),
+        r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  const legend = new vscode.SemanticTokensLegend(
+    ['function', 'variable', 'number'],
+    ['declaration']
+  );
+  vscode.languages.registerDocumentSemanticTokensProvider(
+    'rust',
+    {
+      provideDocumentSemanticTokens(document) {
+        const builder = new vscode.SemanticTokensBuilder(legend);
+        for (let line = 0; line < document.lineCount; line++) {
+          const text = document.lineAt(line).text;
+          const items = [];
+          for (const [word, type, mods] of [
+            ['alpha', 'function', ['declaration']],
+            ['beta', 'variable', []],
+            ['gamma', 'function', []],
+          ]) {
+            let at = text.indexOf(word);
+            while (at >= 0) {
+              items.push({ start: at, length: word.length, type, mods });
+              at = text.indexOf(word, at + word.length);
+            }
+          }
+          const number = /\b\d+\b/.exec(text);
+          if (number) {
+            items.push({ start: number.index, length: number[0].length, type: 'number', mods: [] });
+          }
+          items.sort((a, b) => a.start - b.start);
+          for (const item of items) {
+            builder.push(line, item.start, item.length, item.type, item.mods);
+          }
+        }
+        return builder.build();
+      },
+    },
+    legend
+  );
+  const rangeLegend = new vscode.SemanticTokensLegend(['keyword'], []);
+  vscode.languages.registerDocumentRangeSemanticTokensProvider(
+    'rust',
+    {
+      provideDocumentRangeSemanticTokens(document, range) {
+        if (range.start.line !== 0 || range.end.line !== document.lineCount - 1) {
+          return undefined;
+        }
+        return new vscode.SemanticTokens(new Uint32Array([0, 0, 2, 0, 0]));
+      },
+    },
+    rangeLegend
+  );
+  vscode.window.showInformationMessage('semantic-ready');
+};
+"#,
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        let ready = pump_until(cx, w, &h, timeout, |wb| {
+            let version = wb.docs[0].doc.version;
+            wb.exthost_ready
+                && wb
+                    .lsp_output
+                    .iter()
+                    .any(|line| line.contains("semantic-ready"))
+                && wb.docs[0]
+                    .semantic_tokens
+                    .as_ref()
+                    .is_some_and(|(v, spans)| *v == version && spans.len() == 6)
+        });
+        assert!(
+            ready,
+            "semantic token providers were not applied: output={:?} tokens={:?}",
+            wb(&h, cx).lsp_output,
+            wb(&h, cx).docs[0].semantic_tokens
+        );
+        {
+            let wb = wb(&h, cx);
+            let (_, spans) = wb.docs[0].semantic_tokens.as_ref().unwrap();
+            assert!(spans.iter().any(|s| {
+                s.line == 0
+                    && s.start == 0
+                    && s.end == 2
+                    && s.kind == TokenKind::Keyword
+            }));
+            assert!(spans.iter().any(|s| {
+                s.line == 0
+                    && s.start == 3
+                    && s.end == 8
+                    && s.kind == TokenKind::Function
+            }));
+            assert!(spans.iter().any(|s| {
+                s.line == 1
+                    && s.start == 8
+                    && s.end == 12
+                    && s.kind == TokenKind::Variable
+            }));
+            assert!(spans.iter().any(|s| {
+                s.line == 1
+                    && s.start == 15
+                    && s.end == 16
+                    && s.kind == TokenKind::Number
+            }));
+            assert!(spans.iter().any(|s| {
+                s.line == 2
+                    && s.start == 4
+                    && s.end == 8
+                    && s.kind == TokenKind::Variable
+            }));
+            assert!(spans.iter().any(|s| {
+                s.line == 2
+                    && s.start == 12
+                    && s.end == 13
+                    && s.kind == TokenKind::Number
+            }));
+        }
+        cx.draw(w);
+        for id in [
+            "sem-token-0-0",
+            "sem-token-0-1",
+            "sem-token-1-0",
+            "sem-token-1-1",
+            "sem-token-2-0",
+            "sem-token-2-1",
+        ] {
+            assert!(
+                cx.element_bounds(w, id).is_some(),
+                "semantic token span {id} was not rendered"
+            );
+        }
+
+        // Editing the document requests fresh tokens for the new version.
+        h.update(cx, |wb, _, cx| {
+            let doc = &mut wb.docs[0].doc;
+            doc.set_cursor(Position::new(3, 1), false);
+            doc.insert_text("\nfn gamma() {");
+            cx.notify();
+        })
+        .unwrap();
+        let new_version = wb(&h, cx).docs[0].doc.version;
+        cx.draw(w);
+        let refreshed = pump_until(cx, w, &h, timeout, |wb| {
+            wb.docs[0]
+                .semantic_tokens
+                .as_ref()
+                .is_some_and(|(v, spans)| {
+                    *v == new_version
+                        && spans.iter().any(|s| {
+                            s.line == 4
+                                && s.start == 3
+                                && s.end == 8
+                                && s.kind == TokenKind::Function
+                        })
+                })
+        });
+        assert!(
+            refreshed,
+            "semantic tokens did not refresh after edit: version={} tokens={:?}",
+            new_version, wb(&h, cx).docs[0].semantic_tokens
+        );
+        cx.draw(w);
+        assert!(
+            cx.element_bounds(w, "sem-token-4-0").is_some(),
+            "refreshed semantic token span was not rendered"
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn extension_signature_help_provider_drives_popup_and_active_parameter() {
+    let dir = temp_dir("exthost-signature");
+    let file = dir.join("sample.txt");
+    std::fs::write(&file, "call\n").unwrap();
+    let cfg = temp_config("exthost-signature");
+    let ext_dir = cfg.join("extensions").join("signature-ext");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("package.json"),
+        r#"{
+            "name": "signature-ext",
+            "displayName": "Signature Extension",
+            "version": "1.0.0",
+            "main": "./extension.js",
+            "activationEvents": ["onStartupFinished"]
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("extension.js"),
+        r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  vscode.languages.registerSignatureHelpProvider(
+    'plaintext',
+    {
+      provideSignatureHelp(document, position, token, context) {
+        const signature = new vscode.SignatureInformation(
+          'combine(left: string, right: number) -> bool',
+          new vscode.MarkdownString('Combine **values**.')
+        );
+        signature.parameters = [
+          new vscode.ParameterInformation('left: string', 'Left text'),
+          new vscode.ParameterInformation([22, 35], new vscode.MarkdownString('Right number')),
+        ];
+        const help = new vscode.SignatureHelp();
+        help.signatures = [signature];
+        help.activeSignature = 0;
+        help.activeParameter = document.getText().includes(',') ? 1 : 0;
+        return help;
+      },
+    },
+    ['(', ',']
+  );
+  vscode.window.showInformationMessage('signature-ready');
+};
+"#,
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        let ready = pump_until(cx, w, &h, timeout, |wb| {
+            wb.exthost_ready
+                && wb
+                    .lsp_output
+                    .iter()
+                    .any(|line| line.contains("signature-ready"))
+        });
+        assert!(ready, "signature help provider did not register");
+        h.update(cx, |wb, _, cx| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 4), false);
+            cx.notify();
+        })
+        .unwrap();
+        cx.draw(w);
+
+        // Typing "(" auto-closes and auto-triggers signature help.
+        cx.simulate_key(w, "(", "parenleft");
+        cx.draw(w);
+        let shown = pump_until(cx, w, &h, timeout, |wb| {
+            wb.signature_help.is_some()
+        });
+        assert!(
+            shown,
+            "signature help did not arrive; status={:?}",
+            wb(&h, cx).status_message
+        );
+        assert_eq!(text_of(&h, cx, 0), "call()\n");
+        assert_eq!(wb(&h, cx).docs[0].doc.cursor(), Position::new(0, 5));
+        {
+            let wb = wb(&h, cx);
+            let help = wb.signature_help.as_ref().unwrap();
+            assert_eq!(help.data.active_signature, 0);
+            assert_eq!(help.data.active_parameter, 0);
+            assert_eq!(help.data.signatures.len(), 1);
+            let sig = &help.data.signatures[0];
+            assert_eq!(sig.label, "combine(left: string, right: number) -> bool");
+            assert_eq!(sig.parameters.len(), 2);
+            assert_eq!(sig.parameters[0].label, "left: string");
+            assert_eq!(sig.parameters[1].label, "right: number");
+            assert_eq!(sig.parameters[0].documentation, "Left text");
+            assert!(sig.parameters[1].documentation.contains("Right number"));
+            assert!(sig.documentation.contains("Combine"));
+        }
+        cx.draw(w);
+        for id in [
+            "signature-popup",
+            "signature-row-0",
+            "signature-active-param",
+            "signature-doc",
+            "signature-param-doc",
+        ] {
+            assert!(
+                cx.element_bounds(w, id).is_some(),
+                "signature popup element {id} was not rendered"
+            );
+        }
+
+        // Typing "," retriggers the provider and advances the active parameter.
+        cx.simulate_key(w, ",", "comma");
+        cx.draw(w);
+        let advanced = pump_until(cx, w, &h, timeout, |wb| {
+            wb.signature_help
+                .as_ref()
+                .is_some_and(|h| h.data.active_parameter == 1)
+        });
+        assert!(
+            advanced,
+            "active parameter did not advance: {:?}",
+            wb(&h, cx).signature_help
+        );
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "signature-active-param").is_some());
+
+        // Escape closes the popup and returns to normal editing.
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        assert!(wb(&h, cx).signature_help.is_none());
+        assert!(cx.element_bounds(w, "signature-popup").is_none());
+
+        // Manual Trigger Parameter Hints opens it again from the palette.
+        cx.simulate_key_with(w, "", "p", true, true);
+        cx.draw(w);
+        type_str(cx, w, "parameter hints");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let reopened = pump_until(cx, w, &h, timeout, |wb| {
+            wb.signature_help.is_some()
+        });
+        assert!(
+            reopened,
+            "manual signature help command failed; status={:?}",
+            wb(&h, cx).status_message
+        );
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "signature-popup").is_some());
+
+        // Typing ")" overtypes the auto-closed paren and hides parameter hints.
+        cx.simulate_key(w, ")", "parenright");
+        cx.draw(w);
+        assert!(wb(&h, cx).signature_help.is_none());
+        assert!(cx.element_bounds(w, "signature-popup").is_none());
+        assert_eq!(text_of(&h, cx, 0), "call(,)\n");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn extension_inlay_hints_provider_renders_inline_and_refreshes() {
+    let dir = temp_dir("exthost-inlay");
+    let file = dir.join("sample.rs");
+    std::fs::write(&file, "fn demo() {\n    let value = 1;\n}\n").unwrap();
+    let cfg = temp_config("exthost-inlay");
+    let ext_dir = cfg.join("extensions").join("inlay-ext");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("package.json"),
+        r#"{
+            "name": "inlay-ext",
+            "displayName": "Inlay Extension",
+            "version": "1.0.0",
+            "main": "./extension.js",
+            "activationEvents": ["onStartupFinished"]
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("extension.js"),
+        r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  vscode.languages.registerInlayHintsProvider('rust', {
+    provideInlayHints(document, range, token) {
+      if (range.start.line !== 0 || range.end.line !== document.lineCount - 1) {
+        return [];
+      }
+      const hints = [];
+      for (let line = 0; line < document.lineCount; line++) {
+        const text = document.lineAt(line).text;
+        if (line === 0 && text.includes('demo(')) {
+          const parameter = new vscode.InlayHint(
+            new vscode.Position(line, 8),
+            [
+              new vscode.InlayHintLabelPart('name'),
+              new vscode.InlayHintLabelPart(': '),
+              new vscode.InlayHintLabelPart('&str'),
+            ],
+            vscode.InlayHintKind.Parameter
+          );
+          parameter.paddingLeft = true;
+          parameter.paddingRight = true;
+          parameter.tooltip = new vscode.MarkdownString('Parameter hint');
+          hints.push(parameter);
+        }
+        if (text.includes('let ')) {
+          const typeHint = new vscode.InlayHint(
+            new vscode.Position(line, text.length),
+            ': i32',
+            vscode.InlayHintKind.Type
+          );
+          typeHint.paddingLeft = true;
+          typeHint.tooltip = 'Inferred type';
+          hints.push(typeHint);
+        }
+      }
+      return hints;
+    },
+  });
+  vscode.window.showInformationMessage('inlay-ready');
+};
+"#,
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        let ready = pump_until(cx, w, &h, timeout, |wb| {
+            let version = wb.docs[0].doc.version;
+            wb.exthost_ready
+                && wb
+                    .lsp_output
+                    .iter()
+                    .any(|line| line.contains("inlay-ready"))
+                && wb.docs[0]
+                    .inlay_hints
+                    .as_ref()
+                    .is_some_and(|(v, hints)| *v == version && hints.len() == 2)
+        });
+        assert!(
+            ready,
+            "inlay hint provider was not applied: output={:?} hints={:?}",
+            wb(&h, cx).lsp_output,
+            wb(&h, cx).docs[0].inlay_hints
+        );
+        {
+            let wb = wb(&h, cx);
+            let (_, hints) = wb.docs[0].inlay_hints.as_ref().unwrap();
+            assert_eq!(
+                hints[0],
+                bucode::workbench::InlayHintSpan {
+                    line: 0,
+                    col: 8,
+                    label: "name: &str".into(),
+                    kind: Some(2),
+                    padding_left: true,
+                    padding_right: true,
+                    tooltip: "Parameter hint".into(),
+                }
+            );
+            assert_eq!(
+                hints[1],
+                bucode::workbench::InlayHintSpan {
+                    line: 1,
+                    col: 18,
+                    label: ": i32".into(),
+                    kind: Some(1),
+                    padding_left: true,
+                    padding_right: false,
+                    tooltip: "Inferred type".into(),
+                }
+            );
+        }
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "inlay-hint-0-0").is_some());
+        assert!(cx.element_bounds(w, "inlay-hint-1-0").is_some());
+
+        // Editing requests fresh hints for the new document version.
+        h.update(cx, |wb, _, cx| {
+            let doc = &mut wb.docs[0].doc;
+            doc.set_cursor(Position::new(2, 0), false);
+            doc.insert_text("    let second = 2;\n");
+            cx.notify();
+        })
+        .unwrap();
+        let new_version = wb(&h, cx).docs[0].doc.version;
+        cx.draw(w);
+        let refreshed = pump_until(cx, w, &h, timeout, |wb| {
+            wb.docs[0]
+                .inlay_hints
+                .as_ref()
+                .is_some_and(|(v, hints)| {
+                    *v == new_version
+                        && hints.len() == 3
+                        && hints.iter().any(|hint| {
+                            hint.line == 2 && hint.col == 19 && hint.label == ": i32"
+                        })
+                })
+        });
+        assert!(
+            refreshed,
+            "inlay hints did not refresh after edit: version={} hints={:?}",
+            new_version, wb(&h, cx).docs[0].inlay_hints
+        );
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "inlay-hint-2-0").is_some());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn extension_code_lens_provider_renders_clicks_and_refreshes() {
+    let dir = temp_dir("exthost-codelens");
+    let file = dir.join("sample.txt");
+    std::fs::write(&file, "fn demo() {\n    let value = 1;\n}\n").unwrap();
+    let cfg = temp_config("exthost-codelens");
+    let ext_dir = cfg.join("extensions").join("codelens-ext");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("package.json"),
+        r#"{
+            "name": "codelens-ext",
+            "displayName": "Code Lens Extension",
+            "version": "1.0.0",
+            "main": "./extension.js",
+            "activationEvents": ["onStartupFinished"]
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("extension.js"),
+        r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  let calls = 0;
+  vscode.commands.registerCommand('codelens.run', function (arg) {
+    calls++;
+    vscode.window.showInformationMessage('lens-run:' + arg + ':' + calls);
+  });
+  vscode.languages.registerCodeLensProvider('plaintext', {
+    provideCodeLenses(document, token) {
+      const unresolved = new vscode.CodeLens(new vscode.Range(0, 0, 0, 2));
+      unresolved.data = { label: 'alpha' };
+      const direct = new vscode.CodeLens(
+        new vscode.Range(0, 3, 0, 7),
+        { title: 'Count references', command: 'codelens.run', arguments: ['direct'] }
+      );
+      const lineTwo = new vscode.CodeLens(
+        new vscode.Range(1, 4, 1, 7),
+        { title: 'Line two lens', command: 'codelens.run', arguments: ['line1'] }
+      );
+      const lenses = [unresolved, direct, lineTwo];
+      if (document.getText().includes('extra')) {
+        lenses.push(
+          new vscode.CodeLens(
+            new vscode.Range(2, 0, 2, 1),
+            { title: 'Edited lens', command: 'codelens.run', arguments: ['edited'] }
+          )
+        );
+      }
+      return lenses;
+    },
+    resolveCodeLens(lens, token) {
+      if (lens.data && lens.data.label) {
+        lens.command = {
+          title: 'Resolved ' + lens.data.label,
+          command: 'codelens.run',
+          arguments: ['resolved'],
+        };
+      }
+      return lens;
+    },
+  });
+  vscode.window.showInformationMessage('codelens-ready');
+};
+"#,
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        let ready = pump_until(cx, w, &h, timeout, |wb| {
+            let version = wb.docs[0].doc.version;
+            wb.exthost_ready
+                && wb
+                    .lsp_output
+                    .iter()
+                    .any(|line| line.contains("codelens-ready"))
+                && wb.docs[0]
+                    .code_lenses
+                    .as_ref()
+                    .is_some_and(|(v, lenses)| *v == version && lenses.len() == 3)
+        });
+        assert!(
+            ready,
+            "code lens provider was not applied: output={:?} lenses={:?}",
+            wb(&h, cx).lsp_output,
+            wb(&h, cx).docs[0].code_lenses
+        );
+        {
+            let wb = wb(&h, cx);
+            let (_, lenses) = wb.docs[0].code_lenses.as_ref().unwrap();
+            assert_eq!(
+                lenses[0],
+                bucode::workbench::CodeLensSpan {
+                    line: 0,
+                    col: 0,
+                    end_line: 0,
+                    end_col: 2,
+                    title: "Resolved alpha".into(),
+                    command: "codelens.run".into(),
+                    arguments: vec![serde_json::json!("resolved")],
+                }
+            );
+            assert_eq!(lenses[1].line, 0);
+            assert_eq!(lenses[1].col, 3);
+            assert_eq!(lenses[1].title, "Count references");
+            assert_eq!(lenses[1].arguments, vec![serde_json::json!("direct")]);
+            assert_eq!(lenses[2].line, 1);
+            assert_eq!(lenses[2].col, 4);
+            assert_eq!(lenses[2].title, "Line two lens");
+            assert_eq!(lenses[2].arguments, vec![serde_json::json!("line1")]);
+        }
+        cx.draw(w);
+        for id in ["code-lens-0-0", "code-lens-0-1", "code-lens-1-0"] {
+            assert!(
+                cx.element_bounds(w, id).is_some(),
+                "code lens {id} was not rendered"
+            );
+        }
+
+        // Clicking a resolved lens runs its command with its arguments.
+        let first = cx.element_bounds(w, "code-lens-0-0").unwrap();
+        cx.simulate_click(w, first.origin.x + 8.0, first.origin.y + 8.0);
+        cx.draw(w);
+        let ran_first = pump_until(cx, w, &h, timeout, |wb| {
+            wb.lsp_output
+                .iter()
+                .any(|line| line.contains("lens-run:resolved:1"))
+        });
+        assert!(
+            ran_first,
+            "resolved lens command did not run: output={:?}",
+            wb(&h, cx).lsp_output
+        );
+        let second = cx.element_bounds(w, "code-lens-0-1").unwrap();
+        cx.simulate_click(w, second.origin.x + 8.0, second.origin.y + 8.0);
+        cx.draw(w);
+        let ran_second = pump_until(cx, w, &h, timeout, |wb| {
+            wb.lsp_output
+                .iter()
+                .any(|line| line.contains("lens-run:direct:2"))
+        });
+        assert!(
+            ran_second,
+            "second lens command did not run: output={:?}",
+            wb(&h, cx).lsp_output
+        );
+
+        // Editing requests fresh lenses for the new document version.
+        h.update(cx, |wb, _, cx| {
+            let doc = &mut wb.docs[0].doc;
+            doc.set_cursor(Position::new(2, 0), false);
+            doc.insert_text("    let extra = 2;\n");
+            cx.notify();
+        })
+        .unwrap();
+        let new_version = wb(&h, cx).docs[0].doc.version;
+        cx.draw(w);
+        let refreshed = pump_until(cx, w, &h, timeout, |wb| {
+            wb.docs[0]
+                .code_lenses
+                .as_ref()
+                .is_some_and(|(v, lenses)| {
+                    *v == new_version
+                        && lenses.len() == 4
+                        && lenses.iter().any(|lens| {
+                            lens.line == 2 && lens.title == "Edited lens"
+                        })
+                })
+        });
+        assert!(
+            refreshed,
+            "code lenses did not refresh after edit: version={} lenses={:?}",
+            new_version, wb(&h, cx).docs[0].code_lenses
+        );
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "code-lens-2-0").is_some());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn extension_task_api_fetches_executes_and_reports_lifecycle() {
+    let dir = temp_dir("exthost-tasks");
+    let file = dir.join("sample.txt");
+    std::fs::write(&file, "hello").unwrap();
+    let cfg = temp_config("exthost-tasks");
+    let ext_dir = cfg.join("extensions").join("task-ext");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("package.json"),
+        r#"{
+            "name": "task-ext",
+            "displayName": "Task Extension",
+            "version": "1.0.0",
+            "main": "./extension.js",
+            "activationEvents": ["onCommand:sample.tasks"],
+            "contributes": {
+                "commands": [
+                    { "command": "sample.tasks", "title": "Run Tasks", "category": "Sample" },
+                    { "command": "sample.tasks.process", "title": "Run Process Task", "category": "Sample" }
+                ]
+            }
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("extension.js"),
+        r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  const provider = {
+    provideTasks() {
+      return [
+        new vscode.Task(
+          { type: 'demo' },
+          vscode.TaskScope.Workspace,
+          'Shell Task',
+          'demo',
+          new vscode.ShellExecution("printf 'TASK_SHELL_OK\\n'")
+        ),
+        new vscode.Task(
+          { type: 'demo' },
+          vscode.TaskScope.Workspace,
+          'Process Task',
+          'demo',
+          new vscode.ProcessExecution('/bin/sh', ['-c', "printf 'TASK_PROC_OK\\n'"])
+        ),
+      ];
+    },
+    resolveTask(task) {
+      return task;
+    },
+  };
+  vscode.tasks.registerTaskProvider('demo', provider);
+  vscode.tasks.onDidStartTask((event) => {
+    vscode.window.showInformationMessage(
+      'task-start:' + event.execution.task.name + ':' + vscode.tasks.taskExecutions.length
+    );
+  });
+  vscode.tasks.onDidEndTask((event) => {
+    vscode.window.showInformationMessage('task-end:' + event.execution.task.name);
+  });
+  const waitEnded = () =>
+    new Promise((resolve) => {
+      const sub = vscode.tasks.onDidEndTask(() => {
+        sub.dispose();
+        resolve();
+      });
+    });
+  vscode.commands.registerCommand('sample.tasks', async () => {
+    const tasks = await vscode.tasks.fetchTasks({ type: 'demo' });
+    const names = tasks.map((task) => task.name).join(',');
+    vscode.window.showInformationMessage('fetched:' + names);
+    await vscode.tasks.executeTask(tasks[0]);
+    await waitEnded();
+    vscode.window.showInformationMessage('shell-task-done');
+    return true;
+  });
+  vscode.commands.registerCommand('sample.tasks.process', async () => {
+    const tasks = await vscode.tasks.fetchTasks({ type: 'demo' });
+    await vscode.tasks.executeTask(tasks[1]);
+    await waitEnded();
+    vscode.window.showInformationMessage('process-task-done');
+    return true;
+  });
+};
+"#,
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        let ready = pump_until(cx, w, &h, timeout, |wb| {
+            wb.exthost_ready
+                && wb
+                    .ext_commands
+                    .iter()
+                    .any(|c| c.command == "sample.tasks")
+        });
+        assert!(ready, "extension host did not become ready");
+        let host = wb(&h, cx).exthost.clone().expect("extension host");
+        assert!(host.execute_command("sample.tasks", 1));
+        let fetched = pump_until(cx, w, &h, timeout, |wb| {
+            wb.lsp_output
+                .iter()
+                .any(|line| line.contains("fetched:Shell Task,Process Task"))
+        });
+        assert!(
+            fetched,
+            "fetchTasks did not return provider tasks: {:?}",
+            wb(&h, cx).lsp_output
+        );
+        let shell_done = pump_until(cx, w, &h, timeout, |wb| {
+            wb.lsp_output
+                .iter()
+                .any(|line| line.contains("task-start:Shell Task:1"))
+                && wb
+                    .terminal
+                    .as_ref()
+                    .is_some_and(|t| t.model.all_text().contains("TASK_SHELL_OK"))
+                && wb
+                    .lsp_output
+                    .iter()
+                    .any(|line| line.contains("task-end:Shell Task"))
+                && wb
+                    .lsp_output
+                    .iter()
+                    .any(|line| line.contains("shell-task-done"))
+        });
+        assert!(
+            shell_done,
+            "shell task did not run in terminal: output={:?} terminal={:?}",
+            wb(&h, cx).lsp_output,
+            wb(&h, cx).terminal.as_ref().map(|t| t.model.all_text())
+        );
+        assert!(host.execute_command("sample.tasks.process", 2));
+        let process_done = pump_until(cx, w, &h, timeout, |wb| {
+            wb.lsp_output
+                .iter()
+                .any(|line| line.contains("task-start:Process Task:1"))
+                && wb
+                    .terminal
+                    .as_ref()
+                    .is_some_and(|t| t.model.all_text().contains("TASK_PROC_OK"))
+                && wb
+                    .lsp_output
+                    .iter()
+                    .any(|line| line.contains("task-end:Process Task"))
+                && wb
+                    .lsp_output
+                    .iter()
+                    .any(|line| line.contains("process-task-done"))
+        });
+        assert!(
+            process_done,
+            "process task lifecycle did not complete: output={:?} terminal={:?}",
+            wb(&h, cx).lsp_output,
+            wb(&h, cx).terminal.as_ref().map(|t| t.model.all_text())
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn extension_task_custom_background_and_problem_matchers() {
+    let dir = temp_dir("exthost-tasks-adv");
+    let file = dir.join("sample.txt");
+    std::fs::write(&file, "line one\nline two\nline three\nline four\n").unwrap();
+    let file_canon = file.canonicalize().unwrap();
+    let cfg = temp_config("exthost-tasks-adv");
+    let ext_dir = cfg.join("extensions").join("adv-task-ext");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("package.json"),
+        r#"{
+            "name": "adv-task-ext",
+            "displayName": "Advanced Task Extension",
+            "version": "1.0.0",
+            "main": "./extension.js",
+            "activationEvents": ["onStartupFinished"],
+            "contributes": {
+                "commands": [
+                    { "command": "adv.custom", "title": "Run Custom Task" },
+                    { "command": "adv.background", "title": "Run Background Task" },
+                    { "command": "adv.cancel", "title": "Run Cancel Task" }
+                ],
+                "problemPatterns": [
+                    {
+                        "name": "demoProblem",
+                        "regexp": "^PROB:([^:]+):(\\d+):(\\d+):(\\w+):(.*)$",
+                        "file": 1,
+                        "line": 2,
+                        "column": 3,
+                        "severity": 4,
+                        "message": 5
+                    }
+                ],
+                "problemMatchers": [
+                    {
+                        "name": "demo-adv",
+                        "owner": "demo",
+                        "source": "Demo Task",
+                        "fileLocation": "relative",
+                        "pattern": "$demoProblem"
+                    },
+                    {
+                        "name": "demo-bg",
+                        "owner": "demobg",
+                        "source": "Demo BG",
+                        "fileLocation": "relative",
+                        "background": {
+                            "beginsPattern": "^BEGIN_BG",
+                            "endsPattern": "^END_BG",
+                            "activeOnStart": false
+                        },
+                        "pattern": {
+                            "regexp": "^([^:]+):(\\d+):(\\d+): (error|warning): (.*)$",
+                            "file": 1,
+                            "line": 2,
+                            "column": 3,
+                            "severity": 4,
+                            "message": 5
+                        }
+                    }
+                ]
+            }
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("extension.js"),
+        r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  const provider = {
+    provideTasks() {
+      const custom = new vscode.Task(
+        { type: 'demoAdv' },
+        vscode.TaskScope.Workspace,
+        'Custom Task',
+        'demoAdv',
+        new vscode.CustomExecution(async () => {
+          const writeEmitter = new vscode.EventEmitter();
+          const closeEmitter = new vscode.EventEmitter();
+          return {
+            onDidWrite: writeEmitter.event,
+            onDidClose: closeEmitter.event,
+            open() {
+              writeEmitter.fire('custom-start\r\n');
+              writeEmitter.fire('PROB:sample.txt:3:5:warning:Custom problem message\r\n');
+              setTimeout(() => {
+                writeEmitter.fire('custom-done\r\n');
+                closeEmitter.fire(0);
+              }, 40);
+            },
+            close() {},
+            handleInput(data) {
+              writeEmitter.fire('input:' + data + '\r\n');
+            },
+          };
+        }),
+        ['$demo-adv']
+      );
+      const bg = new vscode.Task(
+        { type: 'demoAdv' },
+        vscode.TaskScope.Workspace,
+        'Background Task',
+        'demoAdv',
+        new vscode.ShellExecution(
+          "printf 'sample.txt:1:1: error: before\\nBEGIN_BG\\nsample.txt:2:4: warning: inside bg\\nEND_BG\\nsample.txt:3:1: error: after\\n'; sleep 0.15"
+        ),
+        ['$demo-bg']
+      );
+      bg.isBackground = true;
+      const cancel = new vscode.Task(
+        { type: 'demoAdv' },
+        vscode.TaskScope.Workspace,
+        'Cancel Task',
+        'demoAdv',
+        new vscode.CustomExecution(async () => {
+          const writeEmitter = new vscode.EventEmitter();
+          const closeEmitter = new vscode.EventEmitter();
+          return {
+            onDidWrite: writeEmitter.event,
+            onDidClose: closeEmitter.event,
+            open() {
+              writeEmitter.fire('cancel-open\r\n');
+            },
+            close() {
+              vscode.window.showInformationMessage('adv-cancel-closed');
+            },
+          };
+        })
+      );
+      return [custom, bg, cancel];
+    },
+    resolveTask(task) {
+      return task;
+    },
+  };
+  vscode.tasks.registerTaskProvider('demoAdv', provider);
+  vscode.tasks.onDidStartTask((event) => {
+    vscode.window.showInformationMessage(
+      'adv-start:' + event.execution.task.name + ':' + event.execution.task.isBackground
+    );
+  });
+  vscode.tasks.onDidEndTask((event) => {
+    vscode.window.showInformationMessage('adv-end:' + event.execution.task.name);
+  });
+  const waitEnded = (name) =>
+    new Promise((resolve) => {
+      const sub = vscode.tasks.onDidEndTask((event) => {
+        if (event.execution.task.name === name) {
+          sub.dispose();
+          resolve();
+        }
+      });
+    });
+  vscode.commands.registerCommand('adv.custom', async () => {
+    const tasks = await vscode.tasks.fetchTasks({ type: 'demoAdv' });
+    const task = tasks.find((entry) => entry.name === 'Custom Task');
+    const ended = waitEnded('Custom Task');
+    await vscode.tasks.executeTask(task);
+    await ended;
+    vscode.window.showInformationMessage('adv-custom-done');
+  });
+  vscode.commands.registerCommand('adv.background', async () => {
+    const tasks = await vscode.tasks.fetchTasks({ type: 'demoAdv' });
+    const task = tasks.find((entry) => entry.name === 'Background Task');
+    vscode.window.showInformationMessage('adv-bg-flag:' + task.isBackground);
+    const ended = waitEnded('Background Task');
+    await vscode.tasks.executeTask(task);
+    await ended;
+    vscode.window.showInformationMessage('adv-bg-done');
+  });
+  vscode.commands.registerCommand('adv.cancel', async () => {
+    const tasks = await vscode.tasks.fetchTasks({ type: 'demoAdv' });
+    const task = tasks.find((entry) => entry.name === 'Cancel Task');
+    const ended = waitEnded('Cancel Task');
+    const execution = await vscode.tasks.executeTask(task);
+    setTimeout(() => execution.terminate(), 20);
+    await ended;
+    vscode.window.showInformationMessage('adv-cancel-done');
+  });
+  vscode.window.showInformationMessage('adv-task-ready');
+};
+"#,
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(20);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        let ready = pump_until(cx, w, &h, timeout, |wb| {
+            wb.exthost_ready
+                && wb
+                    .lsp_output
+                    .iter()
+                    .any(|line| line.contains("adv-task-ready"))
+        });
+        assert!(ready, "advanced task extension did not activate");
+        let host = wb(&h, cx).exthost.clone().expect("extension host");
+
+        // CustomExecution pseudo-terminal output, lifecycle and problems.
+        assert!(host.execute_command("adv.custom", 1));
+        let custom_done = pump_until(cx, w, &h, timeout, |wb| {
+            wb.lsp_output
+                .iter()
+                .any(|line| line.contains("adv-start:Custom Task:false"))
+                && wb
+                    .terminal
+                    .as_ref()
+                    .is_some_and(|t| t.model.all_text().contains("custom-start"))
+                && wb
+                    .terminal
+                    .as_ref()
+                    .is_some_and(|t| t.model.all_text().contains("custom-done"))
+                && wb
+                    .lsp_output
+                    .iter()
+                    .any(|line| line.contains("adv-end:Custom Task"))
+                && wb
+                    .lsp_output
+                    .iter()
+                    .any(|line| line.contains("adv-custom-done"))
+        });
+        assert!(
+            custom_done,
+            "custom task did not complete: output={:?} terminal={:?}",
+            wb(&h, cx).lsp_output,
+            wb(&h, cx).terminal.as_ref().map(|t| t.model.all_text())
+        );
+        {
+            let wb = wb(&h, cx);
+            let diags = wb.diagnostics_for(&file_canon);
+            assert_eq!(diags.len(), 1, "task diagnostics: {diags:?}");
+            let diag = &diags[0];
+            assert_eq!(diag.message, "Custom problem message");
+            assert_eq!(diag.severity_code(), 2);
+            assert_eq!(diag.source.as_deref(), Some("Demo Task"));
+            assert_eq!(diag.range.start.line, 2);
+            assert_eq!(diag.range.start.character, 4);
+            assert_eq!(wb.workspace_diagnostic_counts(), (0, 1));
+        }
+        // Problem matcher diagnostics appear in the Problems panel.
+        h.update(cx, |wb, _, cx| {
+            wb.panel_visible = true;
+            wb.panel_tab = bucode::workbench::PanelTab::Problems;
+            cx.notify();
+        })
+        .unwrap();
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "problem-row-0").is_some());
+
+        // Background task flag, background matcher window and fresh problems.
+        assert!(host.execute_command("adv.background", 2));
+        let bg_started = pump_until(cx, w, &h, timeout, |wb| {
+            wb.task_is_background
+                && wb.lsp_output.iter().any(|line| line.contains("adv-bg-flag:true"))
+        });
+        assert!(
+            bg_started,
+            "background flag did not reach workbench: status={:?} output={:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).lsp_output
+        );
+        let bg_done = pump_until(cx, w, &h, timeout, |wb| {
+            wb.lsp_output
+                .iter()
+                .any(|line| line.contains("adv-start:Background Task:true"))
+                && wb
+                    .lsp_output
+                    .iter()
+                    .any(|line| line.contains("adv-end:Background Task"))
+                && wb
+                    .lsp_output
+                    .iter()
+                    .any(|line| line.contains("adv-bg-done"))
+        });
+        assert!(
+            bg_done,
+            "background task did not complete: output={:?} terminal={:?}",
+            wb(&h, cx).lsp_output,
+            wb(&h, cx).terminal.as_ref().map(|t| t.model.all_text())
+        );
+        {
+            let wb = wb(&h, cx);
+            let diags = wb.diagnostics_for(&file_canon);
+            assert_eq!(diags.len(), 1, "background task diagnostics: {diags:?}");
+            let diag = &diags[0];
+            assert_eq!(diag.message, "inside bg");
+            assert_eq!(diag.severity_code(), 2);
+            assert_eq!(diag.source.as_deref(), Some("Demo BG"));
+            assert_eq!(diag.range.start.line, 1);
+            assert_eq!(diag.range.start.character, 3);
+            assert_eq!(wb.workspace_diagnostic_counts(), (0, 1));
+        }
+
+        // TaskExecution.terminate() closes custom pseudo-terminals.
+        assert!(host.execute_command("adv.cancel", 3));
+        let cancelled = pump_until(cx, w, &h, timeout, |wb| {
+            wb.lsp_output
+                .iter()
+                .any(|line| line.contains("adv-cancel-closed"))
+                && wb
+                    .terminal
+                    .as_ref()
+                    .is_some_and(|t| t.model.all_text().contains("cancel-open"))
+                && wb
+                    .lsp_output
+                    .iter()
+                    .any(|line| line.contains("adv-end:Cancel Task"))
+                && wb
+                    .lsp_output
+                    .iter()
+                    .any(|line| line.contains("adv-cancel-done"))
+        });
+        assert!(
+            cancelled,
+            "custom task terminate did not close the pty: output={:?} terminal={:?}",
+            wb(&h, cx).lsp_output,
+            wb(&h, cx).terminal.as_ref().map(|t| t.model.all_text())
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn debugger_evaluates_breakpoint_conditions_and_hit_counts() {
+    use bucode::workbench::DebugStatus;
+
+    let dir = temp_dir("debug-cond");
+    let file = dir.join("main.rs");
+    let source: String = (1..=12)
+        .map(|i| format!("fn line_{i}() {{ let x = {i}; }}\n"))
+        .collect();
+    std::fs::write(&file, source).unwrap();
+    let cfg = temp_config("debug-cond");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_dap.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.debugAdapters": {{ "mock": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join(".vscode")).unwrap();
+    std::fs::write(
+        dir.join(".vscode/launch.json"),
+        r#"{
+            "version": "0.2.0",
+            "configurations": [
+                {
+                    "name": "Mock Debug",
+                    "type": "mock",
+                    "request": "launch",
+                    "program": "${file}",
+                    "repeat": 1
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+    let file_canon = file.canonicalize().unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            let store = &mut wb.debug.breakpoints;
+            // Line 4: condition is false every time it is reached.
+            assert!(store.toggle(&file_canon, 3));
+            assert!(store.set_metadata(&file_canon, 3, Some("x == 0".into()), None, None));
+            // Line 6: condition true, but only stops on the second hit.
+            assert!(store.toggle(&file_canon, 5));
+            assert!(store.set_metadata(
+                &file_canon,
+                5,
+                Some("x == 42".into()),
+                Some("2".into()),
+                None,
+            ));
+        })
+        .unwrap();
+        cx.draw(w);
+        cx.simulate_key(w, "", "F5");
+        cx.draw(w);
+        let paused = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.status == DebugStatus::Paused
+                && wb.debug.paused_location()
+                    == Some((file_canon.clone(), 5))
+                && wb
+                    .debug
+                    .breakpoints
+                    .at_line(&file_canon, 5)
+                    .is_some_and(|bp| bp.hits == 2)
+        });
+        assert!(
+            paused,
+            "conditions/hit counts were not evaluated: status={:?} stack={:?} output={:?}",
+            wb(&h, cx).debug.status,
+            wb(&h, cx).debug.stack,
+            wb(&h, cx).debug.output
+        );
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.debug.stop_reason.as_deref(), Some("breakpoint"));
+            let cond_false = wb.debug.breakpoints.at_line(&file_canon, 3).unwrap();
+            assert_eq!(cond_false.hits, 2, "false-condition breakpoint was hit");
+            let hit_bp = wb.debug.breakpoints.at_line(&file_canon, 5).unwrap();
+            assert_eq!(hit_bp.hits, 2);
+            assert_eq!(hit_bp.condition.as_deref(), Some("x == 42"));
+            assert_eq!(hit_bp.hit_condition.as_deref(), Some("2"));
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn debugger_evaluates_logpoint_and_continues() {
+    use bucode::workbench::DebugStatus;
+
+    let dir = temp_dir("debug-logpoint");
+    let file = dir.join("main.rs");
+    let source: String = (1..=12)
+        .map(|i| format!("fn line_{i}() {{ let x = {i}; }}\n"))
+        .collect();
+    std::fs::write(&file, source).unwrap();
+    let cfg = temp_config("debug-logpoint");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_dap.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.debugAdapters": {{ "mock": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join(".vscode")).unwrap();
+    std::fs::write(
+        dir.join(".vscode/launch.json"),
+        r#"{
+            "version": "0.2.0",
+            "configurations": [
+                {
+                    "name": "Mock Debug",
+                    "type": "mock",
+                    "request": "launch",
+                    "program": "${file}"
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+    let file_canon = file.canonicalize().unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            let store = &mut wb.debug.breakpoints;
+            assert!(store.toggle(&file_canon, 3));
+            assert!(store.set_metadata(
+                &file_canon,
+                3,
+                None,
+                None,
+                Some("value x={x} plus={x + 1}".into()),
+            ));
+        })
+        .unwrap();
+        cx.draw(w);
+        cx.simulate_key(w, "", "F5");
+        cx.draw(w);
+        let logged = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.status == DebugStatus::Terminated
+                && wb
+                    .debug
+                    .output
+                    .iter()
+                    .any(|line| line == "value x=42 plus=43")
+        });
+        assert!(
+            logged,
+            "logpoint did not evaluate and auto-continue: status={:?} output={:?}",
+            wb(&h, cx).debug.status,
+            wb(&h, cx).debug.output
+        );
+        assert!(
+            !wb(&h, cx).debug.is_paused(),
+            "logpoint must not leave the debugger paused"
+        );
+        let bp = wb(&h, cx).debug.breakpoints.at_line(&file_canon, 3).unwrap();
+        assert_eq!(bp.hits, 1);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn debugger_variable_expansion_and_set_variable_work() {
+    use bucode::workbench::DebugStatus;
+
+    let dir = temp_dir("debug-vars");
+    let file = dir.join("main.rs");
+    let source: String = (1..=12)
+        .map(|i| format!("fn line_{i}() {{ let x = {i}; }}\n"))
+        .collect();
+    std::fs::write(&file, source).unwrap();
+    let cfg = temp_config("debug-vars");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_dap.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.debugAdapters": {{ "mock": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join(".vscode")).unwrap();
+    std::fs::write(
+        dir.join(".vscode/launch.json"),
+        r#"{
+            "version": "0.2.0",
+            "configurations": [
+                {
+                    "name": "Mock Debug",
+                    "type": "mock",
+                    "request": "launch",
+                    "program": "${file}",
+                    "nestedVariables": true
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+    let file_canon = file.canonicalize().unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            assert!(wb.debug.breakpoints.toggle(&file_canon, 3));
+        })
+        .unwrap();
+        cx.draw(w);
+        cx.simulate_key(w, "", "F5");
+        cx.draw(w);
+        let paused = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.status == DebugStatus::Paused
+                && wb
+                    .debug
+                    .variables
+                    .get(&1000)
+                    .is_some_and(|vars| vars.len() == 3 && vars.iter().any(|v| v.name == "obj"))
+        });
+        assert!(
+            paused,
+            "debugger did not pause with nested variables: status={:?} vars={:?}",
+            wb(&h, cx).debug.status,
+            wb(&h, cx).debug.variables
+        );
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "var-0-0").is_some());
+        assert!(cx.element_bounds(w, "var-0-2").is_some());
+        assert!(cx.element_bounds(w, "run-var-0-2").is_some());
+        assert!(cx.element_bounds(w, "var-0-2-0").is_none());
+
+        // Expand `obj` -> request child variables from the adapter.
+        let obj_row = cx.element_bounds(w, "var-0-2").expect("obj row");
+        cx.simulate_click(w, obj_row.origin.x + 14.0, obj_row.origin.y + 8.0);
+        cx.draw(w);
+        let expanded = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug
+                .variables
+                .get(&1002)
+                .is_some_and(|vars| vars.len() == 2)
+                && wb.debug.expanded_vars.contains(&1002)
+        });
+        assert!(
+            expanded,
+            "nested variables did not expand: {:?}",
+            wb(&h, cx).debug.variables
+        );
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "var-0-2-0").is_some());
+        assert!(cx.element_bounds(w, "var-0-2-1").is_some());
+        assert!(cx.element_bounds(w, "var-0-2-1-0").is_none());
+
+        // Expand a nested child as well.
+        let inner_row = cx.element_bounds(w, "var-0-2-1").expect("inner row");
+        cx.simulate_click(w, inner_row.origin.x + 14.0, inner_row.origin.y + 8.0);
+        cx.draw(w);
+        let inner_expanded = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug
+                .variables
+                .get(&1003)
+                .is_some_and(|vars| vars.len() == 1)
+                && wb.debug.expanded_vars.contains(&1003)
+        });
+        assert!(inner_expanded, "second-level variables did not expand");
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "var-0-2-1-0").is_some());
+
+        // Set top-level `x` via the inline action and input prompt.
+        let set_x = cx.element_bounds(w, "var-set-0-0").expect("set x button");
+        cx.simulate_click(w, set_x.origin.x + 5.0, set_x.origin.y + 8.0);
+        cx.draw(w);
+        assert!(matches!(wb(&h, cx).overlay, Overlay::Input(_)));
+        cx.simulate_key(w, "", "BackSpace");
+        cx.simulate_key(w, "", "BackSpace");
+        cx.draw(w);
+        type_str(cx, w, "99");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let set_done = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug
+                .variables
+                .get(&1000)
+                .is_some_and(|vars| vars.iter().any(|v| v.name == "x" && v.value == "99"))
+                && wb
+                    .status_message
+                    .as_deref()
+                    .is_some_and(|msg| msg.contains("Set x = 99"))
+        });
+        assert!(
+            set_done,
+            "setVariable did not update x: vars={:?} status={:?}",
+            wb(&h, cx).debug.variables.get(&1000),
+            wb(&h, cx).status_message
+        );
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "var-0-0").is_some());
+        assert_eq!(wb(&h, cx).debug.variables[&1002][0].name, "a");
+
+        // Set a nested child variable too.
+        let set_a = cx.element_bounds(w, "var-set-0-2-0").expect("set a button");
+        cx.simulate_click(w, set_a.origin.x + 5.0, set_a.origin.y + 8.0);
+        cx.draw(w);
+        cx.simulate_key(w, "", "BackSpace");
+        cx.draw(w);
+        type_str(cx, w, "7");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let nested_set = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug
+                .variables
+                .get(&1002)
+                .is_some_and(|vars| vars.iter().any(|v| v.name == "a" && v.value == "7"))
+        });
+        assert!(
+            nested_set,
+            "setVariable did not update nested a: {:?}",
+            wb(&h, cx).debug.variables.get(&1002)
+        );
+
+        // Collapse the expanded variable tree.
+        let obj_row = cx.element_bounds(w, "var-0-2").expect("obj row after set");
+        cx.simulate_click(w, obj_row.origin.x + 14.0, obj_row.origin.y + 8.0);
+        cx.draw(w);
+        assert!(!wb(&h, cx).debug.expanded_vars.contains(&1002));
+        assert!(cx.element_bounds(w, "var-0-2-0").is_none());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn debugger_variable_paging_and_watch_editing() {
+    use bucode::workbench::DebugStatus;
+
+    let dir = temp_dir("debug-paging");
+    let file = dir.join("main.rs");
+    let source: String = (1..=12)
+        .map(|i| format!("fn line_{i}() {{ let x = {i}; }}\n"))
+        .collect();
+    std::fs::write(&file, source).unwrap();
+    let cfg = temp_config("debug-paging");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_dap.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.debugAdapters": {{ "mock": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join(".vscode")).unwrap();
+    std::fs::write(
+        dir.join(".vscode/launch.json"),
+        r#"{
+            "version": "0.2.0",
+            "configurations": [
+                {
+                    "name": "Mock Debug",
+                    "type": "mock",
+                    "request": "launch",
+                    "program": "${file}",
+                    "stopOnEntry": true,
+                    "pagedVariables": true
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.draw(w);
+        cx.simulate_key(w, "", "F5");
+        cx.draw(w);
+        let paused = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.status == DebugStatus::Paused
+                && wb.debug.variables.get(&1000).is_some_and(|vars| {
+                    vars.len() == 3
+                        && vars.iter().any(|v| {
+                            v.name == "items"
+                                && v.variables_reference == 1200
+                                && v.indexed_variables == Some(235)
+                        })
+                })
+        });
+        assert!(
+            paused,
+            "debugger did not pause with paged variables: status={:?} vars={:?}",
+            wb(&h, cx).debug.status,
+            wb(&h, cx).debug.variables
+        );
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "var-0-2").is_some());
+        assert!(cx.element_bounds(w, "var-more-0-2").is_none());
+
+        // Expanding the indexed list fetches only the first page.
+        let items_row = cx.element_bounds(w, "var-0-2").expect("items row");
+        cx.simulate_click(w, items_row.origin.x + 14.0, items_row.origin.y + 8.0);
+        cx.draw(w);
+        let first_page = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.expanded_vars.contains(&1200)
+                && wb
+                    .debug
+                    .variables
+                    .get(&1200)
+                    .is_some_and(|vars| vars.len() == 100)
+        });
+        assert!(
+            first_page,
+            "first variable page did not load: vars={:?}",
+            wb(&h, cx).debug.variables.get(&1200).map(Vec::len)
+        );
+        {
+            let wb = wb(&h, cx);
+            let vars = wb.debug.variables.get(&1200).unwrap();
+            assert_eq!(vars[0].name, "[0]");
+            assert_eq!(vars[0].value, "0");
+            assert_eq!(vars[99].name, "[99]");
+            assert_eq!(vars[99].value, "99");
+            assert_eq!(wb.debug.has_more_variables(1200), Some((100, 235)));
+        }
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "var-more-0-2").is_some());
+
+        // Load more appends subsequent indexed slices.
+        h.update(cx, |wb, _, cx| {
+            wb.debug_load_more_variables(1200, cx);
+        })
+        .unwrap();
+        let second_page = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug
+                .variables
+                .get(&1200)
+                .is_some_and(|vars| vars.len() == 200)
+        });
+        assert!(
+            second_page,
+            "second variable page did not load: vars={:?}",
+            wb(&h, cx).debug.variables.get(&1200).map(Vec::len)
+        );
+        {
+            let wb = wb(&h, cx);
+            let vars = wb.debug.variables.get(&1200).unwrap();
+            assert_eq!(vars[100].name, "[100]");
+            assert_eq!(vars[199].value, "199");
+            assert_eq!(wb.debug.has_more_variables(1200), Some((200, 235)));
+        }
+        h.update(cx, |wb, _, cx| {
+            wb.debug_load_more_variables(1200, cx);
+        })
+        .unwrap();
+        let final_page = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug
+                .variables
+                .get(&1200)
+                .is_some_and(|vars| vars.len() == 235)
+        });
+        assert!(
+            final_page,
+            "final variable page did not load: vars={:?}",
+            wb(&h, cx).debug.variables.get(&1200).map(Vec::len)
+        );
+        {
+            let wb = wb(&h, cx);
+            let vars = wb.debug.variables.get(&1200).unwrap();
+            assert_eq!(vars[234].name, "[234]");
+            assert_eq!(vars[234].value, "234");
+            assert_eq!(wb.debug.has_more_variables(1200), None);
+        }
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "var-more-0-2").is_none());
+
+        // Collapse the long list so the Watch section is reachable in the sidebar.
+        let items_row = cx.element_bounds(w, "var-0-2").expect("items row after paging");
+        cx.simulate_click(w, items_row.origin.x + 14.0, items_row.origin.y + 8.0);
+        cx.draw(w);
+        assert!(!wb(&h, cx).debug.expanded_vars.contains(&1200));
+
+        // Add a watch expression, then edit it through the inline action.
+        let add = cx.element_bounds(w, "debug-watch-add").expect("watch add");
+        cx.simulate_click(w, add.origin.x + 8.0, add.origin.y + 8.0);
+        cx.draw(w);
+        type_str(cx, w, "x + 1");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let watched = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug
+                .watch
+                .first()
+                .is_some_and(|entry| entry.expression == "x + 1" && entry.value.as_deref() == Some("43"))
+        });
+        assert!(
+            watched,
+            "initial watch did not evaluate: {:?}",
+            wb(&h, cx).debug.watch
+        );
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "watch-edit-0").is_some());
+        let edit = cx.element_bounds(w, "watch-edit-0").expect("watch edit button");
+        cx.simulate_click(w, edit.origin.x + 5.0, edit.origin.y + 8.0);
+        cx.draw(w);
+        match &wb(&h, cx).overlay {
+            Overlay::Input(state) => assert_eq!(state.value, "x + 1"),
+            other => panic!("watch edit did not open input: {other:?}"),
+        }
+        for _ in 0..5 {
+            cx.simulate_key(w, "", "BackSpace");
+        }
+        cx.draw(w);
+        type_str(cx, w, "x * 2");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let edited = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.watch.first().is_some_and(|entry| {
+                entry.expression == "x * 2" && entry.value.as_deref() == Some("84") && !entry.error
+            }) && wb
+                .status_message
+                .as_deref()
+                .is_some_and(|msg| msg == "Updated watch: x * 2")
+        });
+        assert!(
+            edited,
+            "watch edit did not re-evaluate: watch={:?} status={:?}",
+            wb(&h, cx).debug.watch,
+            wb(&h, cx).status_message
+        );
+        assert!(!matches!(wb(&h, cx).overlay, Overlay::Input(_)));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn debugger_mixed_named_paging_and_watch_expansion() {
+    use bucode::workbench::DebugStatus;
+
+    let dir = temp_dir("debug-mixed");
+    let file = dir.join("main.rs");
+    let source: String = (1..=12)
+        .map(|i| format!("fn line_{i}() {{ let x = {i}; }}\n"))
+        .collect();
+    std::fs::write(&file, source).unwrap();
+    let cfg = temp_config("debug-mixed");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_dap.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.debugAdapters": {{ "mock": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join(".vscode")).unwrap();
+    std::fs::write(
+        dir.join(".vscode/launch.json"),
+        r#"{
+            "version": "0.2.0",
+            "configurations": [
+                {
+                    "name": "Mock Debug",
+                    "type": "mock",
+                    "request": "launch",
+                    "program": "${file}",
+                    "stopOnEntry": true,
+                    "mixedVariables": true,
+                    "namedPagedVariables": true
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.draw(w);
+        cx.simulate_key(w, "", "F5");
+        cx.draw(w);
+        let paused = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.status == DebugStatus::Paused
+                && wb.debug.variables.get(&1000).is_some_and(|vars| {
+                    vars.len() == 4
+                        && vars.iter().any(|v| {
+                            v.name == "mixed"
+                                && v.variables_reference == 1202
+                                && v.named_variables == Some(2)
+                                && v.indexed_variables == Some(135)
+                        })
+                        && vars.iter().any(|v| {
+                            v.name == "named"
+                                && v.variables_reference == 1203
+                                && v.named_variables == Some(130)
+                        })
+                })
+        });
+        assert!(
+            paused,
+            "debugger did not pause with mixed/named variables: status={:?} vars={:?}",
+            wb(&h, cx).debug.status,
+            wb(&h, cx).debug.variables
+        );
+        cx.draw(w);
+
+        // Mixed container: named variables load first, then the first indexed page
+        // automatically; the next click fetches the remaining indexed slice.
+        let mixed_row = cx.element_bounds(w, "var-0-2").expect("mixed row");
+        cx.simulate_click(w, mixed_row.origin.x + 14.0, mixed_row.origin.y + 8.0);
+        cx.draw(w);
+        let mixed_first = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.expanded_vars.contains(&1202)
+                && wb
+                    .debug
+                    .variables
+                    .get(&1202)
+                    .is_some_and(|vars| vars.len() == 102)
+        });
+        assert!(
+            mixed_first,
+            "mixed first pages did not load: vars={:?}",
+            wb(&h, cx).debug.variables.get(&1202).map(Vec::len)
+        );
+        {
+            let wb = wb(&h, cx);
+            let vars = wb.debug.variables.get(&1202).unwrap();
+            assert_eq!(vars[0].name, "alpha");
+            assert_eq!(vars[0].value, "'A'");
+            assert_eq!(vars[1].name, "beta");
+            assert_eq!(vars[2].name, "[0]");
+            assert_eq!(vars[101].name, "[99]");
+            assert_eq!(vars[101].value, "99");
+            assert_eq!(wb.debug.has_more_variables(1202), Some((102, 137)));
+            let paging = wb.debug.variable_paging.get(&1202).unwrap();
+            assert_eq!(paging.named_loaded, 2);
+            assert_eq!(paging.indexed_loaded, 100);
+        }
+        h.update(cx, |wb, _, cx| {
+            wb.debug_load_more_variables(1202, cx);
+        })
+        .unwrap();
+        let mixed_done = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug
+                .variables
+                .get(&1202)
+                .is_some_and(|vars| vars.len() == 137)
+        });
+        assert!(
+            mixed_done,
+            "remaining mixed indexed page did not load: vars={:?}",
+            wb(&h, cx).debug.variables.get(&1202).map(Vec::len)
+        );
+        {
+            let wb = wb(&h, cx);
+            let vars = wb.debug.variables.get(&1202).unwrap();
+            assert_eq!(vars[136].name, "[134]");
+            assert_eq!(vars[136].value, "134");
+            assert_eq!(wb.debug.has_more_variables(1202), None);
+        }
+        let mixed_row = cx.element_bounds(w, "var-0-2").expect("mixed row after paging");
+        cx.simulate_click(w, mixed_row.origin.x + 14.0, mixed_row.origin.y + 8.0);
+        cx.draw(w);
+        assert!(!wb(&h, cx).debug.expanded_vars.contains(&1202));
+
+        // Named-only container pages 100 named variables at a time.
+        let named_row = cx.element_bounds(w, "var-0-3").expect("named row");
+        cx.simulate_click(w, named_row.origin.x + 14.0, named_row.origin.y + 8.0);
+        cx.draw(w);
+        let named_first = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.expanded_vars.contains(&1203)
+                && wb
+                    .debug
+                    .variables
+                    .get(&1203)
+                    .is_some_and(|vars| vars.len() == 100)
+        });
+        assert!(
+            named_first,
+            "first named page did not load: vars={:?}",
+            wb(&h, cx).debug.variables.get(&1203).map(Vec::len)
+        );
+        {
+            let wb = wb(&h, cx);
+            let vars = wb.debug.variables.get(&1203).unwrap();
+            assert_eq!(vars[0].name, "key_0");
+            assert_eq!(vars[99].value, "v99");
+            assert_eq!(wb.debug.has_more_variables(1203), Some((100, 130)));
+        }
+        h.update(cx, |wb, _, cx| {
+            wb.debug_load_more_variables(1203, cx);
+        })
+        .unwrap();
+        let named_done = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug
+                .variables
+                .get(&1203)
+                .is_some_and(|vars| vars.len() == 130)
+        });
+        assert!(
+            named_done,
+            "remaining named page did not load: vars={:?}",
+            wb(&h, cx).debug.variables.get(&1203).map(Vec::len)
+        );
+        {
+            let wb = wb(&h, cx);
+            let vars = wb.debug.variables.get(&1203).unwrap();
+            assert_eq!(vars[129].name, "key_129");
+            assert_eq!(vars[129].value, "v129");
+            assert_eq!(wb.debug.has_more_variables(1203), None);
+        }
+        let named_row = cx.element_bounds(w, "var-0-3").expect("named row after paging");
+        cx.simulate_click(w, named_row.origin.x + 14.0, named_row.origin.y + 8.0);
+        cx.draw(w);
+        assert!(!wb(&h, cx).debug.expanded_vars.contains(&1203));
+
+        // Watch expressions with variablesReference expand child variables.
+        let add = cx.element_bounds(w, "debug-watch-add").expect("watch add");
+        cx.simulate_click(w, add.origin.x + 8.0, add.origin.y + 8.0);
+        cx.draw(w);
+        type_str(cx, w, "obj");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let watched = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.watch.first().is_some_and(|entry| {
+                entry.value.as_deref() == Some("{a: 1, inner: {b: 2}}")
+                    && entry.variables_reference == 1002
+                    && entry.named_variables == Some(2)
+            })
+        });
+        assert!(
+            watched,
+            "watch expression did not return variablesReference: {:?}",
+            wb(&h, cx).debug.watch
+        );
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "watch-expand-0").is_some());
+        let watch_row = cx.element_bounds(w, "watch-row-0").expect("watch row");
+        cx.simulate_click(w, watch_row.origin.x + 40.0, watch_row.origin.y + 8.0);
+        cx.draw(w);
+        let watch_expanded = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.expanded_vars.contains(&1002)
+                && wb
+                    .debug
+                    .variables
+                    .get(&1002)
+                    .is_some_and(|vars| vars.len() == 2)
+        });
+        assert!(
+            watch_expanded,
+            "watch children did not expand: vars={:?} expanded={:?}",
+            wb(&h, cx).debug.variables.get(&1002),
+            wb(&h, cx).debug.expanded_vars
+        );
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "var-watch-0-0").is_some());
+        assert!(cx.element_bounds(w, "var-watch-0-1").is_some());
+        // Nested children reuse the same variable expansion pipeline.
+        let inner_row = cx
+            .element_bounds(w, "var-watch-0-1")
+            .expect("watch child inner row");
+        cx.simulate_click(w, inner_row.origin.x + 14.0, inner_row.origin.y + 8.0);
+        cx.draw(w);
+        let nested = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.expanded_vars.contains(&1003)
+                && wb
+                    .debug
+                    .variables
+                    .get(&1003)
+                    .is_some_and(|vars| vars.len() == 1)
+        });
+        assert!(
+            nested,
+            "nested watch child did not expand: vars={:?}",
+            wb(&h, cx).debug.variables.get(&1003)
+        );
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "var-watch-0-1-0").is_some());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn debugger_console_history_and_completions() {
+    use bucode::workbench::{DebugStatus, FocusArea};
+
+    let dir = temp_dir("debug-console");
+    let file = dir.join("main.rs");
+    let source: String = (1..=12)
+        .map(|i| format!("fn line_{i}() {{ let x = {i}; }}\n"))
+        .collect();
+    std::fs::write(&file, source).unwrap();
+    let cfg = temp_config("debug-console");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_dap.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.debugAdapters": {{ "mock": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join(".vscode")).unwrap();
+    std::fs::write(
+        dir.join(".vscode/launch.json"),
+        r#"{
+            "version": "0.2.0",
+            "configurations": [
+                {
+                    "name": "Mock Debug",
+                    "type": "mock",
+                    "request": "launch",
+                    "program": "${file}",
+                    "stopOnEntry": true
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.draw(w);
+        cx.simulate_key(w, "", "F5");
+        cx.draw(w);
+        let paused = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.status == DebugStatus::Paused
+                && wb.debug.supports_completions_request
+                && wb.debug.is_paused()
+                && !wb.debug.variables.is_empty()
+        });
+        assert!(
+            paused,
+            "debugger did not pause with completion support: status={:?} caps={}",
+            wb(&h, cx).debug.status,
+            wb(&h, cx).debug.supports_completions_request
+        );
+        cx.simulate_key_with(w, "", "y", true, true);
+        cx.draw(w);
+        assert!(wb(&h, cx).focus == FocusArea::DebugConsole);
+        cx.draw(w);
+
+        // Submitted expressions are recorded and recalled with Up/Down.
+        type_str(cx, w, "x + 1");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let first = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.output.iter().any(|line| line == "43")
+        });
+        assert!(first, "first console evaluation missing: {:?}", wb(&h, cx).debug.output);
+        type_str(cx, w, "x * 2");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let second = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.output.iter().any(|line| line == "84")
+        });
+        assert!(second, "second console evaluation missing: {:?}", wb(&h, cx).debug.output);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.debug.console_history, vec!["x + 1", "x * 2"]);
+            assert_eq!(wb.debug.console_history_index, None);
+        }
+        cx.simulate_key(w, "", "Up");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).debug.console_input, "x * 2");
+        assert_eq!(wb(&h, cx).debug.console_history_index, Some(1));
+        cx.simulate_key(w, "", "Up");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).debug.console_input, "x + 1");
+        cx.simulate_key(w, "", "Up");
+        cx.draw(w);
+        assert_eq!(
+            wb(&h, cx).debug.console_input,
+            "x + 1",
+            "Up at the oldest entry stays put"
+        );
+        cx.simulate_key(w, "", "Down");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).debug.console_input, "x * 2");
+        cx.simulate_key(w, "", "Down");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).debug.console_input, "");
+        assert_eq!(wb(&h, cx).debug.console_history_index, None);
+
+        // Typing a draft before browsing is restored when moving past the end.
+        type_str(cx, w, "echo:draft");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Up");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).debug.console_input, "x * 2");
+        cx.simulate_key(w, "", "Down");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).debug.console_input, "echo:draft");
+        for _ in 0..10 {
+            cx.simulate_key(w, "", "BackSpace");
+        }
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).debug.console_input, "");
+
+        // Ctrl+Space requests adapter completions and filters by the prefix.
+        type_str(cx, w, "ob");
+        cx.draw(w);
+        assert!(wb(&h, cx).debug.console_completions.is_none());
+        cx.simulate_key_with(w, "", "space", true, false);
+        cx.draw(w);
+        let ob_done = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.console_completions.as_ref().is_some_and(|state| {
+                state.items.iter().any(|item| item.label == "obj")
+            })
+        });
+        assert!(
+            ob_done,
+            "manual completion did not return obj: {:?}",
+            wb(&h, cx).debug.console_completions
+        );
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "debug-console-completions").is_some());
+        assert!(cx.element_bounds(w, "debug-completion-row-0").is_some());
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).debug.console_input, "obj");
+        assert!(wb(&h, cx).debug.console_completions.is_none());
+
+        // Trigger character "." requests completions automatically; local
+        // typing filters them and Tab accepts the selected item.
+        type_str(cx, w, ".");
+        cx.draw(w);
+        let dot_done = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.console_completions.as_ref().is_some_and(|state| {
+                let labels: Vec<&str> = state.items.iter().map(|i| i.label.as_str()).collect();
+                labels == vec!["a", "inner"]
+            })
+        });
+        assert!(
+            dot_done,
+            "trigger completion did not return object fields: {:?}",
+            wb(&h, cx).debug.console_completions
+        );
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.debug.console_input, "obj.");
+            let state = wb.debug.console_completions.as_ref().unwrap();
+            assert_eq!(state.request_text, "obj.");
+            assert_eq!(state.query, "");
+        }
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "debug-completion-row-1").is_some());
+        type_str(cx, w, "i");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.debug.console_input, "obj.i");
+            let state = wb.debug.console_completions.as_ref().unwrap();
+            assert_eq!(state.query, "i");
+            assert_eq!(state.filtered, vec![1]);
+            assert_eq!(state.items[1].label, "inner");
+        }
+        cx.simulate_key(w, "", "Tab");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).debug.console_input, "obj.inner");
+        assert!(wb(&h, cx).debug.console_completions.is_none());
+
+        // Escape closes suggestions without losing the input; the next Escape
+        // returns focus to the editor.
+        type_str(cx, w, ".");
+        cx.draw(w);
+        let inner_done = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.console_completions.as_ref().is_some_and(|state| {
+                state.items.iter().any(|item| item.label == "b")
+            })
+        });
+        assert!(inner_done, "nested trigger completion did not return b");
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.debug.console_completions.is_none());
+            assert_eq!(wb.debug.console_input, "obj.inner.");
+            assert!(wb.focus == FocusArea::DebugConsole);
+        }
+        cx.simulate_key(w, "", "BackSpace");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).debug.console_input, "obj.inner");
+        type_str(cx, w, ".");
+        cx.draw(w);
+        let inner_again = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.console_completions.as_ref().is_some_and(|state| {
+                state.items.iter().any(|item| item.label == "b")
+            })
+        });
+        assert!(inner_again, "second nested completion did not return b");
+        cx.simulate_key(w, "", "Tab");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).debug.console_input, "obj.inner.b");
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        assert!(wb(&h, cx).focus == FocusArea::Editor);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn debugger_launch_inputs_and_compound_configurations_work() {
+    use bucode::workbench::{DebugStatus, InputPurpose, Overlay, PaletteMode};
+
+    let dir = temp_dir("debug-inputs");
+    let file = dir.join("main.rs");
+    let source: String = (1..=12)
+        .map(|i| format!("fn line_{i}() {{ let x = {i}; }}\n"))
+        .collect();
+    std::fs::write(&file, source).unwrap();
+    let cfg = temp_config("debug-inputs");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_dap.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.debugAdapters": {{ "mock": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join(".vscode")).unwrap();
+    let log_path = dir.join("dap.log");
+    let log_json = serde_json::to_string(&log_path.to_string_lossy()).unwrap();
+    std::fs::write(
+        dir.join(".vscode/launch.json"),
+        format!(
+            r#"{{
+                "version": "0.2.0",
+                "inputs": [
+                    {{
+                        "id": "message",
+                        "type": "promptString",
+                        "description": "Enter greeting",
+                        "default": "hello ${{fileBasename}}"
+                    }},
+                    {{
+                        "id": "mode",
+                        "type": "pickString",
+                        "description": "Select mode",
+                        "options": [
+                            {{ "label": "Debug", "value": "dev", "description": "Development mode" }},
+                            {{ "label": "Release", "value": "prod" }}
+                        ],
+                        "default": "prod"
+                    }},
+                    {{
+                        "id": "secret",
+                        "type": "promptString",
+                        "description": "Secret token",
+                        "password": true
+                    }}
+                ],
+                "configurations": [
+                    {{
+                        "name": "First",
+                        "type": "mock",
+                        "request": "launch",
+                        "program": "${{workspaceFolder}}/main.rs",
+                        "args": [
+                            "--msg",
+                            "${{input:message}}",
+                            "--mode",
+                            "${{input:mode}}"
+                        ],
+                        "env": {{
+                            "TOKEN": "${{input:secret}}",
+                            "MOCK_DAP_LOG": {log_json}
+                        }},
+                        "stopOnEntry": true
+                    }},
+                    {{
+                        "name": "Second",
+                        "type": "mock",
+                        "request": "launch",
+                        "program": "${{workspaceFolder}}/main.rs",
+                        "args": [
+                            "--mode",
+                            "${{input:mode}}",
+                            "--msg",
+                            "${{input:message}}"
+                        ],
+                        "env": {{ "MOCK_DAP_LOG": {log_json} }},
+                        "stopOnEntry": true
+                    }}
+                ],
+                "compounds": [
+                    {{
+                        "name": "Both",
+                        "configurations": ["First", "Second"],
+                        "stopAll": true
+                    }}
+                ]
+            }}"#
+        ),
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.debug.configs.len(), 3);
+            assert_eq!(wb.debug.configs[2].name, "Both");
+            assert!(wb.debug.configs[2].is_compound());
+            assert_eq!(wb.debug.inputs.len(), 3);
+        }
+        let activity = cx.element_bounds(w, "activity-Run").expect("Run activity");
+        cx.simulate_click(w, activity.origin.x + 20.0, activity.origin.y + 20.0);
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "run-config-2").is_some());
+
+        // Escape cancels a pending launch input without starting a session.
+        cx.simulate_key(w, "", "F5");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            match &wb.overlay {
+                Overlay::Input(state) => {
+                    assert_eq!(state.title, "Enter greeting");
+                    assert_eq!(state.value, "hello main.rs");
+                    assert_eq!(state.purpose, InputPurpose::DebugLaunchInput);
+                    assert!(!state.password);
+                }
+                other => panic!("expected launch input overlay, got {other:?}"),
+            }
+            assert!(wb.debug.pending_launch.is_some());
+        }
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(matches!(wb.overlay, Overlay::None));
+            assert!(wb.debug.pending_launch.is_none());
+            assert!(!wb.debug.is_active());
+            assert_eq!(wb.debug.status, DebugStatus::Idle);
+            assert!(
+                wb.status_message
+                    .as_deref()
+                    .is_some_and(|msg| msg.contains("cancelled"))
+            );
+        }
+
+        // Launch the compound: message prompt, mode pick, password prompt.
+        let compound_play = cx.element_bounds(w, "run-config-run-2").expect("compound play");
+        cx.simulate_click(w, compound_play.origin.x + 8.0, compound_play.origin.y + 8.0);
+        cx.draw(w);
+        assert!(matches!(&wb(&h, cx).overlay, Overlay::Input(_)));
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            match &wb.overlay {
+                Overlay::Palette(state) => {
+                    assert_eq!(state.mode, PaletteMode::DebugInputPick);
+                    let labels: Vec<&str> = state
+                        .items
+                        .iter()
+                        .map(|item| item.label.as_str())
+                        .collect();
+                    assert_eq!(labels, vec!["Debug", "Release"]);
+                    assert_eq!(state.selected, 1, "pickString default preselects Release");
+                }
+                other => panic!("expected pickString palette, got {other:?}"),
+            }
+        }
+        cx.simulate_key(w, "", "Up");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).debug.pending_launch.as_ref().unwrap().resolved.len(), 1);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            match &wb.overlay {
+                Overlay::Input(state) => {
+                    assert_eq!(state.title, "Secret token");
+                    assert!(state.password);
+                    assert!(state.value.is_empty());
+                }
+                other => panic!("expected password input overlay, got {other:?}"),
+            }
+        }
+        type_str(cx, w, "s3cr3t");
+        cx.draw(w);
+        match &wb(&h, cx).overlay {
+            Overlay::Input(state) => assert_eq!(state.value, "s3cr3t"),
+            other => panic!("expected password input overlay, got {other:?}"),
+        }
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let compound_paused = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.status == DebugStatus::Paused
+                && wb.debug.session_name.as_deref() == Some("Both")
+                && wb.debug.compound_children.len() == 1
+                && wb.debug.compound_children[0].name == "Second"
+                && wb.debug.compound_children[0].status == DebugStatus::Paused
+                && wb.debug
+                    .output
+                    .iter()
+                    .any(|line| line.contains("[Second] hello from mock"))
+        });
+        assert!(
+            compound_paused,
+            "compound did not start both sessions: status={:?} children={:?} output={:?}",
+            wb(&h, cx).debug.status,
+            wb(&h, cx)
+                .debug
+                .compound_children
+                .iter()
+                .map(|c| (c.name.clone(), c.status))
+                .collect::<Vec<_>>(),
+            wb(&h, cx).debug.output
+        );
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "run-session-status").is_some());
+        assert!(cx.element_bounds(w, "run-session-child-0").is_some());
+        let launches = || -> Vec<serde_json::Value> {
+            std::fs::read_to_string(&log_path)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .filter(|record| record["event"] == "launch")
+                .collect()
+        };
+        let records = launches();
+        assert_eq!(records.len(), 2, "both compound members launched: {records:?}");
+        let first = records
+            .iter()
+            .find(|record| record["data"]["name"] == "First")
+            .expect("First launch record");
+        let second = records
+            .iter()
+            .find(|record| record["data"]["name"] == "Second")
+            .expect("Second launch record");
+        assert_eq!(
+            first["data"]["args"],
+            serde_json::json!(["--msg", "hello main.rs", "--mode", "dev"])
+        );
+        assert_eq!(first["data"]["env"]["TOKEN"], "s3cr3t");
+        assert_eq!(
+            second["data"]["args"],
+            serde_json::json!(["--mode", "dev", "--msg", "hello main.rs"])
+        );
+        assert!(second["data"]["env"].get("TOKEN").is_none());
+
+        // Stopping the compound stops the primary and all child sessions.
+        let stop = cx.element_bounds(w, "debug-stop").expect("debug stop");
+        cx.simulate_click(w, stop.origin.x + 8.0, stop.origin.y + 8.0);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.debug.status, DebugStatus::Terminated);
+            assert!(wb.debug.compound_children.is_empty());
+            assert!(!wb.debug.is_active());
+        }
+
+        // Launching a single configuration prompts again and resolves its own
+        // arguments with the same input definitions.
+        let single_play = cx.element_bounds(w, "run-config-run-0").expect("First play");
+        cx.simulate_click(w, single_play.origin.x + 8.0, single_play.origin.y + 8.0);
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        assert!(matches!(
+            &wb(&h, cx).overlay,
+            Overlay::Palette(state) if state.mode == PaletteMode::DebugInputPick
+        ));
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        type_str(cx, w, "tok2");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let single_paused = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.status == DebugStatus::Paused
+                && wb.debug.session_name.as_deref() == Some("First")
+                && wb.debug.compound_children.is_empty()
+        });
+        assert!(
+            single_paused,
+            "single input configuration did not start: status={:?} name={:?}",
+            wb(&h, cx).debug.status,
+            wb(&h, cx).debug.session_name
+        );
+        let records = launches();
+        assert_eq!(records.len(), 3, "third launch recorded: {records:?}");
+        let single = records
+            .iter()
+            .rev()
+            .find(|record| record["data"]["name"] == "First")
+            .expect("single launch record");
+        assert_eq!(
+            single["data"]["args"],
+            serde_json::json!(["--msg", "hello main.rs", "--mode", "prod"])
+        );
+        assert_eq!(single["data"]["env"]["TOKEN"], "tok2");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn debugger_command_launch_input_runs_extension_command() {
+    use bucode::workbench::{DebugStatus, InputPurpose, Overlay};
+
+    let dir = temp_dir("debug-command-input");
+    let file = dir.join("main.rs");
+    let source: String = (1..=12)
+        .map(|i| format!("fn line_{i}() {{ let x = {i}; }}\n"))
+        .collect();
+    std::fs::write(&file, source).unwrap();
+    let cfg = temp_config("debug-command-input");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_dap.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.debugAdapters": {{ "mock": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+    let ext_dir = cfg.join("extensions").join("cmd-ext");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("package.json"),
+        r#"{
+            "name": "cmd-ext",
+            "displayName": "Command Input Extension",
+            "version": "1.0.0",
+            "main": "./extension.js",
+            "activationEvents": ["onCommand:cmd.input"],
+            "contributes": {
+                "commands": [
+                    { "command": "cmd.input", "title": "Compute Input", "category": "Cmd" }
+                ]
+            }
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("extension.js"),
+        r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  vscode.commands.registerCommand('cmd.input', async (...args) => {
+    if (args[0] === 'fail') throw new Error('boom-command');
+    return 'computed:' + args.join('|');
+  });
+};
+"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join(".vscode")).unwrap();
+    let log_path = dir.join("dap.log");
+    let log_json = serde_json::to_string(&log_path.to_string_lossy()).unwrap();
+    std::fs::write(
+        dir.join(".vscode/launch.json"),
+        format!(
+            r#"{{
+                "version": "0.2.0",
+                "inputs": [
+                    {{
+                        "id": "computed",
+                        "type": "command",
+                        "command": "cmd.input",
+                        "args": ["${{workspaceFolder}}", "static"]
+                    }},
+                    {{
+                        "id": "message",
+                        "type": "promptString",
+                        "description": "After command",
+                        "default": "ok"
+                    }},
+                    {{
+                        "id": "bad",
+                        "type": "command",
+                        "command": "cmd.input",
+                        "args": ["fail"]
+                    }}
+                ],
+                "configurations": [
+                    {{
+                        "name": "Command Debug",
+                        "type": "mock",
+                        "request": "launch",
+                        "program": "${{file}}",
+                        "args": [
+                            "--generated",
+                            "${{input:computed}}",
+                            "--message",
+                            "${{input:message}}"
+                        ],
+                        "env": {{ "MOCK_DAP_LOG": {log_json} }},
+                        "stopOnEntry": true
+                    }},
+                    {{
+                        "name": "Failing Command",
+                        "type": "mock",
+                        "request": "launch",
+                        "program": "${{file}}",
+                        "args": ["--bad", "${{input:bad}}"],
+                        "stopOnEntry": true
+                    }}
+                ]
+            }}"#
+        ),
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.draw(w);
+        let ready = pump_until(cx, w, &h, timeout, |wb| wb.exthost_ready);
+        assert!(ready, "extension host did not become ready");
+        let workspace_root = wb(&h, cx)
+            .workspace
+            .root
+            .clone()
+            .expect("workspace root");
+        let expected_value = format!(
+            "computed:{}|static",
+            workspace_root.to_string_lossy()
+        );
+
+        // F5 runs the command input, waits for its result, then prompts the
+        // next input before starting the adapter.
+        cx.simulate_key(w, "", "F5");
+        cx.draw(w);
+        let prompted = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug
+                .pending_launch
+                .as_ref()
+                .and_then(|pending| pending.resolved.get("computed"))
+                .is_some_and(|value| *value == expected_value)
+                && matches!(&wb.overlay, Overlay::Input(_))
+        });
+        assert!(
+            prompted,
+            "command input result did not advance to promptString: resolved={:?} overlay={:?} status={:?}",
+            wb(&h, cx)
+                .debug
+                .pending_launch
+                .as_ref()
+                .map(|pending| pending.resolved.clone()),
+            wb(&h, cx).overlay,
+            wb(&h, cx).status_message
+        );
+        match &wb(&h, cx).overlay {
+            Overlay::Input(state) => {
+                assert_eq!(state.title, "After command");
+                assert_eq!(state.value, "ok");
+                assert_eq!(state.purpose, InputPurpose::DebugLaunchInput);
+            }
+            other => panic!("expected promptString overlay, got {other:?}"),
+        }
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let paused = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.status == DebugStatus::Paused
+                && wb.debug.session_name.as_deref() == Some("Command Debug")
+        });
+        assert!(
+            paused,
+            "command-input launch did not reach the adapter: status={:?} output={:?}",
+            wb(&h, cx).debug.status,
+            wb(&h, cx).debug.output
+        );
+        let records: Vec<serde_json::Value> = std::fs::read_to_string(&log_path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|record| record["event"] == "launch")
+            .collect();
+        let launch = records.first().expect("launch record");
+        assert_eq!(
+            launch["data"]["args"],
+            serde_json::json!([
+                "--generated",
+                expected_value,
+                "--message",
+                "ok"
+            ])
+        );
+
+        // Stop the session, then launch the failing command input config.
+        let stop = cx.element_bounds(w, "debug-stop").expect("debug stop");
+        cx.simulate_click(w, stop.origin.x + 8.0, stop.origin.y + 8.0);
+        cx.draw(w);
+        assert!(wb(&h, cx).sidebar_visible);
+        let failing_play = cx
+            .element_bounds(w, "run-config-run-1")
+            .expect("failing command play");
+        cx.simulate_click(w, failing_play.origin.x + 8.0, failing_play.origin.y + 8.0);
+        cx.draw(w);
+        let failed = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.pending_launch.is_none()
+                && wb.debug.pending_launch_command.is_none()
+                && !wb.debug.is_active()
+                && wb
+                    .status_message
+                    .as_deref()
+                    .is_some_and(|msg| msg.contains("command failed: boom-command"))
+        });
+        assert!(
+            failed,
+            "failing command input did not cancel launch: status={:?} output={:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).debug.output
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn debugger_compound_child_selection_stepping_and_variables() {
+    use bucode::workbench::DebugStatus;
+
+    let dir = temp_dir("debug-child-ui");
+    let file = dir.join("main.rs");
+    let source: String = (1..=12)
+        .map(|i| format!("fn line_{i}() {{ let x = {i}; }}\n"))
+        .collect();
+    std::fs::write(&file, source).unwrap();
+    let cfg = temp_config("debug-child-ui");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_dap.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.debugAdapters": {{ "mock": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join(".vscode")).unwrap();
+    std::fs::write(
+        dir.join(".vscode/launch.json"),
+        r#"{
+            "version": "0.2.0",
+            "configurations": [
+                {
+                    "name": "Alpha",
+                    "type": "mock",
+                    "request": "launch",
+                    "program": "${file}",
+                    "stopOnEntry": true,
+                    "nestedVariables": true
+                },
+                {
+                    "name": "Beta",
+                    "type": "mock",
+                    "request": "launch",
+                    "program": "${file}",
+                    "stopOnEntry": true,
+                    "nestedVariables": true
+                }
+            ],
+            "compounds": [
+                {
+                    "name": "Both",
+                    "configurations": ["Alpha", "Beta"],
+                    "stopAll": true
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.draw(w);
+        let activity = cx.element_bounds(w, "activity-Run").expect("Run activity");
+        cx.simulate_click(w, activity.origin.x + 20.0, activity.origin.y + 20.0);
+        cx.draw(w);
+        let play = cx.element_bounds(w, "run-config-run-2").expect("compound play");
+        cx.simulate_click(w, play.origin.x + 8.0, play.origin.y + 8.0);
+        cx.draw(w);
+        let loaded = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.status == DebugStatus::Paused
+                && !wb.debug.stack.is_empty()
+                && wb.debug.compound_children.len() == 1
+                && wb.debug.compound_children[0].status == DebugStatus::Paused
+                && wb.debug.compound_children[0].stack.len() >= 2
+                && wb.debug.compound_children[0].scopes.len() >= 2
+                && wb
+                    .debug
+                    .compound_children[0]
+                    .variables
+                    .get(&1000)
+                    .is_some_and(|vars| vars.iter().any(|v| v.name == "obj"))
+        });
+        assert!(
+            loaded,
+            "compound child did not load stack/scopes/variables: child={:?}",
+            wb(&h, cx)
+                .debug
+                .compound_children
+                .first()
+                .map(|c| (c.status, c.stack.len(), c.scopes.len(), c.variables.len()))
+        );
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.debug.selected_session, None);
+            assert_eq!(wb.debug.stack.first().map(|f| f.line), Some(1));
+            let child = &wb.debug.compound_children[0];
+            assert_eq!(child.name, "Beta");
+            assert_eq!(child.stack.first().map(|f| f.line), Some(1));
+            assert_eq!(child.stack.first().map(|f| f.name.as_str()), Some("main"));
+        }
+
+        // Selecting the child switches the sidebar variables/call stack and
+        // toolbar actions to that session.
+        cx.draw(w);
+        let child_row = cx
+            .element_bounds(w, "run-session-child-0")
+            .expect("child session row");
+        cx.simulate_click(w, child_row.origin.x + 40.0, child_row.origin.y + 8.0);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.debug.selected_session, Some(0));
+            assert_eq!(wb.debug.selected_child().unwrap().name, "Beta");
+            assert!(wb.debug.selected_is_paused());
+        }
+        assert!(cx.element_bounds(w, "run-scope-0").is_some());
+        assert!(cx.element_bounds(w, "run-var-0-0").is_some());
+        assert!(cx.element_bounds(w, "run-var-0-2").is_some());
+
+        // Child variable expansion uses the child's own adapter session.
+        let obj_row = cx.element_bounds(w, "run-var-0-2").expect("child obj row");
+        cx.simulate_click(w, obj_row.origin.x + 80.0, obj_row.origin.y + 8.0);
+        cx.draw(w);
+        let expanded = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug
+                .compound_children
+                .first()
+                .is_some_and(|child| {
+                    child.expanded_vars.contains(&1002)
+                        && child
+                            .variables
+                            .get(&1002)
+                            .is_some_and(|vars| vars.len() == 2)
+                })
+        });
+        assert!(
+            expanded,
+            "child variable did not expand: child_vars={:?}",
+            wb(&h, cx)
+                .debug
+                .compound_children
+                .first()
+                .map(|child| child.variables.keys().copied().collect::<Vec<_>>())
+        );
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "var-0-2-0").is_some());
+        assert!(cx.element_bounds(w, "var-0-2-1").is_some());
+
+        // Step Over routes to the selected child; the primary session stays
+        // on its original line.
+        let step = cx
+            .element_bounds(w, "debug-step-over")
+            .expect("debug step over");
+        cx.simulate_click(w, step.origin.x + 8.0, step.origin.y + 8.0);
+        cx.draw(w);
+        let child_stepped = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.stack.first().map(|f| f.line) == Some(1)
+                && wb.debug.compound_children.first().is_some_and(|child| {
+                    child.status == DebugStatus::Paused
+                        && child.stop_reason.as_deref() == Some("step")
+                        && child.stack.first().map(|f| f.line) == Some(2)
+                        && child
+                            .variables
+                            .get(&1000)
+                            .is_some_and(|vars| !vars.is_empty())
+                })
+        });
+        assert!(
+            child_stepped,
+            "child step did not refresh the selected session: primary={:?} child={:?}",
+            wb(&h, cx).debug.stack.first().map(|f| f.line),
+            wb(&h, cx)
+                .debug
+                .compound_children
+                .first()
+                .map(|c| (c.status, c.stop_reason.clone(), c.stack.first().map(|f| f.line)))
+        );
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).debug.selected_session, Some(0));
+
+        // Selecting another child frame requests that frame's scopes/variables.
+        let frame1 = cx
+            .element_bounds(w, "run-frame-1")
+            .expect("child second frame");
+        cx.simulate_click(w, frame1.origin.x + 20.0, frame1.origin.y + 8.0);
+        cx.draw(w);
+        let frame_selected = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug
+                .compound_children
+                .first()
+                .is_some_and(|child| {
+                    child.selected_frame == Some(101)
+                        && child
+                            .variables
+                            .get(&1001)
+                            .is_some_and(|vars| vars.iter().any(|v| v.name == "GLOBAL"))
+                })
+        });
+        assert!(
+            frame_selected,
+            "child frame selection did not load frame scopes: {:?}",
+            wb(&h, cx)
+                .debug
+                .compound_children
+                .first()
+                .map(|c| (c.selected_frame, c.variables.keys().copied().collect::<Vec<_>>()))
+        );
+
+        // Clicking the primary session row switches the UI back to primary.
+        cx.draw(w);
+        let primary_row = cx
+            .element_bounds(w, "run-session-status")
+            .expect("primary session row");
+        cx.simulate_click(w, primary_row.origin.x + 40.0, primary_row.origin.y + 8.0);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).debug.selected_session, None);
+        assert_eq!(wb(&h, cx).debug.stack.first().map(|f| f.line), Some(1));
+        assert!(
+            wb(&h, cx)
+                .debug
+                .compound_children
+                .first()
+                .is_some_and(|child| child.stack.first().map(|f| f.line) == Some(2)),
+            "selecting primary must not change the child's state"
+        );
+
+        // Stopping the compound clears the selection and all child sessions.
+        let stop = cx.element_bounds(w, "debug-stop").expect("debug stop");
+        cx.simulate_click(w, stop.origin.x + 8.0, stop.origin.y + 8.0);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(!wb.debug.is_active());
+            assert!(wb.debug.compound_children.is_empty());
+            assert_eq!(wb.debug.selected_session, None);
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn debugger_function_data_and_exception_breakpoints() {
+    use bucode::workbench::{DebugStatus, Overlay};
+
+    let dir = temp_dir("debug-extra-bps");
+    let file = dir.join("main.rs");
+    let source: String = (1..=12)
+        .map(|i| format!("fn line_{i}() {{ let x = {i}; }}\n"))
+        .collect();
+    std::fs::write(&file, source).unwrap();
+    let cfg = temp_config("debug-extra-bps");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_dap.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.debugAdapters": {{ "mock": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join(".vscode")).unwrap();
+    let log_path = dir.join("dap.log");
+    let log_json = serde_json::to_string(&log_path.to_string_lossy()).unwrap();
+    std::fs::write(
+        dir.join(".vscode/launch.json"),
+        format!(
+            r#"{{
+                "version": "0.2.0",
+                "configurations": [
+                    {{
+                        "name": "Mock Debug",
+                        "type": "mock",
+                        "request": "launch",
+                        "program": "${{file}}",
+                        "env": {{ "MOCK_DAP_LOG": {log_json} }},
+                        "stopOnEntry": true
+                    }}
+                ]
+            }}"#
+        ),
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.draw(w);
+        cx.simulate_key(w, "", "F5");
+        cx.draw(w);
+        let paused = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.status == DebugStatus::Paused
+                && wb.debug.supports_function_breakpoints
+                && wb.debug.supports_data_breakpoints
+                && wb.debug.exception_filters.len() == 2
+                && wb.debug.exception_filters[0].id == "all"
+                && !wb.debug.exception_filters[0].selected
+                && wb.debug.exception_filters[1].id == "uncaught"
+                && wb.debug.exception_filters[1].selected
+        });
+        assert!(
+            paused,
+            "debugger did not load breakpoint capabilities: status={:?} fn={} data={} filters={:?}",
+            wb(&h, cx).debug.status,
+            wb(&h, cx).debug.supports_function_breakpoints,
+            wb(&h, cx).debug.supports_data_breakpoints,
+            wb(&h, cx).debug.exception_filters
+        );
+        let read_records = || -> Vec<serde_json::Value> {
+            std::fs::read_to_string(&log_path)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .collect()
+        };
+        let last_event = |name: &str| -> Option<serde_json::Value> {
+            read_records()
+                .into_iter()
+                .rev()
+                .find(|record| record["event"] == name)
+        };
+        let exception = last_event("setExceptionBreakpoints").expect("initial exception breakpoints request");
+        assert_eq!(exception["data"]["filters"], serde_json::json!(["uncaught"]));
+
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "run-exception-filters").is_some());
+        assert!(cx.element_bounds(w, "run-exception-filter-0").is_some());
+        assert!(cx.element_bounds(w, "run-exception-filter-1").is_some());
+        assert!(cx.element_bounds(w, "debug-add-function-breakpoint").is_some());
+        assert!(cx.element_bounds(w, "debug-add-data-breakpoint").is_some());
+
+        // Exception filter checkboxes send live setExceptionBreakpoints updates.
+        let all_toggle = cx.element_bounds(w, "exception-toggle-0").expect("all exceptions toggle");
+        cx.simulate_click(w, all_toggle.origin.x + 7.0, all_toggle.origin.y + 7.0);
+        cx.draw(w);
+        let all_enabled = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.exception_filters[0].selected && wb.debug.exception_filters[1].selected
+        });
+        assert!(all_enabled, "all-exceptions filter did not toggle on");
+        let exception = last_event("setExceptionBreakpoints").expect("exception update");
+        assert_eq!(
+            exception["data"]["filters"],
+            serde_json::json!(["all", "uncaught"])
+        );
+        let uncaught_toggle = cx
+            .element_bounds(w, "exception-toggle-1")
+            .expect("uncaught exceptions toggle");
+        cx.simulate_click(
+            w,
+            uncaught_toggle.origin.x + 7.0,
+            uncaught_toggle.origin.y + 7.0,
+        );
+        cx.draw(w);
+        let uncaught_disabled = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.exception_filters[0].selected && !wb.debug.exception_filters[1].selected
+        });
+        assert!(uncaught_disabled, "uncaught-exceptions filter did not toggle off");
+        let exception = last_event("setExceptionBreakpoints").expect("exception update 2");
+        assert_eq!(exception["data"]["filters"], serde_json::json!(["all"]));
+
+        // Add a function breakpoint via the sidebar control.
+        let add_fn = cx
+            .element_bounds(w, "debug-add-function-breakpoint")
+            .expect("add function breakpoint");
+        cx.simulate_click(w, add_fn.origin.x + 12.0, add_fn.origin.y + 8.0);
+        cx.draw(w);
+        match &wb(&h, cx).overlay {
+            Overlay::Input(state) => assert_eq!(state.title, "Add Function Breakpoint"),
+            other => panic!("expected function breakpoint input, got {other:?}"),
+        }
+        type_str(cx, w, "compute");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let fn_added = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.function_breakpoints.len() == 1
+                && wb.debug.function_breakpoints[0].name == "compute"
+                && wb.debug.function_breakpoints[0].verified
+                && wb.debug.function_breakpoints[0].dap_id.is_some()
+        });
+        assert!(
+            fn_added,
+            "function breakpoint not added/verified: {:?}",
+            wb(&h, cx).debug.function_breakpoints
+        );
+        let request = last_event("setFunctionBreakpoints").expect("function breakpoint request");
+        assert_eq!(
+            request["data"]["breakpoints"],
+            serde_json::json!([{ "name": "compute" }])
+        );
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "run-function-breakpoint-0").is_some());
+
+        // Edit the function breakpoint condition and resend it.
+        let cond = cx.element_bounds(w, "bp-fn-cond-0").expect("function condition edit");
+        cx.simulate_click(w, cond.origin.x + 4.0, cond.origin.y + 8.0);
+        cx.draw(w);
+        match &wb(&h, cx).overlay {
+            Overlay::Input(state) => assert!(state.title.contains("compute")),
+            other => panic!("expected function condition input, got {other:?}"),
+        }
+        type_str(cx, w, "x > 0");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let condition_set = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.function_breakpoints[0].condition.as_deref() == Some("x > 0")
+                && wb.debug.function_breakpoints[0].verified
+        });
+        assert!(
+            condition_set,
+            "function condition not sent/verified: {:?}",
+            wb(&h, cx).debug.function_breakpoints
+        );
+        let request = last_event("setFunctionBreakpoints").expect("function condition request");
+        assert_eq!(
+            request["data"]["breakpoints"],
+            serde_json::json!([{ "name": "compute", "condition": "x > 0" }])
+        );
+
+        // Disable/enable removes/re-adds it from the DAP request.
+        let toggle = cx
+            .element_bounds(w, "fnbp-toggle-0")
+            .expect("function breakpoint checkbox");
+        cx.simulate_click(w, toggle.origin.x + 7.0, toggle.origin.y + 7.0);
+        cx.draw(w);
+        let disabled = pump_until(cx, w, &h, timeout, |wb| {
+            !wb.debug.function_breakpoints[0].enabled
+        });
+        assert!(disabled, "function breakpoint did not disable");
+        let request = last_event("setFunctionBreakpoints").expect("disabled function request");
+        assert_eq!(request["data"]["breakpoints"], serde_json::json!([]));
+        let toggle = cx
+            .element_bounds(w, "fnbp-toggle-0")
+            .expect("function breakpoint checkbox again");
+        cx.simulate_click(w, toggle.origin.x + 7.0, toggle.origin.y + 7.0);
+        cx.draw(w);
+        let enabled = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.function_breakpoints[0].enabled
+                && wb.debug.function_breakpoints[0].verified
+        });
+        assert!(enabled, "function breakpoint did not re-enable");
+        let request = last_event("setFunctionBreakpoints").expect("enabled function request");
+        assert_eq!(
+            request["data"]["breakpoints"],
+            serde_json::json!([{ "name": "compute", "condition": "x > 0" }])
+        );
+
+        // Add a data breakpoint from a variable action (dataBreakpointInfo ->
+        // setDataBreakpoints).
+        let var_data = cx
+            .element_bounds(w, "var-data-0-0")
+            .expect("variable data breakpoint action");
+        cx.simulate_click(w, var_data.origin.x + 6.0, var_data.origin.y + 8.0);
+        cx.draw(w);
+        let data_added = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.data_breakpoints.len() == 1
+                && wb.debug.data_breakpoints[0].data_id == "data:x"
+                && wb.debug.data_breakpoints[0].description == "Change of x"
+                && wb.debug.data_breakpoints[0].access_type.as_deref() == Some("write")
+                && wb.debug.data_breakpoints[0].verified
+        });
+        assert!(
+            data_added,
+            "data breakpoint not added/verified: {:?}",
+            wb(&h, cx).debug.data_breakpoints
+        );
+        let info = last_event("dataBreakpointInfo").expect("dataBreakpointInfo request");
+        assert_eq!(info["data"]["name"], "x");
+        assert_eq!(info["data"]["variablesReference"], 1000);
+        let request = last_event("setDataBreakpoints").expect("setDataBreakpoints request");
+        assert_eq!(
+            request["data"]["breakpoints"],
+            serde_json::json!([{ "dataId": "data:x", "accessType": "write" }])
+        );
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "run-data-breakpoint-0").is_some());
+
+        // Sidebar data breakpoint button reports adapters that reject a data id.
+        let add_data = cx
+            .element_bounds(w, "debug-add-data-breakpoint")
+            .expect("add data breakpoint");
+        cx.simulate_click(w, add_data.origin.x + 12.0, add_data.origin.y + 8.0);
+        cx.draw(w);
+        match &wb(&h, cx).overlay {
+            Overlay::Input(state) => assert_eq!(state.title, "Add Data Breakpoint"),
+            other => panic!("expected data breakpoint input, got {other:?}"),
+        }
+        type_str(cx, w, "invalid");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let rejected = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.data_breakpoints.len() == 1
+                && wb
+                    .status_message
+                    .as_deref()
+                    .is_some_and(|msg| msg.contains("Cannot set data breakpoint for invalid"))
+        });
+        assert!(
+            rejected,
+            "invalid data breakpoint was not rejected: status={:?} data={:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).debug.data_breakpoints
+        );
+
+        // Remove data and function breakpoints from the sidebar.
+        let remove_data = cx
+            .element_bounds(w, "bp-data-remove-0")
+            .expect("remove data breakpoint");
+        cx.simulate_click(w, remove_data.origin.x + 4.0, remove_data.origin.y + 8.0);
+        cx.draw(w);
+        let data_removed = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.data_breakpoints.is_empty()
+        });
+        assert!(data_removed, "data breakpoint was not removed");
+        let request = last_event("setDataBreakpoints").expect("empty data request");
+        assert_eq!(request["data"]["breakpoints"], serde_json::json!([]));
+        let remove_fn = cx
+            .element_bounds(w, "bp-fn-remove-0")
+            .expect("remove function breakpoint");
+        cx.simulate_click(w, remove_fn.origin.x + 4.0, remove_fn.origin.y + 8.0);
+        cx.draw(w);
+        let fn_removed = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.function_breakpoints.is_empty()
+        });
+        assert!(fn_removed, "function breakpoint was not removed");
+        let request = last_event("setFunctionBreakpoints").expect("empty function request");
+        assert_eq!(request["data"]["breakpoints"], serde_json::json!([]));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn debugger_breakpoints_persist_across_restart_and_reload() {
+    use bucode::workbench::{
+        DataBreakpoint, DebugStatus, ExceptionFilter, FunctionBreakpoint,
+    };
+
+    let dir = temp_dir("debug-persist");
+    let file = dir.join("main.rs");
+    let source: String = (1..=12)
+        .map(|i| format!("fn line_{i}() {{ let x = {i}; }}\n"))
+        .collect();
+    std::fs::write(&file, source).unwrap();
+    let cfg = temp_config("debug-persist");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_dap.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.debugAdapters": {{ "mock": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join(".vscode")).unwrap();
+    let log_path = dir.join("dap.log");
+    let log_json = serde_json::to_string(&log_path.to_string_lossy()).unwrap();
+    std::fs::write(
+        dir.join(".vscode/launch.json"),
+        format!(
+            r#"{{
+                "version": "0.2.0",
+                "configurations": [
+                    {{
+                        "name": "Mock Debug",
+                        "type": "mock",
+                        "request": "launch",
+                        "program": "${{file}}",
+                        "env": {{ "MOCK_DAP_LOG": {log_json} }},
+                        "stopOnEntry": true
+                    }}
+                ]
+            }}"#
+        ),
+    )
+    .unwrap();
+    let canonical_file = file.canonicalize().unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        {
+            let h = open_with_config(cx, Some(&file), &cfg);
+            let w = h.id;
+            cx.draw(w);
+            h.update(cx, |wb, _, _| {
+                wb.debug.breakpoints.toggle(&canonical_file, 3);
+                wb.debug.breakpoints.set_metadata(
+                    &canonical_file,
+                    3,
+                    Some("x > 1".into()),
+                    Some("2".into()),
+                    Some("hit {x}".into()),
+                );
+                wb.debug.breakpoints.toggle(&canonical_file, 5);
+                wb.debug.breakpoints.set_enabled(&canonical_file, 5, false);
+                wb.debug.function_breakpoints.push(FunctionBreakpoint {
+                    name: "compute".into(),
+                    condition: Some("x > 0".into()),
+                    hit_condition: Some("3".into()),
+                    enabled: true,
+                    verified: true,
+                    dap_id: Some(77),
+                    message: None,
+                });
+                wb.debug.function_breakpoints.push(FunctionBreakpoint {
+                    name: "skip".into(),
+                    condition: None,
+                    hit_condition: None,
+                    enabled: false,
+                    verified: false,
+                    dap_id: None,
+                    message: None,
+                });
+                wb.debug.data_breakpoints.push(DataBreakpoint {
+                    data_id: "data:x".into(),
+                    description: "Change of x".into(),
+                    access_type: Some("write".into()),
+                    enabled: true,
+                    verified: true,
+                    dap_id: Some(99),
+                    message: None,
+                });
+                wb.debug.exception_filters = vec![
+                    ExceptionFilter {
+                        id: "all".into(),
+                        label: "All Exceptions".into(),
+                        default: false,
+                        selected: true,
+                        supports_condition: false,
+                        condition_description: None,
+                    },
+                    ExceptionFilter {
+                        id: "uncaught".into(),
+                        label: "Uncaught Exceptions".into(),
+                        default: true,
+                        selected: false,
+                        supports_condition: true,
+                        condition_description: Some(
+                            "Only break when the condition is true".into(),
+                        ),
+                    },
+                ];
+                wb.schedule_session_save();
+                wb.save_session_now();
+            })
+            .unwrap();
+        }
+
+        // New window with the same config/workspace simulates an app restart.
+        let h2 = open_with_config(cx, Some(&file), &cfg);
+        let w2 = h2.id;
+        cx.draw(w2);
+        let assert_restored = |wb: &bucode::workbench::Workbench| {
+            assert_eq!(wb.debug.breakpoints.len(), 2, "source breakpoints restored");
+            let bp = wb
+                .debug
+                .breakpoints
+                .at_line(&canonical_file, 3)
+                .expect("restored source breakpoint");
+            assert!(bp.enabled);
+            assert!(!bp.verified, "verification is session-specific");
+            assert!(bp.dap_id.is_none(), "adapter id is session-specific");
+            assert_eq!(bp.condition.as_deref(), Some("x > 1"));
+            assert_eq!(bp.hit_condition.as_deref(), Some("2"));
+            assert_eq!(bp.log_message.as_deref(), Some("hit {x}"));
+            let disabled = wb
+                .debug
+                .breakpoints
+                .at_line(&canonical_file, 5)
+                .expect("restored disabled source breakpoint");
+            assert!(!disabled.enabled);
+            assert!(!disabled.verified);
+            assert_eq!(wb.debug.function_breakpoints.len(), 2);
+            let compute = &wb.debug.function_breakpoints[0];
+            assert_eq!(compute.name, "compute");
+            assert_eq!(compute.condition.as_deref(), Some("x > 0"));
+            assert_eq!(compute.hit_condition.as_deref(), Some("3"));
+            assert!(compute.enabled);
+            assert!(!compute.verified);
+            assert!(compute.dap_id.is_none());
+            assert!(!wb.debug.function_breakpoints[1].enabled);
+            assert_eq!(wb.debug.data_breakpoints.len(), 1);
+            let data = &wb.debug.data_breakpoints[0];
+            assert_eq!(data.data_id, "data:x");
+            assert_eq!(data.description, "Change of x");
+            assert_eq!(data.access_type.as_deref(), Some("write"));
+            assert!(data.enabled);
+            assert!(!data.verified);
+            assert!(data.dap_id.is_none());
+            assert_eq!(wb.debug.exception_filters.len(), 2);
+            assert_eq!(wb.debug.exception_filters[0].id, "all");
+            assert!(wb.debug.exception_filters[0].selected);
+            assert_eq!(wb.debug.exception_filters[0].label, "All Exceptions");
+            assert_eq!(wb.debug.exception_filters[1].id, "uncaught");
+            assert!(!wb.debug.exception_filters[1].selected);
+            assert_eq!(
+                wb.debug.exception_filters[1].condition_description.as_deref(),
+                Some("Only break when the condition is true")
+            );
+        };
+        assert_restored(wb(&h2, cx));
+
+        // Reloading from the session file restores the same state after
+        // in-memory mutation (e.g. workspace reload).
+        h2.update(cx, |wb, _, _| {
+            wb.debug.breakpoints.clear();
+            wb.debug.function_breakpoints.clear();
+            wb.debug.data_breakpoints.clear();
+            wb.debug.exception_filters.clear();
+            wb.reload_debug_breakpoints();
+        })
+        .unwrap();
+        assert_restored(wb(&h2, cx));
+
+        // Launching after the restart sends all restored breakpoint kinds to
+        // the adapter during configuration.
+        cx.simulate_key(w2, "", "F5");
+        cx.draw(w2);
+        let paused = pump_until(cx, w2, &h2, timeout, |wb| {
+            wb.debug.status == DebugStatus::Paused
+                && wb.debug.supports_function_breakpoints
+                && wb.debug.supports_data_breakpoints
+        });
+        assert!(
+            paused,
+            "restored session did not pause: status={:?} output={:?}",
+            wb(&h2, cx).debug.status,
+            wb(&h2, cx).debug.output
+        );
+        let records: Vec<serde_json::Value> = std::fs::read_to_string(&log_path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .collect();
+        let last_event = |name: &str| -> serde_json::Value {
+            records
+                .iter()
+                .rev()
+                .find(|record| record["event"] == name)
+                .cloned()
+                .unwrap_or_else(|| panic!("missing adapter request {name}: {records:?}"))
+        };
+        let source = last_event("setBreakpoints");
+        assert_eq!(source["data"]["path"], canonical_file.to_string_lossy().as_ref());
+        assert_eq!(
+            source["data"]["breakpoints"],
+            serde_json::json!([{
+                "line": 4,
+                "condition": "x > 1",
+                "hitCondition": "2",
+                "logMessage": "hit {x}"
+            }])
+        );
+        let function = last_event("setFunctionBreakpoints");
+        assert_eq!(
+            function["data"]["breakpoints"],
+            serde_json::json!([{
+                "name": "compute",
+                "condition": "x > 0",
+                "hitCondition": "3"
+            }])
+        );
+        let data = last_event("setDataBreakpoints");
+        assert_eq!(
+            data["data"]["breakpoints"],
+            serde_json::json!([{ "dataId": "data:x", "accessType": "write" }])
+        );
+        let exception = last_event("setExceptionBreakpoints");
+        assert_eq!(exception["data"]["filters"], serde_json::json!(["all"]));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn debugger_handles_reverse_run_in_terminal_and_start_debugging() {
+    use bucode::workbench::{DebugStatus, PanelTab};
+
+    let dir = temp_dir("debug-reverse");
+    let file = dir.join("main.rs");
+    let source: String = (1..=12)
+        .map(|i| format!("fn line_{i}() {{ let x = {i}; }}\n"))
+        .collect();
+    std::fs::write(&file, source).unwrap();
+    let cfg = temp_config("debug-reverse");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_dap.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.debugAdapters": {{ "mock": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join(".vscode")).unwrap();
+    let log_path = dir.join("dap.log");
+    let log_string = log_path.display().to_string();
+    let launch = serde_json::json!({
+        "version": "0.2.0",
+        "configurations": [{
+            "name": "Reverse Debug",
+            "type": "mock",
+            "request": "launch",
+            "program": "${file}",
+            "env": { "MOCK_DAP_LOG": log_string },
+            "stopOnEntry": true,
+            "reverseRunInTerminal": {
+                "kind": "integrated",
+                "title": "Debug Terminal",
+                "cwd": "${workspaceFolder}",
+                "args": [
+                    "/bin/sh",
+                    "-c",
+                    "if [ -n \"${HOME+x}\" ]; then H=set; else H=unset; fi; printf 'REVERSE_TERM_OK:%s:%s\\n' \"$REVERSE_ENV\" \"$H\""
+                ],
+                "env": { "REVERSE_ENV": "term-value", "HOME": null }
+            },
+            "reverseStartDebugging": {
+                "configuration": {
+                    "name": "Adapter Child",
+                    "program": "${file}",
+                    "env": { "MOCK_DAP_LOG": log_string },
+                    "stopOnEntry": true
+                },
+                "request": "launch"
+            }
+        }]
+    });
+    std::fs::write(
+        dir.join(".vscode/launch.json"),
+        serde_json::to_string_pretty(&launch).unwrap(),
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.draw(w);
+        cx.simulate_key(w, "", "F5");
+        cx.draw(w);
+        let ready = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.status == DebugStatus::Paused
+                && wb.debug.compound_children.len() == 1
+                && wb.debug.compound_children[0].name == "Adapter Child"
+                && wb.debug.compound_children[0].status == DebugStatus::Paused
+                && !wb.debug.compound_children[0].stack.is_empty()
+                && wb
+                    .terminal
+                    .as_ref()
+                    .is_some_and(|terminal| {
+                        terminal
+                            .model
+                            .screen_text()
+                            .contains("REVERSE_TERM_OK:term-value:unset")
+                    })
+        });
+        assert!(
+            ready,
+            "reverse requests did not complete: status={:?} children={:?} terminal={:?} log={:?}",
+            wb(&h, cx).debug.status,
+            wb(&h, cx)
+                .debug
+                .compound_children
+                .iter()
+                .map(|child| (child.name.clone(), child.status))
+                .collect::<Vec<_>>(),
+            wb(&h, cx)
+                .terminal
+                .as_ref()
+                .map(|terminal| terminal.model.screen_text()),
+            std::fs::read_to_string(&log_path).unwrap_or_default()
+        );
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.panel_tab, PanelTab::Terminal);
+            assert_eq!(wb.ext_terminal_name.as_deref(), Some("Debug Terminal"));
+            assert_eq!(wb.debug.compound_children[0].kind, "mock");
+        }
+        let records: Vec<serde_json::Value> = std::fs::read_to_string(&log_path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .collect();
+        let reverse_request = |command: &str| -> serde_json::Value {
+            records
+                .iter()
+                .find(|record| {
+                    record["event"] == "reverseRequest"
+                        && record["data"]["command"] == command
+                })
+                .cloned()
+                .unwrap_or_else(|| panic!("missing reverse request {command}: {records:?}"))
+        };
+        let reverse_response = |command: &str| -> serde_json::Value {
+            records
+                .iter()
+                .find(|record| {
+                    record["event"] == "reverseResponse"
+                        && record["data"]["command"] == command
+                })
+                .cloned()
+                .unwrap_or_else(|| panic!("missing reverse response {command}: {records:?}"))
+        };
+        let run_request = reverse_request("runInTerminal");
+        assert_eq!(
+            run_request["data"]["arguments"]["args"][0],
+            serde_json::Value::String("/bin/sh".into())
+        );
+        let run_response = reverse_response("runInTerminal");
+        assert_eq!(run_response["data"]["success"], true);
+        assert!(
+            run_response["data"]["body"]["processId"]
+                .as_u64()
+                .is_some_and(|pid| pid > 0),
+            "runInTerminal response missing process id: {run_response:?}"
+        );
+        assert_eq!(run_response["data"]["body"]["shellProcessId"], run_response["data"]["body"]["processId"]);
+        let start_request = reverse_request("startDebugging");
+        assert_eq!(
+            start_request["data"]["arguments"]["configuration"]["name"],
+            "Adapter Child"
+        );
+        let start_response = reverse_response("startDebugging");
+        assert_eq!(start_response["data"]["success"], true);
+        let launches: Vec<&serde_json::Value> = records
+            .iter()
+            .filter(|record| record["event"] == "launch")
+            .collect();
+        assert_eq!(launches.len(), 2, "child adapter should launch too: {launches:?}");
+        assert!(launches.iter().any(|record| record["data"]["name"] == "Reverse Debug"));
+        assert!(launches.iter().any(|record| record["data"]["name"] == "Adapter Child"));
+
+        // Stopping the primary session tears down the adapter child as well.
+        let stop = cx.element_bounds(w, "debug-stop").expect("debug stop");
+        cx.simulate_click(w, stop.origin.x + 8.0, stop.origin.y + 8.0);
+        cx.draw(w);
+        assert!(wb(&h, cx).debug.compound_children.is_empty());
+        assert!(!wb(&h, cx).debug.is_active());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn debugger_reverse_run_in_terminal_external_kind() {
+    use bucode::workbench::{DebugStatus, PanelTab};
+
+    let dir = temp_dir("debug-reverse-external");
+    let file = dir.join("main.rs");
+    let source: String = (1..=12)
+        .map(|i| format!("fn line_{i}() {{ let x = {i}; }}\n"))
+        .collect();
+    std::fs::write(&file, source).unwrap();
+    let cfg = temp_config("debug-reverse-external");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_dap.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.debugAdapters": {{ "mock": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join(".vscode")).unwrap();
+    let log_path = dir.join("dap.log");
+    let log_string = log_path.display().to_string();
+    let launch = serde_json::json!({
+        "version": "0.2.0",
+        "configurations": [{
+            "name": "Reverse External",
+            "type": "mock",
+            "request": "launch",
+            "program": "${file}",
+            "env": { "MOCK_DAP_LOG": log_string },
+            "stopOnEntry": true,
+            "reverseRunInTerminal": {
+                "kind": "external",
+                "title": "External Debug Terminal",
+                "cwd": "${workspaceFolder}",
+                "args": [
+                    "/bin/sh",
+                    "-c",
+                    "if [ -n \"${HOME+x}\" ]; then H=set; else H=unset; fi; printf '%s|%s' \"$H\" \"$KEPT_ENV\" > external_marker.txt"
+                ],
+                "env": { "HOME": null, "KEPT_ENV": "external-kept" }
+            }
+        }]
+    });
+    std::fs::write(
+        dir.join(".vscode/launch.json"),
+        serde_json::to_string_pretty(&launch).unwrap(),
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.draw(w);
+        cx.simulate_key(w, "", "F5");
+        cx.draw(w);
+        let marker = dir.join("external_marker.txt");
+        let ready = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.status == DebugStatus::Paused
+                && std::fs::read_to_string(&marker).ok().as_deref()
+                    == Some("unset|external-kept")
+        });
+        assert!(
+            ready,
+            "external runInTerminal did not run with env removal: status={:?} marker={:?} log={:?}",
+            wb(&h, cx).debug.status,
+            std::fs::read_to_string(&marker).ok(),
+            std::fs::read_to_string(&log_path).unwrap_or_default()
+        );
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.panel_tab, PanelTab::DebugConsole);
+            assert_eq!(wb.ext_terminal_name, None);
+            assert!(
+                wb.terminal
+                    .as_ref()
+                    .is_none_or(|terminal| terminal.session.is_none()),
+                "external kind should not spawn an integrated terminal"
+            );
+        }
+        let records: Vec<serde_json::Value> = std::fs::read_to_string(&log_path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .collect();
+        let response = records
+            .iter()
+            .find(|record| {
+                record["event"] == "reverseResponse"
+                    && record["data"]["command"] == "runInTerminal"
+            })
+            .expect("runInTerminal reverse response");
+        assert_eq!(response["data"]["success"], true);
+        assert!(
+            response["data"]["body"]["processId"]
+                .as_u64()
+                .is_some_and(|pid| pid > 0),
+            "external runInTerminal response missing process id: {response:?}"
+        );
+        assert_eq!(
+            response["data"]["body"]["shellProcessId"],
+            response["data"]["body"]["processId"]
+        );
+        let stop = cx.element_bounds(w, "debug-stop").expect("debug stop");
+        cx.simulate_click(w, stop.origin.x + 8.0, stop.origin.y + 8.0);
+        cx.draw(w);
+        assert!(!wb(&h, cx).debug.is_active());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn debugger_reverse_start_debugging_resolves_inputs_and_compound() {
+    use bucode::workbench::{DebugStatus, Overlay, PaletteMode};
+
+    let dir = temp_dir("debug-reverse-compound");
+    let file = dir.join("main.rs");
+    let source: String = (1..=12)
+        .map(|i| format!("fn line_{i}() {{ let x = {i}; }}\n"))
+        .collect();
+    std::fs::write(&file, source).unwrap();
+    let cfg = temp_config("debug-reverse-compound");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_dap.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.debugAdapters": {{ "mock": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join(".vscode")).unwrap();
+    let log_path = dir.join("dap.log");
+    let log_string = log_path.display().to_string();
+    let workspace = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+    let resolved_target = workspace.join("resolved.rs");
+    let launch = serde_json::json!({
+        "version": "0.2.0",
+        "configurations": [
+            {
+                "name": "Reverse Inputs",
+                "type": "mock",
+                "request": "launch",
+                "program": "${file}",
+                "env": { "MOCK_DAP_LOG": log_string },
+                "stopOnEntry": true,
+                "reverseStartDebugging": {
+                    "request": "launch",
+                    "configuration": {
+                        "name": "Adapter Compound",
+                        "request": "compound",
+                        "configurations": ["Child Alpha", "Child Beta"],
+                        "stopAll": true
+                    }
+                }
+            },
+            {
+                "name": "Child Alpha",
+                "type": "mock",
+                "request": "launch",
+                "program": "${input:childTarget}",
+                "args": ["--mode", "${input:childMode}"],
+                "env": { "MOCK_DAP_LOG": log_string },
+                "stopOnEntry": true
+            },
+            {
+                "name": "Child Beta",
+                "type": "mock",
+                "request": "launch",
+                "program": "${file}",
+                "env": { "MOCK_DAP_LOG": log_string },
+                "stopOnEntry": true
+            }
+        ],
+        "inputs": [
+            {
+                "id": "childTarget",
+                "type": "promptString",
+                "description": "Child Target",
+                "default": "${workspaceFolder}/resolved.rs"
+            },
+            {
+                "id": "childMode",
+                "type": "pickString",
+                "description": "Child Mode",
+                "options": [
+                    { "label": "Alpha", "value": "alpha" },
+                    { "label": "Beta", "value": "beta" }
+                ],
+                "default": "Beta"
+            }
+        ]
+    });
+    std::fs::write(
+        dir.join(".vscode/launch.json"),
+        serde_json::to_string_pretty(&launch).unwrap(),
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.draw(w);
+        cx.simulate_key(w, "", "F5");
+        cx.draw(w);
+
+        let prompted = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.status == DebugStatus::Paused
+                && wb.debug.compound_children.is_empty()
+                && wb
+                    .debug
+                    .pending_launch
+                    .as_ref()
+                    .is_some_and(|pending| pending.reverse.is_some())
+                && matches!(&wb.overlay, Overlay::Input(_))
+        });
+        assert!(
+            prompted,
+            "reverse startDebugging did not prompt for launch inputs: status={:?} overlay={:?} pending={:?} output={:?}",
+            wb(&h, cx).debug.status,
+            wb(&h, cx).overlay,
+            wb(&h, cx).debug.pending_launch.is_some(),
+            wb(&h, cx).debug.output
+        );
+        match &wb(&h, cx).overlay {
+            Overlay::Input(state) => {
+                assert_eq!(state.title, "Child Target");
+                assert_eq!(state.value, resolved_target.to_string_lossy());
+            }
+            other => panic!("expected promptString input, got {other:?}"),
+        }
+        {
+            let records: Vec<serde_json::Value> = std::fs::read_to_string(&log_path)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .collect();
+            assert!(
+                records.iter().any(|record| {
+                    record["event"] == "reverseRequest"
+                        && record["data"]["command"] == "startDebugging"
+                }),
+                "mock did not send startDebugging: {records:?}"
+            );
+            assert!(
+                !records.iter().any(|record| {
+                    record["event"] == "reverseResponse"
+                        && record["data"]["command"] == "startDebugging"
+                }),
+                "startDebugging responded before inputs resolved: {records:?}"
+            );
+            let launches = records
+                .iter()
+                .filter(|record| record["event"] == "launch")
+                .count();
+            assert_eq!(launches, 1, "only the primary should launch before inputs: {records:?}");
+        }
+
+        // Accept the default promptString, then the default pickString option.
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        match &wb(&h, cx).overlay {
+            Overlay::Palette(state) => {
+                assert_eq!(state.mode, PaletteMode::DebugInputPick);
+                let labels: Vec<&str> = state
+                    .items
+                    .iter()
+                    .map(|item| item.label.as_str())
+                    .collect();
+                assert_eq!(labels, vec!["Alpha", "Beta"]);
+                assert_eq!(state.selected, 1, "pickString default preselects Beta");
+            }
+            other => panic!("expected pickString palette, got {other:?}"),
+        }
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+
+        let started = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.is_paused()
+                && wb.debug.compound_children.len() == 2
+                && wb.debug.compound_children.iter().all(|child| {
+                    child.status == DebugStatus::Paused && !child.stack.is_empty()
+                })
+                && wb.debug.compound_children[0].name == "Child Alpha"
+                && wb.debug.compound_children[1].name == "Child Beta"
+                && wb.debug.pending_launch.is_none()
+        });
+        assert!(
+            started,
+            "reverse compound did not start after inputs: status={:?} children={:?} pending={:?} output={:?} log={:?}",
+            wb(&h, cx).debug.status,
+            wb(&h, cx)
+                .debug
+                .compound_children
+                .iter()
+                .map(|child| (child.name.clone(), child.status))
+                .collect::<Vec<_>>(),
+            wb(&h, cx).debug.pending_launch.is_some(),
+            wb(&h, cx).debug.output,
+            std::fs::read_to_string(&log_path).unwrap_or_default()
+        );
+
+        let records: Vec<serde_json::Value> = std::fs::read_to_string(&log_path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .collect();
+        let response = records
+            .iter()
+            .find(|record| {
+                record["event"] == "reverseResponse"
+                    && record["data"]["command"] == "startDebugging"
+            })
+            .expect("startDebugging reverse response");
+        assert_eq!(response["data"]["success"], true);
+        let launches: Vec<&serde_json::Value> = records
+            .iter()
+            .filter(|record| record["event"] == "launch")
+            .collect();
+        assert_eq!(launches.len(), 3, "primary + two compound children should launch: {launches:?}");
+        let alpha = launches
+            .iter()
+            .find(|record| record["data"]["name"] == "Child Alpha")
+            .expect("Child Alpha launch record");
+        assert_eq!(
+            alpha["data"]["program"],
+            serde_json::Value::String(resolved_target.to_string_lossy().into_owned())
+        );
+        assert_eq!(alpha["data"]["args"], serde_json::json!(["--mode", "beta"]));
+
+        let stop = cx.element_bounds(w, "debug-stop").expect("debug stop");
+        cx.simulate_click(w, stop.origin.x + 8.0, stop.origin.y + 8.0);
+        cx.draw(w);
+        assert!(wb(&h, cx).debug.compound_children.is_empty());
+        assert!(!wb(&h, cx).debug.is_active());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn debugger_compound_child_variable_paging() {
+    use bucode::workbench::DebugStatus;
+
+    let dir = temp_dir("debug-child-paging");
+    let file = dir.join("main.rs");
+    let source: String = (1..=12)
+        .map(|i| format!("fn line_{i}() {{ let x = {i}; }}\n"))
+        .collect();
+    std::fs::write(&file, source).unwrap();
+    let cfg = temp_config("debug-child-paging");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_dap.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.debugAdapters": {{ "mock": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join(".vscode")).unwrap();
+    let launch = serde_json::json!({
+        "version": "0.2.0",
+        "configurations": [
+            {
+                "name": "Alpha",
+                "type": "mock",
+                "request": "launch",
+                "program": "${file}",
+                "stopOnEntry": true
+            },
+            {
+                "name": "Beta",
+                "type": "mock",
+                "request": "launch",
+                "program": "${file}",
+                "stopOnEntry": true,
+                "pagedVariables": true
+            }
+        ],
+        "compounds": [
+            { "name": "Both", "configurations": ["Alpha", "Beta"], "stopAll": true }
+        ]
+    });
+    std::fs::write(
+        dir.join(".vscode/launch.json"),
+        serde_json::to_string_pretty(&launch).unwrap(),
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.draw(w);
+        let activity = cx.element_bounds(w, "activity-Run").expect("Run activity");
+        cx.simulate_click(w, activity.origin.x + 20.0, activity.origin.y + 20.0);
+        cx.draw(w);
+        let play = cx.element_bounds(w, "run-config-run-2").expect("compound play");
+        cx.simulate_click(w, play.origin.x + 8.0, play.origin.y + 8.0);
+        cx.draw(w);
+        let loaded = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.status == DebugStatus::Paused
+                && !wb.debug.stack.is_empty()
+                && wb.debug.compound_children.len() == 1
+                && wb.debug.compound_children[0].status == DebugStatus::Paused
+                && wb.debug.compound_children[0].stack.len() >= 2
+                && wb
+                    .debug
+                    .compound_children[0]
+                    .variables
+                    .get(&1000)
+                    .is_some_and(|vars| {
+                        vars.iter().any(|v| {
+                            v.name == "items"
+                                && v.variables_reference == 1200
+                                && v.indexed_variables == Some(235)
+                        })
+                    })
+        });
+        assert!(
+            loaded,
+            "compound child did not load paged variable metadata: status={:?} child={:?}",
+            wb(&h, cx).debug.status,
+            wb(&h, cx)
+                .debug
+                .compound_children
+                .first()
+                .map(|c| (c.status, c.stack.len(), c.variables.keys().copied().collect::<Vec<_>>()))
+        );
+        cx.draw(w);
+        let child_row = cx
+            .element_bounds(w, "run-session-child-0")
+            .expect("child session row");
+        cx.simulate_click(w, child_row.origin.x + 40.0, child_row.origin.y + 8.0);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).debug.selected_session, Some(0));
+        assert!(cx.element_bounds(w, "var-0-2").is_some());
+
+        // Expanding the child's indexed list loads only the first page.
+        let items = cx.element_bounds(w, "var-0-2").expect("child items row");
+        cx.simulate_click(w, items.origin.x + 80.0, items.origin.y + 8.0);
+        cx.draw(w);
+        let first_page = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.compound_children[0].expanded_vars.contains(&1200)
+                && wb.debug.compound_children[0]
+                    .variables
+                    .get(&1200)
+                    .is_some_and(|vars| vars.len() == 100)
+        });
+        assert!(
+            first_page,
+            "child first variable page did not load: child_vars={:?} paging={:?}",
+            wb(&h, cx)
+                .debug
+                .compound_children
+                .first()
+                .map(|child| child.variables.get(&1200).map(Vec::len)),
+            wb(&h, cx)
+                .debug
+                .compound_children
+                .first()
+                .map(|child| child.variable_paging.get(&1200).cloned())
+        );
+        {
+            let wb = wb(&h, cx);
+            let child = &wb.debug.compound_children[0];
+            let vars = child.variables.get(&1200).unwrap();
+            assert_eq!(vars[0].name, "[0]");
+            assert_eq!(vars[99].value, "99");
+            assert_eq!(child.has_more_variables(1200), Some((100, 235)));
+            let paging = child.variable_paging.get(&1200).unwrap();
+            assert_eq!(paging.indexed_loaded, 100);
+            assert_eq!(paging.indexed_total, Some(235));
+        }
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "var-more-0-2").is_some());
+
+        // Show more requests the next child page, then the final slice.
+        assert!(cx.element_bounds(w, "var-more-0-2").is_some());
+        h.update(cx, |wb, _, cx| {
+            wb.debug_load_more_variables(1200, cx);
+        })
+        .unwrap();
+        let second_page = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.compound_children[0]
+                .variables
+                .get(&1200)
+                .is_some_and(|vars| vars.len() == 200)
+        });
+        assert!(
+            second_page,
+            "child second variable page did not load: vars={:?} paging={:?}",
+            wb(&h, cx)
+                .debug
+                .compound_children
+                .first()
+                .and_then(|child| child.variables.get(&1200).map(Vec::len)),
+            wb(&h, cx)
+                .debug
+                .compound_children
+                .first()
+                .and_then(|child| child.variable_paging.get(&1200).cloned())
+        );
+        {
+            let child = &wb(&h, cx).debug.compound_children[0];
+            assert_eq!(child.variables.get(&1200).unwrap()[200 - 1].value, "199");
+            assert_eq!(child.has_more_variables(1200), Some((200, 235)));
+        }
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "var-more-0-2").is_some());
+        h.update(cx, |wb, _, cx| {
+            wb.debug_load_more_variables(1200, cx);
+        })
+        .unwrap();
+        let final_page = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.compound_children[0]
+                .variables
+                .get(&1200)
+                .is_some_and(|vars| vars.len() == 235)
+        });
+        assert!(
+            final_page,
+            "child final variable page did not load: vars={:?}",
+            wb(&h, cx)
+                .debug
+                .compound_children
+                .first()
+                .and_then(|child| child.variables.get(&1200).map(Vec::len))
+        );
+        {
+            let child = &wb(&h, cx).debug.compound_children[0];
+            assert_eq!(child.variables.get(&1200).unwrap()[234].value, "234");
+            assert_eq!(child.has_more_variables(1200), None);
+        }
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "var-more-0-2").is_none());
+
+        let stop = cx.element_bounds(w, "debug-stop").expect("debug stop");
+        cx.simulate_click(w, stop.origin.x + 8.0, stop.origin.y + 8.0);
+        cx.draw(w);
+        assert!(wb(&h, cx).debug.compound_children.is_empty());
+        assert!(!wb(&h, cx).debug.is_active());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn debugger_compound_prelaunch_task_runs_and_gates_launch() {
+    use bucode::workbench::DebugStatus;
+
+    let dir = temp_dir("debug-prelaunch");
+    let file = dir.join("main.rs");
+    let source: String = (1..=12)
+        .map(|i| format!("fn line_{i}() {{ let x = {i}; }}\n"))
+        .collect();
+    std::fs::write(&file, source).unwrap();
+    let cfg = temp_config("debug-prelaunch");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_dap.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.debugAdapters": {{ "mock": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join(".vscode")).unwrap();
+    let log_path = dir.join("dap.log");
+    let log_string = log_path.display().to_string();
+    let launch = serde_json::json!({
+        "version": "0.2.0",
+        "configurations": [
+            {
+                "name": "Alpha",
+                "type": "mock",
+                "request": "launch",
+                "program": "${file}",
+                "env": { "MOCK_DAP_LOG": log_string },
+                "stopOnEntry": true
+            },
+            {
+                "name": "Beta",
+                "type": "mock",
+                "request": "launch",
+                "program": "${file}",
+                "env": { "MOCK_DAP_LOG": log_string },
+                "stopOnEntry": true
+            }
+        ],
+        "compounds": [
+            {
+                "name": "Build Both",
+                "configurations": ["Alpha", "Beta"],
+                "preLaunchTask": "Prepare Build",
+                "stopAll": true
+            },
+            {
+                "name": "Broken Build",
+                "configurations": ["Alpha"],
+                "preLaunchTask": "Fail Build"
+            }
+        ]
+    });
+    std::fs::write(
+        dir.join(".vscode/launch.json"),
+        serde_json::to_string_pretty(&launch).unwrap(),
+    )
+    .unwrap();
+    let tasks = serde_json::json!({
+        "version": "2.0.0",
+        "tasks": [
+            {
+                "label": "Prepare Build",
+                "type": "shell",
+                "command": "printf 'PRELAUNCH_OK' > prelaunch.txt",
+                "options": { "cwd": "${workspaceFolder}" }
+            },
+            {
+                "label": "Fail Build",
+                "type": "shell",
+                "command": "exit 7"
+            }
+        ]
+    });
+    std::fs::write(
+        dir.join(".vscode/tasks.json"),
+        serde_json::to_string_pretty(&tasks).unwrap(),
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.draw(w);
+        let activity = cx.element_bounds(w, "activity-Run").expect("Run activity");
+        cx.simulate_click(w, activity.origin.x + 20.0, activity.origin.y + 20.0);
+        cx.draw(w);
+        let play = cx.element_bounds(w, "run-config-run-2").expect("compound play");
+        cx.simulate_click(w, play.origin.x + 8.0, play.origin.y + 8.0);
+        cx.draw(w);
+        let launched = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.status == DebugStatus::Paused
+                && wb.debug.session_name.as_deref() == Some("Build Both")
+                && wb.debug.compound_children.len() == 1
+                && wb.debug.compound_children[0].status == DebugStatus::Paused
+                && std::fs::read_to_string(dir.join("prelaunch.txt"))
+                    .ok()
+                    .as_deref()
+                    == Some("PRELAUNCH_OK")
+        });
+        assert!(
+            launched,
+            "preLaunchTask did not run before compound launch: status={:?} children={:?} marker={:?} output={:?}",
+            wb(&h, cx).debug.status,
+            wb(&h, cx)
+                .debug
+                .compound_children
+                .iter()
+                .map(|c| (c.name.clone(), c.status))
+                .collect::<Vec<_>>(),
+            std::fs::read_to_string(dir.join("prelaunch.txt")).ok(),
+            wb(&h, cx).debug.output
+        );
+        let records: Vec<serde_json::Value> = std::fs::read_to_string(&log_path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .collect();
+        assert_eq!(
+            records.iter().filter(|r| r["event"] == "launch").count(),
+            2,
+            "both compound members should launch after task: {records:?}"
+        );
+
+        // Stop the successful compound, then verify a failing preLaunchTask
+        // aborts before any adapter is launched.
+        let stop = cx.element_bounds(w, "debug-stop").expect("debug stop");
+        cx.simulate_click(w, stop.origin.x + 8.0, stop.origin.y + 8.0);
+        cx.draw(w);
+        let broken_play = cx
+            .element_bounds(w, "run-config-run-3")
+            .expect("broken compound play");
+        cx.simulate_click(w, broken_play.origin.x + 8.0, broken_play.origin.y + 8.0);
+        cx.draw(w);
+        let failed = pump_until(cx, w, &h, timeout, |wb| {
+            !wb.debug.is_active()
+                && wb.debug.compound_children.is_empty()
+                && wb
+                    .status_message
+                    .as_deref()
+                    .is_some_and(|msg| msg.contains("preLaunchTask 'Fail Build' exited with code 7"))
+        });
+        assert!(
+            failed,
+            "failing preLaunchTask did not abort launch: status={:?} message={:?} output={:?}",
+            wb(&h, cx).debug.status,
+            wb(&h, cx).status_message,
+            wb(&h, cx).debug.output
+        );
+        let records: Vec<serde_json::Value> = std::fs::read_to_string(&log_path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .collect();
+        assert_eq!(
+            records.iter().filter(|r| r["event"] == "launch").count(),
+            2,
+            "failing preLaunchTask must not start any adapter: {records:?}"
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn debugger_compound_prelaunch_task_from_extension_provider() {
+    use bucode::workbench::DebugStatus;
+
+    let dir = temp_dir("debug-prelaunch-ext");
+    let file = dir.join("main.rs");
+    let source: String = (1..=12)
+        .map(|i| format!("fn line_{i}() {{ let x = {i}; }}\n"))
+        .collect();
+    std::fs::write(&file, source).unwrap();
+    let cfg = temp_config("debug-prelaunch-ext");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_dap.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.debugAdapters": {{ "mock": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+    let ext_dir = cfg.join("extensions").join("prelaunch-ext");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("package.json"),
+        r#"{
+            "name": "prelaunch-ext",
+            "displayName": "PreLaunch Task Extension",
+            "version": "1.0.0",
+            "main": "./extension.js",
+            "activationEvents": ["*"],
+            "contributes": {
+                "commands": [
+                    { "command": "prelaunch.noop", "title": "Noop" }
+                ]
+            }
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("extension.js"),
+        r#"
+const vscode = require('vscode');
+exports.activate = function (context) {
+  const status = vscode.window.createStatusBarItem();
+  status.text = 'ext-task-ready';
+  status.show();
+  const provider = {
+    provideTasks() {
+      const options = { cwd: vscode.workspace.rootPath };
+      const execution = new vscode.ShellExecution(
+        "printf 'EXT_PRELAUNCH_OK' > ext_prelaunch.txt",
+        options
+      );
+      return [new vscode.Task({ type: 'demo' }, undefined, 'Ext PreLaunch', 'demo', execution)];
+    },
+    resolveTask(task) { return task; }
+  };
+  context.subscriptions.push(vscode.tasks.registerTaskProvider('demo', provider));
+};
+"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join(".vscode")).unwrap();
+    let launch = serde_json::json!({
+        "version": "0.2.0",
+        "configurations": [
+            {
+                "name": "Alpha",
+                "type": "mock",
+                "request": "launch",
+                "program": "${file}",
+                "stopOnEntry": true
+            }
+        ],
+        "compounds": [
+            {
+                "name": "Ext Build",
+                "configurations": ["Alpha"],
+                "preLaunchTask": "Ext PreLaunch"
+            }
+        ]
+    });
+    std::fs::write(
+        dir.join(".vscode/launch.json"),
+        serde_json::to_string_pretty(&launch).unwrap(),
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.draw(w);
+        let ready = pump_until(cx, w, &h, timeout, |wb| {
+            wb.exthost_ready
+                && wb
+                    .ext_status_items
+                    .values()
+                    .any(|item| item.text == "ext-task-ready")
+        });
+        assert!(
+            ready,
+            "prelaunch extension did not activate: ready={} status={:?}",
+            wb(&h, cx).exthost_ready,
+            wb(&h, cx).ext_status_items
+        );
+        let activity = cx.element_bounds(w, "activity-Run").expect("Run activity");
+        cx.simulate_click(w, activity.origin.x + 20.0, activity.origin.y + 20.0);
+        cx.draw(w);
+        let play = cx.element_bounds(w, "run-config-run-1").expect("compound play");
+        cx.simulate_click(w, play.origin.x + 8.0, play.origin.y + 8.0);
+        cx.draw(w);
+        let launched = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.status == DebugStatus::Paused
+                && wb.debug.session_name.as_deref() == Some("Ext Build")
+                && std::fs::read_to_string(dir.join("ext_prelaunch.txt"))
+                    .ok()
+                    .as_deref()
+                    == Some("EXT_PRELAUNCH_OK")
+        });
+        assert!(
+            launched,
+            "extension-provider preLaunchTask did not gate launch: status={:?} message={:?} output={:?} marker={:?}",
+            wb(&h, cx).debug.status,
+            wb(&h, cx).status_message,
+            wb(&h, cx).debug.output,
+            std::fs::read_to_string(dir.join("ext_prelaunch.txt")).ok()
+        );
+        let stop = cx.element_bounds(w, "debug-stop").expect("debug stop");
+        cx.simulate_click(w, stop.origin.x + 8.0, stop.origin.y + 8.0);
+        cx.draw(w);
+        assert!(!wb(&h, cx).debug.is_active());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn debugger_prelaunch_task_depends_on_and_compound_sequencing() {
+    use bucode::workbench::DebugStatus;
+
+    let dir = temp_dir("debug-prelaunch-deps");
+    let file = dir.join("main.rs");
+    let source: String = (1..=12)
+        .map(|i| format!("fn line_{i}() {{ let x = {i}; }}\n"))
+        .collect();
+    std::fs::write(&file, source).unwrap();
+    let cfg = temp_config("debug-prelaunch-deps");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_dap.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.debugAdapters": {{ "mock": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join(".vscode")).unwrap();
+    let log_path = dir.join("dap.log");
+    let log_string = log_path.display().to_string();
+    let launch = serde_json::json!({
+        "version": "0.2.0",
+        "configurations": [
+            {
+                "name": "Build Launch",
+                "type": "mock",
+                "request": "launch",
+                "program": "${file}",
+                "env": { "MOCK_DAP_LOG": log_string },
+                "stopOnEntry": true,
+                "preLaunchTask": "Build All"
+            },
+            {
+                "name": "Broken Launch",
+                "type": "mock",
+                "request": "launch",
+                "program": "${file}",
+                "env": { "MOCK_DAP_LOG": log_string },
+                "stopOnEntry": true,
+                "preLaunchTask": "Fail All"
+            }
+        ]
+    });
+    std::fs::write(
+        dir.join(".vscode/launch.json"),
+        serde_json::to_string_pretty(&launch).unwrap(),
+    )
+    .unwrap();
+    let tasks = serde_json::json!({
+        "version": "2.0.0",
+        "tasks": [
+            {
+                "label": "Prepare",
+                "type": "shell",
+                "command": "printf 'prepare\\n' >> task_order.txt"
+            },
+            {
+                "label": "Compile",
+                "type": "shell",
+                "command": "printf 'compile\\n' >> task_order.txt",
+                "dependsOn": "Prepare",
+                "dependsOrder": "sequence"
+            },
+            {
+                "label": "Build All",
+                "dependsOn": ["Compile"],
+                "dependsOrder": "sequence"
+            },
+            {
+                "label": "Fail Prep",
+                "type": "shell",
+                "command": "exit 9"
+            },
+            {
+                "label": "Fail All",
+                "dependsOn": ["Fail Prep", "Prepare"],
+                "dependsOrder": "sequence"
+            }
+        ]
+    });
+    std::fs::write(
+        dir.join(".vscode/tasks.json"),
+        serde_json::to_string_pretty(&tasks).unwrap(),
+    )
+    .unwrap();
+    let order_path = dir.join("task_order.txt");
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.draw(w);
+        cx.simulate_key(w, "", "F5");
+        cx.draw(w);
+        let launched = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.status == DebugStatus::Paused
+                && wb.debug.session_name.as_deref() == Some("Build Launch")
+                && wb.debug.pending_prelaunch.is_none()
+                && std::fs::read_to_string(&order_path).ok().as_deref()
+                    == Some("prepare\ncompile\n")
+        });
+        assert!(
+            launched,
+            "dependsOn/compound preLaunchTask did not run in order before launch: status={:?} order={:?} pending={:?} output={:?}",
+            wb(&h, cx).debug.status,
+            std::fs::read_to_string(&order_path).ok(),
+            wb(&h, cx).debug.pending_prelaunch.is_some(),
+            wb(&h, cx).debug.output
+        );
+        let records: Vec<serde_json::Value> = std::fs::read_to_string(&log_path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .collect();
+        assert_eq!(
+            records.iter().filter(|record| record["event"] == "launch").count(),
+            1,
+            "only the configured adapter should launch: {records:?}"
+        );
+
+        let stop = cx.element_bounds(w, "debug-stop").expect("debug stop");
+        cx.simulate_click(w, stop.origin.x + 8.0, stop.origin.y + 8.0);
+        cx.draw(w);
+        assert!(!wb(&h, cx).debug.is_active());
+
+        // A failing dependency aborts the compound task and prevents launch;
+        // later dependencies are not run.
+        let broken_play = cx
+            .element_bounds(w, "run-config-run-1")
+            .expect("broken config play");
+        cx.simulate_click(w, broken_play.origin.x + 8.0, broken_play.origin.y + 8.0);
+        cx.draw(w);
+        let failed = pump_until(cx, w, &h, timeout, |wb| {
+            !wb.debug.is_active()
+                && wb.debug.pending_prelaunch.is_none()
+                && wb
+                    .status_message
+                    .as_deref()
+                    .is_some_and(|msg| msg.contains("preLaunchTask 'Fail Prep' exited with code 9"))
+        });
+        assert!(
+            failed,
+            "failing dependency did not abort preLaunchTask launch: status={:?} message={:?} order={:?} output={:?}",
+            wb(&h, cx).debug.status,
+            wb(&h, cx).status_message,
+            std::fs::read_to_string(&order_path).ok(),
+            wb(&h, cx).debug.output
+        );
+        assert_eq!(
+            std::fs::read_to_string(&order_path).unwrap_or_default(),
+            "prepare\ncompile\n",
+            "dependency after a failure must not run"
+        );
+        let records: Vec<serde_json::Value> = std::fs::read_to_string(&log_path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .collect();
+        assert_eq!(
+            records.iter().filter(|record| record["event"] == "launch").count(),
+            1,
+            "failing compound preLaunchTask must not start an adapter: {records:?}"
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn debugger_inline_breakpoints_columns_ui_dap_and_persistence() {
+    use bucode::model::document::Position;
+    use bucode::workbench::DebugStatus;
+
+    let dir = temp_dir("debug-inline");
+    let file = dir.join("main.rs");
+    let source: String = (1..=12)
+        .map(|i| format!("fn line_{i}() {{ let x = {i}; }}\n"))
+        .collect();
+    std::fs::write(&file, source).unwrap();
+    let canonical_file = file.canonicalize().unwrap();
+    let cfg = temp_config("debug-inline");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_dap.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.debugAdapters": {{ "mock": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join(".vscode")).unwrap();
+    let log_path = dir.join("dap.log");
+    let log_json = serde_json::to_string(&log_path.to_string_lossy()).unwrap();
+    std::fs::write(
+        dir.join(".vscode/launch.json"),
+        format!(
+            r#"{{
+                "version": "0.2.0",
+                "configurations": [
+                    {{
+                        "name": "Mock Debug",
+                        "type": "mock",
+                        "request": "launch",
+                        "program": "${{file}}",
+                        "env": {{ "MOCK_DAP_LOG": {log_json} }},
+                        "stopOnEntry": true
+                    }}
+                ]
+            }}"#
+        ),
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        {
+            let h = open_with_config(cx, Some(&file), &cfg);
+            let w = h.id;
+            cx.draw(w);
+            h.update(cx, |wb, _, _| {
+                if let Some(open) = wb.active_doc_mut() {
+                    open.doc.set_cursor(Position::new(3, 5), false);
+                }
+            })
+            .unwrap();
+            h.update(cx, |wb, window, cx| {
+                wb.execute_command("debug.add_inline_breakpoint", window, cx);
+            })
+            .unwrap();
+            cx.draw(w);
+            {
+                let wb = wb(&h, cx);
+                assert_eq!(wb.debug.breakpoints.len(), 1);
+                let bp = wb
+                    .debug
+                    .breakpoints
+                    .at_position(&canonical_file, 3, Some(5))
+                    .expect("inline breakpoint");
+                assert_eq!(bp.column, Some(5));
+                assert!(bp.is_inline());
+                assert!(
+                    wb.status_message
+                        .as_deref()
+                        .is_some_and(|msg| msg.contains("Inline breakpoint added at line 4:6")),
+                    "status: {:?}",
+                    wb.status_message
+                );
+            }
+            assert!(
+                cx.element_bounds(w, "inline-breakpoint-3-5").is_some(),
+                "inline breakpoint marker missing from editor"
+            );
+
+            // A line breakpoint on the same line is distinct from the inline one.
+            h.update(cx, |wb, _, _| {
+                wb.debug.breakpoints.toggle(&canonical_file, 3);
+            })
+            .unwrap();
+            cx.draw(w);
+            assert_eq!(wb(&h, cx).debug.breakpoints.len(), 2);
+
+            cx.simulate_key(w, "", "F5");
+            cx.draw(w);
+            let paused = pump_until(cx, w, &h, timeout, |wb| {
+                wb.debug.status == DebugStatus::Paused
+                    && wb
+                        .debug
+                        .breakpoints
+                        .at_position(&canonical_file, 3, Some(5))
+                        .is_some_and(|bp| bp.verified)
+                    && wb
+                        .debug
+                        .breakpoints
+                        .at_line(&canonical_file, 3)
+                        .is_some_and(|bp| bp.verified)
+            });
+            assert!(
+                paused,
+                "inline breakpoint session did not pause/verify: status={:?} bps={:?} output={:?}",
+                wb(&h, cx).debug.status,
+                wb(&h, cx).debug.breakpoints.all(),
+                wb(&h, cx).debug.output
+            );
+            let records: Vec<serde_json::Value> = std::fs::read_to_string(&log_path)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .collect();
+            let request = records
+                .iter()
+                .rev()
+                .find(|record| record["event"] == "setBreakpoints")
+                .expect("setBreakpoints request");
+            assert_eq!(
+                request["data"]["breakpoints"],
+                serde_json::json!([
+                    { "line": 4 },
+                    { "line": 4, "column": 6 }
+                ]),
+                "inline columns should be forwarded 1-based in DAP"
+            );
+            cx.draw(w);
+            assert!(cx.element_bounds(w, "inline-breakpoint-3-5").is_some());
+            assert!(cx.element_bounds(w, "run-breakpoint-1").is_some());
+
+            let stop = cx.element_bounds(w, "debug-stop").expect("debug stop");
+            cx.simulate_click(w, stop.origin.x + 8.0, stop.origin.y + 8.0);
+            cx.draw(w);
+            h.update(cx, |wb, _, _| {
+                wb.save_session_now();
+            })
+            .unwrap();
+        }
+
+        // Restart restores the inline breakpoint column alongside the line bp.
+        {
+            let h2 = open_with_config(cx, Some(&file), &cfg);
+            let w2 = h2.id;
+            cx.draw(w2);
+            {
+                let wb = wb(&h2, cx);
+                assert_eq!(wb.debug.breakpoints.len(), 2);
+                let line_bp = wb
+                    .debug
+                    .breakpoints
+                    .at_line(&canonical_file, 3)
+                    .expect("restored line breakpoint");
+                assert_eq!(line_bp.column, None);
+                let inline = wb
+                    .debug
+                    .breakpoints
+                    .at_position(&canonical_file, 3, Some(5))
+                    .expect("restored inline breakpoint");
+                assert_eq!(inline.column, Some(5));
+                assert!(!inline.verified);
+                assert!(cx.element_bounds(w2, "inline-breakpoint-3-5").is_some());
+            }
+
+            // Toggling the inline command removes only the inline breakpoint.
+            h2.update(cx, |wb, _, _| {
+                if let Some(open) = wb.active_doc_mut() {
+                    open.doc.set_cursor(Position::new(3, 5), false);
+                }
+            })
+            .unwrap();
+            h2.update(cx, |wb, window, cx| {
+                wb.execute_command("debug.add_inline_breakpoint", window, cx);
+            })
+            .unwrap();
+            cx.draw(w2);
+            {
+                let wb = wb(&h2, cx);
+                assert_eq!(wb.debug.breakpoints.len(), 1);
+                assert!(
+                    wb.debug
+                        .breakpoints
+                        .at_position(&canonical_file, 3, Some(5))
+                        .is_some_and(|bp| bp.column.is_none()),
+                    "line breakpoint should remain after removing inline breakpoint"
+                );
+                assert!(
+                    wb.status_message
+                        .as_deref()
+                        .is_some_and(|msg| msg.contains("Inline breakpoint removed at line 4:6")),
+                    "status: {:?}",
+                    wb.status_message
+                );
+            }
+            assert!(cx.element_bounds(w2, "inline-breakpoint-3-5").is_none());
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn debugger_prelaunch_tasks_parallel_depends_order_and_concurrent_terminals() {
+    use bucode::workbench::DebugStatus;
+
+    let dir = temp_dir("debug-task-parallel");
+    let file = dir.join("main.rs");
+    let source: String = (1..=12)
+        .map(|i| format!("fn line_{i}() {{ let x = {i}; }}\n"))
+        .collect();
+    std::fs::write(&file, source).unwrap();
+    let cfg = temp_config("debug-task-parallel");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_dap.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.debugAdapters": {{ "mock": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join(".vscode")).unwrap();
+    let log_path = dir.join("dap.log");
+    let log_string = log_path.display().to_string();
+    let launch = serde_json::json!({
+        "version": "0.2.0",
+        "configurations": [{
+            "name": "Parallel Launch",
+            "type": "mock",
+            "request": "launch",
+            "program": "${file}",
+            "env": { "MOCK_DAP_LOG": log_string },
+            "stopOnEntry": true,
+            "preLaunchTask": "After"
+        }]
+    });
+    std::fs::write(
+        dir.join(".vscode/launch.json"),
+        serde_json::to_string_pretty(&launch).unwrap(),
+    )
+    .unwrap();
+    let tasks = serde_json::json!({
+        "version": "2.0.0",
+        "tasks": [
+            {
+                "label": "Parallel A",
+                "type": "shell",
+                "command": "sh -c 'touch a_started; i=0; while [ ! -f b_started ] && [ $i -lt 100 ]; do sleep 0.02; i=$((i+1)); done; printf \"A\\n\" >> task_order.txt; sleep 0.2; touch done_a'"
+            },
+            {
+                "label": "Parallel B",
+                "type": "shell",
+                "command": "sh -c 'touch b_started; i=0; while [ ! -f a_started ] && [ $i -lt 100 ]; do sleep 0.02; i=$((i+1)); done; printf \"B\\n\" >> task_order.txt; sleep 0.2; touch done_b'"
+            },
+            {
+                "label": "Both",
+                "dependsOn": ["Parallel A", "Parallel B"],
+                "dependsOrder": "parallel"
+            },
+            {
+                "label": "After",
+                "type": "shell",
+                "command": "sh -c 'printf \"AFTER\\n\" >> task_order.txt'",
+                "dependsOn": ["Both"],
+                "dependsOrder": "sequence"
+            }
+        ]
+    });
+    std::fs::write(
+        dir.join(".vscode/tasks.json"),
+        serde_json::to_string_pretty(&tasks).unwrap(),
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.draw(w);
+        cx.simulate_key(w, "", "F5");
+        cx.draw(w);
+
+        // Both parallel dependencies must be running in separate terminals at
+        // the same time before the barrier clears.
+        let concurrent = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.pending_prelaunch.is_some()
+                && wb.task_execution_id.is_some()
+                && wb.task_terminals.len() == 1
+                && wb.task_label.as_deref() == Some("Parallel A")
+                && wb.task_terminals[0].label == "Parallel B"
+                && wb
+                    .terminal
+                    .as_ref()
+                    .is_some_and(|view| view.session.is_some() && view.exited.is_none())
+                && wb.task_terminals[0]
+                    .view
+                    .session
+                    .as_ref()
+                    .is_some()
+                && !wb.task_terminals[0].closed
+        });
+        assert!(
+            concurrent,
+            "parallel tasks did not run in concurrent terminals: primary_label={:?} task_id={:?} extras={:?} output={:?}",
+            wb(&h, cx).task_label,
+            wb(&h, cx).task_execution_id,
+            wb(&h, cx)
+                .task_terminals
+                .iter()
+                .map(|terminal| (terminal.label.clone(), terminal.closed, terminal.view.session.is_some()))
+                .collect::<Vec<_>>(),
+            wb(&h, cx).debug.output
+        );
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "task-terminal-tabs").is_some());
+        assert!(cx.element_bounds(w, "task-terminal-tab-primary").is_some());
+        assert!(cx.element_bounds(w, "task-terminal-tab-0").is_some());
+
+        let launched = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.status == DebugStatus::Paused
+                && wb.debug.session_name.as_deref() == Some("Parallel Launch")
+                && wb.debug.pending_prelaunch.is_none()
+                && std::fs::read_to_string(dir.join("task_order.txt")).ok().is_some_and(|text| {
+                    let lines: Vec<&str> = text.lines().collect();
+                    lines.len() == 3
+                        && lines[2] == "AFTER"
+                        && lines[..2].iter().any(|line| *line == "A")
+                        && lines[..2].iter().any(|line| *line == "B")
+                })
+                && dir.join("done_a").exists()
+                && dir.join("done_b").exists()
+        });
+        assert!(
+            launched,
+            "parallel preLaunchTask did not reach adapter after both deps: status={:?} order={:?} extras={:?} output={:?} primary={:?} terminal={:?}",
+            wb(&h, cx).debug.status,
+            std::fs::read_to_string(dir.join("task_order.txt")).ok(),
+            wb(&h, cx)
+                .task_terminals
+                .iter()
+                .map(|terminal| (terminal.label.clone(), terminal.closed, terminal.view.model.all_text()))
+                .collect::<Vec<_>>(),
+            wb(&h, cx).debug.output,
+            wb(&h, cx).task_label,
+            wb(&h, cx).terminal.as_ref().map(|view| view.model.all_text())
+        );
+        let records: Vec<serde_json::Value> = std::fs::read_to_string(&log_path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .collect();
+        assert_eq!(
+            records.iter().filter(|record| record["event"] == "launch").count(),
+            1,
+            "only one configured adapter should launch after parallel deps: {records:?}"
+        );
+
+        let stop = cx.element_bounds(w, "debug-stop").expect("debug stop");
+        cx.simulate_click(w, stop.origin.x + 8.0, stop.origin.y + 8.0);
+        cx.draw(w);
+        assert!(!wb(&h, cx).debug.is_active());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn replace_in_find_bracket_match_and_minimap() {
     let dir = temp_dir("editor-depth");
     let file = dir.join("sample.txt");
@@ -3000,6 +9263,126 @@ fn search_is_live_with_case_whole_word_and_multiple_hits_per_line() {
 }
 
 #[test]
+fn workspace_search_regex_include_exclude_filters_and_errors() {
+    use bucode::workbench::SearchField;
+
+    let dir = temp_dir("search-regex");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(
+        dir.join("src/a.rs"),
+        "let value_12 = 3;\nlet value_7 = 4;\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("notes.md"), "value_99\n").unwrap();
+    let cfg = temp_config("search-regex");
+    let timeout = std::time::Duration::from_secs(5);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&dir), &cfg);
+        let w = h.id;
+        cx.simulate_key_with(w, "", "f", true, true);
+        cx.draw(w);
+        let regex = cx.element_bounds(w, "search-regex").expect("regex toggle");
+        cx.simulate_click(w, regex.origin.x + 10.0, regex.origin.y + 10.0);
+        cx.draw(w);
+        assert!(wb(&h, cx).search_regex);
+        type_str(cx, w, "value_[0-9]+");
+        cx.draw(w);
+        let got = pump_until(cx, w, &h, timeout, |wb| {
+            wb.search_searched && !wb.search_running && wb.search_results.len() == 3
+        });
+        assert!(
+            got,
+            "regex search results mismatch: {:?} error={:?}",
+            wb(&h, cx).search_results,
+            wb(&h, cx).search_error
+        );
+        let mut cols: Vec<usize> = wb(&h, cx)
+            .search_results
+            .iter()
+            .map(|hit| hit.col)
+            .collect();
+        cols.sort();
+        assert_eq!(cols, vec![0, 4, 4]);
+        assert!(cx.element_bounds(w, "search-include-box").is_some());
+        assert!(cx.element_bounds(w, "search-exclude-box").is_some());
+
+        // Include filter narrows to Rust files.
+        let include = cx.element_bounds(w, "search-include-box").unwrap();
+        cx.simulate_click(w, include.origin.x + 40.0, include.origin.y + 10.0);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).search_field, SearchField::Include);
+        type_str(cx, w, "*.rs");
+        cx.draw(w);
+        let got = pump_until(cx, w, &h, timeout, |wb| {
+            wb.search_searched
+                && !wb.search_running
+                && wb.search_include == "*.rs"
+                && wb.search_results.len() == 2
+                && wb.search_results.iter().all(|hit| hit.path.ends_with("a.rs"))
+        });
+        assert!(
+            got,
+            "include filter search failed: include={:?} results={:?} error={:?}",
+            wb(&h, cx).search_include,
+            wb(&h, cx).search_results,
+            wb(&h, cx).search_error
+        );
+
+        // Exclude filter removes the remaining directory.
+        let exclude = cx.element_bounds(w, "search-exclude-box").unwrap();
+        cx.simulate_click(w, exclude.origin.x + 40.0, exclude.origin.y + 10.0);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).search_field, SearchField::Exclude);
+        type_str(cx, w, "src/**");
+        cx.draw(w);
+        let got = pump_until(cx, w, &h, timeout, |wb| {
+            wb.search_searched
+                && !wb.search_running
+                && wb.search_exclude == "src/**"
+                && wb.search_results.is_empty()
+                && wb.search_error.is_none()
+        });
+        assert!(
+            got,
+            "exclude filter search failed: exclude={:?} results={:?} error={:?}",
+            wb(&h, cx).search_exclude,
+            wb(&h, cx).search_results,
+            wb(&h, cx).search_error
+        );
+
+        // Invalid regex reports an error instead of panicking/clearing silently.
+        h.update(cx, |wb, _, _| {
+            wb.search_query = "(".into();
+            wb.search_include.clear();
+            wb.search_exclude.clear();
+            wb.search_regex = true;
+            wb.search_field = SearchField::Query;
+        })
+        .unwrap();
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let got = pump_until(cx, w, &h, timeout, |wb| {
+            wb.search_searched
+                && !wb.search_running
+                && wb
+                    .search_error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("Invalid regular expression"))
+                && wb.search_results.is_empty()
+        });
+        assert!(
+            got,
+            "invalid regex did not report an error: error={:?} results={:?}",
+            wb(&h, cx).search_error,
+            wb(&h, cx).search_results
+        );
+        assert!(cx.element_bounds(w, "search-error").is_some());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn extensions_can_be_disabled_globally_and_per_workspace() {
     let dir = temp_dir("ext-toggle-ws");
     let file = dir.join("a.txt");
@@ -3568,6 +9951,373 @@ fn split_editor_groups_tabs_focus_resize_and_close() {
     let _ = std::fs::remove_dir_all(&cfg);
 }
 
+
+#[test]
+fn supports_more_than_two_editor_groups_with_focus_resize_close_and_remap() {
+    let dir = temp_dir("split-many");
+    let a = dir.join("a.py");
+    let b = dir.join("b.py");
+    let c = dir.join("c.py");
+    let d = dir.join("d.py");
+    std::fs::write(&a, "def a():\n    return 1\n").unwrap();
+    std::fs::write(&b, "def b():\n    return 2\n").unwrap();
+    std::fs::write(&c, "def c():\n    return 3\n").unwrap();
+    std::fs::write(&d, "def d():\n    return 4\n").unwrap();
+    let cfg = temp_config("split-many");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&a), &cfg);
+        let w = h.id;
+
+        // Split once -> two groups; open b in the focused second group.
+        cx.simulate_key_with(w, "\\", "\\", true, false);
+        cx.draw(w);
+        let row = cx.element_bounds(w, "tree-b.py").expect("b.py row");
+        cx.simulate_click(w, row.origin.x + 40.0, row.origin.y + 10.0);
+        cx.draw(w);
+
+        // Split again -> three groups; open c in the third group.
+        cx.simulate_key_with(w, "\\", "\\", true, false);
+        cx.draw(w);
+        let row = cx.element_bounds(w, "tree-c.py").expect("c.py row");
+        cx.simulate_click(w, row.origin.x + 40.0, row.origin.y + 10.0);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let split = wb.split.as_ref().expect("three-way split");
+            assert_eq!(split.group_count(), 3);
+            assert_eq!(split.groups[0].tabs, vec![0]);
+            assert_eq!(split.groups[1].tabs, vec![0, 1]);
+            assert_eq!(split.groups[2].tabs, vec![1, 2]);
+            assert_eq!(split.active_group, 2);
+            assert_eq!(wb.active, Some(2));
+            assert_eq!(split.primary_tabs, vec![0]);
+            assert_eq!(split.secondary_tabs, vec![0, 1]);
+            assert_eq!(split.secondary_active, Some(1));
+        }
+        assert!(cx.element_bounds(w, "editor-group-2").is_some());
+        assert!(cx.element_bounds(w, "editor-split-resizer").is_some());
+        assert!(cx.element_bounds(w, "editor-split-resizer-1").is_some());
+
+        // Drag the second splitter; only its adjacent pair changes width.
+        let rz = cx.element_bounds(w, "editor-split-resizer-1").unwrap();
+        let before = wb(&h, cx).split.as_ref().unwrap().ratios[1];
+        cx.simulate_drag(
+            w,
+            (rz.origin.x + 2.0, rz.origin.y + 80.0),
+            (rz.origin.x + 70.0, rz.origin.y + 80.0),
+        );
+        cx.draw(w);
+        assert!(
+            wb(&h, cx).split.as_ref().unwrap().ratios[1] > before + 0.01,
+            "second editor splitter should resize its adjacent groups"
+        );
+
+        // Split a third time -> four groups; open d in the fourth group.
+        cx.simulate_key_with(w, "\\", "\\", true, false);
+        cx.draw(w);
+        let row = cx.element_bounds(w, "tree-d.py").expect("d.py row");
+        cx.simulate_click(w, row.origin.x + 40.0, row.origin.y + 10.0);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let split = wb.split.as_ref().expect("four-way split");
+            assert_eq!(split.group_count(), 4);
+            assert_eq!(split.groups[0].tabs, vec![0]);
+            assert_eq!(split.groups[1].tabs, vec![0, 1]);
+            assert_eq!(split.groups[2].tabs, vec![1, 2]);
+            assert_eq!(split.groups[3].tabs, vec![2, 3]);
+            assert_eq!(split.active_group, 3);
+            assert_eq!(wb.active, Some(3));
+            assert_eq!(split.groups[3].active, Some(3));
+        }
+        assert!(cx.element_bounds(w, "editor-group-3").is_some());
+        assert!(cx.element_bounds(w, "editor-split-resizer-2").is_some());
+
+        // Closing a middle group keeps shared documents and remaps the groups
+        // and tabs to their right.
+        let tab = cx
+            .element_bounds(w, "tab-2-2")
+            .expect("third group tab for c.py");
+        cx.simulate_click(w, tab.origin.x + 12.0, tab.origin.y + 12.0);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).split.as_ref().unwrap().active_group, 2);
+        assert_eq!(wb(&h, cx).active, Some(2));
+        cx.simulate_key_with(w, "", "k", true, false);
+        cx.draw(w);
+        cx.simulate_key(w, "", "w");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs.len(), 4, "middle-group documents are shared");
+            let split = wb.split.as_ref().expect("three groups remain");
+            assert_eq!(split.group_count(), 3);
+            assert_eq!(split.groups[0].tabs, vec![0]);
+            assert_eq!(split.groups[1].tabs, vec![0, 1]);
+            assert_eq!(split.groups[2].tabs, vec![2, 3]);
+            assert_eq!(split.active_group, 2);
+            assert_eq!(split.groups[2].active, Some(3));
+            assert_eq!(wb.active, Some(3));
+            assert!(cx.element_bounds(w, "editor-group-2").is_some());
+            assert!(cx.element_bounds(w, "tab-2-3").is_some());
+            assert!(cx.element_bounds(w, "editor-group-3").is_none());
+        }
+
+        // Closing the last group drops its exclusive documents and leaves two
+        // groups with the remaining buffers.
+        cx.simulate_key_with(w, "", "k", true, false);
+        cx.draw(w);
+        cx.simulate_key(w, "", "w");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs.len(), 2);
+            assert_eq!(wb.doc_display_name(0), "a.py");
+            assert_eq!(wb.doc_display_name(1), "b.py");
+            let split = wb.split.as_ref().expect("two groups remain");
+            assert_eq!(split.group_count(), 2);
+            assert_eq!(split.groups[0].tabs, vec![0]);
+            assert_eq!(split.groups[1].tabs, vec![0, 1]);
+            assert_eq!(split.active_group, 1);
+            assert_eq!(wb.active, Some(1));
+        }
+
+        // Collapse the final split back to a single editor group.
+        cx.simulate_key_with(w, "", "k", true, false);
+        cx.draw(w);
+        cx.simulate_key(w, "", "w");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.split.is_none());
+            assert_eq!(wb.docs.len(), 1);
+            assert_eq!(wb.doc_display_name(0), "a.py");
+            assert_eq!(wb.active, Some(0));
+            assert!(cx.element_bounds(w, "editor-group-0").is_none());
+            assert!(cx.element_bounds(w, "tab-0").is_some());
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn vertical_and_nested_editor_group_splits_focus_resize_and_close() {
+    let dir = temp_dir("split-grid");
+    let a = dir.join("a.py");
+    let b = dir.join("b.py");
+    let c = dir.join("c.py");
+    std::fs::write(&a, "def a():\n    return 1\n").unwrap();
+    std::fs::write(&b, "def b():\n    return 2\n").unwrap();
+    std::fs::write(&c, "def c():\n    return 3\n").unwrap();
+    let cfg = temp_config("split-grid");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&a), &cfg);
+        let w = h.id;
+
+        // Ctrl+K Ctrl+\ splits the active group downward -> vertical stack.
+        cx.simulate_key_with(w, "", "k", true, false);
+        cx.draw(w);
+        cx.simulate_key_with(w, "\\", "\\", true, false);
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "editor-split-resizer-v").is_some());
+        {
+            let wb = wb(&h, cx);
+            let split = wb.split.as_ref().expect("vertical split");
+            assert_eq!(split.group_count(), 2);
+            assert_eq!(split.active_group, 1);
+            match &split.layout {
+                EditorLayout::Split {
+                    orientation,
+                    children,
+                    weights,
+                    ..
+                } => {
+                    assert_eq!(*orientation, SplitOrientation::Vertical);
+                    assert_eq!(children.len(), 2);
+                    assert_eq!(*weights, vec![0.5, 0.5]);
+                }
+                _ => panic!("expected root split"),
+            }
+        }
+        let top = cx.element_bounds(w, "editor-group-0").unwrap();
+        let bottom = cx.element_bounds(w, "editor-group-1").unwrap();
+        assert!(bottom.origin.y > top.origin.y, "groups should stack vertically");
+
+        // Open b.py in the lower group, then split that group to the right,
+        // producing a mixed vertical/horizontal grid.
+        let row = cx.element_bounds(w, "tree-b.py").expect("b.py row");
+        cx.simulate_click(w, row.origin.x + 40.0, row.origin.y + 10.0);
+        cx.draw(w);
+        cx.simulate_key_with(w, "\\", "\\", true, false);
+        cx.draw(w);
+        let row = cx.element_bounds(w, "tree-c.py").expect("c.py row");
+        cx.simulate_click(w, row.origin.x + 40.0, row.origin.y + 10.0);
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "editor-split-resizer").is_some());
+        {
+            let wb = wb(&h, cx);
+            let split = wb.split.as_ref().expect("nested split");
+            assert_eq!(split.group_count(), 3);
+            assert_eq!(split.active_group, 2);
+            assert_eq!(split.groups[1].tabs, vec![0, 1]);
+            assert_eq!(split.groups[2].tabs, vec![1, 2]);
+            match &split.layout {
+                EditorLayout::Split {
+                    orientation,
+                    children,
+                    ..
+                } => {
+                    assert_eq!(*orientation, SplitOrientation::Vertical);
+                    assert!(matches!(children[0], EditorLayout::Leaf(0)));
+                    match &children[1] {
+                        EditorLayout::Split {
+                            orientation: inner,
+                            children: inner_children,
+                            ..
+                        } => {
+                            assert_eq!(*inner, SplitOrientation::Horizontal);
+                            assert!(matches!(inner_children[0], EditorLayout::Leaf(1)));
+                            assert!(matches!(inner_children[1], EditorLayout::Leaf(2)));
+                        }
+                        _ => panic!("expected nested horizontal split"),
+                    }
+                }
+                _ => panic!("expected root split"),
+            }
+        }
+        cx.draw(w);
+        let left = cx.element_bounds(w, "editor-group-1").unwrap();
+        let right = cx.element_bounds(w, "editor-group-2").unwrap();
+        assert!(right.origin.x > left.origin.x, "nested groups should sit side by side");
+        assert!((right.origin.y - left.origin.y).abs() < 2.0);
+
+        // Focusing the top group updates the active editor; clicking the lower
+        // right group's c.py tab restores focus there.
+        let top_tab = cx.element_bounds(w, "tab-0-0").expect("top group tab");
+        cx.simulate_click(w, top_tab.origin.x + 12.0, top_tab.origin.y + 12.0);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let split = wb.split.as_ref().unwrap();
+            assert_eq!(split.active_group, 0);
+            assert_eq!(wb.active, Some(0));
+        }
+        let right_tab = cx.element_bounds(w, "tab-2-2").expect("right group c.py tab");
+        cx.simulate_click(w, right_tab.origin.x + 12.0, right_tab.origin.y + 12.0);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).split.as_ref().unwrap().active_group, 2);
+        assert_eq!(wb(&h, cx).active, Some(2));
+
+        // Drag the vertical splitter down and the nested horizontal splitter
+        // right; each adjusts only its own split node's weights.
+        let vz = cx.element_bounds(w, "editor-split-resizer-v").unwrap();
+        let before_v = match &wb(&h, cx).split.as_ref().unwrap().layout {
+            EditorLayout::Split { weights, .. } => weights[0],
+            _ => 0.0,
+        };
+        cx.simulate_drag(
+            w,
+            (vz.origin.x + 30.0, vz.origin.y + 2.0),
+            (vz.origin.x + 30.0, vz.origin.y + 60.0),
+        );
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            match &wb.split.as_ref().unwrap().layout {
+                EditorLayout::Split { weights, .. } => {
+                    assert!(
+                        weights[0] > before_v + 0.02,
+                        "vertical drag should enlarge the top group: {before_v} -> {:?}",
+                        weights
+                    );
+                }
+                _ => panic!("root split missing"),
+            }
+        }
+        let hz = cx.element_bounds(w, "editor-split-resizer").unwrap();
+        let before_h = {
+            let wb = wb(&h, cx);
+            match &wb.split.as_ref().unwrap().layout {
+                EditorLayout::Split { children, .. } => match &children[1] {
+                    EditorLayout::Split { weights, .. } => weights[0],
+                    _ => 0.0,
+                },
+                _ => 0.0,
+            }
+        };
+        cx.simulate_drag(
+            w,
+            (hz.origin.x + 2.0, hz.origin.y + 30.0),
+            (hz.origin.x + 65.0, hz.origin.y + 30.0),
+        );
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            match &wb.split.as_ref().unwrap().layout {
+                EditorLayout::Split { children, .. } => match &children[1] {
+                    EditorLayout::Split { weights, .. } => {
+                        assert!(
+                            weights[0] > before_h + 0.01,
+                            "horizontal drag should enlarge the left nested group: {before_h} -> {:?}",
+                            weights
+                        );
+                    }
+                    _ => panic!("nested horizontal split missing"),
+                },
+                _ => panic!("root split missing"),
+            }
+        }
+
+        // Close the right group: the nested horizontal split collapses to one
+        // leaf while the root vertical split remains.
+        cx.simulate_key_with(w, "", "k", true, false);
+        cx.draw(w);
+        cx.simulate_key(w, "", "w");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs.len(), 2, "exclusive c.py is closed");
+            assert_eq!(wb.doc_display_name(0), "a.py");
+            assert_eq!(wb.doc_display_name(1), "b.py");
+            let split = wb.split.as_ref().expect("vertical split remains");
+            assert_eq!(split.group_count(), 2);
+            assert_eq!(split.active_group, 1);
+            assert_eq!(wb.active, Some(1));
+            match &split.layout {
+                EditorLayout::Split {
+                    orientation,
+                    children,
+                    ..
+                } => {
+                    assert_eq!(*orientation, SplitOrientation::Vertical);
+                    assert_eq!(children.len(), 2);
+                    assert!(children.iter().all(|c| matches!(c, EditorLayout::Leaf(_))));
+                }
+                _ => panic!("vertical root missing"),
+            }
+            assert!(cx.element_bounds(w, "editor-split-resizer-v").is_some());
+            assert!(cx.element_bounds(w, "editor-split-resizer").is_none());
+        }
+
+        // Closing the last lower group collapses the vertical split back to a
+        // single editor with a.py.
+        cx.simulate_key_with(w, "", "k", true, false);
+        cx.draw(w);
+        cx.simulate_key(w, "", "w");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.split.is_none());
+            assert_eq!(wb.docs.len(), 1);
+            assert_eq!(wb.doc_display_name(0), "a.py");
+            assert_eq!(wb.active, Some(0));
+            assert!(cx.element_bounds(w, "editor-split-resizer-v").is_none());
+            assert!(cx.element_bounds(w, "tab-0").is_some());
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
 
 #[test]
 fn split_editor_group_tab_ownership_shared_tab_close_and_collapse() {

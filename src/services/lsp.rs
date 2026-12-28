@@ -39,7 +39,9 @@ pub enum LspRequestTag {
     Hover { path: PathBuf, pos: Position },
     Definition { path: PathBuf, pos: Position },
     Formatting { path: PathBuf, save_after: bool },
+    RangeFormatting { path: PathBuf },
     DocumentSymbol { path: PathBuf },
+    SignatureHelp { path: PathBuf, pos: Position },
     Rename {
         path: PathBuf,
         pos: LspPosition,
@@ -177,6 +179,27 @@ pub struct CompletionItem {
 pub struct LspLocation {
     pub path: PathBuf,
     pub range: LspRange,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignatureParameter {
+    pub label: String,
+    pub documentation: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignatureInformation {
+    pub label: String,
+    pub documentation: String,
+    pub parameters: Vec<SignatureParameter>,
+    pub active_parameter: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignatureHelpData {
+    pub signatures: Vec<SignatureInformation>,
+    pub active_signature: usize,
+    pub active_parameter: usize,
 }
 
 /// Parsed `WorkspaceEdit`: edits grouped by target file, first-seen order.
@@ -525,6 +548,96 @@ pub fn parse_hover(result: &Value) -> Option<String> {
     }
 }
 
+fn utf16_slice(text: &str, start: u64, end: u64) -> String {
+    if end <= start {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut unit = 0u64;
+    for ch in text.chars() {
+        let next = unit + ch.len_utf16() as u64;
+        if unit >= start && next <= end {
+            out.push(ch);
+        }
+        unit = next;
+        if unit >= end {
+            break;
+        }
+    }
+    out
+}
+
+/// Parse `textDocument/signatureHelp` responses or normalized signature help
+/// returned by extension providers.
+pub fn parse_signature_help(result: &Value) -> Option<SignatureHelpData> {
+    let items = result.get("signatures")?.as_array()?;
+    let mut signatures = Vec::with_capacity(items.len());
+    for item in items {
+        let label = item
+            .get("label")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if label.is_empty() {
+            continue;
+        }
+        let documentation = item
+            .get("documentation")
+            .map(documentation_text)
+            .unwrap_or_default();
+        let mut parameters = Vec::new();
+        if let Some(list) = item.get("parameters").and_then(Value::as_array) {
+            for param in list {
+                let raw_label = param.get("label").unwrap_or(&Value::Null);
+                let label_text = match raw_label {
+                    Value::String(text) => text.clone(),
+                    Value::Array(pair) if pair.len() >= 2 => {
+                        let start = pair[0].as_u64().unwrap_or(0);
+                        let end = pair[1].as_u64().unwrap_or(0);
+                        utf16_slice(&label, start, end)
+                    }
+                    _ => raw_label.as_str().unwrap_or("").to_string(),
+                };
+                let documentation = param
+                    .get("documentation")
+                    .map(documentation_text)
+                    .unwrap_or_default();
+                parameters.push(SignatureParameter {
+                    label: label_text,
+                    documentation,
+                });
+            }
+        }
+        let active_parameter = item
+            .get("activeParameter")
+            .and_then(Value::as_u64)
+            .map(|v| v as usize);
+        signatures.push(SignatureInformation {
+            label,
+            documentation,
+            parameters,
+            active_parameter,
+        });
+    }
+    if signatures.is_empty() {
+        return None;
+    }
+    let active_signature = result
+        .get("activeSignature")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let active_signature = active_signature.min(signatures.len() - 1);
+    let active_parameter = result
+        .get("activeParameter")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    Some(SignatureHelpData {
+        signatures,
+        active_signature,
+        active_parameter,
+    })
+}
+
 pub fn parse_locations(result: &Value) -> Vec<LspLocation> {
     fn one(v: &Value) -> Option<LspLocation> {
         let uri = v
@@ -658,6 +771,56 @@ pub fn parse_text_edits(result: &Value) -> Vec<TextEdit> {
         .iter()
         .filter_map(|v| serde_json::from_value::<TextEdit>(v.clone()).ok())
         .collect()
+}
+
+/// Parse extension-provided folding ranges (`{start, end}` 0-based lines) into
+/// sorted, de-duplicated inclusive line ranges clipped to the document.
+pub fn parse_folding_ranges(result: &Value, line_count: usize) -> Vec<(usize, usize)> {
+    let Some(items) = result.as_array() else {
+        return Vec::new();
+    };
+    if line_count == 0 {
+        return Vec::new();
+    }
+    let last_line = line_count - 1;
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for item in items {
+        let start = item
+            .get("start")
+            .and_then(Value::as_i64)
+            .or_else(|| item.get("startLine").and_then(Value::as_i64));
+        let end = item
+            .get("end")
+            .and_then(Value::as_i64)
+            .or_else(|| item.get("endLine").and_then(Value::as_i64));
+        let (Some(start), Some(end)) = (start, end) else {
+            continue;
+        };
+        if start < 0 || end <= start {
+            continue;
+        }
+        let start = start as usize;
+        if start > last_line {
+            continue;
+        }
+        let end = (end as usize).min(last_line);
+        if end <= start {
+            continue;
+        }
+        ranges.push((start, end));
+    }
+    ranges.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        if let Some(last) = merged.last_mut() {
+            if last.0 == start {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    merged
 }
 
 // ==========================================================================
@@ -1159,6 +1322,65 @@ mod tests {
         assert_eq!(edits.len(), 1);
         assert_eq!(edits[0].new_text, "x");
         assert_eq!(edits[0].range.end.line, 1);
+    }
+
+    #[test]
+    fn parses_signature_help_and_parameter_offsets() {
+        let help = parse_signature_help(&json!({
+            "signatures": [
+                {
+                    "label": "fn f(a: i32, b: str) -> bool",
+                    "documentation": {"kind": "markdown", "value": "Does **f**."},
+                    "parameters": [
+                        {"label": [5, 11], "documentation": "first"},
+                        {"label": "b: str", "documentation": {"value": "second"}}
+                    ],
+                    "activeParameter": 1
+                },
+                {"label": "fn f() -> bool", "parameters": []}
+            ],
+            "activeSignature": 0,
+            "activeParameter": 1
+        }))
+        .unwrap();
+        assert_eq!(help.active_signature, 0);
+        assert_eq!(help.active_parameter, 1);
+        assert_eq!(help.signatures.len(), 2);
+        assert_eq!(help.signatures[0].label, "fn f(a: i32, b: str) -> bool");
+        assert_eq!(help.signatures[0].documentation, "Does **f**.");
+        assert_eq!(help.signatures[0].parameters[0].label, "a: i32");
+        assert_eq!(help.signatures[0].parameters[0].documentation, "first");
+        assert_eq!(help.signatures[0].parameters[1].label, "b: str");
+        assert_eq!(help.signatures[0].parameters[1].documentation, "second");
+        assert_eq!(help.signatures[0].active_parameter, Some(1));
+        let clamped = parse_signature_help(&json!({
+            "signatures": [{"label": "only"}],
+            "activeSignature": 99,
+            "activeParameter": 99
+        }))
+        .unwrap();
+        assert_eq!(clamped.active_signature, 0);
+        assert_eq!(clamped.active_parameter, 99);
+        assert!(parse_signature_help(&json!({"signatures": []})).is_none());
+    }
+
+    #[test]
+    fn parses_and_normalizes_folding_ranges() {
+        let ranges = parse_folding_ranges(
+            &json!([
+                {"start": 5, "end": 9},
+                {"start": 1, "end": 2, "kind": "region"},
+                {"start": 1, "end": 4},
+                {"start": 3, "end": 3},
+                {"start": 2, "end": 1},
+                {"start": 20, "end": 25},
+                {"start": 0, "end": 99}
+            ]),
+            8,
+        );
+        assert_eq!(ranges, vec![(0, 7), (1, 4), (5, 7)]);
+        assert!(parse_folding_ranges(&json!(null), 8).is_empty());
+        assert!(parse_folding_ranges(&json!([{"start": 0, "end": 2}]), 1).is_empty());
     }
 
     #[test]

@@ -30,6 +30,62 @@ pub struct SessionFile {
     pub scroll_y: f32,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct PersistedSourceBreakpoint {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub line: usize,
+    /// Zero-based column for inline breakpoints; absent for line breakpoints.
+    #[serde(default)]
+    pub column: Option<usize>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub condition: Option<String>,
+    #[serde(default)]
+    pub hit_condition: Option<String>,
+    #[serde(default)]
+    pub log_message: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PersistedFunctionBreakpoint {
+    pub name: String,
+    #[serde(default)]
+    pub condition: Option<String>,
+    #[serde(default)]
+    pub hit_condition: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PersistedDataBreakpoint {
+    pub data_id: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub access_type: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PersistedExceptionFilter {
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub default: bool,
+    #[serde(default)]
+    pub selected: bool,
+    #[serde(default)]
+    pub supports_condition: bool,
+    #[serde(default)]
+    pub condition_description: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct SessionState {
     #[serde(default = "default_version")]
@@ -46,6 +102,14 @@ pub struct SessionState {
     pub panel: Option<String>,
     #[serde(default)]
     pub panel_visible: bool,
+    #[serde(default)]
+    pub debug_source_breakpoints: Vec<PersistedSourceBreakpoint>,
+    #[serde(default)]
+    pub debug_function_breakpoints: Vec<PersistedFunctionBreakpoint>,
+    #[serde(default)]
+    pub debug_data_breakpoints: Vec<PersistedDataBreakpoint>,
+    #[serde(default)]
+    pub debug_exception_filters: Vec<PersistedExceptionFilter>,
 }
 
 fn default_version() -> u32 {
@@ -66,6 +130,10 @@ impl Default for SessionState {
             sidebar_visible: true,
             panel: None,
             panel_visible: false,
+            debug_source_breakpoints: Vec::new(),
+            debug_function_breakpoints: Vec::new(),
+            debug_data_breakpoints: Vec::new(),
+            debug_exception_filters: Vec::new(),
         }
     }
 }
@@ -129,6 +197,35 @@ mod tests {
             sidebar_visible: false,
             panel: Some("Terminal".into()),
             panel_visible: true,
+            debug_source_breakpoints: vec![PersistedSourceBreakpoint {
+                path: "src/main.rs".into(),
+                line: 2,
+                column: Some(4),
+                enabled: true,
+                condition: Some("x > 0".into()),
+                hit_condition: Some("2".into()),
+                log_message: Some("x={x}".into()),
+            }],
+            debug_function_breakpoints: vec![PersistedFunctionBreakpoint {
+                name: "compute".into(),
+                condition: Some("x > 1".into()),
+                hit_condition: None,
+                enabled: false,
+            }],
+            debug_data_breakpoints: vec![PersistedDataBreakpoint {
+                data_id: "data:x".into(),
+                description: "Change of x".into(),
+                access_type: Some("write".into()),
+                enabled: true,
+            }],
+            debug_exception_filters: vec![PersistedExceptionFilter {
+                id: "uncaught".into(),
+                label: "Uncaught Exceptions".into(),
+                default: true,
+                selected: false,
+                supports_condition: true,
+                condition_description: Some("cond".into()),
+            }],
         };
         let path = session_path(&dir, Some(&root));
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();

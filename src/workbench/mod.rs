@@ -33,7 +33,12 @@ use crate::model::document::{
 use crate::model::extension_state::ExtensionState;
 use crate::model::git::GitStatus;
 use crate::model::keymap::{Chord, KeyContext, Keymap};
-use crate::model::session::{SessionFile, SessionState, encode_session, load_session, session_path};
+use crate::model::debug::normalize_debug_path;
+use crate::model::session::{
+    PersistedDataBreakpoint, PersistedExceptionFilter, PersistedFunctionBreakpoint,
+    PersistedSourceBreakpoint, SessionFile, SessionState, encode_session, load_session,
+    session_path,
+};
 use crate::model::settings::{
     Settings, Theme, config_dir, user_keybindings_path, user_settings_path,
 };
@@ -41,15 +46,18 @@ use crate::model::syntax::Language;
 use crate::model::theme::{ColorTheme, IconTheme};
 use crate::model::workspace::{SearchHit, Workspace};
 use crate::services::DebouncedWriter;
-use crate::services::lsp::{CompletionItem, Diagnostic, LspClient};
+use crate::services::lsp::{CompletionItem, Diagnostic, LspClient, SignatureHelpData};
 use crate::services::marketplace::MarketplaceExtension;
 use crate::services::pty::TerminalSession;
 use crate::services::exthost::{
-    CommandContribution, ExtTreeItem, ExtensionHost, ExtensionInfo, ViewContainerContribution,
-    ViewContribution,
+    CommandContribution, ExtQuickPickItem, ExtTreeItem, ExtensionHost, ExtensionInfo,
+    ViewContainerContribution, ViewContribution,
+};
+pub use debug::{
+    DapScope, DapStackFrame, DapThread, DapVariable, DataBreakpoint, DebugState, DebugStatus,
+    ExceptionFilter, FunctionBreakpoint,
 };
 pub use chat::{ChatFollowup, ChatMessage, ChatPart, ChatParticipantEntry, ChatRole};
-pub use debug::{DapScope, DapStackFrame, DapThread, DapVariable, DebugState, DebugStatus};
 use crate::services::watcher::{FileWatcher, WatchCallback, WatchEvent};
 use std::sync::Arc;
 use serde_json::Value;
@@ -97,6 +105,19 @@ pub enum FocusArea {
     ScmInput,
     Settings,
     ExtensionsSearch,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchField {
+    Query,
+    Include,
+    Exclude,
+}
+
+impl Default for SearchField {
+    fn default() -> Self {
+        SearchField::Query
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -185,6 +206,20 @@ pub struct OpenDoc {
     /// Fold ranges `(start, end)` (inclusive hidden end) detected for this doc.
     pub fold_ranges: Vec<(usize, usize)>,
     fold_ranges_version: Option<u64>,
+    /// Folding ranges returned by an extension provider for a document version.
+    extension_folds: Option<(u64, Vec<(usize, usize)>)>,
+    ext_folds_requested_version: Option<u64>,
+    /// Semantic token overlays returned by an extension provider, cached by
+    /// document version. Offsets are byte offsets within each logical line.
+    pub semantic_tokens: Option<(u64, Vec<SemanticTokenSpan>)>,
+    semantic_tokens_requested_version: Option<u64>,
+    /// Inline inlay hints returned by an extension provider, cached by
+    /// document version. `col` is a character column within the logical line.
+    pub inlay_hints: Option<(u64, Vec<InlayHintSpan>)>,
+    inlay_hints_requested_version: Option<u64>,
+    /// Code lenses returned by an extension provider, cached by document version.
+    pub code_lenses: Option<(u64, Vec<CodeLensSpan>)>,
+    code_lenses_requested_version: Option<u64>,
     /// Starts of range-folded logical lines.
     pub folds: HashSet<usize>,
     /// Additional cursor positions for multi-cursor editing (the document's
@@ -246,6 +281,8 @@ pub enum PaletteMode {
     References,
     CodeActions,
     DebugConfigs,
+    DebugInputPick,
+    QuickPick,
 }
 
 #[derive(Clone, Debug)]
@@ -259,23 +296,270 @@ pub enum PalettePayload {
     ExtensionCommand(String),
     CodeAction(usize),
     DebugConfig(usize),
+    DebugInputOption(usize),
     Location {
         path: PathBuf,
         line: usize,
         utf16_col: u32,
     },
+    ExtQuickPick(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResizeDrag {
     Sidebar,
-    EditorSplit,
+    EditorSplit { node_id: usize, boundary: usize },
     Panel,
 }
 
-/// Secondary editor group state. `self.active` always points at the focused
-/// group's active document; these fields hold the other group's active tab,
-/// its tab list, and which group owns focus.
+/// One editor group in a split: its open tab indices and active tab.
+#[derive(Clone, Debug, Default)]
+pub struct EditorGroup {
+    pub active: Option<usize>,
+    pub tabs: Vec<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SplitOrientation {
+    /// Groups placed side by side (Split Editor Right).
+    Horizontal,
+    /// Groups stacked top to bottom (Split Editor Down).
+    Vertical,
+}
+
+/// Nested layout tree for editor groups. Leaves reference indices in
+/// [`EditorSplit::groups`]; split nodes store proportional child sizes.
+#[derive(Clone, Debug)]
+pub enum EditorLayout {
+    Leaf(usize),
+    Split {
+        id: usize,
+        orientation: SplitOrientation,
+        children: Vec<EditorLayout>,
+        weights: Vec<f32>,
+    },
+}
+
+impl EditorLayout {
+    fn split_leaf(
+        &mut self,
+        target: usize,
+        new_group: usize,
+        orientation: SplitOrientation,
+        new_id: usize,
+    ) -> bool {
+        match self {
+            EditorLayout::Leaf(group) if *group == target => {
+                *self = EditorLayout::Split {
+                    id: new_id,
+                    orientation,
+                    children: vec![
+                        EditorLayout::Leaf(target),
+                        EditorLayout::Leaf(new_group),
+                    ],
+                    weights: vec![0.5, 0.5],
+                };
+                true
+            }
+            EditorLayout::Leaf(_) => false,
+            EditorLayout::Split {
+                orientation: node_orientation,
+                children,
+                weights,
+                ..
+            } => {
+                // Splitting along the same axis as this node keeps a flat row/
+                // column instead of growing a needlessly deep tree.
+                if *node_orientation == orientation {
+                    if let Some(pos) = children
+                        .iter()
+                        .position(|child| matches!(child, EditorLayout::Leaf(g) if *g == target))
+                    {
+                        let old = weights.get(pos).copied().unwrap_or(1.0);
+                        if pos < weights.len() {
+                            weights[pos] = old * 0.5;
+                            weights.insert(pos + 1, old * 0.5);
+                        } else {
+                            weights.insert(pos, old);
+                        }
+                        children.insert(pos + 1, EditorLayout::Leaf(new_group));
+                        return true;
+                    }
+                }
+                children
+                    .iter_mut()
+                    .any(|child| child.split_leaf(target, new_group, orientation, new_id))
+            }
+        }
+    }
+
+    fn remove_leaf(self, target: usize) -> Option<Self> {
+        match self {
+            EditorLayout::Leaf(group) if group == target => None,
+            EditorLayout::Leaf(group) => Some(EditorLayout::Leaf(if group > target {
+                group - 1
+            } else {
+                group
+            })),
+            EditorLayout::Split {
+                id,
+                orientation,
+                children,
+                weights,
+            } => {
+                let mut next_children = Vec::new();
+                let mut next_weights = Vec::new();
+                for (index, child) in children.into_iter().enumerate() {
+                    let weight = weights
+                        .get(index)
+                        .copied()
+                        .unwrap_or(1.0 / (next_children.len().max(1) as f32));
+                    if let Some(updated) = child.remove_leaf(target) {
+                        next_children.push(updated);
+                        next_weights.push(weight);
+                    }
+                }
+                if next_children.len() == 1 {
+                    return next_children.pop();
+                }
+                if next_children.is_empty() {
+                    return None;
+                }
+                let sum: f32 = next_weights.iter().sum();
+                if sum > 0.0 {
+                    if (sum - 1.0).abs() > 1e-4 {
+                        for weight in &mut next_weights {
+                            *weight /= sum;
+                        }
+                    }
+                } else {
+                    let equal = 1.0 / next_children.len() as f32;
+                    next_weights.fill(equal);
+                }
+                Some(EditorLayout::Split {
+                    id,
+                    orientation,
+                    children: next_children,
+                    weights: next_weights,
+                })
+            }
+        }
+    }
+
+    fn orientation_of(&self, node_id: usize) -> Option<SplitOrientation> {
+        match self {
+            EditorLayout::Leaf(_) => None,
+            EditorLayout::Split {
+                id,
+                orientation,
+                children,
+                ..
+            } => {
+                if *id == node_id {
+                    Some(*orientation)
+                } else {
+                    children
+                        .iter()
+                        .find_map(|child| child.orientation_of(node_id))
+                }
+            }
+        }
+    }
+
+    fn adjust(&mut self, node_id: usize, boundary: usize, rel: f32) -> bool {
+        match self {
+            EditorLayout::Leaf(_) => false,
+            EditorLayout::Split {
+                id,
+                children,
+                weights,
+                ..
+            } => {
+                if *id == node_id {
+                    if boundary + 1 >= weights.len() {
+                        return false;
+                    }
+                    let before: f32 = weights[..boundary].iter().sum();
+                    let pair = weights[boundary] + weights[boundary + 1];
+                    let min = if (pair - 1.0).abs() < 0.001 {
+                        0.2
+                    } else {
+                        ((pair * 0.2).max(0.05)).min(pair * 0.5)
+                    };
+                    let left = (rel - before).clamp(min, (pair - min).max(min));
+                    weights[boundary] = left;
+                    weights[boundary + 1] = (pair - left).max(0.0);
+                    true
+                } else {
+                    children
+                        .iter_mut()
+                        .any(|child| child.adjust(node_id, boundary, rel))
+                }
+            }
+        }
+    }
+
+    fn equalize(&mut self, node_id: usize, boundary: usize) -> bool {
+        match self {
+            EditorLayout::Leaf(_) => false,
+            EditorLayout::Split {
+                id,
+                children,
+                weights,
+                ..
+            } => {
+                if *id == node_id {
+                    if boundary + 1 >= weights.len() {
+                        return false;
+                    }
+                    let half = (weights[boundary] + weights[boundary + 1]) * 0.5;
+                    weights[boundary] = half;
+                    weights[boundary + 1] = half;
+                    true
+                } else {
+                    children
+                        .iter_mut()
+                        .any(|child| child.equalize(node_id, boundary))
+                }
+            }
+        }
+    }
+
+    fn collect_widths(&self, width: f32, out: &mut [f32]) {
+        match self {
+            EditorLayout::Leaf(group) => {
+                if let Some(slot) = out.get_mut(*group) {
+                    *slot = width;
+                }
+            }
+            EditorLayout::Split {
+                orientation,
+                children,
+                weights,
+                ..
+            } => {
+                for (index, child) in children.iter().enumerate() {
+                    let weight = weights
+                        .get(index)
+                        .copied()
+                        .unwrap_or(1.0 / children.len().max(1) as f32);
+                    let child_width = if *orientation == SplitOrientation::Horizontal {
+                        width * weight
+                    } else {
+                        width
+                    };
+                    child.collect_widths(child_width, out);
+                }
+            }
+        }
+    }
+}
+
+/// Editor group state. `self.active` always points at the focused group's
+/// active document. `groups` holds the tab lists; `layout` is the nested
+/// horizontal/vertical split grid. The older `primary_*` / `secondary_*`
+/// fields mirror the first two groups for compatibility with existing
+/// callers and tests.
 #[derive(Clone, Debug)]
 pub struct EditorSplit {
     pub primary_active: Option<usize>,
@@ -284,15 +568,147 @@ pub struct EditorSplit {
     pub secondary_tabs: Vec<usize>,
     pub active_group: usize,
     pub ratio: f32,
+    pub groups: Vec<EditorGroup>,
+    /// Effective width fraction for each group (for flat horizontal splits
+    /// these match the splitter weights).
+    pub ratios: Vec<f32>,
+    pub layout: EditorLayout,
+    next_layout_id: usize,
 }
 
 impl EditorSplit {
+    pub fn single(tabs: Vec<usize>, active: Option<usize>) -> Self {
+        let mut split = EditorSplit {
+            primary_active: active,
+            secondary_active: None,
+            primary_tabs: tabs.clone(),
+            secondary_tabs: Vec::new(),
+            active_group: 0,
+            ratio: 1.0,
+            groups: vec![EditorGroup { active, tabs }],
+            ratios: vec![1.0],
+            layout: EditorLayout::Leaf(0),
+            next_layout_id: 1,
+        };
+        split.sync_legacy();
+        split
+    }
+
     pub fn tabs(&self, group: usize) -> &[usize] {
-        if group == 0 {
-            &self.primary_tabs
-        } else {
-            &self.secondary_tabs
+        self.groups
+            .get(group)
+            .map(|g| g.tabs.as_slice())
+            .unwrap_or(&[])
+    }
+
+    pub fn group_count(&self) -> usize {
+        self.groups.len()
+    }
+
+    pub fn active(&self, group: usize) -> Option<usize> {
+        self.groups.get(group).and_then(|g| g.active)
+    }
+
+    pub fn set_active(&mut self, group: usize, active: Option<usize>) {
+        if let Some(g) = self.groups.get_mut(group) {
+            g.active = active;
+            if let Some(idx) = active {
+                if !g.tabs.contains(&idx) {
+                    g.tabs.push(idx);
+                }
+            }
         }
+        self.sync_legacy();
+    }
+
+    pub fn sync_legacy(&mut self) {
+        if self.groups.is_empty() {
+            self.primary_active = None;
+            self.primary_tabs.clear();
+            self.secondary_active = None;
+            self.secondary_tabs.clear();
+            self.active_group = 0;
+            self.ratio = 1.0;
+            self.ratios.clear();
+            return;
+        }
+        if self.active_group >= self.groups.len() {
+            self.active_group = self.groups.len() - 1;
+        }
+        self.primary_active = self.groups[0].active;
+        self.primary_tabs = self.groups[0].tabs.clone();
+        self.secondary_active = self.groups.get(1).and_then(|g| g.active);
+        self.secondary_tabs = self
+            .groups
+            .get(1)
+            .map(|g| g.tabs.clone())
+            .unwrap_or_default();
+        let mut ratios = vec![0.0f32; self.groups.len()];
+        self.layout.collect_widths(1.0, &mut ratios);
+        self.ratios = ratios;
+        self.ratio = self.ratios.first().copied().unwrap_or(1.0);
+    }
+
+    /// Insert a new group beside `group` in `orientation`, giving the new
+    /// group the active document as its only tab and half of the target's
+    /// space along that axis.
+    pub fn split_group(
+        &mut self,
+        group: usize,
+        active: Option<usize>,
+        orientation: SplitOrientation,
+    ) {
+        if self.groups.is_empty() {
+            *self = Self::single(Vec::new(), active);
+            return;
+        }
+        let group = group.min(self.groups.len() - 1);
+        let new_group = self.groups.len();
+        let node_id = self.next_layout_id;
+        self.next_layout_id += 1;
+        self.groups.push(EditorGroup {
+            active,
+            tabs: active.into_iter().collect(),
+        });
+        self.layout
+            .split_leaf(group, new_group, orientation, node_id);
+        self.sync_legacy();
+    }
+
+    /// Insert a new group directly to the right of `group`.
+    pub fn split_group_after(&mut self, group: usize, active: Option<usize>) {
+        self.split_group(group, active, SplitOrientation::Horizontal);
+    }
+
+    /// Remove one group and collapse empty split nodes.
+    pub fn remove_group_at(&mut self, group: usize) -> Option<EditorGroup> {
+        if group >= self.groups.len() {
+            return None;
+        }
+        let removed = self.groups.remove(group);
+        let layout = std::mem::replace(&mut self.layout, EditorLayout::Leaf(0));
+        self.layout = layout.remove_leaf(group).unwrap_or_else(|| {
+            if self.groups.len() <= 1 {
+                EditorLayout::Leaf(0)
+            } else {
+                let id = self.next_layout_id;
+                self.next_layout_id += 1;
+                let weights = vec![1.0 / self.groups.len() as f32; self.groups.len()];
+                EditorLayout::Split {
+                    id,
+                    orientation: SplitOrientation::Horizontal,
+                    children: (0..self.groups.len()).map(EditorLayout::Leaf).collect(),
+                    weights,
+                }
+            }
+        });
+        if self.active_group == group {
+            self.active_group = group.min(self.groups.len().saturating_sub(1));
+        } else if self.active_group > group {
+            self.active_group -= 1;
+        }
+        self.sync_legacy();
+        Some(removed)
     }
 }
 
@@ -322,13 +738,91 @@ pub enum InputPurpose {
     InstallVsix,
     RenameSymbol,
     DebugWatch,
+    DebugEditWatch,
+    DebugSetVariable,
+    DebugLaunchInput,
+    DebugFunctionBreakpoint,
+    DebugFunctionCondition,
+    DebugDataBreakpoint,
+    ExtensionInput,
 }
 
 #[derive(Debug)]
 pub struct InputState {
     pub title: String,
     pub value: String,
+    pub placeholder: String,
     pub purpose: InputPurpose,
+    pub password: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExtToastNotification {
+    pub id: u64,
+    pub request_id: Option<i64>,
+    pub level: String,
+    pub text: String,
+    pub actions: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExtQuickPickRequest {
+    pub request_id: i64,
+    pub items: Vec<ExtQuickPickItem>,
+    pub title: String,
+    pub place_holder: String,
+    pub can_pick_many: bool,
+}
+
+/// In-flight request to an extension language provider.
+#[derive(Clone, Debug)]
+pub enum ExtLanguagePending {
+    Completion { path: PathBuf, pos: Position },
+    Hover { path: PathBuf, pos: Position },
+    Definition { path: PathBuf, pos: Position },
+    References { path: PathBuf, pos: Position },
+    DocumentSymbol { path: PathBuf },
+    Formatting { path: PathBuf, save_after: bool },
+    FormattingRange { path: PathBuf },
+    FoldingRanges { path: PathBuf, version: u64 },
+    SemanticTokens { path: PathBuf, version: u64 },
+    SignatureHelp { path: PathBuf, pos: Position },
+    InlayHints { path: PathBuf, version: u64 },
+    CodeLenses { path: PathBuf, version: u64 },
+}
+
+/// One decoded inline inlay hint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InlayHintSpan {
+    pub line: usize,
+    pub col: usize,
+    pub label: String,
+    /// 1 = type, 2 = parameter.
+    pub kind: Option<u32>,
+    pub padding_left: bool,
+    pub padding_right: bool,
+    pub tooltip: String,
+}
+
+/// One decodable code lens with its command target.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CodeLensSpan {
+    pub line: usize,
+    pub col: usize,
+    pub end_line: usize,
+    pub end_col: usize,
+    pub title: String,
+    pub command: String,
+    pub arguments: Vec<serde_json::Value>,
+}
+
+/// One decoded semantic token applied over syntax highlighting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SemanticTokenSpan {
+    pub line: usize,
+    pub start: usize,
+    pub end: usize,
+    pub kind: crate::model::syntax::TokenKind,
 }
 
 #[derive(Clone, Debug)]
@@ -472,6 +966,24 @@ pub struct TerminalView {
     pub selecting: bool,
     /// Right-click context menu position relative to the terminal element.
     pub menu_pos: Option<(f32, f32)>,
+}
+
+/// A concurrent extension terminal beyond the primary visible terminal.
+pub struct ExtTerminal {
+    pub id: String,
+    pub name: String,
+    pub view: TerminalView,
+}
+
+/// A concurrent task terminal beyond the primary visible terminal.
+pub struct TaskTerminal {
+    pub execution_id: String,
+    pub label: String,
+    pub is_background: bool,
+    pub is_custom: bool,
+    pub closed: bool,
+    pub problem_matcher: Option<crate::model::task::TaskProblemMatcherSet>,
+    pub view: TerminalView,
 }
 
 #[derive(Clone, Debug)]
@@ -622,6 +1134,13 @@ pub struct HoverState {
     pub path: PathBuf,
 }
 
+#[derive(Clone, Debug)]
+pub struct SignatureHelpState {
+    pub data: SignatureHelpData,
+    pub pos: Position,
+    pub path: PathBuf,
+}
+
 #[derive(Debug, Default)]
 pub struct FindState {
     pub open: bool,
@@ -684,10 +1203,19 @@ pub struct Workbench {
     pub search_running: bool,
     pub search_case_sensitive: bool,
     pub search_whole_word: bool,
+    pub search_regex: bool,
+    pub search_include: String,
+    pub search_exclude: String,
+    pub search_error: Option<String>,
+    pub search_field: SearchField,
     search_generation: u64,
     search_token: Arc<std::sync::atomic::AtomicU64>,
 
     pub status_message: Option<String>,
+    pub notifications: Vec<ExtToastNotification>,
+    notification_counter: u64,
+    pub ext_quick_pick: Option<ExtQuickPickRequest>,
+    pub ext_input_request: Option<i64>,
 
     pub settings: Settings,
     pub config_dir: PathBuf,
@@ -706,6 +1234,8 @@ pub struct Workbench {
     inline_auto_pending: bool,
     inline_activity: Option<InlineActivitySnapshot>,
     pub hover: Option<HoverState>,
+    pub signature_help: Option<SignatureHelpState>,
+    signature_help_pending: bool,
     pub lsp_output: Vec<String>,
     formatting_before_save: bool,
     pub symbols: Vec<crate::services::lsp::SymbolItem>,
@@ -719,6 +1249,16 @@ pub struct Workbench {
     pub panel_h_restore: f32,
     pub panel_tab: PanelTab,
     pub terminal: Option<TerminalView>,
+    pub ext_terminal_id: Option<String>,
+    pub ext_terminal_name: Option<String>,
+    pub ext_terminals: Vec<ExtTerminal>,
+    pub task_execution_id: Option<String>,
+    pub task_label: Option<String>,
+    pub task_is_background: bool,
+    pub task_is_custom: bool,
+    pub task_terminals: Vec<TaskTerminal>,
+    pub task_diagnostics: HashMap<PathBuf, Vec<Diagnostic>>,
+    pub task_problem_matcher: Option<crate::model::task::TaskProblemMatcherSet>,
     terminal_generation: u64,
 
     watcher: Option<FileWatcher>,
@@ -763,8 +1303,6 @@ pub struct Workbench {
     ext_active: Option<PathBuf>,
     ext_active_selection: Option<crate::services::exthost::ExtSelection>,
     ext_clipboard: Vec<ExtClipboardOp>,
-    ext_terminals: BTreeMap<i64, extensions::ExtTerminalState>,
-    ext_terminal_active: Option<i64>,
     pub chat_messages: Vec<ChatMessage>,
     pub chat_input: String,
     pub chat_participant: Option<String>,
@@ -773,6 +1311,8 @@ pub struct Workbench {
     ext_tree_request_counter: i64,
     pub(super) ext_lang_pending: HashMap<i64, crate::services::lsp::LspRequestTag>,
     ext_inline_pending: HashMap<i64, extensions::ExtInlinePending>,
+    pub ext_debug_config_request: Option<i64>,
+    pub ext_language_pending: HashMap<i64, ExtLanguagePending>,
 
     /// Built-in and extension-contributed themes.
     pub builtin_color_themes: Vec<ColorTheme>,
@@ -841,9 +1381,18 @@ impl Workbench {
             search_running: false,
             search_case_sensitive: false,
             search_whole_word: false,
+            search_regex: false,
+            search_include: String::new(),
+            search_exclude: String::new(),
+            search_error: None,
+            search_field: SearchField::Query,
             search_generation: 0,
             search_token: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             status_message: None,
+            notifications: Vec::new(),
+            notification_counter: 0,
+            ext_quick_pick: None,
+            ext_input_request: None,
             settings: Settings::default(),
             config_dir: config_dir.clone(),
             keymap,
@@ -860,6 +1409,8 @@ impl Workbench {
             inline_auto_pending: false,
             inline_activity: None,
             hover: None,
+            signature_help: None,
+            signature_help_pending: false,
             lsp_output: Vec::new(),
             formatting_before_save: false,
             symbols: Vec::new(),
@@ -872,6 +1423,16 @@ impl Workbench {
             panel_h_restore: PANEL_H,
             panel_tab: PanelTab::Output,
             terminal: None,
+            ext_terminal_id: None,
+            ext_terminal_name: None,
+            ext_terminals: Vec::new(),
+            task_execution_id: None,
+            task_label: None,
+            task_is_background: false,
+            task_is_custom: false,
+            task_terminals: Vec::new(),
+            task_diagnostics: HashMap::new(),
+            task_problem_matcher: None,
             terminal_generation: 0,
             watcher: None,
             watcher_root: None,
@@ -912,8 +1473,6 @@ impl Workbench {
             ext_active: None,
             ext_active_selection: None,
             ext_clipboard: Vec::new(),
-            ext_terminals: BTreeMap::new(),
-            ext_terminal_active: None,
             chat_messages: Vec::new(),
             chat_input: String::new(),
             chat_participant: None,
@@ -922,6 +1481,8 @@ impl Workbench {
             ext_tree_request_counter: 0,
             ext_lang_pending: HashMap::new(),
             ext_inline_pending: HashMap::new(),
+            ext_debug_config_request: None,
+            ext_language_pending: HashMap::new(),
             builtin_color_themes: crate::model::theme::builtin_color_themes(),
             extension_color_themes: Vec::new(),
             builtin_icon_themes: crate::model::theme::builtin_icon_themes(),
@@ -988,6 +1549,7 @@ impl Workbench {
             wb.status_message = Some(format!("Config: {}", warnings.join("; ")));
         }
         wb.refresh_launch_configs();
+        wb.restore_debug_breakpoints();
         wb
     }
 
@@ -1010,13 +1572,16 @@ impl Workbench {
             .iter()
             .position(|o| o.doc.path.as_deref() == Some(path.as_path()))
         {
-            if let Some(split) = self.split.as_ref() {
+            if let Some(other_group) = self.split.as_ref().and_then(|split| {
                 let active_group = split.active_group;
-                if !split.tabs(active_group).contains(&i)
-                    && split.tabs(1 - active_group).contains(&i)
-                {
-                    self.focus_editor_group(1 - active_group);
+                if split.tabs(active_group).contains(&i) {
+                    None
+                } else {
+                    (0..split.group_count())
+                        .find(|&g| g != active_group && split.tabs(g).contains(&i))
                 }
+            }) {
+                self.focus_editor_group(other_group);
             }
             self.active = Some(i);
             self.active_webview = None;
@@ -1044,6 +1609,14 @@ impl Workbench {
                     wrap_key: None,
                     fold_ranges: Vec::new(),
                     fold_ranges_version: None,
+                    extension_folds: None,
+                    ext_folds_requested_version: None,
+                    semantic_tokens: None,
+                    semantic_tokens_requested_version: None,
+                    inlay_hints: None,
+                    inlay_hints_requested_version: None,
+                    code_lenses: None,
+                    code_lenses_requested_version: None,
                     folds: HashSet::new(),
                     extra_cursors: Vec::new(),
                 });
@@ -1084,6 +1657,14 @@ impl Workbench {
             wrap_key: None,
             fold_ranges: Vec::new(),
             fold_ranges_version: None,
+            extension_folds: None,
+            ext_folds_requested_version: None,
+            semantic_tokens: None,
+            semantic_tokens_requested_version: None,
+            inlay_hints: None,
+            inlay_hints_requested_version: None,
+            code_lenses: None,
+            code_lenses_requested_version: None,
             folds: HashSet::new(),
             extra_cursors: Vec::new(),
         });
@@ -1131,57 +1712,87 @@ impl Workbench {
     pub(crate) fn note_split_active(&mut self) {
         let active = self.active;
         if let Some(split) = self.split.as_mut() {
-            if split.active_group == 0 {
-                split.primary_active = active;
-                if let Some(idx) = active {
-                    if !split.primary_tabs.contains(&idx) {
-                        split.primary_tabs.push(idx);
-                    }
-                }
-            } else {
-                split.secondary_active = active;
-                if let Some(idx) = active {
-                    if !split.secondary_tabs.contains(&idx) {
-                        split.secondary_tabs.push(idx);
-                    }
-                }
+            if split.groups.is_empty() {
+                return;
             }
+            let group = split.active_group.min(split.groups.len() - 1);
+            split.active_group = group;
+            split.set_active(group, active);
         }
     }
 
-    pub(crate) fn split_editor_group(&mut self) {
+    fn split_editor_group_with(&mut self, orientation: SplitOrientation) {
         let Some(idx) = self.active else {
             self.status_message = Some("Open a file before splitting the editor".into());
             return;
         };
         if self.split.is_none() {
-            self.split = Some(EditorSplit {
-                primary_active: Some(idx),
-                secondary_active: Some(idx),
-                primary_tabs: (0..self.docs.len()).collect(),
-                secondary_tabs: vec![idx],
-                active_group: 1,
-                ratio: 0.5,
-            });
-            self.focus = FocusArea::Editor;
-            self.status_message = Some("Split editor right".into());
-        } else {
-            self.status_message = Some("Two editor groups is the current limit".into());
+            self.split = Some(EditorSplit::single(
+                (0..self.docs.len()).collect(),
+                Some(idx),
+            ));
         }
+        let Some(split) = self.split.as_mut() else {
+            return;
+        };
+        let group = split.active_group.min(split.groups.len().saturating_sub(1));
+        split.split_group(group, Some(idx), orientation);
+        split.active_group = split.groups.len() - 1;
+        split.sync_legacy();
+        self.focus = FocusArea::Editor;
+        self.find.index = 0;
+        self.status_message = Some(match orientation {
+            SplitOrientation::Horizontal => "Split editor right".into(),
+            SplitOrientation::Vertical => "Split editor down".into(),
+        });
+        self.schedule_session_save();
+    }
+
+    pub(crate) fn split_editor_group(&mut self) {
+        self.split_editor_group_with(SplitOrientation::Horizontal);
+    }
+
+    pub(crate) fn split_editor_group_down(&mut self) {
+        self.split_editor_group_with(SplitOrientation::Vertical);
     }
 
     pub(crate) fn close_editor_group(&mut self) {
-        let Some(split) = self.split.take() else {
+        let Some(mut split) = self.split.clone() else {
             self.status_message = Some("Only one editor group is open".into());
             return;
         };
-        let (keep_tabs, keep_active) = if split.active_group == 0 {
-            (split.secondary_tabs, split.secondary_active)
+        if split.groups.len() <= 1 {
+            self.split = None;
+            self.status_message = Some("Only one editor group is open".into());
+            return;
+        }
+        let group = split.active_group.min(split.groups.len() - 1);
+        split.remove_group_at(group);
+        self.retain_groups_docs(&mut split);
+        if split.groups.len() == 1 {
+            let remaining = split.groups.remove(0);
+            self.split = None;
+            self.active = remaining
+                .active
+                .filter(|&i| i < self.docs.len())
+                .or_else(|| remaining.tabs.first().copied())
+                .filter(|&i| i < self.docs.len())
+                .or_else(|| (!self.docs.is_empty()).then_some(0));
+            if self.docs.is_empty() {
+                self.find.open = false;
+            }
         } else {
-            (split.primary_tabs, split.primary_active)
-        };
-        self.keep_only_docs_in_tabs(&keep_tabs, keep_active);
+            split.sync_legacy();
+            self.active = split
+                .groups
+                .get(split.active_group)
+                .and_then(|g| g.active.or_else(|| g.tabs.first().copied()));
+            self.split = Some(split);
+        }
         self.focus = FocusArea::Editor;
+        self.find.index = 0;
+        self.tab_menu_reset();
+        self.schedule_session_save();
         self.status_message = Some("Closed editor group".into());
     }
 
@@ -1189,33 +1800,84 @@ impl Workbench {
         let Some(split) = self.split.as_mut() else {
             return;
         };
-        if group > 1 || split.active_group == group {
+        if group >= split.groups.len() || split.active_group == group {
             self.focus = FocusArea::Editor;
             return;
         }
-        if split.active_group == 0 {
-            split.primary_active = self.active;
-        } else {
-            split.secondary_active = self.active;
-        }
+        let current = split.active_group.min(split.groups.len() - 1);
+        split.set_active(current, self.active);
         split.active_group = group;
-        let target = if group == 0 {
-            split
-                .primary_active
-                .or_else(|| split.primary_tabs.first().copied())
-        } else {
-            split
-                .secondary_active
-                .or_else(|| split.secondary_tabs.first().copied())
-        };
-        if group == 0 {
-            split.primary_active = target;
-        } else {
-            split.secondary_active = target;
-        }
+        let target = split.groups[group]
+            .active
+            .filter(|&i| i < self.docs.len())
+            .or_else(|| split.groups[group].tabs.first().copied());
+        split.set_active(group, target);
         self.active = target;
         self.focus = FocusArea::Editor;
         self.find.index = 0;
+    }
+
+    /// Remove documents that are no longer referenced by any group in
+    /// `split`, remapping the surviving group tabs and active indices.
+    fn retain_groups_docs(&mut self, split: &mut EditorSplit) {
+        let mut keep = vec![false; self.docs.len()];
+        for group in &split.groups {
+            for &tab in &group.tabs {
+                if tab < keep.len() {
+                    keep[tab] = true;
+                }
+            }
+        }
+        let mut removed = Vec::new();
+        for i in (0..self.docs.len()).rev() {
+            if keep[i] {
+                continue;
+            }
+            if let Some(open) = self.docs.get(i) {
+                if let Some(path) = open.doc.path.clone() {
+                    let lang = open.doc.language;
+                    self.lsp_did_close(&path, lang);
+                }
+            }
+            self.docs.remove(i);
+            removed.push(i);
+        }
+        if removed.is_empty() {
+            split.sync_legacy();
+            return;
+        }
+        removed.sort_unstable();
+        let remap = |old: usize| old - removed.partition_point(|&r| r < old);
+        for group in &mut split.groups {
+            group.tabs.retain(|&i| i < keep.len() && keep[i]);
+            for tab in &mut group.tabs {
+                *tab = remap(*tab);
+            }
+            group.active = group
+                .active
+                .filter(|&i| i < keep.len() && keep[i])
+                .map(remap)
+                .filter(|&i| i < self.docs.len())
+                .or_else(|| group.tabs.first().copied());
+        }
+        self.active = self
+            .active
+            .map(remap)
+            .filter(|&i| i < self.docs.len())
+            .or_else(|| {
+                split
+                    .groups
+                    .get(split.active_group)
+                    .and_then(|g| g.active.or_else(|| g.tabs.first().copied()))
+            })
+            .or_else(|| (!self.docs.is_empty()).then_some(0));
+        if self.docs.is_empty() {
+            self.find.open = false;
+        }
+        split.sync_legacy();
+        self.tab_menu_reset();
+        self.find.index = 0;
+        self.schedule_session_save();
     }
 
     fn keep_only_docs_in_tabs(&mut self, keep_tabs: &[usize], keep_active: Option<usize>) {
@@ -1333,70 +1995,72 @@ impl Workbench {
         let Some(mut split) = self.split.clone() else {
             return;
         };
-        let pos = {
-            let tabs = if group == 0 {
-                &mut split.primary_tabs
-            } else {
-                &mut split.secondary_tabs
-            };
-            let Some(pos) = tabs.iter().position(|&i| i == idx) else {
-                return;
-            };
-            tabs.remove(pos);
-            pos
+        let Some(target) = split.groups.get_mut(group) else {
+            return;
         };
-        let fallback = {
-            let tabs = split.tabs(group);
-            (!tabs.is_empty()).then(|| tabs[pos.min(tabs.len() - 1)])
+        let Some(pos) = target.tabs.iter().position(|&i| i == idx) else {
+            return;
         };
-        let group_active = if group == 0 {
-            split.primary_active
+        target.tabs.remove(pos);
+        let fallback = if target.tabs.is_empty() {
+            None
         } else {
-            split.secondary_active
+            Some(target.tabs[pos.min(target.tabs.len() - 1)])
         };
+        let group_active = target.active;
         let new_group_active = match group_active {
-            Some(a) if a != idx && split.tabs(group).contains(&a) => Some(a),
+            Some(a) if a != idx && target.tabs.contains(&a) => Some(a),
             _ => fallback,
         };
-        if group == 0 {
-            split.primary_active = new_group_active;
-        } else {
-            split.secondary_active = new_group_active;
-        }
-        let group_empty = split.tabs(group).is_empty();
-        let still_in_other = split.tabs(1 - group).contains(&idx);
+        target.active = new_group_active;
+        let group_empty = target.tabs.is_empty();
+        let still_in_other = split
+            .groups
+            .iter()
+            .enumerate()
+            .any(|(gi, g)| gi != group && g.tabs.contains(&idx));
 
         if group_empty {
-            // The emptied group collapses; keep only tabs of the surviving
-            // group (the closed document may still live there).
-            let other = 1 - group;
-            let keep_tabs = split.tabs(other).to_vec();
-            let keep_active = if other == 0 {
-                split.primary_active
-            } else {
-                split.secondary_active
-            };
-            self.split = None;
-            self.keep_only_docs_in_tabs(&keep_tabs, keep_active);
-            self.focus = FocusArea::Editor;
-            self.status_message = Some("Closed editor group".into());
-            return;
-        }
-
-        self.split = Some(split);
-        if self.split.as_ref().is_some_and(|s| s.active_group == group) {
-            self.active = new_group_active;
-        }
-        if still_in_other {
-            // Keep the buffer open in the other group.
-            if self.split.as_ref().is_some_and(|s| s.active_group == group) {
-                self.note_split_active();
+            split.remove_group_at(group);
+            if split.groups.is_empty() {
+                self.split = None;
+                self.keep_only_docs_in_tabs(&[], None);
+                self.focus = FocusArea::Editor;
+                return;
             }
+            if split.groups.len() == 1 {
+                let remaining = split.groups.remove(0);
+                self.split = None;
+                self.keep_only_docs_in_tabs(&remaining.tabs, remaining.active);
+                self.focus = FocusArea::Editor;
+                self.status_message = Some("Closed editor group".into());
+                return;
+            }
+            if still_in_other {
+                split.sync_legacy();
+                self.active = split
+                    .groups
+                    .get(split.active_group)
+                    .and_then(|g| g.active.or_else(|| g.tabs.first().copied()));
+                self.split = Some(split);
+                self.focus = FocusArea::Editor;
+                self.find.index = 0;
+                self.tab_menu_reset();
+                self.schedule_session_save();
+                return;
+            }
+        } else if still_in_other {
+            split.sync_legacy();
+            if split.active_group == group {
+                self.active = new_group_active;
+            }
+            self.split = Some(split);
             self.find.index = 0;
             self.tab_menu_reset();
             self.schedule_session_save();
             return;
         }
+
         // No group shows the document anymore: close the buffer and remap
         // every group's tab indices around the removed slot.
         if let Some(open) = self.docs.get(idx) {
@@ -1406,34 +2070,29 @@ impl Workbench {
             }
         }
         self.docs.remove(idx);
-        if let Some(split) = self.split.as_mut() {
-            for tabs in [&mut split.primary_tabs, &mut split.secondary_tabs] {
-                tabs.retain(|&i| i != idx);
-                for tab in tabs.iter_mut() {
-                    if *tab > idx {
-                        *tab -= 1;
-                    }
+        for g in &mut split.groups {
+            g.tabs.retain(|&i| i != idx);
+            for tab in &mut g.tabs {
+                if *tab > idx {
+                    *tab -= 1;
                 }
             }
-            for active in [&mut split.primary_active, &mut split.secondary_active] {
-                *active = match *active {
-                    Some(i) if i > idx => Some(i - 1),
-                    Some(i) if i == idx => None,
-                    other => other,
-                };
-            }
+            g.active = match g.active {
+                Some(i) if i > idx => Some(i - 1),
+                Some(i) if i == idx => g.tabs.first().copied(),
+                other => other.filter(|&i| i < self.docs.len()),
+            };
         }
         self.active = match self.active {
             Some(i) if i > idx => Some(i - 1),
-            Some(i) if i == idx => self.split.as_ref().and_then(|s| {
-                if s.active_group == 0 {
-                    s.primary_active
-                } else {
-                    s.secondary_active
-                }
-            }),
-            other => other,
+            Some(i) if i == idx => split
+                .groups
+                .get(split.active_group)
+                .and_then(|g| g.active.or_else(|| g.tabs.first().copied())),
+            other => other.filter(|&i| i < self.docs.len()),
         };
+        split.sync_legacy();
+        self.split = Some(split);
         self.find.index = 0;
         if self.docs.is_empty() {
             self.find.open = false;
@@ -1589,6 +2248,8 @@ impl Workbench {
                 self.editor_tab_menu = None;
                 self.completion = None;
                 self.hover = None;
+                self.signature_help = None;
+                self.signature_help_pending = false;
                 self.schedule_session_save();
             }
             "edit.undo" => {
@@ -1647,6 +2308,7 @@ impl Workbench {
             "view.next_editor" => self.cycle_editor(1),
             "view.prev_editor" => self.cycle_editor(-1),
             "view.split_editor" => self.split_editor_group(),
+            "view.split_editor_down" => self.split_editor_group_down(),
             "view.close_editor_group" => self.close_editor_group(),
             "view.toggle_sidebar" => {
                 self.sidebar_visible = !self.sidebar_visible;
@@ -1737,6 +2399,9 @@ impl Workbench {
             "run.stop" => self.debug_stop(cx),
             "run.restart" => self.debug_restart(cx),
             "debug.toggle_breakpoint" => self.debug_toggle_breakpoint_at_cursor(cx),
+            "debug.add_inline_breakpoint" => {
+                self.debug_add_inline_breakpoint_at_cursor(cx)
+            }
             "debug.continue" => self.debug_continue(cx),
             "debug.pause" => self.debug_pause(cx),
             "debug.step_over" => self.debug_step_over(cx),
@@ -1747,7 +2412,9 @@ impl Workbench {
             "editor.completion" => self.lsp_trigger_completion(cx),
             "editor.action.inlineSuggest.trigger" => self.trigger_inline_completion(cx),
             "editor.hover" => self.lsp_request_hover(cx),
+            "editor.signature_help" => self.lsp_request_signature_help(cx),
             "editor.format" => self.lsp_format_document(cx),
+            "editor.format_selection" => self.lsp_format_selection(cx),
             "editor.rename" => self.lsp_rename_symbol(cx),
             "editor.references" => self.lsp_find_references(cx),
             "editor.code_action" => self.lsp_code_actions(cx),
@@ -1822,10 +2489,25 @@ impl Workbench {
     // ---- input prompts ----------------------------------------------------
 
     fn open_input(&mut self, purpose: InputPurpose, title: &str, value: &str) {
+        self.cancel_ext_ui_prompts();
+        if purpose != InputPurpose::DebugSetVariable {
+            self.debug.set_variable_target = None;
+        }
+        if purpose != InputPurpose::DebugEditWatch {
+            self.debug.edit_watch_target = None;
+        }
+        if purpose != InputPurpose::DebugLaunchInput {
+            self.debug_cancel_pending_launch();
+        }
+        if purpose != InputPurpose::DebugFunctionCondition {
+            self.debug.function_condition_target = None;
+        }
         self.overlay = Overlay::Input(InputState {
             title: title.to_string(),
             value: value.to_string(),
+            placeholder: "Type a value and press Enter".to_string(),
             purpose,
+            password: false,
         });
         self.focus = FocusArea::Input;
     }
@@ -1834,6 +2516,12 @@ impl Workbench {
         let Overlay::Input(state) = std::mem::replace(&mut self.overlay, Overlay::None) else {
             return;
         };
+        if let Some(request_id) = self.ext_input_request.take() {
+            self.respond_ext_ui(request_id, Value::String(state.value));
+            self.focus = FocusArea::Editor;
+            cx.notify();
+            return;
+        }
         let value = state.value.trim().to_string();
         self.focus = FocusArea::Editor;
         match state.purpose {
@@ -1869,6 +2557,7 @@ impl Workbench {
                         self.reload_config();
                         self.debug_stop(cx);
                         self.refresh_launch_configs();
+                        self.restore_debug_breakpoints();
                         self.schedule_session_save();
                     }
                     Err(e) => {
@@ -1931,6 +2620,27 @@ impl Workbench {
             InputPurpose::DebugWatch => {
                 self.debug_add_watch(&value, cx);
             }
+            InputPurpose::DebugEditWatch => {
+                self.debug_submit_edit_watch(&value, cx);
+            }
+            InputPurpose::DebugSetVariable => {
+                let raw_value = state.value;
+                self.debug_submit_set_variable(&raw_value, cx);
+            }
+            InputPurpose::DebugLaunchInput => {
+                let raw_value = state.value;
+                self.debug_submit_launch_input(&raw_value, cx);
+            }
+            InputPurpose::DebugFunctionBreakpoint => {
+                self.debug_add_function_breakpoint(&value, cx);
+            }
+            InputPurpose::DebugFunctionCondition => {
+                let raw_value = state.value;
+                self.debug_submit_function_condition(&raw_value, cx);
+            }
+            InputPurpose::DebugDataBreakpoint => {
+                self.debug_add_data_breakpoint_by_name(&value, cx);
+            }
             InputPurpose::GoToLine => {
                 let mut parts = value.split([':', ',']);
                 let line: usize = parts.next().unwrap_or("").trim().parse().unwrap_or(1);
@@ -1947,6 +2657,7 @@ impl Workbench {
                 }
                 self.ensure_cursor_visible();
             }
+            InputPurpose::ExtensionInput => {}
         }
         let _ = window;
         cx.notify();
@@ -1977,6 +2688,59 @@ impl Workbench {
         let line_count = self.docs[idx].doc.line_count();
         let version = self.docs[idx].doc.version;
         let too_large = line_count > crate::model::viewmap::MAX_WRAP_LINES;
+        if self.exthost_ready
+            && self.docs[idx].semantic_tokens_requested_version != Some(version)
+        {
+            if let Some(path) = self.docs[idx].doc.path.clone() {
+                self.docs[idx].semantic_tokens_requested_version = Some(version);
+                if line_count <= crate::model::syntax::MAX_SYNTAX_LINES {
+                    let pending = ExtLanguagePending::SemanticTokens {
+                        path: path.clone(),
+                        version,
+                    };
+                    self.request_ext_language("semanticTokens", &path, None, pending);
+                }
+            }
+        }
+        if self.exthost_ready
+            && self.docs[idx].inlay_hints_requested_version != Some(version)
+        {
+            if let Some(path) = self.docs[idx].doc.path.clone() {
+                self.docs[idx].inlay_hints_requested_version = Some(version);
+                if line_count <= crate::model::syntax::MAX_SYNTAX_LINES {
+                    let pending = ExtLanguagePending::InlayHints {
+                        path: path.clone(),
+                        version,
+                    };
+                    self.request_ext_language("inlayHint", &path, None, pending);
+                }
+            }
+        }
+        if self.exthost_ready && self.docs[idx].code_lenses_requested_version != Some(version) {
+            if let Some(path) = self.docs[idx].doc.path.clone() {
+                self.docs[idx].code_lenses_requested_version = Some(version);
+                if line_count <= crate::model::syntax::MAX_SYNTAX_LINES {
+                    let pending = ExtLanguagePending::CodeLenses {
+                        path: path.clone(),
+                        version,
+                    };
+                    self.request_ext_language("codeLens", &path, None, pending);
+                }
+            }
+        }
+        if !too_large
+            && self.exthost_ready
+            && self.docs[idx].ext_folds_requested_version != Some(version)
+        {
+            if let Some(path) = self.docs[idx].doc.path.clone() {
+                self.docs[idx].ext_folds_requested_version = Some(version);
+                let pending = ExtLanguagePending::FoldingRanges {
+                    path: path.clone(),
+                    version,
+                };
+                self.request_ext_language("foldingRange", &path, None, pending);
+            }
+        }
         if self.docs[idx].fold_ranges_version != Some(version) {
             let lang = self.docs[idx].doc.language;
             let can_reuse = self.docs[idx].fold_ranges_version.is_some()
@@ -1985,8 +2749,15 @@ impl Workbench {
             if can_reuse {
                 self.docs[idx].fold_ranges_version = Some(version);
             } else {
+                let ext_ranges = self.docs[idx]
+                    .extension_folds
+                    .as_ref()
+                    .filter(|(cached_version, _)| *cached_version == version)
+                    .map(|(_, ranges)| ranges.clone());
                 let ranges = if too_large {
                     Vec::new()
+                } else if let Some(ranges) = ext_ranges {
+                    ranges
                 } else {
                     crate::model::viewmap::detect_folds(&self.docs[idx].doc)
                 };
@@ -2061,6 +2832,23 @@ impl Workbench {
         );
         self.docs[idx].wrap = Some(layout);
         self.docs[idx].wrap_key = Some(key);
+    }
+
+    /// Drop cached extension language-provider data so the next render
+    /// re-requests it (used when the extension host starts, restarts or exits).
+    pub(super) fn reset_extension_folds(&mut self) {
+        for open in &mut self.docs {
+            open.extension_folds = None;
+            open.ext_folds_requested_version = None;
+            open.semantic_tokens = None;
+            open.semantic_tokens_requested_version = None;
+            open.inlay_hints = None;
+            open.inlay_hints_requested_version = None;
+            open.code_lenses = None;
+            open.code_lenses_requested_version = None;
+            open.fold_ranges_version = None;
+            open.wrap_key = None;
+        }
     }
 
     /// Whether a foldable range starts on logical line `line`.
@@ -2631,6 +3419,63 @@ impl Workbench {
                 scroll_y: open.scroll_y,
             });
         }
+        let debug_source_breakpoints = self
+            .debug
+            .breakpoints
+            .all()
+            .into_iter()
+            .map(|bp| {
+                let path = root
+                    .and_then(|root| bp.path.strip_prefix(root).ok())
+                    .unwrap_or(&bp.path)
+                    .to_string_lossy()
+                    .into_owned();
+                PersistedSourceBreakpoint {
+                    path,
+                    line: bp.line,
+                    column: bp.column,
+                    enabled: bp.enabled,
+                    condition: bp.condition,
+                    hit_condition: bp.hit_condition,
+                    log_message: bp.log_message,
+                }
+            })
+            .collect();
+        let debug_function_breakpoints = self
+            .debug
+            .function_breakpoints
+            .iter()
+            .map(|bp| PersistedFunctionBreakpoint {
+                name: bp.name.clone(),
+                condition: bp.condition.clone(),
+                hit_condition: bp.hit_condition.clone(),
+                enabled: bp.enabled,
+            })
+            .collect();
+        let debug_data_breakpoints = self
+            .debug
+            .data_breakpoints
+            .iter()
+            .map(|bp| PersistedDataBreakpoint {
+                data_id: bp.data_id.clone(),
+                description: bp.description.clone(),
+                access_type: bp.access_type.clone(),
+                enabled: bp.enabled,
+            })
+            .collect();
+        let debug_exception_filters = self
+            .debug
+            .exception_filters
+            .iter()
+            .map(|filter| PersistedExceptionFilter {
+                id: filter.id.clone(),
+                label: filter.label.clone(),
+                default: filter.default,
+                selected: filter.selected,
+                supports_condition: filter.supports_condition,
+                condition_description: filter.condition_description.clone(),
+            })
+            .collect();
         SessionState {
             version: 1,
             files,
@@ -2639,7 +3484,103 @@ impl Workbench {
             sidebar_visible: self.sidebar_visible,
             panel: Some(self.panel_tab.name().to_string()),
             panel_visible: self.panel_visible,
+            debug_source_breakpoints,
+            debug_function_breakpoints,
+            debug_data_breakpoints,
+            debug_exception_filters,
         }
+    }
+
+    /// Reload persisted debug breakpoints and exception-filter selections into
+    /// the current workbench (used after folder changes and in tests).
+    pub fn reload_debug_breakpoints(&mut self) {
+        self.restore_debug_breakpoints();
+    }
+
+    /// Restore source/function/data breakpoints and exception-filter selections
+    /// persisted in the workspace session file. Session-specific verification,
+    /// adapter ids and hit counts are intentionally reset.
+    pub(crate) fn restore_debug_breakpoints(&mut self) {
+        self.debug.breakpoints.clear();
+        self.debug.function_breakpoints.clear();
+        self.debug.data_breakpoints.clear();
+        self.debug.exception_filters.clear();
+        let root = self.workspace.root.clone();
+        let Some(state) = load_session(&self.config_dir, root.as_deref()) else {
+            return;
+        };
+        let root_dir = root.clone().unwrap_or_default();
+        for bp in state.debug_source_breakpoints {
+            if bp.path.trim().is_empty() {
+                continue;
+            }
+            let raw = PathBuf::from(&bp.path);
+            let path = if raw.is_absolute() {
+                raw
+            } else {
+                root_dir.join(raw)
+            };
+            let path = normalize_debug_path(&path);
+            let line = bp.line;
+            let column = bp.column;
+            if self
+                .debug
+                .breakpoints
+                .state_for_at(&path, line, column)
+                .is_none()
+            {
+                self.debug.breakpoints.add_at(&path, line, column);
+            }
+            self.debug
+                .breakpoints
+                .set_enabled_at(&path, line, column, bp.enabled);
+            self.debug.breakpoints.set_metadata_at(
+                &path,
+                line,
+                column,
+                bp.condition,
+                bp.hit_condition,
+                bp.log_message,
+            );
+        }
+        self.debug.function_breakpoints = state
+            .debug_function_breakpoints
+            .into_iter()
+            .map(|bp| FunctionBreakpoint {
+                name: bp.name,
+                condition: bp.condition,
+                hit_condition: bp.hit_condition,
+                enabled: bp.enabled,
+                verified: false,
+                dap_id: None,
+                message: None,
+            })
+            .collect();
+        self.debug.data_breakpoints = state
+            .debug_data_breakpoints
+            .into_iter()
+            .map(|bp| DataBreakpoint {
+                data_id: bp.data_id,
+                description: bp.description,
+                access_type: bp.access_type,
+                enabled: bp.enabled,
+                verified: false,
+                dap_id: None,
+                message: None,
+            })
+            .collect();
+        self.debug.exception_filters = state
+            .debug_exception_filters
+            .into_iter()
+            .map(|filter| ExceptionFilter {
+                id: filter.id,
+                label: filter.label,
+                default: filter.default,
+                selected: filter.selected,
+                supports_condition: filter.supports_condition,
+                condition_description: filter.condition_description,
+            })
+            .collect();
     }
 
     fn restore_session(&mut self) {
@@ -2673,6 +3614,14 @@ impl Workbench {
                             wrap_key: None,
                             fold_ranges: Vec::new(),
                             fold_ranges_version: None,
+                            extension_folds: None,
+                            ext_folds_requested_version: None,
+                            semantic_tokens: None,
+                            semantic_tokens_requested_version: None,
+                            inlay_hints: None,
+                            inlay_hints_requested_version: None,
+                            code_lenses: None,
+                            code_lenses_requested_version: None,
                             folds: HashSet::new(),
                             extra_cursors: Vec::new(),
                         })
@@ -2706,6 +3655,14 @@ impl Workbench {
                     wrap_key: None,
                     fold_ranges: Vec::new(),
                     fold_ranges_version: None,
+                    extension_folds: None,
+                    ext_folds_requested_version: None,
+                    semantic_tokens: None,
+                    semantic_tokens_requested_version: None,
+                    inlay_hints: None,
+                    inlay_hints_requested_version: None,
+                    code_lenses: None,
+                    code_lenses_requested_version: None,
                     folds: HashSet::new(),
                     extra_cursors: Vec::new(),
                 })
@@ -3026,19 +3983,49 @@ pub(crate) fn expand_home(value: &str) -> PathBuf {
 }
 
 impl Workbench {
-    fn update_resize(&mut self, x: f32, y: f32) {
+    fn resize_editor_split(
+        &mut self,
+        node_id: usize,
+        boundary: usize,
+        x: f32,
+        y: f32,
+        window: &mut Window,
+    ) {
+        let Some(split) = self.split.as_mut() else {
+            return;
+        };
+        let orientation = split
+            .layout
+            .orientation_of(node_id)
+            .unwrap_or(SplitOrientation::Horizontal);
+        let bounds_id = format!("editor-split-{node_id}");
+        let bounds = window.bounds_of(&bounds_id);
+        let rel = if let Some(bounds) = bounds {
+            if orientation == SplitOrientation::Horizontal {
+                ((x - bounds.origin.x) / bounds.size.width.max(1.0)).clamp(0.0, 1.0)
+            } else {
+                ((y - bounds.origin.y) / bounds.size.height.max(1.0)).clamp(0.0, 1.0)
+            }
+        } else if orientation == SplitOrientation::Horizontal {
+            ((x - self.geom.vp_x) / self.geom.vp_w.max(1.0)).clamp(0.0, 1.0)
+        } else {
+            ((y - self.geom.vp_y) / self.geom.vp_h.max(1.0)).clamp(0.0, 1.0)
+        };
+        if split.layout.adjust(node_id, boundary, rel) {
+            split.sync_legacy();
+            self.schedule_session_save();
+        }
+    }
+
+    fn update_resize(&mut self, x: f32, y: f32, window: &mut Window) {
         match self.resize_drag {
             Some(ResizeDrag::Sidebar) => {
                 let max = (self.geom.win_w * 0.55).max(260.0);
                 self.sidebar_w = (x - ACTIVITY_W).clamp(160.0, max);
                 self.schedule_session_save();
             }
-            Some(ResizeDrag::EditorSplit) => {
-                if let Some(split) = self.split.as_mut() {
-                    let rel = (x - self.geom.vp_x) / self.geom.vp_w.max(1.0);
-                    split.ratio = rel.clamp(0.2, 0.8);
-                    self.schedule_session_save();
-                }
+            Some(ResizeDrag::EditorSplit { node_id, boundary }) => {
+                self.resize_editor_split(node_id, boundary, x, y, window)
             }
             Some(ResizeDrag::Panel) => {
                 let max = (self.geom.win_h - TITLE_H - TAB_H - STATUS_H - 120.0).max(120.0);
@@ -3094,6 +4081,7 @@ impl Render for Workbench {
         self.sync_exthost_documents();
         self.sync_inline_completion_activity();
         self.flush_inline_completion_request();
+        self.flush_pending_signature_help(cx);
         self.autosave_after_render(cx);
         let sidebar_w = if self.sidebar_visible { self.sidebar_w } else { 0.0 };
         let resizer_w = if self.sidebar_visible { 4.0 } else { 0.0 };
@@ -3186,9 +4174,9 @@ impl Render for Workbench {
             .class(app_class)
             .style(theme_decls)
             .child(style().child(CSS))
-            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
+            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, window, cx| {
                 if this.resize_drag.is_some() {
-                    this.update_resize(e.position.x.0, e.position.y.0);
+                    this.update_resize(e.position.x.0, e.position.y.0, window);
                     cx.notify();
                 }
             }))
@@ -3225,6 +4213,9 @@ impl Render for Workbench {
         if let Some(layer) = self.render_overlay(cx) {
             root = root.child(layer);
         }
+        if let Some(notes) = self.render_notifications(cx) {
+            root = root.child(notes);
+        }
         self.clear_doc_changes();
         root
     }
@@ -3232,6 +4223,9 @@ impl Render for Workbench {
 
 impl Drop for Workbench {
     fn drop(&mut self) {
+        if self.session_dirty {
+            self.save_session_now();
+        }
         self.debug.shutdown();
         if let Some(host) = &self.exthost {
             host.shutdown();

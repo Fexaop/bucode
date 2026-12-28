@@ -21,37 +21,105 @@ pub struct Breakpoint {
     pub path: PathBuf,
     /// Zero-based line number.
     pub line: usize,
+    /// Zero-based character column for an inline breakpoint; `None` for a
+    /// line breakpoint.
+    pub column: Option<usize>,
     pub enabled: bool,
     pub verified: bool,
+    /// Expression evaluated at the stop; the breakpoint is ignored when falsy.
+    pub condition: Option<String>,
+    /// Hit count specification (`3`, `>= 3`, `% 2`, ...).
+    pub hit_condition: Option<String>,
+    /// Logpoint template with `{expression}` placeholders; matching stops log
+    /// the expanded message and continue without pausing.
+    pub log_message: Option<String>,
+    /// Adapter-assigned DAP breakpoint id from the `setBreakpoints` response.
+    pub dap_id: Option<i64>,
+    /// Number of times this breakpoint location has been hit in the session.
+    pub hits: u64,
+}
+
+impl Breakpoint {
+    pub fn is_inline(&self) -> bool {
+        self.column.is_some()
+    }
+
+    /// Human-readable location such as `line 4` or `line 4:6`.
+    pub fn location_label(&self) -> String {
+        match self.column {
+            Some(column) => format!("line {}:{}", self.line + 1, column + 1),
+            None => format!("line {}", self.line + 1),
+        }
+    }
+}
+
+fn breakpoint_index(list: &[Breakpoint], line: usize, column: Option<usize>) -> Option<usize> {
+    list.iter()
+        .position(|breakpoint| breakpoint.line == line && breakpoint.column == column)
 }
 
 /// All user breakpoints, grouped by canonicalized file path and sorted by
-/// line. Survives debug sessions and workspace reloads.
+/// `(line, column)` (line breakpoints sort before inline breakpoints). Survives
+/// debug sessions and workspace reloads.
 #[derive(Clone, Debug, Default)]
 pub struct BreakpointStore {
     by_path: BTreeMap<PathBuf, Vec<Breakpoint>>,
 }
 
 impl BreakpointStore {
-    /// Add a breakpoint at `line`, or remove it when already present. Returns
-    /// true when a breakpoint was added.
-    pub fn toggle(&mut self, path: &Path, line: usize) -> bool {
+    /// Add a breakpoint at `(line, column)` unless one already exists there.
+    /// Returns true when a new breakpoint was added.
+    pub fn add_at(&mut self, path: &Path, line: usize, column: Option<usize>) -> bool {
+        let path = normalize_debug_path(path);
+        let list = self.by_path.entry(path.clone()).or_default();
+        if breakpoint_index(list, line, column).is_some() {
+            return false;
+        }
+        list.push(Breakpoint {
+            path,
+            line,
+            column,
+            enabled: true,
+            verified: false,
+            condition: None,
+            hit_condition: None,
+            log_message: None,
+            dap_id: None,
+            hits: 0,
+        });
+        list.sort_by_key(|breakpoint| (breakpoint.line, breakpoint.column));
+        true
+    }
+
+    pub fn add(&mut self, path: &Path, line: usize) -> bool {
+        self.add_at(path, line, None)
+    }
+
+    /// Add a breakpoint at `(line, column)`, or remove it when already
+    /// present. Returns true when a breakpoint was added.
+    pub fn toggle_at(&mut self, path: &Path, line: usize, column: Option<usize>) -> bool {
         let path = normalize_debug_path(path);
         let mut added = true;
         let now_empty;
         {
             let list = self.by_path.entry(path.clone()).or_default();
-            if let Some(i) = list.iter().position(|b| b.line == line) {
+            if let Some(i) = breakpoint_index(list, line, column) {
                 list.remove(i);
                 added = false;
             } else {
                 list.push(Breakpoint {
                     path: path.clone(),
                     line,
+                    column,
                     enabled: true,
                     verified: false,
+                    condition: None,
+                    hit_condition: None,
+                    log_message: None,
+                    dap_id: None,
+                    hits: 0,
                 });
-                list.sort_by_key(|b| b.line);
+                list.sort_by_key(|breakpoint| (breakpoint.line, breakpoint.column));
             }
             now_empty = list.is_empty();
         }
@@ -61,14 +129,31 @@ impl BreakpointStore {
         added
     }
 
-    pub fn set_enabled(&mut self, path: &Path, line: usize, enabled: bool) -> bool {
+    /// Add or remove a line breakpoint (`column == None`).
+    pub fn toggle(&mut self, path: &Path, line: usize) -> bool {
+        self.toggle_at(path, line, None)
+    }
+
+    /// Add or remove an inline breakpoint at a zero-based column.
+    pub fn toggle_inline(&mut self, path: &Path, line: usize, column: usize) -> bool {
+        self.toggle_at(path, line, Some(column))
+    }
+
+    pub fn set_enabled_at(
+        &mut self,
+        path: &Path,
+        line: usize,
+        column: Option<usize>,
+        enabled: bool,
+    ) -> bool {
         let path = normalize_debug_path(path);
         let Some(list) = self.by_path.get_mut(&path) else {
             return false;
         };
-        let Some(bp) = list.iter_mut().find(|b| b.line == line) else {
+        let Some(index) = breakpoint_index(list, line, column) else {
             return false;
         };
+        let bp = &mut list[index];
         if bp.enabled != enabled {
             bp.enabled = enabled;
             bp.verified = false;
@@ -76,12 +161,16 @@ impl BreakpointStore {
         true
     }
 
-    pub fn remove(&mut self, path: &Path, line: usize) -> bool {
+    pub fn set_enabled(&mut self, path: &Path, line: usize, enabled: bool) -> bool {
+        self.set_enabled_at(path, line, None, enabled)
+    }
+
+    pub fn remove_at(&mut self, path: &Path, line: usize, column: Option<usize>) -> bool {
         let path = normalize_debug_path(path);
         let mut removed = false;
         let mut now_empty = false;
         if let Some(list) = self.by_path.get_mut(&path) {
-            if let Some(i) = list.iter().position(|b| b.line == line) {
+            if let Some(i) = breakpoint_index(list, line, column) {
                 list.remove(i);
                 removed = true;
             }
@@ -93,21 +182,167 @@ impl BreakpointStore {
         removed
     }
 
+    pub fn remove(&mut self, path: &Path, line: usize) -> bool {
+        self.remove_at(path, line, None)
+    }
+
     pub fn clear(&mut self) {
         self.by_path.clear();
     }
 
-    /// Mark breakpoints from a `setBreakpoints` response. `lines` are
-    /// zero-based lines in response order; `None` keeps the previous verified
-    /// flag for that entry.
-    pub fn apply_verified(&mut self, path: &Path, updates: &[(usize, bool)]) {
+    /// Mark breakpoints from a `setBreakpoints` response by request position.
+    pub fn apply_verified_entries(
+        &mut self,
+        path: &Path,
+        updates: &[(usize, Option<usize>, bool)],
+    ) {
         let path = normalize_debug_path(path);
         let Some(list) = self.by_path.get_mut(&path) else {
             return;
         };
-        for &(line, verified) in updates {
-            if let Some(bp) = list.iter_mut().find(|b| b.line == line) {
-                bp.verified = verified;
+        for &(line, column, verified) in updates {
+            if let Some(index) = breakpoint_index(list, line, column).or_else(|| {
+                if column.is_none() {
+                    list.iter().position(|bp| bp.line == line)
+                } else {
+                    None
+                }
+            }) {
+                list[index].verified = verified;
+            }
+        }
+    }
+
+    /// Mark line breakpoints from a `setBreakpoints` response. `lines` are
+    /// zero-based lines in response order.
+    pub fn apply_verified(&mut self, path: &Path, updates: &[(usize, bool)]) {
+        let mapped: Vec<(usize, Option<usize>, bool)> = updates
+            .iter()
+            .map(|&(line, verified)| (line, None, verified))
+            .collect();
+        self.apply_verified_entries(path, &mapped);
+    }
+
+    /// Update condition / hit-condition / logpoint metadata for a breakpoint.
+    pub fn set_metadata_at(
+        &mut self,
+        path: &Path,
+        line: usize,
+        column: Option<usize>,
+        condition: Option<String>,
+        hit_condition: Option<String>,
+        log_message: Option<String>,
+    ) -> bool {
+        let path = normalize_debug_path(path);
+        let Some(list) = self.by_path.get_mut(&path) else {
+            return false;
+        };
+        let Some(index) = breakpoint_index(list, line, column) else {
+            return false;
+        };
+        let clean = |value: Option<String>| -> Option<String> {
+            value
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+        let bp = &mut list[index];
+        bp.condition = clean(condition);
+        bp.hit_condition = clean(hit_condition);
+        bp.log_message = clean(log_message);
+        true
+    }
+
+    pub fn set_metadata(
+        &mut self,
+        path: &Path,
+        line: usize,
+        condition: Option<String>,
+        hit_condition: Option<String>,
+        log_message: Option<String>,
+    ) -> bool {
+        self.set_metadata_at(path, line, None, condition, hit_condition, log_message)
+    }
+
+    pub fn set_dap_id_at(
+        &mut self,
+        path: &Path,
+        line: usize,
+        column: Option<usize>,
+        id: i64,
+    ) -> bool {
+        let path = normalize_debug_path(path);
+        let Some(list) = self.by_path.get_mut(&path) else {
+            return false;
+        };
+        let Some(index) = breakpoint_index(list, line, column) else {
+            return false;
+        };
+        list[index].dap_id = Some(id);
+        true
+    }
+
+    pub fn set_dap_id(&mut self, path: &Path, line: usize, id: i64) -> bool {
+        self.set_dap_id_at(path, line, None, id)
+    }
+
+    pub fn by_dap_id(&self, id: i64) -> Option<Breakpoint> {
+        self.by_path
+            .values()
+            .flat_map(|list| list.iter())
+            .find(|bp| bp.dap_id == Some(id))
+            .cloned()
+    }
+
+    /// Return the breakpoint at an exact position, falling back to the line
+    /// breakpoint (and then any breakpoint on that line).
+    pub fn at_position(
+        &self,
+        path: &Path,
+        line: usize,
+        column: Option<usize>,
+    ) -> Option<Breakpoint> {
+        let path = normalize_debug_path(path);
+        let list = self.by_path.get(&path)?;
+        list.iter()
+            .find(|bp| bp.line == line && bp.column == column)
+            .or_else(|| {
+                list.iter()
+                    .find(|bp| bp.line == line && bp.column.is_none())
+            })
+            .or_else(|| list.iter().find(|bp| bp.line == line))
+            .cloned()
+    }
+
+    pub fn at_line(&self, path: &Path, line: usize) -> Option<Breakpoint> {
+        self.at_position(path, line, None)
+    }
+
+    pub fn record_hit_at(
+        &mut self,
+        path: &Path,
+        line: usize,
+        column: Option<usize>,
+    ) -> u64 {
+        let path = normalize_debug_path(path);
+        let Some(list) = self.by_path.get_mut(&path) else {
+            return 0;
+        };
+        let Some(index) = breakpoint_index(list, line, column) else {
+            return 0;
+        };
+        let bp = &mut list[index];
+        bp.hits = bp.hits.saturating_add(1);
+        bp.hits
+    }
+
+    pub fn record_hit(&mut self, path: &Path, line: usize) -> u64 {
+        self.record_hit_at(path, line, None)
+    }
+
+    pub fn reset_hits(&mut self) {
+        for list in self.by_path.values_mut() {
+            for bp in list {
+                bp.hits = 0;
             }
         }
     }
@@ -120,13 +355,21 @@ impl BreakpointStore {
         self.by_path.values().map(Vec::len).sum()
     }
 
-    /// `Some(enabled)` when a breakpoint exists on `line`.
-    pub fn state_for(&self, path: &Path, line: usize) -> Option<bool> {
+    /// `Some(enabled)` when a line breakpoint exists on `line`.
+    pub fn state_for_at(
+        &self,
+        path: &Path,
+        line: usize,
+        column: Option<usize>,
+    ) -> Option<bool> {
         let path = normalize_debug_path(path);
-        self.by_path
-            .get(&path)
-            .and_then(|list| list.iter().find(|b| b.line == line))
-            .map(|b| b.enabled)
+        let list = self.by_path.get(&path)?;
+        let index = breakpoint_index(list, line, column)?;
+        Some(list[index].enabled)
+    }
+
+    pub fn state_for(&self, path: &Path, line: usize) -> Option<bool> {
+        self.state_for_at(path, line, None)
     }
 
     pub fn for_path(&self, path: &Path) -> Vec<Breakpoint> {
@@ -137,6 +380,20 @@ impl BreakpointStore {
                 self.by_path.get(&normalized)
             })
             .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Enabled breakpoints in request/display order.
+    pub fn enabled_breakpoints(&self, path: &Path) -> Vec<Breakpoint> {
+        let path = normalize_debug_path(path);
+        self.by_path
+            .get(&path)
+            .map(|list| {
+                list.iter()
+                    .filter(|bp| bp.enabled)
+                    .cloned()
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -156,7 +413,7 @@ impl BreakpointStore {
             .collect()
     }
 
-    /// Every breakpoint in stable file/line order.
+    /// Every breakpoint in stable file/line/column order.
     pub fn all(&self) -> Vec<Breakpoint> {
         self.by_path
             .values()
@@ -438,6 +695,9 @@ pub struct WatchEntry {
     pub expression: String,
     pub value: Option<String>,
     pub error: bool,
+    pub variables_reference: i64,
+    pub indexed_variables: Option<usize>,
+    pub named_variables: Option<usize>,
 }
 
 pub fn parse_threads(body: &Value) -> Vec<DebugThread> {
@@ -798,8 +1058,36 @@ impl DebugState {
             expression: expression.to_string(),
             value: None,
             error: false,
+            variables_reference: 0,
+            indexed_variables: None,
+            named_variables: None,
         });
         true
+    }
+
+    pub fn update_watch(&mut self, index: usize, expression: &str) -> Result<(), &'static str> {
+        let expression = expression.trim();
+        if index >= self.watch.len() {
+            return Err("Watch expression not found");
+        }
+        if expression.is_empty() {
+            return Err("Watch expression cannot be empty");
+        }
+        if self
+            .watch
+            .iter()
+            .enumerate()
+            .any(|(i, entry)| i != index && entry.expression == expression)
+        {
+            return Err("Watch expression already exists");
+        }
+        self.watch[index].expression = expression.to_string();
+        self.watch[index].value = None;
+        self.watch[index].error = false;
+        self.watch[index].variables_reference = 0;
+        self.watch[index].indexed_variables = None;
+        self.watch[index].named_variables = None;
+        Ok(())
     }
 
     pub fn remove_watch(&mut self, index: usize) -> bool {
@@ -815,6 +1103,9 @@ impl DebugState {
         for entry in &mut self.watch {
             entry.value = None;
             entry.error = false;
+            entry.variables_reference = 0;
+            entry.indexed_variables = None;
+            entry.named_variables = None;
         }
     }
 
@@ -873,6 +1164,31 @@ mod tests {
         assert!(store.set_enabled(&a, 1, false));
         assert!(store.enabled_lines(&a).is_empty());
         assert_eq!(store.state_for(&a, 1), Some(false));
+        assert!(store.set_metadata(
+            &a,
+            1,
+            Some("x > 1".into()),
+            Some(">= 2".into()),
+            Some("x={x}".into()),
+        ));
+        assert_eq!(store.record_hit(&a, 1), 1);
+        assert_eq!(store.record_hit(&a, 1), 2);
+        assert_eq!(store.at_line(&a, 1).unwrap().hits, 2);
+        assert_eq!(store.at_line(&a, 1).unwrap().condition.as_deref(), Some("x > 1"));
+        assert!(store.toggle_inline(&a, 1, 5));
+        let inline = store.at_position(&a, 1, Some(5)).unwrap();
+        assert_eq!(inline.column, Some(5));
+        assert!(inline.is_inline());
+        assert_eq!(store.state_for_at(&a, 1, Some(5)), Some(true));
+        assert!(store.set_enabled_at(&a, 1, Some(5), false));
+        assert_eq!(store.state_for_at(&a, 1, Some(5)), Some(false));
+        assert!(store.set_enabled_at(&a, 1, Some(5), true));
+        assert_eq!(store.record_hit_at(&a, 1, Some(5)), 1);
+        assert_eq!(store.at_position(&a, 1, Some(5)).unwrap().hits, 1);
+        assert!(store.remove_at(&a, 1, Some(5)));
+        assert!(store.at_position(&a, 1, Some(5)).unwrap().column.is_none());
+        store.reset_hits();
+        assert_eq!(store.at_line(&a, 1).unwrap().hits, 0);
         store.apply_verified(&a, &[(1, true)]);
         let bp = store.for_path(&a);
         assert_eq!(bp.len(), 1);

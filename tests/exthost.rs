@@ -301,6 +301,7 @@ fn host_runs_fixture_extension_end_to_end() {
                 request_id,
                 ok,
                 error,
+                ..
             } => {
                 result = Some((request_id, ok, error));
             }
@@ -405,6 +406,7 @@ fn activation_error_extension_does_not_kill_host() {
             request_id,
             ok,
             error,
+            ..
         } => {
             assert_eq!(request_id, 7);
             assert!(!ok);
@@ -737,6 +739,278 @@ fn default_extensions_dirs_include_workspace_local_dir() {
         "dirs: {dirs:?}"
     );
     assert_eq!(ExtensionHost::default_extensions_dirs(None).len(), 1);
+}
+
+#[test]
+fn ui_messages_quick_pick_and_input_box_round_trip() {
+    let root = temp_root("ui");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    let source = r#"
+const vscode = require('vscode');
+
+exports.activate = function () {
+  vscode.commands.registerCommand('sample.ui', async function () {
+    const action = await vscode.window.showInformationMessage('pick action', 'One', { title: 'Two' });
+    vscode.window.showInformationMessage('action:' + (typeof action === 'string' ? action : action && action.title));
+    const picked = await vscode.window.showQuickPick(['alpha', { label: 'beta', description: 'second' }], { placeHolder: 'pick one', title: 'Pick' });
+    vscode.window.showInformationMessage('picked:' + (typeof picked === 'string' ? picked : picked && picked.label));
+    const typed = await vscode.window.showInputBox({ prompt: 'name?', placeHolder: 'type it', value: 'pre' });
+    vscode.window.showInformationMessage('typed:' + typed);
+    return true;
+  });
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "ui",
+        &json!({
+            "name": "ui-ext",
+            "version": "1.0.0",
+            "main": "index.js",
+            "activationEvents": ["onCommand:sample.ui"],
+            "contributes": { "commands": [{ "command": "sample.ui", "title": "UI" }] }
+        }),
+        "index.js",
+        source,
+    );
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    h.wait_ready(timeout);
+    assert!(h.host.execute_command("sample.ui", 91));
+    let mut messages = Vec::new();
+    let mut saw_action = false;
+    let mut saw_pick = false;
+    let mut saw_input = false;
+    let mut command_ok = None;
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline && command_ok.is_none() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let event = match h.rx.recv_timeout(remaining) {
+            Ok(event) => event,
+            Err(_) => break,
+        };
+        match event {
+            ExtHostEvent::UiRequest {
+                request_id,
+                kind,
+                message,
+                title,
+                prompt,
+                placeholder,
+                value,
+                password,
+                can_pick_many,
+                items,
+                ..
+            } if kind == "message" => {
+                saw_action = true;
+                assert_eq!(message, "pick action");
+                let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+                assert_eq!(labels, vec!["One", "Two"]);
+                h.host.respond_ui(request_id, json!(1));
+            }
+            ExtHostEvent::UiRequest {
+                request_id,
+                kind,
+                title,
+                placeholder,
+                can_pick_many,
+                items,
+                ..
+            } if kind == "quickPick" => {
+                saw_pick = true;
+                assert_eq!(title, "Pick");
+                assert_eq!(placeholder, "pick one");
+                assert!(!can_pick_many);
+                assert_eq!(items.len(), 2);
+                assert_eq!(items[0].label, "alpha");
+                assert_eq!(items[1].label, "beta");
+                assert_eq!(items[1].description, "second");
+                h.host.respond_ui(request_id, json!(1));
+            }
+            ExtHostEvent::UiRequest {
+                request_id,
+                kind,
+                prompt,
+                placeholder,
+                value,
+                password,
+                ..
+            } if kind == "inputBox" => {
+                saw_input = true;
+                assert_eq!(prompt, "name?");
+                assert_eq!(placeholder, "type it");
+                assert_eq!(value, "pre");
+                assert!(!password);
+                h.host
+                    .respond_ui(request_id, Value::String("typed value".into()));
+            }
+            ExtHostEvent::Message { text, .. } => messages.push(text),
+            ExtHostEvent::CommandResult {
+                request_id,
+                ok,
+                error,
+                ..
+            } => {
+                assert_eq!(request_id, 91);
+                assert!(ok, "ui command failed: {error:?}");
+                command_ok = Some(ok);
+            }
+            other => h.events.push(other),
+        }
+    }
+    assert!(saw_action && saw_pick && saw_input);
+    assert_eq!(command_ok, Some(true));
+    assert!(messages.iter().any(|m| m == "action:Two"), "{messages:?}");
+    assert!(messages.iter().any(|m| m == "picked:beta"), "{messages:?}");
+    assert!(
+        messages.iter().any(|m| m == "typed:typed value"),
+        "{messages:?}"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn terminal_api_creates_sends_text_shows_and_disposes() {
+    let root = temp_root("term-api");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    let source = r#"
+const vscode = require('vscode');
+
+exports.activate = function () {
+  vscode.commands.registerCommand('sample.term', function () {
+    const terminal = vscode.window.createTerminal({
+      name: 'Ext Term',
+      shellPath: '/bin/sh',
+      shellArgs: ['-l'],
+      cwd: '/tmp',
+      env: { FOO: 'bar' },
+    });
+    vscode.window.showInformationMessage('term:' + vscode.window.terminals.length + ':' + (vscode.window.terminals[0] === terminal));
+    terminal.show(true);
+    terminal.sendText('hello', true);
+    terminal.sendText('prompt', false);
+    const closed = [];
+    terminal.onDidClose(() => closed.push('closed'));
+    terminal.dispose();
+    vscode.window.showInformationMessage('after:' + vscode.window.terminals.length + ':' + String(vscode.window.activeTerminal) + ':' + closed.join(','));
+    return true;
+  });
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "term",
+        &json!({
+            "name": "term-ext",
+            "version": "1.0.0",
+            "main": "index.js",
+            "activationEvents": ["onCommand:sample.term"],
+            "contributes": { "commands": [{ "command": "sample.term", "title": "Terminal" }] }
+        }),
+        "index.js",
+        source,
+    );
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    h.wait_ready(timeout);
+    assert!(h.host.execute_command("sample.term", 71));
+    let mut messages = Vec::new();
+    let mut terminal_id: Option<i64> = None;
+    let mut saw_create = false;
+    let mut saw_show = false;
+    let mut saw_text = false;
+    let mut saw_dispose = false;
+    let mut command_ok = None;
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline && command_ok.is_none() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let event = match h.rx.recv_timeout(remaining) {
+            Ok(event) => event,
+            Err(_) => break,
+        };
+        match event {
+            ExtHostEvent::TerminalCreate {
+                id,
+                name,
+                shell_path,
+                shell_args,
+                cwd,
+                env,
+                pty: _,
+            } => {
+                saw_create = true;
+                assert_eq!(name, "Ext Term");
+                assert_eq!(shell_path.as_deref(), Some("/bin/sh"));
+                assert_eq!(shell_args, vec!["-l"]);
+                assert_eq!(cwd.as_deref(), Some(std::path::Path::new("/tmp")));
+                assert_eq!(env.get("FOO").map(String::as_str), Some("bar"));
+                terminal_id = Some(id);
+            }
+            ExtHostEvent::TerminalShow {
+                id,
+                preserve_focus,
+            } => {
+                saw_show = true;
+                assert_eq!(Some(id), terminal_id);
+                assert!(preserve_focus);
+            }
+            ExtHostEvent::TerminalSendText {
+                id,
+                text,
+                add_newline,
+            } => {
+                saw_text = true;
+                assert_eq!(Some(id), terminal_id);
+                if text == "hello" {
+                    assert!(add_newline);
+                } else {
+                    assert_eq!(text, "prompt");
+                    assert!(!add_newline);
+                }
+            }
+            ExtHostEvent::TerminalDispose { id } => {
+                saw_dispose = true;
+                assert_eq!(Some(id), terminal_id);
+            }
+            ExtHostEvent::Message { text, .. } => messages.push(text),
+            ExtHostEvent::CommandResult {
+                request_id,
+                ok,
+                error,
+                ..
+            } => {
+                assert_eq!(request_id, 71);
+                assert!(ok, "terminal command failed: {error:?}");
+                command_ok = Some(ok);
+            }
+            other => h.events.push(other),
+        }
+    }
+    assert!(saw_create && saw_show && saw_text && saw_dispose);
+    assert_eq!(command_ok, Some(true));
+    assert!(messages.iter().any(|m| m == "term:1:true"), "{messages:?}");
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.starts_with("after:0:undefined:closed")),
+        "{messages:?}"
+    );
+    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -2733,7 +3007,14 @@ exports.activate = function () {
       bp.condition + ':' + bp.hitCondition + ':' + bp.logMessage + ':' +
       (bp.location.uri.fsPath === root + '/main.rs')
     );
-    vscode.debug.addBreakpoints([bp]);
+    const fnBp = new vscode.FunctionBreakpoint('compute', true, 'x > 2', '3');
+    vscode.window.showInformationMessage(
+      'fnbp:' + fnBp.id + ':' + fnBp.functionName + ':' + fnBp.enabled + ':' +
+      fnBp.condition + ':' + fnBp.hitCondition + ':' +
+      (fnBp instanceof vscode.FunctionBreakpoint) + ':' +
+      (fnBp instanceof vscode.Breakpoint) + ':' + fnBp.logMessage
+    );
+    vscode.debug.addBreakpoints([bp, fnBp]);
     await new Promise(function (resolve) { setTimeout(resolve, 50); });
     const before = vscode.debug.activeDebugSession;
     const ok = await vscode.debug.startDebugging(undefined, 'Mock Debug');
@@ -2747,12 +3028,27 @@ exports.activate = function () {
     vscode.window.showInformationMessage(
       'state:' + started.join('|') + ';' + terminated.join('|') + ';' +
       changes.join(',') + ';' + vscode.debug.breakpoints.length + ';' +
+      vscode.debug.breakpoints.map(function (item) {
+        return item instanceof vscode.FunctionBreakpoint
+          ? 'fn:' + item.functionName + ':' + item.verified
+          : 'src:' + item.location.range.start.line + ':' + item.verified;
+      }).join('|') + ';' +
       (vscode.debug.activeDebugSession ? 'active' : 'inactive')
     );
-    vscode.debug.removeBreakpoints([bp]);
+    vscode.debug.removeBreakpoints([bp, fnBp]);
     await new Promise(function (resolve) { setTimeout(resolve, 20); });
     vscode.window.showInformationMessage(
       'state2:' + changes.join(',') + ';' + vscode.debug.breakpoints.length
+    );
+    await new Promise(function (resolve) { setTimeout(resolve, 80); });
+    const serverBp = vscode.debug.breakpoints[0];
+    vscode.window.showInformationMessage(
+      'state3:' + changes.join(',') + ';' + vscode.debug.breakpoints.length + ';' +
+      (serverBp
+        ? (serverBp instanceof vscode.FunctionBreakpoint ? 'fn' : 'src') + ':' +
+          serverBp.id + ':' + serverBp.functionName + ':' + serverBp.enabled + ':' +
+          serverBp.condition + ':' + serverBp.hitCondition + ':' + serverBp.verified
+        : 'none')
     );
     return 'done';
   });
@@ -2793,9 +3089,10 @@ exports.activate = function () {
     let mut saw_remove = false;
     let mut command_ok: Option<bool> = None;
     let mut state2_seen = false;
+    let mut state3_seen = false;
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        if state2_seen && command_ok.is_some() {
+        if state2_seen && state3_seen && command_ok.is_some() {
             break;
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -2807,6 +3104,24 @@ exports.activate = function () {
             ExtHostEvent::Message { text, .. } => {
                 if text.starts_with("state2:") {
                     state2_seen = true;
+                    h.host.send(ExtHostMessage::DebugState {
+                        active_session: None,
+                        breakpoints: vec![ExtDebugBreakpoint {
+                            id: "function:uiFn".into(),
+                            path: PathBuf::new(),
+                            line: 0,
+                            column: None,
+                            function_name: Some("uiFn".into()),
+                            enabled: false,
+                            verified: true,
+                            condition: Some("x > 10".into()),
+                            hit_condition: Some("1".into()),
+                            log_message: None,
+                        }],
+                    });
+                }
+                if text.starts_with("state3:") {
+                    state3_seen = true;
                 }
                 messages.push(text);
             }
@@ -2815,17 +3130,27 @@ exports.activate = function () {
                 breakpoints,
             } => {
                 saw_add = true;
-                assert_eq!(breakpoints.len(), 1, "breakpoints: {breakpoints:?}");
+                assert_eq!(breakpoints.len(), 2, "breakpoints: {breakpoints:?}");
                 let bp = &breakpoints[0];
                 assert_eq!(bp.path, bp_path);
                 assert_eq!(bp.line, 2);
+                assert_eq!(bp.function_name, None);
                 assert!(bp.enabled);
                 assert_eq!(bp.condition.as_deref(), Some("x > 1"));
                 assert_eq!(bp.hit_condition.as_deref(), Some("2"));
                 assert_eq!(bp.log_message.as_deref(), Some("log {x}"));
                 assert_eq!(bp.id, bp_id);
+                let fn_bp = &breakpoints[1];
+                assert_eq!(fn_bp.id, "function:compute");
+                assert!(fn_bp.path.as_os_str().is_empty());
+                assert_eq!(fn_bp.function_name.as_deref(), Some("compute"));
+                assert!(fn_bp.enabled);
+                assert_eq!(fn_bp.condition.as_deref(), Some("x > 2"));
+                assert_eq!(fn_bp.hit_condition.as_deref(), Some("3"));
+                assert_eq!(fn_bp.log_message, None);
                 current_bps = breakpoints.clone();
                 current_bps[0].verified = true;
+                current_bps[1].verified = true;
                 h.host.send(ExtHostMessage::AckDebug {
                     id: request_id,
                     ok: true,
@@ -2882,9 +3207,11 @@ exports.activate = function () {
                 breakpoints,
             } => {
                 saw_remove = true;
-                assert_eq!(breakpoints.len(), 1);
+                assert_eq!(breakpoints.len(), 2);
                 assert_eq!(breakpoints[0].path, bp_path);
                 assert_eq!(breakpoints[0].line, 2);
+                assert!(breakpoints[1].path.as_os_str().is_empty());
+                assert_eq!(breakpoints[1].function_name.as_deref(), Some("compute"));
                 current_bps.clear();
                 h.host.send(ExtHostMessage::AckDebug {
                     id: request_id,
@@ -2897,6 +3224,7 @@ exports.activate = function () {
                 request_id,
                 ok,
                 error,
+                ..
             } => {
                 assert_eq!(request_id, 77);
                 assert!(ok, "debug command failed: {error:?}");
@@ -2923,6 +3251,11 @@ exports.activate = function () {
         bp_msg.starts_with(&format!("bp:{bp_id}:2:true:x > 1:2:log {{x}}:true")),
         "bp message: {bp_msg}"
     );
+    let fn_bp_msg = find("fnbp:");
+    assert_eq!(
+        fn_bp_msg,
+        "fnbp:function:compute:compute:true:x > 2:3:true:true:undefined"
+    );
     assert_eq!(find("start:"), "start:true:none:Mock Debug");
     let state_msg = find("state:");
     assert!(
@@ -2937,13 +3270,25 @@ exports.activate = function () {
         "terminated session missing: {state_msg}"
     );
     assert!(
-        state_msg.contains("1/0/0") && state_msg.contains("0/0/1"),
+        state_msg.contains("2/0/0") && state_msg.contains("0/0/2"),
         "breakpoint add/change events missing: {state_msg}"
     );
-    assert!(state_msg.ends_with(";1;inactive"), "state tail: {state_msg}");
+    assert!(
+        state_msg.contains(";2;") && state_msg.contains("fn:compute:true"),
+        "function breakpoint missing from shim snapshot: {state_msg}"
+    );
+    assert!(
+        state_msg.ends_with(";2;src:2:true|fn:compute:true;inactive"),
+        "state tail: {state_msg}"
+    );
     let state2 = find("state2:");
-    assert!(state2.contains("0/1/0"), "removed event missing: {state2}");
+    assert!(state2.contains("0/2/0"), "removed event missing: {state2}");
     assert!(state2.ends_with(";0"), "state2 tail: {state2}");
+    let state3 = find("state3:");
+    assert!(
+        state3.contains("2/0/0,0/0/2,0/2/0,1/0/0;1;fn:function:uiFn:uiFn:false:x > 10:1:true"),
+        "core->shim function add event/snapshot missing: {state3}"
+    );
 
     let code = h.shutdown_and_wait(timeout);
     assert_eq!(code, Some(0));

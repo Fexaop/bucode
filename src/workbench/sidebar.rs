@@ -7,7 +7,9 @@ use blenderui::prelude::*;
 
 use crate::model::document::Position;
 use crate::model::syntax::Language;
-use crate::model::workspace::search_text_in_files;
+use crate::model::workspace::{
+    SearchOptions, search_text_in_files_with_options,
+};
 
 use super::{
     ContextMenuState, ContextMenuTarget, FocusArea, SidebarView, Workbench,
@@ -578,10 +580,18 @@ impl Workbench {
                     super::DebugStatus::Terminated => "run-session-dot ended",
                     _ => "run-session-dot",
                 };
+                let primary_selected = self.debug.selected_session.is_none();
                 body = body.child(
                     div()
                         .id("run-session-status")
-                        .class("run-session")
+                        .class(if primary_selected {
+                            "run-session selected"
+                        } else {
+                            "run-session"
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.debug_select_session(None, cx);
+                        }))
                         .child(div().class(dot_class))
                         .child(
                             div()
@@ -590,6 +600,39 @@ impl Workbench {
                                 .child(span().class("run-session-state").child(status_text)),
                         ),
                 );
+                for ci in 0..self.debug.compound_children.len() {
+                    let (child_name, child_status_text) = {
+                        let child = &self.debug.compound_children[ci];
+                        let status_text = match child.status {
+                            super::DebugStatus::Starting => "starting",
+                            super::DebugStatus::Running => "running",
+                            super::DebugStatus::Paused => match child.stop_reason.as_deref() {
+                                Some("step") => "paused on step",
+                                Some("entry") => "paused on entry",
+                                _ => "paused",
+                            },
+                            super::DebugStatus::Terminated => "ended",
+                            super::DebugStatus::Idle => "idle",
+                        };
+                        (child.name.clone(), status_text)
+                    };
+                    let child_selected = self.debug.selected_session == Some(ci);
+                    body = body.child(
+                        div()
+                            .id(format!("run-session-child-{ci}"))
+                            .class(if child_selected {
+                                "run-session-child selected"
+                            } else {
+                                "run-session-child"
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.debug_select_session(Some(ci), cx);
+                            }))
+                            .child(span().class("run-session-name").child(child_name))
+                            .child(span().class("run-session-state").child(child_status_text)),
+                    );
+                }
             }
         }
 
@@ -602,8 +645,18 @@ impl Workbench {
                     .child(div().class("chevron").child("▾"))
                     .child("Variables"),
             );
-            if self.debug.is_paused() {
-                let scopes = self.debug.scopes.clone();
+            let (selected_paused, selected_scopes) = if let Some(child) =
+                self.debug.selected_child()
+            {
+                (
+                    child.status == super::DebugStatus::Paused,
+                    child.scopes.clone(),
+                )
+            } else {
+                (self.debug.is_paused(), self.debug.scopes.clone())
+            };
+            if selected_paused {
+                let scopes = selected_scopes;
                 if scopes.is_empty() {
                     body = body.child(
                         div()
@@ -624,13 +677,11 @@ impl Workbench {
                                     .child(scope.name.clone()),
                             ),
                     );
-                    let vars = self
+                    let vars_empty = self
                         .debug
-                        .variables
-                        .get(&scope.variables_reference)
-                        .cloned()
-                        .unwrap_or_default();
-                    if vars.is_empty() {
+                        .selected_variables(scope.variables_reference)
+                        .is_none_or(Vec::is_empty);
+                    if vars_empty {
                         body = body.child(
                             div()
                                 .class("run-empty-row")
@@ -641,23 +692,14 @@ impl Workbench {
                                 }),
                         );
                     }
-                    for (vi, var) in vars.iter().enumerate() {
-                        let mut inner = div()
-                            .id(format!("var-{si}-{vi}"))
-                            .class("debug-var-row")
-                            .child(span().class("run-var-name").child(var.name.clone()))
-                            .child(span().class("run-var-eq").child(" = "))
-                            .child(span().class("run-var-value").child(var.value.clone()));
-                        if let Some(kind) = &var.kind {
-                            inner = inner.child(span().class("run-var-type").child(kind.clone()));
-                        }
-                        body = body.child(
-                            div()
-                                .id(format!("run-var-{si}-{vi}"))
-                                .class("run-variable")
-                                .child(inner),
-                        );
-                    }
+                    body = self.render_debug_variable_rows(
+                        body,
+                        scope.variables_reference,
+                        scope.variables_reference,
+                        0,
+                        &si.to_string(),
+                        cx,
+                    );
                 }
             } else {
                 body = body.child(
@@ -701,26 +743,74 @@ impl Workbench {
                         None if active => ("—".to_string(), "debug-watch-value dim"),
                         None => (String::new(), "debug-watch-value dim"),
                     };
-                    body = body.child(
-                        div()
-                            .id(format!("watch-row-{i}"))
-                            .class("debug-watch-row")
-                            .child(span().class("debug-watch-expr").child(entry.expression))
-                            .child(span().class("debug-watch-eq").child("="))
-                            .child(span().class(value_class).child(value))
-                            .child(
-                                div()
-                                    .id(format!("watch-remove-{i}"))
-                                    .class("debug-row-action")
-                                    .title("Remove Watch Expression")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.debug_remove_watch(i, cx);
-                                        cx.notify();
-                                    }))
-                                    .child("×"),
-                            ),
-                    );
+                    let expression = entry.expression.clone();
+                    let edit_expression = entry.expression.clone();
+                    let watch_ref = entry.variables_reference;
+                    let has_children = watch_ref > 0;
+                    let expanded = has_children
+                        && self.debug.expanded_vars.contains(&watch_ref);
+                    let expand_glyph = if has_children {
+                        if expanded {
+                            "▾"
+                        } else {
+                            "▸"
+                        }
+                    } else {
+                        ""
+                    };
+                    let mut row = div()
+                        .id(format!("watch-row-{i}"))
+                        .class("debug-watch-row")
+                        .child(
+                            span()
+                                .id(format!("watch-expand-{i}"))
+                                .class("var-expand")
+                                .child(expand_glyph),
+                        )
+                        .child(span().class("debug-watch-expr").child(expression))
+                        .child(span().class("debug-watch-eq").child("="))
+                        .child(span().class(value_class).child(value))
+                        .child(
+                            div()
+                                .id(format!("watch-edit-{i}"))
+                                .class("debug-row-action")
+                                .title("Edit Watch Expression")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.debug_prompt_edit_watch(i, &edit_expression, cx);
+                                    cx.notify();
+                                }))
+                                .child("✎"),
+                        )
+                        .child(
+                            div()
+                                .id(format!("watch-remove-{i}"))
+                                .class("debug-row-action")
+                                .title("Remove Watch Expression")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.debug_remove_watch(i, cx);
+                                    cx.notify();
+                                }))
+                                .child("×"),
+                        );
+                    if has_children {
+                        row = row.on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.debug_toggle_watch_variable_expansion(watch_ref, cx);
+                        }));
+                    }
+                    body = body.child(row);
+                    if expanded {
+                        body = self.render_debug_variable_rows(
+                            body,
+                            watch_ref,
+                            watch_ref,
+                            0,
+                            &format!("watch-{i}"),
+                            cx,
+                        );
+                    }
                 }
             }
 
@@ -732,9 +822,22 @@ impl Workbench {
                     .child(div().class("chevron").child("▾"))
                     .child("Call Stack"),
             );
-            if self.debug.is_paused() && !self.debug.stack.is_empty() {
-                let frames = self.debug.stack.clone();
-                let selected_frame = self.debug.selected_frame;
+            let (stack_paused, frames, selected_frame) = if let Some(child) =
+                self.debug.selected_child()
+            {
+                (
+                    child.status == super::DebugStatus::Paused,
+                    child.stack.clone(),
+                    child.selected_frame,
+                )
+            } else {
+                (
+                    self.debug.is_paused(),
+                    self.debug.stack.clone(),
+                    self.debug.selected_frame,
+                )
+            };
+            if stack_paused && !frames.is_empty() {
                 for (fi, frame) in frames.iter().enumerate() {
                     let selected = selected_frame == Some(frame.id);
                     let location = match &frame.source {
@@ -775,7 +878,13 @@ impl Workbench {
 
         // BREAKPOINTS (shown whenever configured, even without a session)
         let bps = self.debug.breakpoints.all();
-        if !bps.is_empty() || self.debug.is_active() {
+        if self.debug.is_active()
+            || !self.debug.configs.is_empty()
+            || !bps.is_empty()
+            || !self.debug.function_breakpoints.is_empty()
+            || !self.debug.data_breakpoints.is_empty()
+            || !self.debug.exception_filters.is_empty()
+        {
             body = body.child(
                 div()
                     .id("run-breakpoints")
@@ -788,18 +897,51 @@ impl Workbench {
             }
             let session_live = self.debug.is_active();
             for (bi, bp) in bps.into_iter().enumerate() {
-                let label = format!(
-                    "{}:{}",
-                    bp.path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| bp.path.display().to_string()),
-                    bp.line + 1
-                );
+                let column = bp.column;
+                let label = match column {
+                    Some(column) => format!(
+                        "{}:{}:{}",
+                        bp.path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| bp.path.display().to_string()),
+                        bp.line + 1,
+                        column + 1
+                    ),
+                    None => format!(
+                        "{}:{}",
+                        bp.path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| bp.path.display().to_string()),
+                        bp.line + 1
+                    ),
+                };
                 let line = bp.line;
                 let path_row = bp.path.clone();
                 let path_toggle = bp.path.clone();
                 let path_remove = bp.path.clone();
+                let meta = [
+                    bp.condition
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| format!("if {s}")),
+                    bp.hit_condition
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| format!("hit {s}")),
+                    bp.log_message
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| format!("log {s}")),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" · ");
                 let check_class = if bp.enabled {
                     "debug-checkbox checked"
                 } else {
@@ -821,7 +963,8 @@ impl Workbench {
                             this.load_file(&path_row);
                             if let Some(open) = this.active_doc_mut() {
                                 let line = line.min(open.doc.line_count().saturating_sub(1));
-                                open.doc.set_cursor(Position::new(line, 0), false);
+                                let col = column.unwrap_or(0).min(open.doc.line_len(line));
+                                open.doc.set_cursor(Position::new(line, col), false);
                             }
                             this.ensure_cursor_visible();
                             this.focus = FocusArea::Editor;
@@ -837,9 +980,10 @@ impl Workbench {
                                         .class(check_class)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
-                                            this.debug_toggle_breakpoint_enabled(
+                                            this.debug_toggle_breakpoint_enabled_at(
                                                 &path_toggle,
                                                 line,
+                                                column,
                                                 cx,
                                             );
                                             cx.notify();
@@ -849,13 +993,218 @@ impl Workbench {
                                 .child(span().class(dot_class).child("●"))
                                 .child(span().class("run-bp-label").child(label))
                                 .child(
+                                    span()
+                                        .id(format!("bp-meta-{bi}"))
+                                        .class("run-bp-meta")
+                                        .child(meta),
+                                )
+                                .child(
                                     div()
                                         .id(format!("bp-remove-{bi}"))
                                         .class("debug-row-action")
                                         .title("Remove Breakpoint")
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
-                                            this.debug_remove_breakpoint(&path_remove, line, cx);
+                                            this.debug_remove_breakpoint_at(
+                                                &path_remove,
+                                                line,
+                                                column,
+                                                cx,
+                                            );
+                                            cx.notify();
+                                        }))
+                                        .child("×"),
+                                ),
+                        ),
+                );
+            }
+
+            // Function and data breakpoint controls.
+            body = body.child(
+                div()
+                    .class("run-breakpoint-actions")
+                    .child(
+                        div()
+                            .id("debug-add-inline-breakpoint")
+                            .class("run-side-action")
+                            .title("Add Inline Breakpoint")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.debug_add_inline_breakpoint_at_cursor(cx);
+                                cx.notify();
+                            }))
+                            .child("+ Inline Breakpoint"),
+                    )
+                    .child(
+                        div()
+                            .id("debug-add-function-breakpoint")
+                            .class("run-side-action")
+                            .title("Add Function Breakpoint")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.debug_prompt_add_function_breakpoint();
+                                cx.notify();
+                            }))
+                            .child("+ Function Breakpoint"),
+                    )
+                    .child(
+                        div()
+                            .id("debug-add-data-breakpoint")
+                            .class("run-side-action")
+                            .title("Add Data Breakpoint")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.debug_prompt_add_data_breakpoint();
+                                cx.notify();
+                            }))
+                            .child("+ Data Breakpoint"),
+                    ),
+            );
+            let function_bps = self.debug.function_breakpoints.clone();
+            for (fi, bp) in function_bps.iter().enumerate() {
+                let check_class = if bp.enabled {
+                    "debug-checkbox checked"
+                } else {
+                    "debug-checkbox"
+                };
+                let check_mark = if bp.enabled { "✓" } else { "" };
+                let dot_class = if !bp.enabled {
+                    "run-bp-dot muted"
+                } else if self.debug.is_active() && !bp.verified {
+                    "run-bp-dot unverified"
+                } else {
+                    "run-bp-dot"
+                };
+                let meta = bp
+                    .condition
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| format!("if {s}"))
+                    .unwrap_or_default();
+                let message = bp.message.clone().unwrap_or_default();
+                body = body.child(
+                    div()
+                        .id(format!("run-function-breakpoint-{fi}"))
+                        .class("run-breakpoint")
+                        .child(
+                            div()
+                                .id(format!("fnbp-row-{fi}"))
+                                .class("run-breakpoint-inner")
+                                .child(
+                                    div()
+                                        .id(format!("fnbp-toggle-{fi}"))
+                                        .class(check_class)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.debug_toggle_function_breakpoint(fi, cx);
+                                            cx.notify();
+                                        }))
+                                        .child(check_mark),
+                                )
+                                .child(span().class(dot_class).child("●"))
+                                .child(
+                                    span()
+                                        .class("run-bp-label")
+                                        .child(format!("ƒ {}", bp.name)),
+                                )
+                                .child(
+                                    span()
+                                        .id(format!("bp-fn-meta-{fi}"))
+                                        .class("run-bp-meta")
+                                        .child(if message.is_empty() {
+                                            meta
+                                        } else if meta.is_empty() {
+                                            message
+                                        } else {
+                                            format!("{meta} · {message}")
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .id(format!("bp-fn-cond-{fi}"))
+                                        .class("debug-row-action")
+                                        .title("Edit Condition")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.debug_prompt_edit_function_condition(fi, cx);
+                                            cx.notify();
+                                        }))
+                                        .child("✎"),
+                                )
+                                .child(
+                                    div()
+                                        .id(format!("bp-fn-remove-{fi}"))
+                                        .class("debug-row-action")
+                                        .title("Remove Function Breakpoint")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.debug_remove_function_breakpoint(fi, cx);
+                                            cx.notify();
+                                        }))
+                                        .child("×"),
+                                ),
+                        ),
+                );
+            }
+            let data_bps = self.debug.data_breakpoints.clone();
+            for (di, bp) in data_bps.iter().enumerate() {
+                let check_class = if bp.enabled {
+                    "debug-checkbox checked"
+                } else {
+                    "debug-checkbox"
+                };
+                let check_mark = if bp.enabled { "✓" } else { "" };
+                let dot_class = if !bp.enabled {
+                    "run-bp-dot muted"
+                } else if self.debug.is_active() && !bp.verified {
+                    "run-bp-dot unverified"
+                } else {
+                    "run-bp-dot"
+                };
+                let meta = match &bp.access_type {
+                    Some(access) => format!("{} · {access}", bp.data_id),
+                    None => bp.data_id.clone(),
+                };
+                body = body.child(
+                    div()
+                        .id(format!("run-data-breakpoint-{di}"))
+                        .class("run-breakpoint")
+                        .child(
+                            div()
+                                .id(format!("dbp-row-{di}"))
+                                .class("run-breakpoint-inner")
+                                .child(
+                                    div()
+                                        .id(format!("dbp-toggle-{di}"))
+                                        .class(check_class)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.debug_toggle_data_breakpoint(di, cx);
+                                            cx.notify();
+                                        }))
+                                        .child(check_mark),
+                                )
+                                .child(span().class(dot_class).child("●"))
+                                .child(
+                                    span()
+                                        .class("run-bp-label")
+                                        .child(bp.description.clone()),
+                                )
+                                .child(
+                                    span()
+                                        .id(format!("bp-data-meta-{di}"))
+                                        .class("run-bp-meta")
+                                        .child(meta),
+                                )
+                                .child(
+                                    div()
+                                        .id(format!("bp-data-remove-{di}"))
+                                        .class("debug-row-action")
+                                        .title("Remove Data Breakpoint")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.debug_remove_data_breakpoint(di, cx);
                                             cx.notify();
                                         }))
                                         .child("×"),
@@ -864,6 +1213,184 @@ impl Workbench {
                 );
             }
         }
+
+        if !self.debug.exception_filters.is_empty() {
+            body = body.child(
+                div()
+                    .id("run-exception-filters")
+                    .class("section-header run-section")
+                    .child(div().class("chevron").child("▾"))
+                    .child("Exception Breakpoints"),
+            );
+            let filters = self.debug.exception_filters.clone();
+            for (fi, filter) in filters.iter().enumerate() {
+                let check_class = if filter.selected {
+                    "debug-checkbox checked"
+                } else {
+                    "debug-checkbox"
+                };
+                let check_mark = if filter.selected { "✓" } else { "" };
+                let meta = filter.condition_description.clone().unwrap_or_default();
+                body = body.child(
+                    div()
+                        .id(format!("run-exception-filter-{fi}"))
+                        .class("run-exception-row")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.debug_toggle_exception_filter(fi, cx);
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .id(format!("exception-toggle-{fi}"))
+                                .class(check_class)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.debug_toggle_exception_filter(fi, cx);
+                                    cx.notify();
+                                }))
+                                .child(check_mark),
+                        )
+                        .child(span().class("run-bp-label").child(filter.label.clone()))
+                        .child(span().class("run-bp-meta").child(meta)),
+                );
+            }
+        }
+        body
+    }
+
+    fn render_debug_variable_rows(
+        &mut self,
+        mut body: Div,
+        variables_ref: i64,
+        target_ref: i64,
+        depth: usize,
+        path_prefix: &str,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let vars = self
+            .debug
+            .selected_variables(variables_ref)
+            .cloned()
+            .unwrap_or_default();
+        for (vi, var) in vars.iter().enumerate() {
+            let item_path = format!("{path_prefix}-{vi}");
+            let has_children = var.variables_reference > 0;
+            let is_expanded = has_children
+                && self
+                    .debug
+                    .selected_is_expanded(var.variables_reference);
+            let child_ref = var.variables_reference;
+            let expand_glyph = if has_children {
+                if is_expanded {
+                    "▾"
+                } else {
+                    "▸"
+                }
+            } else {
+                ""
+            };
+            let indent = 32.0 + depth as f32 * 12.0;
+            let mut inner = div()
+                .id(format!("var-{item_path}"))
+                .class("debug-var-row")
+                .child(
+                    span()
+                        .id(format!("var-expand-{item_path}"))
+                        .class("var-expand")
+                        .child(expand_glyph),
+                )
+                .child(span().class("run-var-name").child(var.name.clone()))
+                .child(span().class("run-var-eq").child(" = "))
+                .child(span().class("run-var-value").child(var.value.clone()));
+            if let Some(kind) = &var.kind {
+                inner = inner.child(span().class("run-var-type").child(kind.clone()));
+            }
+            let set_name = var.name.clone();
+            let set_value = var.value.clone();
+            inner = inner.child(
+                div()
+                    .id(format!("var-set-{item_path}"))
+                    .class("debug-row-action var-set-action")
+                    .title("Set Value")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.debug_prompt_set_variable(
+                            target_ref,
+                            &set_name,
+                            &set_value,
+                            cx,
+                        );
+                    }))
+                    .child("✎"),
+            );
+            let data_name = var.name.clone();
+            inner = inner.child(
+                div()
+                    .id(format!("var-data-{item_path}"))
+                    .class("debug-row-action var-data-action")
+                    .title("Break on Value Change")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.debug_request_data_breakpoint(
+                            Some(target_ref),
+                            &data_name,
+                            cx,
+                        );
+                        cx.notify();
+                    }))
+                    .child("◈"),
+            );
+            if has_children {
+                inner = inner.on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.debug_toggle_variable_expansion(child_ref, cx);
+                }));
+            }
+            body = body.child(
+                div()
+                    .id(format!("run-var-{item_path}"))
+                    .class("run-variable")
+                    .pl(px(indent))
+                    .child(inner),
+            );
+            if is_expanded {
+                body = self.render_debug_variable_rows(
+                    body,
+                    child_ref,
+                    child_ref,
+                    depth + 1,
+                    &item_path,
+                    cx,
+                );
+            }
+        }
+        if let Some((loaded, total)) = self.debug.selected_has_more_variables(variables_ref) {
+            let loading = self.debug.selected_paging_loading(variables_ref);
+            let label = if loading {
+                format!("Loading… ({loaded} of {total})")
+            } else {
+                format!("Show more ({loaded} of {total})")
+            };
+            let more_ref = variables_ref;
+            let indent = 32.0 + depth as f32 * 12.0;
+            body = body.child(
+                div()
+                    .id(format!("var-more-{path_prefix}"))
+                    .class("run-variable var-more")
+                    .pl(px(indent))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.debug_load_more_variables(more_ref, cx);
+                    }))
+                    .child(
+                        div()
+                            .class("debug-var-row var-more-row")
+                            .child(span().class("var-expand").child("⋯"))
+                            .child(span().class("run-var-name").child(label)),
+                    ),
+            );
+        }
         body
     }
 
@@ -871,7 +1398,7 @@ impl Workbench {
         if !self.debug.is_active() {
             return None;
         }
-        let paused = self.debug.is_paused();
+        let paused = self.debug.selected_is_paused();
         let x = (self.geom.vp_x + self.geom.vp_w / 2.0 - 150.0).max(12.0);
         let mut bar = div()
             .id("debug-toolbar")
@@ -950,7 +1477,10 @@ impl Workbench {
 
     fn render_search_body(&mut self, cx: &mut Context<Self>) -> Div {
         let focused = self.focus == FocusArea::Search;
-        let box_class = if focused {
+        let query_focused = focused && self.search_field == super::SearchField::Query;
+        let include_focused = focused && self.search_field == super::SearchField::Include;
+        let exclude_focused = focused && self.search_field == super::SearchField::Exclude;
+        let box_class = if query_focused {
             "search-box focus"
         } else {
             "search-box"
@@ -965,7 +1495,7 @@ impl Workbench {
         } else {
             input = input.child(self.search_query.clone());
         }
-        if focused {
+        if query_focused {
             input = input.child(span().class("caret").child(""));
         }
         let box_el = div()
@@ -975,6 +1505,7 @@ impl Workbench {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     this.focus = FocusArea::Search;
+                    this.search_field = super::SearchField::Query;
                     cx.notify();
                 }),
             )
@@ -983,6 +1514,7 @@ impl Workbench {
         let has_query = !self.search_query.trim().is_empty();
         let case_on = self.search_case_sensitive;
         let word_on = self.search_whole_word;
+        let regex_on = self.search_regex;
         let options = div()
             .class("search-options")
             .child(
@@ -1018,12 +1550,96 @@ impl Workbench {
                         cx.notify();
                     }))
                     .child("ab"),
+            )
+            .child(
+                div()
+                    .id("search-regex")
+                    .class(if regex_on {
+                        "search-option active"
+                    } else {
+                        "search-option"
+                    })
+                    .title("Use Regular Expression")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.search_regex = !this.search_regex;
+                        if !this.search_query.trim().is_empty() {
+                            this.run_search(cx);
+                        }
+                        cx.notify();
+                    }))
+                    .child(".*"),
             );
+
+        let include_class = if include_focused {
+            "search-box search-filter-box focus"
+        } else {
+            "search-box search-filter-box"
+        };
+        let mut include_text = span().class(if self.search_include.is_empty() {
+            "search-input placeholder"
+        } else {
+            "search-input"
+        });
+        if self.search_include.is_empty() {
+            include_text = include_text.child("files to include");
+        } else {
+            include_text = include_text.child(self.search_include.clone());
+        }
+        if include_focused {
+            include_text = include_text.child(span().class("caret").child(""));
+        }
+        let include_box = div()
+            .id("search-include-box")
+            .class(include_class)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.focus = FocusArea::Search;
+                    this.search_field = super::SearchField::Include;
+                    cx.notify();
+                }),
+            )
+            .child(include_text);
+        let exclude_class = if exclude_focused {
+            "search-box search-filter-box focus"
+        } else {
+            "search-box search-filter-box"
+        };
+        let mut exclude_text = span().class(if self.search_exclude.is_empty() {
+            "search-input placeholder"
+        } else {
+            "search-input"
+        });
+        if self.search_exclude.is_empty() {
+            exclude_text = exclude_text.child("files to exclude");
+        } else {
+            exclude_text = exclude_text.child(self.search_exclude.clone());
+        }
+        if exclude_focused {
+            exclude_text = exclude_text.child(span().class("caret").child(""));
+        }
+        let exclude_box = div()
+            .id("search-exclude-box")
+            .class(exclude_class)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.focus = FocusArea::Search;
+                    this.search_field = super::SearchField::Exclude;
+                    cx.notify();
+                }),
+            )
+            .child(exclude_text);
+        let filters = div()
+            .class("search-filter-row")
+            .child(include_box)
+            .child(exclude_box);
         let mut body = div()
             .class("sidebar-body")
             .id("search-scroll")
             .child(box_el)
-            .child(options);
+            .child(options)
+            .child(filters);
 
         if self.search_running {
             body = body.child(div().class("sidebar-empty").child("Searching..."));
@@ -1034,6 +1650,15 @@ impl Workbench {
                 div()
                     .class("sidebar-empty")
                     .child("Type to search across the workspace (live results)."),
+            );
+            return body;
+        }
+        if let Some(error) = &self.search_error {
+            body = body.child(
+                div()
+                    .id("search-error")
+                    .class("sidebar-empty search-error")
+                    .child(error.clone()),
             );
             return body;
         }
@@ -1109,6 +1734,7 @@ impl Workbench {
         self.search_searched = false;
         self.search_running = false;
         self.search_results.clear();
+        self.search_error = None;
     }
 
     /// Run the workspace search on a worker thread; results arrive through
@@ -1135,9 +1761,22 @@ impl Workbench {
         }
         self.search_searched = true;
         self.search_running = true;
+        self.search_error = None;
         let excludes = self.settings.search_exclude.clone();
-        let case_sensitive = self.search_case_sensitive;
-        let whole_word = self.search_whole_word;
+        let parse_patterns = |text: &str| -> Vec<String> {
+            text.split(',')
+                .map(str::trim)
+                .filter(|part| !part.is_empty())
+                .map(str::to_string)
+                .collect()
+        };
+        let options = SearchOptions {
+            case_sensitive: self.search_case_sensitive,
+            whole_word: self.search_whole_word,
+            regex: self.search_regex,
+            include: parse_patterns(&self.search_include),
+            exclude: parse_patterns(&self.search_exclude),
+        };
         let files: Vec<PathBuf> = self
             .workspace
             .file_index
@@ -1155,18 +1794,16 @@ impl Workbench {
                 if shared_token.load(std::sync::atomic::Ordering::SeqCst) != token {
                     return;
                 }
-                let hits = search_text_in_files(
-                    &root,
-                    &files,
-                    &query,
-                    300,
-                    &excludes,
-                    case_sensitive,
-                    whole_word,
+                let result = search_text_in_files_with_options(
+                    &root, &files, &query, 300, &excludes, &options,
                 );
                 if shared_token.load(std::sync::atomic::Ordering::SeqCst) != token {
                     return;
                 }
+                let (hits, error) = match result {
+                    Ok(hits) => (hits, None),
+                    Err(error) => (Vec::new(), Some(error)),
+                };
                 let count = hits.len();
                 sender.send(move |app| {
                     weak.update(app, |wb, cx| {
@@ -1174,10 +1811,14 @@ impl Workbench {
                             wb.search_results = hits;
                             wb.search_running = false;
                             wb.search_searched = true;
-                            wb.status_message = Some(format!(
-                                "Search: {count} result{}",
-                                if count == 1 { "" } else { "s" }
-                            ));
+                            wb.search_error = error.clone();
+                            wb.status_message = Some(match &error {
+                                Some(error) => error.clone(),
+                                None => format!(
+                                    "Search: {count} result{}",
+                                    if count == 1 { "" } else { "s" }
+                                ),
+                            });
                         }
                         cx.notify();
                     });

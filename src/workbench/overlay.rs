@@ -10,8 +10,8 @@ use crate::model::fuzzy::{FuzzyMatcher, highlight_runs};
 use crate::model::settings::Theme;
 
 use super::{
-    ConfirmAction, ConfirmState, ExtInputState, ExtPickState, FocusArea, InputState, Overlay,
-    PaletteItem, PaletteMode, PalettePayload, PaletteState, Workbench,
+    ConfirmAction, ConfirmState, ExtInputState, ExtPickState, FocusArea, InputPurpose, InputState,
+    Overlay, PaletteItem, PaletteMode, PalettePayload, PaletteState, Workbench,
 };
 
 const PALETTE_ROWS: usize = 12;
@@ -26,6 +26,9 @@ fn relative_path_cow<'a>(path: &'a Path, root: Option<&Path>) -> Cow<'a, str> {
 
 impl Workbench {
     pub(crate) fn open_palette(&mut self, mode: PaletteMode) {
+        if mode != PaletteMode::QuickPick {
+            self.cancel_ext_ui_prompts();
+        }
         self.clear_theme_preview();
         let items = self.build_palette_items(mode, "");
         self.overlay = Overlay::Palette(PaletteState {
@@ -230,10 +233,57 @@ impl Workbench {
         }
     }
 
-    fn build_palette_items(&self, mode: PaletteMode, query: &str) -> Vec<PaletteItem> {
+    pub(crate) fn build_palette_items(&self, mode: PaletteMode, query: &str) -> Vec<PaletteItem> {
         let mut scored: Vec<(i64, PaletteItem)> = Vec::new();
         let mut palette_matcher = (!query.is_empty()).then(|| FuzzyMatcher::new(query));
         match mode {
+            PaletteMode::QuickPick => {
+                let Some(request) = self.ext_quick_pick.as_ref() else {
+                    return Vec::new();
+                };
+                for (idx, item) in request.items.iter().enumerate() {
+                    if item.kind == -1 {
+                        continue;
+                    }
+                    let label = if item.label.is_empty() {
+                        "(untitled)".to_string()
+                    } else {
+                        item.label.clone()
+                    };
+                    let mut detail = item.description.clone();
+                    if !item.detail.is_empty() {
+                        if !detail.is_empty() {
+                            detail.push_str(" · ");
+                        }
+                        detail.push_str(&item.detail);
+                    }
+                    let payload = PalettePayload::ExtQuickPick(idx);
+                    if query.is_empty() {
+                        scored.push((
+                            0,
+                            PaletteItem {
+                                label,
+                                detail,
+                                positions: Vec::new(),
+                                payload,
+                            },
+                        ));
+                    } else if let Some(m) = palette_matcher
+                        .as_mut()
+                        .and_then(|matcher| matcher.match_candidate(&label))
+                    {
+                        scored.push((
+                            m.score,
+                            PaletteItem {
+                                label,
+                                detail,
+                                positions: m.positions,
+                                payload,
+                            },
+                        ));
+                    }
+                }
+            }
             PaletteMode::Command => {
                 for cmd in COMMANDS {
                     if !self.command_palette_visible(cmd.id) {
@@ -538,10 +588,52 @@ impl Workbench {
                     }
                 }
             }
+            PaletteMode::DebugInputPick => {
+                if let Some(input) = self
+                    .debug
+                    .pending_launch
+                    .as_ref()
+                    .and_then(|pending| pending.queue.first())
+                {
+                    for (idx, option) in input.options.iter().enumerate() {
+                        let label = option.label.clone();
+                        let detail = option.description.clone().unwrap_or_default();
+                        let payload = PalettePayload::DebugInputOption(idx);
+                        if query.is_empty() {
+                            scored.push((
+                                0,
+                                PaletteItem {
+                                    label,
+                                    detail,
+                                    positions: Vec::new(),
+                                    payload,
+                                },
+                            ));
+                        } else if let Some(m) = palette_matcher
+                            .as_mut()
+                            .and_then(|matcher| matcher.match_candidate(&label))
+                        {
+                            scored.push((
+                                m.score,
+                                PaletteItem {
+                                    label,
+                                    detail,
+                                    positions: m.positions,
+                                    payload,
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
             PaletteMode::DebugConfigs => {
                 for (idx, config) in self.debug.configs.iter().enumerate() {
                     let label = config.name.clone();
-                    let detail = format!("{} · {}", config.kind, config.request);
+                    let detail = if config.is_compound() {
+                        "compound".to_string()
+                    } else {
+                        format!("{} · {}", config.kind, config.request)
+                    };
                     let payload = PalettePayload::DebugConfig(idx);
                     if query.is_empty() {
                         scored.push((
@@ -698,6 +790,10 @@ impl Workbench {
                         self.status_message = Some(format!("Selected configuration: {name}"));
                     }
                 }
+                PalettePayload::DebugInputOption(idx) => {
+                    self.debug_submit_launch_pick(idx, cx);
+                    return;
+                }
                 PalettePayload::Location {
                     path,
                     line,
@@ -719,6 +815,10 @@ impl Workbench {
                         self.focus = FocusArea::Editor;
                     }
                 }
+                PalettePayload::ExtQuickPick(idx) => {
+                    self.resolve_ext_quick_pick(Some(idx));
+                    return;
+                }
             }
         }
         cx.notify();
@@ -734,6 +834,18 @@ impl Workbench {
         let mods = &e.keystroke.modifiers;
         match key {
             "Escape" => {
+                if matches!(
+                    &self.overlay,
+                    Overlay::Palette(state) if state.mode == PaletteMode::QuickPick
+                ) {
+                    self.resolve_ext_quick_pick(None);
+                }
+                if matches!(
+                    &self.overlay,
+                    Overlay::Palette(state) if state.mode == PaletteMode::DebugInputPick
+                ) {
+                    self.debug_cancel_pending_launch();
+                }
                 self.overlay = Overlay::None;
                 self.clear_theme_preview();
                 self.focus = FocusArea::Editor;
@@ -830,6 +942,15 @@ impl Workbench {
         let mods = &e.keystroke.modifiers;
         match key {
             "Escape" => {
+                if let Some(request_id) = self.ext_input_request.take() {
+                    self.respond_ext_ui(request_id, serde_json::Value::Null);
+                }
+                if matches!(
+                    &self.overlay,
+                    Overlay::Input(state) if state.purpose == InputPurpose::DebugLaunchInput
+                ) {
+                    self.debug_cancel_pending_launch();
+                }
                 self.overlay = Overlay::None;
                 self.focus = FocusArea::Editor;
             }
@@ -1109,12 +1230,13 @@ impl Workbench {
                     cx.listener(move |this, _, _, cx| {
                         if ext_prompt {
                             this.cancel_ext_ui(cx);
-                        } else {
-                            this.overlay = Overlay::None;
-                            this.clear_theme_preview();
-                            this.focus = FocusArea::Editor;
-                            cx.notify();
                         }
+                        this.cancel_ext_ui_prompts();
+                        this.debug_cancel_pending_launch();
+                        this.overlay = Overlay::None;
+                        this.clear_theme_preview();
+                        this.focus = FocusArea::Editor;
+                        cx.notify();
                     }),
                 )
                 .child(layer),
@@ -1239,15 +1361,35 @@ impl Workbench {
 
     fn render_palette(&self, state: &PaletteState, cx: &mut Context<Self>) -> Div {
         let placeholder = match state.mode {
-            PaletteMode::Command => "Type the name of a command to run.",
-            PaletteMode::QuickOpen => "Search files by name",
-            PaletteMode::Branches => "Switch to a branch",
-            PaletteMode::ColorTheme => "Select color theme",
-            PaletteMode::IconTheme => "Select file icon theme",
-            PaletteMode::Symbols => "Go to symbol in editor",
-            PaletteMode::References => "Select reference",
-            PaletteMode::CodeActions => "Select a code action",
-            PaletteMode::DebugConfigs => "Select a debug configuration",
+            PaletteMode::Command => "Type the name of a command to run.".to_string(),
+            PaletteMode::QuickOpen => "Search files by name".to_string(),
+            PaletteMode::Branches => "Switch to a branch".to_string(),
+            PaletteMode::ColorTheme => "Select color theme".to_string(),
+            PaletteMode::IconTheme => "Select file icon theme".to_string(),
+            PaletteMode::Symbols => "Go to symbol in editor".to_string(),
+            PaletteMode::References => "Select reference".to_string(),
+            PaletteMode::CodeActions => "Select a code action".to_string(),
+            PaletteMode::DebugConfigs => "Select a debug configuration".to_string(),
+            PaletteMode::DebugInputPick => self
+                .debug
+                .pending_launch
+                .as_ref()
+                .and_then(|pending| pending.queue.first())
+                .and_then(|input| input.description.clone())
+                .unwrap_or_else(|| "Select an option".to_string()),
+            PaletteMode::QuickPick => self
+                .ext_quick_pick
+                .as_ref()
+                .map(|request| {
+                    if !request.place_holder.is_empty() {
+                        request.place_holder.clone()
+                    } else if !request.title.is_empty() {
+                        request.title.clone()
+                    } else {
+                        "Select an item".to_string()
+                    }
+                })
+                .unwrap_or_else(|| "Select an item".to_string()),
         };
         let input = if state.query.is_empty() {
             span().class("palette-input placeholder").child(placeholder)
@@ -1320,7 +1462,14 @@ impl Workbench {
             "palette-input"
         });
         if state.value.is_empty() {
-            input = input.child("Type a value and press Enter");
+            let placeholder = if state.placeholder.is_empty() {
+                "Type a value and press Enter"
+            } else {
+                state.placeholder.as_str()
+            };
+            input = input.child(placeholder.to_string());
+        } else if state.password {
+            input = input.child("•".repeat(state.value.chars().count()));
         } else {
             input = input.child(state.value.clone());
         }

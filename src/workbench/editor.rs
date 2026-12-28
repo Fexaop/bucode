@@ -13,13 +13,15 @@ use crate::model::document::{
 };
 use crate::model::keymap::{Chord, Lookup, normalize_key};
 use crate::model::settings::Theme;
-use crate::model::syntax::{Language, TokenKind};
+use crate::model::syntax::{Language, Token, TokenKind};
 use crate::model::theme::ColorTheme;
 
 use super::LINE_H;
 use super::extensions::expand_snippet;
 use super::{
-    FindCache, FocusArea, OpenDoc, Overlay, ScopeSymbolCache, SidebarView, TEXT_PAD, Workbench,
+    CodeLensSpan, EditorLayout, EditorSplit, FindCache, FocusArea, InlayHintSpan, OpenDoc,
+    Overlay, ScopeSymbolCache, SemanticTokenSpan, SidebarView, SplitOrientation, TEXT_PAD,
+    Workbench,
 };
 
 /// One visible display row (a logical line, or a wrapped segment of it).
@@ -142,7 +144,7 @@ fn token_class(kind: TokenKind) -> &'static str {
 /// Style group for adjacent tokens that share the same color in every theme.
 /// `Inherit` means the token uses `.code-line`'s own color and can be emitted
 /// as a bare text run instead of a styled element.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SpanStyle {
     Inherit,
     Class(&'static str),
@@ -156,6 +158,174 @@ fn token_style(kind: TokenKind) -> SpanStyle {
         TokenKind::Constant | TokenKind::Link => SpanStyle::Class("tk-constant"),
         _ => SpanStyle::Class(token_class(kind)),
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LineRun {
+    start: usize,
+    end: usize,
+    style: SpanStyle,
+    /// Index of the semantic token that overrode this run, if any.
+    sem: Option<usize>,
+}
+
+/// Merge syntax-token runs with semantic-token overlays clipped to the visible
+/// row byte range `[start_byte, end_byte)`. Semantic tokens always win.
+fn inlay_width(hint: &InlayHintSpan) -> usize {
+    hint.label.chars().count()
+        + usize::from(hint.padding_left)
+        + usize::from(hint.padding_right)
+}
+
+fn code_lens_width(lens: &CodeLensSpan) -> usize {
+    // "▶ " + title + one-cell gap between lenses.
+    lens.title.chars().count() + 3
+}
+
+fn code_lens_shift(lenses: &[CodeLensSpan], rv: &RowView) -> usize {
+    if rv.start_col == 0 {
+        lenses.iter().map(code_lens_width).sum()
+    } else {
+        0
+    }
+}
+
+fn code_lens_shift_total(lenses: &[CodeLensSpan]) -> usize {
+    lenses.iter().map(code_lens_width).sum()
+}
+
+/// Approximate display-cell shift contributed by inlay hints before `col`
+/// within a wrapped row segment starting at `start_col`.
+fn inlay_shift_before(hints: &[InlayHintSpan], start_col: usize, col: usize) -> usize {
+    hints
+        .iter()
+        .filter(|hint| hint.col >= start_col && hint.col < col)
+        .map(inlay_width)
+        .sum()
+}
+
+fn emit_inlay_hint(
+    spans: &mut Vec<AnyElement>,
+    disp: &mut usize,
+    row: usize,
+    idx: usize,
+    hint: &InlayHintSpan,
+) {
+    let mut class = String::from("inlay-hint");
+    match hint.kind {
+        Some(1) => class.push_str(" inlay-type"),
+        Some(2) => class.push_str(" inlay-parameter"),
+        _ => {}
+    }
+    if hint.padding_left {
+        class.push_str(" inlay-pad-left");
+    }
+    if hint.padding_right {
+        class.push_str(" inlay-pad-right");
+    }
+    let mut hint_el = span()
+        .id(format!("inlay-hint-{}-{}", row, idx))
+        .class(class)
+        .child(hint.label.clone());
+    if !hint.tooltip.is_empty() {
+        hint_el = hint_el.title(hint.tooltip.clone());
+    }
+    spans.push(hint_el.into_any_element());
+    *disp += inlay_width(hint);
+}
+
+fn build_line_runs(
+    syntax: &[Token],
+    semantic: &[SemanticTokenSpan],
+    start_byte: usize,
+    end_byte: usize,
+    line: usize,
+) -> Vec<LineRun> {
+    let mut base: Vec<(usize, usize, SpanStyle)> = Vec::new();
+    let mut cursor = start_byte;
+    for tok in syntax {
+        let ts = tok.start.max(start_byte).min(end_byte);
+        let te = tok.end.min(end_byte).max(ts);
+        if te <= ts {
+            continue;
+        }
+        if ts > cursor {
+            base.push((cursor, ts, SpanStyle::Inherit));
+        }
+        let s = ts.max(cursor);
+        if te > s {
+            base.push((s, te, token_style(tok.kind)));
+        }
+        cursor = cursor.max(te);
+    }
+    if cursor < end_byte {
+        base.push((cursor, end_byte, SpanStyle::Inherit));
+    }
+
+    let mut boundaries: Vec<usize> = vec![start_byte, end_byte];
+    for &(s, e, _) in &base {
+        if s > start_byte && s < end_byte {
+            boundaries.push(s);
+        }
+        if e > start_byte && e < end_byte {
+            boundaries.push(e);
+        }
+    }
+    let mut clipped_semantic: Vec<(usize, usize, SpanStyle, usize)> = Vec::new();
+    for (idx, span) in semantic.iter().enumerate() {
+        if span.line != line {
+            continue;
+        }
+        let ts = span.start.max(start_byte).min(end_byte);
+        let te = span.end.min(end_byte).max(ts);
+        if te <= ts {
+            continue;
+        }
+        clipped_semantic.push((ts, te, token_style(span.kind), idx));
+        boundaries.push(ts);
+        boundaries.push(te);
+    }
+    boundaries.sort_unstable();
+    boundaries.dedup();
+
+    let mut runs: Vec<LineRun> = Vec::new();
+    let mut base_idx = 0usize;
+    for interval in boundaries.windows(2) {
+        let s = interval[0];
+        let e = interval[1];
+        if e <= s {
+            continue;
+        }
+        while base_idx < base.len() && base[base_idx].1 <= s {
+            base_idx += 1;
+        }
+        let base_style = base
+            .get(base_idx)
+            .filter(|seg| seg.0 <= s && seg.1 >= e)
+            .map(|seg| seg.2)
+            .unwrap_or(SpanStyle::Inherit);
+        let sem_match = clipped_semantic
+            .iter()
+            .rev()
+            .find(|(ss, se, _, _)| *ss <= s && *se >= e);
+        let (style, sem_id) = match sem_match {
+            Some((_, _, style, idx)) => (*style, Some(*idx)),
+            None => (base_style, None),
+        };
+        if let Some(last) = runs.last_mut() {
+            if last.end == s && last.style == style && last.sem == sem_id {
+                last.end = e;
+                continue;
+            }
+        }
+        runs.push(LineRun {
+            start: s,
+            end: e,
+            style,
+            sem: sem_id,
+        });
+    }
+    runs
 }
 
 /// Minimap bar colors derived from the active color theme's token variables.
@@ -460,6 +630,20 @@ impl Workbench {
                 }
                 _ => {}
             }
+        }
+        if self.focus == FocusArea::DebugConsole
+            && self.debug.console_completions.is_some()
+            && self.debug_console_completion_key(e, cx)
+        {
+            return;
+        }
+        if (self.signature_help.is_some() || self.signature_help_pending)
+            && e.keystroke.key == "Escape"
+        {
+            self.signature_help = None;
+            self.signature_help_pending = false;
+            cx.notify();
+            return;
         }
         if self.focus == FocusArea::Terminal && terminal_preempts_keymap(e) {
             self.terminal_key(e, window, cx);
@@ -794,6 +978,18 @@ impl Workbench {
             return;
         }
 
+        if (key == "Tab" || key == "ISO_Left_Tab" || key == "BackTab") && !ctrl && !alt {
+            let forward = key == "Tab" && !shift;
+            if let Some(open) = self.active_doc_mut() {
+                if open.doc.snippet_active() {
+                    open.doc.snippet_tab(forward);
+                    self.ensure_cursor_visible();
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+
         match key {
             "Left" => self.editor_motion(Motion::Left, shift),
             "Right" => self.editor_motion(Motion::Right, shift),
@@ -823,10 +1019,14 @@ impl Workbench {
             }
             "BackSpace" => {
                 self.multi_delete_backward();
+                self.signature_help = None;
+                self.signature_help_pending = false;
                 self.ensure_cursor_visible();
             }
             "Delete" => {
                 self.multi_delete_forward();
+                self.signature_help = None;
+                self.signature_help_pending = false;
                 self.ensure_cursor_visible();
             }
             "Tab" => {
@@ -848,6 +1048,7 @@ impl Workbench {
             "Escape" => {
                 if let Some(open) = self.active_doc_mut() {
                     let cursor = open.doc.cursor();
+                    open.doc.cancel_snippet();
                     open.doc.set_cursor(cursor, false);
                     open.extra_cursors.clear();
                 }
@@ -857,10 +1058,21 @@ impl Workbench {
                 self.ensure_cursor_visible();
             }
             _ => {
+                let mut typed: Option<String> = None;
                 if let Some(ch) = e.keystroke.key_char.as_deref() {
                     if !ch.is_empty() && ch.chars().all(|c| !c.is_control()) {
-                        self.multi_insert_text(ch);
+                        let ch = ch.to_string();
+                        self.multi_insert_text(&ch);
                         self.ensure_cursor_visible();
+                        typed = Some(ch);
+                    }
+                }
+                if let Some(ch) = typed {
+                    if ch == ")" {
+                        self.signature_help = None;
+                        self.signature_help_pending = false;
+                    } else {
+                        self.maybe_trigger_signature_help(&ch, cx);
                     }
                 }
             }
@@ -943,20 +1155,21 @@ impl Workbench {
                 let _ = window;
             }
             "BackSpace" => {
+                let buffer = self.search_field_mut();
                 if mods.control || mods.alt {
-                    super::delete_word_backward(&mut self.search_query);
+                    super::delete_word_backward(buffer);
                 } else {
-                    self.search_query.pop();
+                    buffer.pop();
                 }
                 changed = true;
             }
             "Delete" if mods.control => {
-                super::delete_word_forward(&mut self.search_query);
+                super::delete_word_forward(self.search_field_mut());
                 changed = true;
             }
             "space" => {
                 if !mods.control && !mods.alt {
-                    self.search_query.push(' ');
+                    self.search_field_mut().push(' ');
                     changed = true;
                 }
             }
@@ -964,7 +1177,7 @@ impl Workbench {
                 if !mods.control && !mods.alt {
                     if let Some(ch) = e.keystroke.key_char.as_deref() {
                         if !ch.is_empty() && ch.chars().all(|c| !c.is_control()) {
-                            self.search_query.push_str(ch);
+                            self.search_field_mut().push_str(ch);
                             changed = true;
                         }
                     }
@@ -979,6 +1192,14 @@ impl Workbench {
             }
         }
         cx.notify();
+    }
+
+    fn search_field_mut(&mut self) -> &mut String {
+        match self.search_field {
+            super::SearchField::Query => &mut self.search_query,
+            super::SearchField::Include => &mut self.search_include,
+            super::SearchField::Exclude => &mut self.search_exclude,
+        }
     }
 
     // ---- find -------------------------------------------------------------
@@ -1249,49 +1470,162 @@ impl Workbench {
         let Some(split) = self.split.clone() else {
             return div().class("editor-groups");
         };
-        let left_focused = split.active_group == 0;
-        let (left_idx, right_idx) = if left_focused {
-            (self.active, split.secondary_active)
-        } else {
-            (split.primary_active, self.active)
-        };
-        let primary_tabs = split.primary_tabs.clone();
-        let secondary_tabs = split.secondary_tabs.clone();
-        let left_width = format!("width: {:.2}%; flex: none;", split.ratio * 100.0);
-        let mut row = div().class("editor-groups");
-        row = row.child(
-            self.render_editor_group(0, left_idx, left_focused, &primary_tabs, cx)
-                .style(left_width),
-        );
-        row = row.child(self.render_editor_split_resizer(cx));
-        row = row.child(
-            self.render_editor_group(1, right_idx, !left_focused, &secondary_tabs, cx)
-                .style("flex: 1;"),
-        );
-        row
+        let mut horizontal_resizers = 0usize;
+        let mut vertical_resizers = 0usize;
+        self.render_editor_layout_node(
+            &split.layout,
+            &split,
+            &mut horizontal_resizers,
+            &mut vertical_resizers,
+            cx,
+        )
     }
 
-    fn render_editor_split_resizer(&mut self, cx: &mut Context<Self>) -> Div {
-        let dragging = self.resize_drag == Some(super::ResizeDrag::EditorSplit);
-        let class = if dragging {
-            "resizer resizer-v editor-split-resizer dragging"
+    fn render_editor_layout_node(
+        &mut self,
+        node: &EditorLayout,
+        split: &EditorSplit,
+        horizontal_resizers: &mut usize,
+        vertical_resizers: &mut usize,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        match node {
+            EditorLayout::Leaf(group) => {
+                let group = *group;
+                let focused = split.active_group == group;
+                let active_idx = if focused {
+                    self.active
+                } else {
+                    split
+                        .groups
+                        .get(group)
+                        .and_then(|g| g.active.or_else(|| g.tabs.first().copied()))
+                };
+                let tabs = split
+                    .groups
+                    .get(group)
+                    .map(|g| g.tabs.clone())
+                    .unwrap_or_default();
+                self.render_editor_group(group, active_idx, focused, &tabs, cx)
+                    .style("flex: 1; min-width: 0; min-height: 0;")
+            }
+            EditorLayout::Split {
+                id,
+                orientation,
+                children,
+                weights,
+            } => {
+                let horizontal = *orientation == SplitOrientation::Horizontal;
+                let mut container = div()
+                    .id(format!("editor-split-{id}"))
+                    .class(if horizontal {
+                        "editor-split horizontal"
+                    } else {
+                        "editor-split vertical"
+                    });
+                let count = children.len();
+                for (index, child) in children.iter().enumerate() {
+                    let weight = weights
+                        .get(index)
+                        .copied()
+                        .unwrap_or(1.0 / count.max(1) as f32)
+                        .max(0.0001);
+                    let style = format!(
+                        "flex: {:.5}; min-width: 0; min-height: 0;",
+                        weight
+                    );
+                    let child_el = self
+                        .render_editor_layout_node(
+                            child,
+                            split,
+                            horizontal_resizers,
+                            vertical_resizers,
+                            cx,
+                        )
+                        .style(style);
+                    container = container.child(child_el);
+                    if index + 1 < count {
+                        container = container.child(self.render_editor_split_resizer_at(
+                            *id,
+                            *orientation,
+                            index,
+                            horizontal_resizers,
+                            vertical_resizers,
+                            cx,
+                        ));
+                    }
+                }
+                container
+            }
+        }
+    }
+
+    fn render_editor_split_resizer_at(
+        &mut self,
+        node_id: usize,
+        orientation: SplitOrientation,
+        boundary: usize,
+        horizontal_resizers: &mut usize,
+        vertical_resizers: &mut usize,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let dragging = matches!(
+            self.resize_drag,
+            Some(super::ResizeDrag::EditorSplit {
+                node_id: active_node,
+                boundary: active_boundary,
+            }) if active_node == node_id && active_boundary == boundary
+        );
+        let horizontal = orientation == SplitOrientation::Horizontal;
+        let (id, class) = if horizontal {
+            let index = *horizontal_resizers;
+            *horizontal_resizers += 1;
+            let id = if index == 0 {
+                "editor-split-resizer".to_string()
+            } else {
+                format!("editor-split-resizer-{index}")
+            };
+            let class = if dragging {
+                "resizer resizer-v editor-split-resizer horizontal dragging"
+            } else {
+                "resizer resizer-v editor-split-resizer horizontal"
+            };
+            (id, class)
         } else {
-            "resizer resizer-v editor-split-resizer"
+            let index = *vertical_resizers;
+            *vertical_resizers += 1;
+            let id = if index == 0 {
+                "editor-split-resizer-v".to_string()
+            } else {
+                format!("editor-split-resizer-v-{index}")
+            };
+            let class = if dragging {
+                "resizer resizer-h editor-split-resizer vertical dragging"
+            } else {
+                "resizer resizer-h editor-split-resizer vertical"
+            };
+            (id, class)
         };
         div()
-            .id("editor-split-resizer")
+            .id(id)
             .class(class)
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
+                cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    this.resize_drag = Some(super::ResizeDrag::EditorSplit);
+                    this.resize_drag = Some(super::ResizeDrag::EditorSplit {
+                        node_id,
+                        boundary,
+                    });
                     cx.notify();
                 }),
             )
-            .on_double_click(cx.listener(|this, _, _, cx| {
+            .on_double_click(cx.listener(move |this, _, _, cx| {
                 if let Some(split) = this.split.as_mut() {
-                    split.ratio = 0.5;
+                    if split.layout.equalize(node_id, boundary) {
+                        split.sync_legacy();
+                        this.schedule_session_save();
+                    }
                 }
                 cx.notify();
             }))
@@ -1305,7 +1639,7 @@ impl Workbench {
         tabs: &[usize],
         cx: &mut Context<Self>,
     ) -> Div {
-        let class = match (focused, group == 1) {
+        let class = match (focused, group > 0) {
             (true, true) => "editor-group focused split-right",
             (true, false) => "editor-group focused",
             (false, true) => "editor-group split-right",
@@ -1442,8 +1776,14 @@ impl Workbench {
 
     pub(crate) fn render_editor_tab_menu_layer(&mut self, cx: &mut Context<Self>) -> Option<Div> {
         let (_group, x, y) = self.editor_tab_menu?;
-        let entries: [(&str, &str, &str, &str); 5] = [
+        let entries: [(&str, &str, &str, &str); 6] = [
             ("editor-tab-menu-split", "Split Editor Right", "Ctrl+\\", "view.split_editor"),
+            (
+                "editor-tab-menu-split-down",
+                "Split Editor Down",
+                "Ctrl+K Ctrl+\\",
+                "view.split_editor_down",
+            ),
             (
                 "editor-tab-menu-close-group",
                 "Close Editor Group",
@@ -1945,6 +2285,51 @@ impl Workbench {
         }
         let first_line = rows.first().map(|r| r.line).unwrap_or(0);
         let last_line = rows.last().map(|r| r.line).unwrap_or(0);
+        let semantic_by_line: HashMap<usize, Vec<SemanticTokenSpan>> = {
+            let open = &self.docs[idx];
+            match &open.semantic_tokens {
+                Some((version, spans)) if *version == open.doc.version => {
+                    let mut map: HashMap<usize, Vec<SemanticTokenSpan>> = HashMap::new();
+                    for &span in spans {
+                        if span.line >= first_line && span.line <= last_line {
+                            map.entry(span.line).or_default().push(span);
+                        }
+                    }
+                    map
+                }
+                _ => HashMap::new(),
+            }
+        };
+        let inlay_by_line: HashMap<usize, Vec<InlayHintSpan>> = {
+            let open = &self.docs[idx];
+            match &open.inlay_hints {
+                Some((version, hints)) if *version == open.doc.version => {
+                    let mut map: HashMap<usize, Vec<InlayHintSpan>> = HashMap::new();
+                    for hint in hints {
+                        if hint.line >= first_line && hint.line <= last_line {
+                            map.entry(hint.line).or_default().push(hint.clone());
+                        }
+                    }
+                    map
+                }
+                _ => HashMap::new(),
+            }
+        };
+        let code_lens_by_line: HashMap<usize, Vec<CodeLensSpan>> = {
+            let open = &self.docs[idx];
+            match &open.code_lenses {
+                Some((version, lenses)) if *version == open.doc.version => {
+                    let mut map: HashMap<usize, Vec<CodeLensSpan>> = HashMap::new();
+                    for lens in lenses {
+                        if lens.line >= first_line && lens.line <= last_line {
+                            map.entry(lens.line).or_default().push(lens.clone());
+                        }
+                    }
+                    map
+                }
+                _ => HashMap::new(),
+            }
+        };
 
         // Find matches for the visible lines and the widget's counter.
         let mut find_by_line: HashMap<usize, Vec<(usize, usize, bool)>> = HashMap::new();
@@ -1976,11 +2361,27 @@ impl Workbench {
         } else {
             cursor.line
         };
+        let cursor_hints = inlay_by_line
+            .get(&cursor.line)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let cursor_lenses = code_lens_by_line
+            .get(&cursor.line)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let cursor_disp = rows
             .get(current_row.saturating_sub(first_row))
             .filter(|rv| rv.row == current_row)
-            .map(|rv| segment_disp(rv, cursor.col))
-            .unwrap_or_else(|| display_col(&self.docs[idx].doc.line(cursor.line), cursor.col));
+            .map(|rv| {
+                segment_disp(rv, cursor.col)
+                    + inlay_shift_before(cursor_hints, rv.start_col, cursor.col)
+                    + code_lens_shift(cursor_lenses, rv)
+            })
+            .unwrap_or_else(|| {
+                display_col(&self.docs[idx].doc.line(cursor.line), cursor.col)
+                    + inlay_shift_before(cursor_hints, 0, cursor.col)
+                    + code_lens_shift_total(cursor_lenses)
+            });
 
         let mut layers: Vec<Div> = Vec::new();
 
@@ -2022,6 +2423,14 @@ impl Workbench {
         let mut rects: Vec<Div> = Vec::new();
         for rv in &rows {
             let y = rv.row as f32 * LINE_H - scroll_y;
+            let hints = inlay_by_line
+                .get(&rv.line)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let lenses = code_lens_by_line
+                .get(&rv.line)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
             if let Some((s, e)) = sel_range {
                 if rv.line >= s.line && rv.line <= e.line {
                     let sc_raw = if rv.line == s.line { s.col } else { 0 };
@@ -2034,8 +2443,12 @@ impl Workbench {
                     let ec = ec_raw.min(rv.end_col);
                     let empty_full = rv.line_len == 0 && rv.line < e.line;
                     if ec > sc || empty_full {
-                        let d0 = segment_disp(rv, sc);
-                        let d1 = segment_disp(rv, ec);
+                        let d0 = segment_disp(rv, sc)
+                            + inlay_shift_before(hints, rv.start_col, sc)
+                            + code_lens_shift(lenses, rv);
+                        let d1 = segment_disp(rv, ec)
+                            + inlay_shift_before(hints, rv.start_col, ec)
+                            + code_lens_shift(lenses, rv);
                         let x = gutter_w + TEXT_PAD + d0 as f32 * char_w - scroll_x;
                         let w = ((d1.saturating_sub(d0)) as f32 * char_w).max(4.0);
                         rects.push(
@@ -2056,8 +2469,13 @@ impl Workbench {
                     }
                     let sc = (*sc0).max(rv.start_col);
                     let ec = (*ec0).min(rv.end_col);
-                    let d0 = segment_disp(rv, sc);
-                    let d1 = segment_disp(rv, ec).max(d0 + 1);
+                    let d0 = segment_disp(rv, sc)
+                        + inlay_shift_before(hints, rv.start_col, sc)
+                        + code_lens_shift(lenses, rv);
+                    let d1 = (segment_disp(rv, ec)
+                        + inlay_shift_before(hints, rv.start_col, ec)
+                        + code_lens_shift(lenses, rv))
+                        .max(d0 + 1);
                     let x = gutter_w + TEXT_PAD + d0 as f32 * char_w - scroll_x;
                     let w = (d1 - d0) as f32 * char_w;
                     let class = if *is_current {
@@ -2117,11 +2535,24 @@ impl Workbench {
                 } else {
                     ec_raw.min(rv.end_col)
                 };
-                let d0 = segment_disp(rv, sc);
+                let hints = inlay_by_line
+                    .get(&rv.line)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let lenses = code_lens_by_line
+                    .get(&rv.line)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let d0 = segment_disp(rv, sc)
+                    + inlay_shift_before(hints, rv.start_col, sc)
+                    + code_lens_shift(lenses, rv);
                 let d1 = if is_point {
                     d0 + 1
                 } else {
-                    segment_disp(rv, ec).max(d0 + 1)
+                    (segment_disp(rv, ec)
+                        + inlay_shift_before(hints, rv.start_col, ec)
+                        + code_lens_shift(lenses, rv))
+                        .max(d0 + 1)
                 };
                 let x = gutter_w + TEXT_PAD + d0 as f32 * char_w - scroll_x;
                 let w = (d1 - d0) as f32 * char_w;
@@ -2155,7 +2586,17 @@ impl Workbench {
                 if rv.row != row_idx {
                     continue;
                 }
-                let dcol = segment_disp(rv, col);
+                let hints = inlay_by_line
+                    .get(&rv.line)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let lenses = code_lens_by_line
+                    .get(&rv.line)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let dcol = segment_disp(rv, col)
+                    + inlay_shift_before(hints, rv.start_col, col)
+                    + code_lens_shift(lenses, rv);
                 let x = gutter_w + TEXT_PAD + dcol as f32 * char_w - scroll_x;
                 let y = row_idx as f32 * LINE_H - scroll_y;
                 rects.push(
@@ -2173,10 +2614,15 @@ impl Workbench {
 
         // visible rows: tokens become colored spans
         let mut line_els: Vec<Div> = Vec::new();
+        let mut lens_els: Vec<Div> = Vec::new();
         let mut numbers: Vec<Div> = Vec::new();
         for rv in &rows {
             let y = rv.row as f32 * LINE_H - scroll_y;
             let tokens = self.docs[idx].doc.highlight_line_ref(rv.line);
+            let semantic = semantic_by_line
+                .get(&rv.line)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
             let start_byte = if rv.start_col == 0 {
                 0
             } else {
@@ -2187,75 +2633,209 @@ impl Workbench {
             } else {
                 byte_of_col(&rv.text, rv.end_col)
             };
+            let line_inlays = inlay_by_line
+                .get(&rv.line)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let row_hints: Vec<(usize, usize, &InlayHintSpan)> = line_inlays
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, hint)| {
+                    let include = (hint.col >= rv.start_col && hint.col < rv.end_col)
+                        || (hint.col == rv.line_len && rv.end_col == rv.line_len);
+                    if !include {
+                        return None;
+                    }
+                    let byte = byte_of_col(&rv.text, hint.col.min(rv.line_len))
+                        .clamp(start_byte, end_byte);
+                    Some((byte, idx, hint))
+                })
+                .collect();
 
             let mut spans: Vec<AnyElement> = Vec::new();
             let mut disp = 0usize;
-            let emit = |s: usize,
-                        e: usize,
-                        style: Option<SpanStyle>,
-                        spans: &mut Vec<AnyElement>,
-                        disp: &mut usize| {
-                if e <= s {
-                    return;
-                }
-                let (expanded, next) = expand_tabs_with_width(&rv.text[s..e], *disp);
-                *disp = next;
-                match style.unwrap_or(SpanStyle::Inherit) {
-                    SpanStyle::Inherit => spans.push(expanded.into_any_element()),
-                    SpanStyle::Class(c) => {
-                        spans.push(span().class(c).child(expanded).into_any_element())
+            let row_lenses = if rv.first_seg && rv.start_col == 0 {
+                code_lens_by_line
+                    .get(&rv.line)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[])
+            } else {
+                &[]
+            };
+            let lens_shift_cells: usize = row_lenses.iter().map(code_lens_width).sum();
+            let mut lens_x = text_left;
+            for (lens_idx, lens) in row_lenses.iter().enumerate() {
+                let command = lens.command.clone();
+                let arguments = lens.arguments.clone();
+                let title = format!("▶ {}", lens.title);
+                lens_els.push(
+                    div()
+                        .id(format!("code-lens-{}-{}", rv.line, lens_idx))
+                        .class("code-lens")
+                        .left(px(lens_x))
+                        .top(px(y))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.focus = FocusArea::Editor;
+                            this.execute_code_lens_command(&command, arguments.clone(), window, cx);
+                        }))
+                        .child(title),
+                );
+                lens_x += code_lens_width(lens) as f32 * char_w;
+            }
+            if row_hints.is_empty() && semantic.is_empty() {
+                let emit = |s: usize,
+                            e: usize,
+                            style: Option<SpanStyle>,
+                            spans: &mut Vec<AnyElement>,
+                            disp: &mut usize| {
+                    if e <= s {
+                        return;
+                    }
+                    let (expanded, next) = expand_tabs_with_width(&rv.text[s..e], *disp);
+                    *disp = next;
+                    match style.unwrap_or(SpanStyle::Inherit) {
+                        SpanStyle::Inherit => spans.push(expanded.into_any_element()),
+                        SpanStyle::Class(c) => {
+                            spans.push(span().class(c).child(expanded).into_any_element())
+                        }
+                    }
+                };
+                let mut run_style: Option<SpanStyle> = None;
+                let mut run_start = start_byte;
+                let mut run_end = start_byte;
+                for tok in tokens {
+                    let ts = tok.start.max(start_byte).min(end_byte);
+                    let te = tok.end.min(end_byte).max(ts);
+                    if te <= ts {
+                        continue;
+                    }
+                    let style = token_style(tok.kind);
+                    if run_style.is_none() {
+                        run_start = start_byte;
+                        run_end = te;
+                        run_style = Some(style);
+                    } else if run_style == Some(style) {
+                        run_end = te;
+                    } else {
+                        emit(run_start, run_end, run_style, &mut spans, &mut disp);
+                        run_start = run_end;
+                        run_end = te;
+                        run_style = Some(style);
                     }
                 }
-            };
-            // Merge adjacent runs with the same style. Punctuation/operators
-            // inherit the line color, so they become bare text children instead
-            // of styled BUI elements; this cuts each highlighted line from ~13
-            // elements to ~5 spans plus text runs.
-            let mut run_style: Option<SpanStyle> = None;
-            let mut run_start = start_byte;
-            let mut run_end = start_byte;
-            for tok in tokens {
-                let ts = tok.start.max(start_byte).min(end_byte);
-                let te = tok.end.min(end_byte).max(ts);
-                if te <= ts {
-                    continue;
+                if let Some(style) = run_style {
+                    run_end = end_byte.max(run_end);
+                    emit(run_start, run_end, Some(style), &mut spans, &mut disp);
+                } else if start_byte < end_byte {
+                    emit(start_byte, end_byte, None, &mut spans, &mut disp);
                 }
-                let style = token_style(tok.kind);
-                if run_style.is_none() {
-                    run_start = start_byte;
-                    run_end = te;
-                    run_style = Some(style);
-                } else if run_style == Some(style) {
-                    run_end = te;
-                } else {
-                    emit(run_start, run_end, run_style, &mut spans, &mut disp);
-                    run_start = run_end;
-                    run_end = te;
-                    run_style = Some(style);
+            } else if row_hints.is_empty() {
+                for run in build_line_runs(tokens, semantic, start_byte, end_byte, rv.line) {
+                    let expanded = if run.end <= run.start {
+                        continue;
+                    } else {
+                        let (expanded, next) =
+                            expand_tabs_with_width(&rv.text[run.start..run.end], disp);
+                        disp = next;
+                        expanded
+                    };
+                    let class = match run.style {
+                        SpanStyle::Inherit => None,
+                        SpanStyle::Class(c) => Some(c),
+                    };
+                    if let Some(sem_idx) = run.sem {
+                        let mut token_el =
+                            span().id(format!("sem-token-{}-{}", rv.row, sem_idx));
+                        if let Some(class) = class {
+                            token_el = token_el.class(class);
+                        }
+                        spans.push(token_el.child(expanded).into_any_element());
+                    } else if let Some(class) = class {
+                        spans.push(span().class(class).child(expanded).into_any_element());
+                    } else {
+                        spans.push(expanded.into_any_element());
+                    }
                 }
-            }
-            if let Some(style) = run_style {
-                // Include any trailing whitespace in the last token's run.
-                run_end = end_byte.max(run_end);
-                emit(run_start, run_end, Some(style), &mut spans, &mut disp);
-            } else if start_byte < end_byte {
-                emit(start_byte, end_byte, None, &mut spans, &mut disp);
+            } else {
+                let runs = build_line_runs(tokens, semantic, start_byte, end_byte, rv.line);
+                let mut boundaries: Vec<usize> = vec![start_byte, end_byte];
+                for run in &runs {
+                    boundaries.push(run.start);
+                    boundaries.push(run.end);
+                }
+                for &(byte, _, _) in &row_hints {
+                    boundaries.push(byte);
+                }
+                boundaries.sort_unstable();
+                boundaries.dedup();
+                let mut hint_ptr = 0usize;
+                let mut run_idx = 0usize;
+                for interval in boundaries.windows(2) {
+                    let s = interval[0];
+                    let e = interval[1];
+                    while hint_ptr < row_hints.len() && row_hints[hint_ptr].0 <= s {
+                        let (_, idx, hint) = row_hints[hint_ptr];
+                        emit_inlay_hint(&mut spans, &mut disp, rv.row, idx, hint);
+                        hint_ptr += 1;
+                    }
+                    if e <= s {
+                        continue;
+                    }
+                    while run_idx < runs.len() && runs[run_idx].end <= s {
+                        run_idx += 1;
+                    }
+                    let (style, sem, run_start) = runs
+                        .get(run_idx)
+                        .filter(|run| run.start <= s && run.end >= e)
+                        .map(|run| (run.style, run.sem, run.start))
+                        .unwrap_or((SpanStyle::Inherit, None, s));
+                    let (expanded, next) =
+                        expand_tabs_with_width(&rv.text[s..e], disp);
+                    disp = next;
+                    let class = match style {
+                        SpanStyle::Inherit => None,
+                        SpanStyle::Class(c) => Some(c),
+                    };
+                    if let Some(sem_idx) = sem {
+                        let id = if s == run_start {
+                            format!("sem-token-{}-{}", rv.row, sem_idx)
+                        } else {
+                            format!("sem-token-{}-{}-{}", rv.row, sem_idx, s)
+                        };
+                        let mut token_el = span().id(id);
+                        if let Some(class) = class {
+                            token_el = token_el.class(class);
+                        }
+                        spans.push(token_el.child(expanded).into_any_element());
+                    } else if let Some(class) = class {
+                        spans.push(span().class(class).child(expanded).into_any_element());
+                    } else {
+                        spans.push(expanded.into_any_element());
+                    }
+                }
+                while hint_ptr < row_hints.len() && row_hints[hint_ptr].0 <= end_byte {
+                    let (_, idx, hint) = row_hints[hint_ptr];
+                    emit_inlay_hint(&mut spans, &mut disp, rv.row, idx, hint);
+                    hint_ptr += 1;
+                }
             }
 
             // Row ids are only needed for wrap/fold tests and debugging;
             // skipping them on the unwrapped fast path keeps per-frame BUI
             // element bookkeeping minimal for large files.
+            let line_left = text_left + lens_shift_cells as f32 * char_w;
             let mut line_el = if wrap.is_some() {
                 div()
                     .id(format!("code-row-{}", rv.row))
                     .class("code-line code")
                     .top(px(y))
-                    .left(px(text_left))
+                    .left(px(line_left))
             } else {
                 div()
                     .class("code-line code")
                     .top(px(y))
-                    .left(px(text_left))
+                    .left(px(line_left))
             };
             line_el = line_el.children(spans);
             if rv.folded {
@@ -2330,6 +2910,40 @@ impl Workbench {
             }
         }
         layers.extend(line_els);
+        layers.extend(lens_els);
+
+        // inline breakpoints (column-specific)
+        for bp in &debug_breakpoints {
+            let Some(column) = bp.column else {
+                continue;
+            };
+            let Some(rv) = rows
+                .iter()
+                .find(|rv| rv.line == bp.line && rv.first_seg)
+            else {
+                continue;
+            };
+            let y = rv.row as f32 * LINE_H - scroll_y;
+            if y + LINE_H < 0.0 || y > vp_h {
+                continue;
+            }
+            let dcol = segment_disp(rv, column);
+            let x = gutter_w + TEXT_PAD + dcol as f32 * char_w - scroll_x;
+            let class = if !bp.enabled {
+                "inline-breakpoint-dot disabled"
+            } else if !bp.verified {
+                "inline-breakpoint-dot unverified"
+            } else {
+                "inline-breakpoint-dot verified"
+            };
+            layers.push(
+                div()
+                    .id(format!("inline-breakpoint-{}-{}", bp.line, column))
+                    .class(class)
+                    .left(px(x - 4.0))
+                    .top(px(y + 5.0)),
+            );
+        }
 
         // inline completion ghost text
         let ghost_text = if focused && show_cursor {
@@ -2408,7 +3022,17 @@ impl Workbench {
             if rv.row != row_idx {
                 continue;
             }
-            let dcol = segment_disp(rv, pos.col);
+            let hints = inlay_by_line
+                .get(&rv.line)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let lenses = code_lens_by_line
+                .get(&rv.line)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let dcol = segment_disp(rv, pos.col)
+                + inlay_shift_before(hints, rv.start_col, pos.col)
+                + code_lens_shift(lenses, rv);
             let x = gutter_w + TEXT_PAD + dcol as f32 * char_w - scroll_x;
             let y = row_idx as f32 * LINE_H - scroll_y;
             layers.push(
@@ -2511,6 +3135,8 @@ impl Workbench {
                     this.focus = FocusArea::Editor;
                     this.completion = None;
                     this.hover = None;
+                    this.signature_help = None;
+                    this.signature_help_pending = false;
                     if let Some(pos) = this.position_from_point(e.position.x.0, e.position.y.0) {
                         if e.modifiers.alt {
                             this.add_extra_cursor_at(pos);
@@ -2815,6 +3441,9 @@ impl Workbench {
             if let Some(popup) = self.render_completion_popup(cx) {
                 viewport = viewport.child(popup);
             }
+            if let Some(popup) = self.render_signature_popup(cx) {
+                viewport = viewport.child(popup);
+            }
             if let Some(popup) = self.render_hover_popup(cx) {
                 viewport = viewport.child(popup);
             }
@@ -2921,5 +3550,53 @@ impl Workbench {
             );
         let _ = &mut minimap;
         minimap
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inlay_hint_shift_uses_padding_and_columns() {
+        let hint = InlayHintSpan {
+            line: 0,
+            col: 2,
+            label: ": i32".into(),
+            kind: Some(1),
+            padding_left: true,
+            padding_right: false,
+            tooltip: String::new(),
+        };
+        let hints = vec![hint];
+        assert_eq!(inlay_shift_before(&hints, 0, 2), 0);
+        assert_eq!(inlay_shift_before(&hints, 0, 3), 6);
+        assert_eq!(inlay_shift_before(&hints, 3, 6), 0);
+    }
+
+    #[test]
+    fn semantic_runs_override_syntax_tokens() {
+        let syntax = vec![Token {
+            start: 0,
+            end: 12,
+            kind: TokenKind::Keyword,
+        }];
+        let semantic = vec![SemanticTokenSpan {
+            line: 0,
+            start: 3,
+            end: 8,
+            kind: TokenKind::Function,
+        }];
+        let runs = build_line_runs(&syntax, &semantic, 0, 12, 0);
+        assert_eq!(runs.len(), 3);
+        assert_eq!((runs[0].start, runs[0].end), (0, 3));
+        assert!(runs[0].sem.is_none());
+        assert_eq!(runs[0].style, SpanStyle::Class("tk-keyword"));
+        assert_eq!((runs[1].start, runs[1].end), (3, 8));
+        assert_eq!(runs[1].sem, Some(0));
+        assert_eq!(runs[1].style, SpanStyle::Class("tk-function"));
+        assert_eq!((runs[2].start, runs[2].end), (8, 12));
+        assert!(runs[2].sem.is_none());
+        assert_eq!(runs[2].style, SpanStyle::Class("tk-keyword"));
     }
 }
