@@ -58,6 +58,17 @@ fn breakpoint_index(list: &[Breakpoint], line: usize, column: Option<usize>) -> 
         .position(|breakpoint| breakpoint.line == line && breakpoint.column == column)
 }
 
+/// Reset verification for source breakpoints matched by a response and drop
+/// stale verification state for every breakpoint omitted from it.
+fn clear_omitted_verification(list: &mut [Breakpoint], present: impl Fn(&Breakpoint) -> bool) {
+    for breakpoint in list {
+        breakpoint.verified = false;
+        if !present(breakpoint) {
+            breakpoint.dap_id = None;
+        }
+    }
+}
+
 /// All user breakpoints, grouped by canonicalized file path and sorted by
 /// `(line, column)` (line breakpoints sort before inline breakpoints). Survives
 /// debug sessions and workspace reloads.
@@ -157,6 +168,7 @@ impl BreakpointStore {
         if bp.enabled != enabled {
             bp.enabled = enabled;
             bp.verified = false;
+            bp.dap_id = None;
         }
         true
     }
@@ -190,7 +202,9 @@ impl BreakpointStore {
         self.by_path.clear();
     }
 
-    /// Mark breakpoints from a `setBreakpoints` response by request position.
+    /// Mark breakpoints from a `setBreakpoints` response by exact position.
+    /// Any breakpoint omitted from `updates` loses its previous verification
+    /// state and adapter id, since it was not part of the latest response.
     pub fn apply_verified_entries(
         &mut self,
         path: &Path,
@@ -200,14 +214,13 @@ impl BreakpointStore {
         let Some(list) = self.by_path.get_mut(&path) else {
             return;
         };
+        clear_omitted_verification(list, |breakpoint| {
+            updates
+                .iter()
+                .any(|&(line, column, _)| breakpoint.line == line && breakpoint.column == column)
+        });
         for &(line, column, verified) in updates {
-            if let Some(index) = breakpoint_index(list, line, column).or_else(|| {
-                if column.is_none() {
-                    list.iter().position(|bp| bp.line == line)
-                } else {
-                    None
-                }
-            }) {
+            if let Some(index) = breakpoint_index(list, line, column) {
                 list[index].verified = verified;
             }
         }
@@ -216,11 +229,18 @@ impl BreakpointStore {
     /// Mark line breakpoints from a `setBreakpoints` response. `lines` are
     /// zero-based lines in response order.
     pub fn apply_verified(&mut self, path: &Path, updates: &[(usize, bool)]) {
-        let mapped: Vec<(usize, Option<usize>, bool)> = updates
-            .iter()
-            .map(|&(line, verified)| (line, None, verified))
-            .collect();
-        self.apply_verified_entries(path, &mapped);
+        let path = normalize_debug_path(path);
+        let Some(list) = self.by_path.get_mut(&path) else {
+            return;
+        };
+        clear_omitted_verification(list, |breakpoint| {
+            breakpoint.column.is_none() && updates.iter().any(|&(line, _)| breakpoint.line == line)
+        });
+        for &(line, verified) in updates {
+            if let Some(index) = breakpoint_index(list, line, None) {
+                list[index].verified = verified;
+            }
+        }
     }
 
     /// Update condition / hit-condition / logpoint metadata for a breakpoint.
@@ -245,10 +265,20 @@ impl BreakpointStore {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
         };
+        let condition = clean(condition);
+        let hit_condition = clean(hit_condition);
+        let log_message = clean(log_message);
         let bp = &mut list[index];
-        bp.condition = clean(condition);
-        bp.hit_condition = clean(hit_condition);
-        bp.log_message = clean(log_message);
+        let changed = bp.condition != condition
+            || bp.hit_condition != hit_condition
+            || bp.log_message != log_message;
+        bp.condition = condition;
+        bp.hit_condition = hit_condition;
+        bp.log_message = log_message;
+        if changed {
+            bp.verified = false;
+            bp.dap_id = None;
+        }
         true
     }
 
@@ -317,12 +347,7 @@ impl BreakpointStore {
         self.at_position(path, line, None)
     }
 
-    pub fn record_hit_at(
-        &mut self,
-        path: &Path,
-        line: usize,
-        column: Option<usize>,
-    ) -> u64 {
+    pub fn record_hit_at(&mut self, path: &Path, line: usize, column: Option<usize>) -> u64 {
         let path = normalize_debug_path(path);
         let Some(list) = self.by_path.get_mut(&path) else {
             return 0;
@@ -355,13 +380,8 @@ impl BreakpointStore {
         self.by_path.values().map(Vec::len).sum()
     }
 
-    /// `Some(enabled)` when a line breakpoint exists on `line`.
-    pub fn state_for_at(
-        &self,
-        path: &Path,
-        line: usize,
-        column: Option<usize>,
-    ) -> Option<bool> {
+    /// `Some(enabled)` when a breakpoint exists at the exact position.
+    pub fn state_for_at(&self, path: &Path, line: usize, column: Option<usize>) -> Option<bool> {
         let path = normalize_debug_path(path);
         let list = self.by_path.get(&path)?;
         let index = breakpoint_index(list, line, column)?;
@@ -388,12 +408,7 @@ impl BreakpointStore {
         let path = normalize_debug_path(path);
         self.by_path
             .get(&path)
-            .map(|list| {
-                list.iter()
-                    .filter(|bp| bp.enabled)
-                    .cloned()
-                    .collect()
-            })
+            .map(|list| list.iter().filter(|bp| bp.enabled).cloned().collect())
             .unwrap_or_default()
     }
 
@@ -1174,7 +1189,10 @@ mod tests {
         assert_eq!(store.record_hit(&a, 1), 1);
         assert_eq!(store.record_hit(&a, 1), 2);
         assert_eq!(store.at_line(&a, 1).unwrap().hits, 2);
-        assert_eq!(store.at_line(&a, 1).unwrap().condition.as_deref(), Some("x > 1"));
+        assert_eq!(
+            store.at_line(&a, 1).unwrap().condition.as_deref(),
+            Some("x > 1")
+        );
         assert!(store.toggle_inline(&a, 1, 5));
         let inline = store.at_position(&a, 1, Some(5)).unwrap();
         assert_eq!(inline.column, Some(5));
@@ -1201,6 +1219,227 @@ mod tests {
         assert_eq!(store.len(), 1);
         store.clear();
         assert!(store.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn breakpoint_reconciliation_is_exact_and_clears_omitted_state() {
+        let dir = temp("bp-reconcile");
+        let a = dir.join("a.rs");
+        std::fs::write(&a, "").unwrap();
+        let mut store = BreakpointStore::default();
+        assert!(store.add(&a, 4));
+        assert!(store.add_at(&a, 4, Some(3)));
+        assert!(store.add_at(&a, 4, Some(7)));
+        assert!(store.add(&a, 9));
+        assert!(store.set_dap_id_at(&a, 4, None, 11));
+        assert!(store.set_dap_id_at(&a, 4, Some(3), 12));
+        assert!(store.set_dap_id_at(&a, 4, Some(7), 13));
+        assert!(store.set_dap_id(&a, 9, 14));
+        store.apply_verified_entries(
+            &a,
+            &[
+                (4, None, true),
+                (4, Some(3), true),
+                (4, Some(7), true),
+                (9, None, true),
+            ],
+        );
+        for (id, line, column) in [
+            (11, 4, None),
+            (12, 4, Some(3)),
+            (13, 4, Some(7)),
+            (14, 9, None),
+        ] {
+            let bp = store.by_dap_id(id).expect("id maps back");
+            assert_eq!(bp.line, line);
+            assert_eq!(bp.column, column);
+            assert!(bp.verified);
+        }
+        assert!(store.by_dap_id(99).is_none());
+
+        // Updating only one column on a shared line leaves the other positions
+        // unverified and drops their stale adapter ids, while the matched
+        // position keeps its id.
+        store.apply_verified_entries(&a, &[(4, Some(3), true)]);
+        let line_bp = store.at_position(&a, 4, None).unwrap();
+        assert!(!line_bp.verified);
+        assert_eq!(line_bp.dap_id, None);
+        let col7_bp = store.at_position(&a, 4, Some(7)).unwrap();
+        assert!(!col7_bp.verified);
+        assert_eq!(col7_bp.dap_id, None);
+        let line9_bp = store.at_position(&a, 9, None).unwrap();
+        assert!(!line9_bp.verified);
+        assert_eq!(line9_bp.dap_id, None);
+        assert!(store.by_dap_id(11).is_none());
+        assert!(store.by_dap_id(13).is_none());
+        assert!(store.by_dap_id(14).is_none());
+        let inline_bp = store.at_position(&a, 4, Some(3)).unwrap();
+        assert!(inline_bp.verified);
+        assert_eq!(inline_bp.dap_id, Some(12));
+
+        // Line-only reconciliation also clears inline breakpoints.
+        store.apply_verified_entries(
+            &a,
+            &[(4, None, true), (4, Some(3), true), (4, Some(7), true)],
+        );
+        store.apply_verified(&a, &[(4, true)]);
+        assert!(store.at_position(&a, 4, None).unwrap().verified);
+        assert!(!store.at_position(&a, 4, Some(3)).unwrap().verified);
+        assert!(!store.at_position(&a, 4, Some(7)).unwrap().verified);
+
+        // Metadata edits clear verification and the stale adapter id...
+        store.apply_verified_entries(&a, &[(4, Some(3), true)]);
+        assert!(store.set_dap_id_at(&a, 4, Some(3), 22));
+        assert!(store.set_metadata_at(&a, 4, Some(3), Some("x == 1".into()), None, None));
+        let inline_bp = store.at_position(&a, 4, Some(3)).unwrap();
+        assert!(!inline_bp.verified);
+        assert_eq!(inline_bp.dap_id, None);
+        assert!(store.by_dap_id(22).is_none());
+
+        // ...while rewriting equivalent metadata preserves verification and id.
+        store.apply_verified_entries(&a, &[(4, Some(3), true)]);
+        assert!(store.set_dap_id_at(&a, 4, Some(3), 33));
+        assert!(store.set_metadata_at(
+            &a,
+            4,
+            Some(3),
+            Some("  x == 1  ".into()),
+            Some(String::new()),
+            Some("   ".into()),
+        ));
+        let inline_bp = store.at_position(&a, 4, Some(3)).unwrap();
+        assert!(inline_bp.verified);
+        assert_eq!(inline_bp.dap_id, Some(33));
+        assert_eq!(store.by_dap_id(33).unwrap().dap_id, Some(33));
+
+        // Hit-condition and logpoint edits also invalidate.
+        assert!(store.set_metadata_at(
+            &a,
+            4,
+            Some(3),
+            Some("x == 1".into()),
+            Some("2".into()),
+            None,
+        ));
+        assert!(!store.at_position(&a, 4, Some(3)).unwrap().verified);
+        assert!(store.by_dap_id(33).is_none());
+
+        store.apply_verified_entries(&a, &[(4, Some(3), true)]);
+        assert!(store.set_dap_id_at(&a, 4, Some(3), 44));
+        assert!(store.set_metadata_at(
+            &a,
+            4,
+            Some(3),
+            Some("x == 1".into()),
+            Some("2".into()),
+            Some("x={x}".into()),
+        ));
+        let inline_bp = store.at_position(&a, 4, Some(3)).unwrap();
+        assert!(!inline_bp.verified);
+        assert_eq!(inline_bp.dap_id, None);
+
+        store.apply_verified_entries(&a, &[(4, Some(3), true)]);
+        assert!(store.set_dap_id_at(&a, 4, Some(3), 45));
+        assert!(store.set_metadata_at(
+            &a,
+            4,
+            Some(3),
+            Some("x == 1".into()),
+            Some("2".into()),
+            None,
+        ));
+        let inline_bp = store.at_position(&a, 4, Some(3)).unwrap();
+        assert!(!inline_bp.verified);
+        assert_eq!(inline_bp.dap_id, None);
+
+        // Redundant enable calls preserve state; actual toggles clear it.
+        store.apply_verified_entries(&a, &[(4, Some(3), true)]);
+        assert!(store.set_dap_id_at(&a, 4, Some(3), 55));
+        assert!(store.set_enabled_at(&a, 4, Some(3), true));
+        let inline_bp = store.at_position(&a, 4, Some(3)).unwrap();
+        assert!(inline_bp.verified);
+        assert_eq!(inline_bp.dap_id, Some(55));
+        assert!(store.set_enabled_at(&a, 4, Some(3), false));
+        let inline_bp = store.at_position(&a, 4, Some(3)).unwrap();
+        assert!(!inline_bp.enabled);
+        assert!(!inline_bp.verified);
+        assert_eq!(inline_bp.dap_id, None);
+        assert!(store.by_dap_id(55).is_none());
+
+        store.apply_verified_entries(&a, &[(4, Some(3), true)]);
+        assert!(store.set_dap_id_at(&a, 4, Some(3), 66));
+        assert!(store.set_enabled_at(&a, 4, Some(3), true));
+        let inline_bp = store.at_position(&a, 4, Some(3)).unwrap();
+        assert!(inline_bp.enabled);
+        assert!(!inline_bp.verified);
+        assert_eq!(inline_bp.dap_id, None);
+        assert!(store.by_dap_id(66).is_none());
+
+        // An empty response clears pending verification without dropping breakpoints.
+        store.apply_verified_entries(&a, &[]);
+        assert!(store
+            .for_path(&a)
+            .iter()
+            .all(|bp| !bp.verified && bp.dap_id.is_none()));
+        assert_eq!(store.len(), 4);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn breakpoint_store_missing_entries_and_fallbacks_are_safe() {
+        let dir = temp("bp-edge");
+        let a = dir.join("a.rs");
+        let missing = dir.join("missing.rs");
+        std::fs::write(&a, "").unwrap();
+        let mut store = BreakpointStore::default();
+
+        // Operations on unknown paths/positions are no-ops and never panic.
+        assert!(!store.set_enabled_at(&missing, 2, Some(1), false));
+        assert!(!store.set_metadata_at(&missing, 2, Some(1), Some("x".into()), None, None,));
+        assert!(!store.set_dap_id_at(&missing, 2, Some(1), 1));
+        assert!(!store.remove_at(&missing, 2, Some(1)));
+        assert_eq!(store.record_hit_at(&missing, 2, Some(1)), 0);
+        assert_eq!(store.state_for_at(&missing, 2, Some(1)), None);
+        assert!(store.at_position(&missing, 2, Some(1)).is_none());
+        assert!(store.by_dap_id(1).is_none());
+        assert!(store.for_path(&missing).is_empty());
+        assert!(store.enabled_breakpoints(&missing).is_empty());
+        assert!(store.enabled_lines(&missing).is_empty());
+        store.apply_verified_entries(&missing, &[(2, Some(1), true)]);
+        store.apply_verified(&missing, &[(2, true)]);
+        assert!(store.is_empty());
+
+        // Same-line fallback order: exact column, line breakpoint, any on line.
+        assert!(store.add_at(&a, 5, Some(8)));
+        assert!(store.add_at(&a, 5, Some(2)));
+        assert!(store.add(&a, 5));
+        assert!(store.add_at(&a, 6, Some(4)));
+        assert!(!store.add_at(&a, 5, Some(8)), "duplicates rejected");
+        let exact = store.at_position(&a, 5, Some(8)).unwrap();
+        assert_eq!(exact.column, Some(8));
+        let fallback_line = store.at_position(&a, 5, Some(5)).unwrap();
+        assert_eq!(fallback_line.column, None);
+        let inline_only = store.at_position(&a, 6, Some(9)).unwrap();
+        assert_eq!(inline_only.column, Some(4));
+        assert!(store.at_position(&a, 7, Some(0)).is_none());
+
+        // Stored breakpoints sort line-first, with the line breakpoint before
+        // inline columns.
+        let columns: Vec<Option<usize>> = store.for_path(&a).iter().map(|bp| bp.column).collect();
+        assert_eq!(columns, vec![None, Some(2), Some(8), Some(4)]);
+
+        // Unknown positions within a known file are safe no-ops.
+        assert!(!store.set_enabled_at(&a, 5, Some(9), false));
+        assert!(!store.set_metadata_at(&a, 5, Some(9), Some("x".into()), None, None));
+        assert!(!store.set_dap_id_at(&a, 5, Some(9), 2));
+        assert_eq!(store.record_hit_at(&a, 5, Some(9)), 0);
+        assert_eq!(store.state_for_at(&a, 5, Some(9)), None);
+
+        // Hit counters saturate instead of overflowing.
+        let canonical = a.canonicalize().unwrap();
+        store.by_path.get_mut(&canonical).unwrap()[0].hits = u64::MAX;
+        assert_eq!(store.record_hit_at(&a, 5, None), u64::MAX);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1255,21 +1494,17 @@ mod tests {
 
     #[test]
     fn launch_config_parse_errors_are_specific() {
-        assert!(
-            parse_launch_configs("{}")
-                .unwrap_err()
-                .contains("configurations")
-        );
+        assert!(parse_launch_configs("{}")
+            .unwrap_err()
+            .contains("configurations"));
         assert!(
             parse_launch_configs(r#"{"configurations":[{"type":"mock"}]}"#)
                 .unwrap_err()
                 .contains("no name")
         );
-        assert!(
-            parse_launch_configs(r#"{"configurations":[{"name":"x"}]}"#)
-                .unwrap_err()
-                .contains("no debugger type")
-        );
+        assert!(parse_launch_configs(r#"{"configurations":[{"name":"x"}]}"#)
+            .unwrap_err()
+            .contains("no debugger type"));
         let dir = temp("missing-launch");
         assert!(load_launch_configs(&dir).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
