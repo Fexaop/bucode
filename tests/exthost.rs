@@ -5,6 +5,7 @@
 // host/shim extraction, JSON-lines protocol and fixture extensions written to
 // temporary directories.
 
+use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -21,6 +22,22 @@ use serde_json::{Value, json};
 
 static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+thread_local! {
+    static TEMP_DIR_GUARDS: RefCell<Vec<TempDirGuard>> = RefCell::new(Vec::new());
+}
+
+fn register_temp_dir(path: &Path) {
+    TEMP_DIR_GUARDS.with(|guards| guards.borrow_mut().push(TempDirGuard(path.to_path_buf())));
+}
+
 fn temp_root(name: &str) -> PathBuf {
     let n = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
     let dir = std::env::temp_dir().join(format!(
@@ -31,6 +48,7 @@ fn temp_root(name: &str) -> PathBuf {
     ));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
+    register_temp_dir(&dir);
     dir
 }
 
@@ -1015,7 +1033,9 @@ exports.activate = function () {
 
 #[test]
 fn send_serializes_messages_for_protocol() {
-    // The enum serialization is part of the stdin protocol contract.
+    // The enum serialization is part of the stdin protocol contract: every
+    // variant is internally tagged with camelCase `type`, renamed fields keep
+    // the host's expected spelling, and omitted optionals stay absent.
     let value = serde_json::to_value(ExtHostMessage::AckEdit { id: 3, ok: true }).unwrap();
     assert_eq!(value, json!({ "type": "ackEdit", "id": 3, "ok": true }));
     let value = serde_json::to_value(ExtHostMessage::AckSettingUpdate {
@@ -1028,6 +1048,46 @@ fn send_serializes_messages_for_protocol() {
         value,
         json!({ "type": "ackSettingUpdate", "id": 4, "ok": false, "error": "denied" })
     );
+    let value = serde_json::to_value(ExtHostMessage::AckSettingUpdate {
+        id: 5,
+        ok: true,
+        error: None,
+    })
+    .unwrap();
+    assert_eq!(value, json!({ "type": "ackSettingUpdate", "id": 5, "ok": true }));
+
+    let value = serde_json::to_value(ExtHostMessage::ExecuteCommand {
+        id: 6,
+        command: "sample.hello".into(),
+        args: vec![json!("one"), json!({ "n": 2 })],
+    })
+    .unwrap();
+    assert_eq!(
+        value,
+        json!({
+            "type": "executeCommand",
+            "id": 6,
+            "command": "sample.hello",
+            "args": ["one", { "n": 2 }]
+        })
+    );
+    let value = serde_json::to_value(ExtHostMessage::DidOpen {
+        path: PathBuf::from("/tmp/a.py"),
+        language_id: "python".into(),
+        text: "x\r\ny".into(),
+        version: 0,
+    })
+    .unwrap();
+    assert_eq!(
+        value,
+        json!({
+            "type": "didOpen",
+            "path": "/tmp/a.py",
+            "languageId": "python",
+            "text": "x\r\ny",
+            "version": 0
+        })
+    );
     let value = serde_json::to_value(ExtHostMessage::DidChange {
         path: PathBuf::from("/tmp/a"),
         text: "x".into(),
@@ -1038,6 +1098,38 @@ fn send_serializes_messages_for_protocol() {
         value,
         json!({ "type": "didChange", "path": "/tmp/a", "text": "x", "version": 4 })
     );
+    let value = serde_json::to_value(ExtHostMessage::DidSave {
+        path: PathBuf::from("/tmp/a"),
+    })
+    .unwrap();
+    assert_eq!(value, json!({ "type": "didSave", "path": "/tmp/a" }));
+    let value = serde_json::to_value(ExtHostMessage::DidClose {
+        path: PathBuf::from("/tmp/a"),
+    })
+    .unwrap();
+    assert_eq!(value, json!({ "type": "didClose", "path": "/tmp/a" }));
+    let value = serde_json::to_value(ExtHostMessage::FileSystemEvent {
+        kind: "change".into(),
+        path: PathBuf::from("/tmp/a"),
+    })
+    .unwrap();
+    assert_eq!(
+        value,
+        json!({ "type": "fileSystemEvent", "kind": "change", "path": "/tmp/a" })
+    );
+    let value = serde_json::to_value(ExtHostMessage::Ack {
+        id: 7,
+        ok: true,
+        error: None,
+        value: Some(json!({ "ready": true })),
+    })
+    .unwrap();
+    assert_eq!(
+        value,
+        json!({ "type": "ack", "id": 7, "ok": true, "value": { "ready": true } })
+    );
+    let value = serde_json::to_value(ExtHostMessage::Shutdown).unwrap();
+    assert_eq!(value, json!({ "type": "shutdown" }));
 }
 
 #[test]
@@ -1151,6 +1243,30 @@ exports.activate = function (context) {
         other => unreachable!("unexpected: {other:?}"),
     }
 
+    // `vscode.openWith` awaited before the configuration updates.
+    let opened = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::ShowDocument { .. }))
+        .expect("vscode.openWith should emit ShowDocument instead of failing");
+    match opened {
+        ExtHostEvent::ShowDocument {
+            request_id,
+            path,
+            selection,
+            preserve_focus,
+            preview,
+        } => {
+            assert_eq!(path, workspace.join("disk.txt"));
+            assert_eq!(selection, None);
+            assert!(!preserve_focus);
+            assert!(!preview);
+            assert!(h.host.ack_request(request_id, true, None));
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+
+    // The shim resolves an omitted ConfigurationTarget to Workspace (2), and
+    // both update() promises wait for ackSettingUpdate before the next one is
+    // issued.
     let update = h
         .wait_for(timeout, |e| matches!(e, ExtHostEvent::SettingUpdate { .. }))
         .expect("configuration.update should notify the workbench");
@@ -1164,7 +1280,8 @@ exports.activate = function (context) {
             assert!(request_id > 0);
             assert_eq!(key, "sample.value");
             assert_eq!(value, json!("updated"));
-            assert_eq!(target, None);
+            assert_eq!(target, Some(2));
+            assert!(h.host.ack_setting_update(request_id, true, None));
         }
         other => unreachable!("unexpected: {other:?}"),
     }
@@ -1184,25 +1301,7 @@ exports.activate = function (context) {
             assert_eq!(key, "sample.workspaceSetting");
             assert_eq!(value, json!("ws"));
             assert_eq!(target, Some(2));
-        }
-        other => unreachable!("unexpected: {other:?}"),
-    }
-    let opened = h
-        .wait_for(timeout, |e| matches!(e, ExtHostEvent::ShowDocument { .. }))
-        .expect("vscode.openWith should emit ShowDocument instead of failing");
-    match opened {
-        ExtHostEvent::ShowDocument {
-            request_id,
-            path,
-            selection,
-            preserve_focus,
-            preview,
-        } => {
-            assert_eq!(path, workspace.join("disk.txt"));
-            assert_eq!(selection, None);
-            assert!(!preserve_focus);
-            assert!(!preview);
-            assert!(h.host.ack_request(request_id, true, None));
+            assert!(h.host.ack_setting_update(request_id, true, None));
         }
         other => unreachable!("unexpected: {other:?}"),
     }
@@ -1243,7 +1342,7 @@ fn disabled_extensions_are_listed_without_commands_or_activation() {
     let (extensions, commands) = h.wait_ready(timeout);
     assert_eq!(extensions.len(), 1);
     assert!(!extensions[0].enabled, "extension should be marked disabled");
-    assert!(extensions[0].display_name.is_empty() || extensions[0].display_name == "sample-ext");
+    assert_eq!(extensions[0].display_name, "sample-ext");
     assert!(
         command_exists(&commands, "sample.hello").is_none(),
         "disabled extension commands must not be contributed: {commands:?}"
@@ -5422,7 +5521,8 @@ exports.activate = function (context) {
     assert!(h.host.execute_command("sample.updateCfg", 44));
 
     // First update succeeds: persist "fast" and send the refreshed snapshot
-    // back before acknowledging.
+    // back before acknowledging. An omitted ConfigurationTarget defaults to
+    // Workspace (2) in the shim.
     let first = h
         .wait_for(timeout, |e| matches!(e, ExtHostEvent::SettingUpdate { .. }))
         .expect("setting update 1");
@@ -5435,7 +5535,7 @@ exports.activate = function (context) {
         } => {
             assert_eq!(key, "sample.mode");
             assert_eq!(value, json!("fast"));
-            assert_eq!(target, None);
+            assert_eq!(target, Some(2));
             request_id
         }
         other => unreachable!("unexpected: {other:?}"),
@@ -5461,7 +5561,7 @@ exports.activate = function (context) {
         } => {
             assert_eq!(key, "sample.mode");
             assert_eq!(value, serde_json::Value::Null);
-            assert_eq!(target, None);
+            assert_eq!(target, Some(2));
             request_id
         }
         other => unreachable!("unexpected: {other:?}"),
@@ -5486,7 +5586,7 @@ exports.activate = function (context) {
         } => {
             assert_eq!(key, "sample.mode");
             assert_eq!(value, json!("broken"));
-            assert_eq!(target, None);
+            assert_eq!(target, Some(2));
             request_id
         }
         other => unreachable!("unexpected: {other:?}"),
@@ -7026,71 +7126,201 @@ exports.activate = function (context) {
 
 #[test]
 fn builtin_local_language_model_provider_streams_and_calls_tools() {
-    use std::io::{Read, Write};
+    use std::io::{ErrorKind, Read, Write};
     use std::net::TcpListener;
+    use std::sync::atomic::AtomicBool;
 
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let server = std::thread::spawn(move || {
-        let mut bodies = Vec::new();
-        for request_index in 0..2 {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut data = Vec::new();
-            let mut buf = [0u8; 4096];
-            let header_end;
-            loop {
-                let n = stream.read(&mut buf).unwrap();
-                if n == 0 {
-                    return bodies;
-                }
-                data.extend_from_slice(&buf[..n]);
-                if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
-                    header_end = pos + 4;
-                    break;
-                }
+    /// Small local SSE server with non-blocking accept, read deadlines and an
+    /// RAII stop flag so a test failure (or fewer requests than expected) can
+    /// never strand the test thread in an unbounded `accept()`/`join()`.
+    struct MockLlmServer {
+        port: u16,
+        stop: Arc<AtomicBool>,
+        result: Receiver<Result<Vec<String>, String>>,
+        thread: Option<std::thread::JoinHandle<()>>,
+        expected: usize,
+    }
+
+    impl MockLlmServer {
+        fn start(expected: usize) -> Self {
+            const STOP_CHECK: Duration = Duration::from_millis(100);
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let stop = Arc::new(AtomicBool::new(false));
+            let thread_stop = stop.clone();
+            let (tx, rx) = channel();
+            let thread = std::thread::spawn(move || {
+                let run = || -> Result<Vec<String>, String> {
+                    let deadline = Instant::now() + Duration::from_secs(30);
+                    let mut bodies = Vec::new();
+                    while bodies.len() < expected {
+                        if thread_stop.load(Ordering::SeqCst) {
+                            return Err(format!(
+                                "stopped after {} of {expected} request(s)",
+                                bodies.len()
+                            ));
+                        }
+                        if Instant::now() >= deadline {
+                            return Err(format!(
+                                "timed out after {} of {expected} request(s)",
+                                bodies.len()
+                            ));
+                        }
+                        let mut stream = match listener.accept() {
+                            Ok((stream, _)) => stream,
+                            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                                std::thread::sleep(Duration::from_millis(5));
+                                continue;
+                            }
+                            Err(error) => return Err(format!("accept failed: {error}")),
+                        };
+                        stream.set_nonblocking(false).map_err(|e| e.to_string())?;
+                        stream
+                            .set_read_timeout(Some(STOP_CHECK))
+                            .map_err(|e| e.to_string())?;
+                        let mut data = Vec::new();
+                        let mut buf = [0u8; 4096];
+                        let header_end = loop {
+                            if thread_stop.load(Ordering::SeqCst) {
+                                return Err("stopped while reading request headers".into());
+                            }
+                            match stream.read(&mut buf) {
+                                Ok(0) => {
+                                    return Err(
+                                        "client closed before sending request headers".into()
+                                    )
+                                }
+                                Ok(n) => {
+                                    data.extend_from_slice(&buf[..n]);
+                                    if let Some(pos) =
+                                        data.windows(4).position(|w| w == b"\r\n\r\n")
+                                    {
+                                        break pos + 4;
+                                    }
+                                }
+                                Err(error)
+                                    if matches!(
+                                        error.kind(),
+                                        ErrorKind::WouldBlock | ErrorKind::TimedOut
+                                    ) =>
+                                {
+                                    if Instant::now() >= deadline {
+                                        return Err(
+                                            "timed out reading request headers".into()
+                                        );
+                                    }
+                                }
+                                Err(error) => {
+                                    return Err(format!("read failed: {error}"));
+                                }
+                            }
+                        };
+                        let headers =
+                            String::from_utf8_lossy(&data[..header_end]).to_string();
+                        let content_length = headers
+                            .lines()
+                            .find_map(|line| {
+                                let lower = line.to_ascii_lowercase();
+                                lower
+                                    .strip_prefix("content-length:")
+                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        while data.len() < header_end + content_length {
+                            if thread_stop.load(Ordering::SeqCst) {
+                                return Err("stopped while reading request body".into());
+                            }
+                            match stream.read(&mut buf) {
+                                Ok(0) => break,
+                                Ok(n) => data.extend_from_slice(&buf[..n]),
+                                Err(error)
+                                    if matches!(
+                                        error.kind(),
+                                        ErrorKind::WouldBlock | ErrorKind::TimedOut
+                                    ) =>
+                                {
+                                    if Instant::now() >= deadline {
+                                        return Err("timed out reading request body".into());
+                                    }
+                                }
+                                Err(error) => {
+                                    return Err(format!("read failed: {error}"));
+                                }
+                            }
+                        }
+                        let body =
+                            String::from_utf8_lossy(&data[header_end..]).to_string();
+                        let request_index = bodies.len();
+                        bodies.push(body);
+                        let sse = if request_index == 0 {
+                            concat!(
+                                "data: {\"choices\":[{\"delta\":{\"content\":\"Hi \"}}]}\n\n",
+                                "data: {\"choices\":[{\"delta\":{\"content\":\"from local\"}}]}\n\n",
+                                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"demo_tool\",\"arguments\":\"{\\\"x\\\":1}\"}}]}}]}\n\n",
+                                "data: [DONE]\n\n"
+                            )
+                        } else {
+                            concat!(
+                                "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\n",
+                                "data: [DONE]\n\n"
+                            )
+                        };
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            sse.len(),
+                            sse
+                        );
+                        stream
+                            .write_all(response.as_bytes())
+                            .map_err(|e| format!("write failed: {e}"))?;
+                        let _ = stream.flush();
+                    }
+                    Ok(bodies)
+                };
+                let _ = tx.send(run());
+            });
+            Self {
+                port,
+                stop,
+                result: rx,
+                thread: Some(thread),
+                expected,
             }
-            let headers = String::from_utf8_lossy(&data[..header_end]).to_string();
-            let content_length = headers
-                .lines()
-                .find_map(|line| {
-                    let lower = line.to_ascii_lowercase();
-                    lower
-                        .strip_prefix("content-length:")
-                        .and_then(|v| v.trim().parse::<usize>().ok())
-                })
-                .unwrap_or(0);
-            while data.len() < header_end + content_length {
-                let n = stream.read(&mut buf).unwrap();
-                if n == 0 {
-                    break;
-                }
-                data.extend_from_slice(&buf[..n]);
-            }
-            let body = String::from_utf8_lossy(&data[header_end..]).to_string();
-            bodies.push(body);
-            let sse = if request_index == 0 {
-                concat!(
-                    "data: {\"choices\":[{\"delta\":{\"content\":\"Hi \"}}]}\n\n",
-                    "data: {\"choices\":[{\"delta\":{\"content\":\"from local\"}}]}\n\n",
-                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"demo_tool\",\"arguments\":\"{\\\"x\\\":1}\"}}]}}]}\n\n",
-                    "data: [DONE]\n\n"
-                )
-            } else {
-                concat!(
-                    "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\n",
-                    "data: [DONE]\n\n"
-                )
-            };
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                sse.len(),
-                sse
-            );
-            let _ = stream.write_all(response.as_bytes());
-            let _ = stream.flush();
         }
-        bodies
-    });
+
+        fn wait_bodies(&mut self, timeout: Duration) -> Vec<String> {
+            let result = self.result.recv_timeout(timeout).unwrap_or_else(|_| {
+                panic!(
+                    "timed out after {timeout:?} waiting for {} mock LLM request(s)",
+                    self.expected
+                )
+            });
+            let bodies = result.unwrap_or_else(|error| panic!("mock LLM server failed: {error}"));
+            assert_eq!(
+                bodies.len(),
+                self.expected,
+                "mock LLM server captured the wrong number of requests"
+            );
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+            self.stop.store(true, Ordering::SeqCst);
+            bodies
+        }
+    }
+
+    impl Drop for MockLlmServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    let mut server = MockLlmServer::start(2);
+    let port = server.port;
 
     let root = temp_root("lm-local");
     let extensions_dir = root.join("extensions");
@@ -7197,7 +7427,7 @@ exports.activate = function (context) {
         ExtHostEvent::CommandResult { ok, error, .. } => assert!(ok, "error: {error:?}"),
         other => unreachable!("unexpected: {other:?}"),
     }
-    let bodies = server.join().unwrap();
+    let bodies = server.wait_bodies(timeout);
     assert_eq!(bodies.len(), 2);
     let body = &bodies[0];
     assert!(body.contains("\"model\":\"mock-model\""), "body: {body}");

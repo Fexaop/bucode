@@ -5,6 +5,7 @@
 // bucode's core DAP debugger: breakpoint sync, start/stop requests and session
 // lifecycle events, driven through extension commands in a headless workbench.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -12,6 +13,22 @@ use blenderui::prelude::*;
 use bucode::workbench::{LINE_H, TEXT_PAD, Workbench};
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+thread_local! {
+    static TEMP_DIR_GUARDS: RefCell<Vec<TempDirGuard>> = RefCell::new(Vec::new());
+}
+
+fn register_temp_dir(path: &Path) {
+    TEMP_DIR_GUARDS.with(|guards| guards.borrow_mut().push(TempDirGuard(path.to_path_buf())));
+}
 
 fn temp_config(name: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
@@ -23,6 +40,7 @@ fn temp_config(name: &str) -> PathBuf {
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    register_temp_dir(&dir);
     dir
 }
 
@@ -36,7 +54,27 @@ fn temp_dir(name: &str) -> PathBuf {
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    register_temp_dir(&dir);
     dir
+}
+
+/// Kills and reaps a child process on drop so a panic never leaks a live
+/// mock server.
+struct ChildGuard {
+    child: std::process::Child,
+}
+
+impl ChildGuard {
+    fn new(child: std::process::Child) -> Self {
+        Self { child }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 fn open_with_config(
@@ -1888,7 +1926,15 @@ exports.activate = function () {
 fn extension_debug_adapter_descriptor_factory_server_tcp() {
     use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};
+    use std::sync::mpsc;
     use bucode::workbench::DebugStatus;
+
+    if Command::new("python3").arg("--version").output().is_err() {
+        eprintln!(
+            "SKIP extension_debug_adapter_descriptor_factory_server_tcp: python3 is not available on PATH"
+        );
+        return;
+    }
 
     let dir = temp_dir("descriptor-server");
     let file = dir.join("main.rs");
@@ -1904,25 +1950,46 @@ fn extension_debug_adapter_descriptor_factory_server_tcp() {
         .join("support")
         .join("mock_dap.py");
 
-    let mut server_child = Command::new("python3")
-        .arg(&script)
-        .arg("--tcp")
-        .arg("0")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn TCP mock DAP server");
-    let stdout = server_child.stdout.take().expect("server stdout");
-    let mut reader = BufReader::new(stdout);
-    let mut port_line = String::new();
-    reader.read_line(&mut port_line).expect("read server port");
+    let mut server_child = ChildGuard::new(
+        Command::new("python3")
+            .arg(&script)
+            .arg("--tcp")
+            .arg("0")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn TCP mock DAP server"),
+    );
+    let stdout = server_child.child.stdout.take().expect("server stdout");
+    let (line_tx, line_rx) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        let result = reader.read_line(&mut line).map(|_| line);
+        let _ = line_tx.send(result);
+    });
+    let received = line_rx.recv_timeout(std::time::Duration::from_secs(10));
+    if received.is_err() {
+        // Unblock the reader thread before joining it.
+        let _ = server_child.child.kill();
+    }
+    let _ = reader.join();
+    let port_line = received
+        .unwrap_or_else(|_| {
+            panic!("timed out after 10s waiting for mock DAP TCP server PORT line")
+        })
+        .unwrap_or_else(|error| panic!("failed to read mock DAP TCP server port: {error}"));
     let port: u16 = port_line
         .trim()
         .strip_prefix("PORT ")
-        .expect("PORT line from mock DAP TCP server")
+        .unwrap_or_else(|| {
+            panic!("expected 'PORT <n>' from mock DAP TCP server, got {port_line:?}")
+        })
         .parse()
-        .expect("numeric port");
+        .unwrap_or_else(|error| {
+            panic!("invalid PORT line from mock DAP TCP server ({port_line:?}): {error}")
+        });
 
     std::fs::create_dir_all(dir.join(".vscode")).unwrap();
     let launch = serde_json::json!({
@@ -2035,8 +2102,7 @@ exports.activate = function (context) {
         assert!(!wb(&h, cx).debug.is_active());
     });
 
-    let _ = server_child.kill();
-    let _ = server_child.wait();
+    drop(server_child);
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
 }
