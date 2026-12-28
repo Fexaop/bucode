@@ -150,84 +150,37 @@ pub fn settings_layers(config: &Path, root: Option<&Path>) -> Vec<PathBuf> {
     layers
 }
 
-/// Strip `//` and `/* */` comments and trailing commas (JSONC), preserving
-/// newlines so parse error positions still make sense.
-pub fn strip_jsonc(input: &str) -> String {
-    let mut no_comments = String::with_capacity(input.len());
-    let chars: Vec<char> = input.chars().collect();
-    let mut i = 0usize;
-    let mut in_string = false;
-    let mut escape = false;
-    while i < chars.len() {
-        let c = chars[i];
-        if in_string {
-            no_comments.push(c);
-            if escape {
-                escape = false;
-            } else if c == '\\' {
-                escape = true;
-            } else if c == '"' {
-                in_string = false;
-            }
-            i += 1;
-            continue;
-        }
-        if c == '"' {
-            in_string = true;
-            no_comments.push(c);
-            i += 1;
-            continue;
-        }
-        if c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
-            i += 2;
-            while i < chars.len() && chars[i] != '\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if c == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
-            i += 2;
-            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
-                if chars[i] == '\n' {
-                    no_comments.push('\n');
-                }
-                i += 1;
-            }
-            i = (i + 2).min(chars.len());
-            continue;
-        }
-        no_comments.push(c);
-        i += 1;
+/// JSONC parse options: comments and trailing commas are allowed, while the
+/// rest of JSON stays strict (matching what serde_json accepted previously).
+pub(crate) fn jsonc_parse_options() -> jsonc_parser::ParseOptions {
+    jsonc_parser::ParseOptions {
+        allow_comments: true,
+        allow_loose_object_property_names: false,
+        allow_trailing_commas: true,
+        allow_missing_commas: false,
+        allow_single_quoted_strings: false,
+        allow_hexadecimal_numbers: false,
+        allow_unary_plus_numbers: false,
+        allow_bare_decimal_point_numbers: false,
+        allow_non_finite_numbers: false,
+        allow_extended_string_escapes: false,
     }
-    // Remove trailing commas before } or ].
-    let chars: Vec<char> = no_comments.chars().collect();
-    let mut out = String::with_capacity(no_comments.len());
-    let mut i = 0usize;
-    while i < chars.len() {
-        let c = chars[i];
-        if c == ',' {
-            let mut j = i + 1;
-            while j < chars.len() && chars[j].is_whitespace() {
-                j += 1;
-            }
-            if j < chars.len() && (chars[j] == '}' || chars[j] == ']') {
-                i += 1;
-                continue;
-            }
-        }
-        out.push(c);
-        i += 1;
-    }
-    out
+}
+
+/// Parse JSONC into a value, returning `None` for empty/comment-only input.
+pub(crate) fn parse_jsonc_ast(input: &str) -> Result<Option<Value>, String> {
+    let parsed = jsonc_parser::parse_to_ast(
+        input,
+        &jsonc_parser::CollectOptions::default(),
+        &jsonc_parse_options(),
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(parsed.value.map(Value::from))
 }
 
 /// Parse JSONC into a value; empty input is `{}`.
 pub fn parse_jsonc(input: &str) -> Result<Value, String> {
-    let stripped = strip_jsonc(input);
-    if stripped.trim().is_empty() {
-        return Ok(Value::Object(Map::new()));
-    }
-    serde_json::from_str(&stripped).map_err(|e| format!("{e}"))
+    Ok(parse_jsonc_ast(input)?.unwrap_or_else(|| Value::Object(Map::new())))
 }
 
 fn merge_values(base: &mut Value, overlay: &Value) {
@@ -271,7 +224,12 @@ impl Settings {
         for path in layers {
             match std::fs::read_to_string(&path) {
                 Ok(text) => match parse_jsonc(&text) {
-                    Ok(value) => merge_values(&mut merged, &value),
+                    Ok(mut value) => {
+                        // Normalize alias keys per layer so a higher-priority
+                        // layer wins regardless of which alias spelling it used.
+                        normalize_alias_keys(&mut value);
+                        merge_values(&mut merged, &value);
+                    }
                     Err(e) => warnings.push(format!("{}: {e}", path.display())),
                 },
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -412,6 +370,42 @@ impl Settings {
     }
 }
 
+/// Canonicalize alias settings keys within a single settings layer. When a
+/// layer defines more than one spelling of the same setting, the first listed
+/// alias wins, matching [`Settings::lookup`].
+fn normalize_alias_keys(value: &mut Value) {
+    const ALIAS_GROUPS: &[&[&str]] = &[
+        &["workbench.colorTheme", "theme"],
+        &["editor.wordWrap", "wordWrap", "word_wrap"],
+        &["editor.minimap.enabled", "minimap"],
+        &["editor.lineNumbers", "lineNumbers", "line_numbers"],
+        &["breadcrumbs.enabled", "breadcrumbs"],
+        &["files.autoSave", "autoSave", "auto_save"],
+        &["files.autoSaveDelay", "autoSaveDelay"],
+        &["editor.formatOnSave", "formatOnSave"],
+        &["bucode.filesExclude", "files.exclude"],
+        &["bucode.searchExclude", "search.exclude"],
+        &["bucode.terminalShell", "terminal.integrated.shell"],
+        &["bucode.lspServers", "lspServers"],
+        &["bucode.debugAdapters", "debugAdapters"],
+    ];
+    let Some(obj) = value.as_object_mut() else {
+        return;
+    };
+    for group in ALIAS_GROUPS {
+        let Some(canonical) = group.first() else {
+            continue;
+        };
+        let chosen = group.iter().find_map(|key| obj.get(*key).cloned());
+        if let Some(chosen) = chosen {
+            for key in group.iter() {
+                obj.remove(*key);
+            }
+            obj.insert((*canonical).to_string(), chosen);
+        }
+    }
+}
+
 /// A list of strings, or a VS Code style `{ "pattern": true }` object.
 fn string_list(v: &Value) -> Vec<String> {
     match v {
@@ -428,18 +422,25 @@ fn string_list(v: &Value) -> Vec<String> {
     }
 }
 
-/// Merge one setting into a settings.json file (creating it if needed),
-/// keeping all other keys. Returns a warning on malformed existing JSON.
+/// Merge one setting into a settings.json file (creating it only when missing
+/// or empty), keeping all other keys. Malformed or non-object existing JSON is
+/// an error and is left untouched rather than overwritten.
 pub fn write_setting_file(path: &Path, key: &str, value: Value) -> Result<(), String> {
-    let mut root = {
-        match std::fs::read_to_string(path) {
-            Ok(text) => parse_jsonc(&text).unwrap_or_else(|_| Value::Object(Map::new())),
-            Err(_) => Value::Object(Map::new()),
+    let mut root = match std::fs::read_to_string(path) {
+        Ok(text) => {
+            let parsed = parse_jsonc(&text)
+                .map_err(|e| format!("{}: malformed settings JSON: {e}", path.display()))?;
+            if !parsed.is_object() {
+                return Err(format!(
+                    "{}: settings root must be a JSON object",
+                    path.display()
+                ));
+            }
+            parsed
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Value::Object(Map::new()),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
     };
-    if !root.is_object() {
-        root = Value::Object(Map::new());
-    }
     if let Some(obj) = root.as_object_mut() {
         obj.insert(key.to_string(), value);
     }
@@ -461,16 +462,21 @@ pub fn write_workspace_setting(root: &Path, key: &str, value: Value) -> Result<(
 }
 
 /// Remove one setting from a settings.json file. Missing files/keys are a
-/// no-op; malformed existing JSON is replaced with an empty object.
+/// no-op; malformed or non-object existing JSON is an error and is left
+/// untouched rather than overwritten.
 pub fn delete_setting_file(path: &Path, key: &str) -> Result<(), String> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e.to_string()),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
     };
-    let mut root = parse_jsonc(&text).unwrap_or_else(|_| Value::Object(Map::new()));
+    let mut root = parse_jsonc(&text)
+        .map_err(|e| format!("{}: malformed settings JSON: {e}", path.display()))?;
     if !root.is_object() {
-        root = Value::Object(Map::new());
+        return Err(format!(
+            "{}: settings root must be a JSON object",
+            path.display()
+        ));
     }
     if let Some(obj) = root.as_object_mut() {
         let removed_flat = obj.remove(key).is_some();
@@ -634,5 +640,67 @@ mod tests {
         assert_eq!(root["sample"]["keep"], 2);
         assert!(root["sample"].get("nested").is_none());
         let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn write_and_delete_refuse_to_clobber_malformed_or_non_object_json() {
+        let dir = temp_dir("no-clobber");
+        let path = dir.join("settings.json");
+        let malformed = "{ \"a\": \"unterminated";
+        std::fs::write(&path, malformed).unwrap();
+        assert!(write_setting_file(&path, "theme", Value::String("Light Modern".into())).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), malformed);
+        assert!(delete_setting_file(&path, "theme").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), malformed);
+
+        let non_object = "[1, 2, 3]";
+        std::fs::write(&path, non_object).unwrap();
+        assert!(write_setting_file(&path, "theme", Value::String("Light Modern".into())).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), non_object);
+        assert!(delete_setting_file(&path, "theme").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), non_object);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_setting_creates_missing_or_empty_file_and_keeps_commas_in_strings() {
+        let dir = temp_dir("write-new");
+        let path = dir.join("settings.json");
+        write_setting_file(&path, "editor.wordWrap", Value::String("on".into())).unwrap();
+        let root = parse_jsonc(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(root["editor.wordWrap"], "on");
+        std::fs::write(&path, "").unwrap();
+        write_setting_file(&path, "theme", Value::String("Dark".into())).unwrap();
+        let root = parse_jsonc(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(root["theme"], "Dark");
+        // A trailing-comma pass must not corrupt string contents like ",}".
+        let v = parse_jsonc(r#"{ "a": "x,}", "b": "y,]", "c": [1,], }"#).unwrap();
+        assert_eq!(v["a"], "x,}");
+        assert_eq!(v["b"], "y,]");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn higher_layer_alias_key_wins_regardless_of_spelling() {
+        let cfg = temp_dir("alias-cfg");
+        let root = temp_dir("alias-ws");
+        std::fs::create_dir_all(cfg.join("User")).unwrap();
+        std::fs::create_dir_all(root.join(".vscode")).unwrap();
+        std::fs::write(
+            cfg.join("User/settings.json"),
+            r#"{ "theme": "Light Modern" }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(".vscode/settings.json"),
+            r#"{ "workbench.colorTheme": "Monokai" }"#,
+        )
+        .unwrap();
+        let (s, warnings) = Settings::load(&cfg, Some(&root));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(s.theme, Theme::Dark);
+        assert_eq!(s.color_theme, "Monokai");
+        let _ = std::fs::remove_dir_all(&cfg);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
