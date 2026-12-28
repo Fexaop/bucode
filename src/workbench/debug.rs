@@ -15,16 +15,17 @@ use crate::model::debug::{
 use crate::model::document::Position;
 use crate::model::launch::{
     LaunchConfig, LaunchInput, config_input_refs, infer_adapter_command, launch_arguments,
-    load_launch_workspace, parse_configuration_value, resolve_launch_config,
-    resolve_launch_value, substitute_launch_vars, substitute_launch_vars_with_inputs,
+    load_launch_workspace, parse_configuration_value, resolve_launch_config, resolve_launch_value,
+    substitute_launch_vars, substitute_launch_vars_with_inputs,
 };
 use crate::model::task::{TaskDefinition, TaskPlan, resolve_task_plan_tree};
-use crate::services::dap::{DapCallback, DapClient, DapEvent, DapReverseRequest, DapSpec};
+use crate::services::dap::{
+    DapCallback, DapClient, DapEvent, DapResponse, DapReverseRequest, DapSpec,
+};
 use crate::services::exthost::{ExtDebugSession, ExtHostMessage};
 
 use super::{
-    FocusArea, InputPurpose, Overlay, PaletteMode, PalettePayload, PanelTab, SidebarView,
-    Workbench,
+    FocusArea, InputPurpose, Overlay, PaletteMode, PalettePayload, PanelTab, SidebarView, Workbench,
 };
 
 const MAX_DEBUG_OUTPUT: usize = 2000;
@@ -90,87 +91,323 @@ pub struct VariablePaging {
     pub loading: bool,
 }
 
-fn parse_dap_variables(body: &Value) -> Vec<DapVariable> {
-    let mut vars = Vec::new();
-    if let Some(items) = body.get("variables").and_then(Value::as_array) {
-        for var in items {
-            let name = var
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let value = var
-                .get("value")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let kind = var
-                .get("type")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            let variables_reference = var
-                .get("variablesReference")
-                .and_then(Value::as_i64)
-                .unwrap_or(0);
-            let indexed_variables = var
-                .get("indexedVariables")
-                .and_then(Value::as_u64)
-                .map(|v| v as usize);
-            let named_variables = var
-                .get("namedVariables")
-                .and_then(Value::as_u64)
-                .map(|v| v as usize);
-            vars.push(DapVariable {
-                name,
-                value,
-                kind,
-                variables_reference,
-                indexed_variables,
-                named_variables,
-            });
-        }
-    }
-    vars
+fn dap_line_number(line: usize) -> u32 {
+    u32::try_from(line.saturating_add(1)).unwrap_or(u32::MAX)
 }
 
-fn parse_dap_stack_frames(body: &Value) -> Vec<DapStackFrame> {
-    let mut frames = Vec::new();
-    if let Some(items) = body.get("stackFrames").and_then(Value::as_array) {
-        for frame in items {
-            let id = frame.get("id").and_then(Value::as_i64).unwrap_or(0);
-            let name = frame
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("frame")
-                .to_string();
-            let source_path = frame
-                .get("source")
-                .and_then(|s| s.get("path"))
-                .and_then(Value::as_str)
-                .filter(|p| !p.is_empty())
-                .map(PathBuf::from);
-            let line = frame
-                .get("line")
-                .and_then(Value::as_i64)
-                .unwrap_or(1)
-                .max(1) as usize
-                - 1;
-            let column = frame
-                .get("column")
-                .and_then(Value::as_i64)
-                .unwrap_or(1)
-                .max(1) as usize
-                - 1;
-            frames.push(DapStackFrame {
-                id,
-                name,
-                source: source_path,
-                line,
-                column,
-            });
-        }
+fn dap_deprecated_line(line: usize) -> u64 {
+    u64::try_from(line.saturating_add(1)).unwrap_or(u64::MAX)
+}
+
+fn dap_zero_based_line(line: u32) -> usize {
+    usize::try_from(line)
+        .unwrap_or(usize::MAX)
+        .saturating_sub(1)
+}
+
+fn dap_usize_from_u64(value: u64) -> usize {
+    usize::try_from(value).unwrap_or(usize::MAX)
+}
+
+fn dap_i64_from_u64(value: u64) -> Option<i64> {
+    i64::try_from(value).ok()
+}
+
+fn dap_usize_from_u32(value: u32) -> Option<usize> {
+    usize::try_from(value).ok()
+}
+
+fn dap_frame_id(frame_id: i64) -> Option<u64> {
+    u64::try_from(frame_id).ok()
+}
+
+fn dap_thread_id(thread_id: i64) -> u64 {
+    u64::try_from(thread_id).unwrap_or_default()
+}
+
+fn dap_variables_reference(reference: i64) -> Option<u32> {
+    u32::try_from(reference)
+        .ok()
+        .filter(|reference| *reference > 0)
+}
+
+fn dap_scopes_args(frame_id: i64) -> Option<dapts::ScopesArguments> {
+    Some(dapts::ScopesArguments {
+        frame_id: dap_frame_id(frame_id)?,
+    })
+}
+
+fn dap_stack_trace_args(thread_id: i64) -> dapts::StackTraceArguments {
+    dapts::StackTraceArguments {
+        format: None,
+        levels: Some(20),
+        start_frame: Some(0),
+        thread_id: dap_thread_id(thread_id),
     }
-    frames
+}
+
+fn dap_continue_args(thread_id: i64) -> dapts::ContinueArguments {
+    dapts::ContinueArguments {
+        single_thread: Some(false),
+        thread_id: dap_thread_id(thread_id),
+    }
+}
+
+fn dap_next_args(thread_id: i64) -> dapts::NextArguments {
+    dapts::NextArguments {
+        granularity: None,
+        single_thread: None,
+        thread_id: dap_thread_id(thread_id),
+    }
+}
+
+fn dap_step_in_args(thread_id: i64) -> dapts::StepInArguments {
+    dapts::StepInArguments {
+        granularity: None,
+        single_thread: None,
+        target_id: None,
+        thread_id: dap_thread_id(thread_id),
+    }
+}
+
+fn dap_step_out_args(thread_id: i64) -> dapts::StepOutArguments {
+    dapts::StepOutArguments {
+        granularity: None,
+        single_thread: None,
+        thread_id: dap_thread_id(thread_id),
+    }
+}
+
+fn dap_pause_args(thread_id: i64) -> dapts::PauseArguments {
+    dapts::PauseArguments {
+        thread_id: dap_thread_id(thread_id),
+    }
+}
+
+fn dap_evaluate_args(
+    expression: &str,
+    context: dapts::EvaluateArgumentsContext,
+    frame_id: Option<i64>,
+) -> dapts::EvaluateArguments {
+    dapts::EvaluateArguments {
+        column: None,
+        context: Some(context),
+        expression: expression.to_string(),
+        format: None,
+        frame_id: frame_id.and_then(dap_frame_id),
+        line: None,
+        source: None,
+    }
+}
+
+fn dap_completions_args(
+    text: String,
+    column: usize,
+    frame_id: Option<i64>,
+) -> dapts::CompletionsArguments {
+    dapts::CompletionsArguments {
+        column: u32::try_from(column).unwrap_or(u32::MAX),
+        frame_id: frame_id.and_then(dap_frame_id),
+        line: None,
+        text,
+    }
+}
+
+fn dap_set_variable_args(
+    variables_reference: i64,
+    name: &str,
+    value: &str,
+) -> Option<dapts::SetVariableArguments> {
+    Some(dapts::SetVariableArguments {
+        format: None,
+        name: name.to_string(),
+        value: value.to_string(),
+        variables_reference: dap_variables_reference(variables_reference)?,
+    })
+}
+
+fn dap_data_breakpoint_info_args(
+    name: &str,
+    variables_reference: Option<i64>,
+) -> Option<dapts::DataBreakpointInfoArguments> {
+    let variables_reference = match variables_reference {
+        Some(reference) => Some(dap_variables_reference(reference)?),
+        None => None,
+    };
+    Some(dapts::DataBreakpointInfoArguments {
+        as_address: None,
+        bytes: None,
+        frame_id: None,
+        mode: None,
+        name: name.to_string(),
+        variables_reference,
+    })
+}
+
+fn dap_variables_args(reference: i64) -> Option<dapts::VariablesArguments> {
+    Some(dapts::VariablesArguments {
+        count: None,
+        filter: None,
+        format: None,
+        start: None,
+        variables_reference: dap_variables_reference(reference)?,
+    })
+}
+
+fn dap_variables_page_args(
+    reference: i64,
+    start: usize,
+    filter: VariableFilter,
+) -> Option<dapts::VariablesArguments> {
+    Some(dapts::VariablesArguments {
+        count: Some(VARIABLE_PAGE_SIZE as u64),
+        filter: Some(match filter {
+            VariableFilter::Named => dapts::VariablesArgumentsFilter::Named,
+            VariableFilter::Indexed => dapts::VariablesArgumentsFilter::Indexed,
+        }),
+        format: None,
+        start: Some(u64::try_from(start).unwrap_or(u64::MAX)),
+        variables_reference: dap_variables_reference(reference)?,
+    })
+}
+
+fn dap_breakpoint_summary(bp: &dapts::Breakpoint) -> (bool, Option<i64>, Option<String>) {
+    (
+        bp.verified,
+        bp.id.and_then(dap_i64_from_u64),
+        bp.message.clone(),
+    )
+}
+
+struct DapEvaluateResult {
+    result: String,
+    variables_reference: i64,
+    indexed_variables: Option<usize>,
+    named_variables: Option<usize>,
+}
+
+fn parse_dap_evaluate_result(resp: &DapResponse) -> DapEvaluateResult {
+    match resp.decode_body::<dapts::request::Evaluate>() {
+        Ok(response) => DapEvaluateResult {
+            result: if response.result.is_empty() {
+                parse_evaluate_result(&resp.body)
+            } else {
+                response.result
+            },
+            variables_reference: i64::from(response.variables_reference),
+            indexed_variables: response.indexed_variables.and_then(dap_usize_from_u32),
+            named_variables: response.named_variables.and_then(dap_usize_from_u32),
+        },
+        Err(_) => DapEvaluateResult {
+            result: parse_evaluate_result(&resp.body),
+            variables_reference: resp
+                .body
+                .get("variablesReference")
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+            indexed_variables: resp
+                .body
+                .get("indexedVariables")
+                .and_then(Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok()),
+            named_variables: resp
+                .body
+                .get("namedVariables")
+                .and_then(Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok()),
+        },
+    }
+}
+
+fn parse_dap_set_variable(resp: &DapResponse) -> Option<(String, Option<i64>)> {
+    if let Ok(response) = resp.decode_body::<dapts::request::SetVariable>() {
+        return Some((response.value, response.variables_reference.map(i64::from)));
+    }
+    let value = resp.body.get("value")?;
+    let value = value
+        .as_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| value.to_string());
+    let variables_reference = resp.body.get("variablesReference").and_then(Value::as_i64);
+    Some((value, variables_reference))
+}
+
+fn parse_dap_variables(resp: &DapResponse) -> Vec<DapVariable> {
+    let Ok(response) = resp.decode_body::<dapts::request::Variables>() else {
+        return Vec::new();
+    };
+    response
+        .variables
+        .into_iter()
+        .map(|var| DapVariable {
+            name: var.name,
+            value: var.value,
+            kind: var.ty,
+            variables_reference: i64::from(var.variables_reference),
+            indexed_variables: var
+                .indexed_variables
+                .map(|v| dap_usize_from_u64(u64::from(v))),
+            named_variables: var
+                .named_variables
+                .map(|v| dap_usize_from_u64(u64::from(v))),
+        })
+        .collect()
+}
+
+fn parse_dap_stack_frames(resp: &DapResponse) -> Vec<DapStackFrame> {
+    let Ok(response) = resp.decode_body::<dapts::request::StackTrace>() else {
+        return Vec::new();
+    };
+    response
+        .stack_frames
+        .into_iter()
+        .map(|frame| DapStackFrame {
+            id: i64::try_from(frame.id).unwrap_or(i64::MAX),
+            name: frame.name,
+            source: frame
+                .source
+                .and_then(|source| source.path)
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from),
+            line: dap_zero_based_line(frame.line),
+            column: dap_zero_based_line(frame.column),
+        })
+        .collect()
+}
+
+fn parse_dap_scopes(resp: &DapResponse) -> Vec<DapScope> {
+    let Ok(response) = resp.decode_body::<dapts::request::Scopes>() else {
+        return Vec::new();
+    };
+    response
+        .scopes
+        .into_iter()
+        .map(|scope| DapScope {
+            name: scope.name,
+            variables_reference: i64::from(scope.variables_reference),
+            expensive: scope.expensive,
+            indexed_variables: scope
+                .indexed_variables
+                .map(|v| dap_usize_from_u64(u64::from(v))),
+            named_variables: scope
+                .named_variables
+                .map(|v| dap_usize_from_u64(u64::from(v))),
+        })
+        .collect()
+}
+
+fn parse_dap_threads(resp: &DapResponse) -> Vec<DapThread> {
+    let Ok(response) = resp.decode_body::<dapts::request::Threads>() else {
+        return Vec::new();
+    };
+    response
+        .threads
+        .into_iter()
+        .map(|thread| DapThread {
+            id: i64::try_from(thread.id).unwrap_or(i64::MAX),
+            name: thread.name,
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -198,58 +435,58 @@ pub struct ConsoleCompletionState {
     pub request_text: String,
 }
 
-fn parse_console_completions(body: &Value) -> Vec<ConsoleCompletionItem> {
-    let mut items = Vec::new();
-    if let Some(targets) = body.get("targets").and_then(Value::as_array) {
-        for target in targets {
-            let Some(label) = target.get("label").and_then(Value::as_str) else {
-                continue;
-            };
+fn completion_kind_label(ty: Option<dapts::CompletionItemType>) -> String {
+    use dapts::CompletionItemType as Kind;
+    let label = match ty {
+        Some(Kind::Method) => "method",
+        Some(Kind::Function) => "function",
+        Some(Kind::Constructor) => "constructor",
+        Some(Kind::Field) => "field",
+        Some(Kind::Variable) => "variable",
+        Some(Kind::Class) => "class",
+        Some(Kind::Interface) => "interface",
+        Some(Kind::Module) => "module",
+        Some(Kind::Property) => "property",
+        Some(Kind::Unit) => "unit",
+        Some(Kind::Value) => "value",
+        Some(Kind::Enum) => "enum",
+        Some(Kind::Keyword) => "keyword",
+        Some(Kind::Snippet) => "snippet",
+        Some(Kind::Text) => "text",
+        Some(Kind::Color) => "color",
+        Some(Kind::File) => "file",
+        Some(Kind::Reference) => "reference",
+        Some(Kind::Customcolor) => "customcolor",
+        None => "",
+    };
+    label.to_string()
+}
+
+fn parse_console_completions(resp: &DapResponse) -> Vec<ConsoleCompletionItem> {
+    let Ok(response) = resp.decode_body::<dapts::request::Completions>() else {
+        return Vec::new();
+    };
+    response
+        .targets
+        .into_iter()
+        .map(|target| {
+            let label = target.label;
             let text = target
-                .get("text")
-                .and_then(Value::as_str)
+                .text
                 .filter(|text| !text.is_empty())
-                .unwrap_or(label)
-                .to_string();
-            let kind = target
-                .get("type")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let detail = target
-                .get("detail")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let start = target
-                .get("start")
-                .and_then(Value::as_u64)
-                .map(|value| value as usize);
-            let length = target
-                .get("length")
-                .and_then(Value::as_u64)
-                .unwrap_or(0) as usize;
-            let selection_start = target
-                .get("selectionStart")
-                .and_then(Value::as_u64)
-                .map(|value| value as usize);
-            let selection_length = target
-                .get("selectionLength")
-                .and_then(Value::as_u64)
-                .unwrap_or(0) as usize;
-            items.push(ConsoleCompletionItem {
-                label: label.to_string(),
+                .unwrap_or_else(|| label.clone());
+            ConsoleCompletionItem {
+                label,
                 text,
-                kind,
-                detail,
-                start,
-                length,
-                selection_start,
-                selection_length,
-            });
-        }
-    }
-    items
+                kind: completion_kind_label(target.ty),
+                detail: target.detail.unwrap_or_default(),
+                start: target.start.map(dap_usize_from_u64),
+                length: target.length.map(dap_usize_from_u64).unwrap_or(0),
+                selection_start: target.selection_start.map(dap_usize_from_u64),
+                selection_length: target.selection_length.map(dap_usize_from_u64).unwrap_or(0),
+            }
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug)]
@@ -271,7 +508,505 @@ struct PendingBreakpointCheck {
     hits: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
+struct PendingBreakpointRequest {
+    path: PathBuf,
+    breakpoints: Vec<crate::model::debug::Breakpoint>,
+}
+
+#[derive(Clone, Debug)]
+struct PausedStateSnapshot {
+    status: DebugStatus,
+    stop_reason: Option<String>,
+    active_thread: Option<i64>,
+    stack: Vec<DapStackFrame>,
+    selected_frame: Option<i64>,
+    scopes: Vec<DapScope>,
+    variables: HashMap<i64, Vec<DapVariable>>,
+    expanded_vars: HashSet<i64>,
+    variable_paging: HashMap<i64, VariablePaging>,
+    stop_hit_ids: Vec<i64>,
+    pending_bp_check: Option<PendingBreakpointCheck>,
+    watch: Option<Vec<WatchEntry>>,
+}
+
+#[derive(Clone, Debug)]
+struct AdapterCapabilities {
+    config_done: bool,
+    completions: bool,
+    completion_triggers: Vec<String>,
+    function_breakpoints: bool,
+    data_breakpoints: bool,
+    conditional_breakpoints: bool,
+    hit_conditional_breakpoints: bool,
+    log_points: bool,
+}
+
+impl Default for AdapterCapabilities {
+    fn default() -> Self {
+        Self {
+            config_done: false,
+            completions: false,
+            completion_triggers: vec![".".to_string()],
+            function_breakpoints: false,
+            data_breakpoints: false,
+            conditional_breakpoints: false,
+            hit_conditional_breakpoints: false,
+            log_points: true,
+        }
+    }
+}
+
+impl AdapterCapabilities {
+    fn from_capabilities(caps: &dapts::Capabilities) -> Self {
+        let triggers: Vec<String> = caps
+            .completion_trigger_characters
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .collect();
+        Self {
+            config_done: caps.supports_configuration_done_request.unwrap_or(false),
+            completions: caps.supports_completions_request.unwrap_or(false),
+            completion_triggers: if triggers.is_empty() {
+                vec![".".to_string()]
+            } else {
+                triggers
+            },
+            function_breakpoints: caps.supports_function_breakpoints.unwrap_or(false),
+            data_breakpoints: caps.supports_data_breakpoints.unwrap_or(false),
+            conditional_breakpoints: caps.supports_conditional_breakpoints.unwrap_or(false),
+            hit_conditional_breakpoints: caps.supports_hit_conditional_breakpoints.unwrap_or(false),
+            // Preserve visible behavior for adapters that omit this optional
+            // capability; only an explicit `false` disables log points.
+            log_points: caps.supports_log_points.unwrap_or(true),
+        }
+    }
+}
+
+fn parse_exception_filters(
+    items: Option<&[dapts::ExceptionBreakpointsFilter]>,
+    primary: &[ExceptionFilter],
+    previous: &[ExceptionFilter],
+) -> Vec<ExceptionFilter> {
+    let Some(items) = items else {
+        return Vec::new();
+    };
+    let primary_selected: HashMap<&str, bool> = primary
+        .iter()
+        .map(|filter| (filter.id.as_str(), filter.selected))
+        .collect();
+    let previous_selected: HashMap<&str, bool> = previous
+        .iter()
+        .map(|filter| (filter.id.as_str(), filter.selected))
+        .collect();
+    let mut filters = Vec::new();
+    for item in items {
+        let id = item.filter.trim();
+        if id.is_empty() {
+            continue;
+        }
+        let label = if item.label.is_empty() {
+            id.to_string()
+        } else {
+            item.label.clone()
+        };
+        let default = item.default.unwrap_or(false);
+        let selected = primary_selected
+            .get(id)
+            .copied()
+            .or_else(|| previous_selected.get(id).copied())
+            .unwrap_or(default);
+        filters.push(ExceptionFilter {
+            id: id.to_string(),
+            label,
+            default,
+            selected,
+            supports_condition: item.supports_condition.unwrap_or(false),
+            condition_description: item.condition_description.clone(),
+        });
+    }
+    filters
+}
+
+fn breakpoint_request_with_caps(
+    store: &BreakpointStore,
+    path: &Path,
+    caps: &AdapterCapabilities,
+) -> (dapts::SetBreakpointsArguments, PendingBreakpointRequest) {
+    let path = normalize_debug_path(path);
+    let entries = store.enabled_breakpoints(&path);
+    let lines: Vec<u64> = entries
+        .iter()
+        .map(|bp| dap_deprecated_line(bp.line))
+        .collect();
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let breakpoints: Vec<dapts::SourceBreakpoint> = entries
+        .iter()
+        .map(|entry| dapts::SourceBreakpoint {
+            line: dap_line_number(entry.line),
+            column: entry.column.map(dap_line_number),
+            condition: caps
+                .conditional_breakpoints
+                .then(|| {
+                    entry
+                        .condition
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .flatten(),
+            hit_condition: caps
+                .hit_conditional_breakpoints
+                .then(|| {
+                    entry
+                        .hit_condition
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .flatten(),
+            log_message: caps
+                .log_points
+                .then(|| {
+                    entry
+                        .log_message
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .flatten(),
+            mode: None,
+        })
+        .collect();
+    let source = dapts::Source {
+        name: Some(name),
+        path: Some(path.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
+    let args = dapts::SetBreakpointsArguments {
+        breakpoints: Some(breakpoints),
+        lines: Some(lines),
+        source,
+        source_modified: Some(false),
+    };
+    (
+        args,
+        PendingBreakpointRequest {
+            path,
+            breakpoints: entries,
+        },
+    )
+}
+
+fn function_breakpoint_args_with_caps(
+    breakpoints: &[FunctionBreakpoint],
+    caps: &AdapterCapabilities,
+) -> dapts::SetFunctionBreakpointsArguments {
+    let breakpoints = breakpoints
+        .iter()
+        .filter(|bp| bp.enabled)
+        .map(|bp| dapts::FunctionBreakpoint {
+            name: bp.name.clone(),
+            condition: caps
+                .conditional_breakpoints
+                .then(|| {
+                    bp.condition
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .flatten(),
+            hit_condition: caps
+                .hit_conditional_breakpoints
+                .then(|| {
+                    bp.hit_condition
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .flatten(),
+        })
+        .collect();
+    dapts::SetFunctionBreakpointsArguments { breakpoints }
+}
+
+fn dap_data_access_type(value: &str) -> Option<dapts::DataBreakpointAccessType> {
+    match value {
+        "read" => Some(dapts::DataBreakpointAccessType::Read),
+        "write" => Some(dapts::DataBreakpointAccessType::Write),
+        "readWrite" => Some(dapts::DataBreakpointAccessType::ReadWrite),
+        _ => None,
+    }
+}
+
+fn dap_data_access_type_label(value: dapts::DataBreakpointAccessType) -> &'static str {
+    match value {
+        dapts::DataBreakpointAccessType::Read => "read",
+        dapts::DataBreakpointAccessType::Write => "write",
+        dapts::DataBreakpointAccessType::ReadWrite => "readWrite",
+    }
+}
+
+fn data_breakpoint_args(breakpoints: &[DataBreakpoint]) -> dapts::SetDataBreakpointsArguments {
+    let breakpoints = breakpoints
+        .iter()
+        .filter(|bp| bp.enabled)
+        .map(|bp| dapts::DataBreakpoint {
+            data_id: bp.data_id.clone(),
+            access_type: bp.access_type.as_deref().and_then(dap_data_access_type),
+            condition: None,
+            hit_condition: None,
+        })
+        .collect();
+    dapts::SetDataBreakpointsArguments { breakpoints }
+}
+
+fn exception_filter_args(filters: &[ExceptionFilter]) -> dapts::SetExceptionBreakpointsArguments {
+    let selected: Vec<String> = filters
+        .iter()
+        .filter(|filter| filter.selected)
+        .map(|filter| filter.id.clone())
+        .collect();
+    dapts::SetExceptionBreakpointsArguments {
+        exception_options: None,
+        filter_options: None,
+        filters: selected,
+    }
+}
+
+#[derive(Clone, Debug)]
+struct DeferredPrimaryStart {
+    ext_start_request: Option<i64>,
+    remaining: Vec<LaunchConfig>,
+    no_debug: bool,
+    stop_all: bool,
+}
+
+#[derive(Clone, Debug)]
+struct ReverseConnectContinuation {
+    remaining: Vec<LaunchConfig>,
+    no_debug: bool,
+    stop_all: bool,
+    response: PendingReverseResponse,
+    start_index: usize,
+}
+
+#[derive(Clone, Debug)]
+struct PendingConnect {
+    id: u64,
+    is_primary: bool,
+    generation: u64,
+    config: LaunchConfig,
+    no_debug: bool,
+    display_name: Option<String>,
+    deferred: Option<DeferredPrimaryStart>,
+    child_reverse: Option<ReverseConnectContinuation>,
+}
+
+fn dispose_dap_client_later(client: DapClient, delay_ms: u64) {
+    let _ = std::thread::Builder::new()
+        .name("bucode-dap-reap".into())
+        .spawn(move || {
+            if delay_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            client.shutdown();
+        });
+}
+
+fn teardown_dap_client(client: DapClient, should_disconnect: bool) {
+    if should_disconnect {
+        client.request_typed::<dapts::request::Disconnect>(&dapts::DisconnectArguments {
+            restart: Some(false),
+            suspend_debuggee: None,
+            terminate_debuggee: Some(true),
+        });
+    }
+    dispose_dap_client_later(client, 80);
+}
+
+fn is_paused_scoped_pending(pending: &DapPending) -> bool {
+    matches!(
+        pending,
+        DapPending::StackTrace
+            | DapPending::Scopes
+            | DapPending::Variables(_)
+            | DapPending::VariablesPage(..)
+            | DapPending::EvaluateWatch(..)
+            | DapPending::EvaluateBpCondition
+            | DapPending::EvaluateBpLog
+            | DapPending::SetVariable
+    )
+}
+
+fn respond_reverse_cancelled(reverse: PendingReverseResponse, reason: &str) {
+    reverse.client.respond(
+        reverse.request_seq,
+        &reverse.command,
+        false,
+        None,
+        Some(reason),
+    );
+}
+
+fn capture_primary_paused(debug: &DebugState) -> PausedStateSnapshot {
+    PausedStateSnapshot {
+        status: debug.status,
+        stop_reason: debug.stop_reason.clone(),
+        active_thread: debug.active_thread,
+        stack: debug.stack.clone(),
+        selected_frame: debug.selected_frame,
+        scopes: debug.scopes.clone(),
+        variables: debug.variables.clone(),
+        expanded_vars: debug.expanded_vars.clone(),
+        variable_paging: debug.variable_paging.clone(),
+        stop_hit_ids: debug.stop_hit_ids.clone(),
+        pending_bp_check: debug.pending_bp_check.clone(),
+        watch: Some(debug.watch.clone()),
+    }
+}
+
+fn restore_primary_paused(debug: &mut DebugState, snapshot: PausedStateSnapshot) {
+    debug.status = snapshot.status;
+    debug.stop_reason = snapshot.stop_reason;
+    debug.active_thread = snapshot.active_thread;
+    debug.stack = snapshot.stack;
+    debug.selected_frame = snapshot.selected_frame;
+    debug.scopes = snapshot.scopes;
+    debug.variables = snapshot.variables;
+    debug.expanded_vars = snapshot.expanded_vars;
+    debug.variable_paging = snapshot.variable_paging;
+    debug.stop_hit_ids = snapshot.stop_hit_ids;
+    debug.pending_bp_check = snapshot.pending_bp_check;
+    if let Some(watch) = snapshot.watch {
+        debug.watch = watch;
+    }
+}
+
+fn capture_child_paused(child: &CompoundChild, watch: &[WatchEntry]) -> PausedStateSnapshot {
+    PausedStateSnapshot {
+        status: child.status,
+        stop_reason: child.stop_reason.clone(),
+        active_thread: child.active_thread,
+        stack: child.stack.clone(),
+        selected_frame: child.selected_frame,
+        scopes: child.scopes.clone(),
+        variables: child.variables.clone(),
+        expanded_vars: child.expanded_vars.clone(),
+        variable_paging: child.variable_paging.clone(),
+        stop_hit_ids: child.stop_hit_ids.clone(),
+        pending_bp_check: child.pending_bp_check.clone(),
+        watch: Some(watch.to_vec()),
+    }
+}
+
+fn restore_child_paused(
+    child: &mut CompoundChild,
+    watch: &mut Vec<WatchEntry>,
+    snapshot: PausedStateSnapshot,
+) {
+    child.status = snapshot.status;
+    child.stop_reason = snapshot.stop_reason;
+    child.active_thread = snapshot.active_thread;
+    child.stack = snapshot.stack;
+    child.selected_frame = snapshot.selected_frame;
+    child.scopes = snapshot.scopes;
+    child.variables = snapshot.variables;
+    child.expanded_vars = snapshot.expanded_vars;
+    child.variable_paging = snapshot.variable_paging;
+    child.stop_hit_ids = snapshot.stop_hit_ids;
+    child.pending_bp_check = snapshot.pending_bp_check;
+    if let Some(saved_watch) = snapshot.watch {
+        *watch = saved_watch;
+    }
+}
+
+fn apply_function_breakpoint_response(
+    breakpoints: &mut [FunctionBreakpoint],
+    indices: &[usize],
+    resp: &DapResponse,
+) {
+    let items = resp
+        .decode_body::<dapts::request::SetFunctionBreakpoints>()
+        .map(|response| response.breakpoints)
+        .unwrap_or_default();
+    for (pos, index) in indices.iter().enumerate() {
+        let Some(bp) = breakpoints.get_mut(*index) else {
+            continue;
+        };
+        if let Some(item) = items.get(pos) {
+            let (verified, dap_id, message) = dap_breakpoint_summary(item);
+            bp.verified = verified;
+            bp.dap_id = dap_id;
+            bp.message = message;
+        } else {
+            bp.verified = false;
+            bp.dap_id = None;
+            bp.message = None;
+        }
+    }
+}
+
+fn clear_function_breakpoints(breakpoints: &mut [FunctionBreakpoint], indices: &[usize]) {
+    for index in indices {
+        let Some(bp) = breakpoints.get_mut(*index) else {
+            continue;
+        };
+        bp.verified = false;
+        bp.dap_id = None;
+        bp.message = None;
+    }
+}
+
+fn apply_data_breakpoint_response(
+    breakpoints: &mut [DataBreakpoint],
+    indices: &[usize],
+    resp: &DapResponse,
+) {
+    let items = resp
+        .decode_body::<dapts::request::SetDataBreakpoints>()
+        .map(|response| response.breakpoints)
+        .unwrap_or_default();
+    for (pos, index) in indices.iter().enumerate() {
+        let Some(bp) = breakpoints.get_mut(*index) else {
+            continue;
+        };
+        if let Some(item) = items.get(pos) {
+            let (verified, dap_id, message) = dap_breakpoint_summary(item);
+            bp.verified = verified;
+            bp.dap_id = dap_id;
+            bp.message = message;
+        } else {
+            bp.verified = false;
+            bp.dap_id = None;
+            bp.message = None;
+        }
+    }
+}
+
+fn clear_data_breakpoints(breakpoints: &mut [DataBreakpoint], indices: &[usize]) {
+    for index in indices {
+        let Some(bp) = breakpoints.get_mut(*index) else {
+            continue;
+        };
+        bp.verified = false;
+        bp.dap_id = None;
+        bp.message = None;
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum DapPending {
     Ignore,
     Initialize,
@@ -285,7 +1020,7 @@ enum DapPending {
     Evaluate,
     EvaluateConsole,
     Completions(u64),
-    EvaluateWatch(usize),
+    EvaluateWatch(usize, String),
     EvaluateBpCondition,
     EvaluateBpLog,
     SetVariable,
@@ -416,8 +1151,7 @@ impl TaskPlanState {
                     None
                 }
             }
-            TaskPlanState::Sequence { children, .. }
-            | TaskPlanState::Parallel { children } => {
+            TaskPlanState::Sequence { children, .. } | TaskPlanState::Parallel { children } => {
                 for child in children {
                     if let Some(label) = child.mark_exit(execution_id) {
                         return Some(label);
@@ -435,8 +1169,7 @@ impl TaskPlanState {
                     out.push(id.clone());
                 }
             }
-            TaskPlanState::Sequence { children, .. }
-            | TaskPlanState::Parallel { children } => {
+            TaskPlanState::Sequence { children, .. } | TaskPlanState::Parallel { children } => {
                 for child in children {
                     child.collect_running_ids(out);
                 }
@@ -458,6 +1191,9 @@ pub struct PendingPreLaunch {
     pub provider_execution_id: Option<String>,
     /// The local task currently running (or the root/provider task name).
     pub active_task_name: String,
+    /// Reverse `startDebugging` response deferred until the launch starts or
+    /// fails/cancels.
+    pub reverse: Option<PendingReverseResponse>,
 }
 
 #[derive(Clone, Debug)]
@@ -499,6 +1235,7 @@ pub enum ProviderResolveStage {
 pub struct PendingProviderResolve {
     pub request_id: i64,
     pub stage: ProviderResolveStage,
+    pub reverse: Option<PendingReverseResponse>,
 }
 
 #[derive(Clone, Debug)]
@@ -513,9 +1250,21 @@ pub struct PendingDescriptorLaunch {
     /// Extension `startDebugging` request id whose acknowledgement is deferred
     /// until the descriptor resolves and the primary session starts.
     pub ext_start_request: Option<i64>,
+    /// Reverse `startDebugging` response deferred until the descriptor target
+    /// session(s) start or fail.
+    pub reverse_response: Option<PendingReverseResponse>,
+    /// Index in `compound_children` before reverse-started children; used to
+    /// roll back only children started by this reverse request.
+    pub reverse_start_index: Option<usize>,
 }
 
 enum ReverseStartResult {
+    Started,
+    Pending,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompoundStartOutcome {
     Started,
     Pending,
 }
@@ -540,13 +1289,40 @@ pub struct CompoundChild {
     pending: HashMap<i64, DapPending>,
     pending_set_variables: HashMap<i64, (i64, String)>,
     pending_data_breakpoint_requests: HashMap<i64, String>,
+    stop_hit_ids: Vec<i64>,
+    pending_bp_check: Option<PendingBreakpointCheck>,
+    pending_pause_rollbacks: HashMap<i64, PausedStateSnapshot>,
+    pending_breakpoints: HashMap<i64, PendingBreakpointRequest>,
+    pending_function_breakpoints: HashMap<i64, Vec<usize>>,
+    pending_data_breakpoints: HashMap<i64, Vec<usize>>,
     initialized_sent: bool,
     launch_sent: bool,
     config_done_sent: bool,
     supports_config_done: bool,
+    supports_function_breakpoints: bool,
+    supports_data_breakpoints: bool,
+    supports_conditional_breakpoints: bool,
+    supports_hit_conditional_breakpoints: bool,
+    supports_log_points: bool,
+    supports_completions_request: bool,
+    console_completion_triggers: Vec<String>,
+    exception_filters: Vec<ExceptionFilter>,
 }
 
 impl CompoundChild {
+    fn capabilities(&self) -> AdapterCapabilities {
+        AdapterCapabilities {
+            config_done: self.supports_config_done,
+            completions: self.supports_completions_request,
+            completion_triggers: self.console_completion_triggers.clone(),
+            function_breakpoints: self.supports_function_breakpoints,
+            data_breakpoints: self.supports_data_breakpoints,
+            conditional_breakpoints: self.supports_conditional_breakpoints,
+            hit_conditional_breakpoints: self.supports_hit_conditional_breakpoints,
+            log_points: self.supports_log_points,
+        }
+    }
+
     fn clear_frames(&mut self) {
         self.stack.clear();
         self.selected_frame = None;
@@ -554,6 +1330,10 @@ impl CompoundChild {
         self.variables.clear();
         self.expanded_vars.clear();
         self.variable_paging.clear();
+        self.pending
+            .retain(|_, pending| !is_paused_scoped_pending(pending));
+        self.pending_set_variables.clear();
+        self.pending_bp_check = None;
     }
 
     fn child_counts(&self, reference: i64) -> (Option<usize>, Option<usize>) {
@@ -631,6 +1411,9 @@ pub struct DebugState {
     pub exception_filters: Vec<ExceptionFilter>,
     pub supports_function_breakpoints: bool,
     pub supports_data_breakpoints: bool,
+    supports_conditional_breakpoints: bool,
+    supports_hit_conditional_breakpoints: bool,
+    supports_log_points: bool,
     pending_function_breakpoints: HashMap<i64, Vec<usize>>,
     pending_data_breakpoints: HashMap<i64, Vec<usize>>,
     pending_data_breakpoint_requests: HashMap<i64, String>,
@@ -657,7 +1440,10 @@ pub struct DebugState {
     client: Option<DapClient>,
     generation: u64,
     pending: HashMap<i64, DapPending>,
-    pending_breakpoints: HashMap<i64, PathBuf>,
+    pending_breakpoints: HashMap<i64, PendingBreakpointRequest>,
+    pending_pause_rollbacks: HashMap<i64, PausedStateSnapshot>,
+    pending_connects: HashMap<u64, PendingConnect>,
+    next_connect_id: u64,
     pending_bp_check: Option<PendingBreakpointCheck>,
     stop_hit_ids: Vec<i64>,
     initialized_sent: bool,
@@ -708,6 +1494,9 @@ impl Default for DebugState {
             exception_filters: Vec::new(),
             supports_function_breakpoints: false,
             supports_data_breakpoints: false,
+            supports_conditional_breakpoints: false,
+            supports_hit_conditional_breakpoints: false,
+            supports_log_points: true,
             pending_function_breakpoints: HashMap::new(),
             pending_data_breakpoints: HashMap::new(),
             pending_data_breakpoint_requests: HashMap::new(),
@@ -726,6 +1515,9 @@ impl Default for DebugState {
             generation: 0,
             pending: HashMap::new(),
             pending_breakpoints: HashMap::new(),
+            pending_pause_rollbacks: HashMap::new(),
+            pending_connects: HashMap::new(),
+            next_connect_id: 1,
             pending_bp_check: None,
             stop_hit_ids: Vec::new(),
             initialized_sent: false,
@@ -740,17 +1532,57 @@ impl Default for DebugState {
 
 impl DebugState {
     pub(crate) fn shutdown(&mut self) {
+        let active = self.is_active();
         if let Some(client) = self.client.take() {
-            client.shutdown();
+            teardown_dap_client(client, active);
         }
         self.shutdown_compound_children();
+        self.cancel_pending_reverse("debug session ended");
+        self.pending_connects.clear();
+        self.pending_descriptor = None;
+        self.pending_provider = None;
+        self.pending_prelaunch = None;
+        self.pending_launch = None;
     }
 
     pub(crate) fn shutdown_compound_children(&mut self) {
         for child in self.compound_children.drain(..) {
-            child.client.shutdown();
+            let active = matches!(
+                child.status,
+                DebugStatus::Starting | DebugStatus::Running | DebugStatus::Paused
+            );
+            teardown_dap_client(child.client, active);
         }
         self.compound_stop_all = false;
+        self.selected_session = None;
+    }
+
+    fn cancel_pending_reverse(&mut self, reason: &str) {
+        if let Some(pending) = self.pending_launch.take() {
+            if let Some(reverse) = pending.reverse {
+                respond_reverse_cancelled(reverse, reason);
+            }
+        }
+        if let Some(pending) = self.pending_prelaunch.take() {
+            if let Some(reverse) = pending.reverse {
+                respond_reverse_cancelled(reverse, reason);
+            }
+        }
+        if let Some(pending) = self.pending_provider.take() {
+            if let Some(reverse) = pending.reverse {
+                respond_reverse_cancelled(reverse, reason);
+            }
+        }
+        if let Some(pending) = self.pending_descriptor.take() {
+            if let Some(reverse) = pending.reverse_response {
+                respond_reverse_cancelled(reverse, reason);
+            }
+        }
+        for (_, pending) in self.pending_connects.drain() {
+            if let Some(continuation) = pending.child_reverse {
+                respond_reverse_cancelled(continuation.response, reason);
+            }
+        }
     }
 
     pub(crate) fn child_active(&self, index: usize) -> bool {
@@ -760,6 +1592,19 @@ impl DebugState {
                 DebugStatus::Starting | DebugStatus::Running | DebugStatus::Paused
             )
         })
+    }
+
+    fn primary_capabilities(&self) -> AdapterCapabilities {
+        AdapterCapabilities {
+            config_done: self.supports_config_done,
+            completions: self.supports_completions_request,
+            completion_triggers: self.console_completion_triggers.clone(),
+            function_breakpoints: self.supports_function_breakpoints,
+            data_breakpoints: self.supports_data_breakpoints,
+            conditional_breakpoints: self.supports_conditional_breakpoints,
+            hit_conditional_breakpoints: self.supports_hit_conditional_breakpoints,
+            log_points: self.supports_log_points,
+        }
     }
 
     pub fn is_active(&self) -> bool {
@@ -869,7 +1714,10 @@ impl DebugState {
 
     pub fn current_frame(&self) -> Option<&DapStackFrame> {
         let id = self.selected_frame?;
-        self.stack.iter().find(|f| f.id == id).or_else(|| self.stack.first())
+        self.stack
+            .iter()
+            .find(|f| f.id == id)
+            .or_else(|| self.stack.first())
     }
 
     pub fn paused_location(&self) -> Option<(PathBuf, usize)> {
@@ -1066,28 +1914,19 @@ impl DebugState {
         self.edit_watch_target = None;
         self.console_completions = None;
         self.console_completion_token = self.console_completion_token.wrapping_add(1);
+        self.pending
+            .retain(|_, pending| !is_paused_scoped_pending(pending));
+        self.pending_set_variables.clear();
+        self.pending_bp_check = None;
         self.reset_watch_results();
     }
 
     fn clear_session(&mut self) {
         self.shutdown_compound_children();
         self.active_config = None;
-        if let Some(pending) = self.pending_launch.take() {
-            if let Some(reverse) = pending.reverse {
-                reverse.client.respond(
-                    reverse.request_seq,
-                    &reverse.command,
-                    false,
-                    None,
-                    Some("debug session ended"),
-                );
-            }
-        }
+        self.cancel_pending_reverse("debug session ended");
         self.pending_launch_command = None;
-        self.pending_prelaunch = None;
         self.pending_prelaunch_task_request = None;
-        self.pending_provider = None;
-        self.pending_descriptor = None;
         self.selected_session = None;
         self.stack.clear();
         self.selected_frame = None;
@@ -1097,6 +1936,7 @@ impl DebugState {
         self.threads.clear();
         self.pending.clear();
         self.pending_breakpoints.clear();
+        self.pending_pause_rollbacks.clear();
         self.pending_set_variables.clear();
         self.pending_function_breakpoints.clear();
         self.pending_data_breakpoints.clear();
@@ -1104,6 +1944,9 @@ impl DebugState {
         self.function_condition_target = None;
         self.supports_function_breakpoints = false;
         self.supports_data_breakpoints = false;
+        self.supports_conditional_breakpoints = false;
+        self.supports_hit_conditional_breakpoints = false;
+        self.supports_log_points = true;
         self.expanded_vars.clear();
         self.set_variable_target = None;
         self.edit_watch_target = None;
@@ -1177,7 +2020,8 @@ impl Workbench {
             .clone()
             .map(|path| path.canonicalize().unwrap_or(path))
         else {
-            self.status_message = Some("Cannot set an inline breakpoint in an untitled buffer".into());
+            self.status_message =
+                Some("Cannot set an inline breakpoint in an untitled buffer".into());
             cx.notify();
             return;
         };
@@ -1194,9 +2038,17 @@ impl Workbench {
         let path = normalize_debug_path(path);
         let added = self.debug.breakpoints.toggle_inline(&path, line, column);
         self.status_message = Some(if added {
-            format!("Inline breakpoint added at line {}:{}", line + 1, column + 1)
+            format!(
+                "Inline breakpoint added at line {}:{}",
+                line + 1,
+                column + 1
+            )
         } else {
-            format!("Inline breakpoint removed at line {}:{}", line + 1, column + 1)
+            format!(
+                "Inline breakpoint removed at line {}:{}",
+                line + 1,
+                column + 1
+            )
         });
         if self.debug.is_active() && self.debug.client.is_some() {
             self.debug_send_breakpoints_for(&path);
@@ -1273,77 +2125,34 @@ impl Workbench {
         }
     }
 
-    fn debug_breakpoint_request_args(&self, path: &Path) -> Value {
-        let path = normalize_debug_path(path);
-        let entries: Vec<crate::model::debug::Breakpoint> =
-            self.debug.breakpoints.enabled_breakpoints(&path);
-        let lines: Vec<usize> = entries.iter().map(|bp| bp.line).collect();
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let bp: Vec<Value> = entries
-            .iter()
-            .map(|entry| {
-                let mut obj = json!({ "line": (entry.line as i64) + 1 });
-                if let Some(column) = entry.column {
-                    obj["column"] = json!((column as i64) + 1);
-                }
-                if let Some(condition) = entry
-                    .condition
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    obj["condition"] = json!(condition);
-                }
-                if let Some(hit_condition) = entry
-                    .hit_condition
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    obj["hitCondition"] = json!(hit_condition);
-                }
-                if let Some(log_message) = entry
-                    .log_message
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    obj["logMessage"] = json!(log_message);
-                }
-                obj
-            })
-            .collect();
-        json!({
-            "source": {
-                "name": name,
-                "path": path.to_string_lossy(),
-            },
-            "breakpoints": bp,
-            "lines": lines.iter().map(|l| (*l as i64) + 1).collect::<Vec<_>>(),
-            "sourceModified": false,
-        })
-    }
-
     pub(crate) fn debug_send_breakpoints_for(&mut self, path: &Path) {
         let path = normalize_debug_path(path);
-        let args = self.debug_breakpoint_request_args(&path);
         if let Some(client) = self.debug.client.clone() {
-            let seq = client.request("setBreakpoints", args.clone());
-            self.debug.pending.insert(seq, DapPending::Ignore);
-            self.debug.pending_breakpoints.insert(seq, path);
+            if self.debug.config_done_sent {
+                let caps = self.debug.primary_capabilities();
+                let (args, snapshot) =
+                    breakpoint_request_with_caps(&self.debug.breakpoints, &path, &caps);
+                let seq = client.request_typed::<dapts::request::SetBreakpoints>(&args);
+                self.debug.pending.insert(seq, DapPending::Ignore);
+                self.debug.pending_breakpoints.insert(seq, snapshot);
+            }
         }
         for index in 0..self.debug.compound_children.len() {
             if !self.debug.child_active(index) {
                 continue;
             }
+            if !self.debug.compound_children[index].config_done_sent {
+                continue;
+            }
+            let caps = self.debug.compound_children[index].capabilities();
+            let (args, snapshot) =
+                breakpoint_request_with_caps(&self.debug.breakpoints, &path, &caps);
             let client = self.debug.compound_children[index].client.clone();
-            let seq = client.request("setBreakpoints", args.clone());
-            self.debug.compound_children[index]
-                .pending
-                .insert(seq, DapPending::Ignore);
+            let seq = client.request_typed::<dapts::request::SetBreakpoints>(&args);
+            if let Some(child) = self.debug.compound_children.get_mut(index) {
+                child.pending.insert(seq, DapPending::Ignore);
+                child.pending_breakpoints.insert(seq, snapshot);
+            }
         }
     }
 
@@ -1353,45 +2162,41 @@ impl Workbench {
         }
     }
 
-    fn debug_apply_breakpoint_response(&mut self, path: &Path, body: &Value) {
-        let enabled = self.debug.breakpoints.enabled_breakpoints(path);
+    fn debug_apply_breakpoint_response(
+        &mut self,
+        request: &PendingBreakpointRequest,
+        resp: &DapResponse,
+    ) {
+        let items = resp
+            .decode_body::<dapts::request::SetBreakpoints>()
+            .map(|response| response.breakpoints)
+            .unwrap_or_default();
         let mut updates: Vec<(usize, Option<usize>, bool)> = Vec::new();
         let mut ids: Vec<(usize, Option<usize>, i64)> = Vec::new();
-        if let Some(items) = body.get("breakpoints").and_then(Value::as_array) {
-            for (i, item) in items.iter().enumerate() {
-                let requested = enabled.get(i);
-                let line = requested.map(|bp| bp.line).or_else(|| {
-                    item.get("line")
-                        .and_then(Value::as_u64)
-                        .map(|line| line.saturating_sub(1) as usize)
-                });
-                let Some(line) = line else {
-                    continue;
-                };
-                let column = match requested {
-                    Some(bp) => bp.column,
-                    None => item
-                        .get("column")
-                        .and_then(Value::as_u64)
-                        .map(|column| column.saturating_sub(1) as usize),
-                };
-                let verified = item
-                    .get("verified")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                updates.push((line, column, verified));
-                if let Some(id) = item.get("id").and_then(Value::as_i64) {
-                    ids.push((line, column, id));
-                }
+        for (i, item) in items.iter().enumerate() {
+            let requested = request.breakpoints.get(i);
+            let line = requested
+                .map(|bp| bp.line)
+                .or_else(|| item.line.map(dap_zero_based_line));
+            let Some(line) = line else {
+                continue;
+            };
+            let column = match requested {
+                Some(bp) => bp.column,
+                None => item.column.map(dap_zero_based_line),
+            };
+            updates.push((line, column, item.verified));
+            if let Some(id) = item.id.and_then(dap_i64_from_u64) {
+                ids.push((line, column, id));
             }
         }
         self.debug
             .breakpoints
-            .apply_verified_entries(path, &updates);
+            .apply_verified_entries(&request.path, &updates);
         for (line, column, id) in ids {
             self.debug
                 .breakpoints
-                .set_dap_id_at(path, line, column, id);
+                .set_dap_id_at(&request.path, line, column, id);
         }
     }
 
@@ -1427,18 +2232,26 @@ impl Workbench {
         let Some(client) = self.debug.client.clone() else {
             return;
         };
-        if self.debug.supports_config_done {
-            let seq = client.request(
-                "setExceptionBreakpoints",
-                self.debug_exception_filter_args(),
-            );
+        if !self.debug.exception_filters.is_empty() {
+            let args = exception_filter_args(&self.debug.exception_filters);
+            let seq = client.request_typed::<dapts::request::SetExceptionBreakpoints>(&args);
             self.debug.pending.insert(seq, DapPending::Ignore);
         }
-        self.debug_send_function_breakpoints();
-        self.debug_send_data_breakpoints();
+        if self.debug.supports_function_breakpoints {
+            self.debug_send_function_breakpoints();
+        }
+        if self.debug.supports_data_breakpoints {
+            self.debug_send_data_breakpoints();
+        }
         self.debug_send_all_breakpoints();
-        let seq = client.request("configurationDone", Value::Null);
-        self.debug.pending.insert(seq, DapPending::ConfigurationDone);
+        if self.debug.supports_config_done {
+            let seq = client.request_typed::<dapts::request::ConfigurationDone>(
+                &dapts::ConfigurationDoneArguments,
+            );
+            self.debug
+                .pending
+                .insert(seq, DapPending::ConfigurationDone);
+        }
         if self.debug.status == DebugStatus::Starting {
             self.debug.status = DebugStatus::Running;
         }
@@ -1488,40 +2301,51 @@ impl Workbench {
         self.schedule_session_save();
     }
 
-    fn debug_exception_filter_args(&self) -> Value {
-        let filters: Vec<String> = self
-            .debug
-            .exception_filters
-            .iter()
-            .filter(|filter| filter.selected)
-            .map(|filter| filter.id.clone())
-            .collect();
-        json!({ "filters": filters })
+    fn debug_exception_filter_args(&self) -> dapts::SetExceptionBreakpointsArguments {
+        exception_filter_args(&self.debug.exception_filters)
     }
 
     fn debug_send_exception_breakpoints(&mut self) {
-        let args = self.debug_exception_filter_args();
-        if let Some(client) = self.debug.client.clone() {
-            let seq = client.request("setExceptionBreakpoints", args.clone());
-            self.debug.pending.insert(seq, DapPending::Ignore);
+        for child in &mut self.debug.compound_children {
+            for child_filter in &mut child.exception_filters {
+                if let Some(primary) = self
+                    .debug
+                    .exception_filters
+                    .iter()
+                    .find(|filter| filter.id == child_filter.id)
+                {
+                    child_filter.selected = primary.selected;
+                }
+            }
+        }
+        if self.debug.config_done_sent
+            && self.debug.client.is_some()
+            && !self.debug.exception_filters.is_empty()
+        {
+            let args = exception_filter_args(&self.debug.exception_filters);
+            if let Some(client) = self.debug.client.clone() {
+                let seq = client.request_typed::<dapts::request::SetExceptionBreakpoints>(&args);
+                self.debug.pending.insert(seq, DapPending::Ignore);
+            }
         }
         for index in 0..self.debug.compound_children.len() {
             if !self.debug.child_active(index) {
                 continue;
             }
-            let client = self.debug.compound_children[index].client.clone();
-            let seq = client.request("setExceptionBreakpoints", args.clone());
+            let child = &self.debug.compound_children[index];
+            if !child.config_done_sent || child.exception_filters.is_empty() {
+                continue;
+            }
+            let args = exception_filter_args(&child.exception_filters);
+            let client = child.client.clone();
+            let seq = client.request_typed::<dapts::request::SetExceptionBreakpoints>(&args);
             self.debug.compound_children[index]
                 .pending
                 .insert(seq, DapPending::Ignore);
         }
     }
 
-    pub(crate) fn debug_toggle_exception_filter(
-        &mut self,
-        index: usize,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn debug_toggle_exception_filter(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(filter) = self.debug.exception_filters.get_mut(index) else {
             return;
         };
@@ -1539,41 +2363,20 @@ impl Workbench {
         cx.notify();
     }
 
-    fn debug_function_breakpoint_args(&self) -> Value {
-        let breakpoints: Vec<Value> = self
-            .debug
-            .function_breakpoints
-            .iter()
-            .filter(|bp| bp.enabled)
-            .map(|bp| {
-                let mut obj = json!({ "name": bp.name });
-                if let Some(condition) = bp
-                    .condition
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    obj["condition"] = json!(condition);
-                }
-                if let Some(hit_condition) = bp
-                    .hit_condition
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    obj["hitCondition"] = json!(hit_condition);
-                }
-                obj
-            })
-            .collect();
-        json!({ "breakpoints": breakpoints })
+    fn debug_breakpoint_request_args(&self, path: &Path) -> dapts::SetBreakpointsArguments {
+        let caps = self.debug.primary_capabilities();
+        breakpoint_request_with_caps(&self.debug.breakpoints, path, &caps).0
+    }
+
+    fn debug_function_breakpoint_args(&self) -> dapts::SetFunctionBreakpointsArguments {
+        let caps = self.debug.primary_capabilities();
+        function_breakpoint_args_with_caps(&self.debug.function_breakpoints, &caps)
     }
 
     fn debug_send_function_breakpoints(&mut self) {
         if !self.debug.supports_function_breakpoints {
             return;
         }
-        let args = self.debug_function_breakpoint_args();
         let enabled_indices: Vec<usize> = self
             .debug
             .function_breakpoints
@@ -1582,24 +2385,38 @@ impl Workbench {
             .filter(|(_, bp)| bp.enabled)
             .map(|(index, _)| index)
             .collect();
-        if let Some(client) = self.debug.client.clone() {
-            let seq = client.request("setFunctionBreakpoints", args.clone());
-            self.debug
-                .pending
-                .insert(seq, DapPending::SetFunctionBreakpoints);
-            self.debug
-                .pending_function_breakpoints
-                .insert(seq, enabled_indices);
+        if self.debug.config_done_sent {
+            let caps = self.debug.primary_capabilities();
+            let args = function_breakpoint_args_with_caps(&self.debug.function_breakpoints, &caps);
+            if let Some(client) = self.debug.client.clone() {
+                let seq = client.request_typed::<dapts::request::SetFunctionBreakpoints>(&args);
+                self.debug
+                    .pending
+                    .insert(seq, DapPending::SetFunctionBreakpoints);
+                self.debug
+                    .pending_function_breakpoints
+                    .insert(seq, enabled_indices.clone());
+            }
         }
         for index in 0..self.debug.compound_children.len() {
             if !self.debug.child_active(index) {
                 continue;
             }
-            let client = self.debug.compound_children[index].client.clone();
-            let seq = client.request("setFunctionBreakpoints", args.clone());
-            self.debug.compound_children[index]
+            let child = &self.debug.compound_children[index];
+            if !child.config_done_sent || !child.supports_function_breakpoints {
+                continue;
+            }
+            let caps = child.capabilities();
+            let args = function_breakpoint_args_with_caps(&self.debug.function_breakpoints, &caps);
+            let client = child.client.clone();
+            let seq = client.request_typed::<dapts::request::SetFunctionBreakpoints>(&args);
+            let child = &mut self.debug.compound_children[index];
+            child
                 .pending
-                .insert(seq, DapPending::Ignore);
+                .insert(seq, DapPending::SetFunctionBreakpoints);
+            child
+                .pending_function_breakpoints
+                .insert(seq, enabled_indices.clone());
         }
     }
 
@@ -1679,11 +2496,7 @@ impl Workbench {
         true
     }
 
-    pub(crate) fn debug_add_function_breakpoint(
-        &mut self,
-        name: &str,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn debug_add_function_breakpoint(&mut self, name: &str, cx: &mut Context<Self>) {
         let name = name.trim();
         if name.is_empty() {
             return;
@@ -1719,8 +2532,7 @@ impl Workbench {
     ) {
         if index < self.debug.function_breakpoints.len() {
             let removed = self.debug.function_breakpoints.remove(index);
-            self.status_message =
-                Some(format!("Removed function breakpoint: {}", removed.name));
+            self.status_message = Some(format!("Removed function breakpoint: {}", removed.name));
             self.debug_send_function_breakpoints();
             self.schedule_session_save();
         }
@@ -1766,11 +2578,7 @@ impl Workbench {
         cx.notify();
     }
 
-    pub(crate) fn debug_submit_function_condition(
-        &mut self,
-        value: &str,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn debug_submit_function_condition(&mut self, value: &str, cx: &mut Context<Self>) {
         let Some(index) = self.debug.function_condition_target.take() else {
             return;
         };
@@ -1787,28 +2595,14 @@ impl Workbench {
         cx.notify();
     }
 
-    fn debug_data_breakpoint_args(&self) -> Value {
-        let breakpoints: Vec<Value> = self
-            .debug
-            .data_breakpoints
-            .iter()
-            .filter(|bp| bp.enabled)
-            .map(|bp| {
-                let mut obj = json!({ "dataId": bp.data_id });
-                if let Some(access_type) = &bp.access_type {
-                    obj["accessType"] = json!(access_type);
-                }
-                obj
-            })
-            .collect();
-        json!({ "breakpoints": breakpoints })
+    fn debug_data_breakpoint_args(&self) -> dapts::SetDataBreakpointsArguments {
+        data_breakpoint_args(&self.debug.data_breakpoints)
     }
 
     fn debug_send_data_breakpoints(&mut self) {
         if !self.debug.supports_data_breakpoints {
             return;
         }
-        let args = self.debug_data_breakpoint_args();
         let enabled_indices: Vec<usize> = self
             .debug
             .data_breakpoints
@@ -1817,38 +2611,42 @@ impl Workbench {
             .filter(|(_, bp)| bp.enabled)
             .map(|(index, _)| index)
             .collect();
-        if let Some(client) = self.debug.client.clone() {
-            let seq = client.request("setDataBreakpoints", args.clone());
-            self.debug
-                .pending
-                .insert(seq, DapPending::SetDataBreakpoints);
-            self.debug.pending_data_breakpoints.insert(seq, enabled_indices);
+        if self.debug.config_done_sent {
+            let args = data_breakpoint_args(&self.debug.data_breakpoints);
+            if let Some(client) = self.debug.client.clone() {
+                let seq = client.request_typed::<dapts::request::SetDataBreakpoints>(&args);
+                self.debug
+                    .pending
+                    .insert(seq, DapPending::SetDataBreakpoints);
+                self.debug
+                    .pending_data_breakpoints
+                    .insert(seq, enabled_indices.clone());
+            }
         }
         for index in 0..self.debug.compound_children.len() {
             if !self.debug.child_active(index) {
                 continue;
             }
-            let client = self.debug.compound_children[index].client.clone();
-            let seq = client.request("setDataBreakpoints", args.clone());
-            self.debug.compound_children[index]
-                .pending
-                .insert(seq, DapPending::Ignore);
+            let child = &self.debug.compound_children[index];
+            if !child.config_done_sent || !child.supports_data_breakpoints {
+                continue;
+            }
+            let args = data_breakpoint_args(&self.debug.data_breakpoints);
+            let client = child.client.clone();
+            let seq = client.request_typed::<dapts::request::SetDataBreakpoints>(&args);
+            let child = &mut self.debug.compound_children[index];
+            child.pending.insert(seq, DapPending::SetDataBreakpoints);
+            child
+                .pending_data_breakpoints
+                .insert(seq, enabled_indices.clone());
         }
     }
 
     pub(crate) fn debug_prompt_add_data_breakpoint(&mut self) {
-        self.open_input(
-            InputPurpose::DebugDataBreakpoint,
-            "Add Data Breakpoint",
-            "",
-        );
+        self.open_input(InputPurpose::DebugDataBreakpoint, "Add Data Breakpoint", "");
     }
 
-    pub(crate) fn debug_add_data_breakpoint_by_name(
-        &mut self,
-        name: &str,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn debug_add_data_breakpoint_by_name(&mut self, name: &str, cx: &mut Context<Self>) {
         let name = name.trim();
         if name.is_empty() {
             let _ = cx;
@@ -1868,21 +2666,21 @@ impl Workbench {
             return;
         }
         if !self.debug.supports_data_breakpoints {
-            self.status_message =
-                Some("Data breakpoints are not supported by this adapter".into());
+            self.status_message = Some("Data breakpoints are not supported by this adapter".into());
             cx.notify();
             return;
         }
-        let mut args = json!({ "name": name });
-        if let Some(variables_reference) = variables_reference {
-            args["variablesReference"] = json!(variables_reference);
-        }
+        let Some(args) = dap_data_breakpoint_info_args(name, variables_reference) else {
+            self.status_message = Some("Data breakpoint request has an invalid reference".into());
+            cx.notify();
+            return;
+        };
         if let Some(index) = self.debug.selected_session {
             let Some(child) = self.debug.compound_children.get(index) else {
                 return;
             };
             let client = child.client.clone();
-            let seq = client.request("dataBreakpointInfo", args);
+            let seq = client.request_typed::<dapts::request::DataBreakpointInfo>(&args);
             if let Some(child) = self.debug.compound_children.get_mut(index) {
                 child.pending.insert(seq, DapPending::DataBreakpointInfo);
                 child
@@ -1895,7 +2693,7 @@ impl Workbench {
                 cx.notify();
                 return;
             };
-            let seq = client.request("dataBreakpointInfo", args);
+            let seq = client.request_typed::<dapts::request::DataBreakpointInfo>(&args);
             self.debug
                 .pending
                 .insert(seq, DapPending::DataBreakpointInfo);
@@ -1909,44 +2707,46 @@ impl Workbench {
 
     fn debug_apply_data_breakpoint_info(
         &mut self,
-        body: &Value,
+        resp: &DapResponse,
         fallback_name: &str,
         cx: &mut Context<Self>,
     ) {
-        let data_id = body
-            .get("dataId")
-            .and_then(Value::as_str)
+        let Ok(info) = resp.decode_body::<dapts::request::DataBreakpointInfo>() else {
+            let msg = format!("Cannot set data breakpoint for {fallback_name}: invalid response");
+            self.debug.push_output(&msg);
+            self.status_message = Some(msg);
+            return;
+        };
+        let data_id = info
+            .data_id
+            .as_deref()
             .map(str::trim)
             .filter(|id| !id.is_empty());
         let Some(data_id) = data_id else {
-            let detail = body
-                .get("description")
-                .and_then(Value::as_str)
-                .filter(|text| !text.trim().is_empty())
-                .unwrap_or("data breakpoint is not available");
+            let detail = if info.description.trim().is_empty() {
+                "data breakpoint is not available"
+            } else {
+                info.description.trim()
+            };
             let msg = format!("Cannot set data breakpoint for {fallback_name}: {detail}");
             self.debug.push_output(&msg);
             self.status_message = Some(msg);
             return;
         };
-        let description = body
-            .get("description")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
+        let description = if info.description.trim().is_empty() {
+            format!("Data breakpoint {fallback_name}")
+        } else {
+            info.description.trim().to_string()
+        };
+        let access_types: Vec<String> = info
+            .access_types
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .copied()
+            .map(dap_data_access_type_label)
             .map(str::to_string)
-            .unwrap_or_else(|| format!("Data breakpoint {fallback_name}"));
-        let access_types: Vec<String> = body
-            .get("accessTypes")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
+            .collect();
         let access_type = if access_types.iter().any(|a| a == "write") {
             Some("write".to_string())
         } else if access_types.iter().any(|a| a == "readWrite") {
@@ -1954,9 +2754,12 @@ impl Workbench {
         } else {
             access_types.first().cloned()
         };
-        if let Some(existing) = self.debug.data_breakpoints.iter_mut().find(|bp| {
-            bp.data_id == data_id && bp.access_type == access_type
-        }) {
+        if let Some(existing) = self
+            .debug
+            .data_breakpoints
+            .iter_mut()
+            .find(|bp| bp.data_id == data_id && bp.access_type == access_type)
+        {
             existing.enabled = true;
             existing.description = description.clone();
         } else {
@@ -1976,26 +2779,17 @@ impl Workbench {
         cx.notify();
     }
 
-    pub(crate) fn debug_remove_data_breakpoint(
-        &mut self,
-        index: usize,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn debug_remove_data_breakpoint(&mut self, index: usize, cx: &mut Context<Self>) {
         if index < self.debug.data_breakpoints.len() {
             let removed = self.debug.data_breakpoints.remove(index);
-            self.status_message =
-                Some(format!("Removed data breakpoint: {}", removed.description));
+            self.status_message = Some(format!("Removed data breakpoint: {}", removed.description));
             self.debug_send_data_breakpoints();
             self.schedule_session_save();
         }
         cx.notify();
     }
 
-    pub(crate) fn debug_toggle_data_breakpoint(
-        &mut self,
-        index: usize,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn debug_toggle_data_breakpoint(&mut self, index: usize, cx: &mut Context<Self>) {
         if let Some(bp) = self.debug.data_breakpoints.get_mut(index) {
             bp.enabled = !bp.enabled;
             bp.verified = false;
@@ -2044,19 +2838,10 @@ impl Workbench {
         let Some(client) = self.debug.client.clone() else {
             return false;
         };
-        let filter_name = match filter {
-            VariableFilter::Named => "named",
-            VariableFilter::Indexed => "indexed",
+        let Some(args) = dap_variables_page_args(variables_reference, start, filter) else {
+            return false;
         };
-        let seq = client.request(
-            "variables",
-            json!({
-                "variablesReference": variables_reference,
-                "filter": filter_name,
-                "start": start,
-                "count": VARIABLE_PAGE_SIZE,
-            }),
-        );
+        let seq = client.request_typed::<dapts::request::Variables>(&args);
         self.debug.pending.insert(
             seq,
             DapPending::VariablesPage(variables_reference, start, filter),
@@ -2122,23 +2907,15 @@ impl Workbench {
         else {
             return false;
         };
-        let filter_name = match filter {
-            VariableFilter::Named => "named",
-            VariableFilter::Indexed => "indexed",
+        let Some(args) = dap_variables_page_args(variables_reference, start, filter) else {
+            return false;
         };
-        let seq = client.request(
-            "variables",
-            json!({
-                "variablesReference": variables_reference,
-                "filter": filter_name,
-                "start": start,
-                "count": VARIABLE_PAGE_SIZE,
-            }),
-        );
+        let seq = client.request_typed::<dapts::request::Variables>(&args);
         if let Some(child) = self.debug.compound_children.get_mut(index) {
-            child
-                .pending
-                .insert(seq, DapPending::VariablesPage(variables_reference, start, filter));
+            child.pending.insert(
+                seq,
+                DapPending::VariablesPage(variables_reference, start, filter),
+            );
             if let Some(paging) = child.variable_paging.get_mut(&variables_reference) {
                 paging.loading = true;
             }
@@ -2210,18 +2987,22 @@ impl Workbench {
             self.debug.expanded_vars.insert(variables_reference);
             if !self.debug.variables.contains_key(&variables_reference) {
                 let mut paged = self.debug_begin_variable_paging(variables_reference);
-                if paged && !self.debug.variable_paging.contains_key(&variables_reference) {
+                if paged
+                    && !self
+                        .debug
+                        .variable_paging
+                        .contains_key(&variables_reference)
+                {
                     paged = false;
                 }
                 if !paged {
                     if let Some(client) = self.debug.client.clone() {
-                        let seq = client.request(
-                            "variables",
-                            json!({ "variablesReference": variables_reference }),
-                        );
-                        self.debug
-                            .pending
-                            .insert(seq, DapPending::Variables(variables_reference));
+                        if let Some(args) = dap_variables_args(variables_reference) {
+                            let seq = client.request_typed::<dapts::request::Variables>(&args);
+                            self.debug
+                                .pending
+                                .insert(seq, DapPending::Variables(variables_reference));
+                        }
                     }
                 }
             }
@@ -2267,14 +3048,13 @@ impl Workbench {
             }
             if !paged {
                 if let Some(client) = request_client {
-                    let seq = client.request(
-                        "variables",
-                        json!({ "variablesReference": variables_reference }),
-                    );
-                    if let Some(child) = self.debug.compound_children.get_mut(index) {
-                        child
-                            .pending
-                            .insert(seq, DapPending::Variables(variables_reference));
+                    if let Some(args) = dap_variables_args(variables_reference) {
+                        let seq = client.request_typed::<dapts::request::Variables>(&args);
+                        if let Some(child) = self.debug.compound_children.get_mut(index) {
+                            child
+                                .pending
+                                .insert(seq, DapPending::Variables(variables_reference));
+                        }
                     }
                 }
             }
@@ -2290,11 +3070,7 @@ impl Workbench {
         self.debug_toggle_variable_expansion_primary(variables_reference, cx);
     }
 
-    pub fn debug_load_more_variables(
-        &mut self,
-        variables_reference: i64,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn debug_load_more_variables(&mut self, variables_reference: i64, cx: &mut Context<Self>) {
         if let Some(index) = self.debug.selected_session {
             let Some(paging) = self
                 .debug
@@ -2311,17 +3087,17 @@ impl Workbench {
             if let Some((start, filter)) =
                 self.debug_next_child_variable_page(index, variables_reference)
             {
-                self.debug_child_request_variable_page(
-                    index,
-                    variables_reference,
-                    start,
-                    filter,
-                );
+                self.debug_child_request_variable_page(index, variables_reference, start, filter);
             }
             cx.notify();
             return;
         }
-        let Some(paging) = self.debug.variable_paging.get(&variables_reference).cloned() else {
+        let Some(paging) = self
+            .debug
+            .variable_paging
+            .get(&variables_reference)
+            .cloned()
+        else {
             return;
         };
         if paging.loading {
@@ -2346,7 +3122,11 @@ impl Workbench {
         self.sidebar_visible = true;
         self.debug.show_watch = true;
         self.debug.edit_watch_target = Some(index);
-        self.open_input(InputPurpose::DebugEditWatch, "Edit Watch Expression", expression);
+        self.open_input(
+            InputPurpose::DebugEditWatch,
+            "Edit Watch Expression",
+            expression,
+        );
         cx.notify();
     }
 
@@ -2414,15 +3194,13 @@ impl Workbench {
                 cx.notify();
                 return;
             }
+            let Some(args) = dap_set_variable_args(variables_reference, name, value) else {
+                self.status_message = Some("Set variable has an invalid reference".into());
+                cx.notify();
+                return;
+            };
             let client = child.client.clone();
-            let seq = client.request(
-                "setVariable",
-                json!({
-                    "variablesReference": variables_reference,
-                    "name": name,
-                    "value": value,
-                }),
-            );
+            let seq = client.request_typed::<dapts::request::SetVariable>(&args);
             if let Some(child) = self.debug.compound_children.get_mut(index) {
                 child.pending.insert(seq, DapPending::SetVariable);
                 child
@@ -2442,14 +3220,12 @@ impl Workbench {
             cx.notify();
             return;
         }
-        let seq = client.request(
-            "setVariable",
-            json!({
-                "variablesReference": variables_reference,
-                "name": name,
-                "value": value,
-            }),
-        );
+        let Some(args) = dap_set_variable_args(variables_reference, name, value) else {
+            self.status_message = Some("Set variable has an invalid reference".into());
+            cx.notify();
+            return;
+        };
+        let seq = client.request_typed::<dapts::request::SetVariable>(&args);
         self.debug.pending.insert(seq, DapPending::SetVariable);
         self.debug
             .pending_set_variables
@@ -2457,11 +3233,7 @@ impl Workbench {
         cx.notify();
     }
 
-    pub(crate) fn debug_submit_set_variable(
-        &mut self,
-        value: &str,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn debug_submit_set_variable(&mut self, value: &str, cx: &mut Context<Self>) {
         let Some((variables_reference, name)) = self.debug.set_variable_target.take() else {
             return;
         };
@@ -2534,8 +3306,9 @@ impl Workbench {
         }
         self.ext_debug_config_request = None;
         if let Some(error) = error {
-            self.debug
-                .push_output(&format!("[debug] provideDebugConfigurations failed: {error}"));
+            self.debug.push_output(&format!(
+                "[debug] provideDebugConfigurations failed: {error}"
+            ));
         }
         self.debug_write_launch_json(configurations, cx);
     }
@@ -2575,11 +3348,7 @@ impl Workbench {
         cx.notify();
     }
 
-    pub(crate) fn debug_open_launch_json(
-        &mut self,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn debug_open_launch_json(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.debug_create_launch_json(cx);
     }
 
@@ -2604,19 +3373,16 @@ impl Workbench {
 
     /// Start the currently selected configuration without reloading
     /// `launch.json` (used for transient extension-supplied configurations).
-    pub(crate) fn start_debugging_selected(
-        &mut self,
-        no_debug: bool,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn start_debugging_selected(&mut self, no_debug: bool, cx: &mut Context<Self>) {
         let Some(config) = self.debug.config().cloned() else {
             self.sidebar = SidebarView::Run;
             self.sidebar_visible = true;
             self.focus = FocusArea::Explorer;
             let msg = match &self.debug.config_error {
                 Some(err) => format!("Run and Debug: invalid launch.json ({err})"),
-                None => "Run and Debug: no launch configuration. Add .vscode/launch.json."
-                    .to_string(),
+                None => {
+                    "Run and Debug: no launch configuration. Add .vscode/launch.json.".to_string()
+                }
             };
             self.status_message = Some(msg);
             cx.notify();
@@ -2639,6 +3405,7 @@ impl Workbench {
         folder: Option<PathBuf>,
         substituted: bool,
         stage: ProviderResolveStage,
+        reverse: Option<PendingReverseResponse>,
     ) -> bool {
         if !self.exthost_ready {
             return false;
@@ -2654,7 +3421,11 @@ impl Workbench {
             folder,
             substituted,
         });
-        self.debug.pending_provider = Some(PendingProviderResolve { request_id, stage });
+        self.debug.pending_provider = Some(PendingProviderResolve {
+            request_id,
+            stage,
+            reverse,
+        });
         true
     }
 
@@ -2672,74 +3443,91 @@ impl Workbench {
             self.debug.pending_provider = Some(pending);
             return;
         }
+        let reverse = pending.reverse;
         if let Some(error) = error {
-            self.debug_show_launch_error(
-                format!("Debug configuration provider failed: {error}"),
-                cx,
-            );
+            let message = format!("Debug configuration provider failed: {error}");
+            if let Some(reverse) = reverse {
+                self.debug_fail_reverse_launch(reverse, message, cx);
+            } else {
+                self.debug_show_launch_error(message, cx);
+            }
             return;
         }
         let Some(value) = configuration else {
-            self.status_message = Some("Debug configuration was cancelled".into());
-            self.sidebar = SidebarView::Run;
-            self.sidebar_visible = true;
-            cx.notify();
+            if let Some(reverse) = reverse {
+                self.debug_fail_reverse_launch(
+                    reverse,
+                    "Debug configuration was cancelled".into(),
+                    cx,
+                );
+            } else {
+                self.status_message = Some("Debug configuration was cancelled".into());
+                self.sidebar = SidebarView::Run;
+                self.sidebar_visible = true;
+                cx.notify();
+            }
             return;
         };
         match pending.stage {
             ProviderResolveStage::Raw { config, no_debug } => {
-                let Some(resolved) =
-                    parse_configuration_value(&value, config.source.as_deref())
+                let Some(resolved) = parse_configuration_value(&value, config.source.as_deref())
                 else {
-                    self.debug_show_launch_error(
-                        "Debug configuration provider returned an invalid configuration"
-                            .into(),
-                        cx,
-                    );
+                    let message = "Debug configuration provider returned an invalid configuration";
+                    if let Some(reverse) = reverse {
+                        self.debug_fail_reverse_launch(reverse, message.into(), cx);
+                    } else {
+                        self.debug_show_launch_error(message.into(), cx);
+                    }
                     return;
                 };
-                self.debug_begin_launch_resolved(resolved, no_debug, false, cx);
+                if let Some(reverse) = reverse {
+                    self.debug_reverse_begin_resolved(reverse, resolved, no_debug, false, cx);
+                } else {
+                    self.debug_begin_launch_resolved(resolved, no_debug, false, cx);
+                }
             }
             ProviderResolveStage::Substituted {
                 resolved_inputs,
                 no_debug,
             } => {
                 let Some(resolved) = parse_configuration_value(&value, None) else {
-                    self.debug_show_launch_error(
-                        "Debug configuration provider returned an invalid configuration"
-                            .into(),
-                        cx,
-                    );
+                    let message = "Debug configuration provider returned an invalid configuration";
+                    if let Some(reverse) = reverse {
+                        self.debug_fail_reverse_launch(reverse, message.into(), cx);
+                    } else {
+                        self.debug_show_launch_error(message.into(), cx);
+                    }
                     return;
                 };
-                self.debug_execute_launch_after_substitution(
-                    resolved,
-                    resolved_inputs,
-                    no_debug,
-                    cx,
-                );
+                if let Some(reverse) = reverse {
+                    self.debug_reverse_execute_launch_after_substitution(
+                        reverse,
+                        resolved,
+                        resolved_inputs,
+                        no_debug,
+                        cx,
+                    );
+                } else {
+                    self.debug_execute_launch_after_substitution(
+                        resolved,
+                        resolved_inputs,
+                        no_debug,
+                        cx,
+                    );
+                }
             }
         }
     }
 
-    fn debug_begin_launch(
-        &mut self,
-        config: LaunchConfig,
-        no_debug: bool,
-        cx: &mut Context<Self>,
-    ) {
+    fn debug_begin_launch(&mut self, config: LaunchConfig, no_debug: bool, cx: &mut Context<Self>) {
         if !config.is_compound() && self.exthost_ready {
             let root = self.workspace.root.clone();
             let stage = ProviderResolveStage::Raw {
                 config: config.clone(),
                 no_debug,
             };
-            if self.debug_request_provider_resolution(
-                config.raw.clone(),
-                root,
-                false,
-                stage,
-            ) {
+            if self.debug_request_provider_resolution(config.raw.clone(), root, false, stage, None)
+            {
                 self.status_message =
                     Some(format!("Resolving debug configuration '{}'", config.name));
                 cx.notify();
@@ -2829,12 +3617,7 @@ impl Workbench {
 
         if queue.is_empty() {
             if skip_provider_hooks {
-                self.debug_execute_launch_after_substitution(
-                    config,
-                    BTreeMap::new(),
-                    no_debug,
-                    cx,
-                );
+                self.debug_execute_launch_after_substitution(config, BTreeMap::new(), no_debug, cx);
             } else {
                 self.debug_execute_launch(config, BTreeMap::new(), no_debug, cx);
             }
@@ -2851,6 +3634,411 @@ impl Workbench {
         }
     }
 
+    fn debug_fail_reverse_launch(
+        &mut self,
+        reverse: PendingReverseResponse,
+        message: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.debug
+            .push_output(&format!("[startDebugging] {message}"));
+        self.status_message = Some(message.clone());
+        reverse.client.respond(
+            reverse.request_seq,
+            &reverse.command,
+            false,
+            None,
+            Some(&message),
+        );
+        cx.notify();
+    }
+
+    fn debug_reverse_begin_resolved(
+        &mut self,
+        reverse: PendingReverseResponse,
+        config: LaunchConfig,
+        no_debug: bool,
+        skip_provider_hooks: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let mut source_configs = Vec::new();
+        if config.is_compound() {
+            if config.compound.is_empty() {
+                self.debug_fail_reverse_launch(
+                    reverse,
+                    format!("Compound '{}' has no configurations", config.name),
+                    cx,
+                );
+                return;
+            }
+            for name in &config.compound {
+                match self
+                    .debug
+                    .configs
+                    .iter()
+                    .find(|cfg| cfg.name == *name && !cfg.is_compound())
+                    .cloned()
+                {
+                    Some(member) => source_configs.push(member),
+                    None => {
+                        self.debug_fail_reverse_launch(
+                            reverse,
+                            format!(
+                                "Compound '{}' references unknown configuration '{}'",
+                                config.name, name
+                            ),
+                            cx,
+                        );
+                        return;
+                    }
+                }
+            }
+        } else {
+            source_configs.push(config.clone());
+        }
+        let mut input_ids = Vec::new();
+        for cfg in &source_configs {
+            for id in config_input_refs(cfg) {
+                if !input_ids.contains(&id) {
+                    input_ids.push(id);
+                }
+            }
+        }
+        let mut queue = Vec::new();
+        for id in input_ids {
+            match self
+                .debug
+                .inputs
+                .iter()
+                .find(|input| input.id == id)
+                .cloned()
+            {
+                Some(input) => queue.push(input),
+                None => {
+                    self.debug_fail_reverse_launch(
+                        reverse,
+                        format!("Launch input '{id}' is not defined in launch.json"),
+                        cx,
+                    );
+                    return;
+                }
+            }
+        }
+        if queue.is_empty() {
+            if skip_provider_hooks {
+                self.debug_reverse_execute_launch_after_substitution(
+                    reverse,
+                    config,
+                    BTreeMap::new(),
+                    no_debug,
+                    cx,
+                );
+            } else {
+                self.debug_reverse_execute_launch(reverse, config, BTreeMap::new(), no_debug, cx);
+            }
+            return;
+        }
+        self.debug.pending_launch = Some(PendingLaunch {
+            config,
+            no_debug,
+            queue,
+            resolved: BTreeMap::new(),
+            reverse: Some(reverse),
+            skip_provider_hooks,
+        });
+        self.debug_prompt_next_launch_input(cx);
+    }
+
+    fn debug_reverse_execute_launch(
+        &mut self,
+        reverse: PendingReverseResponse,
+        config: LaunchConfig,
+        resolved_inputs: BTreeMap<String, String>,
+        no_debug: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !config.is_compound() && self.exthost_ready {
+            let root = self.workspace.root.clone();
+            let active_file = self.active_doc().and_then(|o| o.doc.path.clone());
+            let substituted = resolve_launch_config(
+                &config,
+                root.as_deref(),
+                active_file.as_deref(),
+                &resolved_inputs,
+            );
+            let stage = ProviderResolveStage::Substituted {
+                resolved_inputs: resolved_inputs.clone(),
+                no_debug,
+            };
+            if self.debug_request_provider_resolution(
+                substituted.raw.clone(),
+                root,
+                true,
+                stage,
+                Some(reverse.clone()),
+            ) {
+                self.status_message =
+                    Some(format!("Resolving debug configuration '{}'", config.name));
+                cx.notify();
+                return;
+            }
+        }
+        self.debug_reverse_execute_launch_after_substitution(
+            reverse,
+            config,
+            resolved_inputs,
+            no_debug,
+            cx,
+        );
+    }
+
+    fn debug_reverse_execute_launch_after_substitution(
+        &mut self,
+        reverse: PendingReverseResponse,
+        config: LaunchConfig,
+        resolved_inputs: BTreeMap<String, String>,
+        no_debug: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(task_template) = config
+            .pre_launch_task
+            .clone()
+            .map(|task| task.trim().to_string())
+            .filter(|task| !task.is_empty())
+        {
+            if self.debug.pending_prelaunch.is_some() {
+                self.debug_fail_reverse_launch(
+                    reverse,
+                    "another pre-launch task is already running".into(),
+                    cx,
+                );
+                return;
+            }
+            let root = self.workspace.root.clone();
+            let active_file = self.active_doc().and_then(|o| o.doc.path.clone());
+            let task_name = substitute_launch_vars_with_inputs(
+                &task_template,
+                root.as_deref(),
+                active_file.as_deref(),
+                &resolved_inputs,
+            );
+            self.debug.pending_prelaunch = Some(PendingPreLaunch {
+                config,
+                resolved_inputs,
+                no_debug,
+                task_name: task_name.clone(),
+                waiting_exit: false,
+                plan: None,
+                provider_execution_id: None,
+                active_task_name: task_name.clone(),
+                reverse: Some(reverse),
+            });
+            self.debug_prelaunch_start_task(&task_name, cx);
+            return;
+        }
+        self.debug_start_reverse_targets(reverse, config, resolved_inputs, no_debug, cx);
+    }
+
+    fn debug_start_reverse_targets(
+        &mut self,
+        reverse: PendingReverseResponse,
+        config: LaunchConfig,
+        resolved_inputs: BTreeMap<String, String>,
+        no_debug: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let root = self.workspace.root.clone();
+        let active_file = self.active_doc().and_then(|o| o.doc.path.clone());
+        let (targets, stop_all) = if config.is_compound() {
+            let mut members = Vec::new();
+            if config.compound.is_empty() {
+                self.debug_fail_reverse_launch(
+                    reverse,
+                    format!("Compound '{}' has no configurations", config.name),
+                    cx,
+                );
+                return;
+            }
+            for name in &config.compound {
+                let Some(member) = self
+                    .debug
+                    .configs
+                    .iter()
+                    .find(|cfg| cfg.name == *name && !cfg.is_compound())
+                    .cloned()
+                else {
+                    self.debug_fail_reverse_launch(
+                        reverse,
+                        format!(
+                            "Compound '{}' references unknown configuration '{}'",
+                            config.name, name
+                        ),
+                        cx,
+                    );
+                    return;
+                };
+                members.push(resolve_launch_config(
+                    &member,
+                    root.as_deref(),
+                    active_file.as_deref(),
+                    &resolved_inputs,
+                ));
+            }
+            (members, config.stop_all)
+        } else {
+            (
+                vec![resolve_launch_config(
+                    &config,
+                    root.as_deref(),
+                    active_file.as_deref(),
+                    &resolved_inputs,
+                )],
+                false,
+            )
+        };
+        if targets.is_empty() {
+            self.debug_fail_reverse_launch(
+                reverse,
+                format!("Compound '{}' has no configurations", config.name),
+                cx,
+            );
+            return;
+        }
+        let start_index = self.debug.compound_children.len();
+        self.debug_start_reverse_child_sequence(
+            reverse,
+            targets,
+            no_debug,
+            stop_all,
+            start_index,
+            cx,
+        );
+    }
+
+    fn debug_start_reverse_child_sequence(
+        &mut self,
+        response: PendingReverseResponse,
+        mut members: Vec<LaunchConfig>,
+        no_debug: bool,
+        stop_all: bool,
+        start_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if members.is_empty() {
+            if stop_all {
+                self.debug.compound_stop_all = true;
+            }
+            response
+                .client
+                .respond(response.request_seq, &response.command, true, None, None);
+            cx.notify();
+            return;
+        }
+        let first = members.remove(0);
+        let continuation = ReverseConnectContinuation {
+            remaining: members,
+            no_debug,
+            stop_all,
+            response,
+            start_index,
+        };
+        if self.exthost_ready
+            && self.debug_request_reverse_descriptor(
+                first.clone(),
+                no_debug,
+                continuation.clone(),
+                cx,
+            )
+        {
+            self.status_message = Some(format!("Resolving debug adapter for '{}'", first.name));
+            cx.notify();
+            return;
+        }
+        match self.debug_adapter_spec(&first) {
+            Ok(spec) => {
+                let _ = self.start_compound_child_with_spec(
+                    first,
+                    no_debug,
+                    spec,
+                    Some(continuation),
+                    cx,
+                );
+            }
+            Err(message) => {
+                let message = format!("[{}] {message}", first.name);
+                self.debug_fail_reverse_continuation(continuation, message, cx);
+            }
+        }
+    }
+
+    fn debug_advance_reverse_continuation(
+        &mut self,
+        continuation: ReverseConnectContinuation,
+        cx: &mut Context<Self>,
+    ) {
+        if continuation.remaining.is_empty() {
+            if continuation.stop_all {
+                self.debug.compound_stop_all = true;
+            }
+            continuation.response.client.respond(
+                continuation.response.request_seq,
+                &continuation.response.command,
+                true,
+                None,
+                None,
+            );
+            cx.notify();
+            return;
+        }
+        self.debug_start_reverse_child_sequence(
+            continuation.response,
+            continuation.remaining,
+            continuation.no_debug,
+            continuation.stop_all,
+            continuation.start_index,
+            cx,
+        );
+    }
+
+    fn debug_rollback_reverse_children(&mut self, start_index: usize) {
+        while self.debug.compound_children.len() > start_index {
+            if let Some(child) = self.debug.compound_children.pop() {
+                let active = matches!(
+                    child.status,
+                    DebugStatus::Starting | DebugStatus::Running | DebugStatus::Paused
+                );
+                teardown_dap_client(child.client, active);
+            }
+        }
+        if self
+            .debug
+            .selected_session
+            .is_some_and(|selected| selected >= self.debug.compound_children.len())
+        {
+            self.debug.selected_session = None;
+        }
+    }
+
+    fn debug_fail_reverse_continuation(
+        &mut self,
+        continuation: ReverseConnectContinuation,
+        message: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.debug_rollback_reverse_children(continuation.start_index);
+        self.debug
+            .push_output(&format!("[startDebugging] {message}"));
+        self.status_message = Some(message.clone());
+        continuation.response.client.respond(
+            continuation.response.request_seq,
+            &continuation.response.command,
+            false,
+            None,
+            Some(&message),
+        );
+        cx.notify();
+    }
+
     fn debug_prompt_next_launch_input(&mut self, cx: &mut Context<Self>) {
         let Some(input) = self
             .debug
@@ -2861,32 +4049,22 @@ impl Workbench {
         else {
             if let Some(pending) = self.debug.pending_launch.take() {
                 if let Some(reverse) = pending.reverse {
-                    match self.debug_execute_reverse_launch(
-                        pending.config,
-                        pending.resolved,
-                        cx,
-                    ) {
-                        Ok(()) => {
-                            reverse.client.respond(
-                                reverse.request_seq,
-                                &reverse.command,
-                                true,
-                                None,
-                                None,
-                            );
-                        }
-                        Err(message) => {
-                            self.debug
-                                .push_output(&format!("[startDebugging] {message}"));
-                            self.status_message = Some(message.clone());
-                            reverse.client.respond(
-                                reverse.request_seq,
-                                &reverse.command,
-                                false,
-                                None,
-                                Some(&message),
-                            );
-                        }
+                    if pending.skip_provider_hooks {
+                        self.debug_reverse_execute_launch_after_substitution(
+                            reverse,
+                            pending.config,
+                            pending.resolved,
+                            pending.no_debug,
+                            cx,
+                        );
+                    } else {
+                        self.debug_reverse_execute_launch(
+                            reverse,
+                            pending.config,
+                            pending.resolved,
+                            pending.no_debug,
+                            cx,
+                        );
                     }
                     cx.notify();
                 } else if pending.skip_provider_hooks {
@@ -2920,11 +4098,7 @@ impl Workbench {
                     .default
                     .as_deref()
                     .map(|text| {
-                        substitute_launch_vars(
-                            text,
-                            root.as_deref(),
-                            active_file.as_deref(),
-                        )
+                        substitute_launch_vars(text, root.as_deref(), active_file.as_deref())
                     })
                     .unwrap_or_default();
                 let placeholder = input
@@ -2952,11 +4126,8 @@ impl Workbench {
                 }
                 self.open_palette(PaletteMode::DebugInputPick);
                 if let Some(default) = input.default.as_deref() {
-                    let default_value = substitute_launch_vars(
-                        default,
-                        root.as_deref(),
-                        active_file.as_deref(),
-                    );
+                    let default_value =
+                        substitute_launch_vars(default, root.as_deref(), active_file.as_deref());
                     let matching_option = input.options.iter().position(|option| {
                         option.value == default_value || option.label == default_value
                     });
@@ -2988,11 +4159,8 @@ impl Workbench {
                     );
                     return;
                 };
-                let command = substitute_launch_vars(
-                    command,
-                    root.as_deref(),
-                    active_file.as_deref(),
-                );
+                let command =
+                    substitute_launch_vars(command, root.as_deref(), active_file.as_deref());
                 let resolved_inputs = self
                     .debug
                     .pending_launch
@@ -3012,8 +4180,7 @@ impl Workbench {
                 };
                 match self.request_extension_command_value(&command, args) {
                     Some(request_id) => {
-                        self.debug.pending_launch_command =
-                            Some((request_id, input.id.clone()));
+                        self.debug.pending_launch_command = Some((request_id, input.id.clone()));
                         self.status_message =
                             Some(format!("Running launch input command: {command}"));
                     }
@@ -3116,11 +4283,7 @@ impl Workbench {
         true
     }
 
-    pub(crate) fn debug_submit_launch_input(
-        &mut self,
-        value: &str,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn debug_submit_launch_input(&mut self, value: &str, cx: &mut Context<Self>) {
         let Some(pending) = self.debug.pending_launch.as_mut() else {
             return;
         };
@@ -3132,11 +4295,7 @@ impl Workbench {
         self.debug_prompt_next_launch_input(cx);
     }
 
-    pub(crate) fn debug_submit_launch_pick(
-        &mut self,
-        option_index: usize,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn debug_submit_launch_pick(&mut self, option_index: usize, cx: &mut Context<Self>) {
         let Some(pending) = self.debug.pending_launch.as_mut() else {
             return;
         };
@@ -3176,6 +4335,7 @@ impl Workbench {
                 root,
                 true,
                 stage,
+                None,
             ) {
                 self.status_message =
                     Some(format!("Resolving debug configuration '{}'", config.name));
@@ -3183,12 +4343,7 @@ impl Workbench {
                 return;
             }
         }
-        self.debug_execute_launch_after_substitution(
-            config,
-            resolved_inputs,
-            no_debug,
-            cx,
-        );
+        self.debug_execute_launch_after_substitution(config, resolved_inputs, no_debug, cx);
     }
 
     fn debug_execute_launch_after_substitution(
@@ -3221,6 +4376,7 @@ impl Workbench {
                 plan: None,
                 provider_execution_id: None,
                 active_task_name: task_name.clone(),
+                reverse: None,
             });
             self.debug_prelaunch_start_task(&task_name, cx);
             return;
@@ -3235,9 +4391,8 @@ impl Workbench {
                 Ok(Some(plan)) => {
                     let state = TaskPlanState::from_plan(plan);
                     if state.is_done() {
-                        self.status_message = Some(format!(
-                            "Pre-launch task '{task_name}' completed"
-                        ));
+                        self.status_message =
+                            Some(format!("Pre-launch task '{task_name}' completed"));
                         self.debug_prelaunch_task_succeeded(cx);
                         return;
                     }
@@ -3270,10 +4425,7 @@ impl Workbench {
                 return;
             }
         }
-        self.debug_prelaunch_task_failed(
-            format!("preLaunchTask '{task_name}' not found"),
-            cx,
-        );
+        self.debug_prelaunch_task_failed(format!("preLaunchTask '{task_name}' not found"), cx);
     }
 
     fn debug_prelaunch_drive(&mut self, cx: &mut Context<Self>) {
@@ -3299,12 +4451,8 @@ impl Workbench {
                 ));
                 break;
             };
-            let execution = self.debug_resolve_local_task(
-                task,
-                root,
-                active_file.as_deref(),
-                &inputs,
-            );
+            let execution =
+                self.debug_resolve_local_task(task, root, active_file.as_deref(), &inputs);
             let background = execution.is_background;
             pending.active_task_name = label.clone();
             match self.start_extension_task(execution_id.clone(), execution, cx) {
@@ -3316,8 +4464,7 @@ impl Workbench {
                     }
                 }
                 Err(error) => {
-                    failure =
-                        Some(format!("preLaunchTask '{label}' failed to start: {error}"));
+                    failure = Some(format!("preLaunchTask '{label}' failed to start: {error}"));
                     break;
                 }
             }
@@ -3345,8 +4492,7 @@ impl Workbench {
         if let Some(label) = running.first() {
             self.status_message = Some(format!("Running preLaunchTask '{label}'"));
         } else {
-            self.status_message =
-                Some(format!("Running preLaunchTask '{}'", pending.task_name));
+            self.status_message = Some(format!("Running preLaunchTask '{}'", pending.task_name));
         }
         self.debug.pending_prelaunch = Some(pending);
         cx.notify();
@@ -3370,23 +4516,20 @@ impl Workbench {
         active_file: Option<&Path>,
         inputs: &BTreeMap<String, String>,
     ) -> crate::services::exthost::ExtTaskExecution {
-        let sub = |text: &str| {
-            substitute_launch_vars_with_inputs(text, Some(root), active_file, inputs)
-        };
+        let sub =
+            |text: &str| substitute_launch_vars_with_inputs(text, Some(root), active_file, inputs);
         let command = task.command.as_deref().map(sub);
         let process = if task.kind == "process" {
             command.clone()
         } else {
             None
         };
-        let shell_command_line = if task.kind == "shell"
-            && task.args.is_empty()
-            && task.command_line.is_none()
-        {
-            command.clone()
-        } else {
-            task.command_line.as_deref().map(sub)
-        };
+        let shell_command_line =
+            if task.kind == "shell" && task.args.is_empty() && task.command_line.is_none() {
+                command.clone()
+            } else {
+                task.command_line.as_deref().map(sub)
+            };
         let command = if process.is_some() || shell_command_line.is_some() {
             None
         } else {
@@ -3428,8 +4571,7 @@ impl Workbench {
         let Some(pending) = self.debug.pending_prelaunch.take() else {
             return;
         };
-        self.status_message =
-            Some(format!("Pre-launch task '{}' completed", pending.task_name));
+        self.status_message = Some(format!("Pre-launch task '{}' completed", pending.task_name));
         self.debug_start_launch_now(
             pending.config,
             pending.resolved_inputs,
@@ -3579,14 +4721,7 @@ impl Workbench {
             let primary = members.remove(0);
             let display_name = config.name.clone();
             let stop_all = config.stop_all;
-            self.debug_start_primary(
-                primary,
-                no_debug,
-                Some(display_name),
-                members,
-                stop_all,
-                cx,
-            );
+            self.debug_start_primary(primary, no_debug, Some(display_name), members, stop_all, cx);
         } else {
             let resolved = resolve_launch_config(
                 &config,
@@ -3637,6 +4772,51 @@ impl Workbench {
             remaining,
             stop_all,
             ext_start_request: None,
+            reverse_response: None,
+            reverse_start_index: None,
+        });
+        true
+    }
+
+    fn debug_request_reverse_descriptor(
+        &mut self,
+        config: LaunchConfig,
+        no_debug: bool,
+        continuation: ReverseConnectContinuation,
+        _cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.exthost_ready {
+            return false;
+        }
+        let Some(host) = self.exthost.clone() else {
+            return false;
+        };
+        self.ext_request_counter += 1;
+        let request_id = self.ext_request_counter;
+        let session = ExtDebugSession {
+            id: format!("bucode-debug-{}", request_id),
+            debug_type: config.kind.clone(),
+            name: config.name.clone(),
+            configuration: config.raw.clone(),
+            workspace_folder: self.workspace.root.clone(),
+        };
+        let executable = self.debug_descriptor_executable(&config);
+        host.send(ExtHostMessage::DebugAdapterDescriptor {
+            id: request_id,
+            session,
+            executable,
+        });
+        self.debug.pending_descriptor = Some(PendingDescriptorLaunch {
+            request_id,
+            config,
+            no_debug,
+            display_name: None,
+            is_primary: false,
+            remaining: continuation.remaining,
+            stop_all: continuation.stop_all,
+            ext_start_request: None,
+            reverse_response: Some(continuation.response),
+            reverse_start_index: Some(continuation.start_index),
         });
         true
     }
@@ -3685,9 +4865,8 @@ impl Workbench {
                 .get("port")
                 .and_then(Value::as_u64)
                 .filter(|port| *port > 0 && *port <= u16::MAX as u64)
-                .ok_or_else(|| {
-                    "DebugAdapterServer descriptor requires a valid port".to_string()
-                })? as u16;
+                .ok_or_else(|| "DebugAdapterServer descriptor requires a valid port".to_string())?
+                as u16;
             let host = obj
                 .get("host")
                 .and_then(Value::as_str)
@@ -3704,19 +4883,22 @@ impl Workbench {
             });
         }
         if kind != "executable" {
-            return Err(format!("Unsupported debug adapter descriptor kind '{kind}'"));
+            return Err(format!(
+                "Unsupported debug adapter descriptor kind '{kind}'"
+            ));
         }
         let raw_command = obj
             .get("command")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|command| !command.is_empty())
-            .ok_or_else(|| "Debug adapter executable descriptor is missing a command".to_string())?;
+            .ok_or_else(|| {
+                "Debug adapter executable descriptor is missing a command".to_string()
+            })?;
         let root = self.workspace.root.clone();
         let active_file = self.active_doc().and_then(|o| o.doc.path.clone());
-        let sub = |text: &str| {
-            substitute_launch_vars(text, root.as_deref(), active_file.as_deref())
-        };
+        let sub =
+            |text: &str| substitute_launch_vars(text, root.as_deref(), active_file.as_deref());
         let mut command = vec![sub(raw_command)];
         if let Some(args) = obj.get("args").and_then(Value::as_array) {
             for arg in args {
@@ -3805,11 +4987,7 @@ impl Workbench {
                     self.debug.push_output(&message);
                     self.status_message = Some(message);
                     if !pending.remaining.is_empty() {
-                        self.debug_start_compound_children(
-                            pending.remaining,
-                            pending.no_debug,
-                            cx,
-                        );
+                        self.debug_start_compound_children(pending.remaining, pending.no_debug, cx);
                     }
                     cx.notify();
                 }
@@ -3829,22 +5007,13 @@ impl Workbench {
                 if started {
                     self.send_debug_ack(request_id, true, None, None);
                 } else {
-                    self.send_debug_ack(
-                        request_id,
-                        false,
-                        self.status_message.clone(),
-                        None,
-                    );
+                    self.send_debug_ack(request_id, false, self.status_message.clone(), None);
                 }
             }
             if started {
                 self.debug.compound_stop_all = pending.stop_all;
                 if !pending.remaining.is_empty() {
-                    self.debug_start_compound_children(
-                        pending.remaining,
-                        pending.no_debug,
-                        cx,
-                    );
+                    self.debug_start_compound_children(pending.remaining, pending.no_debug, cx);
                 }
             }
         } else {
@@ -3852,17 +5021,14 @@ impl Workbench {
                 pending.config,
                 pending.no_debug,
                 spec,
+                None,
                 cx,
             ) {
                 self.debug.push_output(&message);
                 self.status_message = Some(message);
             }
             if !pending.remaining.is_empty() {
-                self.debug_start_compound_children(
-                    pending.remaining,
-                    pending.no_debug,
-                    cx,
-                );
+                self.debug_start_compound_children(pending.remaining, pending.no_debug, cx);
             }
         }
         cx.notify();
@@ -3887,20 +5053,13 @@ impl Workbench {
                 stop_all,
             )
         {
-            self.status_message =
-                Some(format!("Resolving debug adapter for '{}'", config.name));
+            self.status_message = Some(format!("Resolving debug adapter for '{}'", config.name));
             cx.notify();
             return;
         }
         match self.debug_adapter_spec(&config) {
             Ok(spec) => {
-                if self.start_single_session_with_spec(
-                    config,
-                    no_debug,
-                    display_name,
-                    spec,
-                    cx,
-                ) {
+                if self.start_single_session_with_spec(config, no_debug, display_name, spec, cx) {
                     self.debug.compound_stop_all = stop_all;
                     if !remaining.is_empty() {
                         self.debug_start_compound_children(remaining, no_debug, cx);
@@ -3940,19 +5099,15 @@ impl Workbench {
                     false,
                 )
             {
-                self.status_message =
-                    Some(format!("Resolving debug adapter for '{}'", first.name));
+                self.status_message = Some(format!("Resolving debug adapter for '{}'", first.name));
                 cx.notify();
                 return;
             }
             match self.debug_adapter_spec(&first) {
                 Ok(spec) => {
-                    if let Err(message) = self.start_compound_child_with_spec(
-                        first,
-                        no_debug,
-                        spec,
-                        cx,
-                    ) {
+                    if let Err(message) =
+                        self.start_compound_child_with_spec(first, no_debug, spec, None, cx)
+                    {
                         self.debug.push_output(&message);
                         self.status_message = Some(message);
                     }
@@ -3983,9 +5138,7 @@ impl Workbench {
         let active_file = self.active_doc().and_then(|o| o.doc.path.clone());
         let command = command
             .into_iter()
-            .map(|part| {
-                substitute_launch_vars(&part, root.as_deref(), active_file.as_deref())
-            })
+            .map(|part| substitute_launch_vars(&part, root.as_deref(), active_file.as_deref()))
             .collect();
         let cwd = config
             .cwd
@@ -4024,23 +5177,26 @@ impl Workbench {
         })
     }
 
-    fn debug_initialize_args(kind: &str) -> Value {
-        json!({
-            "clientID": "bucode",
-            "clientName": "bucode",
-            "adapterID": kind,
-            "locale": "en-US",
-            "linesStartAt1": true,
-            "columnsStartAt1": true,
-            "pathFormat": "path",
-            "supportsRunInTerminalRequest": true,
-            "supportsStartDebuggingRequest": true,
-            "supportsMemoryReferences": false,
-            "supportsVariableType": true,
-            "supportsVariablePaging": true,
-            "supportsProgressReporting": false,
-            "supportsInvalidatedEvent": false,
-        })
+    fn debug_initialize_args(kind: &str) -> dapts::InitializeRequestArguments {
+        dapts::InitializeRequestArguments {
+            adapter_id: kind.to_string(),
+            client_id: Some("bucode".to_string()),
+            client_name: Some("bucode".to_string()),
+            columns_start_at1: Some(true),
+            lines_start_at1: Some(true),
+            locale: Some("en-US".to_string()),
+            path_format: Some(dapts::InitializeRequestArgumentsPathFormat::Path),
+            supports_ansistyling: None,
+            supports_args_can_be_interpreted_by_shell: None,
+            supports_invalidated_event: Some(false),
+            supports_memory_event: None,
+            supports_memory_references: Some(false),
+            supports_progress_reporting: Some(false),
+            supports_run_in_terminal_request: Some(true),
+            supports_start_debugging_request: Some(true),
+            supports_variable_paging: Some(true),
+            supports_variable_type: Some(true),
+        }
     }
 
     fn start_single_session_with_spec(
@@ -4060,8 +5216,7 @@ impl Workbench {
         self.debug.breakpoints.reset_hits();
         self.debug.status = DebugStatus::Starting;
         self.debug.active_config = Some(config.clone());
-        self.debug.session_name =
-            Some(display_name.unwrap_or_else(|| config.name.clone()));
+        self.debug.session_name = Some(display_name.unwrap_or_else(|| config.name.clone()));
         self.debug.session_type = Some(config.kind.clone());
         self.debug.no_debug = no_debug;
         self.debug.output.clear();
@@ -4091,7 +5246,7 @@ impl Workbench {
                     config.kind, config.name
                 ));
                 let init_args = Self::debug_initialize_args(&config.kind);
-                let seq = client.request("initialize", init_args);
+                let seq = client.request_typed::<dapts::request::Initialize>(&init_args);
                 self.debug.pending.insert(seq, DapPending::Initialize);
                 self.debug.initialized_sent = false;
                 self.status_message = Some(format!(
@@ -4126,7 +5281,8 @@ impl Workbench {
         let spec = self
             .debug_adapter_spec(&config)
             .map_err(|msg| format!("[{}] {msg}", config.name))?;
-        self.start_compound_child_with_spec(config, no_debug, spec, cx)
+        self.start_compound_child_with_spec(config, no_debug, spec, None, cx)
+            .map(|_| ())
     }
 
     fn start_compound_child_with_spec(
@@ -4134,11 +5290,11 @@ impl Workbench {
         config: LaunchConfig,
         no_debug: bool,
         spec: DapSpec,
+        reverse: Option<ReverseConnectContinuation>,
         cx: &mut Context<Self>,
-    ) -> Result<(), String> {
+    ) -> Result<CompoundStartOutcome, String> {
         self.debug.next_child_generation = self.debug.next_child_generation.wrapping_add(1);
-        let child_generation =
-            COMPOUND_GENERATION_BIT | self.debug.next_child_generation;
+        let child_generation = COMPOUND_GENERATION_BIT | self.debug.next_child_generation;
         let sender = cx.ui_sender();
         let weak = cx.weak_entity();
         let callback: DapCallback = Arc::new(move |event| {
@@ -4153,7 +5309,7 @@ impl Workbench {
         match DapClient::start(&spec, callback) {
             Ok(client) => {
                 let init_args = Self::debug_initialize_args(&config.kind);
-                let seq = client.request("initialize", init_args);
+                let seq = client.request_typed::<dapts::request::Initialize>(&init_args);
                 let mut pending = HashMap::new();
                 pending.insert(seq, DapPending::Initialize);
                 let name = config.name.clone();
@@ -4178,23 +5334,43 @@ impl Workbench {
                     pending,
                     pending_set_variables: HashMap::new(),
                     pending_data_breakpoint_requests: HashMap::new(),
+                    stop_hit_ids: Vec::new(),
+                    pending_bp_check: None,
+                    pending_pause_rollbacks: HashMap::new(),
+                    pending_breakpoints: HashMap::new(),
+                    pending_function_breakpoints: HashMap::new(),
+                    pending_data_breakpoints: HashMap::new(),
                     initialized_sent: false,
                     launch_sent: false,
                     config_done_sent: false,
                     supports_config_done: false,
+                    supports_function_breakpoints: false,
+                    supports_data_breakpoints: false,
+                    supports_conditional_breakpoints: false,
+                    supports_hit_conditional_breakpoints: false,
+                    supports_log_points: true,
+                    supports_completions_request: false,
+                    console_completion_triggers: vec![".".to_string()],
+                    exception_filters: Vec::new(),
                 });
                 self.debug.push_output(&format!(
                     "Debug adapter '{}' started for {} (compound)",
                     kind, name
                 ));
                 self.debug_autosave();
+                if let Some(continuation) = reverse {
+                    self.debug_advance_reverse_continuation(continuation, cx);
+                }
                 cx.notify();
-                Ok(())
+                Ok(CompoundStartOutcome::Started)
             }
-            Err(e) => Err(format!(
-                "[{}] Debug adapter error: {e}",
-                config.name
-            )),
+            Err(e) => {
+                let message = format!("[{}] Debug adapter error: {e}", config.name);
+                if let Some(continuation) = reverse {
+                    self.debug_fail_reverse_continuation(continuation, message.clone(), cx);
+                }
+                Err(message)
+            }
         }
     }
 
@@ -4206,11 +5382,7 @@ impl Workbench {
             if child.status != DebugStatus::Paused {
                 return;
             }
-            (
-                child.client.clone(),
-                child.selected_frame,
-                Some(index),
-            )
+            (child.client.clone(), child.selected_frame, Some(index))
         } else {
             if !self.debug.is_paused() {
                 return;
@@ -4228,24 +5400,22 @@ impl Workbench {
             .map(|(i, entry)| (i, entry.expression.clone()))
             .collect();
         for (index, expression) in entries {
-            let mut args = json!({
-                "expression": expression,
-                "context": "watch",
-            });
-            if let Some(frame_id) = frame_id {
-                args["frameId"] = json!(frame_id);
-            }
-            let seq = client.request("evaluate", args);
+            let args = dap_evaluate_args(
+                &expression,
+                dapts::EvaluateArgumentsContext::Watch,
+                frame_id,
+            );
+            let seq = client.request_typed::<dapts::request::Evaluate>(&args);
             if let Some(child_index) = child_index {
                 if let Some(child) = self.debug.compound_children.get_mut(child_index) {
                     child
                         .pending
-                        .insert(seq, DapPending::EvaluateWatch(index));
+                        .insert(seq, DapPending::EvaluateWatch(index, expression));
                 }
             } else {
                 self.debug
                     .pending
-                    .insert(seq, DapPending::EvaluateWatch(index));
+                    .insert(seq, DapPending::EvaluateWatch(index, expression));
             }
         }
     }
@@ -4299,8 +5469,10 @@ impl Workbench {
             self.debug_reveal_frame(&frame);
         }
         if let Some(client) = self.debug.client.clone() {
-            let seq = client.request("scopes", json!({ "frameId": frame_id }));
-            self.debug.pending.insert(seq, DapPending::Scopes);
+            if let Some(args) = dap_scopes_args(frame_id) {
+                let seq = client.request_typed::<dapts::request::Scopes>(&args);
+                self.debug.pending.insert(seq, DapPending::Scopes);
+            }
         }
         self.debug_evaluate_watches();
         self.debug_autosave();
@@ -4358,10 +5530,10 @@ impl Workbench {
         let condition = bp.condition.filter(|s| !s.trim().is_empty());
         let hit_condition = bp.hit_condition.filter(|s| !s.trim().is_empty());
         let log_message = bp.log_message.filter(|s| !s.trim().is_empty());
-        let hits =
-            self.debug
-                .breakpoints
-                .record_hit_at(&bp.path, bp.line, bp.column);
+        let hits = self
+            .debug
+            .breakpoints
+            .record_hit_at(&bp.path, bp.line, bp.column);
         self.debug.pending_bp_check = Some(PendingBreakpointCheck {
             frame_id: frame.id,
             thread_id,
@@ -4375,15 +5547,15 @@ impl Workbench {
         });
         if let Some(condition) = condition {
             if let Some(client) = self.debug.client.clone() {
-                let seq = client.request(
-                    "evaluate",
-                    json!({
-                        "expression": condition,
-                        "frameId": frame.id,
-                        "context": "watch",
-                    }),
+                let args = dap_evaluate_args(
+                    &condition,
+                    dapts::EvaluateArgumentsContext::Watch,
+                    Some(frame.id),
                 );
-                self.debug.pending.insert(seq, DapPending::EvaluateBpCondition);
+                let seq = client.request_typed::<dapts::request::Evaluate>(&args);
+                self.debug
+                    .pending
+                    .insert(seq, DapPending::EvaluateBpCondition);
             } else {
                 self.ignore_breakpoint_stop(thread_id);
             }
@@ -4459,14 +5631,12 @@ impl Workbench {
                 }
                 if let Some(expr) = next_expr {
                     if let Some(client) = self.debug.client.clone() {
-                        let seq = client.request(
-                            "evaluate",
-                            json!({
-                                "expression": expr,
-                                "frameId": frame_id,
-                                "context": "watch",
-                            }),
+                        let args = dap_evaluate_args(
+                            &expr,
+                            dapts::EvaluateArgumentsContext::Watch,
+                            Some(frame_id),
                         );
+                        let seq = client.request_typed::<dapts::request::Evaluate>(&args);
                         self.debug.pending.insert(seq, DapPending::EvaluateBpLog);
                         return;
                     }
@@ -4504,10 +5674,8 @@ impl Workbench {
         self.debug.clear_frames();
         self.status_message = None;
         if let Some(client) = self.debug.client.clone() {
-            let seq = client.request(
-                "continue",
-                json!({ "threadId": thread_id, "singleThread": false }),
-            );
+            let args = dap_continue_args(thread_id);
+            let seq = client.request_typed::<dapts::request::Continue>(&args);
             self.debug.pending.insert(seq, DapPending::Continue);
         }
     }
@@ -4579,24 +5747,51 @@ impl Workbench {
                     let session_id = self.debug_tracker_session_id();
                     self.debug_tracker_exit(code, session_id);
                     if let Some(code) = code {
-                        self.debug.push_output(&format!("[adapter exited with code {code}]"));
+                        self.debug
+                            .push_output(&format!("[adapter exited with code {code}]"));
                     }
                     self.debug.status = DebugStatus::Terminated;
                     self.debug.clear_frames();
+                    self.debug.cancel_pending_reverse("debug session ended");
                     if let Some(client) = self.debug.client.take() {
-                        client.shutdown();
+                        dispose_dap_client_later(client, 0);
                     }
                 }
             }
             DapEvent::Response(resp) => {
-                let pending_path = self.debug.pending_breakpoints.remove(&resp.request_seq);
-                let pending_set_variable = self.debug.pending_set_variables.remove(&resp.request_seq);
+                let pending_bp = self.debug.pending_breakpoints.remove(&resp.request_seq);
+                let pending_fn = self
+                    .debug
+                    .pending_function_breakpoints
+                    .remove(&resp.request_seq);
+                let pending_data = self
+                    .debug
+                    .pending_data_breakpoints
+                    .remove(&resp.request_seq);
+                let pending_data_req = self
+                    .debug
+                    .pending_data_breakpoint_requests
+                    .remove(&resp.request_seq);
+                let pending_set_variable =
+                    self.debug.pending_set_variables.remove(&resp.request_seq);
+                let pause_rollback = self.debug.pending_pause_rollbacks.remove(&resp.request_seq);
                 let pending = self
                     .debug
                     .pending
                     .remove(&resp.request_seq)
                     .unwrap_or(DapPending::Ignore);
                 if !resp.success {
+                    if let Some(request) = pending_bp.as_ref() {
+                        self.debug
+                            .breakpoints
+                            .apply_verified_entries(&request.path, &[]);
+                    }
+                    if let Some(indices) = pending_fn.as_ref() {
+                        clear_function_breakpoints(&mut self.debug.function_breakpoints, indices);
+                    }
+                    if let Some(indices) = pending_data.as_ref() {
+                        clear_data_breakpoints(&mut self.debug.data_breakpoints, indices);
+                    }
                     let msg = resp
                         .message
                         .clone()
@@ -4611,13 +5806,15 @@ impl Workbench {
                                 self.debug.console_completions = None;
                             }
                         }
-                        DapPending::EvaluateWatch(index) => {
+                        DapPending::EvaluateWatch(index, expression) => {
                             if let Some(entry) = self.debug.watch.get_mut(index) {
-                                entry.value = Some(msg);
-                                entry.error = true;
-                                entry.variables_reference = 0;
-                                entry.indexed_variables = None;
-                                entry.named_variables = None;
+                                if entry.expression == expression {
+                                    entry.value = Some(msg);
+                                    entry.error = true;
+                                    entry.variables_reference = 0;
+                                    entry.indexed_variables = None;
+                                    entry.named_variables = None;
+                                }
                             }
                         }
                         DapPending::VariablesPage(reference, _, _) => {
@@ -4648,8 +5845,7 @@ impl Workbench {
                             self.advance_breakpoint_check();
                         }
                         DapPending::SetVariable => {
-                            self.status_message =
-                                Some(format!("Set variable failed: {msg}"));
+                            self.status_message = Some(format!("Set variable failed: {msg}"));
                             self.debug
                                 .push_output(&format!("[setVariable] error: {msg}"));
                         }
@@ -4658,122 +5854,54 @@ impl Workbench {
                         | DapPending::ConfigurationDone => {
                             self.debug.status = DebugStatus::Terminated;
                             self.debug.clear_frames();
+                            self.debug.cancel_pending_reverse("debug adapter error");
                             if let Some(client) = self.debug.client.take() {
-                                client.shutdown();
+                                dispose_dap_client_later(client, 0);
                             }
                             self.status_message = Some(format!("Debug adapter error: {msg}"));
+                        }
+                        DapPending::Pause => {
+                            self.debug.push_output(&format!("< {msg}"));
+                            self.status_message = Some(msg);
                         }
                         DapPending::Continue
                         | DapPending::Next
                         | DapPending::StepIn
-                        | DapPending::StepOut
-                        | DapPending::Pause => {
+                        | DapPending::StepOut => {
                             self.debug.push_output(&format!("< {msg}"));
                             self.status_message = Some(msg);
+                            if let Some(snapshot) = pause_rollback {
+                                restore_primary_paused(&mut self.debug, snapshot);
+                            }
                         }
                         _ => {}
                     }
                     return;
                 }
-                if let Some(path) = pending_path.as_deref() {
-                    self.debug_apply_breakpoint_response(path, &resp.body);
+                if let Some(request) = pending_bp.as_ref() {
+                    self.debug_apply_breakpoint_response(request, &resp);
                 }
                 match pending {
                     DapPending::Initialize => {
-                        if let Some(supported) = resp
-                            .body
-                            .get("supportsConfigurationDoneRequest")
-                            .and_then(|v| v.as_bool())
-                        {
-                            self.debug.supports_config_done = supported;
-                        } else {
-                            // Most adapters implement configurationDone even
-                            // if the capability is omitted.
-                            self.debug.supports_config_done = true;
-                        }
-                        self.debug.supports_completions_request = resp
-                            .body
-                            .get("supportsCompletionsRequest")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false);
-                        let triggers: Vec<String> = resp
-                            .body
-                            .get("completionTriggerCharacters")
-                            .and_then(Value::as_array)
-                            .map(|chars| {
-                                chars
-                                    .iter()
-                                    .filter_map(Value::as_str)
-                                    .filter(|s| !s.is_empty())
-                                    .map(str::to_string)
-                                    .collect()
-                            })
+                        let capabilities = resp
+                            .decode_body::<dapts::request::Initialize>()
                             .unwrap_or_default();
-                        self.debug.console_completion_triggers = if triggers.is_empty() {
-                            vec![".".to_string()]
-                        } else {
-                            triggers
-                        };
-                        self.debug.supports_function_breakpoints = resp
-                            .body
-                            .get("supportsFunctionBreakpoints")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false);
-                        self.debug.supports_data_breakpoints = resp
-                            .body
-                            .get("supportsDataBreakpoints")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false);
-                        if let Some(items) = resp
-                            .body
-                            .get("exceptionBreakpointFilters")
-                            .and_then(Value::as_array)
-                        {
-                            let previous: HashMap<String, bool> = self
-                                .debug
-                                .exception_filters
-                                .iter()
-                                .map(|filter| (filter.id.clone(), filter.selected))
-                                .collect();
-                            let mut filters = Vec::new();
-                            for item in items {
-                                let Some(id) = item
-                                    .get("filter")
-                                    .and_then(Value::as_str)
-                                    .map(str::trim)
-                                    .filter(|id| !id.is_empty())
-                                else {
-                                    continue;
-                                };
-                                let label = item
-                                    .get("label")
-                                    .and_then(Value::as_str)
-                                    .filter(|label| !label.is_empty())
-                                    .unwrap_or(id)
-                                    .to_string();
-                                let default = item
-                                    .get("default")
-                                    .and_then(Value::as_bool)
-                                    .unwrap_or(false);
-                                let selected =
-                                    previous.get(id).copied().unwrap_or(default);
-                                filters.push(ExceptionFilter {
-                                    id: id.to_string(),
-                                    label,
-                                    default,
-                                    selected,
-                                    supports_condition: item
-                                        .get("supportsCondition")
-                                        .and_then(Value::as_bool)
-                                        .unwrap_or(false),
-                                    condition_description: item
-                                        .get("conditionDescription")
-                                        .and_then(Value::as_str)
-                                        .map(str::to_string),
-                                });
-                            }
-                            self.debug.exception_filters = filters;
-                        }
+                        let caps = AdapterCapabilities::from_capabilities(&capabilities);
+                        self.debug.supports_config_done = caps.config_done;
+                        self.debug.supports_completions_request = caps.completions;
+                        self.debug.console_completion_triggers = caps.completion_triggers;
+                        self.debug.supports_function_breakpoints = caps.function_breakpoints;
+                        self.debug.supports_data_breakpoints = caps.data_breakpoints;
+                        self.debug.supports_conditional_breakpoints = caps.conditional_breakpoints;
+                        self.debug.supports_hit_conditional_breakpoints =
+                            caps.hit_conditional_breakpoints;
+                        self.debug.supports_log_points = caps.log_points;
+                        let previous = self.debug.exception_filters.clone();
+                        self.debug.exception_filters = parse_exception_filters(
+                            capabilities.exception_breakpoint_filters.as_deref(),
+                            &[],
+                            &previous,
+                        );
                         if let Some(config) = self.debug.active_config.clone() {
                             if !self.debug.launch_sent {
                                 self.debug_send_launch(&config);
@@ -4786,7 +5914,7 @@ impl Workbench {
                             self.status_message = None;
                         }
                         if let Some(client) = self.debug.client.clone() {
-                            let seq = client.request("threads", Value::Null);
+                            let seq = client.request_typed::<dapts::request::Threads>(&());
                             self.debug.pending.insert(seq, DapPending::Threads);
                         }
                     }
@@ -4798,43 +5926,7 @@ impl Workbench {
                     DapPending::StackTrace => {
                         self.debug.stack.clear();
                         self.debug.selected_frame = None;
-                        if let Some(frames) =
-                            resp.body.get("stackFrames").and_then(|v| v.as_array())
-                        {
-                            for frame in frames {
-                                let id = frame.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
-                                let name = frame
-                                    .get("name")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("frame")
-                                    .to_string();
-                                let source_path = frame
-                                    .get("source")
-                                    .and_then(|s| s.get("path"))
-                                    .and_then(|p| p.as_str())
-                                    .filter(|p| !p.is_empty())
-                                    .map(|p| PathBuf::from(p));
-                                let line = frame
-                                    .get("line")
-                                    .and_then(|v| v.as_i64())
-                                    .unwrap_or(1)
-                                    .max(1) as usize
-                                    - 1;
-                                let column = frame
-                                    .get("column")
-                                    .and_then(|v| v.as_i64())
-                                    .unwrap_or(1)
-                                    .max(1) as usize
-                                    - 1;
-                                self.debug.stack.push(DapStackFrame {
-                                    id,
-                                    name,
-                                    source: source_path,
-                                    line,
-                                    column,
-                                });
-                            }
-                        }
+                        self.debug.stack = parse_dap_stack_frames(&resp);
                         if let Some(frame) = self.debug.stack.first().cloned() {
                             self.debug.selected_frame = Some(frame.id);
                             if let Some(bp) = self.breakpoint_for_stop(&frame) {
@@ -4859,40 +5951,7 @@ impl Workbench {
                     DapPending::Scopes => {
                         self.debug.scopes.clear();
                         self.debug.variables.clear();
-                        if let Some(scopes) =
-                            resp.body.get("scopes").and_then(|v| v.as_array())
-                        {
-                            for scope in scopes {
-                                let name = scope
-                                    .get("name")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("Scope")
-                                    .to_string();
-                                let variables_reference = scope
-                                    .get("variablesReference")
-                                    .and_then(|v| v.as_i64())
-                                    .unwrap_or(0);
-                                let expensive = scope
-                                    .get("expensive")
-                                    .and_then(|v| v.as_bool())
-                                    .unwrap_or(false);
-                                let indexed_variables = scope
-                                    .get("indexedVariables")
-                                    .and_then(Value::as_u64)
-                                    .map(|v| v as usize);
-                                let named_variables = scope
-                                    .get("namedVariables")
-                                    .and_then(Value::as_u64)
-                                    .map(|v| v as usize);
-                                self.debug.scopes.push(DapScope {
-                                    name,
-                                    variables_reference,
-                                    expensive,
-                                    indexed_variables,
-                                    named_variables,
-                                });
-                            }
-                        }
+                        self.debug.scopes = parse_dap_scopes(&resp);
                         let scopes = self.debug.scopes.clone();
                         for scope in scopes {
                             if scope.variables_reference <= 0 || scope.expensive {
@@ -4902,26 +5961,26 @@ impl Workbench {
                                 continue;
                             }
                             if let Some(client) = self.debug.client.clone() {
-                                let seq = client.request(
-                                    "variables",
-                                    json!({ "variablesReference": scope.variables_reference }),
-                                );
-                                self.debug.pending.insert(
-                                    seq,
-                                    DapPending::Variables(scope.variables_reference),
-                                );
+                                if let Some(args) = dap_variables_args(scope.variables_reference) {
+                                    let seq =
+                                        client.request_typed::<dapts::request::Variables>(&args);
+                                    self.debug.pending.insert(
+                                        seq,
+                                        DapPending::Variables(scope.variables_reference),
+                                    );
+                                }
                             }
                         }
                     }
                     DapPending::Variables(scope_ref) => {
-                        let vars = parse_dap_variables(&resp.body);
+                        let vars = parse_dap_variables(&resp);
                         if let Some(paging) = self.debug.variable_paging.get_mut(&scope_ref) {
                             paging.loading = false;
                         }
                         self.debug.variables.insert(scope_ref, vars);
                     }
                     DapPending::VariablesPage(reference, start, filter) => {
-                        let vars = parse_dap_variables(&resp.body);
+                        let vars = parse_dap_variables(&resp);
                         let returned = vars.len();
                         let entry = self.debug.variables.entry(reference).or_default();
                         if filter == VariableFilter::Named {
@@ -4962,8 +6021,7 @@ impl Workbench {
                                     if returned == 0 {
                                         paging.named_total = Some(paging.named_loaded);
                                     }
-                                    if paging.named_loaded
-                                        >= paging.named_total.unwrap_or(0)
+                                    if paging.named_loaded >= paging.named_total.unwrap_or(0)
                                         && paging.indexed_total.unwrap_or(0) > 0
                                         && paging.indexed_loaded == 0
                                     {
@@ -4983,46 +6041,26 @@ impl Workbench {
                         }
                     }
                     DapPending::Threads => {
-                        self.debug.threads.clear();
-                        if let Some(threads) =
-                            resp.body.get("threads").and_then(|v| v.as_array())
-                        {
-                            for t in threads {
-                                let id = t.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
-                                let name = t
-                                    .get("name")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("thread")
-                                    .to_string();
-                                self.debug.threads.push(DapThread { id, name });
-                            }
-                        }
-                        if self.debug.status == DebugStatus::Paused
-                            && self.debug.stack.is_empty()
-                        {
+                        self.debug.threads = parse_dap_threads(&resp);
+                        if self.debug.status == DebugStatus::Paused && self.debug.stack.is_empty() {
                             if let Some(thread) = self.debug.threads.first() {
                                 let thread_id = thread.id;
                                 self.debug.active_thread = Some(thread_id);
                                 if let Some(client) = self.debug.client.clone() {
-                                    let seq = client.request(
-                                        "stackTrace",
-                                        json!({
-                                            "threadId": thread_id,
-                                            "startFrame": 0,
-                                            "levels": 20,
-                                        }),
-                                    );
+                                    let args = dap_stack_trace_args(thread_id);
+                                    let seq =
+                                        client.request_typed::<dapts::request::StackTrace>(&args);
                                     self.debug.pending.insert(seq, DapPending::StackTrace);
                                 }
                             }
                         }
                     }
                     DapPending::Evaluate => {
-                        let result = parse_evaluate_result(&resp.body);
+                        let result = parse_dap_evaluate_result(&resp).result;
                         self.debug.push_output(&format!("> {result}"));
                     }
                     DapPending::EvaluateConsole => {
-                        let result = parse_evaluate_result(&resp.body);
+                        let result = parse_dap_evaluate_result(&resp).result;
                         self.debug.push_output(&result);
                     }
                     DapPending::Completions(token) => {
@@ -5030,51 +6068,40 @@ impl Workbench {
                             if self.focus != FocusArea::DebugConsole {
                                 self.debug.console_completions = None;
                             } else {
-                                let items = parse_console_completions(&resp.body);
+                                let items = parse_console_completions(&resp);
                                 if items.is_empty() {
                                     self.debug.console_completions = None;
                                 } else {
                                     let filtered = (0..items.len()).collect();
-                                    self.debug.console_completions = Some(
-                                        ConsoleCompletionState {
-                                            items,
-                                            filtered,
-                                            selected: 0,
-                                            query: String::new(),
-                                            request_text: self.debug.console_input.clone(),
-                                        },
-                                    );
+                                    self.debug.console_completions = Some(ConsoleCompletionState {
+                                        items,
+                                        filtered,
+                                        selected: 0,
+                                        query: String::new(),
+                                        request_text: self.debug.console_input.clone(),
+                                    });
                                 }
                             }
                         }
                     }
-                    DapPending::EvaluateWatch(index) => {
-                        let result = parse_evaluate_result(&resp.body);
-                        let variables_reference = resp
-                            .body
-                            .get("variablesReference")
-                            .and_then(Value::as_i64)
-                            .unwrap_or(0);
-                        let indexed_variables = resp
-                            .body
-                            .get("indexedVariables")
-                            .and_then(Value::as_u64)
-                            .map(|v| v as usize);
-                        let named_variables = resp
-                            .body
-                            .get("namedVariables")
-                            .and_then(Value::as_u64)
-                            .map(|v| v as usize);
+                    DapPending::EvaluateWatch(index, expression) => {
+                        let evaluated = parse_dap_evaluate_result(&resp);
+                        let result = evaluated.result;
+                        let variables_reference = evaluated.variables_reference;
+                        let indexed_variables = evaluated.indexed_variables;
+                        let named_variables = evaluated.named_variables;
                         if let Some(entry) = self.debug.watch.get_mut(index) {
-                            entry.value = Some(result);
-                            entry.error = false;
-                            entry.variables_reference = variables_reference;
-                            entry.indexed_variables = indexed_variables;
-                            entry.named_variables = named_variables;
+                            if entry.expression == expression {
+                                entry.value = Some(result);
+                                entry.error = false;
+                                entry.variables_reference = variables_reference;
+                                entry.indexed_variables = indexed_variables;
+                                entry.named_variables = named_variables;
+                            }
                         }
                     }
                     DapPending::EvaluateBpCondition => {
-                        let value = parse_evaluate_result(&resp.body);
+                        let value = parse_dap_evaluate_result(&resp).result;
                         let truthy = dap_value_truthy(&value);
                         if let Some(check) = self.debug.pending_bp_check.as_mut() {
                             check.condition = None;
@@ -5091,7 +6118,7 @@ impl Workbench {
                         }
                     }
                     DapPending::EvaluateBpLog => {
-                        let result = parse_evaluate_result(&resp.body);
+                        let result = parse_dap_evaluate_result(&resp).result;
                         if let Some(check) = self.debug.pending_bp_check.as_mut() {
                             check.log_output.push_str(&result);
                             check.log_index += 1;
@@ -5100,20 +6127,8 @@ impl Workbench {
                     }
                     DapPending::SetVariable => {
                         if let Some((variables_ref, name)) = pending_set_variable {
-                            let new_value = resp
-                                .body
-                                .get("value")
-                                .map(|value| {
-                                    value
-                                        .as_str()
-                                        .map(str::to_string)
-                                        .unwrap_or_else(|| value.to_string())
-                                })
-                                .unwrap_or_default();
-                            let new_ref = resp
-                                .body
-                                .get("variablesReference")
-                                .and_then(Value::as_i64);
+                            let (new_value, new_ref) =
+                                parse_dap_set_variable(&resp).unwrap_or_default();
                             if let Some(vars) = self.debug.variables.get_mut(&variables_ref) {
                                 if let Some(var) = vars.iter_mut().find(|var| var.name == name) {
                                     var.value = new_value.clone();
@@ -5126,75 +6141,24 @@ impl Workbench {
                         }
                     }
                     DapPending::SetFunctionBreakpoints => {
-                        let indices = self
-                            .debug
-                            .pending_function_breakpoints
-                            .remove(&resp.request_seq)
-                            .unwrap_or_default();
-                        if let Some(items) =
-                            resp.body.get("breakpoints").and_then(Value::as_array)
-                        {
-                            for (pos, item) in items.iter().enumerate() {
-                                let Some(index) = indices.get(pos).copied() else {
-                                    continue;
-                                };
-                                let Some(bp) =
-                                    self.debug.function_breakpoints.get_mut(index)
-                                else {
-                                    continue;
-                                };
-                                bp.verified = item
-                                    .get("verified")
-                                    .and_then(Value::as_bool)
-                                    .unwrap_or(false);
-                                bp.dap_id = item.get("id").and_then(Value::as_i64);
-                                bp.message = item
-                                    .get("message")
-                                    .and_then(Value::as_str)
-                                    .map(str::to_string);
-                            }
-                        }
+                        let indices = pending_fn.unwrap_or_default();
+                        apply_function_breakpoint_response(
+                            &mut self.debug.function_breakpoints,
+                            &indices,
+                            &resp,
+                        );
                     }
                     DapPending::SetDataBreakpoints => {
-                        let indices = self
-                            .debug
-                            .pending_data_breakpoints
-                            .remove(&resp.request_seq)
-                            .unwrap_or_default();
-                        if let Some(items) =
-                            resp.body.get("breakpoints").and_then(Value::as_array)
-                        {
-                            for (pos, item) in items.iter().enumerate() {
-                                let Some(index) = indices.get(pos).copied() else {
-                                    continue;
-                                };
-                                let Some(bp) = self.debug.data_breakpoints.get_mut(index)
-                                else {
-                                    continue;
-                                };
-                                bp.verified = item
-                                    .get("verified")
-                                    .and_then(Value::as_bool)
-                                    .unwrap_or(false);
-                                bp.dap_id = item.get("id").and_then(Value::as_i64);
-                                bp.message = item
-                                    .get("message")
-                                    .and_then(Value::as_str)
-                                    .map(str::to_string);
-                            }
-                        }
+                        let indices = pending_data.unwrap_or_default();
+                        apply_data_breakpoint_response(
+                            &mut self.debug.data_breakpoints,
+                            &indices,
+                            &resp,
+                        );
                     }
                     DapPending::DataBreakpointInfo => {
-                        let fallback = self
-                            .debug
-                            .pending_data_breakpoint_requests
-                            .remove(&resp.request_seq)
-                            .unwrap_or_default();
-                        self.debug_apply_data_breakpoint_info(
-                            &resp.body,
-                            &fallback,
-                            cx,
-                        );
+                        let fallback = pending_data_req.unwrap_or_default();
+                        self.debug_apply_data_breakpoint_info(&resp, &fallback, cx);
                     }
                     DapPending::Ignore
                     | DapPending::Continue
@@ -5224,11 +6188,7 @@ impl Workbench {
                     self.debug.stop_hit_ids = body
                         .get("hitBreakpointIds")
                         .and_then(Value::as_array)
-                        .map(|ids| {
-                            ids.iter()
-                                .filter_map(Value::as_i64)
-                                .collect::<Vec<i64>>()
-                        })
+                        .map(|ids| ids.iter().filter_map(Value::as_i64).collect::<Vec<i64>>())
                         .unwrap_or_default();
                     self.debug.status = DebugStatus::Paused;
                     self.debug.stop_reason = Some(reason);
@@ -5246,18 +6206,12 @@ impl Workbench {
                     self.status_message = Some(desc.to_string());
                     if let Some(thread_id) = thread_id {
                         if let Some(client) = self.debug.client.clone() {
-                            let seq = client.request(
-                                "stackTrace",
-                                json!({
-                                    "threadId": thread_id,
-                                    "startFrame": 0,
-                                    "levels": 20,
-                                }),
-                            );
+                            let args = dap_stack_trace_args(thread_id);
+                            let seq = client.request_typed::<dapts::request::StackTrace>(&args);
                             self.debug.pending.insert(seq, DapPending::StackTrace);
                         }
                     } else if let Some(client) = self.debug.client.clone() {
-                        let seq = client.request("threads", Value::Null);
+                        let seq = client.request_typed::<dapts::request::Threads>(&());
                         self.debug.pending.insert(seq, DapPending::Threads);
                     }
                 }
@@ -5270,10 +6224,7 @@ impl Workbench {
                 }
                 "output" => {
                     if let Some(text) = body.get("output").and_then(|v| v.as_str()) {
-                        let category = body
-                            .get("category")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
+                        let category = body.get("category").and_then(|v| v.as_str()).unwrap_or("");
                         if category != "telemetry" {
                             self.debug.push_output(text);
                         }
@@ -5282,16 +6233,15 @@ impl Workbench {
                 "exited" => {
                     let code = body.get("exitCode").and_then(|v| v.as_i64());
                     if let Some(code) = code {
-                        self.debug.push_output(&format!("[process exited with code {code}]"));
+                        self.debug
+                            .push_output(&format!("[process exited with code {code}]"));
                     }
                     self.debug.status = DebugStatus::Terminated;
                     self.debug.clear_frames();
                     if let Some(client) = self.debug.client.take() {
                         client.shutdown();
                     }
-                    if self.debug.compound_stop_all
-                        && !self.debug.compound_children.is_empty()
-                    {
+                    if self.debug.compound_stop_all && !self.debug.compound_children.is_empty() {
                         self.debug_stop(cx);
                         return;
                     }
@@ -5304,8 +6254,7 @@ impl Workbench {
                         if let Some(client) = self.debug.client.take() {
                             client.shutdown();
                         }
-                        if self.debug.compound_stop_all
-                            && !self.debug.compound_children.is_empty()
+                        if self.debug.compound_stop_all && !self.debug.compound_children.is_empty()
                         {
                             self.debug_stop(cx);
                             return;
@@ -5331,8 +6280,8 @@ impl Workbench {
                         }
                     }
                 }
-                "module" | "loadedSource" | "thread" | "process"
-                | "capabilities" | "memory" | "invalidated" => {}
+                "module" | "loadedSource" | "thread" | "process" | "capabilities" | "memory"
+                | "invalidated" => {}
                 _ => self.debug_forward_custom_event(&event, &body),
             },
         }
@@ -5370,13 +6319,7 @@ impl Workbench {
                 Err(message) => {
                     self.debug
                         .push_output(&format!("[runInTerminal] {message}"));
-                    client.respond(
-                        request.seq,
-                        &request.command,
-                        false,
-                        None,
-                        Some(&message),
-                    );
+                    client.respond(request.seq, &request.command, false, None, Some(&message));
                 }
             },
             "startDebugging" => {
@@ -5395,13 +6338,7 @@ impl Workbench {
                     Err(message) => {
                         self.debug
                             .push_output(&format!("[startDebugging] {message}"));
-                        client.respond(
-                            request.seq,
-                            &request.command,
-                            false,
-                            None,
-                            Some(&message),
-                        );
+                        client.respond(request.seq, &request.command, false, None, Some(&message));
                     }
                 }
             }
@@ -5463,9 +6400,8 @@ impl Workbench {
                 .cloned()
         };
         let config = if let Some(name) = config_value.as_str() {
-            find_existing(name).ok_or_else(|| {
-                format!("startDebugging: no launch configuration named '{name}'")
-            })?
+            find_existing(name)
+                .ok_or_else(|| format!("startDebugging: no launch configuration named '{name}'"))?
         } else if let Some(map) = config_value.as_object() {
             let name_hint = map
                 .get("name")
@@ -5483,8 +6419,9 @@ impl Workbench {
                     let mut compound_map = map.clone();
                     compound_map.insert("request".into(), Value::String("compound".into()));
                     compound_map.insert("type".into(), Value::String("compound".into()));
-                    parse_configuration_value(&Value::Object(compound_map), None)
-                        .ok_or_else(|| "startDebugging: invalid compound configuration".to_string())?
+                    parse_configuration_value(&Value::Object(compound_map), None).ok_or_else(
+                        || "startDebugging: invalid compound configuration".to_string(),
+                    )?
                 } else if let Some(existing) = existing.filter(|config| config.is_compound()) {
                     existing
                 } else if request_kind == "compound" || map_is_compound {
@@ -5499,7 +6436,12 @@ impl Workbench {
                 let launch_specific = map.keys().any(|key| {
                     !matches!(
                         key.as_str(),
-                        "name" | "type" | "request" | "configurations" | "stopAll" | "preLaunchTask"
+                        "name"
+                            | "type"
+                            | "request"
+                            | "configurations"
+                            | "stopAll"
+                            | "preLaunchTask"
                     )
                 });
                 if let Some(existing) = existing.filter(|_config| !launch_specific) {
@@ -5524,7 +6466,9 @@ impl Workbench {
         };
 
         if request_kind == "compound" && !config.is_compound() {
-            return Err("startDebugging: compound request requires a compound configuration".into());
+            return Err(
+                "startDebugging: compound request requires a compound configuration".into(),
+            );
         }
 
         let mut source_configs: Vec<LaunchConfig> = Vec::new();
@@ -5569,9 +6513,7 @@ impl Workbench {
             {
                 Some(input) => queue.push(input),
                 None => {
-                    return Err(format!(
-                        "Launch input '{id}' is not defined in launch.json"
-                    ));
+                    return Err(format!("Launch input '{id}' is not defined in launch.json"));
                 }
             }
         }
@@ -5657,12 +6599,7 @@ impl Workbench {
         }
     }
 
-    fn on_compound_dap_event(
-        &mut self,
-        generation: u64,
-        event: DapEvent,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_compound_dap_event(&mut self, generation: u64, event: DapEvent, cx: &mut Context<Self>) {
         let Some(index) = self
             .debug
             .compound_children
@@ -5684,9 +6621,8 @@ impl Workbench {
             DapEvent::Exited { code } => {
                 if self.debug.child_active(index) {
                     if let Some(code) = code {
-                        self.debug.push_output(&format!(
-                            "[{name}] [adapter exited with code {code}]"
-                        ));
+                        self.debug
+                            .push_output(&format!("[{name}] [adapter exited with code {code}]"));
                     }
                     if let Some(child) = self.debug.compound_children.get_mut(index) {
                         child.status = DebugStatus::Terminated;
@@ -5700,9 +6636,7 @@ impl Workbench {
                         .pending
                         .remove(&resp.request_seq)
                         .unwrap_or(DapPending::Ignore);
-                    let pending_set = child
-                        .pending_set_variables
-                        .remove(&resp.request_seq);
+                    let pending_set = child.pending_set_variables.remove(&resp.request_seq);
                     let pending_data_req = child
                         .pending_data_breakpoint_requests
                         .remove(&resp.request_seq);
@@ -5721,22 +6655,34 @@ impl Workbench {
                             .message
                             .clone()
                             .unwrap_or_else(|| "request failed".to_string());
-                        self.debug.push_output(&format!(
-                            "[{name}] [{}] error: {msg}",
-                            resp.command
-                        ));
+                        self.debug
+                            .push_output(&format!("[{name}] [{}] error: {msg}", resp.command));
                     }
                     return;
                 }
                 match pending {
                     DapPending::Initialize => {
-                        let supported = resp
-                            .body
-                            .get("supportsConfigurationDoneRequest")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(true);
+                        let capabilities = resp
+                            .decode_body::<dapts::request::Initialize>()
+                            .unwrap_or_default();
+                        let caps = AdapterCapabilities::from_capabilities(&capabilities);
+                        let primary_filters = self.debug.exception_filters.clone();
                         let child = &mut self.debug.compound_children[index];
-                        child.supports_config_done = supported;
+                        child.supports_config_done = caps.config_done;
+                        child.supports_completions_request = caps.completions;
+                        child.console_completion_triggers = caps.completion_triggers;
+                        child.supports_function_breakpoints = caps.function_breakpoints;
+                        child.supports_data_breakpoints = caps.data_breakpoints;
+                        child.supports_conditional_breakpoints = caps.conditional_breakpoints;
+                        child.supports_hit_conditional_breakpoints =
+                            caps.hit_conditional_breakpoints;
+                        child.supports_log_points = caps.log_points;
+                        let previous_filters = child.exception_filters.clone();
+                        child.exception_filters = parse_exception_filters(
+                            capabilities.exception_breakpoint_filters.as_deref(),
+                            &primary_filters,
+                            &previous_filters,
+                        );
                         if !child.launch_sent {
                             let args = launch_arguments(
                                 &child.config,
@@ -5761,7 +6707,7 @@ impl Workbench {
                         }
                     }
                     DapPending::StackTrace => {
-                        let frames = parse_dap_stack_frames(&resp.body);
+                        let frames = parse_dap_stack_frames(&resp);
                         let first = frames.first().cloned();
                         let selected = self.debug.selected_session == Some(index);
                         {
@@ -5769,10 +6715,11 @@ impl Workbench {
                             child.stack = frames;
                             child.selected_frame = first.as_ref().map(|frame| frame.id);
                             if let Some(frame) = first.as_ref() {
-                                let seq = child
-                                    .client
-                                    .request("scopes", json!({ "frameId": frame.id }));
-                                child.pending.insert(seq, DapPending::Scopes);
+                                if let Some(args) = dap_scopes_args(frame.id) {
+                                    let seq =
+                                        child.client.request_typed::<dapts::request::Scopes>(&args);
+                                    child.pending.insert(seq, DapPending::Scopes);
+                                }
                             }
                         }
                         if selected {
@@ -5782,41 +6729,7 @@ impl Workbench {
                         }
                     }
                     DapPending::Scopes => {
-                        let mut scopes = Vec::new();
-                        if let Some(items) =
-                            resp.body.get("scopes").and_then(Value::as_array)
-                        {
-                            for scope in items {
-                                let name = scope
-                                    .get("name")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("Scope")
-                                    .to_string();
-                                let variables_reference = scope
-                                    .get("variablesReference")
-                                    .and_then(Value::as_i64)
-                                    .unwrap_or(0);
-                                let expensive = scope
-                                    .get("expensive")
-                                    .and_then(Value::as_bool)
-                                    .unwrap_or(false);
-                                let indexed_variables = scope
-                                    .get("indexedVariables")
-                                    .and_then(Value::as_u64)
-                                    .map(|v| v as usize);
-                                let named_variables = scope
-                                    .get("namedVariables")
-                                    .and_then(Value::as_u64)
-                                    .map(|v| v as usize);
-                                scopes.push(DapScope {
-                                    name,
-                                    variables_reference,
-                                    expensive,
-                                    indexed_variables,
-                                    named_variables,
-                                });
-                            }
-                        }
+                        let scopes = parse_dap_scopes(&resp);
                         {
                             let child = &mut self.debug.compound_children[index];
                             child.scopes = scopes.clone();
@@ -5833,20 +6746,19 @@ impl Workbench {
                                 continue;
                             }
                             let client = self.debug.compound_children[index].client.clone();
-                            let seq = client.request(
-                                "variables",
-                                json!({ "variablesReference": scope.variables_reference }),
-                            );
-                            if let Some(child) = self.debug.compound_children.get_mut(index) {
-                                child.pending.insert(
-                                    seq,
-                                    DapPending::Variables(scope.variables_reference),
-                                );
+                            if let Some(args) = dap_variables_args(scope.variables_reference) {
+                                let seq = client.request_typed::<dapts::request::Variables>(&args);
+                                if let Some(child) = self.debug.compound_children.get_mut(index) {
+                                    child.pending.insert(
+                                        seq,
+                                        DapPending::Variables(scope.variables_reference),
+                                    );
+                                }
                             }
                         }
                     }
                     DapPending::Variables(reference) => {
-                        let vars = parse_dap_variables(&resp.body);
+                        let vars = parse_dap_variables(&resp);
                         let child = &mut self.debug.compound_children[index];
                         if let Some(paging) = child.variable_paging.get_mut(&reference) {
                             paging.loading = false;
@@ -5854,7 +6766,7 @@ impl Workbench {
                         child.variables.insert(reference, vars);
                     }
                     DapPending::VariablesPage(reference, start, filter) => {
-                        let vars = parse_dap_variables(&resp.body);
+                        let vars = parse_dap_variables(&resp);
                         let returned = vars.len();
                         let mut auto_indexed = false;
                         {
@@ -5892,8 +6804,7 @@ impl Workbench {
                                         if returned == 0 {
                                             paging.named_total = Some(paging.named_loaded);
                                         }
-                                        if paging.named_loaded
-                                            >= paging.named_total.unwrap_or(0)
+                                        if paging.named_loaded >= paging.named_total.unwrap_or(0)
                                             && paging.indexed_total.unwrap_or(0) > 0
                                             && paging.indexed_loaded == 0
                                         {
@@ -5920,24 +6831,11 @@ impl Workbench {
                     }
                     DapPending::SetVariable => {
                         if let Some((variables_ref, var_name)) = pending_set {
-                            let new_value = resp
-                                .body
-                                .get("value")
-                                .map(|value| {
-                                    value
-                                        .as_str()
-                                        .map(str::to_string)
-                                        .unwrap_or_else(|| value.to_string())
-                                })
-                                .unwrap_or_default();
-                            let new_ref = resp
-                                .body
-                                .get("variablesReference")
-                                .and_then(Value::as_i64);
+                            let (new_value, new_ref) =
+                                parse_dap_set_variable(&resp).unwrap_or_default();
                             let child = &mut self.debug.compound_children[index];
                             if let Some(vars) = child.variables.get_mut(&variables_ref) {
-                                if let Some(var) =
-                                    vars.iter_mut().find(|var| var.name == var_name)
+                                if let Some(var) = vars.iter_mut().find(|var| var.name == var_name)
                                 {
                                     var.value = new_value.clone();
                                     if let Some(new_ref) = new_ref {
@@ -5945,72 +6843,56 @@ impl Workbench {
                                     }
                                 }
                             }
-                            self.status_message =
-                                Some(format!("Set {var_name} = {new_value}"));
+                            self.status_message = Some(format!("Set {var_name} = {new_value}"));
                         }
                     }
                     DapPending::Evaluate => {
-                        let result = parse_evaluate_result(&resp.body);
+                        let result = parse_dap_evaluate_result(&resp).result;
                         self.debug.push_output(&format!("> {result}"));
                     }
                     DapPending::EvaluateConsole => {
-                        let result = parse_evaluate_result(&resp.body);
+                        let result = parse_dap_evaluate_result(&resp).result;
                         self.debug.push_output(&result);
                     }
                     DapPending::DataBreakpointInfo => {
                         let fallback = pending_data_req.unwrap_or_default();
-                        self.debug_apply_data_breakpoint_info(
-                            &resp.body,
-                            &fallback,
-                            cx,
-                        );
+                        self.debug_apply_data_breakpoint_info(&resp, &fallback, cx);
                     }
                     DapPending::Completions(token) => {
                         if token == self.debug.console_completion_token {
                             if self.focus != FocusArea::DebugConsole {
                                 self.debug.console_completions = None;
                             } else {
-                                let items = parse_console_completions(&resp.body);
+                                let items = parse_console_completions(&resp);
                                 if items.is_empty() {
                                     self.debug.console_completions = None;
                                 } else {
                                     let filtered = (0..items.len()).collect();
-                                    self.debug.console_completions = Some(
-                                        ConsoleCompletionState {
-                                            items,
-                                            filtered,
-                                            selected: 0,
-                                            query: String::new(),
-                                            request_text: self.debug.console_input.clone(),
-                                        },
-                                    );
+                                    self.debug.console_completions = Some(ConsoleCompletionState {
+                                        items,
+                                        filtered,
+                                        selected: 0,
+                                        query: String::new(),
+                                        request_text: self.debug.console_input.clone(),
+                                    });
                                 }
                             }
                         }
                     }
-                    DapPending::EvaluateWatch(watch_index) => {
-                        let result = parse_evaluate_result(&resp.body);
-                        let variables_reference = resp
-                            .body
-                            .get("variablesReference")
-                            .and_then(Value::as_i64)
-                            .unwrap_or(0);
-                        let indexed_variables = resp
-                            .body
-                            .get("indexedVariables")
-                            .and_then(Value::as_u64)
-                            .map(|v| v as usize);
-                        let named_variables = resp
-                            .body
-                            .get("namedVariables")
-                            .and_then(Value::as_u64)
-                            .map(|v| v as usize);
+                    DapPending::EvaluateWatch(watch_index, expression) => {
+                        let evaluated = parse_dap_evaluate_result(&resp);
+                        let result = evaluated.result;
+                        let variables_reference = evaluated.variables_reference;
+                        let indexed_variables = evaluated.indexed_variables;
+                        let named_variables = evaluated.named_variables;
                         if let Some(entry) = self.debug.watch.get_mut(watch_index) {
-                            entry.value = Some(result);
-                            entry.error = false;
-                            entry.variables_reference = variables_reference;
-                            entry.indexed_variables = indexed_variables;
-                            entry.named_variables = named_variables;
+                            if entry.expression == expression {
+                                entry.value = Some(result);
+                                entry.error = false;
+                                entry.variables_reference = variables_reference;
+                                entry.indexed_variables = indexed_variables;
+                                entry.named_variables = named_variables;
+                            }
                         }
                     }
                     _ => {}
@@ -6024,23 +6906,36 @@ impl Workbench {
                     if self.debug.compound_children[index].config_done_sent {
                         return;
                     }
-                    let supported = self.debug.compound_children[index].supports_config_done;
                     let launch_needed = !self.debug.compound_children[index].launch_sent;
                     let client = self.debug.compound_children[index].client.clone();
                     let child_config = self.debug.compound_children[index].config.clone();
                     let child_no_debug = self.debug.compound_children[index].no_debug;
-                    let path_args: Vec<Value> = self
+                    let child_caps = self.debug.compound_children[index].capabilities();
+                    let path_args: Vec<dapts::SetBreakpointsArguments> = self
                         .debug
                         .breakpoints
                         .paths()
                         .iter()
-                        .map(|path| self.debug_breakpoint_request_args(path))
+                        .map(|path| {
+                            breakpoint_request_with_caps(&self.debug.breakpoints, path, &child_caps)
+                                .0
+                        })
                         .collect();
-                    let exception_args = self.debug_exception_filter_args();
-                    let function_args = self.debug_function_breakpoint_args();
-                    let data_args = self.debug_data_breakpoint_args();
-                    let supports_function = self.debug.supports_function_breakpoints;
-                    let supports_data = self.debug.supports_data_breakpoints;
+                    let exception_args = exception_filter_args(
+                        &self.debug.compound_children[index].exception_filters,
+                    );
+                    let has_exception_filters = !self.debug.compound_children[index]
+                        .exception_filters
+                        .is_empty();
+                    let function_args = function_breakpoint_args_with_caps(
+                        &self.debug.function_breakpoints,
+                        &child_caps,
+                    );
+                    let data_args = data_breakpoint_args(&self.debug.data_breakpoints);
+                    let supports_function =
+                        self.debug.compound_children[index].supports_function_breakpoints;
+                    let supports_data =
+                        self.debug.compound_children[index].supports_data_breakpoints;
                     let child = &mut self.debug.compound_children[index];
                     child.initialized_sent = true;
                     child.config_done_sent = true;
@@ -6060,26 +6955,30 @@ impl Workbench {
                         child.pending.insert(seq, DapPending::Launch);
                         child.launch_sent = true;
                     }
-                    if supported {
-                        let seq = client.request(
-                            "setExceptionBreakpoints",
-                            exception_args,
+                    if has_exception_filters {
+                        let seq = client.request_typed::<dapts::request::SetExceptionBreakpoints>(
+                            &exception_args,
                         );
                         child.pending.insert(seq, DapPending::Ignore);
                     }
                     if supports_function {
-                        let seq = client.request("setFunctionBreakpoints", function_args);
+                        let seq = client.request_typed::<dapts::request::SetFunctionBreakpoints>(
+                            &function_args,
+                        );
                         child.pending.insert(seq, DapPending::Ignore);
                     }
                     if supports_data {
-                        let seq = client.request("setDataBreakpoints", data_args);
+                        let seq =
+                            client.request_typed::<dapts::request::SetDataBreakpoints>(&data_args);
                         child.pending.insert(seq, DapPending::Ignore);
                     }
                     for args in path_args {
-                        let seq = client.request("setBreakpoints", args);
+                        let seq = client.request_typed::<dapts::request::SetBreakpoints>(&args);
                         child.pending.insert(seq, DapPending::Ignore);
                     }
-                    let seq = client.request("configurationDone", Value::Null);
+                    let seq = client.request_typed::<dapts::request::ConfigurationDone>(
+                        &dapts::ConfigurationDoneArguments,
+                    );
                     child.pending.insert(seq, DapPending::ConfigurationDone);
                     if child.status == DebugStatus::Starting {
                         child.status = DebugStatus::Running;
@@ -6108,14 +7007,8 @@ impl Workbench {
                         child.active_thread = Some(thread_id);
                         child.clear_frames();
                         child.stop_reason = Some(reason);
-                        let seq = client.request(
-                            "stackTrace",
-                            json!({
-                                "threadId": thread_id,
-                                "startFrame": 0,
-                                "levels": 20,
-                            }),
-                        );
+                        let args = dap_stack_trace_args(thread_id);
+                        let seq = client.request_typed::<dapts::request::StackTrace>(&args);
                         child.pending.insert(seq, DapPending::StackTrace);
                     }
                     if self.debug.selected_session == Some(index) {
@@ -6131,13 +7024,9 @@ impl Workbench {
                 }
                 "output" => {
                     if let Some(text) = body.get("output").and_then(Value::as_str) {
-                        let category = body
-                            .get("category")
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
+                        let category = body.get("category").and_then(Value::as_str).unwrap_or("");
                         if category != "telemetry" && self.debug.child_active(index) {
-                            self.debug
-                                .push_output(&format!("[{name}] {text}"));
+                            self.debug.push_output(&format!("[{name}] {text}"));
                         }
                     }
                 }
@@ -6190,10 +7079,8 @@ impl Workbench {
                 .or_else(|| child.threads.first().map(|thread| thread.id))
                 .unwrap_or(1);
             let client = child.client.clone();
-            let seq = client.request(
-                "continue",
-                json!({ "threadId": thread_id, "singleThread": false }),
-            );
+            let args = dap_continue_args(thread_id);
+            let seq = client.request_typed::<dapts::request::Continue>(&args);
             if let Some(child) = self.debug.compound_children.get_mut(index) {
                 child.pending.insert(seq, DapPending::Continue);
                 child.status = DebugStatus::Running;
@@ -6217,10 +7104,8 @@ impl Workbench {
             cx.notify();
             return;
         };
-        let seq = client.request(
-            "continue",
-            json!({ "threadId": thread_id, "singleThread": false }),
-        );
+        let args = dap_continue_args(thread_id);
+        let seq = client.request_typed::<dapts::request::Continue>(&args);
         self.debug.pending.insert(seq, DapPending::Continue);
         self.debug.status = DebugStatus::Running;
         self.debug.stop_reason = None;
@@ -6229,7 +7114,27 @@ impl Workbench {
         cx.notify();
     }
 
-    fn debug_step_command(&mut self, command: &str, pending: DapPending, cx: &mut Context<Self>) {
+    fn debug_step_command(&mut self, pending: DapPending, cx: &mut Context<Self>) {
+        fn send_step(client: &DapClient, thread_id: i64, pending: &DapPending) -> i64 {
+            match pending {
+                DapPending::Next => {
+                    let args = dap_next_args(thread_id);
+                    client.request_typed::<dapts::request::Next>(&args)
+                }
+                DapPending::StepIn => {
+                    let args = dap_step_in_args(thread_id);
+                    client.request_typed::<dapts::request::StepIn>(&args)
+                }
+                DapPending::StepOut => {
+                    let args = dap_step_out_args(thread_id);
+                    client.request_typed::<dapts::request::StepOut>(&args)
+                }
+                _ => {
+                    let args = dap_continue_args(thread_id);
+                    client.request_typed::<dapts::request::Continue>(&args)
+                }
+            }
+        }
         if let Some(index) = self.debug.selected_session {
             let Some(child) = self.debug.compound_children.get(index) else {
                 return;
@@ -6244,7 +7149,7 @@ impl Workbench {
                 .or_else(|| child.threads.first().map(|thread| thread.id))
                 .unwrap_or(1);
             let client = child.client.clone();
-            let seq = client.request(command, json!({ "threadId": thread_id }));
+            let seq = send_step(&client, thread_id, &pending);
             if let Some(child) = self.debug.compound_children.get_mut(index) {
                 child.pending.insert(seq, pending);
                 child.status = DebugStatus::Running;
@@ -6271,7 +7176,7 @@ impl Workbench {
             return;
         }
         let thread_id = self.debug_thread_id().unwrap_or(1);
-        let seq = client.request(command, json!({ "threadId": thread_id }));
+        let seq = send_step(&client, thread_id, &pending);
         self.debug.pending.insert(seq, pending);
         self.debug.status = DebugStatus::Running;
         self.debug.stop_reason = None;
@@ -6281,15 +7186,15 @@ impl Workbench {
     }
 
     pub(crate) fn debug_step_over(&mut self, cx: &mut Context<Self>) {
-        self.debug_step_command("next", DapPending::Next, cx);
+        self.debug_step_command(DapPending::Next, cx);
     }
 
     pub(crate) fn debug_step_into(&mut self, cx: &mut Context<Self>) {
-        self.debug_step_command("stepIn", DapPending::StepIn, cx);
+        self.debug_step_command(DapPending::StepIn, cx);
     }
 
     pub(crate) fn debug_step_out(&mut self, cx: &mut Context<Self>) {
-        self.debug_step_command("stepOut", DapPending::StepOut, cx);
+        self.debug_step_command(DapPending::StepOut, cx);
     }
 
     pub(crate) fn debug_pause(&mut self, cx: &mut Context<Self>) {
@@ -6308,7 +7213,8 @@ impl Workbench {
                 .or_else(|| child.threads.first().map(|thread| thread.id))
                 .unwrap_or(1);
             let client = child.client.clone();
-            let seq = client.request("pause", json!({ "threadId": thread_id }));
+            let args = dap_pause_args(thread_id);
+            let seq = client.request_typed::<dapts::request::Pause>(&args);
             if let Some(child) = self.debug.compound_children.get_mut(index) {
                 child.pending.insert(seq, DapPending::Pause);
             }
@@ -6324,7 +7230,8 @@ impl Workbench {
             return;
         }
         let thread_id = self.debug_thread_id().unwrap_or(1);
-        let seq = client.request("pause", json!({ "threadId": thread_id }));
+        let args = dap_pause_args(thread_id);
+        let seq = client.request_typed::<dapts::request::Pause>(&args);
         self.debug.pending.insert(seq, DapPending::Pause);
         cx.notify();
     }
@@ -6430,16 +7337,20 @@ impl Workbench {
 
     pub(crate) fn debug_select_frame(&mut self, frame_id: i64, cx: &mut Context<Self>) {
         if let Some(index) = self.debug.selected_session {
-            let Some(frame) = self
-                .debug
-                .compound_children
-                .get(index)
-                .and_then(|child| child.stack.iter().find(|frame| frame.id == frame_id).cloned())
-            else {
+            let Some(frame) = self.debug.compound_children.get(index).and_then(|child| {
+                child
+                    .stack
+                    .iter()
+                    .find(|frame| frame.id == frame_id)
+                    .cloned()
+            }) else {
                 return;
             };
             let client = self.debug.compound_children[index].client.clone();
-            let seq = client.request("scopes", json!({ "frameId": frame_id }));
+            let Some(args) = dap_scopes_args(frame_id) else {
+                return;
+            };
+            let seq = client.request_typed::<dapts::request::Scopes>(&args);
             if let Some(child) = self.debug.compound_children.get_mut(index) {
                 child.selected_frame = Some(frame_id);
                 child.scopes.clear();
@@ -6475,14 +7386,8 @@ impl Workbench {
                 None
             };
             self.debug.push_output(&format!("> {expr}"));
-            let mut args = json!({
-                "expression": expr,
-                "context": "repl",
-            });
-            if let Some(frame_id) = frame_id {
-                args["frameId"] = json!(frame_id);
-            }
-            let seq = client.request("evaluate", args);
+            let args = dap_evaluate_args(expr, dapts::EvaluateArgumentsContext::Repl, frame_id);
+            let seq = client.request_typed::<dapts::request::Evaluate>(&args);
             if let Some(child) = self.debug.compound_children.get_mut(index) {
                 child.pending.insert(seq, DapPending::Evaluate);
             }
@@ -6500,14 +7405,8 @@ impl Workbench {
             None
         };
         self.debug.push_output(&format!("> {expr}"));
-        let mut args = json!({
-            "expression": expr,
-            "context": "repl",
-        });
-        if let Some(frame_id) = frame_id {
-            args["frameId"] = json!(frame_id);
-        }
-        let seq = client.request("evaluate", args);
+        let args = dap_evaluate_args(expr, dapts::EvaluateArgumentsContext::Repl, frame_id);
+        let seq = client.request_typed::<dapts::request::Evaluate>(&args);
         self.debug.pending.insert(seq, DapPending::Evaluate);
         cx.notify();
     }
@@ -6528,35 +7427,32 @@ impl Workbench {
         }
         let text = self.debug.console_input.clone();
         let column = text.chars().count() + 1;
-        let mut args = json!({
-            "text": text,
-            "column": column,
-        });
-        let (client, child_index) = if let Some(index) = self.debug.selected_session {
+        let (client, child_index, frame_id) = if let Some(index) = self.debug.selected_session {
             let Some(child) = self.debug.compound_children.get(index) else {
                 return false;
             };
-            if child.status == DebugStatus::Paused {
-                if let Some(frame_id) = child.selected_frame {
-                    args["frameId"] = json!(frame_id);
-                }
-            }
-            (child.client.clone(), Some(index))
+            let frame_id = if child.status == DebugStatus::Paused {
+                child.selected_frame
+            } else {
+                None
+            };
+            (child.client.clone(), Some(index), frame_id)
         } else {
             let Some(client) = self.debug.client.clone() else {
                 return false;
             };
-            if self.debug.is_paused() {
-                if let Some(frame_id) = self.debug.selected_frame {
-                    args["frameId"] = json!(frame_id);
-                }
-            }
-            (client, None)
+            let frame_id = if self.debug.is_paused() {
+                self.debug.selected_frame
+            } else {
+                None
+            };
+            (client, None, frame_id)
         };
+        let args = dap_completions_args(text, column, frame_id);
         self.debug.console_completions = None;
         self.debug.console_completion_token = self.debug.console_completion_token.wrapping_add(1);
         let token = self.debug.console_completion_token;
-        let seq = client.request("completions", args);
+        let seq = client.request_typed::<dapts::request::Completions>(&args);
         if let Some(index) = child_index {
             if let Some(child) = self.debug.compound_children.get_mut(index) {
                 child.pending.insert(seq, DapPending::Completions(token));
@@ -6785,22 +7681,16 @@ impl Workbench {
             } else {
                 None
             };
-            let mut args = json!({
-                "expression": expression,
-                "context": "repl",
-            });
-            if let Some(frame_id) = frame_id {
-                args["frameId"] = json!(frame_id);
-            }
-            let seq = client.request("evaluate", args);
+            let args =
+                dap_evaluate_args(&expression, dapts::EvaluateArgumentsContext::Repl, frame_id);
+            let seq = client.request_typed::<dapts::request::Evaluate>(&args);
             if let Some(child) = self.debug.compound_children.get_mut(index) {
                 child.pending.insert(seq, DapPending::EvaluateConsole);
             }
             return;
         }
         let Some(client) = self.debug.client.clone() else {
-            self.debug
-                .push_output("< debug session is not active >");
+            self.debug.push_output("< debug session is not active >");
             return;
         };
         let frame_id = if self.debug.is_paused() {
@@ -6808,14 +7698,8 @@ impl Workbench {
         } else {
             None
         };
-        let mut args = json!({
-            "expression": expression,
-            "context": "repl",
-        });
-        if let Some(frame_id) = frame_id {
-            args["frameId"] = json!(frame_id);
-        }
-        let seq = client.request("evaluate", args);
+        let args = dap_evaluate_args(&expression, dapts::EvaluateArgumentsContext::Repl, frame_id);
+        let seq = client.request_typed::<dapts::request::Evaluate>(&args);
         self.debug.pending.insert(seq, DapPending::EvaluateConsole);
     }
 
