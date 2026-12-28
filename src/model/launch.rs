@@ -308,10 +308,12 @@ pub fn parse_launch_file(
         value.get("configurations").and_then(|v| v.as_array())
     {
         list.iter()
-            .filter_map(|v| parse_one(v, source))
+            .filter_map(|v| parse_configuration_value(v, source))
             .collect::<Vec<_>>()
     } else if value.is_object() && value.get("name").is_some() {
-        parse_one(&value, source).into_iter().collect()
+        parse_configuration_value(&value, source)
+            .into_iter()
+            .collect()
     } else {
         Vec::new()
     };
@@ -349,7 +351,8 @@ pub fn load_launch_workspace(root: &Path) -> (LaunchWorkspace, Option<String>) {
     let mut workspace = LaunchWorkspace::default();
     let mut error: Option<String> = None;
     for path in candidates {
-        let Ok(text) = std::fs::read_to_string(&path) else {
+        let Ok(text) = super::read_text_file_limited(&path, super::MAX_WORKSPACE_TEXT_BYTES)
+        else {
             continue;
         };
         match parse_launch_file(&text, Some(&path)) {
@@ -432,7 +435,7 @@ fn variable_value(name: &str, ctx: &VariableContext<'_>) -> Option<String> {
             if let Some(key) = other.strip_prefix("env:") {
                 std::env::var(key).ok()
             } else if let Some(id) = other.strip_prefix("input:") {
-                ctx.inputs.and_then(|inputs| inputs.get(id).cloned())
+                ctx.inputs.and_then(|inputs| inputs.get(id.trim()).cloned())
             } else {
                 None
             }
@@ -985,5 +988,36 @@ mod tests {
         assert_eq!(resolved.args, vec!["${input:dir}", "${workspaceFolder}/arg"]);
         assert_eq!(resolved.cwd.as_deref(), Some("${workspaceFolder}"));
         assert_eq!(resolved.env["DIR"], "${input:dir}");
+    }
+
+    #[test]
+    fn inline_compounds_and_trimmed_input_references() {
+        let text = r#"{
+            "configurations": [
+                { "name": "App", "type": "mock", "request": "launch" },
+                { "name": "All", "configurations": ["App"], "stopAll": true }
+            ]
+        }"#;
+        let workspace = parse_launch_file(text, None).unwrap();
+        let all = workspace
+            .configurations
+            .iter()
+            .find(|config| config.name == "All")
+            .unwrap();
+        assert!(all.is_compound());
+        assert_eq!(all.compound, vec!["App"]);
+        assert!(all.stop_all);
+
+        let mut inputs = BTreeMap::new();
+        inputs.insert("greeting".to_string(), "hi".to_string());
+        assert_eq!(
+            substitute_launch_vars_with_inputs(
+                "${input: greeting} ${input: greeting}",
+                None,
+                None,
+                &inputs,
+            ),
+            "hi hi"
+        );
     }
 }
