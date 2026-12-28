@@ -4,12 +4,25 @@
 //! TLS/HTTP stack. `BUCODE_OPENVSX_URL` overrides the registry base (useful for
 //! tests or self-hosted Open VSX instances).
 
-use std::path::Path;
-use std::process::Command;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
 
 pub const DEFAULT_OPENVSX_URL: &str = "https://open-vsx.org";
+
+const CONNECT_TIMEOUT_SECS: &str = "10";
+const SEARCH_TIMEOUT_SECS: &str = "15";
+const DOWNLOAD_TIMEOUT_SECS: &str = "180";
+/// Open VSX search asks for 20 rows; cap hostile/huge responses well above
+/// that while keeping memory and UI work bounded.
+const MAX_SEARCH_RESULTS: usize = 100;
+const MAX_SEARCH_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_VSIX_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_CURL_STDOUT_BYTES: usize = 64 * 1024;
+const MAX_CURL_STDERR_BYTES: usize = 16 * 1024;
 
 pub fn default_base_url() -> String {
     std::env::var("BUCODE_OPENVSX_URL")
@@ -34,10 +47,12 @@ pub struct MarketplaceExtension {
 
 impl MarketplaceExtension {
     pub fn id(&self) -> String {
-        if self.namespace.trim().is_empty() {
-            self.name.clone()
+        let namespace = self.namespace.trim();
+        let name = self.name.trim();
+        if namespace.is_empty() {
+            name.to_string()
         } else {
-            format!("{}.{}", self.namespace.trim(), self.name.trim())
+            format!("{namespace}.{name}")
         }
     }
 
@@ -50,24 +65,67 @@ impl MarketplaceExtension {
     }
 }
 
-fn url_encode_query(query: &str) -> String {
-    let mut out = String::new();
-    for byte in query.as_bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'_' | b'.' | b'~') {
-            out.push(*byte as char);
-        } else if *byte == b' ' {
+fn normalize_base_url(base_url: &str) -> &str {
+    base_url.trim().trim_end_matches('/')
+}
+
+fn is_http_url(url: &str) -> bool {
+    url.get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+        || url
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+}
+
+fn validate_http_url(url: &str) -> Result<(), String> {
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!("invalid marketplace URL: {url}"));
+    }
+    let scheme_len = if url
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+    {
+        8
+    } else if url
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+    {
+        7
+    } else {
+        return Err(format!("unsupported marketplace URL: {url}"));
+    };
+    let rest = &url[scheme_len..];
+    if rest.is_empty() || rest.starts_with('/') {
+        return Err(format!("invalid marketplace URL: {url}"));
+    }
+    Ok(())
+}
+
+fn percent_encode(input: &str, space_as_plus: bool) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for &byte in input.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else if space_as_plus && byte == b' ' {
             out.push('+');
         } else {
-            out.push_str(&format!("%{:02X}", byte));
+            out.push('%');
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
         }
     }
     out
 }
 
+fn url_encode_query(query: &str) -> String {
+    percent_encode(query, true)
+}
+
 pub fn search_url(base_url: &str, query: &str) -> String {
     format!(
         "{}/api/-/search?query={}&size=20&sortBy=downloadCount&sortOrder=desc",
-        base_url.trim_end_matches('/'),
+        normalize_base_url(base_url),
         url_encode_query(query)
     )
 }
@@ -82,34 +140,38 @@ fn text_field(value: &Value, key: &str) -> String {
 }
 
 pub fn parse_search_response(value: &Value, base_url: &str) -> Vec<MarketplaceExtension> {
-    let items = value
+    let base_url = normalize_base_url(base_url);
+    let items: &[Value] = value
         .get("extensions")
         .and_then(Value::as_array)
         .or_else(|| value.as_array())
-        .cloned()
-        .unwrap_or_default();
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     let mut out = Vec::new();
-    for item in items {
-        let namespace = text_field(&item, "namespace");
-        let name = text_field(&item, "name");
+    for item in items.iter().take(MAX_SEARCH_RESULTS) {
+        let namespace = text_field(item, "namespace");
+        let name = text_field(item, "name");
         if name.is_empty() {
             continue;
         }
         let display_name = {
-            let display = text_field(&item, "displayName");
+            let display = text_field(item, "displayName");
             if display.is_empty() {
                 name.clone()
             } else {
                 display
             }
         };
-        let description = text_field(&item, "description");
-        let version = text_field(&item, "version");
+        let description = text_field(item, "description");
+        let version = text_field(item, "version");
         let download_count = item
             .get("downloadCount")
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        let average_rating = item.get("averageRating").and_then(Value::as_f64);
+        let average_rating = item
+            .get("averageRating")
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite());
         let files = item.get("files");
         let download_url = files
             .and_then(|f| f.get("download"))
@@ -117,10 +179,10 @@ pub fn parse_search_response(value: &Value, base_url: &str) -> Vec<MarketplaceEx
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| {
-                if s.starts_with("http://") || s.starts_with("https://") {
+                if is_http_url(s) {
                     s.to_string()
                 } else {
-                    format!("{}/{}", base_url.trim_end_matches('/'), s.trim_start_matches('/'))
+                    format!("{base_url}/{}", s.trim_start_matches('/'))
                 }
             })
             .or_else(|| {
@@ -134,18 +196,20 @@ pub fn parse_search_response(value: &Value, base_url: &str) -> Vec<MarketplaceEx
                     };
                     Some(format!(
                         "{}/api/{}/{}/{}/file/{}-{}.vsix",
-                        base_url.trim_end_matches('/'),
-                        namespace,
-                        name,
-                        version,
-                        id,
-                        version
+                        base_url,
+                        percent_encode(&namespace, false),
+                        percent_encode(&name, false),
+                        percent_encode(&version, false),
+                        percent_encode(&id, false),
+                        percent_encode(&version, false),
                     ))
                 }
             });
         let icon_url = files
             .and_then(|f| f.get("icon"))
             .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(str::to_string);
         out.push(MarketplaceExtension {
             namespace,
@@ -162,54 +226,176 @@ pub fn parse_search_response(value: &Value, base_url: &str) -> Vec<MarketplaceEx
     out
 }
 
-fn run_curl(args: &[String]) -> Result<Vec<u8>, String> {
-    let output = Command::new("curl")
+/// Run curl with the common safety flags and a bounded stdout capture.
+/// `--max-filesize` makes curl abort early; the bounded pipe read here keeps
+/// memory bounded even if a response is streamed without a Content-Length.
+fn run_curl(args: &[String], max_stdout: usize) -> Result<Vec<u8>, String> {
+    let mut command = Command::new("curl");
+    command
+        // Ignore the user's ~/.curlrc so aliases/options cannot change
+        // protocol or timeout behavior.
+        .arg("--disable")
+        .args([
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--location",
+            "--globoff",
+            "--proto",
+            "=http,https",
+            "--proto-redir",
+            "=http,https",
+        ])
         .args(args)
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
         .map_err(|e| format!("cannot run curl: {e}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("curl stdout unavailable".to_string());
+    };
+    let Some(mut stderr) = child.stderr.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("curl stderr unavailable".to_string());
+    };
+    let (read_result, stdout_buf, stderr_buf, wait_result) = std::thread::scope(|scope| {
+        let stderr_thread = scope.spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr
+                .by_ref()
+                .take(MAX_CURL_STDERR_BYTES as u64)
+                .read_to_end(&mut buf);
+            // Keep draining stderr so a chatty child cannot block on a full
+            // pipe while we wait for it.
+            let mut sink = std::io::sink();
+            let _ = std::io::copy(&mut stderr, &mut sink);
+            buf
+        });
+        let mut buf = Vec::new();
+        let read = stdout
+            .by_ref()
+            .take(max_stdout as u64 + 1)
+            .read_to_end(&mut buf);
+        let overflow = match &read {
+            Ok(_) => buf.len() > max_stdout,
+            Err(_) => true,
+        };
+        if overflow {
+            let _ = child.kill();
+        }
+        let status = child.wait();
+        let stderr_buf = stderr_thread.join().unwrap_or_default();
+        (read, buf, stderr_buf, status)
+    });
+    read_result.map_err(|e| format!("read curl output: {e}"))?;
+    if stdout_buf.len() > max_stdout {
+        return Err(format!("response exceeds {} bytes", max_stdout));
+    }
+    let status = wait_result.map_err(|e| format!("wait curl: {e}"))?;
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_buf);
         let msg = stderr.trim();
         return Err(if msg.is_empty() {
-            format!("curl failed with status {}", output.status)
+            format!("curl failed with status {status}")
         } else {
             msg.to_string()
         });
     }
-    Ok(output.stdout)
+    Ok(stdout_buf)
 }
 
 /// Search Open VSX for extensions matching `query`.
 pub fn search(base_url: &str, query: &str) -> Result<Vec<MarketplaceExtension>, String> {
     let url = search_url(base_url, query);
-    let stdout = run_curl(&[
-        "-fsSL".to_string(),
-        "--max-time".to_string(),
-        "15".to_string(),
-        url,
-    ])?;
+    validate_http_url(&url)?;
+    let stdout = run_curl(
+        &[
+            "--connect-timeout".to_string(),
+            CONNECT_TIMEOUT_SECS.to_string(),
+            "--max-time".to_string(),
+            SEARCH_TIMEOUT_SECS.to_string(),
+            "--max-filesize".to_string(),
+            MAX_SEARCH_RESPONSE_BYTES.to_string(),
+            "--".to_string(),
+            url,
+        ],
+        MAX_SEARCH_RESPONSE_BYTES,
+    )?;
     let value: Value = serde_json::from_slice(&stdout)
         .map_err(|e| format!("invalid marketplace response: {e}"))?;
     Ok(parse_search_response(&value, base_url))
 }
 
+fn temp_download_path(dest: &Path) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let name = dest
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "download.vsix".to_string());
+    let tmp_name = format!(".{name}.{}.{}.part", std::process::id(), n);
+    match dest.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    }
+}
+
 /// Download a VSIX from `url` to `dest`.
 pub fn download_vsix(url: &str, dest: &Path) -> Result<(), String> {
+    validate_http_url(url)?;
     if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create {}: {e}", parent.display()))?;
+        }
     }
-    run_curl(&[
-        "-fsSL".to_string(),
-        "--max-time".to_string(),
-        "180".to_string(),
-        "-o".to_string(),
-        dest.to_string_lossy().into_owned(),
-        url.to_string(),
-    ])?;
-    let meta = std::fs::metadata(dest)
-        .map_err(|e| format!("download did not produce a file: {e}"))?;
+    // Download to a sibling temporary file and rename on success so a failed
+    // transfer never leaves a partial/empty VSIX at `dest`.
+    let tmp = temp_download_path(dest);
+    let result = run_curl(
+        &[
+            "--connect-timeout".to_string(),
+            CONNECT_TIMEOUT_SECS.to_string(),
+            "--max-time".to_string(),
+            DOWNLOAD_TIMEOUT_SECS.to_string(),
+            "--max-filesize".to_string(),
+            MAX_VSIX_BYTES.to_string(),
+            "--output".to_string(),
+            tmp.to_string_lossy().into_owned(),
+            "--".to_string(),
+            url.to_string(),
+        ],
+        MAX_CURL_STDOUT_BYTES,
+    );
+    if let Err(err) = result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    let meta = match std::fs::metadata(&tmp) {
+        Ok(meta) => meta,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("download did not produce a file: {e}"));
+        }
+    };
     if meta.len() == 0 {
+        let _ = std::fs::remove_file(&tmp);
         return Err("downloaded VSIX is empty".into());
+    }
+    if meta.len() > MAX_VSIX_BYTES {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!(
+            "downloaded VSIX exceeds size limit ({MAX_VSIX_BYTES} bytes)"
+        ));
+    }
+    if let Err(e) = std::fs::rename(&tmp, dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("finalize {}: {e}", dest.display()));
     }
     Ok(())
 }
@@ -225,6 +411,15 @@ mod tests {
         assert_eq!(
             url,
             "https://open-vsx.org/api/-/search?query=python+tools&size=20&sortBy=downloadCount&sortOrder=desc"
+        );
+    }
+
+    #[test]
+    fn encodes_search_query_and_normalizes_base_url() {
+        let url = search_url(" http://127.0.0.1:9000/// ", "a&b=c +%é");
+        assert_eq!(
+            url,
+            "http://127.0.0.1:9000/api/-/search?query=a%26b%3Dc+%2B%25%C3%A9&size=20&sortBy=downloadCount&sortOrder=desc"
         );
     }
 
@@ -252,5 +447,87 @@ mod tests {
             ext.download_url.as_deref(),
             Some("http://127.0.0.1:9000/api/acme/hello/1.2.3/file/acme.hello-1.2.3.vsix")
         );
+    }
+
+    #[test]
+    fn parses_relative_files_and_skips_malformed_extensions() {
+        let value = json!({
+            "extensions": [
+                {
+                    "namespace": "",
+                    "name": " thing ",
+                    "version": "2.0.0",
+                    "files": { "download": "/files/thing.vsix", "icon": " /icon.png " }
+                },
+                { "namespace": "acme", "name": "   " },
+                { "name": "absolute", "version": "1.0.0", "files": { "download": "HTTPS://cdn.example/a.vsix" } },
+                { "name": "no-version", "namespace": "acme" }
+            ]
+        });
+        let items = parse_search_response(&value, "http://127.0.0.1:9000/");
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].id(), "thing");
+        assert_eq!(items[0].display_name, "thing");
+        assert_eq!(
+            items[0].download_url.as_deref(),
+            Some("http://127.0.0.1:9000/files/thing.vsix")
+        );
+        assert_eq!(items[0].icon_url.as_deref(), Some("/icon.png"));
+        assert_eq!(items[1].id(), "absolute");
+        assert_eq!(
+            items[1].download_url.as_deref(),
+            Some("HTTPS://cdn.example/a.vsix")
+        );
+        assert_eq!(items[2].id(), "acme.no-version");
+        assert_eq!(items[2].download_url, None);
+        assert!(parse_search_response(&json!({}), "http://example.test").is_empty());
+    }
+
+    #[test]
+    fn caps_search_results_and_encodes_fallback_url_segments() {
+        let mut extensions: Vec<Value> = (0..150)
+            .map(|i| {
+                json!({
+                    "namespace": "acme",
+                    "name": format!("ext{i}"),
+                    "version": "1.0.0"
+                })
+            })
+            .collect();
+        extensions[0] = json!({
+            "namespace": "acme corp",
+            "name": "tool+x",
+            "version": "1.0/2"
+        });
+        let mut value = json!({ "extensions": [] });
+        value["extensions"] = Value::Array(extensions);
+        let items = parse_search_response(&value, "http://example.test/");
+        assert_eq!(items.len(), MAX_SEARCH_RESULTS);
+        assert_eq!(
+            items[0].download_url.as_deref(),
+            Some("http://example.test/api/acme%20corp/tool%2Bx/1.0%2F2/file/acme%20corp.tool%2Bx-1.0%2F2.vsix")
+        );
+    }
+
+    #[test]
+    fn rejects_non_http_marketplace_urls_without_running_curl() {
+        assert!(validate_http_url("https://open-vsx.org/api").is_ok());
+        assert!(validate_http_url("HTTP://127.0.0.1:9000").is_ok());
+        assert!(validate_http_url("file:///etc/passwd").is_err());
+        assert!(validate_http_url("ftp://example.test/x").is_err());
+        assert!(validate_http_url("/relative").is_err());
+        assert!(validate_http_url("http://").is_err());
+        assert!(validate_http_url("http:///path").is_err());
+        assert!(validate_http_url("http://host/a b").is_err());
+        assert!(validate_http_url("http://host/\n").is_err());
+        assert!(validate_http_url("éhttp://host").is_err());
+        assert!(search("file:///tmp", "query").is_err());
+        let dest = std::env::temp_dir().join(format!(
+            "bucode-marketplace-invalid-{}.vsix",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&dest);
+        assert!(download_vsix("file:///etc/passwd", &dest).is_err());
+        assert!(!dest.exists());
     }
 }
