@@ -1681,6 +1681,71 @@ exports.activate = function () {
 }
 
 #[test]
+fn extension_language_configuration_drives_toggle_comment() {
+    let dir = temp_dir("ext-langcfg");
+    let file = dir.join("sample.txt");
+    std::fs::write(&file, "hello\nsecond\n").unwrap();
+    let cfg = temp_config("ext-langcfg");
+    let ext_dir = cfg.join("extensions").join("langcfg-ext");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("package.json"),
+        r#"{
+            "name": "langcfg-ext",
+            "version": "0.1.0",
+            "main": "./index.js",
+            "activationEvents": ["onLanguage:plaintext"]
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("index.js"),
+        r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  vscode.languages.setLanguageConfiguration('plaintext', {
+    comments: { lineComment: '// ', blockComment: ['/*', '*/'] },
+    brackets: [['(', ')']]
+  });
+};
+"#,
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        assert!(pump_until(cx, w, &h, timeout, |wb| wb.exthost_ready));
+        assert!(
+            pump_until(cx, w, &h, timeout, |wb| {
+                wb.ext_language_configurations.contains_key("plaintext")
+            }),
+            "language configuration was not stored; status: {:?}",
+            wb(&h, cx).status_message
+        );
+        {
+            let wb = wb(&h, cx);
+            let cfg = wb.ext_language_configurations.get("plaintext").unwrap();
+            assert_eq!(
+                cfg.pointer("/comments/lineComment").and_then(|v| v.as_str()),
+                Some("// ")
+            );
+            assert_eq!(
+                cfg.pointer("/brackets/0/0").and_then(|v| v.as_str()),
+                Some("(")
+            );
+        }
+        // The registered line-comment prefix drives Toggle Line Comment.
+        trigger_palette_command(cx, w, "toggle line comment");
+        assert_eq!(wb(&h, cx).docs[0].doc.line(0), "// hello");
+        trigger_palette_command(cx, w, "toggle line comment");
+        assert_eq!(wb(&h, cx).docs[0].doc.line(0), "hello");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn panel_problems_output_and_terminal_end_to_end() {
     let dir = temp_dir("panel");
     let file = dir.join("sample.py");

@@ -1577,8 +1577,23 @@ impl Workbench {
             "edit.find" => self.open_find(),
             "edit.replace" => self.open_find_replace(),
             "edit.toggle_comment" => {
+                let ext_prefix = self.active_doc().and_then(|open| {
+                    let lang_id = open.doc.language.lsp_id().unwrap_or("plaintext");
+                    self.ext_language_configurations
+                        .get(lang_id)
+                        .and_then(|cfg| cfg.pointer("/comments/lineComment"))
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                });
                 if let Some(open) = self.active_doc_mut() {
-                    open.doc.toggle_line_comment();
+                    match ext_prefix {
+                        Some(prefix) => {
+                            open.doc.toggle_line_comment_with(&prefix);
+                        }
+                        None => {
+                            open.doc.toggle_line_comment();
+                        }
+                    }
                 }
                 self.ensure_cursor_visible();
             }

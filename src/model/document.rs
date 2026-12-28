@@ -1212,6 +1212,15 @@ impl TextDocument {
         let Some(prefix) = self.language.line_comment() else {
             return false;
         };
+        self.toggle_line_comment_with(prefix)
+    }
+
+    /// Comment or uncomment the selected lines using an explicit prefix
+    /// (e.g. from a VS Code language configuration).
+    pub fn toggle_line_comment_with(&mut self, prefix: &str) -> bool {
+        if prefix.is_empty() {
+            return false;
+        }
         let prefix_core = prefix.trim_end();
         let (first, last) = match self.selected_range() {
             Some((s, e)) => {
