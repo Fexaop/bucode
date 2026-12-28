@@ -13,6 +13,7 @@
 //! `MAX_SYNTAX_CHARS` skip tokenization entirely (like VS Code's large-file
 //! limits).
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
@@ -158,7 +159,7 @@ struct LanguageRegistry {
     custom_syntax_set: Option<Arc<SyntaxSet>>,
     manifest_configurations: HashMap<String, serde_json::Value>,
     runtime_configurations: HashMap<String, serde_json::Value>,
-    compiled_configurations: HashMap<String, LanguageConfiguration>,
+    compiled_configurations: HashMap<String, Arc<LanguageConfiguration>>,
     /// Exact conflict diagnostics already emitted in this run. Re-registering
     /// extensions (host restart, repeated Ready/reload) must not flood stderr
     /// with identical warnings while still reporting every distinct conflict.
@@ -1439,59 +1440,58 @@ impl Language {
         }
     }
 
-    fn language_id_key(self) -> Option<String> {
+    fn language_id_key(self) -> Option<Cow<'static, str>> {
         match self {
             Language::Custom(idx) => {
                 let reg = LANGUAGE_REGISTRY
                     .read()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                reg.custom
-                    .get(idx as usize)
-                    .map(|info| info.id.as_str())
-                    .filter(|id| !id.is_empty())
-                    .map(str::to_lowercase)
+                let id = reg.custom.get(idx as usize)?.id.as_str();
+                if id.is_empty() {
+                    None
+                } else {
+                    Some(Cow::Owned(id.to_lowercase()))
+                }
             }
-            other => other.lsp_id().map(str::to_lowercase),
+            other => other
+                .lsp_id()
+                .filter(|id| !id.is_empty())
+                .map(Cow::Borrowed),
         }
     }
 
-    fn with_language_configuration<R>(
-        self,
-        f: impl FnOnce(Option<&LanguageConfiguration>) -> R,
-    ) -> R {
-        let Some(key) = self.language_id_key() else {
-            return f(None);
-        };
+    /// Effective compiled language configuration (manifest contribution merged
+    /// with any active runtime `languages.setLanguageConfiguration` override).
+    /// Cloning the returned `Arc` is O(1) and avoids deep-cloning regexes and
+    /// rule lists on per-keystroke paths.
+    pub fn language_configuration(self) -> Option<Arc<LanguageConfiguration>> {
+        let key = self.language_id_key()?;
         {
             let reg = LANGUAGE_REGISTRY
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(config) = reg.compiled_configurations.get(&key) {
-                return f(Some(config));
+            if let Some(config) = reg.compiled_configurations.get(key.as_ref()) {
+                return Some(Arc::clone(config));
             }
         }
         let mut reg = LANGUAGE_REGISTRY
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !reg.compiled_configurations.contains_key(&key) {
-            if let Some(value) = effective_configuration_value(&reg, &key) {
-                let compiled = compile_language_configuration(&value);
-                reg.compiled_configurations.insert(key.clone(), compiled);
+        if !reg.compiled_configurations.contains_key(key.as_ref()) {
+            if let Some(value) = effective_configuration_value(&reg, key.as_ref()) {
+                let compiled = Arc::new(compile_language_configuration(&value));
+                reg.compiled_configurations
+                    .insert(key.as_ref().to_string(), compiled);
             }
         }
-        f(reg.compiled_configurations.get(&key))
-    }
-
-    /// Effective compiled language configuration (manifest contribution merged
-    /// with any active runtime `languages.setLanguageConfiguration` override).
-    pub fn language_configuration(self) -> Option<LanguageConfiguration> {
-        self.with_language_configuration(|config| config.cloned())
+        reg.compiled_configurations.get(key.as_ref()).cloned()
     }
 
     /// Line comment prefix for comment toggling, if the language has one.
     pub fn line_comment(self) -> Option<&'static str> {
-        if let Some(comment) =
-            self.with_language_configuration(|config| config.and_then(|c| c.line_comment))
+        if let Some(comment) = self
+            .language_configuration()
+            .and_then(|config| config.line_comment)
         {
             return Some(comment);
         }

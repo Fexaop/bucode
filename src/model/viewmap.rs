@@ -86,8 +86,7 @@ impl WrapLayout {
                 continue;
             }
             let line = doc.line(i);
-            let chars: Vec<char> = line.chars().collect();
-            if chars.is_empty() {
+            if line.is_empty() {
                 rows.push(WrapRow {
                     line: i,
                     start_col: 0,
@@ -100,7 +99,12 @@ impl WrapLayout {
                 let mut start = 0usize;
                 let mut disp = 0usize;
                 let mut first = true;
-                for (idx, &ch) in chars.iter().enumerate() {
+                let mut col = 0usize;
+                // Iterate the line in place instead of collecting a `Vec<char>`
+                // per line on every wrap-layout rebuild.
+                for ch in line.chars() {
+                    let idx = col;
+                    col += 1;
                     let w = if ch == '\t' {
                         TAB_WIDTH - (disp % TAB_WIDTH)
                     } else {
@@ -124,11 +128,11 @@ impl WrapLayout {
                         disp += w;
                     }
                 }
-                if start < chars.len() || rows.len() == line_first_row[i] {
+                if start < col || rows.len() == line_first_row[i] {
                     rows.push(WrapRow {
                         line: i,
                         start_col: start,
-                        end_col: chars.len(),
+                        end_col: col,
                         first,
                         foldable,
                         folded: is_folded,

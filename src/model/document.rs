@@ -944,7 +944,10 @@ impl TextDocument {
     }
 
     fn word_left(&self, mut pos: Position) -> Position {
-        let pattern = self.language.language_configuration().and_then(|c| c.word_pattern);
+        let pattern = self
+            .language
+            .language_configuration()
+            .and_then(|c| c.word_pattern.clone());
         let is_word = |c: char| is_word_char_with(c, pattern.as_ref());
         let mut guard = 0;
         loop {
@@ -976,7 +979,10 @@ impl TextDocument {
     }
 
     fn word_right(&self, mut pos: Position) -> Position {
-        let pattern = self.language.language_configuration().and_then(|c| c.word_pattern);
+        let pattern = self
+            .language
+            .language_configuration()
+            .and_then(|c| c.word_pattern.clone());
         let is_word = |c: char| is_word_char_with(c, pattern.as_ref());
         let mut guard = 0;
         loop {
@@ -1020,7 +1026,10 @@ impl TextDocument {
 
     pub fn select_word_at(&mut self, pos: Position) {
         let pos = self.clamp_pos(pos);
-        let pattern = self.language.language_configuration().and_then(|c| c.word_pattern);
+        let pattern = self
+            .language
+            .language_configuration()
+            .and_then(|c| c.word_pattern.clone());
         let is_word = |c: char| is_word_char_with(c, pattern.as_ref());
         let len = self.line_len(pos.line);
         if len == 0 {
@@ -2224,7 +2233,10 @@ impl TextDocument {
             }
             return;
         }
-        let pattern = self.language.language_configuration().and_then(|c| c.word_pattern);
+        let pattern = self
+            .language
+            .language_configuration()
+            .and_then(|c| c.word_pattern.clone());
         let is_word = |c: char| is_word_char_with(c, pattern.as_ref());
         let len = self.line_len(c.line);
         let line_start = self.rope.line_start(c.line);
