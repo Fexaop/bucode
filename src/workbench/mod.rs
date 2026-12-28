@@ -4123,6 +4123,30 @@ impl Workbench {
                 self.ensure_cursor_visible();
                 self.lsp_after_editor_edit(None, cx);
             }
+            "edit.indent_lines" => {
+                let changed = self
+                    .active_doc_mut()
+                    .is_some_and(|open| open.doc.indent_lines());
+                if changed {
+                    if let Some(open) = self.active_doc_mut() {
+                        open.refresh_max_line_cols();
+                    }
+                }
+                self.ensure_cursor_visible();
+                self.lsp_after_editor_edit(None, cx);
+            }
+            "edit.outdent_lines" => {
+                let changed = self
+                    .active_doc_mut()
+                    .is_some_and(|open| open.doc.outdent_lines());
+                if changed {
+                    if let Some(open) = self.active_doc_mut() {
+                        open.refresh_max_line_cols();
+                    }
+                }
+                self.ensure_cursor_visible();
+                self.lsp_after_editor_edit(None, cx);
+            }
             "edit.move_line_up" => {
                 let changed = self
                     .active_doc_mut()

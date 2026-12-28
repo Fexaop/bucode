@@ -352,6 +352,18 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Ctrl+Enter"),
     },
     Command {
+        id: "edit.indent_lines",
+        title: "Indent Line",
+        group: CommandGroup::Edit,
+        keybinding: Some("Ctrl+]"),
+    },
+    Command {
+        id: "edit.outdent_lines",
+        title: "Outdent Line",
+        group: CommandGroup::Edit,
+        keybinding: Some("Ctrl+["),
+    },
+    Command {
         id: "edit.move_line_up",
         title: "Move Line Up",
         group: CommandGroup::Edit,

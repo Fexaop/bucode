@@ -1011,6 +1011,22 @@ mod tests {
     }
 
     #[test]
+    fn indent_and_outdent_line_chords_are_editor_only() {
+        let km = Keymap::with_defaults();
+        for (key, command) in [
+            ("ctrl+]", "edit.indent_lines"),
+            ("ctrl+[", "edit.outdent_lines"),
+        ] {
+            let chord = Chord::parse(key).unwrap();
+            assert_eq!(
+                km.lookup(&[chord.clone()], &ctx_editor()),
+                Lookup::Exact(command.into())
+            );
+            assert_eq!(km.lookup(&[chord], &KeyContext::default()), Lookup::None);
+        }
+    }
+
+    #[test]
     fn trim_trailing_whitespace_chord_is_editor_only() {
         let km = Keymap::with_defaults();
         let sequence = parse_sequence("ctrl+k ctrl+x").unwrap();

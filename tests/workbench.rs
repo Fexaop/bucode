@@ -1609,6 +1609,62 @@ fn transform_case_commands_update_buffer() {
 }
 
 #[test]
+fn indent_and_outdent_line_commands_update_buffer() {
+    let dir = temp_dir("indent-outdent-lines");
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "alpha\nbeta\ngamma\n").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 1), false);
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.indent_lines", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "    alpha\nbeta\ngamma\n");
+        assert_eq!(wb(&h, cx).docs[0].doc.cursor(), Position::new(0, 5));
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.undo", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "alpha\nbeta\ngamma\n");
+        assert_eq!(wb(&h, cx).docs[0].doc.cursor(), Position::new(0, 1));
+
+        h.update(cx, |wb, _, _| {
+            wb.docs[0]
+                .doc
+                .set_selection(Position::new(0, 0), Position::new(1, 2));
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.indent_lines", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "    alpha\n    beta\ngamma\n");
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.outdent_lines", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "alpha\nbeta\ngamma\n");
+
+        // Outdent is recorded as its own undo step.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.undo", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "    alpha\n    beta\ngamma\n");
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.redo", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "alpha\nbeta\ngamma\n");
+    });
+}
+
+#[test]
 fn save_trims_trailing_whitespace_when_enabled() {
     let dir = temp_dir("save-trim");
     let file = dir.join("a.txt");

@@ -21,7 +21,8 @@ use regex::Regex;
 use super::rope::Rope;
 use super::snippet::{ActiveSnippet, apply_snippet_transform, parse_snippet};
 use super::syntax::{
-    AutoClosingPair, IndentAction, Language, SyntaxHighlighter, Token, TokenKind,
+    AutoClosingPair, IndentAction, Language, LanguageConfiguration, SyntaxHighlighter, Token,
+    TokenKind,
 };
 
 pub const TAB_WIDTH: usize = 4;
@@ -586,6 +587,213 @@ fn trim_indent_chars(mut indent: String, count: usize) -> String {
         }
     }
     indent
+}
+
+/// One line-level edit produced by Indent/Outdent Line. All edits start at
+/// column 0, so they stay sorted when collected in ascending line order.
+struct ShiftEdit {
+    line: usize,
+    end_col: usize,
+    text: String,
+}
+
+fn first_non_whitespace_index(line: &str) -> Option<usize> {
+    line.chars().position(|ch| ch != ' ' && ch != '\t')
+}
+
+fn visible_column_from_column(line: &str, column_1based: usize, tab_size: usize) -> usize {
+    let tab_size = tab_size.max(1);
+    let mut visible = 0usize;
+    for ch in line.chars().take(column_1based.saturating_sub(1)) {
+        if ch == '\t' {
+            visible += tab_size - (visible % tab_size);
+        } else {
+            visible += 1;
+        }
+    }
+    visible
+}
+
+fn next_render_tab_stop(visible: usize, size: usize) -> usize {
+    let size = size.max(1);
+    visible + size - (visible % size)
+}
+
+fn prev_render_tab_stop(visible: usize, size: usize) -> usize {
+    let size = size.max(1);
+    if visible == 0 {
+        0
+    } else {
+        ((visible - 1) / size) * size
+    }
+}
+
+fn shifted_indent(
+    line: &str,
+    column_1based: usize,
+    tab_size: usize,
+    indent_size: usize,
+    insert_spaces: bool,
+    is_unshift: bool,
+) -> String {
+    let tab_size = tab_size.max(1);
+    let indent_size = indent_size.max(1);
+    let visible = visible_column_from_column(line, column_1based, tab_size);
+    if insert_spaces {
+        let stop = if is_unshift {
+            prev_render_tab_stop(visible, indent_size)
+        } else {
+            next_render_tab_stop(visible, indent_size)
+        };
+        " ".repeat((stop / indent_size) * indent_size)
+    } else {
+        let stop = if is_unshift {
+            prev_render_tab_stop(visible, tab_size)
+        } else {
+            next_render_tab_stop(visible, tab_size)
+        };
+        "\t".repeat(stop / tab_size)
+    }
+}
+
+fn bracket_matches_line_end(text: &str, open: &str) -> bool {
+    if open.is_empty() {
+        return false;
+    }
+    let trimmed = text.trim_end();
+    let Some(prefix) = trimmed.strip_suffix(open) else {
+        return false;
+    };
+    let is_word = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
+    if open.chars().next().is_some_and(is_word)
+        && prefix.chars().next_back().is_some_and(is_word)
+    {
+        return false;
+    }
+    true
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MarkerMoveSemantics {
+    Defined,
+    ForceStay,
+}
+
+fn adjust_marker_before_column(
+    marker: usize,
+    stick_to_previous: bool,
+    check: usize,
+    semantics: MarkerMoveSemantics,
+) -> bool {
+    if marker < check {
+        return true;
+    }
+    if marker > check {
+        return false;
+    }
+    match semantics {
+        MarkerMoveSemantics::ForceStay => true,
+        MarkerMoveSemantics::Defined => stick_to_previous,
+    }
+}
+
+/// Update a tracked range through one edit using VS Code's interval-tree
+/// `nodeAcceptEdit` semantics with non-moving markers.
+fn accept_tracked_edit(
+    node_start: &mut usize,
+    node_end: &mut usize,
+    start: usize,
+    end: usize,
+    text_len: usize,
+    start_stick: bool,
+    end_stick: bool,
+) {
+    let deleting = end.saturating_sub(start);
+    let inserting = text_len;
+    let common = deleting.min(inserting);
+    let original_start = *node_start;
+    let original_end = *node_end;
+    let mut start_done = false;
+    let mut end_done = false;
+
+    let initial_move = if deleting > 0 {
+        MarkerMoveSemantics::ForceStay
+    } else {
+        MarkerMoveSemantics::Defined
+    };
+    if adjust_marker_before_column(
+        original_start,
+        start_stick,
+        start,
+        initial_move,
+    ) {
+        start_done = true;
+    }
+    if adjust_marker_before_column(original_end, end_stick, start, initial_move) {
+        end_done = true;
+    }
+
+    if common > 0 {
+        let common_move = if deleting > inserting {
+            MarkerMoveSemantics::ForceStay
+        } else {
+            MarkerMoveSemantics::Defined
+        };
+        if !start_done
+            && adjust_marker_before_column(
+                original_start,
+                start_stick,
+                start + common,
+                common_move,
+            )
+        {
+            start_done = true;
+        }
+        if !end_done
+            && adjust_marker_before_column(
+                original_end,
+                end_stick,
+                start + common,
+                common_move,
+            )
+        {
+            end_done = true;
+        }
+    }
+
+    if !start_done
+        && adjust_marker_before_column(
+            original_start,
+            start_stick,
+            end,
+            MarkerMoveSemantics::Defined,
+        )
+    {
+        *node_start = start + inserting;
+        start_done = true;
+    }
+    if !end_done
+        && adjust_marker_before_column(
+            original_end,
+            end_stick,
+            end,
+            MarkerMoveSemantics::Defined,
+        )
+    {
+        *node_end = start + inserting;
+        end_done = true;
+    }
+
+    let delta = inserting as isize - deleting as isize;
+    if !start_done {
+        *node_start = (original_start as isize + delta).max(0) as usize;
+    }
+    if !end_done {
+        *node_end = (original_end as isize + delta).max(0) as usize;
+    }
+    if *node_start > *node_end {
+        *node_end = *node_start;
+    }
 }
 
 impl TextDocument {
@@ -2867,6 +3075,369 @@ impl TextDocument {
         self.apply_edits_atomic(&edits, selection_after)
     }
 
+    /// Indent the selected lines (or the current line), matching VS Code's
+    /// Indent Line command. Returns true when the buffer changed.
+    pub fn indent_lines(&mut self) -> bool {
+        self.shift_lines(false, TAB_WIDTH, TAB_WIDTH, true, true)
+    }
+
+    /// Outdent the selected lines (or the current line), matching VS Code's
+    /// Outdent Line command. Returns true when the buffer changed.
+    pub fn outdent_lines(&mut self) -> bool {
+        self.shift_lines(true, TAB_WIDTH, TAB_WIDTH, true, true)
+    }
+
+    fn shift_enter_action(
+        &self,
+        config: Option<&LanguageConfiguration>,
+        previous_line: usize,
+    ) -> Option<(String, usize)> {
+        let before = self.line(previous_line);
+        let line_before_previous = if previous_line > 0 {
+            Some(self.line(previous_line - 1))
+        } else {
+            None
+        };
+        if let Some(config) = config {
+            for rule in &config.on_enter_rules {
+                if !rule.before_text.is_match(&before) {
+                    continue;
+                }
+                if rule
+                    .after_text
+                    .as_ref()
+                    .is_some_and(|re| !re.is_match(""))
+                {
+                    continue;
+                }
+                let previous_for_rule = line_before_previous
+                    .as_deref()
+                    .unwrap_or_default();
+                if rule
+                    .previous_line_text
+                    .as_ref()
+                    .is_some_and(|re| !re.is_match(previous_for_rule))
+                {
+                    continue;
+                }
+                let mut append_text = rule.action.append_text.clone().unwrap_or_default();
+                if append_text.is_empty() {
+                    if matches!(
+                        rule.action.indent_action,
+                        IndentAction::Indent | IndentAction::IndentOutdent
+                    ) {
+                        append_text.push('\t');
+                    }
+                } else if rule.action.indent_action == IndentAction::Indent {
+                    append_text.insert(0, '\t');
+                }
+                return Some((append_text, rule.action.remove_text));
+            }
+        }
+        if before.is_empty() {
+            return None;
+        }
+        let brackets: &[(String, String)] =
+            match config.and_then(|c| c.brackets.as_deref()) {
+                Some(brackets) => brackets,
+                None => builtin_bracket_pairs(),
+            };
+        if brackets
+            .iter()
+            .any(|(open, _)| bracket_matches_line_end(&before, open))
+        {
+            return Some(("\t".to_string(), 0));
+        }
+        None
+    }
+
+    fn shift_lines(
+        &mut self,
+        is_unshift: bool,
+        tab_size: usize,
+        indent_size: usize,
+        insert_spaces: bool,
+        use_tab_stops: bool,
+    ) -> bool {
+        let tab_size = tab_size.max(1);
+        let indent_size = indent_size.max(1);
+        let original = self.selection;
+        let (selection_start, selection_end) = original.normalized();
+        let selection_start = self.clamp_pos(selection_start);
+        let selection_end = self.clamp_pos(selection_end);
+        let last_line = self.line_count().saturating_sub(1);
+        let start_line = selection_start.line.min(last_line);
+        let mut end_line = selection_end.line.min(last_line);
+        if selection_end.col == 0 && start_line != end_line {
+            end_line -= 1;
+        }
+        let should_indent_empty_lines = start_line == end_line;
+        let mut use_last_edit_range = false;
+        let mut selection_start_stays_put = false;
+        let mut edits: Vec<ShiftEdit> = Vec::new();
+        let config = self.language.language_configuration();
+
+        if use_tab_stops {
+            // Indenting or outdenting on a whitespace-only line places the
+            // cursor at the end of the resulting indentation.
+            if original.is_empty()
+                && self
+                    .line(start_line)
+                    .chars()
+                    .all(|ch| ch.is_whitespace())
+            {
+                use_last_edit_range = true;
+            }
+
+            let mut previous_line_extra_spaces = 0usize;
+            for line_idx in start_line..=end_line {
+                let mut extra_spaces = 0usize;
+                let line_text = self.line_owned(line_idx);
+                let line_len = line_text.chars().count();
+                let first_non_ws = first_non_whitespace_index(&line_text);
+
+                if is_unshift && (line_len == 0 || first_non_ws == Some(0)) {
+                    previous_line_extra_spaces = 0;
+                    continue;
+                }
+                if !should_indent_empty_lines && !is_unshift && line_len == 0 {
+                    previous_line_extra_spaces = 0;
+                    continue;
+                }
+                let mut indentation_end = first_non_ws.unwrap_or(line_len);
+
+                if line_idx > 0 {
+                    let content_start_visible = visible_column_from_column(
+                        &line_text,
+                        indentation_end + 1,
+                        tab_size,
+                    );
+                    // Auto-indent text such as block-comment prefixes is not
+                    // part of the indentation even though it starts with
+                    // spaces. Match VS Code's enter-action adjustment.
+                    if content_start_visible % indent_size != 0
+                        && self.line_len(line_idx - 1) < 2048
+                    {
+                        if let Some((append_text, remove_text)) =
+                            self.shift_enter_action(config.as_deref(), line_idx - 1)
+                        {
+                            extra_spaces = previous_line_extra_spaces;
+                            for ch in append_text.chars() {
+                                if extra_spaces >= indent_size {
+                                    break;
+                                }
+                                if ch == ' ' {
+                                    extra_spaces += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            if remove_text > 0 {
+                                extra_spaces = extra_spaces.saturating_sub(remove_text);
+                            }
+                            for _ in 0..extra_spaces {
+                                if indentation_end == 0 {
+                                    break;
+                                }
+                                if line_text.chars().nth(indentation_end - 1) != Some(' ') {
+                                    break;
+                                }
+                                indentation_end -= 1;
+                            }
+                        }
+                    }
+                }
+
+                if is_unshift && indentation_end == 0 {
+                    previous_line_extra_spaces = extra_spaces;
+                    continue;
+                }
+
+                let desired = shifted_indent(
+                    &line_text,
+                    indentation_end + 1,
+                    tab_size,
+                    indent_size,
+                    insert_spaces,
+                    is_unshift,
+                );
+                edits.push(ShiftEdit {
+                    line: line_idx,
+                    end_col: indentation_end,
+                    text: desired,
+                });
+                if line_idx == start_line && !original.is_empty() {
+                    // Keep the selection start column put when the edit
+                    // happens at or after it.
+                    selection_start_stays_put =
+                        selection_start.col <= indentation_end;
+                }
+                previous_line_extra_spaces = extra_spaces;
+            }
+        } else {
+            if !is_unshift && original.is_empty() && self.line_len(start_line) == 0 {
+                use_last_edit_range = true;
+            }
+            let one_indent = if insert_spaces {
+                " ".repeat(indent_size)
+            } else {
+                "\t".to_string()
+            };
+            for line_idx in start_line..=end_line {
+                let line_text = self.line_owned(line_idx);
+                let line_len = line_text.chars().count();
+                let first_non_ws = first_non_whitespace_index(&line_text);
+
+                if is_unshift && (line_len == 0 || first_non_ws == Some(0)) {
+                    continue;
+                }
+                if !should_indent_empty_lines && !is_unshift && line_len == 0 {
+                    continue;
+                }
+                let indentation_end = first_non_ws.unwrap_or(line_len);
+                if is_unshift && indentation_end == 0 {
+                    continue;
+                }
+
+                if is_unshift {
+                    let mut remove = indentation_end.min(indent_size);
+                    for (idx, ch) in line_text.chars().take(remove).enumerate() {
+                        if ch == '\t' {
+                            remove = idx + 1;
+                            break;
+                        }
+                    }
+                    edits.push(ShiftEdit {
+                        line: line_idx,
+                        end_col: remove,
+                        text: String::new(),
+                    });
+                } else {
+                    edits.push(ShiftEdit {
+                        line: line_idx,
+                        end_col: 0,
+                        text: one_indent.clone(),
+                    });
+                    if line_idx == start_line && !original.is_empty() {
+                        selection_start_stays_put = selection_start.col == 0;
+                    }
+                }
+            }
+        }
+
+        if edits.is_empty() {
+            return false;
+        }
+
+        let original_is_empty = original.is_empty();
+        let mut node_start =
+            self.rope.line_start(selection_start.line) + selection_start.col;
+        let mut node_end = self.rope.line_start(selection_end.line) + selection_end.col;
+        let (start_stick, end_stick) = if original_is_empty {
+            if selection_start.col == self.line_len(selection_start.line) {
+                (true, true)
+            } else {
+                (false, false)
+            }
+        } else {
+            (false, true)
+        };
+        // VS Code applies operations in descending offset order, so each
+        // operation's original offset is valid in the buffer state it sees.
+        for edit in edits.iter().rev() {
+            let start = self.rope.line_start(edit.line);
+            let end = start + edit.end_col;
+            let text_len = edit.text.chars().count();
+            accept_tracked_edit(
+                &mut node_start,
+                &mut node_end,
+                start,
+                end,
+                text_len,
+                start_stick,
+                end_stick,
+            );
+        }
+
+        let mut prefix = Vec::with_capacity(edits.len() + 1);
+        prefix.push(0isize);
+        for edit in &edits {
+            let delta = edit.text.chars().count() as isize - edit.end_col as isize;
+            prefix.push(prefix.last().copied().unwrap_or(0) + delta);
+        }
+        let delta_before_line = |line: usize| -> isize {
+            let idx = edits.partition_point(|edit| edit.line < line);
+            prefix[idx]
+        };
+        let final_line_start = |line: usize| -> usize {
+            (self.rope.line_start(line) as isize + delta_before_line(line)).max(0)
+                as usize
+        };
+        let final_line_len = |line: usize| -> usize {
+            let base = self.line_len(line) as isize;
+            if let Ok(idx) = edits.binary_search_by_key(&line, |edit| edit.line) {
+                let edit = &edits[idx];
+                (base - edit.end_col as isize + edit.text.chars().count() as isize)
+                    .max(0) as usize
+            } else {
+                base.max(0) as usize
+            }
+        };
+        let offset_to_position = |offset: usize| -> Position {
+            let mut lo = 0usize;
+            let mut hi = self.line_count();
+            while lo + 1 < hi {
+                let mid = (lo + hi) / 2;
+                if final_line_start(mid) <= offset {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            let line_start = final_line_start(lo);
+            let col = offset
+                .saturating_sub(line_start)
+                .min(final_line_len(lo));
+            Position::new(lo, col)
+        };
+        let range_start = offset_to_position(node_start);
+        let range_end = offset_to_position(node_end);
+        let reversed = original.anchor > original.cursor;
+        let mut result = if reversed {
+            Selection::between(range_end, range_start)
+        } else {
+            Selection::between(range_start, range_end)
+        };
+        if selection_start_stays_put {
+            let (result_start, result_end) = result.normalized();
+            if result_start.col > selection_start.col {
+                let new_start = Position::new(result_start.line, selection_start.col);
+                result = if result.anchor <= result.cursor {
+                    Selection::between(new_start, result_end)
+                } else {
+                    Selection::between(result_end, new_start)
+                };
+            }
+        }
+        let selection_after = if use_last_edit_range {
+            let first = &edits[0];
+            Selection::new(Position::new(first.line, first.text.chars().count()))
+        } else {
+            result
+        };
+        let refs: Vec<(Position, Position, &str)> = edits
+            .iter()
+            .map(|edit| {
+                (
+                    Position::new(edit.line, 0),
+                    Position::new(edit.line, edit.end_col),
+                    edit.text.as_str(),
+                )
+            })
+            .collect();
+        self.apply_edits_atomic(&refs, selection_after)
+    }
+
     /// Remove duplicate lines in the selected line range. A single-line
     /// selection (including a collapsed cursor) applies to the whole document,
     /// matching VS Code's Delete Duplicate Lines command. Returns true when
@@ -3637,6 +4208,93 @@ mod tests {
 
     fn doc(text: &str) -> TextDocument {
         TextDocument::from_text(None, text)
+    }
+
+    fn vscode_pos(line: usize, col: usize) -> Position {
+        Position::new(line - 1, col - 1)
+    }
+
+    fn vscode_selection(
+        start_line: usize,
+        start_col: usize,
+        end_line: usize,
+        end_col: usize,
+    ) -> Selection {
+        Selection::between(
+            vscode_pos(start_line, start_col),
+            vscode_pos(end_line, end_col),
+        )
+    }
+
+    fn assert_shift_doc(
+        mut d: TextDocument,
+        selection: Selection,
+        is_unshift: bool,
+        tab_size: usize,
+        indent_size: usize,
+        insert_spaces: bool,
+        use_tab_stops: bool,
+        expected_lines: &[&str],
+        expected_selection: Selection,
+    ) {
+        let before = d.text();
+        d.selection = selection;
+        let changed = d.shift_lines(
+            is_unshift,
+            tab_size,
+            indent_size,
+            insert_spaces,
+            use_tab_stops,
+        );
+        let expected_text = expected_lines.join("\n");
+        assert_eq!(d.text(), expected_text);
+        assert_eq!(d.selection, expected_selection);
+        assert_eq!(changed, before != expected_text);
+    }
+
+    fn assert_shift_cmd(
+        lines: &[&str],
+        selection: Selection,
+        is_unshift: bool,
+        use_tab_stops: bool,
+        expected_lines: &[&str],
+        expected_selection: Selection,
+    ) {
+        assert_shift_doc(
+            doc(&lines.join("\n")),
+            selection,
+            is_unshift,
+            4,
+            4,
+            false,
+            use_tab_stops,
+            expected_lines,
+            expected_selection,
+        );
+    }
+
+    fn doc_block_comment_doc(language_id: &str, lines: &[&str]) -> TextDocument {
+        configured_doc(
+            language_id,
+            serde_json::json!({
+                "brackets": [["(", ")"], ["{", "}"], ["[", "]"]],
+                "onEnterRules": [
+                    {
+                        "beforeText": "^\\s*/\\*\\*([^/*].*)?$",
+                        "action": { "indentAction": 0, "appendText": " * " }
+                    },
+                    {
+                        "beforeText": "^(\\t| )* \\*( .*)?$",
+                        "action": { "indentAction": 0, "appendText": "* " }
+                    },
+                    {
+                        "beforeText": "^(\\t| )* \\*/\\s*$",
+                        "action": { "indentAction": 0, "removeText": 1 }
+                    }
+                ]
+            }),
+            &lines.join("\n"),
+        )
     }
 
     #[test]
@@ -4721,6 +5379,681 @@ mod tests {
             undo.selection,
             Selection::between(Position::new(0, 0), Position::new(0, 11))
         );
+    }
+
+    #[test]
+    fn shift_lines_matches_vscode_basic_selection() {
+        let lines = [
+            "My First Line",
+            "\t\tMy Second Line",
+            "    Third Line",
+            "",
+            "123",
+        ];
+        // Bug 9503: shifting without any selection.
+        assert_shift_cmd(
+            &lines,
+            vscode_selection(1, 1, 1, 1),
+            false,
+            true,
+            &[
+                "\tMy First Line",
+                "\t\tMy Second Line",
+                "    Third Line",
+                "",
+                "123",
+            ],
+            vscode_selection(1, 2, 1, 2),
+        );
+        // Single-line reversed selection.
+        assert_shift_cmd(
+            &lines,
+            vscode_selection(1, 3, 1, 1),
+            false,
+            true,
+            &[
+                "\tMy First Line",
+                "\t\tMy Second Line",
+                "    Third Line",
+                "",
+                "123",
+            ],
+            vscode_selection(1, 4, 1, 1),
+        );
+        // Simple shift over the first two lines.
+        assert_shift_cmd(
+            &lines,
+            vscode_selection(1, 1, 2, 1),
+            false,
+            true,
+            &[
+                "\tMy First Line",
+                "\t\tMy Second Line",
+                "    Third Line",
+                "",
+                "123",
+            ],
+            vscode_selection(1, 1, 2, 1),
+        );
+        // Shifting on two separate lines.
+        assert_shift_cmd(
+            &[
+                "\tMy First Line",
+                "\t\tMy Second Line",
+                "    Third Line",
+                "",
+                "123",
+            ],
+            vscode_selection(2, 1, 3, 1),
+            false,
+            true,
+            &[
+                "\tMy First Line",
+                "\t\t\tMy Second Line",
+                "    Third Line",
+                "",
+                "123",
+            ],
+            vscode_selection(2, 1, 3, 1),
+        );
+        // Selection starting mid-line on two lines.
+        assert_shift_cmd(
+            &lines,
+            vscode_selection(1, 2, 2, 2),
+            false,
+            true,
+            &[
+                "\tMy First Line",
+                "\t\t\tMy Second Line",
+                "    Third Line",
+                "",
+                "123",
+            ],
+            vscode_selection(1, 3, 2, 2),
+        );
+        // Reversed two-line selection shifted again.
+        assert_shift_cmd(
+            &lines,
+            vscode_selection(2, 2, 1, 2),
+            false,
+            true,
+            &[
+                "\tMy First Line",
+                "\t\t\tMy Second Line",
+                "    Third Line",
+                "",
+                "123",
+            ],
+            vscode_selection(2, 2, 1, 3),
+        );
+        // Shifting at end of file.
+        assert_shift_cmd(
+            &lines,
+            vscode_selection(4, 1, 5, 2),
+            false,
+            true,
+            &[
+                "My First Line",
+                "\t\tMy Second Line",
+                "    Third Line",
+                "",
+                "\t123",
+            ],
+            vscode_selection(4, 1, 5, 3),
+        );
+        // Issue #1120: TAB should not indent empty lines in a multi-line
+        // selection, but a single empty line is indented.
+        assert_shift_cmd(
+            &lines,
+            vscode_selection(1, 1, 5, 2),
+            false,
+            true,
+            &[
+                "\tMy First Line",
+                "\t\t\tMy Second Line",
+                "\t\tThird Line",
+                "",
+                "\t123",
+            ],
+            vscode_selection(1, 1, 5, 3),
+        );
+        assert_shift_cmd(
+            &lines,
+            vscode_selection(4, 1, 5, 1),
+            false,
+            true,
+            &[
+                "My First Line",
+                "\t\tMy Second Line",
+                "    Third Line",
+                "\t",
+                "123",
+            ],
+            vscode_selection(4, 1, 5, 1),
+        );
+    }
+
+    #[test]
+    fn unshift_lines_matches_vscode() {
+        let lines = [
+            "My First Line",
+            "\t\tMy Second Line",
+            "    Third Line",
+            "",
+            "123",
+        ];
+        // Named "unshift" upstream but performs a shift.
+        assert_shift_cmd(
+            &lines,
+            vscode_selection(2, 3, 2, 1),
+            false,
+            true,
+            &[
+                "My First Line",
+                "\t\t\tMy Second Line",
+                "    Third Line",
+                "",
+                "123",
+            ],
+            vscode_selection(2, 3, 2, 1),
+        );
+        assert_shift_cmd(
+            &lines,
+            vscode_selection(2, 1, 2, 3),
+            false,
+            true,
+            &[
+                "My First Line",
+                "\t\t\tMy Second Line",
+                "    Third Line",
+                "",
+                "123",
+            ],
+            vscode_selection(2, 1, 2, 3),
+        );
+        // Simple unshift with no edits on unindented lines.
+        assert_shift_cmd(
+            &lines,
+            vscode_selection(1, 1, 2, 1),
+            true,
+            true,
+            &lines,
+            vscode_selection(1, 1, 2, 1),
+        );
+        // Unshifting on two lines.
+        assert_shift_cmd(
+            &lines,
+            vscode_selection(1, 2, 2, 2),
+            true,
+            true,
+            &[
+                "My First Line",
+                "\tMy Second Line",
+                "    Third Line",
+                "",
+                "123",
+            ],
+            vscode_selection(1, 2, 2, 2),
+        );
+        assert_shift_cmd(
+            &lines,
+            vscode_selection(2, 3, 2, 1),
+            true,
+            true,
+            &[
+                "My First Line",
+                "\tMy Second Line",
+                "    Third Line",
+                "",
+                "123",
+            ],
+            vscode_selection(2, 2, 2, 1),
+        );
+        // Unshifting at the end of the file.
+        assert_shift_cmd(
+            &lines,
+            vscode_selection(4, 1, 5, 2),
+            true,
+            true,
+            &lines,
+            vscode_selection(4, 1, 5, 2),
+        );
+        // Repeated unshift then shift.
+        assert_shift_cmd(
+            &lines,
+            vscode_selection(1, 1, 5, 4),
+            true,
+            true,
+            &[
+                "My First Line",
+                "\tMy Second Line",
+                "Third Line",
+                "",
+                "123",
+            ],
+            vscode_selection(1, 1, 5, 4),
+        );
+        assert_shift_cmd(
+            &[
+                "My First Line",
+                "\tMy Second Line",
+                "Third Line",
+                "",
+                "123",
+            ],
+            vscode_selection(1, 1, 5, 4),
+            true,
+            true,
+            &[
+                "My First Line",
+                "My Second Line",
+                "Third Line",
+                "",
+                "123",
+            ],
+            vscode_selection(1, 1, 5, 4),
+        );
+        assert_shift_cmd(
+            &[
+                "My First Line",
+                "My Second Line",
+                "Third Line",
+                "",
+                "123",
+            ],
+            vscode_selection(1, 1, 5, 4),
+            false,
+            true,
+            &[
+                "\tMy First Line",
+                "\tMy Second Line",
+                "\tThird Line",
+                "",
+                "\t123",
+            ],
+            vscode_selection(1, 1, 5, 5),
+        );
+        // Bug 9119: unshift from first column.
+        assert_shift_cmd(
+            &lines,
+            vscode_selection(2, 1, 2, 1),
+            true,
+            true,
+            &[
+                "My First Line",
+                "\tMy Second Line",
+                "    Third Line",
+                "",
+                "123",
+            ],
+            vscode_selection(2, 1, 2, 1),
+        );
+    }
+
+    #[test]
+    fn shift_lines_doc_block_comments_match_vscode() {
+        let id = "bucode-doc-cfg-block-shift-test";
+        let doc_lines = [
+            "",
+            "/**",
+            " * a doc comment",
+            " */",
+            "function hello() {}",
+        ];
+        // Issue #348: indenting around doc block comments.
+        assert_shift_doc(
+            doc_block_comment_doc(id, &doc_lines),
+            vscode_selection(1, 1, 5, 20),
+            false,
+            4,
+            4,
+            false,
+            true,
+            &[
+                "",
+                "\t/**",
+                "\t * a doc comment",
+                "\t */",
+                "\tfunction hello() {}",
+            ],
+            vscode_selection(1, 1, 5, 21),
+        );
+        assert_shift_doc(
+            doc_block_comment_doc(id, &doc_lines),
+            vscode_selection(1, 1, 5, 20),
+            true,
+            4,
+            4,
+            false,
+            true,
+            &doc_lines,
+            vscode_selection(1, 1, 5, 20),
+        );
+        assert_shift_doc(
+            doc_block_comment_doc(
+                id,
+                &[
+                    "\t",
+                    "\t/**",
+                    "\t * a doc comment",
+                    "\t */",
+                    "\tfunction hello() {}",
+                ],
+            ),
+            vscode_selection(1, 1, 5, 21),
+            true,
+            4,
+            4,
+            false,
+            true,
+            &doc_lines,
+            vscode_selection(1, 1, 5, 20),
+        );
+        // Issue #1609: wrong indentation of block comments.
+        assert_shift_doc(
+            doc_block_comment_doc(
+                id,
+                &[
+                    "",
+                    "/**",
+                    " * test",
+                    " *",
+                    " * @type {number}",
+                    " */",
+                    "var foo = 0;",
+                ],
+            ),
+            vscode_selection(1, 1, 7, 13),
+            false,
+            4,
+            4,
+            false,
+            true,
+            &[
+                "",
+                "\t/**",
+                "\t * test",
+                "\t *",
+                "\t * @type {number}",
+                "\t */",
+                "\tvar foo = 0;",
+            ],
+            vscode_selection(1, 1, 7, 14),
+        );
+        crate::model::syntax::set_runtime_language_configuration(id, None);
+    }
+
+    #[test]
+    fn shift_lines_leading_whitespace_without_tab_stops_matches_vscode() {
+        let indented = [
+            "   Written | Numeric",
+            "       one | 1",
+            "       two | 2",
+            "     three | 3",
+            "      four | 4",
+            "      five | 5",
+            "       six | 6",
+            "     seven | 7",
+            "     eight | 8",
+            "      nine | 9",
+            "       ten | 10",
+            "    eleven | 11",
+            "",
+        ];
+        let indented_more = [
+            "       Written | Numeric",
+            "           one | 1",
+            "           two | 2",
+            "         three | 3",
+            "          four | 4",
+            "          five | 5",
+            "           six | 6",
+            "         seven | 7",
+            "         eight | 8",
+            "          nine | 9",
+            "           ten | 10",
+            "        eleven | 11",
+            "",
+        ];
+        let selection = vscode_selection(1, 1, 13, 1);
+        // Issue #1620 a): indent with spaces, no tab stops.
+        assert_shift_doc(
+            doc(&indented.join("\n")),
+            selection,
+            false,
+            4,
+            4,
+            true,
+            false,
+            &indented_more,
+            selection,
+        );
+        // Issue #1620 b): outdent with spaces, no tab stops.
+        assert_shift_doc(
+            doc(&indented_more.join("\n")),
+            selection,
+            true,
+            4,
+            4,
+            true,
+            false,
+            &indented,
+            selection,
+        );
+        // Issue #1620 c): outdent with tabs, no tab stops.
+        assert_shift_doc(
+            doc(&indented_more.join("\n")),
+            selection,
+            true,
+            4,
+            4,
+            false,
+            false,
+            &indented,
+            selection,
+        );
+        // Issue #1620 d): lines led by a tab outdent by one tab.
+        let tabbed = [
+            "\t   Written | Numeric",
+            "\t       one | 1",
+            "\t       two | 2",
+            "\t     three | 3",
+            "\t      four | 4",
+            "\t      five | 5",
+            "\t       six | 6",
+            "\t     seven | 7",
+            "\t     eight | 8",
+            "\t      nine | 9",
+            "\t       ten | 10",
+            "\t    eleven | 11",
+            "",
+        ];
+        assert_shift_doc(
+            doc(&tabbed.join("\n")),
+            selection,
+            true,
+            4,
+            4,
+            true,
+            false,
+            &indented,
+            selection,
+        );
+    }
+
+    #[test]
+    fn shift_lines_monaco_443_and_tab_stop_matrix_match_vscode() {
+        // Issue microsoft/monaco-editor#443: indenting a single row must not
+        // delete selected text.
+        assert_shift_doc(
+            doc("Hello world!\nanother line"),
+            vscode_selection(1, 1, 1, 13),
+            false,
+            4,
+            4,
+            false,
+            true,
+            &["\tHello world!", "another line"],
+            vscode_selection(1, 1, 1, 14),
+        );
+
+        // Bug #16815: Shift+Tab goes back to the tab stop. Each case replaces
+        // the leading indentation with the expected indent count.
+        let run = |is_unshift: bool,
+                   tab_size: usize,
+                   indent_size: usize,
+                   insert_spaces: bool,
+                   line_text: &str,
+                   expected_indents: usize| {
+            let mut d = doc(&format!("{line_text}aaa"));
+            d.set_selection(
+                Position::new(0, 0),
+                Position::new(0, line_text.chars().count() + 3),
+            );
+            let changed = d.shift_lines(is_unshift, tab_size, indent_size, insert_spaces, true);
+            let one_indent = if insert_spaces {
+                " ".repeat(indent_size)
+            } else {
+                "\t".to_string()
+            };
+            let expected = format!("{}aaa", one_indent.repeat(expected_indents));
+            assert_eq!(
+                changed,
+                line_text != one_indent.repeat(expected_indents),
+                "changed unshift={is_unshift} spaces={insert_spaces} input={line_text:?}"
+            );
+            assert_eq!(
+                d.line_owned(0),
+                expected,
+                "unshift={is_unshift} spaces={insert_spaces} tab={tab_size} indent={indent_size} input={line_text:?}"
+            );
+        };
+        let test_indentation = |line_text: &str, expected_outdent: usize, expected_indent: usize| {
+            run(true, 4, 4, true, line_text, expected_outdent);
+            run(true, 4, 4, false, line_text, expected_outdent);
+            run(false, 4, 4, true, line_text, expected_indent);
+            run(false, 4, 4, false, line_text, expected_indent);
+        };
+
+        // insertSpaces: true / false
+        // 0 => 0
+        test_indentation("", 0, 1);
+
+        // 1 => 0
+        test_indentation("\t", 0, 2);
+        test_indentation(" ", 0, 1);
+        test_indentation(" \t", 0, 2);
+        test_indentation("  ", 0, 1);
+        test_indentation("  \t", 0, 2);
+        test_indentation("   ", 0, 1);
+        test_indentation("   \t", 0, 2);
+        test_indentation("    ", 0, 2);
+
+        // 2 => 1
+        test_indentation("\t\t", 1, 3);
+        test_indentation("\t ", 1, 2);
+        test_indentation("\t \t", 1, 3);
+        test_indentation("\t  ", 1, 2);
+        test_indentation("\t  \t", 1, 3);
+        test_indentation("\t   ", 1, 2);
+        test_indentation("\t   \t", 1, 3);
+        test_indentation("\t    ", 1, 3);
+        test_indentation(" \t\t", 1, 3);
+        test_indentation(" \t ", 1, 2);
+        test_indentation(" \t \t", 1, 3);
+        test_indentation(" \t  ", 1, 2);
+        test_indentation(" \t  \t", 1, 3);
+        test_indentation(" \t   ", 1, 2);
+        test_indentation(" \t   \t", 1, 3);
+        test_indentation(" \t    ", 1, 3);
+        test_indentation("  \t\t", 1, 3);
+        test_indentation("  \t ", 1, 2);
+        test_indentation("  \t \t", 1, 3);
+        test_indentation("  \t  ", 1, 2);
+        test_indentation("  \t  \t", 1, 3);
+        test_indentation("  \t   ", 1, 2);
+        test_indentation("  \t   \t", 1, 3);
+        test_indentation("  \t    ", 1, 3);
+        test_indentation("   \t\t", 1, 3);
+        test_indentation("   \t ", 1, 2);
+        test_indentation("   \t \t", 1, 3);
+        test_indentation("   \t  ", 1, 2);
+        test_indentation("   \t  \t", 1, 3);
+        test_indentation("   \t   ", 1, 2);
+        test_indentation("   \t   \t", 1, 3);
+        test_indentation("   \t    ", 1, 3);
+        test_indentation("    \t", 1, 3);
+        test_indentation("     ", 1, 2);
+        test_indentation("     \t", 1, 3);
+        test_indentation("      ", 1, 2);
+        test_indentation("      \t", 1, 3);
+        test_indentation("       ", 1, 2);
+        test_indentation("       \t", 1, 3);
+        test_indentation("        ", 1, 3);
+
+        // 3 => 2
+        test_indentation("         ", 2, 3);
+    }
+
+    #[test]
+    fn indent_lines_public_actions_and_undo() {
+        // Bug 18276: cursor position after indenting is preserved.
+        let mut d = doc("function baz() {");
+        d.set_cursor(Position::new(0, 1), false);
+        assert!(d.shift_lines(false, 4, 4, false, true));
+        assert_eq!(d.text(), "\tfunction baz() {");
+        assert_eq!(d.selection, Selection::new(Position::new(0, 2)));
+
+        // Issue #80736: cursor at the start of a line does not select the
+        // inserted indentation.
+        let mut d = doc("Some text");
+        d.set_cursor(Position::new(0, 0), false);
+        assert!(d.shift_lines(false, 4, 4, false, true));
+        assert_eq!(d.text(), "\tSome text");
+        assert_eq!(d.selection, Selection::new(Position::new(0, 1)));
+
+        // Indenting an empty line moves the cursor after the indentation when
+        // tab stops are disabled.
+        let mut d = doc("");
+        d.set_cursor(Position::new(0, 0), false);
+        assert!(d.shift_lines(false, 4, 4, true, false));
+        assert_eq!(d.text(), "    ");
+        assert_eq!(d.selection, Selection::new(Position::new(0, 4)));
+
+        // Public actions use four-space indentation, respect reversed
+        // selections, and are single undo steps.
+        let mut d = doc("alpha\nbeta\ngamma");
+        d.set_selection(Position::new(2, 2), Position::new(0, 1));
+        assert!(d.indent_lines());
+        assert_eq!(d.text(), "    alpha\n    beta\n    gamma");
+        assert_eq!(
+            d.selection,
+            Selection::between(Position::new(2, 6), Position::new(0, 5))
+        );
+        assert!(d.undo());
+        assert_eq!(d.text(), "alpha\nbeta\ngamma");
+        assert_eq!(
+            d.selection,
+            Selection::between(Position::new(2, 2), Position::new(0, 1))
+        );
+        assert!(d.redo());
+        assert!(d.outdent_lines());
+        assert_eq!(d.text(), "alpha\nbeta\ngamma");
+
+        // A selection starting at column zero keeps its normalized start
+        // column put while the end tracks the inserted indentation.
+        d.set_selection(Position::new(0, 0), Position::new(1, 3));
+        assert!(d.indent_lines());
+        assert_eq!(d.text(), "    alpha\n    beta\ngamma");
+        assert_eq!(
+            d.selection,
+            Selection::between(Position::new(0, 0), Position::new(1, 7))
+        );
+        assert!(d.outdent_lines());
+        assert_eq!(d.text(), "alpha\nbeta\ngamma");
+
+        // Outdenting unindented text is a no-op.
+        assert!(!d.outdent_lines());
     }
 
     #[test]
