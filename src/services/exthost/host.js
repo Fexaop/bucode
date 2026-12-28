@@ -825,6 +825,295 @@ function normalizeInlineCompletionItem(item) {
   return out;
 }
 
+function safeCommand(value) {
+  if (!value) return undefined;
+  if (typeof value === 'string') {
+    return { title: value, command: value, arguments: [] };
+  }
+  if (typeof value !== 'object') return undefined;
+  const id = value.command === undefined || value.command === null ? '' : String(value.command);
+  if (!id) return undefined;
+  const title =
+    value.title === undefined || value.title === null || value.title === ''
+      ? id
+      : String(value.title);
+  const out = { title, command: id };
+  if (Array.isArray(value.arguments)) {
+    out.arguments = safeJson(value.arguments) || [];
+  }
+  if (value.tooltip !== undefined && value.tooltip !== null) {
+    const tip = markdownText(value.tooltip);
+    if (tip) out.tooltip = tip;
+  }
+  return out;
+}
+
+function normalizeDocumentHighlight(value) {
+  if (!value || typeof value !== 'object' || !value.range) return null;
+  const kind = Number(value.kind);
+  return {
+    range: lspRange(value.range),
+    // vscode.DocumentHighlightKind is 0-based; LSP is 1-based.
+    kind: (Number.isFinite(kind) ? Math.max(0, Math.trunc(kind)) : 0) + 1,
+  };
+}
+
+function normalizeSignatureHelpResult(results) {
+  for (const result of results) {
+    if (!result || typeof result !== 'object') continue;
+    const rawSignatures = Array.isArray(result.signatures) ? result.signatures : [];
+    if (rawSignatures.length === 0) continue;
+    const signatures = [];
+    for (const raw of rawSignatures) {
+      if (!raw || typeof raw !== 'object') continue;
+      const label = raw.label === undefined || raw.label === null ? '' : String(raw.label);
+      const sig = { label };
+      if (raw.documentation !== undefined && raw.documentation !== null) {
+        const doc = markdownText(raw.documentation);
+        if (doc) sig.documentation = doc;
+      }
+      sig.parameters = (Array.isArray(raw.parameters) ? raw.parameters : []).map((param) => {
+        if (!param) return { label: '' };
+        let paramLabel = param.label;
+        if (Array.isArray(paramLabel) && paramLabel.length === 2) {
+          paramLabel = [Number(paramLabel[0]) || 0, Number(paramLabel[1]) || 0];
+        } else {
+          paramLabel = paramLabel === undefined || paramLabel === null ? '' : String(paramLabel);
+        }
+        const out = { label: paramLabel };
+        if (param.documentation !== undefined && param.documentation !== null) {
+          const doc = markdownText(param.documentation);
+          if (doc) out.documentation = doc;
+        }
+        return out;
+      });
+      if (raw.activeParameter !== undefined && raw.activeParameter !== null) {
+        const active = Number(raw.activeParameter);
+        if (Number.isFinite(active)) sig.activeParameter = Math.trunc(active);
+      }
+      signatures.push(sig);
+    }
+    const activeSignature = Number(result.activeSignature);
+    const activeParameter = Number(result.activeParameter);
+    return {
+      signatures,
+      activeSignature: Number.isFinite(activeSignature) ? Math.trunc(activeSignature) : 0,
+      activeParameter: Number.isFinite(activeParameter) ? Math.trunc(activeParameter) : 0,
+    };
+  }
+  return null;
+}
+
+function inlayHintLabelText(label) {
+  if (typeof label === 'string') return label;
+  if (Array.isArray(label)) {
+    return label
+      .map((part) => {
+        if (typeof part === 'string') return part;
+        if (part && typeof part === 'object' && part.value !== undefined && part.value !== null) {
+          return String(part.value);
+        }
+        return '';
+      })
+      .join('');
+  }
+  if (label && typeof label === 'object' && label.value !== undefined) return String(label.value);
+  return '';
+}
+
+function normalizeInlayHint(value) {
+  if (!value || typeof value !== 'object' || !value.position) return null;
+  const out = {
+    position: lspPosition(value.position),
+    label: inlayHintLabelText(value.label),
+  };
+  if (value.kind !== undefined && value.kind !== null) {
+    const kind = Number(value.kind);
+    if (Number.isFinite(kind)) out.kind = Math.trunc(kind);
+  }
+  if (value.tooltip !== undefined && value.tooltip !== null) {
+    const tooltip = markdownText(value.tooltip);
+    if (tooltip) out.tooltip = tooltip;
+  }
+  if (value.paddingLeft !== undefined) out.paddingLeft = Boolean(value.paddingLeft);
+  if (value.paddingRight !== undefined) out.paddingRight = Boolean(value.paddingRight);
+  if (Array.isArray(value.textEdits)) {
+    const edits = value.textEdits
+      .filter((edit) => edit && edit.range && edit.newText !== undefined)
+      .map((edit) => ({ range: lspRange(edit.range), newText: String(edit.newText) }));
+    if (edits.length > 0) out.textEdits = edits;
+  }
+  const command = safeCommand(value.command);
+  if (command) out.command = command;
+  return out;
+}
+
+function normalizeCodeLens(value) {
+  if (!value || typeof value !== 'object' || !value.range) return null;
+  const out = { range: lspRange(value.range) };
+  const command = safeCommand(value.command);
+  if (command) out.command = command;
+  return out;
+}
+
+function normalizeDocumentLink(value) {
+  if (!value || typeof value !== 'object' || !value.range) return null;
+  const out = { range: lspRange(value.range) };
+  if (value.target !== undefined && value.target !== null) {
+    const target = uriString(value.target);
+    if (target) out.target = target;
+  }
+  if (value.tooltip !== undefined && value.tooltip !== null) {
+    const tooltip = markdownText(value.tooltip);
+    if (tooltip) out.tooltip = tooltip;
+  }
+  return out;
+}
+
+function foldingRangeKindText(kind) {
+  if (kind === undefined || kind === null) return undefined;
+  if (typeof kind === 'string') return kind;
+  const numeric = Number(kind);
+  if (numeric === 1) return 'comment';
+  if (numeric === 2) return 'imports';
+  if (numeric === 3) return 'region';
+  return String(kind);
+}
+
+function normalizeFoldingRange(value) {
+  if (!value || typeof value !== 'object') return null;
+  const start = Number(value.start);
+  const end = Number(value.end);
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return null;
+  const out = {
+    startLine: Math.max(0, Math.trunc(start)),
+    endLine: Math.max(0, Math.trunc(end)),
+  };
+  const kind = foldingRangeKindText(value.kind);
+  if (kind) out.kind = kind;
+  return out;
+}
+
+function normalizeSelectionRangeNode(node) {
+  if (!node || typeof node !== 'object') return null;
+  let range = node.range;
+  if (!range && node.start && node.end) range = node;
+  if (!range) return null;
+  const out = { range: lspRange(range) };
+  if (node.parent) {
+    const parent = normalizeSelectionRangeNode(node.parent);
+    if (parent) out.parent = parent;
+  }
+  return out;
+}
+
+function normalizeWorkspaceSymbol(value) {
+  if (!value || typeof value !== 'object') return null;
+  const name = value.name === undefined || value.name === null ? '' : String(value.name);
+  if (!name) return null;
+  const kind = Number(value.kind);
+  const out = { name, kind: Number.isFinite(kind) ? Math.trunc(kind) + 1 : 0 };
+  if (value.detail !== undefined && value.detail !== null) out.detail = String(value.detail);
+  if (value.containerName !== undefined && value.containerName !== null) {
+    out.containerName = String(value.containerName);
+  }
+  const location = normalizeLocation(value.location);
+  if (location) out.location = location;
+  return out;
+}
+
+function normalizeCallHierarchyItem(value) {
+  if (!value || typeof value !== 'object') return null;
+  const name = value.name === undefined || value.name === null ? '' : String(value.name);
+  if (!name) return null;
+  const uri = uriString(value.uri);
+  const range = value.range;
+  const selectionRange = value.selectionRange || value.range;
+  if (!uri || !range || !selectionRange) return null;
+  const kind = Number(value.kind);
+  const out = {
+    name,
+    kind: Number.isFinite(kind) ? Math.trunc(kind) + 1 : 0,
+    uri,
+    range: lspRange(range),
+    selectionRange: lspRange(selectionRange),
+  };
+  if (value.detail !== undefined && value.detail !== null) out.detail = String(value.detail);
+  if (Array.isArray(value.tags) && value.tags.length > 0) out.tags = value.tags;
+  return out;
+}
+
+function normalizeSemanticTokensResult(results) {
+  for (const result of results) {
+    if (result === undefined || result === null) continue;
+    let data;
+    let resultId;
+    if (Array.isArray(result)) {
+      data = result;
+    } else if (typeof result === 'object') {
+      if (result.data !== undefined && result.data !== null) data = result.data;
+      else if (result instanceof Uint32Array) data = result;
+      if (result.resultId !== undefined && result.resultId !== null) resultId = String(result.resultId);
+    } else if (ArrayBuffer.isView(result)) {
+      data = result;
+    }
+    if (data === undefined) continue;
+    const out = { data: Array.from(data, (n) => Number(n) || 0) };
+    if (resultId !== undefined) out.resultId = resultId;
+    return out;
+  }
+  return null;
+}
+
+function normalizeColorInformation(value) {
+  if (!value || typeof value !== 'object' || !value.range || !value.color) return null;
+  const c = value.color;
+  return {
+    range: lspRange(value.range),
+    color: {
+      red: Number(c.red) || 0,
+      green: Number(c.green) || 0,
+      blue: Number(c.blue) || 0,
+      alpha: Number(c.alpha) || 0,
+    },
+  };
+}
+
+function normalizeColorPresentationResult(value) {
+  if (!value || typeof value !== 'object') return null;
+  const label = value.label === undefined || value.label === null ? '' : String(value.label);
+  const out = { label };
+  if (value.textEdit && value.textEdit.range && value.textEdit.newText !== undefined) {
+    out.textEdit = {
+      range: lspRange(value.textEdit.range),
+      newText: String(value.textEdit.newText),
+    };
+  }
+  if (Array.isArray(value.additionalTextEdits)) {
+    const edits = value.additionalTextEdits
+      .filter((edit) => edit && edit.range && edit.newText !== undefined)
+      .map((edit) => ({ range: lspRange(edit.range), newText: String(edit.newText) }));
+    if (edits.length > 0) out.additionalTextEdits = edits;
+  }
+  return out;
+}
+
+function normalizeLinkedEditingRangeResult(results) {
+  for (const result of results) {
+    if (!result || typeof result !== 'object') continue;
+    const ranges = (Array.isArray(result.ranges) ? result.ranges : [])
+      .filter((range) => range && range.start && range.end)
+      .map((range) => lspRange(range));
+    if (ranges.length === 0) continue;
+    const out = { ranges };
+    const pattern = result.wordPattern;
+    if (pattern instanceof RegExp) out.wordPattern = pattern.source;
+    else if (typeof pattern === 'string' && pattern) out.wordPattern = pattern;
+    return out;
+  }
+  return null;
+}
+
 function normalizeLanguageResult(kind, results) {
   const flat = flattenResults(results);
   switch (kind) {
@@ -866,8 +1155,37 @@ function normalizeLanguageResult(kind, results) {
       return flat.map(normalizeLocation).filter((item) => item !== null);
     case 'documentSymbol':
       return flat.map(normalizeDocumentSymbol).filter((item) => item !== null);
+    case 'documentHighlight':
+      return flat.map(normalizeDocumentHighlight).filter((item) => item !== null);
+    case 'signatureHelp':
+      return normalizeSignatureHelpResult(results);
+    case 'inlayHints':
+      return flat.map(normalizeInlayHint).filter((item) => item !== null);
+    case 'codeLens':
+      return flat.map(normalizeCodeLens).filter((item) => item !== null);
+    case 'documentLink':
+      return flat.map(normalizeDocumentLink).filter((item) => item !== null);
+    case 'foldingRange':
+      return flat.map(normalizeFoldingRange).filter((item) => item !== null);
+    case 'selectionRange':
+      return flat.map(normalizeSelectionRangeNode).filter((item) => item !== null);
+    case 'workspaceSymbol':
+      return flat.map(normalizeWorkspaceSymbol).filter((item) => item !== null);
+    case 'callHierarchy':
+    case 'prepareCallHierarchy':
+      return flat.map(normalizeCallHierarchyItem).filter((item) => item !== null);
+    case 'documentSemanticTokens':
+    case 'documentRangeSemanticTokens':
+      return normalizeSemanticTokensResult(results);
+    case 'documentColor':
+      return flat.map(normalizeColorInformation).filter((item) => item !== null);
+    case 'colorPresentation':
+      return flat.map(normalizeColorPresentationResult).filter((item) => item !== null);
+    case 'linkedEditingRange':
+      return normalizeLinkedEditingRangeResult(results);
     case 'formatting':
     case 'rangeFormatting':
+    case 'onTypeFormatting':
       return flat
         .filter((edit) => edit && edit.range && edit.newText !== undefined)
         .map((edit) => ({ range: lspRange(edit.range), newText: String(edit.newText) }));
@@ -884,9 +1202,23 @@ function normalizeLanguageResult(kind, results) {
   }
 }
 
-function callLanguageProvider(reg, vscode, document, position, range, msg, token) {
+function vscodeRangeFromLsp(vscode, range) {
+  const source = range || {};
+  const p = (pos) => {
+    const value = pos || {};
+    return new vscode.Position(
+      Math.max(0, Number(value.line) || 0),
+      Math.max(0, Number(value.character) || 0)
+    );
+  };
+  const start = p(source.start);
+  const end = p(source.end);
+  return new vscode.Range(start.line, start.character, end.line, end.character);
+}
+
+async function callLanguageProvider(reg, kind, vscode, document, position, range, msg, token) {
   const provider = reg.provider;
-  switch (reg.kind) {
+  switch (kind) {
     case 'inlineCompletion': {
       const rawContext = msg.context && typeof msg.context === 'object' ? msg.context : {};
       const triggerKind = typeof msg.triggerKind === 'number'
@@ -920,6 +1252,134 @@ function callLanguageProvider(reg, vscode, document, position, range, msg, token
       return provider.provideReferences(document, position, { includeDeclaration: true }, token);
     case 'documentSymbol':
       return provider.provideDocumentSymbols(document, token);
+    case 'documentHighlight':
+      return provider.provideDocumentHighlights(document, position, token);
+    case 'signatureHelp': {
+      const raw = msg.context && typeof msg.context === 'object' ? msg.context : {};
+      const context = {
+        triggerKind:
+          typeof msg.triggerKind === 'number'
+            ? msg.triggerKind
+            : typeof raw.triggerKind === 'number'
+              ? raw.triggerKind
+              : 1,
+        triggerCharacter:
+          msg.triggerCharacter !== undefined ? msg.triggerCharacter : raw.triggerCharacter,
+        isRetrigger: Boolean(raw.isRetrigger),
+        activeSignatureHelp: raw.activeSignatureHelp,
+      };
+      return provider.provideSignatureHelp(document, position, token, context);
+    }
+    case 'inlayHints':
+      return provider.provideInlayHints(document, range, token);
+    case 'codeLens': {
+      const raw = await provider.provideCodeLenses(document, token);
+      const list = Array.isArray(raw) ? raw : [];
+      if (typeof provider.resolveCodeLens !== 'function') return list;
+      const resolved = [];
+      for (const lens of list) {
+        if (!lens || typeof lens !== 'object' || lens.command) {
+          resolved.push(lens);
+          continue;
+        }
+        try {
+          const next = await provider.resolveCodeLens(lens, token);
+          resolved.push(next || lens);
+        } catch (err) {
+          log(`codeLens resolve failed: ${err && err.stack ? err.stack : err}`);
+          resolved.push(lens);
+        }
+      }
+      return resolved;
+    }
+    case 'onTypeFormatting': {
+      const ch =
+        msg.triggerCharacter !== undefined && msg.triggerCharacter !== null
+          ? String(msg.triggerCharacter)
+          : String((msg.context && msg.context.ch) || '');
+      const options =
+        msg.context && typeof msg.context.options === 'object'
+          ? msg.context.options
+          : { tabSize: 4, insertSpaces: true };
+      return provider.provideOnTypeFormattingEdits(document, position, ch, options, token);
+    }
+    case 'documentLink': {
+      const raw = await provider.provideDocumentLinks(document, token);
+      const list = Array.isArray(raw) ? raw : [];
+      if (typeof provider.resolveDocumentLink !== 'function') return list;
+      const resolved = [];
+      for (const link of list) {
+        if (!link || typeof link !== 'object' || link.target) {
+          resolved.push(link);
+          continue;
+        }
+        try {
+          const next = await provider.resolveDocumentLink(link, token);
+          resolved.push(next || link);
+        } catch (err) {
+          log(`documentLink resolve failed: ${err && err.stack ? err.stack : err}`);
+          resolved.push(link);
+        }
+      }
+      return resolved;
+    }
+    case 'selectionRange': {
+      const rawPositions =
+        msg.context && Array.isArray(msg.context.positions) ? msg.context.positions : null;
+      const positions =
+        rawPositions && rawPositions.length > 0
+          ? rawPositions.map(
+              (p) =>
+                new vscode.Position(
+                  Math.max(0, Number(p && p.line) || 0),
+                  Math.max(0, Number(p && p.character) || 0)
+                )
+            )
+          : [position];
+      return provider.provideSelectionRanges(document, positions, token);
+    }
+    case 'callHierarchy':
+    case 'prepareCallHierarchy':
+      return provider.prepareCallHierarchy(document, position, token);
+    case 'foldingRange': {
+      const context = msg.context && typeof msg.context === 'object' ? msg.context : {};
+      return provider.provideFoldingRanges(document, context, token);
+    }
+    case 'workspaceSymbol': {
+      const rawQuery =
+        msg.context && msg.context.query !== undefined
+          ? msg.context.query
+          : msg.query !== undefined
+            ? msg.query
+            : '';
+      return provider.provideWorkspaceSymbols(
+        String(rawQuery === undefined || rawQuery === null ? '' : rawQuery),
+        token
+      );
+    }
+    case 'documentSemanticTokens':
+      return provider.provideDocumentSemanticTokens(document, token);
+    case 'documentRangeSemanticTokens':
+      return provider.provideDocumentRangeSemanticTokens(document, range, token);
+    case 'documentColor':
+      return provider.provideDocumentColors(document, token);
+    case 'colorPresentation': {
+      const raw = msg.context && typeof msg.context === 'object' ? msg.context : {};
+      const c = raw.color || {};
+      const color = new vscode.Color(
+        Number(c.red) || 0,
+        Number(c.green) || 0,
+        Number(c.blue) || 0,
+        Number(c.alpha) || 0
+      );
+      const context = {
+        document,
+        range: raw.range ? vscodeRangeFromLsp(vscode, raw.range) : range,
+      };
+      return provider.provideColorPresentations(color, context, token);
+    }
+    case 'linkedEditingRange':
+      return provider.provideLinkedEditingRanges(document, position, token);
     case 'formatting': {
       const options = msg.context && typeof msg.context.options === 'object'
         ? msg.context.options
@@ -993,16 +1453,38 @@ async function handleLanguageRequest(msg) {
   try {
     await ensureLanguageActivated(languageId);
     const path = String(msg.path === undefined || msg.path === null ? '' : msg.path);
-    const document = await vscode.workspace.openTextDocument(path);
-    if (document && languageId && document.languageId !== languageId) {
-      document.languageId = languageId;
+    let document;
+    if (!path && kind === 'workspaceSymbol') {
+      document = undefined;
+    } else {
+      document = await vscode.workspace.openTextDocument(path);
+      if (document && languageId && document.languageId !== languageId) {
+        document.languageId = languageId;
+      }
     }
+    const providerKind =
+      kind === 'prepareCallHierarchy'
+        ? 'callHierarchy'
+        : kind === 'colorPresentation'
+          ? 'documentColor'
+          : kind;
     const providers = [];
     for (const reg of state.languageProviders.values()) {
-      if (reg.kind !== kind) continue;
+      if (reg.kind !== providerKind) continue;
       let score = 0;
       try {
-        score = vscode.languages.match(reg.selector, document);
+        if (document) {
+          score = vscode.languages.match(reg.selector, document);
+        } else if (
+          reg.selector === '*' ||
+          (Array.isArray(reg.selector) && reg.selector.includes('*')) ||
+          (reg.selector &&
+            typeof reg.selector === 'object' &&
+            reg.selector.language === '*' &&
+            reg.selector.scheme === undefined)
+        ) {
+          score = 10;
+        }
       } catch (_err) {
         score = 0;
       }
@@ -1022,7 +1504,7 @@ async function handleLanguageRequest(msg) {
       const source = new vscode.CancellationTokenSource();
       try {
         const value = await withProviderTimeout(
-          callLanguageProvider(reg, vscode, document, position, range, msg, source.token),
+          callLanguageProvider(reg, kind, vscode, document, position, range, msg, source.token),
           source
         );
         results.push(value);
@@ -1042,6 +1524,18 @@ async function handleLanguageRequest(msg) {
       return;
     }
     const normalized = normalizeLanguageResult(kind, results);
+    if (
+      normalized &&
+      typeof normalized === 'object' &&
+      (kind === 'documentSemanticTokens' || kind === 'documentRangeSemanticTokens')
+    ) {
+      for (const reg of providers) {
+        if (reg.extra && reg.extra.legend) {
+          normalized.legend = reg.extra.legend;
+          break;
+        }
+      }
+    }
     sendResponse({ matched: true, ok: true, result: normalized });
   } catch (err) {
     sendResponse({
