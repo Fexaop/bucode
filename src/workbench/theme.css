@@ -1112,6 +1112,16 @@ html, body {
   text-decoration: underline;
 }
 
+.color-swatch {
+  position: absolute;
+  box-sizing: border-box;
+  border: 1px solid var(--popup-border);
+  border-radius: 2px;
+  cursor: pointer;
+  /* Above editor decorations; below the find widget and popups. */
+  z-index: 9;
+}
+
 .probe {
   position: absolute;
   left: -9999px;

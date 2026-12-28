@@ -88,6 +88,18 @@ pub enum LspRequestTag {
         pos: LspPosition,
         version: u64,
     },
+    WorkspaceSymbol {
+        query: String,
+    },
+    DocumentColor {
+        path: PathBuf,
+        version: u64,
+    },
+    ColorPresentation {
+        path: PathBuf,
+        range: LspRange,
+        version: u64,
+    },
     ExecuteCommand {
         command: String,
     },
@@ -1060,6 +1072,96 @@ pub fn parse_selection_ranges(result: &Value) -> Vec<Vec<LspRange>> {
         .collect()
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ColorValue {
+    pub red: f32,
+    pub green: f32,
+    pub blue: f32,
+    pub alpha: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColorInformation {
+    pub range: LspRange,
+    pub color: ColorValue,
+}
+
+pub fn parse_color_informations(result: &Value) -> Vec<ColorInformation> {
+    let Some(items) = result.as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let range = serde_json::from_value::<LspRange>(item.get("range")?.clone()).ok()?;
+            let color = item.get("color")?.as_object()?;
+            let channel = |key: &str, default: f32| {
+                color
+                    .get(key)
+                    .and_then(|v| v.as_f64())
+                    .map(|v| v as f32)
+                    .unwrap_or(default)
+            };
+            Some(ColorInformation {
+                range,
+                color: ColorValue {
+                    red: channel("red", 0.0),
+                    green: channel("green", 0.0),
+                    blue: channel("blue", 0.0),
+                    alpha: channel("alpha", 1.0),
+                },
+            })
+        })
+        .collect()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ColorPresentation {
+    pub label: String,
+    pub text_edit: Option<TextEdit>,
+    pub additional_text_edits: Vec<TextEdit>,
+}
+
+pub fn parse_color_presentations(result: &Value) -> Vec<ColorPresentation> {
+    let Some(items) = result.as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            if !item.is_object() {
+                return None;
+            }
+            let label = item
+                .get("label")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let text_edit = item
+                .get("textEdit")
+                .and_then(|v| serde_json::from_value::<TextEdit>(v.clone()).ok());
+            let additional_text_edits = item
+                .get("additionalTextEdits")
+                .and_then(|v| v.as_array())
+                .map(|edits| {
+                    edits
+                        .iter()
+                        .filter_map(|v| serde_json::from_value::<TextEdit>(v.clone()).ok())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            if label.is_empty() && text_edit.is_none() && additional_text_edits.is_empty() {
+                return None;
+            }
+            Some(ColorPresentation {
+                label,
+                text_edit,
+                additional_text_edits,
+            })
+        })
+        .collect()
+}
+
 // ==========================================================================
 // Client
 
@@ -1851,6 +1953,51 @@ mod tests {
         assert_eq!(syms[2].name, "Foo");
         assert_eq!(syms[2].path, PathBuf::from("/tmp/other.rs"));
         assert_eq!(syms[2].detail, "struct");
+    }
+
+    #[test]
+    fn parses_color_informations_and_presentations() {
+        let infos = parse_color_informations(&json!([
+            {
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 4}},
+                "color": {"red": 1.0, "green": 0.5, "blue": 0.0, "alpha": 1.0}
+            },
+            {"range": {"start": {"line": 1, "character": 2}, "end": {"line": 1, "character": 3}}},
+            "bad"
+        ]));
+        assert_eq!(infos.len(), 1);
+        assert_eq!(infos[0].range.start, LspPosition { line: 0, character: 0 });
+        assert_eq!(infos[0].range.end, LspPosition { line: 0, character: 4 });
+        assert!((infos[0].color.red - 1.0).abs() < f32::EPSILON);
+        assert!((infos[0].color.green - 0.5).abs() < f32::EPSILON);
+        assert!((infos[0].color.blue).abs() < f32::EPSILON);
+        assert!((infos[0].color.alpha - 1.0).abs() < f32::EPSILON);
+
+        let presentations = parse_color_presentations(&json!([
+            {
+                "label": "rgb",
+                "textEdit": {
+                    "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 4}},
+                    "newText": "red"
+                },
+                "additionalTextEdits": [{
+                    "range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 1}},
+                    "newText": ""
+                }]
+            },
+            {"label": "hex"},
+            {"notLabel": 1}
+        ]));
+        assert_eq!(presentations.len(), 2);
+        assert_eq!(presentations[0].label, "rgb");
+        let edit = presentations[0].text_edit.as_ref().unwrap();
+        assert_eq!(edit.new_text, "red");
+        assert_eq!(edit.range.start, LspPosition { line: 0, character: 0 });
+        assert_eq!(presentations[0].additional_text_edits.len(), 1);
+        assert_eq!(presentations[1].label, "hex");
+        assert!(presentations[1].text_edit.is_none());
+        assert!(parse_color_informations(&json!(null)).is_empty());
+        assert!(parse_color_presentations(&json!(null)).is_empty());
     }
 
     #[test]

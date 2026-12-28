@@ -20,9 +20,10 @@ use crate::model::syntax::Language;
 use crate::services::lsp::{
     CompletionItem, Diagnostic, LspCallback, LspClient, LspEvent, LspPosition, LspRange,
     LspRequestTag, ServerSpec, TextEdit, WorkspaceEdit, command_available, parse_code_actions,
-    parse_code_lenses, parse_completion, parse_document_highlights, parse_document_links,
-    parse_folding_ranges, parse_hover, parse_inlay_hints, parse_locations, parse_selection_ranges,
-    parse_signature_help, parse_symbols, parse_text_edits, parse_workspace_edit, uri_from_path,
+    parse_code_lenses, parse_color_informations, parse_color_presentations, parse_completion,
+    parse_document_highlights, parse_document_links, parse_folding_ranges, parse_hover,
+    parse_inlay_hints, parse_locations, parse_selection_ranges, parse_signature_help,
+    parse_symbols, parse_text_edits, parse_workspace_edit, uri_from_path,
 };
 
 use super::{
@@ -351,6 +352,13 @@ impl Workbench {
             self.fold_ranges_requested = None;
         }
         if self
+            .color_requested
+            .as_ref()
+            .is_some_and(|(p, _)| *p == key)
+        {
+            self.color_requested = None;
+        }
+        if self
             .selection_chain
             .as_ref()
             .is_some_and(|s| s.path_key == key)
@@ -370,6 +378,7 @@ impl Workbench {
             .find(|o| o.doc.path.as_ref().is_some_and(|p| Self::diag_key(p) == key))
         {
             open.inlay_hints.clear();
+            open.color_infos.clear();
             open.provider_fold_ranges.clear();
             open.provider_fold_ranges_version = None;
             open.doc_highlights.clear();
@@ -453,10 +462,12 @@ impl Workbench {
         self.code_lens_requested = None;
         self.on_type_pending = None;
         self.fold_ranges_requested = None;
+        self.color_requested = None;
         self.selection_chain = None;
         self.selection_pending = None;
         for open in &mut self.docs {
             open.inlay_hints.clear();
+            open.color_infos.clear();
             open.provider_fold_ranges.clear();
             open.provider_fold_ranges_version = None;
             open.doc_highlights.clear();
@@ -649,6 +660,7 @@ impl Workbench {
         }
 
         self.poll_folding_ranges();
+        self.poll_document_colors(idx, &path, &key, version, lang);
     }
 
     fn poll_folding_ranges(&mut self) {
@@ -705,6 +717,112 @@ impl Workbench {
             tag,
         ) {
             self.fold_ranges_requested = Some((key, version));
+        }
+    }
+
+    fn poll_document_colors(
+        &mut self,
+        idx: usize,
+        path: &Path,
+        key: &Path,
+        version: u64,
+        lang: Language,
+    ) {
+        if self
+            .color_requested
+            .as_ref()
+            .is_some_and(|(p, v)| p == key && *v == version)
+        {
+            return;
+        }
+        self.docs[idx].color_infos.clear();
+        let tag = LspRequestTag::DocumentColor {
+            path: path.to_path_buf(),
+            version,
+        };
+        if let Some(client) = self.lsp_clients.get(&lang).cloned() {
+            client.request(
+                "textDocument/documentColor",
+                json!({
+                    "textDocument": { "uri": uri_from_path(path) },
+                }),
+                tag,
+            );
+            self.color_requested = Some((key.to_path_buf(), version));
+            return;
+        }
+        if self.send_ext_language_request(
+            "documentColor",
+            path,
+            lang.lsp_id().unwrap_or("plaintext"),
+            0,
+            0,
+            None,
+            json!({}),
+            tag,
+        ) {
+            self.color_requested = Some((key.to_path_buf(), version));
+        }
+    }
+
+    /// Request a color presentation for the color decorator at `color_idx` in
+    /// the document `idx`; the first returned presentation's edits are applied.
+    pub(super) fn lsp_request_color_presentation(&mut self, idx: usize, color_idx: usize) {
+        let Some(open) = self.docs.get(idx) else {
+            return;
+        };
+        let Some(info) = open.color_infos.get(color_idx).cloned() else {
+            return;
+        };
+        let Some(path) = open.doc.path.clone() else {
+            return;
+        };
+        let version = open.doc.version;
+        let lang = open.doc.language;
+        let range = info.range;
+        let color = info.color;
+        let tag = LspRequestTag::ColorPresentation {
+            path: path.clone(),
+            range,
+            version,
+        };
+        if let Some(client) = self.lsp_clients.get(&lang).cloned() {
+            client.request(
+                "textDocument/colorPresentation",
+                json!({
+                    "textDocument": { "uri": uri_from_path(&path) },
+                    "color": {
+                        "red": color.red,
+                        "green": color.green,
+                        "blue": color.blue,
+                        "alpha": color.alpha,
+                    },
+                    "range": range,
+                }),
+                tag,
+            );
+            return;
+        }
+        let context = json!({
+            "color": {
+                "red": color.red,
+                "green": color.green,
+                "blue": color.blue,
+                "alpha": color.alpha,
+            },
+            "range": range,
+        });
+        if !self.send_ext_language_request(
+            "colorPresentation",
+            &path,
+            lang.lsp_id().unwrap_or("plaintext"),
+            range.start.line,
+            range.start.character,
+            Some((range.end.line, range.end.character)),
+            context,
+            tag,
+        ) {
+            self.status_message = Some("No color provider available".into());
         }
     }
 
@@ -1015,6 +1133,44 @@ impl Workbench {
             },
         ) {
             self.status_message = Some(format!("No language server for {}", lang.name()));
+        }
+    }
+
+    pub(super) fn lsp_request_workspace_symbols(&mut self, cx: &mut Context<Self>) {
+        self.ensure_lsp_services(cx);
+        let lang = self
+            .active_doc()
+            .map(|o| o.doc.language)
+            .unwrap_or(Language::Plain);
+        let query = String::new();
+        let tag = LspRequestTag::WorkspaceSymbol {
+            query: query.clone(),
+        };
+        let mut sent = false;
+        let clients: Vec<LspClient> = self.lsp_clients.values().cloned().collect();
+        for client in clients {
+            client.request(
+                "workspace/symbol",
+                json!({ "query": query }),
+                tag.clone(),
+            );
+            sent = true;
+        }
+        if self.send_ext_language_request(
+            "workspaceSymbol",
+            Path::new(""),
+            lang.lsp_id().unwrap_or("plaintext"),
+            0,
+            0,
+            None,
+            json!({ "query": query }),
+            tag,
+        ) {
+            sent = true;
+        }
+        if !sent {
+            self.status_message =
+                Some("No language server available for workspace symbols".into());
         }
     }
 
@@ -1513,6 +1669,59 @@ impl Workbench {
                 }
                 self.docs[idx].inlay_hints = parse_inlay_hints(&value);
             }
+            LspRequestTag::DocumentColor { path, version } => {
+                let Ok(value) = result else {
+                    return;
+                };
+                let key = Self::diag_key(&path);
+                let Some(idx) = self
+                    .docs
+                    .iter()
+                    .position(|o| o.doc.path.as_ref().is_some_and(|p| Self::diag_key(p) == key))
+                else {
+                    return;
+                };
+                if self.docs[idx].doc.version != version {
+                    return;
+                }
+                self.docs[idx].color_infos = parse_color_informations(&value);
+            }
+            LspRequestTag::ColorPresentation {
+                path, version, ..
+            } => {
+                let Ok(value) = result else {
+                    self.status_message = Some("Color presentation failed".into());
+                    return;
+                };
+                let key = Self::diag_key(&path);
+                let Some(idx) = self
+                    .docs
+                    .iter()
+                    .position(|o| o.doc.path.as_ref().is_some_and(|p| Self::diag_key(p) == key))
+                else {
+                    return;
+                };
+                if self.docs[idx].doc.version != version {
+                    return;
+                }
+                let presentations = parse_color_presentations(&value);
+                let Some(first) = presentations.first() else {
+                    self.status_message = Some("No color presentations".into());
+                    return;
+                };
+                let mut edits: Vec<TextEdit> = Vec::new();
+                if let Some(edit) = &first.text_edit {
+                    edits.push(edit.clone());
+                }
+                edits.extend(first.additional_text_edits.iter().cloned());
+                if edits.is_empty() {
+                    self.status_message = Some(format!("Color presentation: {}", first.label));
+                    return;
+                }
+                apply_edits_to_doc(&mut self.docs[idx].doc, &edits);
+                self.ensure_cursor_visible();
+                self.status_message = Some(format!("Color applied: {}", first.label));
+            }
             LspRequestTag::CodeLens { path, version } => {
                 let Ok(value) = result else {
                     return;
@@ -1700,6 +1909,19 @@ impl Workbench {
                 let syms = parse_symbols(&value, Some(&uri));
                 if syms.is_empty() {
                     self.status_message = Some("No symbols found".into());
+                    return;
+                }
+                self.symbols = syms;
+                self.open_palette(super::PaletteMode::Symbols);
+            }
+            LspRequestTag::WorkspaceSymbol { query: _ } => {
+                let Ok(value) = result else {
+                    self.status_message = Some("Workspace symbols request failed".into());
+                    return;
+                };
+                let syms = parse_symbols(&value, None);
+                if syms.is_empty() {
+                    self.status_message = Some("No workspace symbols found".into());
                     return;
                 }
                 self.symbols = syms;

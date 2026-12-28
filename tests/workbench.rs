@@ -7196,3 +7196,178 @@ exports.activate = function () {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+#[test]
+fn extension_workspace_symbol_palette_opens_location() {
+    let dir = temp_dir("ext-ws-symbol");
+    let file = dir.join("sample.txt");
+    let other = dir.join("other.rs");
+    std::fs::write(&file, "hello\nworld\n").unwrap();
+    std::fs::write(&other, "fn one() {}\nfn two() {}\n").unwrap();
+    let cfg = temp_config("ext-ws-symbol");
+    let ext_dir = cfg.join("extensions").join("ws-sym-ext");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("package.json"),
+        r#"{
+            "name": "ws-sym-ext",
+            "version": "0.1.0",
+            "main": "./index.js",
+            "activationEvents": ["onLanguage:plaintext"]
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("index.js"),
+        r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  vscode.languages.registerWorkspaceSymbolProvider({
+    provideWorkspaceSymbols(query) {
+      const other = vscode.Uri.joinPath(vscode.workspace.workspaceFolders[0].uri, 'other.rs');
+      return [new vscode.SymbolInformation(
+        'Sym' + query,
+        vscode.SymbolKind.Function,
+        'mod',
+        new vscode.Location(other, new vscode.Range(1, 2, 1, 6))
+      )];
+    }
+  });
+};
+"#,
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        assert!(
+            pump_until(cx, w, &h, timeout, |wb| wb.exthost_ready),
+            "extension host did not become ready; status: {:?}",
+            wb(&h, cx).status_message
+        );
+        for _ in 0..3 {
+            cx.draw(w);
+            cx.run_pending();
+        }
+
+        trigger_palette_command(cx, w, "go to symbol in workspace");
+        assert!(
+            pump_until(cx, w, &h, timeout, |wb| {
+                matches!(&wb.overlay, Overlay::Palette(s) if s.mode == PaletteMode::Symbols && !s.items.is_empty())
+            }),
+            "workspace symbol palette did not open; status: {:?}",
+            wb(&h, cx).status_message
+        );
+        {
+            let wb = wb(&h, cx);
+            let Overlay::Palette(s) = &wb.overlay else {
+                panic!("expected palette");
+            };
+            assert!(
+                s.items[0].label.contains("Sym"),
+                "label: {}",
+                s.items[0].label
+            );
+        }
+        assert!(cx.element_bounds(w, "palette-item-0").is_some());
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        assert!(
+            pump_until(cx, w, &h, timeout, |wb| {
+                wb.active_doc().is_some_and(|o| {
+                    o.doc.path.as_deref() == Some(other.as_path())
+                        && o.doc.cursor() == Position::new(1, 2)
+                })
+            }),
+            "workspace symbol did not open target location; status: {:?}, active: {:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx)
+                .active_doc()
+                .and_then(|o| o.doc.path.clone())
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn extension_document_colors_render_swatch_and_apply_presentation() {
+    let dir = temp_dir("ext-color");
+    let file = dir.join("sample.txt");
+    std::fs::write(&file, "blue\nsecond\n").unwrap();
+    let cfg = temp_config("ext-color");
+    let ext_dir = cfg.join("extensions").join("color-ext");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("package.json"),
+        r#"{
+            "name": "color-ext",
+            "version": "0.1.0",
+            "main": "./index.js",
+            "activationEvents": ["onLanguage:plaintext"]
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("index.js"),
+        r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  vscode.languages.registerColorProvider('plaintext', {
+    provideDocumentColors() {
+      return [
+        new vscode.ColorInformation(
+          new vscode.Range(0, 0, 0, 4),
+          new vscode.Color(1, 0.5, 0, 1)
+        )
+      ];
+    },
+    provideColorPresentations(color, context) {
+      const p = new vscode.ColorPresentation('rgb');
+      p.textEdit = vscode.TextEdit.replace(context.range, 'red');
+      return [p];
+    }
+  });
+};
+"#,
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        assert!(
+            pump_until(cx, w, &h, timeout, |wb| wb.exthost_ready),
+            "extension host did not become ready; status: {:?}",
+            wb(&h, cx).status_message
+        );
+        for _ in 0..3 {
+            cx.draw(w);
+            cx.run_pending();
+        }
+        assert!(
+            pump_until(cx, w, &h, timeout, |wb| {
+                wb.docs[0].color_infos.len() == 1
+            }),
+            "document colors did not arrive; status: {:?}",
+            wb(&h, cx).status_message
+        );
+        cx.draw(w);
+        let b = cx
+            .element_bounds(w, "color-swatch-0")
+            .expect("color swatch rendered");
+        cx.simulate_click(w, b.origin.x + b.size.width / 2.0, b.origin.y + b.size.height / 2.0);
+        cx.draw(w);
+        assert!(
+            pump_until(cx, w, &h, timeout, |wb| {
+                wb.docs[0].doc.line(0) == "red"
+            }),
+            "color presentation did not apply; status: {:?}, text: {:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).docs[0].doc.text()
+        );
+        assert_eq!(wb(&h, cx).docs[0].doc.text(), "red\nsecond\n");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}

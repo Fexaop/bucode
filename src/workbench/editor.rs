@@ -1899,6 +1899,7 @@ impl Workbench {
         // borrowed mutably for syntax highlighting while row data is read.
         let wrap = self.docs[idx].wrap.take();
         let inlay_hints = std::mem::take(&mut self.docs[idx].inlay_hints);
+        let color_infos = std::mem::take(&mut self.docs[idx].color_infos);
         let doc_highlights = std::mem::take(&mut self.docs[idx].doc_highlights);
         let doc_links = std::mem::take(&mut self.docs[idx].doc_links);
         let code_lenses = std::mem::take(&mut self.docs[idx].code_lenses);
@@ -2528,6 +2529,52 @@ impl Workbench {
         }
         layers.extend(line_els);
 
+        // Provider-reported color decorators: clickable swatches at the start
+        // of each color range on visible rows.
+        let swatch_size = (LINE_H - 5.0).min(12.0);
+        for (ci, info) in color_infos.iter().enumerate() {
+            let line = info.range.start.line as usize;
+            let Some(rv) = rows.iter().find(|rv| {
+                if rv.line != line {
+                    return false;
+                }
+                let col =
+                    char_col_from_utf16(&rv.text, info.range.start.character).min(rv.line_len);
+                (col >= rv.start_col && col < rv.end_col)
+                    || (col == rv.end_col && rv.end_col == rv.line_len)
+            }) else {
+                continue;
+            };
+            let col = char_col_from_utf16(&rv.text, info.range.start.character).min(rv.line_len);
+            let dcol = segment_disp(rv, col);
+            let x = gutter_w + TEXT_PAD + dcol as f32 * char_w - scroll_x;
+            let y = rv.row as f32 * LINE_H - scroll_y;
+            let c = info.color;
+            layers.push(
+                div()
+                    .id(format!("color-swatch-{ci}"))
+                    .class("color-swatch")
+                    .left(px(x))
+                    .top(px(y + (LINE_H - swatch_size) / 2.0))
+                    .w(px(swatch_size))
+                    .h(px(swatch_size))
+                    .bg(Rgba {
+                        r: c.red.clamp(0.0, 1.0),
+                        g: c.green.clamp(0.0, 1.0),
+                        b: c.blue.clamp(0.0, 1.0),
+                        a: c.alpha.clamp(0.0, 1.0),
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.lsp_request_color_presentation(idx, ci);
+                            cx.notify();
+                        }),
+                    ),
+            );
+        }
+
         // code lenses: clickable labels right-aligned on visible rows, clear
         // of the minimap and the line text.
         if !code_lenses.is_empty() {
@@ -2822,6 +2869,7 @@ impl Workbench {
         // Put the wrap layout back after the frame's layer building.
         self.docs[idx].wrap = wrap;
         self.docs[idx].inlay_hints = inlay_hints;
+        self.docs[idx].color_infos = color_infos;
         self.docs[idx].doc_highlights = doc_highlights;
         self.docs[idx].doc_links = doc_links;
         self.docs[idx].code_lenses = code_lenses;

@@ -302,6 +302,12 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Ctrl+Shift+O"),
     },
     Command {
+        id: "go.workspace_symbol",
+        title: "Go to Symbol in Workspace...",
+        group: CommandGroup::Go,
+        keybinding: Some("Ctrl+T"),
+    },
+    Command {
         id: "go.to_line",
         title: "Go to Line/Column...",
         group: CommandGroup::Go,
