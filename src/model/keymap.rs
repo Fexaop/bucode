@@ -11,7 +11,7 @@ use std::path::Path;
 
 use serde::Deserialize;
 
-use super::commands::COMMANDS;
+use super::commands::{CommandGroup, COMMANDS};
 use super::settings::parse_jsonc;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -24,28 +24,93 @@ pub struct Chord {
     pub alt: bool,
 }
 
+fn is_valid_key_token(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    match lower.as_str() {
+        "escape" | "esc" | "enter" | "return" | "kp_enter" | "backspace"
+        | "back_space" | "delete" | "del" | "tab" | "backtab" | "iso_left_tab"
+        | "space" | "spacebar" | "up" | "arrowup" | "down" | "arrowdown" | "left"
+        | "arrowleft" | "right" | "arrowright" | "home" | "end" | "pageup"
+        | "prior" | "pagedown" | "next" | "insert" | "ins" | "grave" | "backquote"
+        | "minus" | "equal" | "plus" | "bracketleft" | "bracketright"
+        | "backslash" | "semicolon" | "quote" | "comma" | "period" | "slash"
+        | "printscreen" => true,
+        _ => {
+            if let Some(num) = lower.strip_prefix('f') {
+                if let Ok(n) = num.parse::<u8>() {
+                    return (1..=35).contains(&n);
+                }
+            }
+            let mut chars = raw.chars();
+            matches!((chars.next(), chars.next()), (Some(_), None))
+        }
+    }
+}
+
 impl Chord {
     pub fn parse(text: &str) -> Option<Chord> {
-        let mut key = String::new();
-        let (mut ctrl, mut shift, mut alt) = (false, false, false);
-        for part in text.split('+') {
-            let part = part.trim();
-            if part.is_empty() {
-                // "+" key itself: treat an empty leading/trailing split as the plus key.
-                key = "+".to_string();
-                continue;
-            }
-            match part.to_ascii_lowercase().as_str() {
-                "ctrl" | "control" => ctrl = true,
-                "shift" => shift = true,
-                "alt" | "option" => alt = true,
-                "cmd" | "meta" | "super" | "win" => alt = true, // no Super distinction yet
-                other => key = normalize_key(other),
-            }
-        }
-        if key.is_empty() {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
             return None;
         }
+        // A literal "+" key is written as "+" alone or with a trailing "++"
+        // (for example "ctrl++"). It is not an empty modifier token.
+        let (body, plus_key) = if trimmed == "+" {
+            ("", true)
+        } else if let Some(prefix) = trimmed.strip_suffix("++") {
+            (prefix, true)
+        } else {
+            (trimmed, false)
+        };
+        let (mut ctrl, mut shift, mut alt) = (false, false, false);
+        let mut key: Option<String> = None;
+        if !body.is_empty() {
+            for part in body.split('+') {
+                let part = part.trim();
+                if part.is_empty() {
+                    return None;
+                }
+                match part.to_ascii_lowercase().as_str() {
+                    "ctrl" | "control" => {
+                        if key.is_some() {
+                            return None;
+                        }
+                        ctrl = true;
+                    }
+                    "shift" => {
+                        if key.is_some() {
+                            return None;
+                        }
+                        shift = true;
+                    }
+                    "alt" | "option" => {
+                        if key.is_some() {
+                            return None;
+                        }
+                        alt = true;
+                    }
+                    "cmd" | "meta" | "super" | "win" => {
+                        if key.is_some() {
+                            return None;
+                        }
+                        alt = true; // no Super distinction yet
+                    }
+                    _ => {
+                        if key.is_some() || !is_valid_key_token(part) {
+                            return None;
+                        }
+                        key = Some(normalize_key(part));
+                    }
+                }
+            }
+        }
+        if plus_key {
+            if key.is_some() {
+                return None;
+            }
+            key = Some("+".to_string());
+        }
+        let key = key?;
         Some(Chord {
             key,
             ctrl,
@@ -564,25 +629,17 @@ fn default_bindings() -> Vec<Keybinding> {
         if !seen.insert(keys.clone()) {
             continue;
         }
-        // Editor-editing commands only fire when the editor has focus; file and
-        // view commands are global.
-        let when = if cmd.id.starts_with("edit.undo")
-            || cmd.id.starts_with("edit.redo")
-            || cmd.id.starts_with("editor.")
-            || cmd.id == "edit.cut"
-            || cmd.id == "edit.copy"
-            || cmd.id == "edit.paste"
-            || cmd.id == "edit.toggle_comment"
-            || cmd.id == "selection.select_all"
-            || cmd.id == "go.line_start"
-            || cmd.id == "go.line_end"
-            || cmd.id == "go.definition"
-            || cmd.id == "go.symbol"
-            || cmd.id == "go.workspace_symbol"
+        // Editor-editing, selection and navigation commands only fire when the
+        // editor has focus; file and view commands are global.
+        let when = if cmd.id == "edit.find" {
+            Some("!findInputFocus".to_string())
+        } else if cmd.id.starts_with("editor.")
+            || matches!(
+                cmd.group,
+                CommandGroup::Edit | CommandGroup::Selection | CommandGroup::Go
+            )
         {
             Some("editorTextFocus".to_string())
-        } else if cmd.id == "edit.find" {
-            Some("!findInputFocus".to_string())
         } else {
             None
         };
@@ -615,7 +672,10 @@ fn default_bindings() -> Vec<Keybinding> {
 }
 
 pub fn parse_sequence(text: &str) -> Option<Vec<Chord>> {
-    let chords: Vec<Chord> = text.split_whitespace().filter_map(Chord::parse).collect();
+    let mut chords = Vec::new();
+    for token in text.split_whitespace() {
+        chords.push(Chord::parse(token)?);
+    }
     if chords.is_empty() {
         None
     } else {
@@ -829,6 +889,60 @@ mod tests {
         assert_eq!(Chord::parse("ctrl+`").unwrap().key, "`");
         assert_eq!(Chord::parse("f12").unwrap().key, "f12");
         assert_eq!(Chord::parse("ctrl+/").unwrap().key, "/");
+        let plus = Chord::parse("ctrl++").unwrap();
+        assert_eq!(plus.key, "+");
+        assert!(plus.ctrl);
+        assert_eq!(Chord::parse("+").unwrap().key, "+");
+    }
+
+    #[test]
+    fn rejects_invalid_chords_and_sequence_tokens() {
+        assert!(Chord::parse("").is_none());
+        assert!(Chord::parse("ctrl").is_none());
+        assert!(Chord::parse("ctrl+").is_none());
+        assert!(Chord::parse("p+ctrl").is_none());
+        assert!(Chord::parse("ctrl+p+q").is_none());
+        assert!(Chord::parse("ctrl+bogus+p").is_none());
+        assert!(Chord::parse("ctrl shift p").is_none());
+        assert!(parse_sequence("").is_none());
+        assert!(parse_sequence("   ").is_none());
+        assert!(parse_sequence("ctrl shift p").is_none());
+        assert!(parse_sequence("ctrl+k bogus").is_none());
+    }
+
+    #[test]
+    fn editor_only_commands_are_scoped_out_of_terminal() {
+        let km = Keymap::with_defaults();
+        let terminal = KeyContext {
+            terminal_focus: true,
+            ..Default::default()
+        };
+        for key in [
+            "ctrl+h",
+            "ctrl+shift+k",
+            "ctrl+g",
+            "ctrl+z",
+            "ctrl+a",
+            "f12",
+            "ctrl+shift+o",
+            "home",
+            "end",
+        ] {
+            let chord = Chord::parse(key).unwrap();
+            assert_eq!(
+                km.lookup(std::slice::from_ref(&chord), &terminal),
+                Lookup::None,
+                "{key} must not fire while terminal is focused"
+            );
+        }
+        let editor = ctx_editor();
+        let h = Chord::parse("ctrl+h").unwrap();
+        assert_eq!(
+            km.lookup(&[h], &editor),
+            Lookup::Exact("edit.replace".into())
+        );
+        let g = Chord::parse("ctrl+g").unwrap();
+        assert_eq!(km.lookup(&[g], &editor), Lookup::Exact("go.to_line".into()));
     }
 
     #[test]
