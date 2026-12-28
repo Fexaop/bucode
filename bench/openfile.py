@@ -47,7 +47,7 @@ def run_once(app, data_dir, scenario, env, args, scratch, round_index):
     cpu_log = os.path.join(data_dir, f'cpu-open-{scenario}-{round_index}.log')
     app_log_path = os.path.join(scratch, 'logs', f'{app.name}-open-{scenario}-{round_index}.log')
     os.makedirs(os.path.dirname(app_log_path), exist_ok=True)
-    for path in (cpu_log,):
+    for path in (cpu_log, marker):
         if os.path.exists(path):
             os.remove(path)
     with open(sample, 'w') as file:
@@ -78,12 +78,7 @@ def run_once(app, data_dir, scenario, env, args, scratch, round_index):
         metrics['ready_s'] = round(ready_at - start, 3)
         metrics['cpu_s'] = round(cpu_at_ready, 3)
         if app.name != 'zed':
-            deadline = time.time() + args.ready_timeout
-            while not interactive.read_text(marker).strip():
-                if time.time() >= deadline:
-                    raise TimeoutError('test extension did not answer in time')
-                time.sleep(0.05)
-            metrics['extension_s'] = round(float(interactive.read_text(marker).strip()) - start, 3)
+            metrics['extension_s'] = harness.wait_extension_answer(marker, start, args.ready_timeout)
 
         sampler_proc.send_signal(signal.SIGTERM)
         out, err = sampler_proc.communicate(timeout=20)

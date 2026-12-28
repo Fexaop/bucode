@@ -75,11 +75,7 @@ def run_once(app, data_dir, env, args, scratch, round_index):
         shown, win_id = found
         harness.wait_ready(cpu_log, shown, start, 180.0)
         if app.name != 'zed':
-            deadline = time.time() + 180.0
-            while not interactive.read_text(marker).strip():
-                if time.time() >= deadline:
-                    raise TimeoutError('test extension did not answer within 180 s')
-                time.sleep(0.05)
+            harness.wait_extension_answer(marker, start, 180.0)
 
         sampler_proc.send_signal(signal.SIGTERM)
         out, err = sampler_proc.communicate(timeout=20)

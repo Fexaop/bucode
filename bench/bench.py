@@ -162,6 +162,21 @@ def wait_ready(cpu_log, shown, start, timeout):
     raise TimeoutError(f'cpu did not settle within {timeout}s')
 
 
+def wait_extension_answer(marker, start, timeout):
+    """Wait for the fixture's timestamp file and return launch-to-answer seconds."""
+    deadline = time.time() + timeout
+    while True:
+        text = read_text(marker).strip()
+        if text:
+            try:
+                return round(float(text) - start, 3)
+            except ValueError:
+                pass
+        if time.time() >= deadline:
+            raise TimeoutError(f'test extension did not answer within {timeout:g} s')
+        time.sleep(0.05)
+
+
 def parse_sampler_output(text):
     lines = [line for line in text.splitlines() if line.strip()]
     if not lines:
@@ -525,18 +540,7 @@ def run_once(app, data_dir, folder, env, long_run, args, scratch, round_index):
         metrics['ready_s'] = round(ready_at - start, 3)
         metrics['cpu_s'] = round(cpu_at_ready, 3)
         if app.name != 'zed':
-            extension_deadline = time.time() + 180.0
-            while True:
-                text = read_text(marker).strip()
-                if text:
-                    try:
-                        metrics['extension_s'] = round(float(text) - start, 3)
-                        break
-                    except ValueError:
-                        pass
-                if time.time() >= extension_deadline:
-                    raise TimeoutError('test extension did not answer within 180 s')
-                time.sleep(0.05)
+            metrics['extension_s'] = wait_extension_answer(marker, start, 180.0)
         if long_run:
             target = start + args.idle_from
             while time.time() < target:
