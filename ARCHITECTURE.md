@@ -370,8 +370,7 @@ render through the same row mapping as the primary.
   panes; extension-provider tasks have no `dependsOn`/compound composition;
   there are no platform-specific task overrides or local `tasks.json` problem
   matcher registration; there is no built-in problem matcher catalog (only
-  extension-contributed definitions), no `loop` repeated-match or
-  `relatedInformation`/`endLine`/`endColumn` captures, and
+  extension-contributed definitions), no `relatedInformation` captures, and
   `onDidStartTaskProcess` is not emitted. Custom task definitions are passed to
   the callback without `${...}` variable substitution.
 
@@ -872,8 +871,8 @@ render through the same row mapping as the primary.
   contributed problem matchers) are implemented, along with Open VSX
   marketplace/VSIX installs with the limits described in README.md. Task
   executions run in concurrent terminals (with a tab strip for switching the
-  visible terminal), background tasks are flagged, and problem matcher `loop`
-  / end-range captures / built-in matcher catalog are not implemented.
+  visible terminal), background tasks are flagged, and built-in problem matcher
+  catalogs are not implemented.
   Semantic token modifiers are not styled and result-id delta reuse is not
   implemented; signature help auto-triggers only on `(`/`,` and ignores
   provider trigger-character metadata; inlay hints do not execute text edits
