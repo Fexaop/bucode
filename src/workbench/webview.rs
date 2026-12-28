@@ -6,6 +6,10 @@
 //! `webview.postMessage` replies are recorded on the panel and shown in a
 //! small status strip; extension HTML updates re-render the surface.
 
+use std::cell::RefCell;
+use std::io::{self, Write};
+use std::rc::Rc;
+
 use blenderui::prelude::*;
 use serde_json::{Value, json};
 
@@ -440,6 +444,53 @@ fn parse_html(html: &str) -> HtmlElement {
     root
 }
 
+const MAX_WEBVIEW_PARSE_CACHE_ENTRIES: usize = 4;
+const MAX_WEBVIEW_CACHED_HTML_BYTES: usize = 512 * 1024;
+
+struct WebviewParseCacheEntry {
+    html: String,
+    root: Rc<HtmlElement>,
+}
+
+thread_local! {
+    static WEBVIEW_PARSE_CACHE: RefCell<Vec<WebviewParseCacheEntry>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// Parse webview HTML once per content string. The cache is exact-content
+/// keyed and bounded, so a redraw with unchanged markup skips the `tl` parse
+/// and DOM allocation while edits always produce a fresh tree.
+fn parse_html_cached(html: &str) -> Rc<HtmlElement> {
+    let cached = WEBVIEW_PARSE_CACHE.with(|cache| {
+        cache
+            .borrow()
+            .iter()
+            .find(|entry| entry.html.len() == html.len() && entry.html == html)
+            .map(|entry| Rc::clone(&entry.root))
+    });
+    if let Some(root) = cached {
+        return root;
+    }
+    let root = Rc::new(parse_html(html));
+    if html.len() <= MAX_WEBVIEW_CACHED_HTML_BYTES {
+        WEBVIEW_PARSE_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            while !cache.is_empty()
+                && (cache.len() >= MAX_WEBVIEW_PARSE_CACHE_ENTRIES
+                    || cache.iter().map(|entry| entry.html.len()).sum::<usize>() + html.len()
+                        > MAX_WEBVIEW_CACHED_HTML_BYTES)
+            {
+                cache.remove(0);
+            }
+            cache.push(WebviewParseCacheEntry {
+                html: html.to_owned(),
+                root: Rc::clone(&root),
+            });
+        });
+    }
+    root
+}
+
 fn collapse_ws(text: &str) -> String {
     if text.trim().is_empty() {
         return String::new();
@@ -475,6 +526,123 @@ fn node_text(node: &HtmlNode) -> String {
                 }
             }
         }
+    }
+    out
+}
+
+fn webview_class_for_tag(tag: &str) -> &'static str {
+    match tag {
+        "h1" => "webview-heading webview-h1",
+        "h2" => "webview-heading webview-h2",
+        "h3" => "webview-heading webview-h3",
+        "h4" => "webview-heading webview-h4",
+        "h5" => "webview-heading webview-h5",
+        "h6" => "webview-heading webview-h6",
+        "p" => "webview-paragraph",
+        "div" | "section" | "article" | "header" | "footer" | "main" | "nav" | "body" | "html" => {
+            "webview-block"
+        }
+        "ul" | "ol" => "webview-list",
+        "li" => "webview-list-item",
+        "pre" => "webview-pre",
+        "code" => "webview-code",
+        "strong" | "b" => "webview-strong",
+        "em" | "i" => "webview-em",
+        "a" => "webview-link",
+        "label" => "webview-label",
+        "span" => "webview-span",
+        _ => "webview-block",
+    }
+}
+
+const WEBVIEW_STATUS_PREFIX: &str = "Message from extension: ";
+const MAX_WEBVIEW_STATUS_PREVIEW_CHARS: usize = 160;
+
+struct BoundedJsonWriter {
+    buf: Vec<u8>,
+    limit: usize,
+    stopped: bool,
+}
+
+impl BoundedJsonWriter {
+    fn new(limit: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(limit.min(1024)),
+            limit,
+            stopped: false,
+        }
+    }
+}
+
+impl Write for BoundedJsonWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if self.stopped {
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "preview limit"));
+        }
+        let remaining = self.limit.saturating_sub(self.buf.len());
+        if data.len() > remaining {
+            self.buf.extend_from_slice(&data[..remaining]);
+            self.stopped = true;
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "preview limit"));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn push_bounded_preview(out: &mut String, text: &str, max_chars: usize) -> bool {
+    let mut count = 0usize;
+    for ch in text.chars() {
+        if count == max_chars {
+            out.push('…');
+            return true;
+        }
+        out.push(ch);
+        count += 1;
+    }
+    false
+}
+
+fn serialize_bounded_preview(out: &mut String, value: &Value, max_chars: usize) {
+    if max_chars == 0 {
+        out.push('…');
+        return;
+    }
+    let mut writer = BoundedJsonWriter::new(max_chars.saturating_mul(4));
+    let _ = serde_json::to_writer(&mut writer, value);
+    let text = String::from_utf8_lossy(&writer.buf);
+    push_bounded_preview(out, text.trim_end_matches('\u{fffd}'), max_chars);
+}
+
+fn webview_status_text(msg: &Value) -> String {
+    let mut out =
+        String::with_capacity(WEBVIEW_STATUS_PREFIX.len() + MAX_WEBVIEW_STATUS_PREVIEW_CHARS + 4);
+    out.push_str(WEBVIEW_STATUS_PREFIX);
+    match msg {
+        Value::String(s) => {
+            push_bounded_preview(&mut out, s, MAX_WEBVIEW_STATUS_PREVIEW_CHARS);
+        }
+        Value::Object(map) => {
+            let mut remaining = MAX_WEBVIEW_STATUS_PREVIEW_CHARS;
+            if let Some(kind) = map.get("type").and_then(Value::as_str) {
+                if push_bounded_preview(&mut out, kind, remaining) {
+                    return out;
+                }
+                remaining = remaining.saturating_sub(kind.chars().count());
+                if remaining <= 2 {
+                    out.push('…');
+                    return out;
+                }
+                out.push_str(": ");
+                remaining -= 2;
+            }
+            serialize_bounded_preview(&mut out, msg, remaining);
+        }
+        other => serialize_bounded_preview(&mut out, other, MAX_WEBVIEW_STATUS_PREVIEW_CHARS),
     }
     out
 }
@@ -524,7 +692,6 @@ impl WebviewTarget {
 
 impl Workbench {
     fn render_webview_children(
-        &mut self,
         target: &WebviewTarget,
         children: &[HtmlNode],
         cx: &mut Context<Self>,
@@ -532,7 +699,7 @@ impl Workbench {
     ) -> Vec<AnyElement> {
         children
             .iter()
-            .map(|node| self.render_webview_node(target, node, cx, button_counter))
+            .map(|node| Self::render_webview_node(target, node, cx, button_counter))
             .collect()
     }
 
@@ -549,7 +716,6 @@ impl Workbench {
     }
 
     fn render_webview_node(
-        &mut self,
         target: &WebviewTarget,
         node: &HtmlNode,
         cx: &mut Context<Self>,
@@ -614,7 +780,7 @@ impl Workbench {
                         "text": text,
                     });
                     let children =
-                        self.render_webview_children(target, &el.children, cx, button_counter);
+                        Self::render_webview_children(target, &el.children, cx, button_counter);
                     let target_for_click = target.clone();
                     let button_id = target.button_id(index);
                     let mut button = div()
@@ -634,25 +800,8 @@ impl Workbench {
                 }
 
                 let children =
-                    self.render_webview_children(target, &el.children, cx, button_counter);
-                let class = match tag {
-                    "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
-                        format!("webview-heading webview-{tag}")
-                    }
-                    "p" => "webview-paragraph".to_string(),
-                    "div" | "section" | "article" | "header" | "footer" | "main" | "nav"
-                    | "body" | "html" => "webview-block".to_string(),
-                    "ul" | "ol" => "webview-list".to_string(),
-                    "li" => "webview-list-item".to_string(),
-                    "pre" => "webview-pre".to_string(),
-                    "code" => "webview-code".to_string(),
-                    "strong" | "b" => "webview-strong".to_string(),
-                    "em" | "i" => "webview-em".to_string(),
-                    "a" => "webview-link".to_string(),
-                    "label" => "webview-label".to_string(),
-                    "span" => "webview-span".to_string(),
-                    _ => "webview-block".to_string(),
-                };
+                    Self::render_webview_children(target, &el.children, cx, button_counter);
+                let class = webview_class_for_tag(tag);
                 if tag == "li" {
                     let mut item =
                         div().class(class).child(span().class("webview-bullet").child("•"));
@@ -700,7 +849,6 @@ impl Workbench {
     }
 
     fn render_webview_surface(
-        &mut self,
         target: &WebviewTarget,
         html: &str,
         received: Option<&Value>,
@@ -720,9 +868,10 @@ impl Workbench {
                     .child(empty_text.to_string()),
             );
         } else {
-            let root = parse_html(html);
+            let root = parse_html_cached(html);
             let mut counter = 0usize;
-            let children = self.render_webview_children(target, &root.children, cx, &mut counter);
+            let children =
+                Self::render_webview_children(target, &root.children, cx, &mut counter);
             let mut body = div().class("webview-body");
             for child in children {
                 body = body.child(child);
@@ -731,20 +880,11 @@ impl Workbench {
         }
         surface = surface.child(content);
         if let Some(msg) = received {
-            let preview = match msg {
-                Value::String(s) => s.clone(),
-                Value::Object(map) => map
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .map(|kind| format!("{kind}: {msg}"))
-                    .unwrap_or_else(|| msg.to_string()),
-                other => other.to_string(),
-            };
             surface = surface.child(
                 div()
                     .id(target.status_id())
                     .class("webview-status")
-                    .child(format!("Message from extension: {preview}")),
+                    .child(webview_status_text(msg)),
             );
         }
         surface
@@ -755,11 +895,11 @@ impl Workbench {
         panel_id: &str,
         cx: &mut Context<Self>,
     ) -> Div {
-        let Some(panel) = self.ext_webviews.get(panel_id).cloned() else {
+        let Some(panel) = self.ext_webviews.get(panel_id) else {
             return div().class("webview-panel");
         };
         let target = WebviewTarget::Panel(panel_id.to_string());
-        self.render_webview_surface(
+        Self::render_webview_surface(
             &target,
             &panel.html,
             panel.received_messages.last(),
@@ -773,11 +913,11 @@ impl Workbench {
         view_id: &str,
         cx: &mut Context<Self>,
     ) -> Div {
-        let Some(view) = self.ext_webview_views.get(view_id).cloned() else {
+        let Some(view) = self.ext_webview_views.get(view_id) else {
             return div().class("webview-view");
         };
         let target = WebviewTarget::View(view_id.to_string());
-        self.render_webview_surface(
+        Self::render_webview_surface(
             &target,
             &view.html,
             view.received_messages.last(),
@@ -923,5 +1063,52 @@ mod tests {
         let root = parse_html(&html);
         assert!(max_depth(&root) <= MAX_WEBVIEW_DEPTH + 1);
         assert!(node_text(&HtmlNode::Element(root)).contains("leaf"));
+    }
+
+    #[test]
+    fn parse_cache_reuses_identical_html_and_reparses_changes() {
+        let html = "<div>cache probe unique A</div>";
+        let first = parse_html_cached(html);
+        let second = parse_html_cached(html);
+        assert!(Rc::ptr_eq(&first, &second));
+        let changed = parse_html_cached("<div>cache probe unique B</div>");
+        assert!(!Rc::ptr_eq(&first, &changed));
+        let too_large = format!(
+            "{}cache probe oversized",
+            "x".repeat(MAX_WEBVIEW_CACHED_HTML_BYTES)
+        );
+        let oversized_first = parse_html_cached(&too_large);
+        let oversized_second = parse_html_cached(&too_large);
+        assert!(!Rc::ptr_eq(&oversized_first, &oversized_second));
+    }
+
+    #[test]
+    fn status_preview_is_bounded_and_preserves_object_type_prefix() {
+        let huge_text = "🔥".repeat(10_000);
+        let status = webview_status_text(&Value::String(huge_text));
+        assert!(status.starts_with(WEBVIEW_STATUS_PREFIX));
+        assert!(status.chars().count() <= WEBVIEW_STATUS_PREFIX.len() + MAX_WEBVIEW_STATUS_PREVIEW_CHARS + 1);
+        assert!(status.ends_with('…'));
+
+        let huge_object = json!({
+            "type": "pong",
+            "data": "x".repeat(100_000),
+        });
+        let status = webview_status_text(&huge_object);
+        assert!(status.starts_with("Message from extension: pong: {"));
+        assert!(status.chars().count() <= WEBVIEW_STATUS_PREFIX.len() + MAX_WEBVIEW_STATUS_PREVIEW_CHARS + 1);
+
+        let small = json!({ "type": "ready", "value": 3 });
+        let status = webview_status_text(&small);
+        assert!(status.contains("ready: "));
+        assert!(status.contains("\"value\":3"));
+    }
+
+    #[test]
+    fn tag_classes_use_static_variants() {
+        assert_eq!(webview_class_for_tag("h1"), "webview-heading webview-h1");
+        assert_eq!(webview_class_for_tag("h6"), "webview-heading webview-h6");
+        assert_eq!(webview_class_for_tag("p"), "webview-paragraph");
+        assert_eq!(webview_class_for_tag("unknown"), "webview-block");
     }
 }

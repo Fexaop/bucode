@@ -23,21 +23,21 @@ static TITLEBAR_LOGO: LazyLock<Option<Arc<Image>>> = LazyLock::new(|| {
     Image::decode(&bytes, TITLEBAR_LOGO_MAX_PX, TITLEBAR_LOGO_MAX_PX).map(Arc::new)
 });
 
-const MENUS: &[(CommandGroup, &str, f32)] = &[
-    (CommandGroup::File, "File", 38.0),
-    (CommandGroup::Edit, "Edit", 78.0),
-    (CommandGroup::Selection, "Selection", 116.0),
-    (CommandGroup::View, "View", 188.0),
-    (CommandGroup::Go, "Go", 229.0),
-    (CommandGroup::Run, "Run", 263.0),
-    (CommandGroup::Terminal, "Terminal", 302.0),
-    (CommandGroup::Help, "Help", 368.0),
+const MENUS: &[(CommandGroup, &str, &str, f32)] = &[
+    (CommandGroup::File, "File", "menu-File", 38.0),
+    (CommandGroup::Edit, "Edit", "menu-Edit", 78.0),
+    (CommandGroup::Selection, "Selection", "menu-Selection", 116.0),
+    (CommandGroup::View, "View", "menu-View", 188.0),
+    (CommandGroup::Go, "Go", "menu-Go", 229.0),
+    (CommandGroup::Run, "Run", "menu-Run", 263.0),
+    (CommandGroup::Terminal, "Terminal", "menu-Terminal", 302.0),
+    (CommandGroup::Help, "Help", "menu-Help", 368.0),
 ];
 
 impl Workbench {
     pub(crate) fn render_titlebar(&mut self, cx: &mut Context<Self>) -> Div {
         let mut menubar = div().class("menubar");
-        for (group, label, _) in MENUS {
+        for (group, label, id, _) in MENUS {
             let group = *group;
             let open = self.menu == Some(group);
             let classes = if open {
@@ -45,10 +45,9 @@ impl Workbench {
             } else {
                 "menu-title"
             };
-            let id = format!("menu-{label}");
             menubar = menubar.child(
                 div()
-                    .id(id)
+                    .id(*id)
                     .class(classes)
                     .on_mouse_down(
                         MouseButton::Left,
@@ -162,26 +161,10 @@ impl Workbench {
     /// The dropdown for the open menu, with a click-catching scrim beneath it.
     pub(crate) fn render_menu_layer(&mut self, cx: &mut Context<Self>) -> Option<Div> {
         let group = self.menu?;
-        let mut rows: Vec<Div> = Vec::new();
-        for cmd in COMMANDS.iter().filter(|c| c.group == group) {
-            let id = cmd.id;
-            let mut row = div()
-                .id(format!("menu-item-{}", cmd.id))
-                .class("menu-row")
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.execute_command(id, window, cx);
-                }))
-                .child(span().child(cmd.title.to_string()));
-            if let Some(k) = cmd.keybinding {
-                row = row.child(span().class("mkey").child(k.to_string()));
-            }
-            rows.push(row);
-        }
-
         let x = MENUS
             .iter()
-            .find(|(g, _, _)| *g == group)
-            .map(|(_, _, x)| *x)
+            .find(|(g, _, _, _)| *g == group)
+            .map(|(_, _, _, x)| *x)
             .unwrap_or(38.0);
         let scrim = div().class("menu-scrim").on_mouse_down(
             MouseButton::Left,
@@ -191,7 +174,18 @@ impl Workbench {
             }),
         );
         let mut dropdown = div().class("menu-dropdown").left(px(x));
-        for row in rows {
+        for cmd in COMMANDS.iter().filter(|c| c.group == group) {
+            let id = cmd.id;
+            let mut row = div()
+                .id(format!("menu-item-{}", cmd.id))
+                .class("menu-row")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.execute_command(id, window, cx);
+                }))
+                .child(span().child(cmd.title));
+            if let Some(k) = cmd.keybinding {
+                row = row.child(span().class("mkey").child(k));
+            }
             dropdown = dropdown.child(row);
         }
         Some(div().child(scrim).child(dropdown))
@@ -210,5 +204,17 @@ mod tests {
         assert!(logo.width > 0 && logo.height > 0);
         assert_eq!(logo.width, logo.height);
         assert!(logo.width <= TITLEBAR_LOGO_MAX_PX);
+    }
+
+    #[test]
+    fn menu_ids_are_static_and_unique() {
+        let mut ids: Vec<&str> = MENUS.iter().map(|(_, _, id, _)| *id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), MENUS.len());
+        // Element IDs must keep the historical `menu-{label}` shape.
+        for (_, label, id, _) in MENUS {
+            assert_eq!(*id, format!("menu-{label}"));
+        }
     }
 }
