@@ -102,6 +102,8 @@ const state = {
   machineId: 'bucode-local',
   nextLanguageProviderId: 1,
   nextWebviewId: 1,
+  nextFileSystemWatcherId: 1,
+  fileSystemWatchers: new Map(), // watcherId -> { basePath, pattern, ignoreCreate, ignoreChange, ignoreDelete }
   nextId: 1,
   storageDir: null,
   ephemeralStorageDir: null,
@@ -158,6 +160,54 @@ function globToRegExp(pattern) {
   } catch (_err) {
     return /^.*$/;
   }
+}
+
+function normalizeWatcherPath(value) {
+  let text = String(value === undefined || value === null ? '' : value).replace(/\\/g, '/');
+  if (!text) return '';
+  while (text.length > 1 && text.endsWith('/')) text = text.slice(0, -1);
+  return text;
+}
+
+function watcherGlobSpec(globPattern) {
+  let basePath = normalizeWatcherPath(state.workspaceRoot || '');
+  let pattern = '';
+  if (typeof globPattern === 'string') {
+    pattern = globPattern;
+  } else if (globPattern && typeof globPattern === 'object') {
+    pattern = globPattern.pattern === undefined || globPattern.pattern === null ? '' : String(globPattern.pattern);
+    const base = globPattern.baseUri || globPattern.base;
+    if (base) {
+      let raw;
+      if (typeof base === 'string') raw = base;
+      else if (typeof base.fsPath === 'string') raw = base.fsPath;
+      else if (base.uri && typeof base.uri.fsPath === 'string') raw = base.uri.fsPath;
+      else if (typeof base.path === 'string') raw = base.path;
+      if (raw) basePath = normalizeWatcherPath(raw);
+    }
+  }
+  pattern = normalizeWatcherPath(pattern);
+  if (pattern.startsWith('./')) pattern = pattern.slice(2);
+  return { basePath, pattern };
+}
+
+function fileWatcherMatches(watcher, pathValue) {
+  if (!watcher || !watcher.pattern) return false;
+  const full = normalizeWatcherPath(pathValue);
+  if (!full) return false;
+  const regex = watcher.regex || globToRegExp(watcher.pattern);
+  watcher.regex = regex;
+  const base = watcher.basePath;
+  if (base && full.startsWith(`${base}/`)) {
+    const rel = full.slice(base.length + 1);
+    if (regex.test(rel)) return true;
+  }
+  // Absolute patterns (starting with `/`) and patterns without a configured
+  // base still get a chance to match the full path.
+  if (!base || watcher.pattern.startsWith('/') || full.startsWith('/')) {
+    if (regex.test(full)) return true;
+  }
+  return false;
 }
 
 function collectWorkspaceEntries(root) {
@@ -1927,6 +1977,28 @@ const bridge = {
       });
     });
   },
+  registerFileSystemWatcher(
+    globPattern,
+    ignoreCreateEvents,
+    ignoreChangeEvents,
+    ignoreDeleteEvents
+  ) {
+    const id = state.nextFileSystemWatcherId++;
+    const spec = watcherGlobSpec(globPattern);
+    state.fileSystemWatchers.set(id, {
+      id,
+      basePath: spec.basePath,
+      pattern: spec.pattern,
+      regex: null,
+      ignoreCreate: Boolean(ignoreCreateEvents),
+      ignoreChange: Boolean(ignoreChangeEvents),
+      ignoreDelete: Boolean(ignoreDeleteEvents),
+    });
+    return id;
+  },
+  unregisterFileSystemWatcher(id) {
+    state.fileSystemWatchers.delete(Number(id));
+  },
   registerTreeDataProvider(viewId, provider, token) {
     registerTreeProvider(String(viewId), provider, token);
     return true;
@@ -2003,6 +2075,11 @@ const bridge = {
     documentSaved() {},
     documentClosed() {},
     selectionChanged() {},
+    fileSystemWatcherEvent(watcherId, kind, pathValue) {
+      if (vscode && typeof vscode.__fireFileSystemWatcherEvent === 'function') {
+        vscode.__fireFileSystemWatcherEvent(watcherId, kind, pathValue);
+      }
+    },
     progressCancel() {},
     themeChanged() {},
     logLevelChanged() {},
@@ -3699,6 +3776,21 @@ function handleProgressCancel(msg) {
   bridge.dispatch.progressCancel(Number(msg.id));
 }
 
+function handleFileSystemEvent(msg) {
+  const kind = String(msg.kind === undefined || msg.kind === null ? '' : msg.kind);
+  const pathValue = String(msg.path === undefined || msg.path === null ? '' : msg.path);
+  if (!pathValue) return;
+  for (const watcher of Array.from(state.fileSystemWatchers.values())) {
+    if (kind === 'create' && watcher.ignoreCreate) continue;
+    if (kind === 'change' && watcher.ignoreChange) continue;
+    if (kind === 'delete' && watcher.ignoreDelete) continue;
+    if (!fileWatcherMatches(watcher, pathValue)) continue;
+    if (bridge.dispatch && typeof bridge.dispatch.fileSystemWatcherEvent === 'function') {
+      bridge.dispatch.fileSystemWatcherEvent(watcher.id, kind, pathValue);
+    }
+  }
+}
+
 function handleSetThemeKind(msg) {
   state.themeKind = typeof msg.kind === 'string' && msg.kind ? msg.kind : 'dark';
   if (bridge.dispatch && typeof bridge.dispatch.themeChanged === 'function') {
@@ -3827,6 +3919,9 @@ function handleLine(line) {
         break;
       case 'setThemeKind':
         handleSetThemeKind(msg);
+        break;
+      case 'fileSystemEvent':
+        handleFileSystemEvent(msg);
         break;
       case 'setLogLevel':
         handleSetLogLevel(msg);

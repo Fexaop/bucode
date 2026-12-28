@@ -694,6 +694,11 @@ pub enum ExtHostMessage {
     DidSave { path: PathBuf },
     #[serde(rename = "didClose")]
     DidClose { path: PathBuf },
+    /// Filesystem change observed by the workbench watcher. The host matches
+    /// it against `workspace.createFileSystemWatcher` patterns and fires the
+    /// corresponding create/change/delete events.
+    #[serde(rename = "fileSystemEvent")]
+    FileSystemEvent { kind: String, path: PathBuf },
     #[serde(rename = "setActiveEditor")]
     SetActiveEditor {
         editor: Option<ActiveEditorSnapshot>,
@@ -1444,6 +1449,15 @@ impl ExtensionHost {
     /// Tell extensions that a document closed in the editor.
     pub fn did_close(&self, path: impl Into<PathBuf>) -> bool {
         self.send(ExtHostMessage::DidClose { path: path.into() })
+    }
+
+    /// Notify extensions of a workspace filesystem event (`create`, `change`,
+    /// or `delete`).
+    pub fn file_system_event(&self, kind: &str, path: &std::path::Path) -> bool {
+        self.send(ExtHostMessage::FileSystemEvent {
+            kind: kind.to_string(),
+            path: path.to_path_buf(),
+        })
     }
 
     pub fn set_active_editor(&self, editor: Option<ActiveEditorSnapshot>) -> bool {

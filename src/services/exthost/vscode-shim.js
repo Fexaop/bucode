@@ -129,6 +129,10 @@ function standaloneBridge() {
     removeBreakpoints() {
       return Promise.reject(new Error('extension host bridge is not installed'));
     },
+    registerFileSystemWatcher() {
+      return 0;
+    },
+    unregisterFileSystemWatcher() {},
     registerTreeDataProvider() {
       return true;
     },
@@ -1965,6 +1969,9 @@ bridge.dispatch = {
   },
   debugBreakpoints(breakpoints) {
     applyDebugBreakpoints(breakpoints);
+  },
+  fileSystemWatcherEvent(watcherId, kind, pathValue) {
+    fireFileSystemWatcherEvent(watcherId, kind, pathValue);
   },
   activeEditorChanged(snapshot) {
     cachedActiveKey = null;
@@ -5288,6 +5295,62 @@ function registerFileSystemProvider(scheme, provider, options) {
   });
 }
 
+const fileSystemWatchers = new Map();
+
+function createFileSystemWatcher(
+  globPattern,
+  ignoreCreateEvents,
+  ignoreChangeEvents,
+  ignoreDeleteEvents
+) {
+  const id = Number(
+    typeof bridge.registerFileSystemWatcher === 'function'
+      ? bridge.registerFileSystemWatcher(
+          globPattern,
+          Boolean(ignoreCreateEvents),
+          Boolean(ignoreChangeEvents),
+          Boolean(ignoreDeleteEvents)
+        )
+      : 0
+  );
+  const createEmitter = new EventEmitter();
+  const changeEmitter = new EventEmitter();
+  const deleteEmitter = new EventEmitter();
+  const entry = { create: createEmitter, change: changeEmitter, remove: deleteEmitter };
+  if (id) fileSystemWatchers.set(id, entry);
+  let disposed = false;
+  return {
+    onDidCreate: createEmitter.event,
+    onDidChange: changeEmitter.event,
+    onDidDelete: deleteEmitter.event,
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      if (id) fileSystemWatchers.delete(id);
+      createEmitter.dispose();
+      changeEmitter.dispose();
+      deleteEmitter.dispose();
+      if (id && typeof bridge.unregisterFileSystemWatcher === 'function') {
+        bridge.unregisterFileSystemWatcher(id);
+      }
+    },
+  };
+}
+
+function fireFileSystemWatcherEvent(id, kind, pathValue) {
+  const entry = fileSystemWatchers.get(Number(id));
+  if (!entry) return;
+  const pathText = pathValue === undefined || pathValue === null ? '' : String(pathValue);
+  const uri = Uri.file(pathText);
+  try {
+    if (kind === 'create') entry.create.fire(uri);
+    else if (kind === 'change') entry.change.fire(uri);
+    else if (kind === 'delete') entry.remove.fire(uri);
+  } catch (err) {
+    bridge.log(`file watcher listener failed: ${err && err.stack ? err.stack : err}`);
+  }
+}
+
 const workspace = {
   isTrusted: true,
   onDidGrantWorkspaceTrust: new EventEmitter().event,
@@ -5642,13 +5705,18 @@ const workspace = {
       return entry.options && entry.options.isWritable !== undefined ? Boolean(entry.options.isWritable) : true;
     },
   },
-  createFileSystemWatcher(_globPattern) {
-    return {
-      onDidCreate: new EventEmitter().event,
-      onDidChange: new EventEmitter().event,
-      onDidDelete: new EventEmitter().event,
-      dispose() {},
-    };
+  createFileSystemWatcher(
+    globPattern,
+    ignoreCreateEvents,
+    ignoreChangeEvents,
+    ignoreDeleteEvents
+  ) {
+    return createFileSystemWatcher(
+      globPattern,
+      ignoreCreateEvents,
+      ignoreChangeEvents,
+      ignoreDeleteEvents
+    );
   },
   registerTaskProvider() {
     return noopDisposable();
@@ -6197,5 +6265,10 @@ const api = {
   McpStdioServerDefinition,
   McpHttpServerDefinition,
 };
+
+Object.defineProperty(api, '__fireFileSystemWatcherEvent', {
+  value: fireFileSystemWatcherEvent,
+  enumerable: false,
+});
 
 module.exports = api;

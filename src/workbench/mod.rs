@@ -50,7 +50,7 @@ use crate::services::exthost::{
 };
 pub use chat::{ChatFollowup, ChatMessage, ChatPart, ChatParticipantEntry, ChatRole};
 pub use debug::{DapScope, DapStackFrame, DapThread, DapVariable, DebugState, DebugStatus};
-use crate::services::watcher::{FileWatcher, WatchCallback};
+use crate::services::watcher::{FileWatcher, WatchCallback, WatchEvent};
 use std::sync::Arc;
 use serde_json::Value;
 use crate::model::terminal::TerminalModel;
@@ -2829,11 +2829,11 @@ impl Workbench {
         let generation = self.watcher_generation;
         let sender = cx.ui_sender();
         let weak = cx.weak_entity();
-        let callback: WatchCallback = Arc::new(move |paths| {
+        let callback: WatchCallback = Arc::new(move |events| {
             let sender = sender.clone();
             sender.send(move |app| {
                 weak.update(app, |wb, cx| {
-                    wb.on_watch_event(generation, paths, cx);
+                    wb.on_watch_event(generation, events, cx);
                     cx.notify();
                 });
             });
@@ -2848,13 +2848,24 @@ impl Workbench {
         }
     }
 
-    fn on_watch_event(&mut self, generation: u64, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+    fn on_watch_event(
+        &mut self,
+        generation: u64,
+        events: Vec<WatchEvent>,
+        cx: &mut Context<Self>,
+    ) {
         if generation != self.watcher_generation {
             return;
         }
         let Some(root) = self.workspace.root.clone() else {
             return;
         };
+        if let Some(host) = &self.exthost {
+            for event in &events {
+                host.file_system_event(event.kind.as_str(), &event.path);
+            }
+        }
+        let paths: Vec<PathBuf> = events.into_iter().map(|event| event.path).collect();
         let mut touched_tree = false;
         let mut settings_touched = false;
         let mut extension_state_touched = false;

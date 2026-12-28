@@ -2569,6 +2569,115 @@ exports.activate = function () {
     let _ = fs::remove_dir_all(&root);
 }
 #[test]
+fn file_system_watchers_match_paths_and_emit_events() {
+    let root = temp_root("file-watchers");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+
+    let source = r#"
+const vscode = require('vscode');
+
+let txtWatcher;
+let ignoredWatcher;
+
+exports.activate = function () {
+  txtWatcher = vscode.workspace.createFileSystemWatcher(
+    new vscode.RelativePattern(vscode.Uri.file(vscode.workspace.rootPath), '**/*.txt')
+  );
+  txtWatcher.onDidCreate((uri) => vscode.window.showInformationMessage('txt-create:' + uri.fsPath));
+  txtWatcher.onDidChange((uri) => vscode.window.showInformationMessage('txt-change:' + uri.fsPath));
+  txtWatcher.onDidDelete((uri) => vscode.window.showInformationMessage('txt-delete:' + uri.fsPath));
+
+  ignoredWatcher = vscode.workspace.createFileSystemWatcher('ignored/**', true, false, false);
+  ignoredWatcher.onDidCreate((uri) => vscode.window.showInformationMessage('ignored-create:' + uri.fsPath));
+  ignoredWatcher.onDidChange((uri) => vscode.window.showInformationMessage('ignored-change:' + uri.fsPath));
+
+  vscode.commands.registerCommand('sample.disposeWatcher', () => {
+    txtWatcher.dispose();
+    ignoredWatcher.dispose();
+  });
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "watcher",
+        &json!({
+            "name": "watcher",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "index.js",
+            "activationEvents": ["*"],
+            "contributes": { "commands": [{ "command": "sample.disposeWatcher", "title": "Dispose" }] }
+        }),
+        "index.js",
+        source,
+    );
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace.clone()),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    h.wait_ready(timeout);
+    // Wait for eager activation to register the watchers.
+    assert!(h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Log { message } if message.contains("[acme.watcher] activated"))
+    }).is_some());
+
+    let txt = workspace.join("notes").join("a.txt");
+    assert!(h.host.file_system_event("create", &txt));
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "txt-create:"),
+        format!("txt-create:{}", txt.display())
+    );
+    assert!(h.host.file_system_event("change", &txt));
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "txt-change:"),
+        format!("txt-change:{}", txt.display())
+    );
+    assert!(h.host.file_system_event("create", &workspace.join("notes").join("a.md")));
+    let unexpected = h.wait_for(Duration::from_millis(250), |e| {
+        matches!(e, ExtHostEvent::Message { .. })
+    });
+    assert!(unexpected.is_none(), "non-matching pattern fired: {unexpected:?}");
+
+    let ignored = workspace.join("ignored").join("a.log");
+    assert!(h.host.file_system_event("create", &ignored));
+    let unexpected = h.wait_for(Duration::from_millis(250), |e| {
+        matches!(e, ExtHostEvent::Message { .. })
+    });
+    assert!(unexpected.is_none(), "ignored create event fired: {unexpected:?}");
+    assert!(h.host.file_system_event("change", &ignored));
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "ignored-change:"),
+        format!("ignored-change:{}", ignored.display())
+    );
+
+    assert!(h.host.file_system_event("delete", &txt));
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "txt-delete:"),
+        format!("txt-delete:{}", txt.display())
+    );
+
+    assert!(h.host.execute_command("sample.disposeWatcher", 1));
+    let done = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::CommandResult { request_id, .. } if *request_id == 1))
+        .expect("dispose command should finish");
+    assert!(matches!(done, ExtHostEvent::CommandResult { ok: true, .. }));
+    let timeout_delete = Duration::from_millis(250);
+    assert!(h.host.file_system_event("change", &txt));
+    let after = h.wait_for(timeout_delete, |e| {
+        matches!(e, ExtHostEvent::Message { .. })
+    });
+    assert!(after.is_none(), "disposed watcher fired: {after:?}");
+
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn virtual_document_and_filesystem_providers_work() {
     let root = temp_root("providers");
     let extensions_dir = root.join("extensions");
