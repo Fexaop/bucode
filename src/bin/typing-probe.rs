@@ -1,6 +1,13 @@
+use std::fmt::Display;
+use std::path::PathBuf;
 use std::time::Instant;
+
 use blenderui::prelude::*;
 use bucode::workbench::Workbench;
+
+const DEFAULT_KB: usize = 70;
+const MAX_KB: usize = 64 * 1024;
+const USAGE: &str = "usage: typing-probe [KiB]";
 
 fn generate_fixture(target_bytes: usize) -> String {
     let mut text = String::with_capacity(target_bytes);
@@ -18,14 +25,62 @@ fn generate_fixture(target_bytes: usize) -> String {
     text
 }
 
+fn parse_kb_arg(raw: Option<&str>) -> Result<usize, String> {
+    let Some(raw) = raw else {
+        return Ok(DEFAULT_KB);
+    };
+    let kb: usize = raw
+        .parse()
+        .map_err(|_| format!("invalid KiB value: {raw}"))?;
+    if kb == 0 || kb > MAX_KB {
+        return Err(format!("KiB value must be between 1 and {MAX_KB}: {raw}"));
+    }
+    Ok(kb)
+}
+
+fn parse_kb<I, S>(args: I) -> Result<usize, String>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let mut args = args.into_iter().map(Into::into);
+    let first = args.next();
+    if args.next().is_some() {
+        return Err("unexpected extra argument".to_string());
+    }
+    parse_kb_arg(first.as_deref())
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn fail(message: impl Display) -> ! {
+    eprintln!("typing-probe: {message}");
+    eprintln!("{USAGE}");
+    std::process::exit(2);
+}
+
 fn main() {
-    let kb: usize = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(70);
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if matches!(args.first().map(String::as_str), Some("--help" | "-h")) {
+        println!("{USAGE}");
+        return;
+    }
+    let kb = parse_kb(args).unwrap_or_else(|message| fail(message));
     let target_bytes = kb.saturating_mul(1024);
     let text = generate_fixture(target_bytes);
     let dir = std::env::temp_dir().join(format!("bucode-typing-probe-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&dir);
+    std::fs::create_dir_all(&dir)
+        .unwrap_or_else(|e| fail(format!("cannot create {}: {e}", dir.display())));
+    let _guard = TempDirGuard(dir.clone());
     let file = dir.join("big.rs");
-    std::fs::write(&file, &text).unwrap();
+    std::fs::write(&file, &text)
+        .unwrap_or_else(|e| fail(format!("cannot write {}: {e}", file.display())));
     let cfg = dir.join("cfg");
     let mut times = Vec::new();
     Application::headless().run(|cx| {
@@ -53,7 +108,6 @@ fn main() {
     let avg = times.iter().sum::<f64>() / times.len() as f64;
     let pick = |q: f64| times[((times.len()-1) as f64 * q).round() as usize];
     println!("{} KiB ({} bytes): avg {:.2} ms p50 {:.2} p95 {:.2} max {:.2}", kb, text.len(), avg, pick(0.5), pick(0.95), pick(1.0));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(test)]
@@ -69,5 +123,16 @@ mod tests {
         }
         let text = generate_fixture(70 * 1024);
         assert!(text.starts_with("fn generated_line_0000000("));
+    }
+
+    #[test]
+    fn cli_defaults_and_validates_sizes() {
+        assert_eq!(parse_kb(Vec::<String>::new()).unwrap(), DEFAULT_KB);
+        assert!(parse_kb(["--".to_string()]).is_err());
+        assert_eq!(parse_kb(["12".to_string()]).unwrap(), 12);
+        assert!(parse_kb(["0".to_string()]).is_err());
+        assert!(parse_kb([(MAX_KB + 1).to_string()]).is_err());
+        assert!(parse_kb(["abc".to_string()]).is_err());
+        assert!(parse_kb(["1".to_string(), "2".to_string()]).is_err());
     }
 }

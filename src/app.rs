@@ -10,6 +10,25 @@ use crate::workbench::Workbench;
 pub const APP_NAME: &str = "bucode";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+const SCREENSHOT_STATES: &[&str] = &[
+    "editor",
+    "palette",
+    "quickopen",
+    "find",
+    "select",
+    "search",
+    "light",
+    "welcome",
+    "settings",
+    "extensions",
+    "scm",
+    "terminal",
+    "split",
+    "debug",
+    "extviews",
+    "marketplace",
+];
+
 #[derive(Debug, Default)]
 pub struct Cli {
     pub path: Option<PathBuf>,
@@ -19,35 +38,92 @@ pub struct Cli {
     pub version: bool,
 }
 
-pub fn parse_cli() -> Cli {
+fn set_state(cli: &mut Cli, value: String) -> Result<(), String> {
+    if !SCREENSHOT_STATES.contains(&value.as_str()) {
+        return Err(format!(
+            "unknown state '{value}' (expected one of: {})",
+            SCREENSHOT_STATES.join(", ")
+        ));
+    }
+    cli.state = value;
+    Ok(())
+}
+
+fn set_path(cli: &mut Cli, value: String) -> Result<(), String> {
+    if cli.path.is_some() {
+        return Err(format!("unexpected extra argument: {value}"));
+    }
+    cli.path = Some(PathBuf::from(value));
+    Ok(())
+}
+
+pub fn parse_cli_from<I, S>(args: I) -> Result<Cli, String>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
     let mut cli = Cli {
         state: "editor".to_string(),
         ..Cli::default()
     };
-    let mut args = std::env::args().skip(1);
+    let mut args = args.into_iter().map(Into::into);
+    let mut positional_only = false;
     while let Some(arg) = args.next() {
+        if positional_only {
+            set_path(&mut cli, arg)?;
+            continue;
+        }
+        if arg == "--" {
+            positional_only = true;
+            continue;
+        }
         match arg.as_str() {
             "--help" | "-h" => cli.help = true,
             "--version" | "-V" => cli.version = true,
             "--screenshot" => {
-                cli.screenshot = args.next().map(PathBuf::from);
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--screenshot requires a FILE argument".to_string())?;
+                if value.is_empty() || value.starts_with('-') {
+                    return Err("--screenshot requires a FILE argument".to_string());
+                }
+                cli.screenshot = Some(PathBuf::from(value));
             }
             "--state" => {
-                if let Some(s) = args.next() {
-                    cli.state = s;
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--state requires a STATE argument".to_string())?;
+                set_state(&mut cli, value)?;
+            }
+            other if other.starts_with("--screenshot=") => {
+                let value = &other["--screenshot=".len()..];
+                if value.is_empty() {
+                    return Err("--screenshot requires a FILE argument".to_string());
                 }
+                cli.screenshot = Some(PathBuf::from(value));
+            }
+            other if other.starts_with("--state=") => {
+                let value = &other["--state=".len()..];
+                set_state(&mut cli, value.to_string())?;
             }
             other if other.starts_with('-') => {
-                eprintln!("bucode: unknown option {other}");
+                return Err(format!("unknown option {other}"));
             }
-            other => {
-                if cli.path.is_none() {
-                    cli.path = Some(PathBuf::from(other));
-                }
-            }
+            other => set_path(&mut cli, other.to_string())?,
         }
     }
-    cli
+    Ok(cli)
+}
+
+pub fn parse_cli() -> Cli {
+    match parse_cli_from(std::env::args().skip(1)) {
+        Ok(cli) => cli,
+        Err(message) => {
+            eprintln!("{APP_NAME}: {message}");
+            eprintln!("Try '{APP_NAME} --help' for more information.");
+            std::process::exit(2);
+        }
+    }
 }
 
 pub fn print_help() {
@@ -482,8 +558,46 @@ fn screenshot_mode(cli: &Cli, out: &std::path::Path) {
         let (width, height, pixels) = cx.draw(w);
         if let Err(e) = write_png(out, width, height, &pixels) {
             eprintln!("bucode: cannot write {}: {e}", out.display());
-        } else {
-            println!("wrote {} ({}x{})", out.display(), width, height);
+            std::process::exit(1);
         }
+        println!("wrote {} ({}x{})", out.display(), width, height);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Cli, String> {
+        parse_cli_from(args.iter().map(|arg| arg.to_string()))
+    }
+
+    #[test]
+    fn cli_parses_paths_flags_and_separator() {
+        let cli = parse(&["--screenshot", "out.png", "--state", "palette", "src"]).unwrap();
+        assert_eq!(cli.screenshot, Some(PathBuf::from("out.png")));
+        assert_eq!(cli.state, "palette");
+        assert_eq!(cli.path, Some(PathBuf::from("src")));
+        assert!(!cli.help && !cli.version);
+
+        let cli = parse(&["--screenshot=out.png", "--state=find", "--", "-dash"]).unwrap();
+        assert_eq!(cli.screenshot, Some(PathBuf::from("out.png")));
+        assert_eq!(cli.state, "find");
+        assert_eq!(cli.path, Some(PathBuf::from("-dash")));
+
+        let cli = parse(&["--help", "--version"]).unwrap();
+        assert!(cli.help && cli.version);
+        assert_eq!(cli.state, "editor");
+    }
+
+    #[test]
+    fn cli_rejects_missing_values_and_invalid_arguments() {
+        assert!(parse(&["--screenshot"]).unwrap_err().contains("FILE"));
+        assert!(parse(&["--screenshot", "--state", "palette"]).unwrap_err().contains("FILE"));
+        assert!(parse(&["--screenshot="]).unwrap_err().contains("FILE"));
+        assert!(parse(&["--state"]).unwrap_err().contains("STATE"));
+        assert!(parse(&["--state", "bogus"]).unwrap_err().contains("unknown state"));
+        assert!(parse(&["--nope"]).unwrap_err().contains("unknown option"));
+        assert!(parse(&["one", "two"]).unwrap_err().contains("unexpected extra argument"));
+    }
 }
