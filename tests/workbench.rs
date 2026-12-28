@@ -9761,6 +9761,127 @@ fn autosave_after_delay_and_on_focus_change() {
 }
 
 #[test]
+fn toggle_word_wrap_uses_per_document_transient_override() {
+    let dir = temp_dir("toggle-wrap");
+    let long: String = (0..220).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
+    let a = dir.join("a.txt");
+    let b = dir.join("b.txt");
+    std::fs::write(&a, format!("{long}\nsecond\n")).unwrap();
+    std::fs::write(&b, format!("{long}\n")).unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&a));
+        let w = h.id;
+        {
+            let wb = wb(&h, cx);
+            assert!(!wb.settings.word_wrap);
+            assert_eq!(wb.docs[0].word_wrap_override, None);
+            assert!(wb.docs[0].wrap.is_none(), "unwrapped by default");
+            let ctx = wb.key_context();
+            assert!(ctx.can_toggle_word_wrap);
+            assert!(!ctx.editor_word_wrap);
+        }
+
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.toggleWordWrap", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].word_wrap_override, Some(true));
+            assert!(wb.doc_word_wrap(0));
+            let wrap = wb.docs[0].wrap.as_ref().expect("wrap layout built");
+            assert!(wrap.rows_for_line(0).len() >= 2);
+            let ctx = wb.key_context();
+            assert!(ctx.can_toggle_word_wrap);
+            assert!(ctx.editor_word_wrap);
+        }
+
+        // Another document inherits the setting, not the first model's override.
+        h.update(cx, |wb, _, cx| {
+            wb.load_file(&b);
+            cx.notify();
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.active, Some(1));
+            assert_eq!(wb.docs[1].word_wrap_override, None);
+            assert!(wb.docs[1].wrap.is_none());
+            assert!(!wb.key_context().editor_word_wrap);
+        }
+
+        // Toggling twice clears the override and returns to the setting.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.toggleWordWrap", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[1].word_wrap_override, Some(true));
+        assert!(wb(&h, cx).docs[1].wrap.is_some());
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.toggleWordWrap", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[1].word_wrap_override, None);
+            assert!(!wb.doc_word_wrap(1));
+            assert!(wb.docs[1].wrap.is_none());
+        }
+        // Returning to the first document keeps its override.
+        h.update(cx, |wb, _, cx| {
+            wb.active = Some(0);
+            cx.notify();
+        });
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].word_wrap_override, Some(true));
+        assert!(wb(&h, cx).doc_word_wrap(0));
+    });
+}
+
+#[test]
+fn toggle_word_wrap_inverts_enabled_setting_temporarily() {
+    let dir = temp_dir("toggle-wrap-on");
+    let long: String = (0..220).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
+    let file = dir.join("a.txt");
+    std::fs::write(&file, format!("{long}\n")).unwrap();
+    let cfg = temp_config("toggle-wrap-on");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        r#"{ "editor.wordWrap": "on" }"#,
+    )
+    .unwrap();
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        assert!(wb(&h, cx).doc_word_wrap(0));
+        assert!(wb(&h, cx).docs[0].wrap.is_some());
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.toggleWordWrap", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].word_wrap_override, Some(false));
+            assert!(!wb.doc_word_wrap(0));
+            assert!(wb.docs[0].wrap.is_none(), "override turns wrapping off");
+            assert!(!wb.key_context().editor_word_wrap);
+        }
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.toggleWordWrap", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].word_wrap_override, None);
+            assert!(wb.doc_word_wrap(0));
+            assert!(wb.docs[0].wrap.is_some(), "inherit restores wrapping");
+            assert!(wb.key_context().editor_word_wrap);
+        }
+    });
+}
+
+#[test]
 fn word_wrap_renders_segments_and_maps_clicks() {
     let dir = temp_dir("wrap");
     let long: String = (0..220).map(|i| char::from(b'a' + (i % 26) as u8)).collect();

@@ -538,6 +538,12 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Ctrl+B"),
     },
     Command {
+        id: "editor.action.toggleWordWrap",
+        title: "Toggle Word Wrap",
+        group: CommandGroup::View,
+        keybinding: Some("Alt+Z"),
+    },
+    Command {
         id: "view.explorer",
         title: "Show Explorer",
         group: CommandGroup::View,

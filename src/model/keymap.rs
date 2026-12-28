@@ -213,6 +213,8 @@ pub struct KeyContext {
     pub readonly: bool,
     pub can_navigate_back: bool,
     pub can_navigate_forward: bool,
+    pub can_toggle_word_wrap: bool,
+    pub editor_word_wrap: bool,
     pub resource_language: String,
     pub resource_scheme: String,
     pub resource_filename: String,
@@ -617,6 +619,8 @@ impl KeyContext {
             "editorReadonly" => boolean(self.readonly),
             "canNavigateBack" => boolean(self.can_navigate_back),
             "canNavigateForward" => boolean(self.can_navigate_forward),
+            "canToggleWordWrap" => boolean(self.can_toggle_word_wrap),
+            "editorWordWrap" => boolean(self.editor_word_wrap),
             "resourceLangId" | "editorLangId" => {
                 WhenValue::Str(self.resource_language.clone())
             }
@@ -1367,6 +1371,29 @@ mod tests {
         };
         assert!(both.eval("canNavigateBack && canNavigateForward"));
         assert!(non_editor.eval("!canNavigateBack && !canNavigateForward"));
+    }
+
+    #[test]
+    fn toggle_word_wrap_chord_and_context_keys() {
+        let km = Keymap::with_defaults();
+        let chord = Chord::parse("alt+z").unwrap();
+        assert_eq!(
+            km.lookup(std::slice::from_ref(&chord), &ctx_editor()),
+            Lookup::Exact("editor.action.toggleWordWrap".into())
+        );
+        assert_eq!(km.lookup(&[chord], &KeyContext::default()), Lookup::None);
+        let wrap = KeyContext {
+            can_toggle_word_wrap: true,
+            editor_word_wrap: true,
+            ..Default::default()
+        };
+        assert!(wrap.eval("canToggleWordWrap && editorWordWrap"));
+        let off = KeyContext {
+            can_toggle_word_wrap: true,
+            ..Default::default()
+        };
+        assert!(off.eval("canToggleWordWrap && !editorWordWrap"));
+        assert!(!KeyContext::default().eval("canToggleWordWrap"));
     }
 
     #[test]

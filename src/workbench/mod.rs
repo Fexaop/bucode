@@ -180,6 +180,7 @@ impl OpenDoc {
             find_cache: None,
             scope_cache: None,
             bracket_cache: None,
+            word_wrap_override: None,
             wrap: None,
             wrap_key: None,
             fold_ranges: Vec::new(),
@@ -662,6 +663,9 @@ pub struct OpenDoc {
     pub scope_cache: Option<ScopeSymbolCache>,
     /// Cached bracket-pair lookup keyed by document version and cursor.
     pub bracket_cache: Option<(u64, Position, Option<(Position, Position)>)>,
+    /// Per-model transient word wrap override (`editor.action.toggleWordWrap`).
+    /// `None` inherits `editor.wordWrap`; `Some(!setting)` temporarily inverts it.
+    pub word_wrap_override: Option<bool>,
     /// Cached word-wrap/fold layout (None when wrapping is off, no folds are
     /// active, or the file is above the wrap line limit).
     pub wrap: Option<crate::model::viewmap::WrapLayout>,
@@ -4413,6 +4417,18 @@ impl Workbench {
             "view.toggle_sidebar" => {
                 self.sidebar_visible = !self.sidebar_visible;
             }
+            "editor.action.toggleWordWrap" => {
+                let base = self.settings.word_wrap;
+                if let Some(open) = self.active_doc_mut() {
+                    open.word_wrap_override = if open.word_wrap_override.is_some() {
+                        None
+                    } else {
+                        Some(!base)
+                    };
+                }
+                self.refresh_active_wrap();
+                self.ensure_cursor_visible();
+            }
             "view.toggle_panel" => {
                 if self.panel_visible {
                     self.panel_visible = false;
@@ -4897,6 +4913,15 @@ impl Workbench {
         ((available / self.char_w).floor() as usize).max(8)
     }
 
+    /// Whether the given document currently wraps, including a transient
+    /// per-model override from Toggle Word Wrap.
+    pub fn doc_word_wrap(&self, idx: usize) -> bool {
+        self.docs
+            .get(idx)
+            .and_then(|open| open.word_wrap_override)
+            .unwrap_or(self.settings.word_wrap)
+    }
+
     /// Rebuild the active document's wrap/fold layout when the document
     /// version, viewport width, wrap setting, folds, or fold ranges changed.
     /// Also refreshes fold ranges and auto-unfolds any range hiding the cursor.
@@ -5021,8 +5046,11 @@ impl Workbench {
                 open.folds.remove(&s);
             }
         }
+        let word_wrap = self.docs[idx]
+            .word_wrap_override
+            .unwrap_or(self.settings.word_wrap);
         let enabled = !too_large
-            && (self.settings.word_wrap || !self.docs[idx].folds.is_empty());
+            && (word_wrap || !self.docs[idx].folds.is_empty());
         if !enabled {
             if self.docs[idx].wrap.is_some() {
                 self.docs[idx].wrap = None;
@@ -5030,7 +5058,7 @@ impl Workbench {
             }
             return;
         }
-        let cols = if self.settings.word_wrap {
+        let cols = if word_wrap {
             self.wrap_cols_for_viewport()
         } else {
             usize::MAX
@@ -5580,6 +5608,13 @@ impl Workbench {
             readonly: false,
             can_navigate_back: self.navigation.can_go_back(),
             can_navigate_forward: self.navigation.can_go_forward(),
+            can_toggle_word_wrap: self
+                .active
+                .and_then(|idx| self.docs.get(idx))
+                .is_some_and(|open| open.restore_token.is_none()),
+            editor_word_wrap: self
+                .active
+                .is_some_and(|idx| self.doc_word_wrap(idx)),
             resource_language: language,
             resource_scheme: scheme,
             resource_filename: filename,
