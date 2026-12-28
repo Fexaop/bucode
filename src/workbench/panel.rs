@@ -554,6 +554,36 @@ impl Workbench {
         cx.notify();
     }
 
+    /// Maximize or restore the bottom panel height (VS Code's
+    /// `workbench.action.toggleMaximizedPanel`). A hidden panel is revealed
+    /// before maximizing, matching the upstream action.
+    pub(crate) fn toggle_maximized_panel(&mut self) {
+        if self.panel_maximized {
+            self.restore_panel_size();
+        } else {
+            self.panel_visible = true;
+            let max = (self.geom.win_h - 180.0).max(100.0);
+            self.panel_h_restore = self.panel_h.clamp(100.0, max);
+            self.panel_maximized = true;
+            self.panel_h = (self.geom.win_h - 140.0).max(220.0);
+        }
+        self.schedule_session_save();
+    }
+
+    pub(crate) fn restore_panel_size(&mut self) {
+        if self.panel_maximized {
+            self.panel_maximized = false;
+            let max = (self.geom.win_h - 180.0).max(100.0);
+            self.panel_h = self.panel_h_restore.clamp(100.0, max);
+        }
+    }
+
+    /// Hide the bottom panel, restoring its docked height when it was maximized.
+    pub(crate) fn hide_panel(&mut self) {
+        self.restore_panel_size();
+        self.panel_visible = false;
+    }
+
     pub(super) fn ext_terminal_show(
         &mut self,
         id: &str,
@@ -580,7 +610,7 @@ impl Workbench {
         if self.ext_terminal_id.as_deref() != Some(id) {
             return;
         }
-        self.panel_visible = false;
+        self.hide_panel();
         if self.focus == FocusArea::Terminal {
             self.focus = FocusArea::Editor;
         }
@@ -615,7 +645,7 @@ impl Workbench {
                 self.panel_tab = PanelTab::Terminal;
             } else {
                 if self.panel_tab == PanelTab::Terminal {
-                    self.panel_visible = false;
+                    self.hide_panel();
                 }
                 if self.focus == FocusArea::Terminal {
                     self.focus = FocusArea::Editor;
@@ -2033,44 +2063,37 @@ impl Workbench {
                     )
                     .child(icons::icon(icons::REFRESH)),
             );
-            let maximized = self.panel_h >= self.geom.win_h * 0.45;
-            header = header.child(
-                div()
-                    .id("panel-maximize")
-                    .class("panel-action")
-                    .title(if maximized {
-                        "Restore Panel Size"
-                    } else {
-                        "Maximize Panel Size"
-                    })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            if this.panel_h >= this.geom.win_h * 0.45 {
-                                this.panel_h = this
-                                    .panel_h_restore
-                                    .clamp(100.0, this.geom.win_h - 180.0);
-                            } else {
-                                this.panel_h_restore = this.panel_h;
-                                this.panel_h = (this.geom.win_h - 140.0).max(220.0);
-                            }
-                            this.schedule_session_save();
-                            cx.notify();
-                        }),
-                    )
-                    .child(icons::icon(if maximized { icons::CHEVRON_DOWN } else { icons::CHEVRON_UP })),
-            );
         }
+        let maximized = self.panel_maximized;
         header = header.child(
             div()
-                .id("panel-close")
+                .id("panel-maximize")
                 .class("panel-action")
+                .title(if maximized {
+                    "Restore Panel Size"
+                } else {
+                    "Maximize Panel Size"
+                })
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
                         cx.stop_propagation();
-                        this.panel_visible = false;
+                        this.toggle_maximized_panel();
+                        cx.notify();
+                    }),
+                )
+                .child(icons::icon(if maximized { icons::CHEVRON_DOWN } else { icons::CHEVRON_UP })),
+        );
+        header = header.child(
+            div()
+                .id("panel-close")
+                .class("panel-action")
+                .title("Close Panel")
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.hide_panel();
                         if matches!(this.focus, FocusArea::Terminal | FocusArea::DebugConsole | FocusArea::Chat) {
                             this.focus = FocusArea::Editor;
                         }

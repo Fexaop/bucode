@@ -215,6 +215,7 @@ pub struct KeyContext {
     pub can_navigate_forward: bool,
     pub can_toggle_word_wrap: bool,
     pub editor_word_wrap: bool,
+    pub panel_maximized: bool,
     pub resource_language: String,
     pub resource_scheme: String,
     pub resource_filename: String,
@@ -621,6 +622,7 @@ impl KeyContext {
             "canNavigateForward" => boolean(self.can_navigate_forward),
             "canToggleWordWrap" => boolean(self.can_toggle_word_wrap),
             "editorWordWrap" => boolean(self.editor_word_wrap),
+            "panelMaximized" => boolean(self.panel_maximized),
             "resourceLangId" | "editorLangId" => {
                 WhenValue::Str(self.resource_language.clone())
             }
@@ -1394,6 +1396,16 @@ mod tests {
         };
         assert!(off.eval("canToggleWordWrap && !editorWordWrap"));
         assert!(!KeyContext::default().eval("canToggleWordWrap"));
+    }
+
+    #[test]
+    fn panel_maximized_context_key() {
+        let maximized = KeyContext {
+            panel_maximized: true,
+            ..Default::default()
+        };
+        assert!(maximized.eval("panelMaximized"));
+        assert!(!KeyContext::default().eval("panelMaximized"));
     }
 
     #[test]

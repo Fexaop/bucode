@@ -804,6 +804,12 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Ctrl+K Ctrl+M"),
     },
     Command {
+        id: "workbench.action.toggleMaximizedPanel",
+        title: "Toggle Maximized Panel",
+        group: CommandGroup::View,
+        keybinding: None,
+    },
+    Command {
         id: "view.toggle_panel",
         title: "Toggle Panel",
         group: CommandGroup::View,

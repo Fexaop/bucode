@@ -1908,6 +1908,7 @@ impl Workbench {
                 }),
             )
             .on_double_click(cx.listener(|this, _, _, cx| {
+                this.panel_maximized = false;
                 this.panel_h = super::PANEL_H;
                 this.schedule_session_save();
                 cx.notify();

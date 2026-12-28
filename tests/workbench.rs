@@ -11980,6 +11980,75 @@ fn breadcrumbs_scope_symbol_colored_minimap_and_terminal_panel_chrome() {
 }
 
 #[test]
+fn toggle_maximized_panel_command_shows_restores_and_tracks_context() {
+    let dir = temp_dir("toggle-maximized-panel");
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "alpha\nbeta\n").unwrap();
+    let cfg = temp_config("toggle-maximized-panel");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.draw(w);
+        let base_h = wb(&h, cx).panel_h;
+        assert!(!wb(&h, cx).panel_visible);
+        assert!(!wb(&h, cx).panel_maximized);
+        assert!(!wb(&h, cx).key_context().eval("panelMaximized"));
+
+        // The command reveals a hidden panel and maximizes it.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("workbench.action.toggleMaximizedPanel", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.panel_visible);
+            assert!(wb.panel_maximized);
+            assert!(
+                wb.panel_h > base_h + 100.0,
+                "panel should grow: {} vs {}",
+                wb.panel_h,
+                base_h
+            );
+            assert!(wb.key_context().eval("panelMaximized"));
+        }
+        // The header action is available for non-terminal panel tabs too.
+        assert!(cx.element_bounds(w, "panel-maximize").is_some());
+
+        // Toggling again restores the previous docked height.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("workbench.action.toggleMaximizedPanel", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.panel_visible);
+            assert!(!wb.panel_maximized);
+            assert!((wb.panel_h - base_h).abs() < 1.0);
+            assert!(!wb.key_context().eval("panelMaximized"));
+        }
+
+        // Hiding a maximized panel restores its docked height for the next open.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("workbench.action.toggleMaximizedPanel", window, cx);
+        });
+        cx.draw(w);
+        assert!(wb(&h, cx).panel_maximized);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("view.toggle_panel", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(!wb.panel_visible);
+            assert!(!wb.panel_maximized);
+            assert!((wb.panel_h - base_h).abs() < 1.0);
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn split_editor_groups_tabs_focus_resize_and_close() {
     let dir = temp_dir("split-editor");
     let a = dir.join("a.py");

@@ -1959,6 +1959,7 @@ pub struct Workbench {
     focus_was_editor: bool,
 
     pub panel_visible: bool,
+    pub panel_maximized: bool,
     pub panel_h_restore: f32,
     pub panel_tab: PanelTab,
     pub terminal: Option<TerminalView>,
@@ -2211,6 +2212,7 @@ impl Workbench {
             autosave_seen: HashMap::new(),
             focus_was_editor: true,
             panel_visible: false,
+            panel_maximized: false,
             panel_h_restore: PANEL_H,
             panel_tab: PanelTab::Output,
             terminal: None,
@@ -4531,9 +4533,10 @@ impl Workbench {
                     self.settings.status_bar_visible = next;
                 }
             }
+            "workbench.action.toggleMaximizedPanel" => self.toggle_maximized_panel(),
             "view.toggle_panel" => {
                 if self.panel_visible {
-                    self.panel_visible = false;
+                    self.hide_panel();
                     if matches!(self.focus, FocusArea::Terminal | FocusArea::DebugConsole | FocusArea::Chat) {
                         self.focus = FocusArea::Editor;
                     }
@@ -4559,7 +4562,7 @@ impl Workbench {
             "view.debug_console" => self.debug_open_console(cx),
             "terminal.toggle" => {
                 if self.panel_visible && self.panel_tab == PanelTab::Terminal {
-                    self.panel_visible = false;
+                    self.hide_panel();
                     if matches!(self.focus, FocusArea::Terminal | FocusArea::Chat) {
                         self.focus = FocusArea::Editor;
                     }
@@ -5733,6 +5736,7 @@ impl Workbench {
             editor_word_wrap: self
                 .active
                 .is_some_and(|idx| self.doc_word_wrap(idx)),
+            panel_maximized: self.panel_maximized,
             resource_language: language,
             resource_scheme: scheme,
             resource_filename: filename,
@@ -6825,6 +6829,8 @@ impl Workbench {
                 self.resize_editor_split(node_id, boundary, x, y, window)
             }
             Some(ResizeDrag::Panel) => {
+                // Manual resizing docks the panel and leaves maximized mode.
+                self.panel_maximized = false;
                 let status_h = self.status_bar_height();
                 let max = (self.geom.win_h - TITLE_H - TAB_H - status_h - 120.0).max(120.0);
                 let proposed = self.geom.win_h - status_h - y;
