@@ -6581,3 +6581,227 @@ exports.activate = function (context) {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+#[test]
+fn extension_document_highlights_render_and_refresh_on_move_and_edit() {
+    let dir = temp_dir("ext-highlight");
+    let file = dir.join("sample.txt");
+    std::fs::write(&file, "hello world\nsecond line\n").unwrap();
+    let cfg = temp_config("ext-highlight");
+    let ext_dir = cfg.join("extensions").join("highlight-ext");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("package.json"),
+        r#"{
+            "name": "highlight-ext",
+            "version": "0.1.0",
+            "main": "./index.js",
+            "activationEvents": ["onLanguage:plaintext"]
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("index.js"),
+        r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  vscode.languages.registerDocumentHighlightProvider('plaintext', {
+    provideDocumentHighlights(document, position) {
+      if (position.line === 0) {
+        const end = document.lineAt(0).text.length > 11 ? 6 : 5;
+        return [
+          new vscode.DocumentHighlight(new vscode.Range(0, 0, 0, end), vscode.DocumentHighlightKind.Write),
+          new vscode.DocumentHighlight(new vscode.Range(0, 6, 0, 11), vscode.DocumentHighlightKind.Read)
+        ];
+      }
+      return [
+        new vscode.DocumentHighlight(new vscode.Range(1, 0, 1, 6), vscode.DocumentHighlightKind.Text)
+      ];
+    }
+  });
+};
+"#,
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        assert!(pump_until(cx, w, &h, timeout, |wb| wb.exthost_ready));
+        for _ in 0..3 {
+            cx.draw(w);
+            cx.run_pending();
+        }
+        assert!(
+            pump_until(cx, w, &h, timeout, |wb| wb.docs[0].doc_highlights.len() == 2),
+            "document highlights did not arrive; status: {:?}",
+            wb(&h, cx).status_message
+        );
+        {
+            let wb = wb(&h, cx);
+            let hl = &wb.docs[0].doc_highlights;
+            assert_eq!(hl[0].kind, 3, "write highlight maps to LSP kind 3");
+            assert_eq!(hl[0].range.end.character, 5);
+            assert_eq!(hl[1].kind, 2, "read highlight maps to LSP kind 2");
+        }
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "doc-highlight-0").is_some());
+        assert!(cx.element_bounds(w, "doc-highlight-1").is_some());
+
+        // Moving the cursor clears stale ranges and requests highlights for
+        // the new position.
+        h.update(cx, |wb, _, cx| {
+            wb.docs[0].doc.set_cursor(Position::new(1, 0), false);
+            wb.ensure_cursor_visible();
+            cx.notify();
+        })
+        .unwrap();
+        cx.draw(w);
+        assert!(
+            pump_until(cx, w, &h, timeout, |wb| {
+                wb.docs[0].doc_highlights.len() == 1
+                    && wb.docs[0].doc_highlights[0].range.start.line == 1
+            }),
+            "highlights did not refresh after cursor move; status: {:?}, highlights: {:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).docs[0].doc_highlights
+        );
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "doc-highlight-0").is_some());
+        assert!(cx.element_bounds(w, "doc-highlight-1").is_none());
+
+        // Editing bumps the document version and refreshes highlights
+        // against the updated text.
+        h.update(cx, |wb, _, cx| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 0), false);
+            wb.ensure_cursor_visible();
+            cx.notify();
+        })
+        .unwrap();
+        cx.draw(w);
+        assert!(pump_until(cx, w, &h, timeout, |wb| {
+            wb.docs[0].doc_highlights.len() == 2
+                && wb.docs[0].doc_highlights[0].range.end.character == 5
+        }));
+        type_str(cx, w, "x");
+        cx.draw(w);
+        assert!(
+            pump_until(cx, w, &h, timeout, |wb| {
+                wb.docs[0].doc_highlights.len() == 2
+                    && wb.docs[0].doc_highlights[0].range.end.character == 6
+            }),
+            "highlights did not refresh after edit; status: {:?}, highlights: {:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).docs[0].doc_highlights
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn extension_document_links_render_and_open_on_ctrl_click() {
+    let dir = temp_dir("ext-link");
+    let file = dir.join("sample.txt");
+    let other = dir.join("other.rs");
+    std::fs::write(&file, "hello world\nsecond line\n").unwrap();
+    std::fs::write(&other, "fn other() {}\n").unwrap();
+    let cfg = temp_config("ext-link");
+    let ext_dir = cfg.join("extensions").join("link-ext");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("package.json"),
+        r#"{
+            "name": "link-ext",
+            "version": "0.1.0",
+            "main": "./index.js",
+            "activationEvents": ["onLanguage:plaintext"]
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("index.js"),
+        r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  vscode.languages.registerDocumentLinkProvider('plaintext', {
+    provideDocumentLinks(document) {
+      return [new vscode.DocumentLink(new vscode.Range(0, 0, 0, 5))];
+    },
+    resolveDocumentLink(link) {
+      link.target = vscode.Uri.joinPath(vscode.workspace.workspaceFolders[0].uri, 'other.rs');
+      return link;
+    }
+  });
+};
+"#,
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        assert!(pump_until(cx, w, &h, timeout, |wb| wb.exthost_ready));
+        for _ in 0..3 {
+            cx.draw(w);
+            cx.run_pending();
+        }
+        assert!(
+            pump_until(cx, w, &h, timeout, |wb| {
+                wb.docs[0].doc_links.len() == 1
+                    && wb.docs[0].doc_links[0]
+                        .path
+                        .as_deref()
+                        .is_some_and(|p| p.ends_with("other.rs"))
+            }),
+            "document link did not arrive; status: {:?}, links: {:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).docs[0].doc_links
+        );
+        cx.draw(w);
+        let underline = cx
+            .element_bounds(w, "doc-link-0")
+            .expect("document link underline rendered");
+        assert!(underline.size.width > 0.0);
+
+        // Ctrl-click outside the link range does not navigate.
+        let (x, y) = point_for(&h, cx, 0, 8);
+        cx.simulate_click_with(w, x, y, true, false);
+        cx.draw(w);
+        assert_eq!(
+            wb(&h, cx).active_doc().unwrap().doc.name(),
+            "sample.txt",
+            "ctrl-click away from the link should not open a target"
+        );
+
+        // Ctrl-click inside the link range opens the resolved target file.
+        let (x, y) = point_for(&h, cx, 0, 2);
+        cx.simulate_click_with(w, x, y, true, false);
+        cx.draw(w);
+        assert!(
+            pump_until(cx, w, &h, timeout, |wb| {
+                wb.active_doc()
+                    .and_then(|o| o.doc.path.as_ref())
+                    .is_some_and(|p| {
+                        p.file_name().and_then(|n| n.to_str()) == Some("other.rs")
+                    })
+            }),
+            "ctrl-click did not open the document link; status: {:?}, active: {:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).active_doc().and_then(|o| o.doc.path.clone())
+        );
+        let active = wb(&h, cx).active.unwrap();
+        assert_eq!(text_of(&h, cx, active), "fn other() {}\n");
+        assert!(
+            wb(&h, cx)
+                .status_message
+                .as_deref()
+                .unwrap_or("")
+                .contains("Opened link: other.rs"),
+            "status: {:?}",
+            wb(&h, cx).status_message
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+

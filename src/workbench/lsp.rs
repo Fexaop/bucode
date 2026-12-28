@@ -20,8 +20,9 @@ use crate::model::syntax::Language;
 use crate::services::lsp::{
     CompletionItem, Diagnostic, LspCallback, LspClient, LspEvent, LspPosition, LspRequestTag,
     ServerSpec, TextEdit, WorkspaceEdit, command_available, parse_code_actions, parse_completion,
-    parse_hover, parse_inlay_hints, parse_locations, parse_signature_help, parse_symbols,
-    parse_text_edits, parse_workspace_edit, uri_from_path,
+    parse_document_highlights, parse_document_links, parse_hover, parse_inlay_hints,
+    parse_locations, parse_signature_help, parse_symbols, parse_text_edits, parse_workspace_edit,
+    uri_from_path,
 };
 
 use super::{CompletionState, HoverState, LINE_H, TEXT_PAD, Workbench};
@@ -274,12 +275,28 @@ impl Workbench {
         {
             self.inlay_requested = None;
         }
+        if self
+            .highlight_requested
+            .as_ref()
+            .is_some_and(|(p, _, _)| *p == key)
+        {
+            self.highlight_requested = None;
+        }
+        if self
+            .link_requested
+            .as_ref()
+            .is_some_and(|(p, _)| *p == key)
+        {
+            self.link_requested = None;
+        }
         if let Some(open) = self
             .docs
             .iter_mut()
             .find(|o| o.doc.path.as_ref().is_some_and(|p| Self::diag_key(p) == key))
         {
             open.inlay_hints.clear();
+            open.doc_highlights.clear();
+            open.doc_links.clear();
         }
         self.references.retain(|loc| Self::diag_key(&loc.path) != key);
         if self
@@ -353,8 +370,12 @@ impl Workbench {
         self.hover = None;
         self.signature_help = None;
         self.inlay_requested = None;
+        self.highlight_requested = None;
+        self.link_requested = None;
         for open in &mut self.docs {
             open.inlay_hints.clear();
+            open.doc_highlights.clear();
+            open.doc_links.clear();
         }
         self.references.clear();
         self.code_actions.clear();
@@ -372,49 +393,128 @@ impl Workbench {
         let version = self.docs[idx].doc.version;
         let lang = self.docs[idx].doc.language;
         let key = Self::diag_key(&path);
-        if self
+
+        // Inlay hints: document-scoped, version keyed.
+        if !self
             .inlay_requested
             .as_ref()
             .is_some_and(|(p, v)| *p == key && *v == version)
         {
-            return;
+            self.docs[idx].inlay_hints.clear();
+            let line_count = self.docs[idx].doc.line_count();
+            let last_line = line_count.saturating_sub(1);
+            let last_line_len = self.docs[idx].doc.line_len(last_line);
+            let last_line_text = self.docs[idx].doc.line(last_line).into_owned();
+            let last_character = utf16_col(&last_line_text, last_line_len);
+            let tag = LspRequestTag::InlayHints {
+                path: path.clone(),
+                version,
+            };
+            let sent = if let Some(client) = self.lsp_clients.get(&lang).cloned() {
+                client.request(
+                    "textDocument/inlayHint",
+                    json!({
+                        "textDocument": { "uri": uri_from_path(&path) },
+                        "range": {
+                            "start": { "line": 0, "character": 0 },
+                            "end": { "line": last_line, "character": last_character },
+                        },
+                    }),
+                    tag,
+                );
+                true
+            } else {
+                self.send_ext_language_request(
+                    "inlayHints",
+                    &path,
+                    lang.lsp_id().unwrap_or("plaintext"),
+                    0,
+                    0,
+                    Some((last_line as u32, last_character)),
+                    json!({}),
+                    tag,
+                )
+            };
+            if sent {
+                self.inlay_requested = Some((key.clone(), version));
+            }
         }
-        self.docs[idx].inlay_hints.clear();
-        let line_count = self.docs[idx].doc.line_count();
-        let last_line = line_count.saturating_sub(1);
-        let last_line_len = self.docs[idx].doc.line_len(last_line);
-        let last_line_text = self.docs[idx].doc.line(last_line).into_owned();
-        let last_character = utf16_col(&last_line_text, last_line_len);
-        let tag = LspRequestTag::InlayHints {
-            path: path.clone(),
-            version,
-        };
-        if let Some(client) = self.lsp_clients.get(&lang).cloned() {
-            client.request(
-                "textDocument/inlayHint",
-                json!({
-                    "textDocument": { "uri": uri_from_path(&path) },
-                    "range": {
-                        "start": { "line": 0, "character": 0 },
-                        "end": { "line": last_line, "character": last_character },
-                    },
-                }),
-                tag,
-            );
-            self.inlay_requested = Some((key, version));
-            return;
+
+        // Document highlights: cursor + version keyed.
+        let cursor = self.docs[idx].doc.cursor();
+        if !self
+            .highlight_requested
+            .as_ref()
+            .is_some_and(|(p, v, c)| *p == key && *v == version && *c == cursor)
+        {
+            self.docs[idx].doc_highlights.clear();
+            let line_text = self.docs[idx].doc.line(cursor.line).into_owned();
+            let character = utf16_col(&line_text, cursor.col);
+            let tag = LspRequestTag::DocumentHighlight {
+                path: path.clone(),
+                version,
+                pos: cursor,
+            };
+            let sent = if let Some(client) = self.lsp_clients.get(&lang).cloned() {
+                client.request(
+                    "textDocument/documentHighlight",
+                    json!({
+                        "textDocument": { "uri": uri_from_path(&path) },
+                        "position": { "line": cursor.line, "character": character },
+                    }),
+                    tag,
+                );
+                true
+            } else {
+                self.send_ext_language_request(
+                    "documentHighlight",
+                    &path,
+                    lang.lsp_id().unwrap_or("plaintext"),
+                    cursor.line as u32,
+                    character,
+                    None,
+                    json!({}),
+                    tag,
+                )
+            };
+            if sent {
+                self.highlight_requested = Some((key.clone(), version, cursor));
+            }
         }
-        if self.send_ext_language_request(
-            "inlayHints",
-            &path,
-            lang.lsp_id().unwrap_or("plaintext"),
-            0,
-            0,
-            Some((last_line as u32, last_character)),
-            json!({}),
-            tag,
-        ) {
-            self.inlay_requested = Some((key, version));
+
+        // Document links: document-scoped, version keyed.
+        if !self
+            .link_requested
+            .as_ref()
+            .is_some_and(|(p, v)| *p == key && *v == version)
+        {
+            self.docs[idx].doc_links.clear();
+            let tag = LspRequestTag::DocumentLink {
+                path: path.clone(),
+                version,
+            };
+            let sent = if let Some(client) = self.lsp_clients.get(&lang).cloned() {
+                client.request(
+                    "textDocument/documentLink",
+                    json!({ "textDocument": { "uri": uri_from_path(&path) } }),
+                    tag,
+                );
+                true
+            } else {
+                self.send_ext_language_request(
+                    "documentLink",
+                    &path,
+                    lang.lsp_id().unwrap_or("plaintext"),
+                    0,
+                    0,
+                    None,
+                    json!({}),
+                    tag,
+                )
+            };
+            if sent {
+                self.link_requested = Some((key.clone(), version));
+            }
         }
     }
 
@@ -704,6 +804,51 @@ impl Workbench {
         self.active_doc()
             .and_then(|o| o.doc.path.as_ref())
             .is_some_and(|p| Self::diag_key(p) == Self::diag_key(path))
+    }
+
+    /// If `pos` lies inside a stored document link for the active document,
+    /// open its target: local files load in the editor, external targets
+    /// surface their URI in the status bar. Returns true when a link handled
+    /// the click.
+    pub(super) fn open_document_link_at(&mut self, pos: Position) -> bool {
+        let Some(idx) = self.active else { return false };
+        if self.docs[idx].doc_links.is_empty() {
+            return false;
+        }
+        let line_text = self.docs[idx].doc.line(pos.line).into_owned();
+        let ucol = utf16_col(&line_text, pos.col);
+        let uline = pos.line as u32;
+        let link = self.docs[idx]
+            .doc_links
+            .iter()
+            .find(|link| {
+                let r = &link.range;
+                let after_start = uline > r.start.line
+                    || (uline == r.start.line && ucol >= r.start.character);
+                let before_end = uline < r.end.line
+                    || (uline == r.end.line && ucol <= r.end.character);
+                after_start && before_end
+            })
+            .cloned();
+        let Some(link) = link else {
+            return false;
+        };
+        if let Some(path) = link.path {
+            if path.exists() {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
+                self.load_file(&path);
+                self.status_message = Some(format!("Opened link: {name}"));
+                return true;
+            }
+        }
+        if let Some(target) = link.target {
+            self.status_message = Some(format!("Link: {target}"));
+            return true;
+        }
+        false
     }
 
     fn reject_no_lsp_target(&mut self) -> bool {
@@ -1112,6 +1257,43 @@ impl Workbench {
                     return;
                 }
                 self.docs[idx].inlay_hints = parse_inlay_hints(&value);
+            }
+            LspRequestTag::DocumentHighlight { path, version, pos } => {
+                let Ok(value) = result else {
+                    return;
+                };
+                let key = Self::diag_key(&path);
+                let Some(idx) = self
+                    .docs
+                    .iter()
+                    .position(|o| o.doc.path.as_ref().is_some_and(|p| Self::diag_key(p) == key))
+                else {
+                    return;
+                };
+                if self.docs[idx].doc.version != version {
+                    return;
+                }
+                if self.active == Some(idx) && self.docs[idx].doc.cursor() != pos {
+                    return;
+                }
+                self.docs[idx].doc_highlights = parse_document_highlights(&value);
+            }
+            LspRequestTag::DocumentLink { path, version } => {
+                let Ok(value) = result else {
+                    return;
+                };
+                let key = Self::diag_key(&path);
+                let Some(idx) = self
+                    .docs
+                    .iter()
+                    .position(|o| o.doc.path.as_ref().is_some_and(|p| Self::diag_key(p) == key))
+                else {
+                    return;
+                };
+                if self.docs[idx].doc.version != version {
+                    return;
+                }
+                self.docs[idx].doc_links = parse_document_links(&value);
             }
             LspRequestTag::SignatureHelp { path, pos } => {
                 let Ok(value) = result else {

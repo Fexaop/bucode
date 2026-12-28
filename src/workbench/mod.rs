@@ -186,6 +186,10 @@ pub struct OpenDoc {
     pub folds: HashSet<usize>,
     /// Provider-computed inline annotations ("inlay hints") for this document.
     pub inlay_hints: Vec<crate::services::lsp::InlayHint>,
+    /// Provider-computed document highlights for the active cursor position.
+    pub doc_highlights: Vec<crate::services::lsp::DocumentHighlight>,
+    /// Provider-computed document links (clickable ranges).
+    pub doc_links: Vec<crate::services::lsp::DocumentLink>,
     /// Additional cursor positions for multi-cursor editing (the document's
     /// own cursor/selection is the primary cursor).
     pub extra_cursors: Vec<Position>,
@@ -661,6 +665,8 @@ pub struct Workbench {
     pub lsp_output: Vec<String>,
     formatting_before_save: bool,
     inlay_requested: Option<(PathBuf, u64)>,
+    highlight_requested: Option<(PathBuf, u64, Position)>,
+    link_requested: Option<(PathBuf, u64)>,
     pub symbols: Vec<crate::services::lsp::SymbolItem>,
     pub references: Vec<crate::services::lsp::LspLocation>,
     pub code_actions: Vec<crate::services::lsp::CodeAction>,
@@ -809,6 +815,8 @@ impl Workbench {
             lsp_output: Vec::new(),
             formatting_before_save: false,
             inlay_requested: None,
+            highlight_requested: None,
+            link_requested: None,
             symbols: Vec::new(),
             references: Vec::new(),
             code_actions: Vec::new(),
@@ -988,6 +996,8 @@ impl Workbench {
                     fold_ranges_version: None,
                     folds: HashSet::new(),
                     inlay_hints: Vec::new(),
+                    doc_highlights: Vec::new(),
+                    doc_links: Vec::new(),
                     extra_cursors: Vec::new(),
                 });
                 self.active = Some(idx);
@@ -1029,6 +1039,8 @@ impl Workbench {
             fold_ranges_version: None,
             folds: HashSet::new(),
             inlay_hints: Vec::new(),
+            doc_highlights: Vec::new(),
+            doc_links: Vec::new(),
             extra_cursors: Vec::new(),
         });
         self.active = Some(self.docs.len() - 1);
@@ -2634,6 +2646,8 @@ impl Workbench {
                             fold_ranges_version: None,
                             folds: HashSet::new(),
                             inlay_hints: Vec::new(),
+                            doc_highlights: Vec::new(),
+                            doc_links: Vec::new(),
                             extra_cursors: Vec::new(),
                         })
                     }
@@ -2668,6 +2682,8 @@ impl Workbench {
                     fold_ranges_version: None,
                     folds: HashSet::new(),
                     inlay_hints: Vec::new(),
+                    doc_highlights: Vec::new(),
+                    doc_links: Vec::new(),
                     extra_cursors: Vec::new(),
                 })
             } else {

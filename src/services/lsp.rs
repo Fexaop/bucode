@@ -61,6 +61,15 @@ pub enum LspRequestTag {
         path: PathBuf,
         version: u64,
     },
+    DocumentHighlight {
+        path: PathBuf,
+        version: u64,
+        pos: Position,
+    },
+    DocumentLink {
+        path: PathBuf,
+        version: u64,
+    },
     ExecuteCommand {
         command: String,
     },
