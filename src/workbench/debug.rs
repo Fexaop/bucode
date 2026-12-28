@@ -804,10 +804,6 @@ struct ReverseConnectContinuation {
 
 #[derive(Clone, Debug)]
 struct PendingConnect {
-    is_primary: bool,
-    generation: u64,
-    config: LaunchConfig,
-    no_debug: bool,
     deferred: Option<DeferredPrimaryStart>,
     child_reverse: Option<ReverseConnectContinuation>,
 }
@@ -1263,7 +1259,6 @@ pub struct PendingDescriptorLaunch {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CompoundStartOutcome {
     Started,
-    Pending,
 }
 
 pub struct CompoundChild {
@@ -1440,7 +1435,6 @@ pub struct DebugState {
     pending_breakpoints: HashMap<i64, PendingBreakpointRequest>,
     pending_pause_rollbacks: HashMap<i64, PausedStateSnapshot>,
     pending_connects: HashMap<u64, PendingConnect>,
-    next_connect_id: u64,
     pending_bp_check: Option<PendingBreakpointCheck>,
     stop_hit_ids: Vec<i64>,
     initialized_sent: bool,
@@ -1514,7 +1508,6 @@ impl Default for DebugState {
             pending_breakpoints: HashMap::new(),
             pending_pause_rollbacks: HashMap::new(),
             pending_connects: HashMap::new(),
-            next_connect_id: 1,
             pending_bp_check: None,
             stop_hit_ids: Vec::new(),
             initialized_sent: false,
@@ -5357,19 +5350,6 @@ impl Workbench {
                 false
             }
         }
-    }
-
-    fn start_compound_child(
-        &mut self,
-        config: LaunchConfig,
-        no_debug: bool,
-        cx: &mut Context<Self>,
-    ) -> Result<(), String> {
-        let spec = self
-            .debug_adapter_spec(&config)
-            .map_err(|msg| format!("[{}] {msg}", config.name))?;
-        self.start_compound_child_with_spec(config, no_debug, spec, None, cx)
-            .map(|_| ())
     }
 
     fn start_compound_child_with_spec(
