@@ -1138,6 +1138,7 @@ function normalizeTaskProblemPattern(raw) {
 
 function resolveTaskProblemPattern(value) {
   if (typeof value === 'string') {
+    ensureProblemContributions();
     const key = value.replace(/^\$/, '').trim();
     const raw = state.problemPatterns.get(key);
     return raw ? normalizeTaskProblemPattern(raw) : null;
@@ -2406,11 +2407,13 @@ const bridge = {
     return state.workbench === true;
   },
   getSettingDefaults() {
+    ensureConfigContributions();
     return state.configDefaults;
   },
   getSettingDefault(key) {
     const k = String(key);
     if (!k || isUnsafeKey(k)) return { found: false };
+    ensureConfigContributions();
     return Object.prototype.hasOwnProperty.call(state.configDefaults, k)
       ? { found: true, value: state.configDefaults[k] }
       : { found: false };
@@ -2418,11 +2421,13 @@ const bridge = {
   getSettingSchema(key) {
     const k = String(key);
     if (!k || isUnsafeKey(k)) return null;
+    ensureConfigContributions();
     return Object.prototype.hasOwnProperty.call(state.configMeta, k) ? state.configMeta[k] : null;
   },
   getLanguageSettingDefaults(languageId) {
     const lang = String(languageId);
     if (!lang || isUnsafeKey(lang)) return {};
+    ensureConfigContributions();
     return Object.prototype.hasOwnProperty.call(state.languageConfigDefaults, lang)
       ? state.languageConfigDefaults[lang]
       : {};
@@ -2431,6 +2436,7 @@ const bridge = {
     const lang = String(languageId);
     const k = String(key);
     if (!lang || !k || isUnsafeKey(lang) || isUnsafeKey(k)) return { found: false };
+    ensureConfigContributions();
     const defaults = state.languageConfigDefaults[lang];
     if (!defaults || !Object.prototype.hasOwnProperty.call(defaults, k)) return { found: false };
     const meta = state.configMeta[k];
@@ -2597,7 +2603,8 @@ const bridge = {
     });
   },
   resolveProblemMatchers(names, cwd) {
-    if (!Array.isArray(names)) return [];
+    if (!Array.isArray(names) || names.length === 0) return [];
+    ensureProblemContributions();
     const out = [];
     for (const rawEntry of names) {
       let raw = null;
@@ -3463,6 +3470,57 @@ function recordConfigurationContributions(manifest, extensionId) {
   }
 }
 
+let configContributionsBuilt = false;
+let problemContributionsBuilt = false;
+
+function ensureConfigContributions() {
+  if (configContributionsBuilt) return;
+  configContributionsBuilt = true;
+  for (const ext of state.extensions) {
+    if (!ext || !ext.enabled || !ext.manifest) continue;
+    recordConfigurationContributions(ext.manifest, ext.id);
+  }
+}
+
+function ensureProblemContributions() {
+  if (problemContributionsBuilt) return;
+  problemContributionsBuilt = true;
+  for (const ext of state.extensions) {
+    if (!ext || !ext.enabled || !ext.manifest) continue;
+    const contributes = ext.manifest.contributes;
+    if (!contributes || typeof contributes !== 'object') continue;
+    const rawPatterns = Array.isArray(contributes.problemPatterns)
+      ? contributes.problemPatterns
+      : [];
+    for (const item of rawPatterns) {
+      if (!item || typeof item !== 'object' || typeof item.name !== 'string') continue;
+      const key = item.name.replace(/^\$/, '').trim();
+      if (!key || isUnsafeKey(key)) continue;
+      const safeItem = sanitizeJsonValue(item, new Set(), 0);
+      if (safeItem && typeof safeItem === 'object' && !Array.isArray(safeItem)) {
+        state.problemPatterns.set(key, safeItem);
+      }
+    }
+    const rawMatchers = Array.isArray(contributes.problemMatchers)
+      ? contributes.problemMatchers
+      : [];
+    for (const item of rawMatchers) {
+      if (typeof item === 'string') {
+        const key = item.replace(/^\$/, '').trim();
+        if (key && !isUnsafeKey(key)) state.problemMatchers.set(key, { name: item });
+        continue;
+      }
+      if (!item || typeof item !== 'object' || typeof item.name !== 'string') continue;
+      const key = item.name.replace(/^\$/, '').trim();
+      if (!key || isUnsafeKey(key)) continue;
+      const safeItem = sanitizeJsonValue(item, new Set(), 0);
+      if (safeItem && typeof safeItem === 'object' && !Array.isArray(safeItem)) {
+        state.problemMatchers.set(key, safeItem);
+      }
+    }
+  }
+}
+
 // The integrated workbench only renders these menu locations; consumers with
 // workbench=false (extension host API or tests) still receive every location.
 const WORKBENCH_MENU_LOCATIONS = new Set([
@@ -3473,8 +3531,10 @@ const WORKBENCH_MENU_LOCATIONS = new Set([
 
 function discoverExtensions() {
   const seenDirs = new Set();
-  const matcherRegistry = new Map();
-  const patternRegistry = new Map();
+  state.problemMatchers = new Map();
+  state.problemPatterns = new Map();
+  configContributionsBuilt = false;
+  problemContributionsBuilt = false;
   const selectedById = new Map();
   let orderCounter = 0;
   for (const dir of state.extensionsDirs) {
@@ -3596,7 +3656,6 @@ function discoverExtensions() {
       const mainRel = typeof manifest.main === 'string' && manifest.main ? manifest.main : 'index.js';
       const mainPath = nodePath.resolve(extensionDir, mainRel);
       const enabled = !state.disabledExtensions.has(id.toLowerCase());
-      if (enabled) recordConfigurationContributions(manifest, id);
       const contributes =
         manifest.contributes && typeof manifest.contributes === 'object'
           ? manifest.contributes
@@ -3889,37 +3948,6 @@ function discoverExtensions() {
           }
         }
       }
-      if (enabled && contributes) {
-        const rawPatterns = Array.isArray(contributes.problemPatterns)
-          ? contributes.problemPatterns
-          : [];
-        for (const item of rawPatterns) {
-          if (!item || typeof item !== 'object' || typeof item.name !== 'string') continue;
-          const key = item.name.replace(/^\$/, '').trim();
-          if (!key || isUnsafeKey(key)) continue;
-          const safeItem = sanitizeJsonValue(item, new Set(), 0);
-          if (safeItem && typeof safeItem === 'object' && !Array.isArray(safeItem)) {
-            patternRegistry.set(key, safeItem);
-          }
-        }
-        const rawMatchers = Array.isArray(contributes.problemMatchers)
-          ? contributes.problemMatchers
-          : [];
-        for (const item of rawMatchers) {
-          if (typeof item === 'string') {
-            const key = item.replace(/^\$/, '').trim();
-            if (key && !isUnsafeKey(key)) matcherRegistry.set(key, { name: item });
-            continue;
-          }
-          if (!item || typeof item !== 'object' || typeof item.name !== 'string') continue;
-          const key = item.name.replace(/^\$/, '').trim();
-          if (!key || isUnsafeKey(key)) continue;
-          const safeItem = sanitizeJsonValue(item, new Set(), 0);
-          if (safeItem && typeof safeItem === 'object' && !Array.isArray(safeItem)) {
-            matcherRegistry.set(key, safeItem);
-          }
-        }
-      }
       state.extensions.push({
         id,
         name,
@@ -3954,8 +3982,6 @@ function discoverExtensions() {
       });
     }
   }
-  state.problemMatchers = matcherRegistry;
-  state.problemPatterns = patternRegistry;
 }
 
 async function loadExtensionModule(mainPath) {
