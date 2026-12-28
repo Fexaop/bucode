@@ -72,8 +72,11 @@ Adapters can also be configured by type with `bucode.debugAdapters`.
 ## Extensions
 
 VS Code-compatible extension folders can be placed in
-`<config>/extensions/`, `<workspace>/.bucode/extensions/`, or
-`<workspace>/.vscode/extensions/`. The host requires `bun` on `PATH`; no npm
+`<config>/extensions/`. Workspace-local folders
+(`<workspace>/.bucode/extensions/` and `<workspace>/.vscode/extensions/`) are
+only loaded when the user opts in from `<config>/User/settings.json` with
+`"bucode.extensions.trustWorkspaceLocal": true`; workspace settings cannot
+grant this trust. The host requires `bun` on `PATH`; no npm
 install is needed. Open VSX search is available in the Extensions view, and
 local `.vsix` packages can be installed from its menu. Set
 `BUCODE_OPENVSX_URL` to use another Open VSX registry. Extensions can be

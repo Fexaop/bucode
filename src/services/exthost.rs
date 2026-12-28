@@ -1633,14 +1633,16 @@ impl Drop for HostInner {
 impl ExtensionHost {
     /// Default extensions directories scanned when
     /// [`ExtensionHostOptions::extensions_dir`] is `None`: the per-user
-    /// `<config>/extensions` directory, `<workspace>/.bucode/extensions`,
-    /// and standard VS Code extension directories (so installed VS Code
-    /// extensions/themes can be used directly).
+    /// `<config>/extensions` directory and standard VS Code extension
+    /// directories (so installed VS Code extensions/themes can be used
+    /// directly). Workspace-local extension directories are intentionally
+    /// excluded: a repository must not execute extension code just by being
+    /// opened. Callers that have an explicit trust decision may add
+    /// `<workspace>/.bucode/extensions` or `<workspace>/.vscode/extensions`
+    /// through `extensions_dirs`.
     pub fn default_extensions_dirs(workspace_root: Option<&Path>) -> Vec<PathBuf> {
         let mut dirs = vec![crate::model::settings::config_dir().join("extensions")];
-        if let Some(root) = workspace_root {
-            dirs.push(root.join(".bucode").join("extensions"));
-            dirs.push(root.join(".vscode").join("extensions"));
+        if workspace_root.is_some() {
             dirs.extend(vscode_extensions_dirs());
         }
         dirs

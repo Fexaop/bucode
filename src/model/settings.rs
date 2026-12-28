@@ -277,6 +277,25 @@ fn merge_values(base: &mut Value, overlay: &Value) {
 
 /// Raw merged settings JSON (user + workspace), for consumers like the
 /// extension host's `workspace.getConfiguration`.
+/// Whether the user explicitly opted into loading extensions bundled inside
+/// the opened workspace. Only the user-level settings file is consulted so a
+/// repository cannot trust itself through `.vscode/settings.json` or
+/// `.bucode/settings.json`. Defaults to false because workspace extension
+/// folders execute untrusted repository code.
+pub fn trust_workspace_local_extensions(config: &Path) -> bool {
+    let path = user_settings_path(config);
+    let Ok(text) = read_settings_text(&path) else {
+        return false;
+    };
+    let Ok(value) = parse_jsonc(&text) else {
+        return false;
+    };
+    value
+        .get("bucode.extensions.trustWorkspaceLocal")
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
 pub fn raw_settings(config: &Path, root: Option<&Path>) -> Value {
     let mut merged = Value::Object(Map::new());
     for path in settings_layers(config, root) {
@@ -866,6 +885,40 @@ mod tests {
         assert!(delete_workspace_setting(&ws, "theme").is_err());
         assert!(!outside.join("settings.json").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_local_extension_trust_requires_user_setting() {
+        let cfg = temp_dir("trust-cfg");
+        let root = temp_dir("trust-ws");
+        assert!(!trust_workspace_local_extensions(&cfg));
+
+        std::fs::create_dir_all(root.join(".vscode")).unwrap();
+        std::fs::write(
+            root.join(".vscode/settings.json"),
+            r#"{ "bucode.extensions.trustWorkspaceLocal": true }"#,
+        )
+        .unwrap();
+        assert!(
+            !trust_workspace_local_extensions(&cfg),
+            "workspace settings must not trust workspace extensions"
+        );
+
+        std::fs::create_dir_all(cfg.join("User")).unwrap();
+        std::fs::write(
+            cfg.join("User/settings.json"),
+            r#"{ "bucode.extensions.trustWorkspaceLocal": false }"#,
+        )
+        .unwrap();
+        assert!(!trust_workspace_local_extensions(&cfg));
+        std::fs::write(
+            cfg.join("User/settings.json"),
+            r#"{ "bucode.extensions.trustWorkspaceLocal": true }"#,
+        )
+        .unwrap();
+        assert!(trust_workspace_local_extensions(&cfg));
+        let _ = std::fs::remove_dir_all(&cfg);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

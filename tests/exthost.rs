@@ -744,12 +744,12 @@ exports.activate = function () {
 }
 
 #[test]
-fn default_extensions_dirs_include_workspace_local_dir() {
+fn default_extensions_dirs_exclude_workspace_local_dirs() {
     let workspace = PathBuf::from("/tmp/bucode-ws-example");
     let dirs = ExtensionHost::default_extensions_dirs(Some(&workspace));
     assert!(
-        dirs.iter().any(|d| d.ends_with(Path::new(".bucode/extensions"))),
-        "dirs: {dirs:?}"
+        dirs.iter().all(|d| !d.starts_with(&workspace)),
+        "workspace-local dirs must require explicit trust: {dirs:?}"
     );
     assert!(
         dirs.iter()

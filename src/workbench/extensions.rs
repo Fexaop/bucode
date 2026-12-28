@@ -1850,11 +1850,11 @@ impl Workbench {
             }
         }
 
-        let mut candidates = vec![
-            self.config_dir.join("extensions"),
-            root.join(".bucode").join("extensions"),
-            root.join(".vscode").join("extensions"),
-        ];
+        let mut candidates = vec![self.config_dir.join("extensions")];
+        if crate::model::settings::trust_workspace_local_extensions(&self.config_dir) {
+            candidates.push(root.join(".bucode").join("extensions"));
+            candidates.push(root.join(".vscode").join("extensions"));
+        }
         if self.config_dir == crate::model::settings::config_dir() {
             for dir in crate::services::exthost::vscode_extensions_dirs() {
                 if !candidates.contains(&dir) {

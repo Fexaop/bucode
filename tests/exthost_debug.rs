@@ -82,6 +82,21 @@ fn open_with_config(
     initial: Option<&Path>,
     config: &Path,
 ) -> WindowHandle<Workbench> {
+    // These tests keep their fixture extensions in <workspace>/.bucode/extensions,
+    // which requires the user-level workspace-extension trust opt-in.
+    let settings_path = config.join("User/settings.json");
+    std::fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
+    let mut settings = std::fs::read_to_string(&settings_path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    if let Some(obj) = settings.as_object_mut() {
+        obj.insert(
+            "bucode.extensions.trustWorkspaceLocal".into(),
+            serde_json::Value::Bool(true),
+        );
+    }
+    std::fs::write(&settings_path, serde_json::to_string_pretty(&settings).unwrap()).unwrap();
     let opts = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds {
             origin: point(px(0.0), px(0.0)),
