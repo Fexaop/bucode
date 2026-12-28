@@ -220,6 +220,36 @@ fn write_frame(writer: &mut impl Write, msg: &Value) -> std::io::Result<()> {
     writer.flush()
 }
 
+/// Terminate an adapter process without blocking the caller on `wait`: kill
+/// it, try one non-blocking reap, and hand any still-exiting child to a
+/// detached reaper thread.
+fn kill_and_reap_child(mut child: Child) {
+    let _ = child.kill();
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
+    let holder = Arc::new(Mutex::new(Some(child)));
+    let worker = Arc::clone(&holder);
+    let spawned = thread::Builder::new()
+        .name("bucode-dap-reap-child".into())
+        .spawn(move || {
+            let child = worker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(mut child) = child {
+                let _ = child.wait();
+            }
+        });
+    if spawned.is_err() {
+        // Thread exhaustion fallback: still reap so the child cannot linger as
+        // a zombie.
+        if let Some(mut child) = holder.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = child.wait();
+        }
+    }
+}
+
 struct Shared {
     tx: Mutex<Option<Sender<Value>>>,
     next_seq: AtomicI64,
@@ -269,9 +299,8 @@ impl Shared {
             let _ = socket.shutdown(Shutdown::Both);
         }
         let child = self.child.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(mut child) = child {
-            let _ = child.kill();
-            let _ = child.wait();
+        if let Some(child) = child {
+            kill_and_reap_child(child);
         }
     }
 }
@@ -330,16 +359,14 @@ impl DapClient {
         let stdin = match child.stdin.take() {
             Some(stdin) => stdin,
             None => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_and_reap_child(child);
                 return Err("no debug adapter stdin".into());
             }
         };
         let stdout = match child.stdout.take() {
             Some(stdout) => stdout,
             None => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_and_reap_child(child);
                 return Err("no debug adapter stdout".into());
             }
         };
@@ -604,23 +631,13 @@ pub fn connect_dap_server(host: &str, port: u16) -> Result<TcpStream, String> {
     let host = if host.is_empty() { "127.0.0.1" } else { host };
     let overall = Duration::from_secs(5);
     let deadline = Instant::now() + overall;
-    let (tx, rx) = std::sync::mpsc::channel();
-    let resolve_host = host.to_string();
-    thread::Builder::new()
-        .name("bucode-dap-resolve".into())
-        .spawn(move || {
-            let result = (resolve_host.as_str(), port)
-                .to_socket_addrs()
-                .map(|addrs| addrs.collect::<Vec<_>>())
-                .map_err(|e| e.to_string());
-            let _ = tx.send(result);
-        })
-        .map_err(|e| format!("cannot resolve debug adapter server {host}:{port}: {e}"))?;
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    let addrs = rx
-        .recv_timeout(remaining)
-        .map_err(|_| format!("timed out resolving debug adapter server {host}:{port}"))?
-        .map_err(|e| format!("cannot resolve debug adapter server {host}:{port}: {e}"))?;
+    // Callers that must stay responsive (the workbench) invoke this on a
+    // worker thread, so resolve inline instead of spawning a detached resolver
+    // thread that can outlive a timed-out attempt.
+    let addrs = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("cannot resolve debug adapter server {host}:{port}: {e}"))?
+        .collect::<Vec<_>>();
     let mut last_error = None;
     for addr in addrs {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -637,6 +654,26 @@ pub fn connect_dap_server(host: &str, port: u16) -> Result<TcpStream, String> {
         "cannot connect to debug adapter server {host}:{port}: {}",
         last_error.unwrap_or_else(|| "no addresses resolved".to_string())
     ))
+}
+
+/// Connect to a TCP debug adapter on a worker thread and start the DAP client
+/// once the socket is established. `on_done` runs on that worker thread.
+pub fn connect_server_async(
+    host: String,
+    port: u16,
+    on_event: DapCallback,
+    on_done: impl FnOnce(Result<DapClient, String>) + Send + 'static,
+) -> Result<(), String> {
+    let label_host = host.clone();
+    thread::Builder::new()
+        .name("bucode-dap-connect".into())
+        .spawn(move || {
+            let result = connect_dap_server(&host, port)
+                .and_then(|stream| DapClient::start_tcp(stream, on_event));
+            on_done(result);
+        })
+        .map(|_| ())
+        .map_err(|e| format!("cannot start debug adapter connector for {label_host}:{port}: {e}"))
 }
 
 // `dapts` models request/response/event payloads but deliberately leaves out
@@ -891,6 +928,28 @@ mod tests {
         let args = serde_json::from_value::<dapts::EvaluateArguments>(request.arguments).unwrap();
         assert_eq!(args.expression, "x");
         assert_eq!(args.frame_id, Some(7));
+    }
+
+    #[test]
+    fn connect_server_async_reports_worker_connection_failure() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let callback: DapCallback = Arc::new(|_| {});
+        connect_server_async(
+            "127.0.0.1".to_string(),
+            port,
+            callback,
+            move |result| {
+                let _ = tx.send(result.map(|_| ()));
+            },
+        )
+        .unwrap();
+        let result = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("connector callback should run");
+        assert!(result.is_err(), "closed port must fail to connect");
     }
 
     #[test]

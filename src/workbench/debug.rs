@@ -21,6 +21,7 @@ use crate::model::launch::{
 use crate::model::task::{TaskDefinition, TaskPlan, resolve_task_plan_tree};
 use crate::services::dap::{
     DapCallback, DapClient, DapEvent, DapResponse, DapReverseRequest, DapSpec,
+    connect_server_async,
 };
 use crate::services::exthost::{ExtDebugSession, ExtHostMessage};
 
@@ -804,9 +805,25 @@ struct ReverseConnectContinuation {
 }
 
 #[derive(Clone, Debug)]
-struct PendingConnect {
-    deferred: Option<DeferredPrimaryStart>,
-    child_reverse: Option<ReverseConnectContinuation>,
+enum PendingServerConnectTarget {
+    /// Primary session waiting for a TCP debug adapter connection.
+    Primary {
+        config: LaunchConfig,
+        deferred: DeferredPrimaryStart,
+        deferred_ext_ack: Option<i64>,
+    },
+    /// Compound child waiting for a TCP debug adapter connection.
+    Child {
+        config: LaunchConfig,
+        no_debug: bool,
+        generation: u64,
+        reverse: Option<ReverseConnectContinuation>,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct PendingServerConnect {
+    target: PendingServerConnectTarget,
 }
 
 fn dispose_dap_client_later(client: DapClient, delay_ms: u64) {
@@ -1498,7 +1515,8 @@ pub struct DebugState {
     pending: HashMap<i64, DapPending>,
     pending_breakpoints: HashMap<i64, PendingBreakpointRequest>,
     pending_pause_rollbacks: HashMap<i64, PausedStateSnapshot>,
-    pending_connects: HashMap<u64, PendingConnect>,
+    pending_connects: HashMap<u64, PendingServerConnect>,
+    next_connect_id: u64,
     pending_bp_check: Option<PendingBreakpointCheck>,
     stop_hit_ids: Vec<i64>,
     initialized_sent: bool,
@@ -1572,6 +1590,7 @@ impl Default for DebugState {
             pending_breakpoints: HashMap::new(),
             pending_pause_rollbacks: HashMap::new(),
             pending_connects: HashMap::new(),
+            next_connect_id: 1,
             pending_bp_check: None,
             stop_hit_ids: Vec::new(),
             initialized_sent: false,
@@ -1641,8 +1660,20 @@ impl DebugState {
             }
         }
         for (_, pending) in self.pending_connects.drain() {
-            if let Some(continuation) = pending.child_reverse {
-                respond_reverse_cancelled(continuation.response, reason);
+            match pending.target {
+                PendingServerConnectTarget::Primary {
+                    deferred_ext_ack: Some(request_id),
+                    ..
+                } => deferred_acks.push(request_id),
+                PendingServerConnectTarget::Primary {
+                    deferred_ext_ack: None,
+                    ..
+                } => {}
+                PendingServerConnectTarget::Child {
+                    reverse: Some(continuation),
+                    ..
+                } => respond_reverse_cancelled(continuation.response, reason),
+                PendingServerConnectTarget::Child { reverse: None, .. } => {}
             }
         }
         deferred_acks
@@ -1655,7 +1686,7 @@ impl DebugState {
             || self.pending_prelaunch_task_request.is_some()
             || self.pending_provider.is_some()
             || self.pending_descriptor.is_some()
-            || self.pending_connects.values().any(|pending| pending.deferred.is_some())
+            || !self.pending_connects.is_empty()
     }
 
     pub(crate) fn child_active(&self, index: usize) -> bool {
@@ -5472,57 +5503,173 @@ impl Workbench {
                 });
             });
         });
+        if let Some((host, port)) = spec.server.clone() {
+            let connect_id = self.debug.next_connect_id;
+            self.debug.next_connect_id = self.debug.next_connect_id.wrapping_add(1);
+            self.debug.pending_connects.insert(
+                connect_id,
+                PendingServerConnect {
+                    target: PendingServerConnectTarget::Primary {
+                        config,
+                        deferred,
+                        deferred_ext_ack,
+                    },
+                },
+            );
+            let sender = cx.ui_sender();
+            let weak = cx.weak_entity();
+            let spawned = connect_server_async(host.clone(), port, callback, move |result| {
+                let _ = sender.send(move |app| {
+                    weak.update(app, |wb, cx| {
+                        wb.finish_server_connect(connect_id, result, cx);
+                        cx.notify();
+                    });
+                });
+            });
+            if let Err(error) = spawned {
+                self.finish_server_connect(connect_id, Err(error), cx);
+                return false;
+            }
+            cx.notify();
+            return true;
+        }
         match DapClient::start(&spec, callback) {
             Ok(client) => {
-                self.debug.client = Some(client.clone());
-                self.debug.push_output(&format!(
-                    "Debug adapter '{}' started for {}",
-                    config.kind, config.name
-                ));
-                let init_args = Self::debug_initialize_args(&config.kind);
-                let seq = client.request_typed::<dapts::request::Initialize>(&init_args);
-                self.debug.pending.insert(seq, DapPending::Initialize);
-                self.debug.initialized_sent = false;
-                self.status_message = Some(format!(
-                    "Launching {}",
-                    self.debug
-                        .session_name
-                        .clone()
-                        .unwrap_or_else(|| config.name.clone())
-                ));
-                if let Some(request_id) = deferred_ext_ack {
-                    self.sync_exthost_debug();
-                    self.send_debug_ack(request_id, true, None, None);
-                }
-                self.debug.compound_stop_all = deferred.stop_all;
-                if !deferred.remaining.is_empty() {
-                    self.debug_start_compound_children(deferred.remaining, deferred.no_debug, cx);
-                }
-                cx.notify();
-                true
+                self.apply_primary_dap_connected(
+                    config,
+                    deferred,
+                    deferred_ext_ack,
+                    client,
+                    cx,
+                )
             }
-            Err(e) => {
-                self.debug.status = DebugStatus::Idle;
-                self.debug.session_name = None;
-                self.debug.session_type = None;
-                for request_id in self.debug.clear_session() {
-                    self.send_debug_ack(
-                        request_id,
-                        false,
-                        Some("debug launch failed".into()),
-                        None,
+            Err(e) => self.fail_primary_dap_start(deferred_ext_ack, e, cx),
+        }
+    }
+
+    fn apply_primary_dap_connected(
+        &mut self,
+        config: LaunchConfig,
+        deferred: DeferredPrimaryStart,
+        deferred_ext_ack: Option<i64>,
+        client: DapClient,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.debug.client = Some(client.clone());
+        self.debug.push_output(&format!(
+            "Debug adapter '{}' started for {}",
+            config.kind, config.name
+        ));
+        let init_args = Self::debug_initialize_args(&config.kind);
+        let seq = client.request_typed::<dapts::request::Initialize>(&init_args);
+        self.debug.pending.insert(seq, DapPending::Initialize);
+        self.debug.initialized_sent = false;
+        self.status_message = Some(format!(
+            "Launching {}",
+            self.debug
+                .session_name
+                .clone()
+                .unwrap_or_else(|| config.name.clone())
+        ));
+        if let Some(request_id) = deferred_ext_ack {
+            self.sync_exthost_debug();
+            self.send_debug_ack(request_id, true, None, None);
+        }
+        self.debug.compound_stop_all = deferred.stop_all;
+        if !deferred.remaining.is_empty() {
+            self.debug_start_compound_children(deferred.remaining, deferred.no_debug, cx);
+        }
+        cx.notify();
+        true
+    }
+
+    fn fail_primary_dap_start(
+        &mut self,
+        deferred_ext_ack: Option<i64>,
+        error: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.debug.status = DebugStatus::Idle;
+        self.debug.session_name = None;
+        self.debug.session_type = None;
+        for request_id in self.debug.clear_session() {
+            self.send_debug_ack(
+                request_id,
+                false,
+                Some("debug launch failed".into()),
+                None,
+            );
+        }
+        self.debug.push_output(&format!("Debug adapter error: {error}"));
+        self.status_message = Some(format!("Debug adapter failed: {error}"));
+        if let Some(request_id) = deferred_ext_ack {
+            self.sync_exthost_debug();
+            self.send_debug_ack(request_id, false, self.status_message.clone(), None);
+        }
+        cx.notify();
+        false
+    }
+
+    fn finish_server_connect(
+        &mut self,
+        connect_id: u64,
+        result: Result<DapClient, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pending) = self.debug.pending_connects.remove(&connect_id) else {
+            // The launch was cancelled or superseded while connecting; dropping
+            // the client closes any transport that was established.
+            return;
+        };
+        match pending.target {
+            PendingServerConnectTarget::Primary {
+                config,
+                deferred,
+                deferred_ext_ack,
+                ..
+            } => match result {
+                Ok(client) => {
+                    self.apply_primary_dap_connected(
+                        config,
+                        deferred,
+                        deferred_ext_ack,
+                        client,
+                        cx,
                     );
                 }
-                self.debug.push_output(&format!("Debug adapter error: {e}"));
-                self.status_message = Some(format!("Debug adapter failed: {e}"));
-                if let Some(request_id) = deferred_ext_ack {
-                    self.sync_exthost_debug();
-                    self.send_debug_ack(request_id, false, self.status_message.clone(), None);
+                Err(error) => {
+                    self.fail_primary_dap_start(deferred_ext_ack, error, cx);
                 }
-                cx.notify();
-                false
-            }
+            },
+            PendingServerConnectTarget::Child {
+                config,
+                no_debug,
+                generation,
+                reverse,
+            } => match result {
+                Ok(client) => {
+                    self.apply_child_dap_connected(
+                        config,
+                        no_debug,
+                        generation,
+                        client,
+                        reverse,
+                        cx,
+                    );
+                }
+                Err(error) => {
+                    let message = format!("[{}] Debug adapter error: {error}", config.name);
+                    if let Some(continuation) = reverse {
+                        self.debug_fail_reverse_continuation(continuation, message, cx);
+                    } else {
+                        self.debug.push_output(&message);
+                        self.status_message = Some(message);
+                        cx.notify();
+                    }
+                }
+            },
         }
+        cx.notify();
     }
 
     fn start_compound_child_with_spec(
@@ -5546,62 +5693,51 @@ impl Workbench {
                 });
             });
         });
+        if let Some((host, port)) = spec.server.clone() {
+            let connect_id = self.debug.next_connect_id;
+            self.debug.next_connect_id = self.debug.next_connect_id.wrapping_add(1);
+            self.debug.pending_connects.insert(
+                connect_id,
+                PendingServerConnect {
+                    target: PendingServerConnectTarget::Child {
+                        config: config.clone(),
+                        no_debug,
+                        generation: child_generation,
+                        reverse: reverse.clone(),
+                    },
+                },
+            );
+            let sender = cx.ui_sender();
+            let weak = cx.weak_entity();
+            let spawned = connect_server_async(host, port, callback, move |result| {
+                let _ = sender.send(move |app| {
+                    weak.update(app, |wb, cx| {
+                        wb.finish_server_connect(connect_id, result, cx);
+                        cx.notify();
+                    });
+                });
+            });
+            if let Err(error) = spawned {
+                self.debug.pending_connects.remove(&connect_id);
+                let message = format!("[{}] Debug adapter error: {error}", config.name);
+                if let Some(continuation) = reverse {
+                    self.debug_fail_reverse_continuation(continuation, message.clone(), cx);
+                }
+                return Err(message);
+            }
+            cx.notify();
+            return Ok(CompoundStartOutcome::Started);
+        }
         match DapClient::start(&spec, callback) {
             Ok(client) => {
-                let init_args = Self::debug_initialize_args(&config.kind);
-                let seq = client.request_typed::<dapts::request::Initialize>(&init_args);
-                let mut pending = HashMap::new();
-                pending.insert(seq, DapPending::Initialize);
-                let name = config.name.clone();
-                let kind = config.kind.clone();
-                self.debug.compound_children.push(CompoundChild {
-                    name: name.clone(),
-                    kind: kind.clone(),
-                    status: DebugStatus::Starting,
+                self.apply_child_dap_connected(
                     config,
                     no_debug,
-                    threads: Vec::new(),
-                    stack: Vec::new(),
-                    selected_frame: None,
-                    scopes: Vec::new(),
-                    variables: HashMap::new(),
-                    stop_reason: None,
-                    active_thread: None,
-                    expanded_vars: HashSet::new(),
-                    variable_paging: HashMap::new(),
+                    child_generation,
                     client,
-                    generation: child_generation,
-                    pending,
-                    pending_set_variables: HashMap::new(),
-                    pending_data_breakpoint_requests: HashMap::new(),
-                    stop_hit_ids: Vec::new(),
-                    pending_bp_check: None,
-                    pending_pause_rollbacks: HashMap::new(),
-                    pending_breakpoints: HashMap::new(),
-                    pending_function_breakpoints: HashMap::new(),
-                    pending_data_breakpoints: HashMap::new(),
-                    initialized_sent: false,
-                    launch_sent: false,
-                    config_done_sent: false,
-                    supports_config_done: false,
-                    supports_function_breakpoints: false,
-                    supports_data_breakpoints: false,
-                    supports_conditional_breakpoints: false,
-                    supports_hit_conditional_breakpoints: false,
-                    supports_log_points: true,
-                    supports_completions_request: false,
-                    console_completion_triggers: vec![".".to_string()],
-                    exception_filters: Vec::new(),
-                });
-                self.debug.push_output(&format!(
-                    "Debug adapter '{}' started for {} (compound)",
-                    kind, name
-                ));
-                self.debug_autosave();
-                if let Some(continuation) = reverse {
-                    self.debug_advance_reverse_continuation(continuation, cx);
-                }
-                cx.notify();
+                    reverse,
+                    cx,
+                );
                 Ok(CompoundStartOutcome::Started)
             }
             Err(e) => {
@@ -5612,6 +5748,71 @@ impl Workbench {
                 Err(message)
             }
         }
+    }
+
+    fn apply_child_dap_connected(
+        &mut self,
+        config: LaunchConfig,
+        no_debug: bool,
+        child_generation: u64,
+        client: DapClient,
+        reverse: Option<ReverseConnectContinuation>,
+        cx: &mut Context<Self>,
+    ) {
+        let init_args = Self::debug_initialize_args(&config.kind);
+        let seq = client.request_typed::<dapts::request::Initialize>(&init_args);
+        let mut pending = HashMap::new();
+        pending.insert(seq, DapPending::Initialize);
+        let name = config.name.clone();
+        let kind = config.kind.clone();
+        self.debug.compound_children.push(CompoundChild {
+            name: name.clone(),
+            kind: kind.clone(),
+            status: DebugStatus::Starting,
+            config,
+            no_debug,
+            threads: Vec::new(),
+            stack: Vec::new(),
+            selected_frame: None,
+            scopes: Vec::new(),
+            variables: HashMap::new(),
+            stop_reason: None,
+            active_thread: None,
+            expanded_vars: HashSet::new(),
+            variable_paging: HashMap::new(),
+            client,
+            generation: child_generation,
+            pending,
+            pending_set_variables: HashMap::new(),
+            pending_data_breakpoint_requests: HashMap::new(),
+            stop_hit_ids: Vec::new(),
+            pending_bp_check: None,
+            pending_pause_rollbacks: HashMap::new(),
+            pending_breakpoints: HashMap::new(),
+            pending_function_breakpoints: HashMap::new(),
+            pending_data_breakpoints: HashMap::new(),
+            initialized_sent: false,
+            launch_sent: false,
+            config_done_sent: false,
+            supports_config_done: false,
+            supports_function_breakpoints: false,
+            supports_data_breakpoints: false,
+            supports_conditional_breakpoints: false,
+            supports_hit_conditional_breakpoints: false,
+            supports_log_points: true,
+            supports_completions_request: false,
+            console_completion_triggers: vec![".".to_string()],
+            exception_filters: Vec::new(),
+        });
+        self.debug.push_output(&format!(
+            "Debug adapter '{}' started for {} (compound)",
+            kind, name
+        ));
+        self.debug_autosave();
+        if let Some(continuation) = reverse {
+            self.debug_advance_reverse_continuation(continuation, cx);
+        }
+        cx.notify();
     }
 
     fn debug_evaluate_watches(&mut self) {
