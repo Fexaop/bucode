@@ -481,11 +481,9 @@ impl Workbench {
     /// match; falls back to the classic colored language badges when the theme
     /// has no definition (or only an unloaded custom icon font).
     pub(super) fn file_icon_for(&self, lang: Language, _path: Option<&Path>, name: &str) -> Div {
-        if let Some(def) = self
-            .visible_icon_theme()
-            .file_definition(name, lang.lsp_id())
-        {
-            if let Some(el) = icon_definition_element(def) {
+        let theme = self.visible_icon_theme();
+        if let Some(def) = theme.file_definition(name, lang.lsp_id()) {
+            if let Some(el) = icon_definition_element(theme, def) {
                 return el;
             }
         }
@@ -494,8 +492,9 @@ impl Workbench {
 
     /// Icon element for a folder row.
     pub(super) fn folder_icon_for(&self, name: &str, expanded: bool) -> Div {
-        if let Some(def) = self.visible_icon_theme().folder_definition(name, expanded) {
-            if let Some(el) = icon_definition_element(def) {
+        let theme = self.visible_icon_theme();
+        if let Some(def) = theme.folder_definition(name, expanded) {
+            if let Some(el) = icon_definition_element(theme, def) {
                 return el;
             }
         }
@@ -508,9 +507,42 @@ impl Workbench {
     }
 }
 
-fn icon_definition_element(def: &IconDefinition) -> Option<Div> {
-    if let Some(src) = &def.icon_path_css {
-        return Some(div().class("icon").child(img().src(src.clone())));
+fn mask_layer(path: &str, overlay: bool) -> Option<Div> {
+    let decls = super::icons::mask_decls(path)?;
+    let mut el = div().class("icon-mask").style(decls.as_ref());
+    if overlay {
+        el = el.class("icon-mask-overlay");
+    }
+    Some(el)
+}
+
+fn icon_definition_element(theme: &IconTheme, def: &IconDefinition) -> Option<Div> {
+    // VS Code semantics:
+    // - usesCurrentColor masks the complete iconPath with currentColor.
+    // - otherwise iconPath is the base image and iconMaskPath overlays only
+    //   its foreground-tinted alpha (or renders alone as a full mask).
+    if theme.uses_current_color {
+        if let Some(src) = def
+            .icon_path_css
+            .as_deref()
+            .or(def.icon_mask_path_css.as_deref())
+        {
+            if let Some(mask) = mask_layer(src, false) {
+                return Some(div().class("icon").child(mask));
+            }
+        }
+    } else if let Some(src) = def.icon_path_css.as_deref() {
+        let mut el = div().class("icon").child(img().src(src.to_string()));
+        if let Some(mask_src) = def.icon_mask_path_css.as_deref() {
+            if let Some(mask) = mask_layer(mask_src, true) {
+                el = el.child(mask);
+            }
+        }
+        return Some(el);
+    } else if let Some(mask_src) = def.icon_mask_path_css.as_deref() {
+        if let Some(mask) = mask_layer(mask_src, false) {
+            return Some(div().class("icon").child(mask));
+        }
     }
     if let Some(style) = &def.glyph_style {
         if let Some(glyph) = &def.font_character {

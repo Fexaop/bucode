@@ -789,13 +789,10 @@ impl LanguageRegistry {
             }
         }
         self.compiled_configurations.remove(&key);
-        if let Some(builtin) = Language::builtin_from_id(id) {
-            self.warn_conflict_once(format!(
-                "bucode: contributed language '{}' conflicts with built-in language '{}'; built-in takes precedence",
-                id,
-                builtin.name()
-            ));
-        }
+        // Extensions routinely re-contribute built-in language ids (json, xml,
+        // rust, ...). Built-ins intentionally take precedence, so that expected
+        // collision is kept quiet; only actionable extension-vs-extension
+        // conflicts are diagnosed below.
         self.custom[idx as usize] = CustomLanguageInfo {
             id: id.to_string(),
             name,
@@ -808,14 +805,9 @@ impl LanguageRegistry {
         for raw in &spec.extensions {
             let ext = raw.trim().trim_start_matches('.').to_lowercase();
             if !ext.is_empty() {
-                if let Some(builtin) = Language::builtin_from_extension(&ext) {
-                    self.warn_conflict_once(format!(
-                        "bucode: contributed language '{}' extension '.{}' conflicts with built-in language '{}'; built-in takes precedence",
-                        id,
-                        ext,
-                        builtin.name()
-                    ));
-                }
+                // Built-in extension ownership intentionally wins; keep this
+                // expected collision silent while still warning when one
+                // extension claims another extension's extension.
                 if let Some(&owner) = self.by_ext.get(&ext) {
                     if owner != idx {
                         let owner_id = self
@@ -2765,6 +2757,31 @@ mod tests {
         reg.register_language(&second);
         assert!(reg.reported_conflicts.contains(
             "bucode: contributed language 'bucode-warn-dedupe-b' extension '.bwarn' conflicts with language 'bucode-warn-dedupe-a'"
+        ));
+        assert_eq!(reg.reported_conflicts.len(), 1);
+    }
+
+    #[test]
+    fn builtin_language_collisions_stay_quiet_but_extension_conflicts_warn() {
+        let mut reg = LanguageRegistry::default();
+        let builtin_spec = LanguageSpec {
+            id: "rust".into(),
+            extensions: vec!["rs".into()],
+            ..Default::default()
+        };
+        reg.register_language(&builtin_spec);
+        assert!(reg.reported_conflicts.is_empty());
+        assert_eq!(Language::from_id("rust"), Language::Rust);
+        assert_eq!(Language::from_path(Path::new("main.rs")), Language::Rust);
+
+        let competing = LanguageSpec {
+            id: "bucode-quiet-conflict-test".into(),
+            extensions: vec!["rs".into()],
+            ..Default::default()
+        };
+        reg.register_language(&competing);
+        assert!(reg.reported_conflicts.contains(
+            "bucode: contributed language 'bucode-quiet-conflict-test' extension '.rs' conflicts with language 'rust'"
         ));
         assert_eq!(reg.reported_conflicts.len(), 1);
     }

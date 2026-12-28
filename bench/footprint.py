@@ -1,19 +1,24 @@
 #!/usr/bin/env python3
 """Measure installed footprint (logical bytes and file count) of each editor.
 
-bucode ships as a single binary; the other editors are measured over their
-installation directory (rscode release tree, VS Code /usr/share/code, Zed's
-/usr/lib/zed plus its zeditor CLI wrapper when present). Logical size is the
-sum of file sizes, matching package installed-size accounting; allocated disk
-usage can differ with filesystem compression/sparse files. Symlinks are not
-followed: symlinked files count by their link size, and symlinked directories
-are not traversed.
+bucode ships as a single binary plus an external Bun runtime (default `bun` on
+PATH) that it requires for the extension host; the other editors are measured
+over their installation directory (rscode release tree, VS Code /usr/share/code,
+Zed's /usr/lib/zed plus its zeditor CLI wrapper when present). `install_bytes`
+covers only each editor's own installation; bucode's external Bun runtime is
+reported separately and added in `total_with_runtime_bytes` so the install
+footprint keeps its original meaning while the runtime requirement is visible.
+Logical size is the sum of file sizes, matching package installed-size
+accounting; allocated disk usage can differ with filesystem compression/sparse
+files. Symlinks are not followed: symlinked files count by their link size,
+and symlinked directories are not traversed.
 """
 import argparse
 import json
 import os
 import platform
 import shutil
+import subprocess
 import sys
 import time
 
@@ -44,10 +49,36 @@ def measure_path(path):
     return total, count
 
 
+def bun_runtime():
+    """Locate and measure the external Bun runtime bucode uses for extensions."""
+    found = shutil.which('bun')
+    if not found:
+        return None
+    path = os.path.realpath(found)
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return None
+    version = 'unknown'
+    try:
+        result = subprocess.run([path, '--version'], capture_output=True, text=True,
+                                timeout=5, check=False)
+        if result.returncode == 0 and result.stdout.strip():
+            version = result.stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return {
+        'path': path,
+        'version': version,
+        'bytes': stat.st_size,
+        'sha256': harness.file_sha256(path),
+    }
+
+
 def install_paths(app):
     binary = os.path.realpath(app.binary)
     if app.name == 'bucode':
-        return [binary], 'single executable (no runtime bundle)'
+        return [binary], 'single executable plus external Bun runtime (extension host)'
     if app.name == 'rscode':
         return [os.path.dirname(binary)], 'extracted release directory'
     if app.name == 'vscode':
@@ -89,31 +120,49 @@ def main():
     args = parser.parse_args()
     apps = harness.make_apps([name.strip() for name in args.apps.split(',') if name.strip()])
 
+    bun = bun_runtime()
     rows = []
     for app in apps:
         paths, note = install_paths(app)
         paths = dedupe_paths(paths)
-        total_bytes = 0
-        total_files = 0
+        install_bytes = 0
+        install_files = 0
         for path in paths:
             size, count = measure_path(path)
-            total_bytes += size
-            total_files += count
+            install_bytes += size
+            install_files += count
         binary_bytes = os.stat(app.binary).st_size
+        external = None
+        if app.name == 'bucode':
+            if bun:
+                external = bun
+                note = 'single executable plus external Bun runtime (extension host)'
+            else:
+                note = 'single executable (external Bun runtime not found on PATH; extension host needs bun)'
+        external_bytes = external['bytes'] if external else 0
+        total_bytes = install_bytes + external_bytes
         rows.append({
             'app': app.name,
             'version': app.version,
             'binary': app.binary,
             'binary_bytes': binary_bytes,
             'install_paths': ':'.join(paths),
-            'install_bytes': total_bytes,
-            'install_mib': round(total_bytes / 1024 / 1024, 2),
-            'install_files': total_files,
+            'install_bytes': install_bytes,
+            'install_mib': round(install_bytes / 1024 / 1024, 2),
+            'install_files': install_files,
+            'external_runtime_path': external['path'] if external else '',
+            'external_runtime_version': external['version'] if external else '',
+            'external_runtime_bytes': external_bytes,
+            'external_runtime_mib': round(external_bytes / 1024 / 1024, 2),
+            'total_with_runtime_bytes': total_bytes,
+            'total_with_runtime_mib': round(total_bytes / 1024 / 1024, 2),
             'note': note,
         })
 
     columns = ['app', 'version', 'binary', 'binary_bytes', 'install_paths', 'install_bytes',
-               'install_mib', 'install_files', 'note']
+               'install_mib', 'install_files', 'external_runtime_path', 'external_runtime_version',
+               'external_runtime_bytes', 'external_runtime_mib', 'total_with_runtime_bytes',
+               'total_with_runtime_mib', 'note']
     out = os.path.abspath(args.out)
     os.makedirs(os.path.dirname(out), exist_ok=True)
     tmp = out + '.tmp'
@@ -122,11 +171,17 @@ def main():
         for row in rows:
             file.write('\t'.join(str(row[col]) for col in columns) + '\n')
     os.replace(tmp, out)
+    apps_meta = {}
+    for app in apps:
+        entry = {'version': app.version, 'binary': app.binary,
+                 'sha256': harness.file_sha256(app.binary)}
+        if app.name == 'bucode':
+            entry['external_runtime'] = dict(bun) if bun else None
+        apps_meta[app.name] = entry
     meta = {
         'date': time.strftime('%Y-%m-%d %H:%M:%S %Z'),
         'python': platform.python_version(),
-        'apps': {app.name: {'version': app.version, 'binary': app.binary,
-                            'sha256': harness.file_sha256(app.binary)} for app in apps},
+        'apps': apps_meta,
     }
     meta_out = harness.meta_path(out)
     tmp_meta = meta_out + '.tmp'
@@ -134,11 +189,20 @@ def main():
         json.dump(meta, file, indent=2)
     os.replace(tmp_meta, meta_out)
 
-    print('| Editor | Version | Executable | Install footprint | Files |')
-    print('|---|---|---:|---:|---:|')
+    print('| Editor | Version | Executable | Install footprint | External runtime | Total footprint | Files |')
+    print('|---|---|---:|---:|---:|---:|---:|')
     for row in rows:
+        if row['external_runtime_path']:
+            external = f"{row['external_runtime_mib']:.1f} MiB"
+            total = f"{row['total_with_runtime_mib']:.1f} MiB"
+        elif row['app'] == 'bucode':
+            external = 'missing (needs bun)'
+            total = '—'
+        else:
+            external = '—'
+            total = f"{row['total_with_runtime_mib']:.1f} MiB"
         print(f"| {row['app']} | {row['version']} | {row['binary_bytes'] / 1024 / 1024:.1f} MiB | "
-              f"{row['install_mib']:.1f} MiB | {row['install_files']:,} |")
+              f"{row['install_mib']:.1f} MiB | {external} | {total} | {row['install_files']:,} |")
     print(f'wrote {out}')
 
 

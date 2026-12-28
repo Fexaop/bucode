@@ -91,6 +91,19 @@ def meta_path(out):
     return os.path.splitext(out)[0] + '.meta.json'
 
 
+def build_app_meta(apps):
+    """Metadata identifying every editor binary used by a benchmark run."""
+    return {
+        app.name: {
+            'version': app.version,
+            'binary': app.binary,
+            'flags': app.flags,
+            'sha256': file_sha256(app.binary),
+        }
+        for app in apps
+    }
+
+
 def read_text(path):
     try:
         with open(path) as file:
@@ -162,6 +175,21 @@ def wait_ready(cpu_log, shown, start, timeout):
     raise TimeoutError(f'cpu did not settle within {timeout}s')
 
 
+def wait_extension_answer(marker, start, timeout):
+    """Wait for the fixture's timestamp file and return launch-to-answer seconds."""
+    deadline = time.time() + timeout
+    while True:
+        text = read_text(marker).strip()
+        if text:
+            try:
+                return round(float(text) - start, 3)
+            except ValueError:
+                pass
+        if time.time() >= deadline:
+            raise TimeoutError(f'test extension did not answer within {timeout:g} s')
+        time.sleep(0.05)
+
+
 def parse_sampler_output(text):
     lines = [line for line in text.splitlines() if line.strip()]
     if not lines:
@@ -198,21 +226,129 @@ def kill_group(proc):
             pass
 
 
+def start_sampler(cpu_log, app_log_path):
+    """Start the sampler and wait until it is ready for the app's pid."""
+    proc = subprocess.Popen(
+        [sys.executable, os.path.join(HERE, 'sampler.py'), 'watch', '-', cpu_log, app_log_path],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    ready = proc.stdout.readline().strip()
+    if ready != 'ready':
+        err = proc.stderr.read().strip()
+        proc.kill()
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+        raise RuntimeError(f'sampler did not start: {ready or err[:200]!r}')
+    return proc
+
+
+def launch_app(cmd, app_env, app_log_path, cpu_log):
+    """Launch an app with an already-running sampler attached to its root pid."""
+    os.makedirs(os.path.dirname(app_log_path), exist_ok=True)
+    log_file = open(app_log_path, 'ab')
+    sampler_proc = start_sampler(cpu_log, app_log_path)
+    try:
+        start = time.time()
+        proc = subprocess.Popen(cmd, env=app_env, stdin=subprocess.DEVNULL, stdout=log_file,
+                                stderr=subprocess.STDOUT, start_new_session=True)
+        sampler_proc.stdin.write(f'{proc.pid}\n')
+        sampler_proc.stdin.flush()
+        return proc, sampler_proc, log_file, start
+    except Exception:
+        if sampler_proc.poll() is None:
+            sampler_proc.kill()
+            try:
+                sampler_proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+        log_file.close()
+        raise
+
+
 def quit_app(win_id, root_pid, pids, timeout=30.0):
     """Send WM_DELETE_WINDOW and wait until every tracked process is gone."""
     tracked = set(pids) | {root_pid}
     started = time.time()
     xwin.send_quit(win_id)
     deadline = started + timeout
-    while time.time() < deadline:
+    next_scan = started
+    while True:
         if not any(alive(pid) for pid in tracked):
             return time.time() - started
-        # catch children spawned after the snapshot
-        listed = sampler.list_processes()
-        members = sampler.grow({key for key in listed if key[0] == root_pid}, listed)
-        tracked |= {pid for pid, _ in members}
-        time.sleep(0.05)
-    return None
+        now = time.time()
+        if now >= deadline:
+            return None
+        if now >= next_scan:
+            # Catch children spawned after the snapshot; rescanning all of
+            # /proc every 50 ms while polling pids every 5 ms keeps the floor
+            # of this measurement around 5 ms instead of ~65 ms.
+            listed = sampler.list_processes()
+            members = sampler.grow({key for key in listed if key[0] == root_pid}, listed)
+            tracked |= {pid for pid, _ in members}
+            next_scan = now + 0.05
+        time.sleep(0.005)
+
+
+def apply_exthost_log_pid(metrics, app_log_path, process_details):
+    """Recover VS Code's extension-host pid from the line it logs on exit.
+
+    Electron overwrites /proc/<pid>/cmdline on Linux, so the command-line
+    matcher in sampler.py cannot identify the extension host; the main log
+    prints its pid only when it exits, after the sampler has finished.
+    """
+    found = re.findall(r'Extension host with pid (\d+)', read_text(app_log_path))
+    if not found:
+        return
+    target = int(found[-1])
+    for pid, pss, _ in process_details:
+        if pid == target:
+            metrics['exthost_pss_mib'] = pss
+            metrics['exthost_processes'] = 1
+            return
+
+
+def shutdown_app(proc, pids=(), win_id=None, timeout=10.0):
+    """Ask the app to quit, wait for its tree, then force-kill leftovers."""
+    tracked = set(pids) | {proc.pid}
+    if win_id is not None:
+        try:
+            xwin.send_quit(win_id)
+        except Exception:
+            pass
+    deadline = time.time() + timeout
+    next_scan = time.time()
+    while True:
+        if not any(alive(pid) for pid in tracked):
+            break
+        now = time.time()
+        if now >= deadline:
+            break
+        if now >= next_scan:
+            listed = sampler.list_processes()
+            members = sampler.grow({key for key in listed if key[0] == proc.pid}, listed)
+            tracked |= {pid for pid, _ in members}
+            next_scan = now + 0.05
+        time.sleep(0.005)
+    leftover = [pid for pid in tracked if alive(pid)]
+    if leftover:
+        if alive(proc.pid):
+            kill_group(proc)
+        for pid in leftover:
+            if pid != proc.pid and alive(pid):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+    try:
+        proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        kill_group(proc)
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 class App:
@@ -237,20 +373,27 @@ class App:
 
     def environment(self, data_dir, base):
         env = dict(base)
+        # Never inherit an editor's IPC/extension environment when a benchmark
+        # is launched from inside an editor terminal.
+        for key in list(env):
+            if key == 'VSCODE_EXTENSIONS' or key.startswith((
+                'VSCODE_IPC_', 'VSCODE_CWD', 'VSCODE_AMD_ENTRYPOINT', 'VSCODE_NLS_CONFIG',
+                'VSCODE_CODE_CACHE_PATH', 'VSCODE_PID', 'VSCODE_HANDLES_',
+            )) or key == 'ELECTRON_RUN_AS_NODE':
+                env.pop(key, None)
+        # Isolate config, data, caches and state for every editor, not only
+        # bucode/Zed: bucode discovers ~/.vscode/extensions through HOME, and
+        # rscode/VS Code must not pick up host caches or personal extensions.
+        env['HOME'] = f'{data_dir}/home'
+        env['XDG_CONFIG_HOME'] = f'{data_dir}/config'
+        env['XDG_DATA_HOME'] = f'{data_dir}/data'
+        env['XDG_CACHE_HOME'] = f'{data_dir}/cache'
+        env['XDG_STATE_HOME'] = f'{data_dir}/state'
+        env['ELECTRON_OZONE_PLATFORM_HINT'] = 'x11'
         if self.name == 'bucode':
             env['BUCODE_CONFIG_DIR'] = f'{data_dir}/user-data'
-            # bucode discovers extensions from the user's ~/.vscode/extensions;
-            # isolate HOME so the matched "no bundled extensions" profile does
-            # not pick up the host's personal VS Code extensions.
-            env['HOME'] = f'{data_dir}/home'
         elif self.name == 'rscode':
             env['VSCODE_GPUI_EXTENSIONS'] = f'{data_dir}/builtin-extensions'
-        elif self.name == 'zed':
-            # Keep config, state, caches and logs entirely inside the scratch dir.
-            env['HOME'] = f'{data_dir}/home'
-            env['XDG_CONFIG_HOME'] = f'{data_dir}/config'
-            env['XDG_DATA_HOME'] = f'{data_dir}/data'
-            env['XDG_CACHE_HOME'] = f'{data_dir}/cache'
         return env
 
 
@@ -263,7 +406,8 @@ def prepare_data_dir(app, data, settings=None):
     os.makedirs(extensions, exist_ok=True)
     os.makedirs(builtins, exist_ok=True)
     os.makedirs(os.path.join(data, 'shared-data'), exist_ok=True)
-    os.makedirs(os.path.join(data, 'home'), exist_ok=True)
+    for sub in ('home', 'config', 'data', 'cache', 'state'):
+        os.makedirs(os.path.join(data, sub), exist_ok=True)
     with open(os.path.join(user_data, 'User', 'settings.json'), 'w') as file:
         json.dump(SETTINGS if settings is None else settings, file)
     if app.name == 'zed':
@@ -274,9 +418,6 @@ def prepare_data_dir(app, data, settings=None):
         # solid-caret setting to Zed's own key and pre-trust workspaces so the
         # first-run restricted-mode prompt does not block the editor.
         os.makedirs(os.path.join(user_data, 'config'), exist_ok=True)
-        os.makedirs(os.path.join(data, 'config'), exist_ok=True)
-        for sub in ('data', 'cache'):
-            os.makedirs(os.path.join(data, sub), exist_ok=True)
         zed_settings = {
             'disable_ai': True,
             'auto_update': False,
@@ -436,22 +577,10 @@ def run_once(app, data_dir, folder, env, long_run, args, scratch, round_index):
     marker = os.path.join(data_dir, 'first-call')
     if os.path.exists(marker):
         os.remove(marker)
-    start = time.time()
-    log_file = open(app_log_path, 'ab')
-    try:
-        proc = subprocess.Popen(cmd, env=app_env, stdin=subprocess.DEVNULL, stdout=log_file,
-                                stderr=subprocess.STDOUT, start_new_session=True)
-    except Exception:
-        log_file.close()
-        raise
-    sampler_proc = None
+    proc, sampler_proc, log_file, start = launch_app(cmd, app_env, app_log_path, cpu_log)
     metrics = {'app': app.name, 'round': round_index, 'long': int(long_run)}
     win_id = None
     try:
-        sampler_proc = subprocess.Popen(
-            [sys.executable, os.path.join(HERE, 'sampler.py'), 'watch', str(proc.pid), cpu_log, app_log_path],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        )
         found = xwin.wait_new(before, 60.0)
         if found is None:
             raise TimeoutError('no window in 60 s')
@@ -461,18 +590,7 @@ def run_once(app, data_dir, folder, env, long_run, args, scratch, round_index):
         metrics['ready_s'] = round(ready_at - start, 3)
         metrics['cpu_s'] = round(cpu_at_ready, 3)
         if app.name != 'zed':
-            extension_deadline = time.time() + 180.0
-            while True:
-                text = read_text(marker).strip()
-                if text:
-                    try:
-                        metrics['extension_s'] = round(float(text) - start, 3)
-                        break
-                    except ValueError:
-                        pass
-                if time.time() >= extension_deadline:
-                    raise TimeoutError('test extension did not answer within 180 s')
-                time.sleep(0.05)
+            metrics['extension_s'] = wait_extension_answer(marker, start, 180.0)
         if long_run:
             target = start + args.idle_from
             while time.time() < target:
@@ -519,16 +637,7 @@ def run_once(app, data_dir, folder, env, long_run, args, scratch, round_index):
         except subprocess.TimeoutExpired:
             pass
         if long_run and app.name == 'vscode':
-            # VS Code overwrites its process argv on Linux, so its extension host
-            # can miss the command-line match. Its main log names the pid on exit.
-            found_pids = re.findall(r'Extension host with pid (\d+)', read_text(app_log_path))
-            if found_pids:
-                target = int(found_pids[-1])
-                for pid, pss, _ in info['_processes_detail']:
-                    if pid == target:
-                        metrics['exthost_pss_mib'] = pss
-                        metrics['exthost_processes'] = 1
-                        break
+            apply_exthost_log_pid(metrics, app_log_path, info['_processes_detail'])
         return metrics
     except Exception as exc:  # noqa: BLE001 - benchmark harness reports the failure
         metrics['error'] = f'{type(exc).__name__}: {exc}'
@@ -754,9 +863,7 @@ def main():
             'fixture': os.path.relpath(FIXTURE, REPO),
             'configuration': 'matched: no bundled extensions, same test extension in bucode/rscode/VS Code; '
                              'Zed has no VS Code extension API so it runs clean without the fixture',
-            'apps': {app.name: {'version': app.version, 'binary': app.binary, 'flags': app.flags,
-                                'sha256': file_sha256(app.binary)}
-                     for app in apps},
+            'apps': build_app_meta(apps),
             'python': platform.python_version(),
         }
         cpuinfo = read_text('/proc/cpuinfo')

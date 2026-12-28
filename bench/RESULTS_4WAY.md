@@ -16,6 +16,17 @@ plain-text typing, and 3.46 before large-file opening.
 This replaces the earlier three-way matched run in [`RESULTS.md`](RESULTS.md) for
 current comparisons. The earlier run is kept as history.
 
+> **Harness revision note (2026-12-28):** The 2026-12-27 rows below are kept as
+> recorded. They predate harness fixes (sampler attached before app launch,
+> 5 ms quit polling, isolated `HOME`/XDG dirs for every editor, `openfile.py`
+> marker reset and VS Code extension-host PSS recovery), so re-run before
+> comparing new results directly with these historical rows. Two prose
+> corrections: Xvfb was not a controlled software-rendering setup (Zed selected
+> the host NVIDIA GPU via Vulkan under Xvfb and rscode uses wgpu), so timings
+> depend on host GPU/drivers; and bucode's 15.3 MiB install figure excludes its
+> external Bun runtime (84.5 MiB for Bun 1.4.5 here, ~99.8 MiB total;
+> `bench/footprint.py` now reports it separately).
+
 ## Matched configuration
 
 All four editors open the same folder (`/tmp/rscode-probe`, the rscode checkout:
@@ -254,8 +265,8 @@ editor, up-only with no leftover damage (solid caret). No timeouts/errors.
 bucode's scroll-to-first-paint median is **7.9× faster than rscode**, **2.1×
 faster than VS Code**, and **11.2× faster than Zed**. Scroll p95 is 6.66 ms for
 bucode, 12.90 ms for VS Code, 37.26 ms for rscode and 53.48 ms for Zed. This is
-wheel-event-to-first-damage on software-rendered Xvfb, not a full 60 Hz frame-time
-benchmark.
+wheel-event-to-first-damage on Xvfb (editors may use host GPU backends; see
+Caveats), not a full 60 Hz frame-time benchmark.
 
 ## Opening large files in the UI
 
@@ -347,10 +358,14 @@ plus `/usr/bin/zeditor`.
 | Zed | 1.32.0 | 303.2 MiB (317,924,104 B) | 306.1 MiB (321,016,712 B) | 2 |
 
 bucode's single binary is **27.6× smaller** than rscode's install tree,
-**62.2× smaller** than VS Code's, and **20.0× smaller** than Zed's. rscode's
-archive is mostly bundled assets/resources; VS Code's install includes Electron
-and built-in product resources; Zed ships one large Rust binary plus its CLI
-wrapper.
+**62.2× smaller** than VS Code's, and **20.0× smaller** than Zed's. That
+comparison excludes bucode's required external Bun runtime (84.5 MiB for Bun
+1.4.5 on this machine): including it, bucode is ~99.8 MiB, still ~4.2× smaller
+than rscode, ~9.5× smaller than VS Code and ~3.1× smaller than Zed. `bench/footprint.py`
+now reports the external runtime and total separately; the 2026-12-27 TSV has
+only `install_bytes`. rscode's archive is mostly bundled assets/resources; VS
+Code's install includes Electron and built-in product resources; Zed ships one
+large Rust binary plus its CLI wrapper.
 
 ## How to read it
 
@@ -382,18 +397,21 @@ threads, 110 FDs, 306 MiB install. It cannot run the VS Code test extension, so
 its extension activation is n/a and its extension-host memory is 0. On this Xvfb
 setup its typing and scrolling paint at ~50 ms median (VS Code ~9–10 ms,
 rscode ~34–35 ms, bucode ~2–4 ms); the near-50 ms band appears to reflect its
-software-rendered frame pacing under Xvfb, and one large-file typing round had a
-bimodal fast/slow paint pattern.
+Xvfb frame pacing and render path (see Caveats), and one large-file typing round
+had a bimodal fast/slow paint pattern.
 
 ## Caveats and limits
 
-- **Software-rendered Xvfb.** All runs use `Xvfb 1600×1000×24` with no GPU. That
-  is intentional for reproducibility and off-screen isolation, but frame/typing/
-  scroll timings are not the same as a physical compositor at 60/120/144 Hz with
-  GPU acceleration. In particular, repeated medians near ~16.7/33.3/50 ms
-  (rscode ~34 ms, Zed ~50 ms) are consistent with frame pacing in software Xvfb;
-  the ranking here is the ranking *on this harness*, not a claim about physical
-  input-to-photon latency.
+- **Xvfb is not a controlled software-rendering environment.** All runs use
+  `Xvfb 1600×1000×24` with no window manager/compositor. That isolates windows
+  and makes probes unambiguous, but editors may still initialize host GPU
+  backends under Xvfb: Zed selected the host NVIDIA GPU via Vulkan, and rscode
+  renders through wgpu. Frame/typing/scroll timings therefore depend on the
+  host GPU, drivers and Xvfb setup and are not hardware-normalized or the same
+  as a physical compositor at 60/120/144 Hz. Repeated medians near
+  ~16.7/33.3/50 ms (rscode ~34 ms, Zed ~50 ms) may reflect Xvfb/editor frame
+  pacing and damage scheduling; the ranking here is the ranking *on this
+  harness*, not a claim about physical input-to-photon latency.
 - **Matched extensions, not identical editors.** bucode, rscode and VS Code run
   their workbench core with no bundled extensions and the same test extension;
   rscode keeps two theme-only packages so a window opens; VS Code retains

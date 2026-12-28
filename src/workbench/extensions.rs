@@ -25,6 +25,7 @@ use crate::services::{marketplace, vsix};
 use lsp_types::Uri as LspUri;
 use serde_json::Value;
 
+use super::icons;
 use super::{
     ContextMenuTarget, ExtClipboardOp, ExtInputState, ExtLanguagePending, ExtNotification,
     ExtPickState, ExtProgressState, ExtQuickPickRequest, ExtToastNotification, FocusArea,
@@ -270,6 +271,12 @@ fn dedupe_extensions_by_id(extensions: Vec<ExtensionInfo>) -> Vec<ExtensionInfo>
         }
     }
     out
+}
+
+/// Whether an extension can currently contribute executable commands and
+/// menus. Disabled and failed extensions remain listed but unavailable.
+fn extension_is_available(ext: &ExtensionInfo) -> bool {
+    ext.enabled && !ext.failed
 }
 
 /// Lexically normalize a path without touching the filesystem.
@@ -2115,7 +2122,7 @@ impl Workbench {
                         }
                         cx.notify();
                     }))
-                    .child("×"),
+                    .child(icons::icon(icons::CLOSE)),
             );
             stack = stack.child(toast);
         }
@@ -2439,7 +2446,18 @@ impl Workbench {
                     .iter()
                     .any(|view| view.container.trim() == id)
                 {
-                    containers.push(container.clone());
+                    let mut container = container.clone();
+                    // The host resolves activity-bar icons from the manifest;
+                    // re-validate them against the extension root and require a
+                    // readable image before rendering (fall back to a codicon).
+                    container.icon = container.icon.take().and_then(|icon| {
+                        let resolved = crate::model::theme::resolve_theme_contribution_path(
+                            &icon,
+                            &ext.path,
+                        )?;
+                        resolved.is_file().then_some(resolved)
+                    });
+                    containers.push(container);
                 }
             }
         }
@@ -2536,27 +2554,26 @@ impl Workbench {
         if !key_warnings.is_empty() {
             self.push_output(format!("Keybindings: {}", key_warnings.join("; ")));
         }
-        if self.extensions.iter().any(|ext| !ext.enabled) {
-            let enabled: HashMap<&str, bool> = self
-                .extensions
-                .iter()
-                .fold(HashMap::with_capacity(self.extensions.len()), |mut map, ext| {
-                    map.entry(ext.id.as_str()).or_insert(ext.enabled);
-                    map
-                });
-            let filtered: Vec<_> = commands
-                .into_iter()
-                .filter(|cmd| {
-                    cmd.extension
-                        .as_deref()
-                        .and_then(|ext_id| enabled.get(ext_id).copied())
-                        .unwrap_or(true)
-                })
-                .collect();
-            self.ext_commands = filtered;
-        } else {
-            self.ext_commands = commands;
-        }
+        let availability: HashMap<String, bool> = self
+            .extensions
+            .iter()
+            .map(|ext| {
+                (
+                    ext.id.trim().to_ascii_lowercase(),
+                    extension_is_available(ext),
+                )
+            })
+            .collect();
+        self.ext_commands = commands
+            .into_iter()
+            .filter(|cmd| match cmd.extension.as_deref() {
+                Some(ext_id) => availability
+                    .get(&ext_id.trim().to_ascii_lowercase())
+                    .copied()
+                    .unwrap_or(false),
+                None => true,
+            })
+            .collect();
         self.exthost_ready = true;
         self.with_ext_scope_state(|state| {
             state.attempts = 0;
@@ -2605,6 +2622,24 @@ impl Workbench {
                 commands,
             } => {
                 self.on_exthost_ready(extensions, commands);
+            }
+            ExtHostEvent::ExtensionFailed { id, error } => {
+                let mut changed = false;
+                for ext in &mut self.extensions {
+                    if ext.id.trim().eq_ignore_ascii_case(id.trim()) {
+                        ext.failed = true;
+                        ext.failed_reason = Some(error.clone());
+                        changed = true;
+                    }
+                }
+                self.ext_commands.retain(|cmd| {
+                    cmd.extension
+                        .as_deref()
+                        .is_none_or(|ext_id| !ext_id.trim().eq_ignore_ascii_case(id.trim()))
+                });
+                if changed {
+                    cx.notify();
+                }
             }
             ExtHostEvent::Log { message } => {
                 self.push_output(format!("[extension host] {message}"));
@@ -3733,7 +3768,7 @@ impl Workbench {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.respond_ext_notification(request_id, None, cx);
                                 }))
-                                .child("×"),
+                                .child(icons::icon(icons::CLOSE)),
                         ),
                 );
             if !notification.detail.is_empty() {
@@ -6054,11 +6089,11 @@ impl Workbench {
                 .pl(px(pad));
             if node.is_collapsible() {
                 let chev = if expanded {
-                    "assets/icons/chevron-down.svg"
+                    icons::CHEVRON_DOWN
                 } else {
-                    "assets/icons/chevron-right.svg"
+                    icons::CHEVRON_RIGHT
                 };
-                row = row.child(div().class("chevron").child(img().src(chev)));
+                row = row.child(div().class("chevron").child(icons::icon(chev)));
             } else {
                 row = row.child(div().class("chevron"));
             }
@@ -6070,10 +6105,18 @@ impl Workbench {
                             .child(img().src(icon.clone())),
                     );
                 } else {
-                    row = row.child(div().class("ext-tree-icon-fallback").child("◆"));
+                    row = row.child(
+                        div()
+                            .class("ext-tree-icon-fallback")
+                            .child(icons::icon(icons::CIRCLE_OUTLINE)),
+                    );
                 }
             } else {
-                row = row.child(div().class("ext-tree-icon-fallback").child("◆"));
+                row = row.child(
+                    div()
+                        .class("ext-tree-icon-fallback")
+                        .child(icons::icon(icons::CIRCLE_OUTLINE)),
+                );
             }
             row = row.child(span().class("tree-label").child(node.label.clone()));
             if let Some(desc) = &node.description {
@@ -6191,7 +6234,7 @@ impl Workbench {
                     .child(
                         div()
                             .class("chevron")
-                            .child(img().src("assets/icons/chevron-down.svg")),
+                            .child(icons::icon(icons::CHEVRON_DOWN)),
                     )
                     .child(view_name),
             )
@@ -6286,7 +6329,8 @@ impl Workbench {
                         this.open_input(InputPurpose::InstallVsix, "Install from VSIX...", "");
                         cx.notify();
                     }))
-                    .child("⬇ Install from VSIX..."),
+                    .child(icons::icon(icons::DESKTOP_DOWNLOAD))
+                    .child(span().child("Install from VSIX...")),
             ),
         );
 
@@ -6439,7 +6483,7 @@ impl Workbench {
                                     cx.notify();
                                 }
                             }))
-                            .child("⚙"),
+                            .child(icons::icon(icons::GEAR)),
                     );
                 item = item.child(row);
                 if menu_open {
@@ -6648,7 +6692,11 @@ impl Workbench {
     pub(super) fn command_palette_visible(&self, command: &str) -> bool {
         let ctx = self.key_context();
         let mut has_entries = false;
-        for ext in self.extensions.iter().filter(|ext| ext.enabled) {
+        for ext in self
+            .extensions
+            .iter()
+            .filter(|ext| extension_is_available(ext))
+        {
             for menu in &ext.menus {
                 if menu.location != "commandPalette" || menu.command != command {
                     continue;
@@ -6716,7 +6764,11 @@ impl Workbench {
 
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut extension_order = 1000usize;
-        for ext in self.extensions.iter().filter(|ext| ext.enabled) {
+        for ext in self
+            .extensions
+            .iter()
+            .filter(|ext| extension_is_available(ext))
+        {
             for menu in &ext.menus {
                 if menu.location != location || menu.command.is_empty() {
                     continue;
@@ -7167,6 +7219,60 @@ mod tests {
             views,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn contributed_container_icons_must_stay_inside_the_extension_root() {
+        let base = std::env::temp_dir().join(format!(
+            "bucode-container-icon-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("ext");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let valid_icon = root.join("icon.svg");
+        let escaped_icon = outside.join("icon.svg");
+        std::fs::write(&valid_icon, "<svg/>").unwrap();
+        std::fs::write(&escaped_icon, "<svg/>").unwrap();
+
+        let (mut wb, cfg) = test_workbench("container-icon");
+        let mut valid = container_fixture("valid", "Valid");
+        valid.icon = Some(valid_icon.clone());
+        let mut escaped = container_fixture("escaped", "Escaped");
+        escaped.icon = Some(escaped_icon);
+        let mut ext = extension_fixture(
+            "acme.icons",
+            vec![valid, escaped],
+            vec![
+                view_fixture("acme.valid", "valid"),
+                view_fixture("acme.escaped", "escaped"),
+            ],
+        );
+        ext.path = root.clone();
+        wb.on_exthost_ready(vec![ext], Vec::new());
+
+        assert_eq!(wb.ext_view_containers.len(), 2);
+        let valid = wb
+            .ext_view_containers
+            .iter()
+            .find(|c| c.id == "valid")
+            .unwrap();
+        assert_eq!(
+            valid.icon.as_deref(),
+            Some(std::fs::canonicalize(&valid_icon).unwrap().as_path())
+        );
+        let escaped = wb
+            .ext_view_containers
+            .iter()
+            .find(|c| c.id == "escaped")
+            .unwrap();
+        assert!(escaped.icon.is_none());
+
+        drop(wb);
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&cfg);
     }
 
     #[test]

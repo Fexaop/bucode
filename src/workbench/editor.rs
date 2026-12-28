@@ -19,6 +19,7 @@ use crate::model::theme::ColorTheme;
 
 use super::LINE_H;
 use super::extensions::expand_snippet;
+use super::icons;
 use super::{
     CodeLensSpan, EditorLayout, EditorSplit, FindCache, FocusArea, InlayHintSpan, OpenDoc,
     Overlay, ScopeSymbolCache, SemanticTokenSpan, SidebarView, SplitOrientation, TEXT_PAD,
@@ -1769,12 +1770,7 @@ impl Workbench {
                             cx.notify();
                         }),
                     )
-                    .child(
-                        img()
-                            .src("assets/icons/close.svg")
-                            .w(px(11.0))
-                            .h(px(11.0)),
-                    ),
+                    .child(icons::icon(icons::CLOSE)),
             );
             bar = bar.child(tab);
         }
@@ -1798,12 +1794,7 @@ impl Workbench {
                     cx.notify();
                 }),
             )
-            .child(
-                img()
-                    .src("assets/icons/split.svg")
-                    .w(px(16.0))
-                    .h(px(16.0)),
-            );
+            .child(icons::icon(icons::SPLIT_HORIZONTAL));
         let more_btn = div()
             .id(format!("tab-more-{group}"))
             .class("tabs-action more")
@@ -1820,7 +1811,7 @@ impl Workbench {
                     cx.notify();
                 }),
             )
-            .child("…");
+            .child(icons::icon(icons::ELLIPSIS));
         div()
             .class("tabs-actions")
             .child(split_btn)
@@ -1948,12 +1939,7 @@ impl Workbench {
                             cx.notify();
                         }),
                     )
-                    .child(
-                        img()
-                            .src("assets/icons/close.svg")
-                            .w(px(11.0))
-                            .h(px(11.0)),
-                    ),
+                    .child(icons::icon(icons::CLOSE)),
             );
             bar = bar.child(tab);
         }
@@ -1970,7 +1956,7 @@ impl Workbench {
                         }),
                     )
                     .child(div().class("tab-top"))
-                    .child(div().class("icon").child(img().src("assets/icons/settings.svg")))
+                    .child(div().class("icon").child(icons::icon(icons::SETTINGS_GEAR)))
                     .child(span().class("tab-name").child("Settings"))
                     .child(
                         div()
@@ -1985,12 +1971,7 @@ impl Workbench {
                                     cx.notify();
                                 }),
                             )
-                            .child(
-                                img()
-                                    .src("assets/icons/close.svg")
-                                    .w(px(11.0))
-                                    .h(px(11.0)),
-                            ),
+                            .child(icons::icon(icons::CLOSE)),
                     ),
             );
         }
@@ -2019,7 +2000,7 @@ impl Workbench {
                     .child(
                         div()
                             .class("icon")
-                            .child(img().src("assets/icons/webview.svg")),
+                            .child(icons::icon(icons::GLOBE)),
                     )
                     .child(span().class("tab-name").child(title))
                     .child(
@@ -2033,12 +2014,7 @@ impl Workbench {
                                     this.close_ext_webview(&pid_close, cx);
                                 }),
                             )
-                            .child(
-                                img()
-                                    .src("assets/icons/close.svg")
-                                    .w(px(11.0))
-                                    .h(px(11.0)),
-                            ),
+                            .child(icons::icon(icons::CLOSE)),
                     ),
             );
         }
@@ -2213,6 +2189,11 @@ impl Workbench {
             ));
         div()
             .class("welcome")
+            .child(
+                img()
+                    .class("welcome-logo")
+                    .src("assets/icons/bucode-logo.svg"),
+            )
             .child(div().class("welcome-title").child("bucode"))
             .child(
                 div()
@@ -3024,7 +3005,11 @@ impl Workbench {
                             if rv.folded { " collapsed" } else { "" }
                         ))
                         .top(px(y))
-                        .child(if rv.folded { "▸" } else { "▾" }),
+                        .child(icons::icon(if rv.folded {
+                            icons::CHEVRON_RIGHT
+                        } else {
+                            icons::CHEVRON_DOWN
+                        })),
                 );
             }
 
@@ -3047,7 +3032,7 @@ impl Workbench {
                     .id(format!("debug-arrow-{group}"))
                     .class("debug-arrow")
                     .top(px(y))
-                    .child("▶");
+                    .child(icons::icon(icons::DEBUG_START));
                 if group == 0 {
                     arrow = arrow.child(
                         div()
@@ -3573,13 +3558,7 @@ impl Workbench {
                                         cx.notify();
                                     }),
                                 )
-                                .child(
-                                    img()
-                                        .src("assets/icons/chevron-right.svg")
-                                        .w(px(12.0))
-                                        .h(px(12.0))
-                                        .css("transform", "rotate(-90deg)"),
-                                ),
+                                .child(icons::icon(icons::CHEVRON_UP)),
                         )
                         .child(
                             div()
@@ -3592,13 +3571,7 @@ impl Workbench {
                                         cx.notify();
                                     }),
                                 )
-                                .child(
-                                    img()
-                                        .src("assets/icons/chevron-right.svg")
-                                        .w(px(12.0))
-                                        .h(px(12.0))
-                                        .css("transform", "rotate(90deg)"),
-                                ),
+                                .child(icons::icon(icons::CHEVRON_DOWN)),
                         )
                         .child(
                             div()
@@ -3613,12 +3586,7 @@ impl Workbench {
                                         cx.notify();
                                     }),
                                 )
-                                .child(
-                                    img()
-                                        .src("assets/icons/close.svg")
-                                        .w(px(12.0))
-                                        .h(px(12.0)),
-                                ),
+                                .child(icons::icon(icons::CLOSE)),
                         ),
                 );
             if find_replace_open {

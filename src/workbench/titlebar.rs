@@ -8,14 +8,15 @@ use blenderui::prelude::*;
 
 use crate::model::commands::{COMMANDS, CommandGroup};
 
+use super::icons;
 use super::{PaletteMode, Workbench};
 
-const TITLEBAR_LOGO_SRC: &str = "assets/icons/logo.svg";
-/// The logo is drawn at 20 CSS px; decode once at 4x for HiDPI scales.
+const TITLEBAR_LOGO_SRC: &str = "assets/icons/bucode-logo.svg";
+/// The logo is drawn at 19 CSS px tall; decode once at 4x for HiDPI scales.
 const TITLEBAR_LOGO_MAX_PX: u32 = 80;
 
-/// `logo.svg` declares a 512x512 intrinsic size, so it can be rasterised once
-/// without losing detail at common display scales. Icons without intrinsic
+/// `bucode-logo.svg` declares a 738x863 intrinsic size, so it can be rasterised
+/// once without losing detail at common display scales. Icons without intrinsic
 /// dimensions decode at their tiny SVG viewBox instead, so those stay on
 /// `<img src>` where the kit draws them at the physical size.
 static TITLEBAR_LOGO: LazyLock<Option<Arc<Image>>> = LazyLock::new(|| {
@@ -86,16 +87,16 @@ impl Workbench {
                     .id("title-back")
                     .class("title-nav-btn")
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child("←"),
+                    .child(icons::icon(icons::ARROW_LEFT)),
             )
             .child(
                 div()
                     .id("title-forward")
                     .class("title-nav-btn")
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child("→"),
+                    .child(icons::icon(icons::ARROW_RIGHT)),
             )
-            .child(div().class("title-search").child("⌕"))
+            .child(div().class("title-search").child(icons::icon(icons::SEARCH)))
             .child(span().class("title-center-text").child(center_text));
 
         let controls = div()
@@ -114,30 +115,30 @@ impl Workbench {
             .child(
                 div()
                     .class("title-layout-actions")
-                    .child(div().class("title-layout-btn").child("◫"))
-                    .child(div().class("title-layout-btn").child("▯"))
-                    .child(div().class("title-layout-btn").child("▤")),
+                    .child(div().class("title-layout-btn").child(icons::icon(icons::LAYOUT_SIDEBAR_LEFT)))
+                    .child(div().class("title-layout-btn").child(icons::icon(icons::LAYOUT_PANEL)))
+                    .child(div().class("title-layout-btn").child(icons::icon(icons::LAYOUT))),
             )
             .child(
                 div()
                     .id("win-min")
                     .class("win-btn")
                     .window_control_area(WindowControlArea::Min)
-                    .child(img().src("assets/icons/min.svg")),
+                    .child(icons::icon(icons::CHROME_MINIMIZE)),
             )
             .child(
                 div()
                     .id("win-max")
                     .class("win-btn")
                     .window_control_area(WindowControlArea::Max)
-                    .child(img().src("assets/icons/max.svg")),
+                    .child(icons::icon(icons::CHROME_MAXIMIZE)),
             )
             .child(
                 div()
                     .id("win-close")
                     .class("win-btn close")
                     .window_control_area(WindowControlArea::Close)
-                    .child(img().src("assets/icons/close.svg")),
+                    .child(icons::icon(icons::CHROME_CLOSE)),
             );
 
         let logo = match &*TITLEBAR_LOGO {
@@ -151,7 +152,7 @@ impl Workbench {
             .child(
                 div()
                     .class("app-icon")
-                    .child(logo.w(px(20.0)).h(px(20.0))),
+                    .child(logo.w(px(16.0)).h(px(19.0))),
             )
             .child(menubar)
             .child(center)
@@ -200,10 +201,11 @@ mod tests {
     fn cached_titlebar_logo_decodes_within_hidpi_budget() {
         let logo = TITLEBAR_LOGO
             .as_ref()
-            .expect("assets/icons/logo.svg should decode");
+            .expect("assets/icons/bucode-logo.svg should decode");
         assert!(logo.width > 0 && logo.height > 0);
-        assert_eq!(logo.width, logo.height);
+        assert!(logo.width < logo.height);
         assert!(logo.width <= TITLEBAR_LOGO_MAX_PX);
+        assert!(logo.height <= TITLEBAR_LOGO_MAX_PX);
     }
 
     #[test]

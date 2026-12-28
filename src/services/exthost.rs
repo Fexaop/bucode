@@ -226,6 +226,14 @@ pub struct ExtensionInfo {
     /// this workspace). Disabled extensions are listed but never activated.
     #[serde(default = "default_enabled")]
     pub enabled: bool,
+    /// Whether activation failed. Failed extensions stay listed so their
+    /// failure reason can be shown, but their commands and menus are not
+    /// advertised or executed.
+    #[serde(default)]
+    pub failed: bool,
+    /// Human-readable activation failure reason when `failed` is true.
+    #[serde(default)]
+    pub failed_reason: Option<String>,
 }
 
 fn default_enabled() -> bool {
@@ -1093,6 +1101,9 @@ Ready {
         extensions: Vec<ExtensionInfo>,
         commands: Vec<CommandContribution>,
     },
+    /// An extension failed to activate. Commands contributed by this
+    /// extension must no longer be advertised or executed.
+    ExtensionFailed { id: String, error: String },
     /// Host logs and extension stderr output.
 Log { message: String },
     /// `window.showInformationMessage` / warning / error.
@@ -2791,6 +2802,14 @@ struct RawLog {
 }
 
 #[derive(Deserialize)]
+struct RawExtensionFailed {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    error: String,
+}
+
+#[derive(Deserialize)]
 struct RawMessage {
     #[serde(default)]
     level: String,
@@ -3450,6 +3469,14 @@ fn parse_event(value: Value) -> Result<Option<ExtHostEvent>, String> {
             ExtHostEvent::Ready {
                 extensions: raw.extensions,
                 commands: raw.commands,
+            }
+        }
+        "extensionFailed" => {
+            let raw: RawExtensionFailed = serde_json::from_value(value)
+                .map_err(|e| format!("bad extensionFailed event: {e}"))?;
+            ExtHostEvent::ExtensionFailed {
+                id: raw.id,
+                error: raw.error,
             }
         }
         "log" => {
@@ -4471,11 +4498,51 @@ mod tests {
                 assert_eq!(extensions.len(), 1);
                 assert_eq!(extensions[0].id, "demo");
                 assert_eq!(extensions[0].path, PathBuf::from("/tmp/ext"));
+                assert!(!extensions[0].failed);
+                assert_eq!(extensions[0].failed_reason, None);
                 assert_eq!(commands[0].command, "sample.hello");
                 assert_eq!(commands[0].title, "Hello");
             }
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_extension_failed_and_failed_ready_fields() {
+        let ready = parse_event(json!({
+            "type": "ready",
+            "extensions": [{
+                "id": "acme.bad",
+                "enabled": true,
+                "failed": true,
+                "failedReason": "boom"
+            }],
+            "commands": []
+        }))
+        .unwrap()
+        .unwrap();
+        match ready {
+            ExtHostEvent::Ready { extensions, .. } => {
+                assert!(extensions[0].failed);
+                assert_eq!(extensions[0].failed_reason.as_deref(), Some("boom"));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let failed = parse_event(json!({
+            "type": "extensionFailed",
+            "id": "acme.bad",
+            "error": "activation exploded"
+        }))
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            failed,
+            ExtHostEvent::ExtensionFailed {
+                id: "acme.bad".into(),
+                error: "activation exploded".into(),
+            }
+        );
     }
 
     #[test]

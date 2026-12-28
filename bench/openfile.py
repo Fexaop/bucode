@@ -7,7 +7,7 @@ Launches each editor directly on a synthetic Rust file (500 lines, ~1 MiB or
 Zed runs clean because it has no VS Code extension API). Measures launch to
 first window, CPU-settled ready, extension first answer, CPU at ready, process
 tree memory, and quit time. Raw rows and per-scenario medians are written to
-TSV; metadata goes to `<out>.meta.json`.
+TSV; metadata goes to the sibling `.meta.json`.
 """
 import argparse
 import json
@@ -59,15 +59,7 @@ def run_once(app, data_dir, scenario, env, args, scratch, round_index):
     app_env = app.environment(data_dir, env)
     app_env['BENCH_DATA'] = data_dir
     app_env['FOLDER'] = data_dir
-    start = time.time()
-    log_file = open(app_log_path, 'ab')
-    try:
-        proc = subprocess.Popen(cmd, env=app_env, stdin=subprocess.DEVNULL, stdout=log_file,
-                                stderr=subprocess.STDOUT, start_new_session=True)
-    except Exception:
-        log_file.close()
-        raise
-    sampler_proc = None
+    proc, sampler_proc, log_file, start = harness.launch_app(cmd, app_env, app_log_path, cpu_log)
     metrics = {
         'app': app.name,
         'scenario': scenario,
@@ -77,10 +69,6 @@ def run_once(app, data_dir, scenario, env, args, scratch, round_index):
     }
     win_id = None
     try:
-        sampler_proc = subprocess.Popen(
-            [sys.executable, os.path.join(HERE, 'sampler.py'), 'watch', str(proc.pid), cpu_log, app_log_path],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        )
         found = xwin.wait_new(before, 60.0)
         if found is None:
             raise TimeoutError('no window in 60 s')
@@ -90,12 +78,7 @@ def run_once(app, data_dir, scenario, env, args, scratch, round_index):
         metrics['ready_s'] = round(ready_at - start, 3)
         metrics['cpu_s'] = round(cpu_at_ready, 3)
         if app.name != 'zed':
-            deadline = time.time() + args.ready_timeout
-            while not interactive.read_text(marker).strip():
-                if time.time() >= deadline:
-                    raise TimeoutError('test extension did not answer in time')
-                time.sleep(0.05)
-            metrics['extension_s'] = round(float(interactive.read_text(marker).strip()) - start, 3)
+            metrics['extension_s'] = harness.wait_extension_answer(marker, start, args.ready_timeout)
 
         sampler_proc.send_signal(signal.SIGTERM)
         out, err = sampler_proc.communicate(timeout=20)
@@ -136,6 +119,8 @@ def run_once(app, data_dir, scenario, env, args, scratch, round_index):
             proc.wait(timeout=2)
         except subprocess.TimeoutExpired:
             pass
+        if app.name == 'vscode':
+            harness.apply_exthost_log_pid(metrics, app_log_path, info['_processes_detail'])
         return metrics
     except Exception as exc:  # noqa: BLE001 - report the failed run in the table
         metrics['error'] = f'{type(exc).__name__}: {exc}'
@@ -288,6 +273,7 @@ def main():
             data_dirs[app.name] = harness.prepare_data_dir(
                 app, os.path.join(scratch, app.name), settings=harness.SETTINGS)
         rng = random.Random(args.seed)
+        load_before_run = harness.load1()
         for scenario in scenarios:
             log(f'=== {scenario} ({sample_info[scenario]["lines"]} lines, '
                 f'{sample_info[scenario]["bytes"]} bytes) ===')
@@ -339,17 +325,22 @@ def main():
             'display': f'Xvfb {display} 1600x1000x24' if xvfb else f'existing {display}',
             'runs': args.runs,
             'warmup': args.warmup,
+            'seed': args.seed,
+            'max_load': args.max_load,
+            'load_wait': args.load_wait,
             'scenarios': {name: sample_info[name] for name in scenarios},
             'settings': harness.SETTINGS,
             'configuration': 'matched: no bundled extensions, same test extension for bucode/rscode/VS Code; '
                              'Zed has no VS Code extension API so it runs clean without the fixture',
-            'load_before_run': harness.load1(),
-            'apps': {app.name: {'version': app.version, 'binary': app.binary, 'flags': app.flags}
-                     for app in apps},
+            'load_before_run': load_before_run,
+            'apps': harness.build_app_meta(apps),
             'python': platform.python_version(),
         }
-        with open(out.replace('.tsv', '.meta.json'), 'w') as file:
+        meta_out = harness.meta_path(out)
+        tmp_meta = meta_out + '.tmp'
+        with open(tmp_meta, 'w') as file:
             json.dump(meta, file, indent=2)
+        os.replace(tmp_meta, meta_out)
         log(f'wrote {out}')
     finally:
         if xvfb is not None:

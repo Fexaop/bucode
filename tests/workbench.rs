@@ -13154,6 +13154,158 @@ exports.activate = async function (context) {
 }
 
 #[test]
+fn failed_extension_commands_and_menus_are_filtered_and_errors_report_reason() {
+    let dir = temp_dir("ext-failed");
+    let file = dir.join("sample.py");
+    std::fs::write(&file, "print('hi')\n").unwrap();
+    let cfg = temp_config("ext-failed");
+    let ext_dir = cfg.join("extensions").join("bad-ext");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("package.json"),
+        r#"{
+            "name": "bad-ext",
+            "displayName": "Bad Extension",
+            "publisher": "acme",
+            "version": "1.0.0",
+            "main": "index.js",
+            "activationEvents": ["*"],
+            "contributes": {
+                "commands": [
+                    { "command": "bad.partial", "title": "Bad Partial" },
+                    { "command": "bad.context", "title": "Bad Context" }
+                ],
+                "menus": {
+                    "commandPalette": [
+                        { "command": "bad.partial" },
+                        { "command": "file.save", "when": "false" }
+                    ],
+                    "editor/context": [
+                        { "command": "bad.context", "group": "1_modification" }
+                    ]
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("index.js"),
+        r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  vscode.commands.registerCommand('bad.partial', () => 'stale');
+  vscode.commands.registerCommand('bad.context', () => 'stale');
+  throw new Error('menu extension exploded');
+};
+"#,
+    )
+    .unwrap();
+
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        let failed = pump_until(cx, w, &h, timeout, |wb| {
+            wb.exthost_ready
+                && wb.extensions.iter().any(|ext| {
+                    ext.id == "acme.bad-ext"
+                        && ext.failed
+                        && ext.failed_reason.as_deref() == Some("menu extension exploded")
+                })
+        });
+        assert!(
+            failed,
+            "failed extension state did not arrive; extensions={:?} commands={:?} output={:?}",
+            wb(&h, cx).extensions,
+            wb(&h, cx).ext_commands,
+            wb(&h, cx).lsp_output
+        );
+        assert!(
+            wb(&h, cx)
+                .ext_commands
+                .iter()
+                .all(|cmd| !cmd.command.starts_with("bad.")),
+            "failed extension commands remained advertised: {:?}",
+            wb(&h, cx).ext_commands
+        );
+
+        // Failed extension commandPalette entries neither advertise commands
+        // nor hide built-in commands such as file.save.
+        cx.simulate_key_with(w, "", "p", true, true);
+        cx.draw(w);
+        let items = match &wb(&h, cx).overlay {
+            Overlay::Palette(state) if state.mode == PaletteMode::Command => state.items.clone(),
+            _ => panic!("command palette did not open"),
+        };
+        assert!(
+            !items.iter().any(|item| matches!(
+                &item.payload,
+                bucode::workbench::PalettePayload::ExtensionCommand(cmd) if cmd.starts_with("bad.")
+            )),
+            "failed extension command leaked into command palette"
+        );
+        assert!(
+            items.iter().any(|item| matches!(
+                &item.payload,
+                bucode::workbench::PalettePayload::Command("file.save")
+            )),
+            "failed extension commandPalette entry hid file.save"
+        );
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+
+        // Failed extension editor/context entries must not render.
+        let vp = cx
+            .element_bounds(w, "editor-viewport")
+            .expect("editor viewport bounds");
+        cx.simulate_click(w, vp.origin.x + 100.0, vp.origin.y + 60.0);
+        cx.draw(w);
+        cx.simulate_button(w, vp.origin.x + 120.0, vp.origin.y + 80.0, MouseButton::Right);
+        cx.draw(w);
+        assert!(
+            cx.element_bounds(w, "context-menu").is_some(),
+            "editor context menu did not open"
+        );
+        assert!(
+            cx.element_bounds(w, "context-menu-bad.context").is_none(),
+            "failed extension context menu item rendered"
+        );
+        assert!(
+            cx.element_bounds(w, "context-menu-edit.copy").is_some(),
+            "built-in editor context menu item missing"
+        );
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+
+        // Executing the failed command reports the activation reason.
+        let host = wb(&h, cx).exthost.clone().expect("extension host");
+        assert!(host.execute_command("bad.partial", 777));
+        let reported = pump_until(cx, w, &h, timeout, |wb| {
+            wb.status_message
+                .as_deref()
+                .is_some_and(|msg| msg.contains("menu extension exploded"))
+                && wb
+                    .lsp_output
+                    .iter()
+                    .any(|line| line.contains("bad.partial") && line.contains("menu extension exploded"))
+        });
+        assert!(
+            reported,
+            "failed command error was not reported; status={:?} output={:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).lsp_output
+        );
+        let status = wb(&h, cx).status_message.clone().unwrap_or_default();
+        assert!(
+            status.contains("acme.bad-ext") && status.contains("failed to activate"),
+            "status lacks failed extension reason: {status}"
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn extension_contributed_language_syntax_and_comment_config_work() {
     let dir = temp_dir("ext-contributed-lang");
     let file = dir.join("sample.acmeit");

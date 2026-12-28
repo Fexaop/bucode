@@ -1055,6 +1055,27 @@ class CallHierarchyItem {
   }
 }
 
+// Referenced by vscode-languageclient as a superclass even when an extension
+// only uses call hierarchy, so it must exist as a real constructor.
+class TelemetryTrustedValue {
+  constructor(value) {
+    this.value = value;
+  }
+}
+
+class TypeHierarchyItem {
+  constructor(kind, name, detail, uri, range, selectionRange) {
+    this.kind = kind;
+    this.name = name;
+    this.detail = detail;
+    this.uri = uri;
+    this.range = asRange(range);
+    this.selectionRange = asRange(selectionRange);
+    this.tags = undefined;
+    this.data = undefined;
+  }
+}
+
 class DocumentDropEdit {
   constructor(insertText) {
     this.insertText = insertText;
@@ -1238,6 +1259,240 @@ class TreeItem {
     this.contextValue = undefined;
   }
 }
+
+const TestRunProfileKind = { Run: 1, Debug: 2, Coverage: 3 };
+
+class TestTag {
+  constructor(id) {
+    this.id = String(id);
+  }
+  static make(id) {
+    return new TestTag(id);
+  }
+}
+
+class TestItemCollection {
+  constructor(owner) {
+    this._owner = owner;
+    this._items = new Map();
+  }
+  get size() {
+    return this._items.size;
+  }
+  get(id) {
+    return this._items.get(String(id));
+  }
+  add(item) {
+    if (!item || item.id === undefined || item.id === null) return;
+    const id = String(item.id);
+    const previous = this._items.get(id);
+    if (previous && previous !== item) previous.parent = undefined;
+    this._items.set(id, item);
+    item.parent = this._owner;
+  }
+  delete(id) {
+    const key = String(id);
+    const item = this._items.get(key);
+    if (!item) return;
+    item.parent = undefined;
+    this._items.delete(key);
+  }
+  replace(items) {
+    for (const item of this._items.values()) item.parent = undefined;
+    this._items.clear();
+    if (!items) return;
+    for (const item of items) this.add(item);
+  }
+  forEach(callback, thisArg) {
+    for (const item of this._items.values()) {
+      callback.call(thisArg, item, this);
+    }
+  }
+  [Symbol.iterator]() {
+    return this._items.values();
+  }
+}
+
+class TestItem {
+  constructor(id, label, uri) {
+    this.id = String(id);
+    this.label = label === undefined || label === null ? '' : String(label);
+    this.uri = uri;
+    this.children = new TestItemCollection(this);
+    this.parent = undefined;
+    this.tags = [];
+    this.canResolveChildren = false;
+    this.busy = false;
+    this.description = undefined;
+    this.sortText = undefined;
+    this.range = undefined;
+    this.error = undefined;
+  }
+}
+
+class TestRunRequest {
+  constructor(include, exclude, profile, continuous) {
+    this.include = include;
+    this.exclude = exclude;
+    this.profile = profile;
+    this.continuous = Boolean(continuous);
+  }
+}
+
+class TestMessage {
+  constructor(message) {
+    this.message = String(message === undefined || message === null ? '' : message);
+    this.expectedOutput = undefined;
+    this.actualOutput = undefined;
+    this.location = undefined;
+    this.contextValue = undefined;
+  }
+  static diff(message, expected, actual) {
+    const out = new TestMessage(message);
+    out.expectedOutput = expected;
+    out.actualOutput = actual;
+    return out;
+  }
+}
+
+class TestRunProfile {
+  constructor(label, kind, runHandler, isDefault, tag, supportsContinuousRun) {
+    this.label = String(label === undefined || label === null ? '' : label);
+    this.kind = typeof kind === 'number' ? kind : TestRunProfileKind.Run;
+    this.runHandler = runHandler;
+    this.isDefault = Boolean(isDefault);
+    this.tag = tag;
+    this.supportsContinuousRun = Boolean(supportsContinuousRun);
+    this.configureHandler = undefined;
+    this.loadDetailedCoverage = undefined;
+    this._disposed = false;
+  }
+  dispose() {
+    this._disposed = true;
+    if (typeof this._onDispose === 'function') this._onDispose();
+  }
+}
+
+class TestRun {
+  constructor(name, persist, request) {
+    this.name = String(name === undefined || name === null ? '' : name);
+    this.isPersisted = Boolean(persist);
+    this.request = request;
+    this.coverage = [];
+    const tokenSource = new CancellationTokenSource();
+    this.token = tokenSource.token;
+    this._tokenSource = tokenSource;
+    this._ended = false;
+    this._output = '';
+  }
+  get output() {
+    return this._output;
+  }
+  appendOutput(output, _location, _test) {
+    if (output !== undefined && output !== null) this._output += String(output);
+  }
+  appendOutputWithLocation(output, location, test) {
+    this.appendOutput(output, location, test);
+  }
+  started(_test) {}
+  skipped(_test) {}
+  failed(_test, _message, _duration) {}
+  errored(_test, _message, _duration) {}
+  passed(_test, _duration) {}
+  addCoverage(fileCoverage) {
+    if (fileCoverage) this.coverage.push(fileCoverage);
+  }
+  end() {
+    if (this._ended) return;
+    this._ended = true;
+    this._tokenSource.dispose();
+  }
+}
+
+class TestCoverageCount {
+  constructor(covered, total) {
+    this.covered = Number(covered) || 0;
+    this.total = Number(total) || 0;
+  }
+}
+
+class StatementCoverage {
+  constructor(executed, location, branches) {
+    this.executed = executed;
+    this.location = location;
+    this.branches = Array.isArray(branches) ? branches : [];
+  }
+}
+
+class BranchCoverage {
+  constructor(executed, location, label) {
+    this.executed = executed;
+    this.location = location;
+    this.label = label;
+  }
+}
+
+class DeclarationCoverage {
+  constructor(name, executed, location) {
+    this.name = name;
+    this.executed = executed;
+    this.location = location;
+  }
+}
+
+class FileCoverage {
+  constructor(uri, statementCoverage, branchCoverage, declarationCoverage) {
+    this.uri = uri;
+    this.statementCoverage = statementCoverage;
+    this.branchCoverage = branchCoverage;
+    this.declarationCoverage = declarationCoverage;
+  }
+}
+
+class TestController {
+  constructor(id, label) {
+    this.id = String(id);
+    this.label = String(label === undefined || label === null ? '' : label);
+    this.items = new TestItemCollection();
+    this.resolveHandler = undefined;
+    this.refreshHandler = undefined;
+    this._profiles = new Set();
+    this._disposed = false;
+  }
+  createRunProfile(label, kind, runHandler, isDefault, tag, supportsContinuousRun) {
+    const profile = new TestRunProfile(
+      label,
+      kind,
+      runHandler,
+      isDefault,
+      tag,
+      supportsContinuousRun
+    );
+    this._profiles.add(profile);
+    profile._onDispose = () => this._profiles.delete(profile);
+    return profile;
+  }
+  createTestItem(id, label, uri) {
+    return new TestItem(id, label, uri);
+  }
+  createTestRun(request, name, persist) {
+    return new TestRun(name, persist, request);
+  }
+  invalidateTestResults(_items) {}
+  dispose() {
+    if (this._disposed) return;
+    this._disposed = true;
+    this.items.replace([]);
+    for (const profile of Array.from(this._profiles)) profile.dispose();
+    this._profiles.clear();
+  }
+}
+
+const tests = {
+  createTestController(id, label) {
+    return new TestController(id, label);
+  },
+};
 
 class Diagnostic {
   constructor(range, message, severity) {
@@ -4144,6 +4399,9 @@ const onDidOpenTerminalEmitter = new EventEmitter();
 const onDidCloseTerminalEmitter = new EventEmitter();
 const onDidChangeActiveTerminalEmitter = new EventEmitter();
 const onDidChangeTerminalStateEmitter = new EventEmitter();
+const onDidStartTerminalShellExecutionEmitter = new EventEmitter();
+const onDidEndTerminalShellExecutionEmitter = new EventEmitter();
+const onDidChangeTerminalShellIntegrationEmitter = new EventEmitter();
 
 class Terminal {
   constructor(options) {
@@ -4163,6 +4421,7 @@ class Terminal {
     this.processId = Promise.resolve(undefined);
     this.exitStatus = undefined;
     this.state = { isInteractedWith: false };
+    this.shellIntegration = undefined;
     this._pty = pty;
     this._ptyOpen = false;
     this._ptyInputQueue = [];
@@ -4892,6 +5151,9 @@ const window = {
   registerTerminalProfileProvider(id, provider) {
     return registerTerminalProfileProviderImpl(id, provider);
   },
+  registerTerminalLinkProvider(_provider) {
+    return noopDisposable();
+  },
   withProgress(options, task) {
     const opts = options && typeof options === 'object' ? options : {};
     const requestId = bridge.nextId();
@@ -4942,6 +5204,9 @@ const window = {
   onDidCloseTerminal: onDidCloseTerminalEmitter.event,
   onDidChangeActiveTerminal: onDidChangeActiveTerminalEmitter.event,
   onDidChangeTerminalState: onDidChangeTerminalStateEmitter.event,
+  onDidStartTerminalShellExecution: onDidStartTerminalShellExecutionEmitter.event,
+  onDidEndTerminalShellExecution: onDidEndTerminalShellExecutionEmitter.event,
+  onDidChangeTerminalShellIntegration: onDidChangeTerminalShellIntegrationEmitter.event,
 };
 
 // ---------------------------------------------------------------------------
@@ -5635,6 +5900,13 @@ const workspace = {
   get workspaceFile() {
     return undefined;
   },
+  get notebookDocuments() {
+    return [];
+  },
+  onDidOpenNotebookDocument: new EventEmitter().event,
+  onDidChangeNotebookDocument: new EventEmitter().event,
+  onDidSaveNotebookDocument: new EventEmitter().event,
+  onDidCloseNotebookDocument: new EventEmitter().event,
   get textDocuments() {
     const snapshots = (bridge.getDocuments ? bridge.getDocuments() : []) || [];
     const docs = snapshots.map((snapshot) => documentFromSnapshot(snapshot)).filter(Boolean);
@@ -6459,6 +6731,8 @@ const languages = {
     registerLanguageProvider('selectionRange', selector, provider),
   registerCallHierarchyProvider: (selector, provider) =>
     registerLanguageProvider('callHierarchy', selector, provider),
+  registerTypeHierarchyProvider: (selector, provider) =>
+    registerLanguageProvider('typeHierarchy', selector, provider),
   registerFoldingRangeProvider: (selector, provider) =>
     registerLanguageProvider('foldingRange', selector, provider),
   registerInlayHintsProvider: (selector, provider) =>
@@ -6528,7 +6802,16 @@ function extensionFromMetadata(meta) {
     activate() {
       return bridge.activateExtension ? bridge.activateExtension(id) : Promise.resolve(undefined);
     },
-    exports: meta.exports,
+    get exports() {
+      if (bridge.getExtensions) {
+        const all = bridge.getExtensions();
+        const fresh = Array.isArray(all)
+          ? all.find((ext) => String(ext.id).toLowerCase() === id.toLowerCase())
+          : undefined;
+        if (fresh && 'exports' in fresh) return fresh.exports;
+      }
+      return meta.exports;
+    },
   };
 }
 
@@ -6625,6 +6908,7 @@ const env = {
     };
     let disposed = false;
     return {
+      onDidChangeEnableStates: enablement.event,
       onDidChangeEnablement: enablement.event,
       get isUsageEnabled() {
         return Boolean(env.isTelemetryEnabled) && !disposed;
@@ -6766,6 +7050,7 @@ const api = {
   languages,
   extensions,
   tasks,
+  tests,
   env,
   DebugAdapterExecutable,
   DebugAdapterServer,
@@ -6834,6 +7119,8 @@ const api = {
   SignatureInformation,
   SignatureHelp,
   CallHierarchyItem,
+  TypeHierarchyItem,
+  TelemetryTrustedValue,
   DocumentDropEdit,
   ShellQuotedString,
   ShellExecution,
@@ -6861,6 +7148,20 @@ const api = {
   TaskGroup,
   TreeItem,
   TreeItemCollapsibleState,
+  TestController,
+  TestItem,
+  TestItemCollection,
+  TestRunProfile,
+  TestRunProfileKind,
+  TestRunRequest,
+  TestRun,
+  TestMessage,
+  TestTag,
+  TestCoverageCount,
+  StatementCoverage,
+  BranchCoverage,
+  DeclarationCoverage,
+  FileCoverage,
   Diagnostic,
   CancellationError,
   CancellationTokenSource,

@@ -12,6 +12,7 @@ use crate::model::terminal::{Cell, TermColor, TerminalModel};
 use crate::services::lsp::{Diagnostic, LspPosition, LspRange};
 use crate::services::pty::{TerminalCallback, TerminalEvent, TerminalSession, TerminalSpec};
 
+use super::icons;
 use super::{
     ExtTerminal, FONT_SIZE, FocusArea, PanelTab, TaskTerminal, TERM_FONT, TERM_LINE_H,
     TerminalView, Workbench,
@@ -1819,14 +1820,18 @@ impl Workbench {
             .chain(self.task_diagnostics.values())
             .map(|v| v.len())
             .sum();
-        let tab_btn = |id: &'static str, tab: PanelTab, label: String, cx: &mut Context<Self>| {
+        let tab_btn = |id: &'static str,
+                       tab: PanelTab,
+                       glyph: Option<&'static str>,
+                       label: String,
+                       cx: &mut Context<Self>| {
             let active = self.panel_tab == tab;
             let class = if active {
                 "panel-tab active"
             } else {
                 "panel-tab"
             };
-            div()
+            let mut el = div()
                 .id(id)
                 .class(class)
                 .on_mouse_down(
@@ -1857,8 +1862,11 @@ impl Workbench {
                         }
                         cx.notify();
                     }),
-                )
-                .child(label)
+                );
+            if let Some(glyph) = glyph {
+                el = el.child(icons::icon(glyph));
+            }
+            el.child(label)
         };
 
         let mut header = div()
@@ -1866,18 +1874,21 @@ impl Workbench {
             .child(tab_btn(
                 "panel-tab-problems",
                 PanelTab::Problems,
+                None,
                 format!("Problems {total_diags}"),
                 cx,
             ))
             .child(tab_btn(
                 "panel-tab-output",
                 PanelTab::Output,
+                None,
                 "Output".to_string(),
                 cx,
             ))
             .child(tab_btn(
                 "panel-tab-chat",
                 PanelTab::Chat,
+                None,
                 "Chat".to_string(),
                 cx,
             ));
@@ -1918,7 +1929,8 @@ impl Workbench {
             .child(tab_btn(
                 "panel-tab-terminal",
                 PanelTab::Terminal,
-                format!(">_ {terminal_tab_label}"),
+                Some(icons::TERMINAL),
+                terminal_tab_label,
                 cx,
             ))
             .child(div().class("panel-spacer"));
@@ -1937,7 +1949,7 @@ impl Workbench {
                             cx.notify();
                         }),
                     )
-                    .child("⌫"),
+                    .child(icons::icon(icons::CLEAR_ALL)),
             );
         }
         if self.panel_tab == PanelTab::Terminal {
@@ -1955,7 +1967,7 @@ impl Workbench {
                             cx.notify();
                         }),
                     )
-                    .child("+"),
+                    .child(icons::icon(icons::ADD)),
             );
             header = header.child(
                 div()
@@ -1971,7 +1983,7 @@ impl Workbench {
                             cx.notify();
                         }),
                     )
-                    .child("◫"),
+                    .child(icons::icon(icons::SPLIT_HORIZONTAL)),
             );
             header = header.child(
                 div()
@@ -1986,7 +1998,7 @@ impl Workbench {
                             cx.notify();
                         }),
                     )
-                    .child("⌫"),
+                    .child(icons::icon(icons::CLEAR_ALL)),
             );
             if self.terminal.is_some() {
                 header = header.child(
@@ -2002,7 +2014,7 @@ impl Workbench {
                                 cx.notify();
                             }),
                         )
-                        .child("🗑"),
+                        .child(icons::icon(icons::TRASH)),
                 );
             }
             header = header.child(
@@ -2019,7 +2031,7 @@ impl Workbench {
                             cx.notify();
                         }),
                     )
-                    .child("↻"),
+                    .child(icons::icon(icons::REFRESH)),
             );
             let maximized = self.panel_h >= self.geom.win_h * 0.45;
             header = header.child(
@@ -2047,7 +2059,7 @@ impl Workbench {
                             cx.notify();
                         }),
                     )
-                    .child(if maximized { "⌄" } else { "⌃" }),
+                    .child(icons::icon(if maximized { icons::CHEVRON_DOWN } else { icons::CHEVRON_UP })),
             );
         }
         header = header.child(
@@ -2065,7 +2077,7 @@ impl Workbench {
                         cx.notify();
                     }),
                 )
-                .child("×"),
+                .child(icons::icon(icons::CLOSE)),
         );
 
         let body = match self.panel_tab {
@@ -2106,10 +2118,10 @@ impl Workbench {
         for (i, (path, diag)) in items.into_iter().take(500).enumerate() {
             let sev = diag.severity_code();
             let icon = match sev {
-                1 => "⊗",
-                2 => "⚠",
-                3 => "ℹ",
-                _ => "·",
+                1 => icons::ERROR,
+                2 => icons::WARNING,
+                3 => icons::INFO,
+                _ => icons::CIRCLE_OUTLINE,
             };
             let line = diag.range.start.line as usize;
             let utf16 = diag.range.start.character;
@@ -2139,7 +2151,7 @@ impl Workbench {
                             cx.notify();
                         }),
                     )
-                    .child(span().class(format!("problem-icon sev-{sev}")).child(icon))
+                    .child(span().class(format!("problem-icon sev-{sev} codicon")).child(icon))
                     .child(span().class("problem-message").child(diag.message.clone()))
                     .child(span().class("problem-location").child(format!(
                         "{}:{}",
