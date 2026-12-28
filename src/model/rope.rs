@@ -195,6 +195,21 @@ impl Rope {
         *self.char_prefix.last().unwrap_or(&0)
     }
 
+    /// Character at global char offset `offset`, or `None` past the end.
+    #[inline]
+    pub fn char_at(&self, offset: usize) -> Option<char> {
+        if offset >= self.char_len() {
+            return None;
+        }
+        let (ci, off) = self.locate(offset);
+        let chunk = &self.chunks[ci];
+        if chunk.ascii {
+            chunk.text.as_bytes().get(off).map(|&b| b as char)
+        } else {
+            chunk.text.chars().nth(off)
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.char_len() == 0
     }
@@ -579,10 +594,24 @@ impl Rope {
                 break;
             }
         }
+        // Drop leftover empty chunks from deletions when the rope has other
+        // content; an empty chunk is only valid as the single chunk of an
+        // empty rope. This matters when the neighbouring chunk is larger
+        // than `CHUNK_TARGET` and therefore wasn't merged.
+        if self.chunks.len() > 1 {
+            let mut p = i;
+            while p < self.chunks.len() {
+                if self.chunks[p].chars == 0 {
+                    self.chunks.remove(p);
+                } else {
+                    p += 1;
+                }
+            }
+        }
         if self.chunks.is_empty() {
             self.chunks.push(Chunk::new(String::new()));
         }
-        self.recompute_from(i);
+        self.recompute_from(i.min(self.chunks.len()));
     }
 
     /// Visit each line without its newline, in order. Stops early when `f`
@@ -878,6 +907,29 @@ mod tests {
             i < 1
         });
         assert_eq!(seen, vec![(0, "a".to_string()), (1, "b".to_string())]);
+    }
+
+    #[test]
+    fn char_at_reads_ascii_and_unicode_offsets() {
+        let r = rope("abé\n😀z");
+        assert_eq!(r.char_at(0), Some('a'));
+        assert_eq!(r.char_at(1), Some('b'));
+        assert_eq!(r.char_at(2), Some('é'));
+        assert_eq!(r.char_at(3), Some('\n'));
+        assert_eq!(r.char_at(4), Some('😀'));
+        assert_eq!(r.char_at(5), Some('z'));
+        assert_eq!(r.char_at(6), None);
+    }
+
+    #[test]
+    fn delete_does_not_leave_empty_chunk_next_to_large_chunk() {
+        let mut r = rope(&"x".repeat(CHUNK_TARGET + 50));
+        r.insert(0, &"y".repeat(500));
+        assert_eq!(r.chunk_count(), 2);
+        r.remove(CHUNK_TARGET + 500, r.char_len());
+        check_invariants(&r);
+        assert_eq!(r.chunk_count(), 1);
+        assert_eq!(r.char_len(), CHUNK_TARGET + 500);
     }
 
     #[test]
