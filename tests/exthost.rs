@@ -5436,6 +5436,231 @@ exports.activate = function () {
 }
 
 #[test]
+fn runtime_language_configurations_serialize_stack_and_enum_values() {
+    let root = temp_root("lang-config");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    let main = r#"
+const vscode = require('vscode');
+
+let full = null;
+let override = null;
+
+exports.activate = function () {
+  vscode.commands.registerCommand('langcfg.start', function () {
+    const enumText = [
+      vscode.IndentAction.None,
+      vscode.IndentAction.Indent,
+      vscode.IndentAction.IndentOutdent,
+      vscode.IndentAction.Outdent,
+    ].join(',') + ':' + [
+      vscode.SyntaxTokenType.Other,
+      vscode.SyntaxTokenType.Comment,
+      vscode.SyntaxTokenType.String,
+      vscode.SyntaxTokenType.RegEx,
+    ].join(',');
+    vscode.window.showInformationMessage('langcfg:enum:' + enumText);
+    full = vscode.languages.setLanguageConfiguration('acme-cfg-lang', {
+      comments: {
+        lineComment: { comment: ';;', noIndent: true },
+        blockComment: ['/*', '*/'],
+      },
+      brackets: [['{', '}'], ['(', ')']],
+      autoClosingPairs: [
+        { open: '"', close: '"', notIn: [vscode.SyntaxTokenType.String] },
+        ['(', ')'],
+      ],
+      wordPattern: /[A-Za-z_][A-Za-z0-9_]*/g,
+      indentationRules: {
+        increaseIndentPattern: /[{]$/,
+        decreaseIndentPattern: /^ *[}]/,
+        indentNextLinePattern: /=>$/,
+        unIndentedLinePattern: /^\s*#/,
+      },
+      onEnterRules: [{
+        beforeText: /^\s*fn /,
+        afterText: /^$/,
+        previousLineText: /^fn/,
+        action: {
+          indentAction: vscode.IndentAction.IndentOutdent,
+          appendText: ' * ',
+          removeText: 2,
+        },
+      }],
+    });
+    override = vscode.languages.setLanguageConfiguration('acme-cfg-lang', {
+      comments: { lineComment: '##' },
+      onEnterRules: [{
+        beforeText: /^x$/,
+        action: { indentAction: vscode.IndentAction.Outdent },
+      }],
+    });
+    vscode.window.showInformationMessage('langcfg:started');
+  });
+  vscode.commands.registerCommand('langcfg.disposeOverride', function () {
+    override.dispose();
+    vscode.window.showInformationMessage('langcfg:override-disposed');
+  });
+  vscode.commands.registerCommand('langcfg.disposeFull', function () {
+    full.dispose();
+    vscode.window.showInformationMessage('langcfg:full-disposed');
+  });
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "lang-config-ext",
+        &json!({
+            "name": "lang-config-ext",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "extension.js",
+            "activationEvents": ["onCommand:langcfg.start"],
+            "contributes": {
+                "commands": [
+                    { "command": "langcfg.start", "title": "Start" },
+                    { "command": "langcfg.disposeOverride", "title": "Dispose Override" },
+                    { "command": "langcfg.disposeFull", "title": "Dispose Full" }
+                ]
+            }
+        }),
+        "extension.js",
+        main,
+    );
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    h.wait_ready(timeout);
+
+    assert!(h.host.execute_command("langcfg.start", 1));
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "langcfg:enum:"),
+        "langcfg:enum:0,1,2,3:0,1,2,3"
+    );
+    let full_config = json!({
+        "comments": {
+            "lineComment": { "comment": ";;", "noIndent": true },
+            "blockComment": ["/*", "*/"]
+        },
+        "brackets": [["{", "}"], ["(", ")"]],
+        "autoClosingPairs": [
+            { "open": "\"", "close": "\"", "notIn": [2] },
+            { "open": "(", "close": ")" }
+        ],
+        "wordPattern": "[A-Za-z_][A-Za-z0-9_]*",
+        "indentationRules": {
+            "increaseIndentPattern": "[{]$",
+            "decreaseIndentPattern": "^ *[}]",
+            "indentNextLinePattern": "=>$",
+            "unIndentedLinePattern": "^\\s*#"
+        },
+        "onEnterRules": [{
+            "beforeText": "^\\s*fn ",
+            "afterText": "^$",
+            "previousLineText": "^fn",
+            "action": {
+                "indentAction": 2,
+                "appendText": " * ",
+                "removeText": 2
+            }
+        }]
+    });
+    let first = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::LanguageConfiguration { .. })
+        })
+        .expect("full language configuration event");
+    match first {
+        ExtHostEvent::LanguageConfiguration {
+            language_id,
+            configuration,
+        } => {
+            assert_eq!(language_id, "acme-cfg-lang");
+            assert_eq!(configuration, Some(full_config.clone()));
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    let second = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::LanguageConfiguration { .. })
+        })
+        .expect("override language configuration event");
+    match second {
+        ExtHostEvent::LanguageConfiguration {
+            language_id,
+            configuration,
+        } => {
+            assert_eq!(language_id, "acme-cfg-lang");
+            assert_eq!(
+                configuration,
+                Some(json!({
+                    "comments": { "lineComment": "##" },
+                    "onEnterRules": [{
+                        "beforeText": "^x$",
+                        "action": { "indentAction": 3 }
+                    }]
+                }))
+            );
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "langcfg:started"),
+        "langcfg:started"
+    );
+
+    assert!(h.host.execute_command("langcfg.disposeOverride", 2));
+    let restored = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::LanguageConfiguration { .. })
+        })
+        .expect("restored language configuration event");
+    match restored {
+        ExtHostEvent::LanguageConfiguration {
+            language_id,
+            configuration,
+        } => {
+            assert_eq!(language_id, "acme-cfg-lang");
+            assert_eq!(configuration, Some(full_config));
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "langcfg:override-disposed"),
+        "langcfg:override-disposed"
+    );
+
+    assert!(h.host.execute_command("langcfg.disposeFull", 3));
+    let cleared = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::LanguageConfiguration { .. })
+        })
+        .expect("cleared language configuration event");
+    match cleared {
+        ExtHostEvent::LanguageConfiguration {
+            language_id,
+            configuration,
+        } => {
+            assert_eq!(language_id, "acme-cfg-lang");
+            assert_eq!(configuration, None);
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    assert_eq!(
+        wait_info_message(&mut h, timeout, "langcfg:full-disposed"),
+        "langcfg:full-disposed"
+    );
+
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn contributed_languages_and_grammars_are_reported_and_used_by_shim() {
     let root = temp_root("lang-contrib");
     let extensions_dir = root.join("extensions");

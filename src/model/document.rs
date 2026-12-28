@@ -15,8 +15,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use regex::Regex;
+
 use super::rope::Rope;
-use super::syntax::{Language, SyntaxHighlighter, Token};
+use super::syntax::{AutoClosingPair, IndentAction, Language, SyntaxHighlighter, Token};
 
 pub const TAB_WIDTH: usize = 4;
 pub const INDENT: &str = "    ";
@@ -277,6 +279,64 @@ pub(crate) fn expand_tabs_with_width(text: &str, start_disp: usize) -> (String, 
 
 fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
+}
+
+fn is_word_char_with(c: char, pattern: Option<&Regex>) -> bool {
+    match pattern {
+        Some(re) => {
+            let mut buf = [0u8; 4];
+            re.is_match(c.encode_utf8(&mut buf))
+        }
+        None => is_word_char(c),
+    }
+}
+
+fn builtin_auto_closing_pairs() -> Vec<AutoClosingPair> {
+    [
+        ("(", ")"),
+        ("[", "]"),
+        ("{", "}"),
+        ("\"", "\""),
+        ("'", "'"),
+        ("`", "`"),
+    ]
+    .into_iter()
+    .map(|(open, close)| AutoClosingPair {
+        open: open.to_string(),
+        close: close.to_string(),
+    })
+    .collect()
+}
+
+fn builtin_bracket_pairs() -> Vec<(String, String)> {
+    [("(", ")"), ("[", "]"), ("{", "}")]
+        .into_iter()
+        .map(|(open, close)| (open.to_string(), close.to_string()))
+        .collect()
+}
+
+fn outdent_indent(leading: &str) -> String {
+    if let Some(rest) = leading.strip_suffix('\t') {
+        return rest.to_string();
+    }
+    let mut out = leading.to_string();
+    let mut removed = 0usize;
+    while removed < TAB_WIDTH && out.ends_with(' ') {
+        out.pop();
+        removed += 1;
+    }
+    out
+}
+
+fn trim_indent_chars(mut indent: String, count: usize) -> String {
+    for _ in 0..count {
+        if indent.ends_with(' ') || indent.ends_with('\t') {
+            indent.pop();
+        } else {
+            break;
+        }
+    }
+    indent
 }
 
 impl TextDocument {
@@ -796,6 +856,8 @@ impl TextDocument {
     }
 
     fn word_left(&self, mut pos: Position) -> Position {
+        let pattern = self.language.language_configuration().and_then(|c| c.word_pattern);
+        let is_word = |c: char| is_word_char_with(c, pattern.as_ref());
         let mut guard = 0;
         loop {
             guard += 1;
@@ -811,10 +873,10 @@ impl TextDocument {
             }
             let chars: Vec<char> = self.line(pos.line).chars().collect();
             let mut i = pos.col;
-            while i > 0 && !is_word_char(chars[i - 1]) {
+            while i > 0 && !is_word(chars[i - 1]) {
                 i -= 1;
             }
-            while i > 0 && is_word_char(chars[i - 1]) {
+            while i > 0 && is_word(chars[i - 1]) {
                 i -= 1;
             }
             if i == pos.col {
@@ -825,6 +887,8 @@ impl TextDocument {
     }
 
     fn word_right(&self, mut pos: Position) -> Position {
+        let pattern = self.language.language_configuration().and_then(|c| c.word_pattern);
+        let is_word = |c: char| is_word_char_with(c, pattern.as_ref());
         let mut guard = 0;
         loop {
             guard += 1;
@@ -842,10 +906,10 @@ impl TextDocument {
             let mut i = pos.col;
             let len = chars.len();
             // skip punctuation/whitespace, then move to the end of the next word
-            while i < len && !is_word_char(chars[i]) {
+            while i < len && !is_word(chars[i]) {
                 i += 1;
             }
-            while i < len && is_word_char(chars[i]) {
+            while i < len && is_word(chars[i]) {
                 i += 1;
             }
             if i == pos.col {
@@ -867,6 +931,8 @@ impl TextDocument {
 
     pub fn select_word_at(&mut self, pos: Position) {
         let pos = self.clamp_pos(pos);
+        let pattern = self.language.language_configuration().and_then(|c| c.word_pattern);
+        let is_word = |c: char| is_word_char_with(c, pattern.as_ref());
         let chars: Vec<char> = self.line(pos.line).chars().collect();
         let len = chars.len();
         if len == 0 {
@@ -875,13 +941,13 @@ impl TextDocument {
         }
         let idx = pos.col.min(len.saturating_sub(1));
         let (mut s, mut e);
-        if is_word_char(chars[idx]) {
+        if is_word(chars[idx]) {
             s = idx;
             e = idx + 1;
-            while s > 0 && is_word_char(chars[s - 1]) {
+            while s > 0 && is_word(chars[s - 1]) {
                 s -= 1;
             }
-            while e < len && is_word_char(chars[e]) {
+            while e < len && is_word(chars[e]) {
                 e += 1;
             }
         } else if chars[idx].is_whitespace() {
@@ -896,10 +962,10 @@ impl TextDocument {
         } else {
             s = idx;
             e = idx + 1;
-            while s > 0 && !is_word_char(chars[s - 1]) && !chars[s - 1].is_whitespace() {
+            while s > 0 && !is_word(chars[s - 1]) && !chars[s - 1].is_whitespace() {
                 s -= 1;
             }
-            while e < len && !is_word_char(chars[e]) && !chars[e].is_whitespace() {
+            while e < len && !is_word(chars[e]) && !chars[e].is_whitespace() {
                 e += 1;
             }
         }
@@ -1132,24 +1198,9 @@ impl TextDocument {
         self.commit(start, end, &text, Selection::new(after), Coalesce::None);
     }
 
-    fn matching_close(ch: char) -> Option<char> {
-        match ch {
-            '(' => Some(')'),
-            '[' => Some(']'),
-            '{' => Some('}'),
-            '"' => Some('"'),
-            '\'' => Some('\''),
-            '`' => Some('`'),
-            _ => None,
-        }
-    }
-
-    fn is_closing(ch: char) -> bool {
-        matches!(ch, ')' | ']' | '}' | '"' | '\'' | '`')
-    }
-
-    /// Typing a character from the keyboard: auto-closes brackets and quotes,
-    /// overtypes a matching closing character, and otherwise inserts normally.
+    /// Typing a character from the keyboard: auto-closes configured pairs and
+    /// quotes, overtypes a matching closing character, and otherwise inserts
+    /// normally.
     pub fn type_char(&mut self, ch: char) {
         if let Some((s, e)) = self.selected_range() {
             let mut buf = [0u8; 4];
@@ -1158,48 +1209,71 @@ impl TextDocument {
             self.commit(s, e, text, Selection::new(after), Coalesce::None);
             return;
         }
+        let config = self.language.language_configuration();
+        let pairs = config
+            .as_ref()
+            .and_then(|c| c.auto_closing_pairs.clone())
+            .unwrap_or_else(builtin_auto_closing_pairs);
         let c = self.cursor();
-        let (next, prev) = {
-            let line = self.line(c.line);
-            if line.is_ascii() {
-                let bytes = line.as_bytes();
-                (
-                    bytes.get(c.col).map(|&b| b as char),
-                    c.col
-                        .checked_sub(1)
-                        .and_then(|i| bytes.get(i))
-                        .map(|&b| b as char),
-                )
-            } else {
-                let mut chars = line.chars();
-                let next = chars.nth(c.col);
-                let prev = c.col.checked_sub(1).and_then(|i| line.chars().nth(i));
-                (next, prev)
-            }
-        };
+        let line = self.line(c.line).to_string();
+        let chars: Vec<char> = line.chars().collect();
+        let next = chars.get(c.col).copied();
+        let prev = c.col.checked_sub(1).and_then(|i| chars.get(i)).copied();
 
-        if Self::is_closing(ch) && next == Some(ch) {
-            self.set_cursor(Position::new(c.line, c.col + 1), false);
-            return;
+        if next == Some(ch) {
+            let ch_string = ch.to_string();
+            if pairs.iter().any(|pair| pair.close == ch_string) {
+                self.set_cursor(Position::new(c.line, c.col + 1), false);
+                return;
+            }
         }
-        if let Some(closer) = Self::matching_close(ch) {
-            let quote = matches!(ch, '"' | '\'' | '`');
+        let before_with_char: String = chars
+            .iter()
+            .take(c.col)
+            .copied()
+            .chain(std::iter::once(ch))
+            .collect();
+        let mut matched: Option<&AutoClosingPair> = None;
+        for pair in &pairs {
+            let mut open_chars = pair.open.chars();
+            if !pair.open.is_empty()
+                && open_chars.next() == Some(ch)
+                && open_chars.next().is_none()
+            {
+                matched = Some(pair);
+                break;
+            }
+        }
+        if matched.is_none() {
+            for pair in &pairs {
+                if pair.open.chars().count() > 1 && before_with_char.ends_with(&pair.open) {
+                    matched = Some(pair);
+                    break;
+                }
+            }
+        }
+        if let Some(pair) = matched {
+            let quote = pair.open == pair.close && pair.open.chars().count() == 1;
             let before_ok = !quote || !prev.is_some_and(|p| p.is_alphanumeric() || p == '_');
+            let close_first = pair.close.chars().next();
             let after_ok = match next {
                 None => true,
                 Some(n) => {
                     n.is_whitespace()
                         || matches!(n, ')' | ']' | '}' | ',' | ';' | ':' | '.')
-                        || (quote && n == closer)
+                        || (quote && Some(n) == close_first)
+                        || (pair.close.chars().count() > 1
+                            && chars
+                                .iter()
+                                .skip(c.col)
+                                .collect::<String>()
+                                .starts_with(&pair.close))
                 }
             };
             if before_ok && after_ok {
-                let mut buf = [0u8; 8];
-                let n = ch.encode_utf8(&mut buf).len();
-                let m = closer.encode_utf8(&mut buf[n..]).len();
-                let text = std::str::from_utf8(&buf[..n + m]).unwrap_or("");
+                let text = format!("{}{}", ch, pair.close);
                 let cursor = Position::new(c.line, c.col + 1);
-                self.commit(c, c, text, Selection::new(cursor), Coalesce::None);
+                self.commit(c, c, &text, Selection::new(cursor), Coalesce::None);
                 return;
             }
         }
@@ -1291,32 +1365,152 @@ impl TextDocument {
                 (c, c)
             }
         };
-        let (leading, opens, closes, indent_cols) = {
-            let line = self.line(s.line);
-            let leading: String = line
-                .chars()
-                .take_while(|c| *c == ' ' || *c == '\t')
-                .collect();
-            let before_cursor: String = line.chars().take(s.col).collect();
-            let trimmed = before_cursor.trim_end();
-            let opens = trimmed.ends_with('{')
-                || trimmed.ends_with('(')
-                || trimmed.ends_with('[')
-                || (self.language == Language::Python && trimmed.ends_with(':'));
-            let extra = if opens { INDENT } else { "" };
-            let next_char = line.chars().nth(s.col);
-            let closes = matches!(next_char, Some('}' | ')' | ']'));
-            let indent_cols = leading.chars().count() + extra.chars().count();
-            (leading, opens, closes, indent_cols)
+        let line = self.line(s.line).to_string();
+        let leading: String = line
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .collect();
+        let before_cursor: String = line.chars().take(s.col).collect();
+        let after_cursor: String = line.chars().skip(s.col).collect();
+        let previous_line: String = if s.line > 0 {
+            self.line(s.line - 1).to_string()
+        } else {
+            String::new()
         };
-        if opens && closes {
-            let text = format!("\n{leading}{INDENT}\n{leading}");
-            let cursor = Position::new(s.line + 1, indent_cols);
+        let config = self.language.language_configuration();
+
+        if let Some(rule) = config.as_ref().and_then(|cfg| {
+            cfg.on_enter_rules.iter().find(|rule| {
+                rule.before_text.is_match(&before_cursor)
+                    && rule
+                        .after_text
+                        .as_ref()
+                        .is_none_or(|re| re.is_match(&after_cursor))
+                    && rule
+                        .previous_line_text
+                        .as_ref()
+                        .is_none_or(|re| re.is_match(&previous_line))
+            })
+        }) {
+            let action = &rule.action;
+            let append = action.append_text.as_deref().unwrap_or("");
+            let (indent, trailing, cursor) = match action.indent_action {
+                IndentAction::None => {
+                    let indent = trim_indent_chars(leading, action.remove_text);
+                    let col = indent.chars().count() + append.chars().count();
+                    (indent, String::new(), Position::new(s.line + 1, col))
+                }
+                IndentAction::Indent => {
+                    let indent =
+                        trim_indent_chars(format!("{leading}{INDENT}"), action.remove_text);
+                    let col = indent.chars().count() + append.chars().count();
+                    (indent, String::new(), Position::new(s.line + 1, col))
+                }
+                IndentAction::IndentOutdent => {
+                    let indent =
+                        trim_indent_chars(format!("{leading}{INDENT}"), action.remove_text);
+                    let col = indent.chars().count() + append.chars().count();
+                    (
+                        indent,
+                        format!("\n{leading}"),
+                        Position::new(s.line + 1, col),
+                    )
+                }
+                IndentAction::Outdent => {
+                    let indent =
+                        trim_indent_chars(outdent_indent(&leading), action.remove_text);
+                    let col = indent.chars().count() + append.chars().count();
+                    (indent, String::new(), Position::new(s.line + 1, col))
+                }
+            };
+            let text = format!("\n{indent}{append}{trailing}");
+            self.commit(s, e, &text, Selection::new(cursor), Coalesce::None);
+            return;
+        }
+
+        let bracket_pairs = config
+            .as_ref()
+            .and_then(|c| c.brackets.clone())
+            .unwrap_or_else(builtin_bracket_pairs);
+        let next_char = after_cursor.chars().next();
+        let before_trimmed = before_cursor.trim_end();
+        let closes = bracket_pairs.iter().any(|(_, close)| {
+            if close.is_empty() {
+                false
+            } else if close.chars().count() == 1 {
+                next_char == close.chars().next()
+            } else {
+                after_cursor.trim_start().starts_with(close.as_str())
+            }
+        });
+        let matched_bracket = bracket_pairs.iter().any(|(open, close)| {
+            if open.is_empty() || close.is_empty() || !before_trimmed.ends_with(open.as_str()) {
+                return false;
+            }
+            if close.chars().count() == 1 {
+                next_char == close.chars().next()
+            } else {
+                after_cursor.trim_start().starts_with(close.as_str())
+            }
+        });
+        let fallback_opens = bracket_pairs
+            .iter()
+            .any(|(open, _)| !open.is_empty() && before_trimmed.ends_with(open.as_str()))
+            || (self.language == Language::Python && before_trimmed.ends_with(':'));
+
+        let indentation_rules = config.as_ref().and_then(|c| {
+            c.indentation_rules.as_ref().filter(|rules| {
+                rules.increase_indent.is_some()
+                    || rules.decrease_indent.is_some()
+                    || rules.indent_next_line.is_some()
+                    || rules.unindented_line.is_some()
+            })
+        });
+        let (base_indent, extra) = if let Some(rules) = indentation_rules {
+            let unindented = rules
+                .unindented_line
+                .as_ref()
+                .is_some_and(|re| re.is_match(&line));
+            if unindented {
+                (leading, false)
+            } else {
+                let decrease = rules
+                    .decrease_indent
+                    .as_ref()
+                    .is_some_and(|re| re.is_match(&line));
+                let increase = rules
+                    .increase_indent
+                    .as_ref()
+                    .is_some_and(|re| re.is_match(&line));
+                let indent_next = rules
+                    .indent_next_line
+                    .as_ref()
+                    .is_some_and(|re| re.is_match(&line));
+                let base = if decrease {
+                    outdent_indent(&leading)
+                } else {
+                    leading
+                };
+                let extra = increase || indent_next || matched_bracket;
+                (base, extra)
+            }
+        } else {
+            let opens = matched_bracket || fallback_opens;
+            (leading, opens)
+        };
+
+        let first_indent = if extra {
+            format!("{base_indent}{INDENT}")
+        } else {
+            base_indent.clone()
+        };
+        if extra && closes {
+            let text = format!("\n{first_indent}\n{base_indent}");
+            let cursor = Position::new(s.line + 1, first_indent.chars().count());
             self.commit(s, e, &text, Selection::new(cursor), Coalesce::None);
         } else {
-            let extra = if opens { INDENT } else { "" };
-            let text = format!("\n{leading}{extra}");
-            let cursor = Position::new(s.line + 1, indent_cols);
+            let text = format!("\n{first_indent}");
+            let cursor = Position::new(s.line + 1, first_indent.chars().count());
             self.commit(s, e, &text, Selection::new(cursor), Coalesce::None);
         }
     }
@@ -1329,33 +1523,27 @@ impl TextDocument {
         let c = self.cursor();
         if c.col > 0 {
             let start = Position::new(c.line, c.col - 1);
-            // Backspace between an empty pair deletes both characters.
+            // Backspace between an empty configured pair deletes both characters.
             let is_pair = {
+                let config = self.language.language_configuration();
+                let pairs = config
+                    .as_ref()
+                    .and_then(|c| c.auto_closing_pairs.clone())
+                    .unwrap_or_else(builtin_auto_closing_pairs);
                 let line = self.line(c.line);
-                if line.is_ascii() {
-                    let bytes = line.as_bytes();
-                    matches!(
-                        (bytes.get(c.col - 1), bytes.get(c.col)),
-                        (Some(b'('), Some(b')'))
-                            | (Some(b'['), Some(b']'))
-                            | (Some(b'{'), Some(b'}'))
-                            | (Some(b'"'), Some(b'"'))
-                            | (Some(b'\''), Some(b'\''))
-                            | (Some(b'`'), Some(b'`'))
-                    )
-                } else {
-                    let chars: Vec<char> = line.chars().collect();
-                    let prev = chars.get(c.col - 1).copied();
-                    let next = chars.get(c.col).copied();
-                    matches!(
-                        (prev, next),
-                        (Some('('), Some(')'))
-                            | (Some('['), Some(']'))
-                            | (Some('{'), Some('}'))
-                            | (Some('"'), Some('"'))
-                            | (Some('\''), Some('\''))
-                            | (Some('`'), Some('`'))
-                    )
+                let chars: Vec<char> = line.chars().collect();
+                let prev = chars.get(c.col - 1).copied();
+                let next = chars.get(c.col).copied();
+                match (prev, next) {
+                    (Some(prev), Some(next)) => pairs.iter().any(|pair| {
+                        let mut open = pair.open.chars();
+                        let mut close = pair.close.chars();
+                        open.next() == Some(prev)
+                            && open.next().is_none()
+                            && close.next() == Some(next)
+                            && close.next().is_none()
+                    }),
+                    _ => false,
                 }
             };
             if is_pair {
@@ -1400,12 +1588,14 @@ impl TextDocument {
             }
             return;
         }
+        let pattern = self.language.language_configuration().and_then(|c| c.word_pattern);
+        let is_word = |c: char| is_word_char_with(c, pattern.as_ref());
         let chars: Vec<char> = self.line(c.line).chars().collect();
         let mut i = c.col.min(chars.len());
-        while i > 0 && !is_word_char(chars[i - 1]) {
+        while i > 0 && !is_word(chars[i - 1]) {
             i -= 1;
         }
-        while i > 0 && is_word_char(chars[i - 1]) {
+        while i > 0 && is_word(chars[i - 1]) {
             i -= 1;
         }
         if i == c.col {
@@ -2103,4 +2293,193 @@ mod tests {
         assert_eq!(names, vec!["file.rs".to_string()]);
         let _ = std::fs::remove_dir_all(&dir);
     }
+    fn configured_doc(
+        language_id: &str,
+        configuration: serde_json::Value,
+        text: &str,
+    ) -> TextDocument {
+        let spec = crate::model::syntax::LanguageSpec {
+            id: language_id.to_string(),
+            ..Default::default()
+        };
+        crate::model::syntax::register_extension_languages(&[spec], &[]);
+        crate::model::syntax::set_runtime_language_configuration(
+            language_id,
+            Some(configuration),
+        );
+        let mut doc = TextDocument::from_text(None, text);
+        doc.set_language(Language::from_id(language_id));
+        doc
+    }
+
+    #[test]
+    fn configured_line_comment_and_auto_closing_pairs_work() {
+        let id = "bucode-doc-cfg-pairs-test";
+        let mut d = configured_doc(
+            id,
+            serde_json::json!({
+                "comments": { "lineComment": ";;" },
+                "autoClosingPairs": [
+                    { "open": "<", "close": ">" },
+                    { "open": "\"", "close": "\"" }
+                ]
+            }),
+            "foo",
+        );
+        d.set_cursor(Position::new(0, 3), false);
+        assert!(d.toggle_line_comment());
+        assert_eq!(d.text(), ";; foo");
+        assert!(d.toggle_line_comment());
+        assert_eq!(d.text(), "foo");
+        d.set_cursor(Position::new(0, 3), false);
+        d.type_char('<');
+        assert_eq!(d.text(), "foo<>");
+        assert_eq!(d.cursor(), Position::new(0, 4));
+        d.type_char('>');
+        assert_eq!(d.text(), "foo<>");
+        assert_eq!(d.cursor(), Position::new(0, 5));
+
+        let mut pair = configured_doc(
+            id,
+            serde_json::json!({ "autoClosingPairs": [{ "open": "<", "close": ">" }] }),
+            "<>",
+        );
+        pair.set_cursor(Position::new(0, 1), false);
+        pair.delete_backward();
+        assert_eq!(pair.text(), "");
+
+        let mut quoted = configured_doc(
+            id,
+            serde_json::json!({ "autoClosingPairs": [{ "open": "\"", "close": "\"" }] }),
+            "foo",
+        );
+        quoted.set_cursor(Position::new(0, 3), false);
+        quoted.type_char('"');
+        assert_eq!(quoted.text(), "foo\"");
+
+        crate::model::syntax::set_runtime_language_configuration(id, None);
+    }
+
+    #[test]
+    fn configured_on_enter_rules_apply() {
+        let id = "bucode-doc-cfg-enter-test";
+        let config = serde_json::json!({
+            "onEnterRules": [
+                {
+                    "beforeText": "^\\s*///.*$",
+                    "action": { "indentAction": 0, "appendText": "/// " }
+                },
+                { "beforeText": "^\\{$", "action": { "indentAction": 2 } },
+                { "beforeText": "^\\s+\\.$", "action": { "indentAction": 3 } },
+                {
+                    "beforeText": "^\\s+;",
+                    "previousLineText": "^\\s+\\.foo;",
+                    "action": { "indentAction": 3 }
+                },
+                {
+                    "beforeText": "^\\s+\\*/$",
+                    "action": { "indentAction": 0, "removeText": 2 }
+                },
+                {
+                    "beforeText": "^\\s*function\\b.*$",
+                    "action": { "indentAction": 1 }
+                }
+            ]
+        });
+        let mut docs = configured_doc(id, config.clone(), "/// hi");
+        docs.set_cursor(Position::new(0, 6), false);
+        docs.insert_newline();
+        assert_eq!(docs.text(), "/// hi\n/// ");
+        assert_eq!(docs.cursor(), Position::new(1, 4));
+
+        let mut block = configured_doc(id, config.clone(), "{");
+        block.set_cursor(Position::new(0, 1), false);
+        block.insert_newline();
+        assert_eq!(block.text(), "{\n    \n");
+        assert_eq!(block.cursor(), Position::new(1, 4));
+
+        let mut outdent = configured_doc(id, config.clone(), "    .");
+        outdent.set_cursor(Position::new(0, 5), false);
+        outdent.insert_newline();
+        assert_eq!(outdent.text(), "    .\n");
+        assert_eq!(outdent.cursor(), Position::new(1, 0));
+
+        let mut previous = configured_doc(id, config.clone(), "    .foo;\n    ;");
+        previous.set_cursor(Position::new(1, 5), false);
+        previous.insert_newline();
+        assert_eq!(previous.text(), "    .foo;\n    ;\n");
+        assert_eq!(previous.cursor(), Position::new(2, 0));
+
+        let mut remove = configured_doc(id, config.clone(), "    */");
+        remove.set_cursor(Position::new(0, 6), false);
+        remove.insert_newline();
+        assert_eq!(remove.text(), "    */\n  ");
+        assert_eq!(remove.cursor(), Position::new(1, 2));
+
+        let mut indent = configured_doc(id, config, "function main");
+        indent.set_cursor(Position::new(0, 13), false);
+        indent.insert_newline();
+        assert_eq!(indent.text(), "function main\n    ");
+        assert_eq!(indent.cursor(), Position::new(1, 4));
+
+        crate::model::syntax::set_runtime_language_configuration(id, None);
+    }
+
+    #[test]
+    fn configured_indentation_and_brackets_apply() {
+        let id = "bucode-doc-cfg-indent-test";
+        let config = serde_json::json!({
+            "brackets": [["{", "}"], ["<", ">"]],
+            "indentationRules": {
+                "increaseIndentPattern": "^\\s*\\{$",
+                "decreaseIndentPattern": "^\\s*\\}$"
+            }
+        });
+        let mut open = configured_doc(id, config.clone(), "  {");
+        open.set_cursor(Position::new(0, 3), false);
+        open.insert_newline();
+        assert_eq!(open.text(), "  {\n      ");
+        assert_eq!(open.cursor(), Position::new(1, 6));
+
+        let mut close = configured_doc(id, config.clone(), "      }");
+        close.set_cursor(Position::new(0, 7), false);
+        close.insert_newline();
+        assert_eq!(close.text(), "      }\n  ");
+        assert_eq!(close.cursor(), Position::new(1, 2));
+
+        let mut between = configured_doc(id, config, "  {}");
+        between.set_cursor(Position::new(0, 3), false);
+        between.insert_newline();
+        assert_eq!(between.text(), "  {\n      \n  }");
+        assert_eq!(between.cursor(), Position::new(1, 6));
+
+        let mut configured_bracket = configured_doc(
+            id,
+            serde_json::json!({ "brackets": [["<", ">"]] }),
+            "x <",
+        );
+        configured_bracket.set_cursor(Position::new(0, 3), false);
+        configured_bracket.insert_newline();
+        assert_eq!(configured_bracket.text(), "x <\n    ");
+        assert_eq!(configured_bracket.cursor(), Position::new(1, 4));
+
+        crate::model::syntax::set_runtime_language_configuration(id, None);
+    }
+
+    #[test]
+    fn configured_word_pattern_controls_word_selection() {
+        let id = "bucode-doc-cfg-word-test";
+        let mut d = configured_doc(
+            id,
+            serde_json::json!({ "wordPattern": "[^\\s]+" }),
+            "foo-bar baz",
+        );
+        d.select_word_at(Position::new(0, 2));
+        assert_eq!(d.selected_text(), "foo-bar");
+        d.set_cursor(Position::new(0, 0), false);
+        d.move_cursor(Motion::WordRight, false);
+        assert_eq!(d.cursor(), Position::new(0, 7));
+        crate::model::syntax::set_runtime_language_configuration(id, None);
+    }
+
 }

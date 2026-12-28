@@ -146,6 +146,8 @@ function standaloneBridge() {
       return 0;
     },
     unregisterLanguageProvider() {},
+    setLanguageConfiguration() {},
+    unregisterLanguageConfiguration() {},
     createWebviewPanel() {
       return 'webview-0';
     },
@@ -6872,6 +6874,134 @@ function registerLanguageProvider(kind, selector, provider, extra) {
   });
 }
 
+function serializeRegexSource(value) {
+  if (value === undefined || value === null) return undefined;
+  if (value instanceof RegExp) return value.source;
+  if (typeof value === 'string') return value;
+  if (typeof value === 'object' && typeof value.source === 'string') return value.source;
+  return undefined;
+}
+
+function serializeLanguageConfiguration(configuration) {
+  const source =
+    configuration && typeof configuration === 'object' && !Array.isArray(configuration)
+      ? configuration
+      : {};
+  const out = {};
+  if (source.comments && typeof source.comments === 'object') {
+    const comments = {};
+    const lineComment = source.comments.lineComment;
+    if (typeof lineComment === 'string') {
+      comments.lineComment = lineComment;
+    } else if (
+      lineComment &&
+      typeof lineComment === 'object' &&
+      typeof lineComment.comment === 'string'
+    ) {
+      comments.lineComment = { comment: lineComment.comment };
+      if (lineComment.noIndent !== undefined) {
+        comments.lineComment.noIndent = Boolean(lineComment.noIndent);
+      }
+    }
+    const blockComment = source.comments.blockComment;
+    if (
+      Array.isArray(blockComment) &&
+      blockComment.length >= 2 &&
+      typeof blockComment[0] === 'string' &&
+      typeof blockComment[1] === 'string'
+    ) {
+      comments.blockComment = [blockComment[0], blockComment[1]];
+    }
+    if (Object.keys(comments).length > 0) out.comments = comments;
+  }
+  if (Array.isArray(source.brackets)) {
+    out.brackets = source.brackets
+      .filter(
+        (pair) =>
+          Array.isArray(pair) &&
+          pair.length >= 2 &&
+          typeof pair[0] === 'string' &&
+          typeof pair[1] === 'string'
+      )
+      .map((pair) => [pair[0], pair[1]]);
+  }
+  if (Array.isArray(source.autoClosingPairs)) {
+    const pairs = [];
+    for (const item of source.autoClosingPairs) {
+      let open;
+      let close;
+      let notIn;
+      if (Array.isArray(item) && typeof item[0] === 'string' && typeof item[1] === 'string') {
+        open = item[0];
+        close = item[1];
+        if (Array.isArray(item[2])) notIn = item[2];
+      } else if (
+        item &&
+        typeof item === 'object' &&
+        typeof item.open === 'string' &&
+        typeof item.close === 'string'
+      ) {
+        open = item.open;
+        close = item.close;
+        if (Array.isArray(item.notIn)) notIn = item.notIn;
+      } else {
+        continue;
+      }
+      const pair = { open, close };
+      if (Array.isArray(notIn)) {
+        const values = notIn
+          .map((value) => Number(value))
+          .filter((value) => Number.isFinite(value));
+        if (values.length > 0) pair.notIn = values;
+      }
+      pairs.push(pair);
+    }
+    out.autoClosingPairs = pairs;
+  }
+  const wordPattern = serializeRegexSource(source.wordPattern);
+  if (wordPattern !== undefined) out.wordPattern = wordPattern;
+  if (source.indentationRules && typeof source.indentationRules === 'object') {
+    const rules = {};
+    for (const key of [
+      'increaseIndentPattern',
+      'decreaseIndentPattern',
+      'indentNextLinePattern',
+      'unIndentedLinePattern',
+    ]) {
+      const value = serializeRegexSource(source.indentationRules[key]);
+      if (value !== undefined) rules[key] = value;
+    }
+    out.indentationRules = rules;
+  }
+  if (Array.isArray(source.onEnterRules)) {
+    const rules = [];
+    for (const rule of source.onEnterRules) {
+      if (!rule || typeof rule !== 'object') continue;
+      const beforeText = serializeRegexSource(rule.beforeText);
+      if (beforeText === undefined) continue;
+      const normalized = { beforeText };
+      const afterText = serializeRegexSource(rule.afterText);
+      if (afterText !== undefined) normalized.afterText = afterText;
+      const previousLineText = serializeRegexSource(rule.previousLineText);
+      if (previousLineText !== undefined) normalized.previousLineText = previousLineText;
+      const action = rule.action && typeof rule.action === 'object' ? rule.action : {};
+      const normalizedAction = {
+        indentAction: Number.isFinite(Number(action.indentAction))
+          ? Number(action.indentAction)
+          : 0,
+      };
+      if (typeof action.appendText === 'string') normalizedAction.appendText = action.appendText;
+      if (action.removeText !== undefined) {
+        normalizedAction.removeText = Math.max(0, Math.trunc(Number(action.removeText) || 0));
+      }
+      normalized.action = normalizedAction;
+      rules.push(normalized);
+    }
+    out.onEnterRules = rules;
+  }
+  return out;
+}
+
 const languages = {
   registerCompletionItemProvider: (selector, provider, ...triggerCharacters) =>
     registerLanguageProvider('completion', selector, provider, { triggerCharacters }),
@@ -6940,7 +7070,20 @@ const languages = {
     return createLanguageStatusItem(id, selector);
   },
   createDiagnosticCollection: diagnosticCollection,
-  setLanguageConfiguration: () => noopDisposable(),
+  setLanguageConfiguration(language, configuration) {
+    const languageId = typeof language === 'string' ? language.trim() : '';
+    if (!languageId) return noopDisposable();
+    const token = {};
+    const serialized = serializeLanguageConfiguration(configuration);
+    if (typeof bridge.setLanguageConfiguration === 'function') {
+      bridge.setLanguageConfiguration(languageId, serialized, token);
+    }
+    return new Disposable(() => {
+      if (typeof bridge.unregisterLanguageConfiguration === 'function') {
+        bridge.unregisterLanguageConfiguration(languageId, token);
+      }
+    });
+  },
   setTextDocumentLanguage(document, languageId) {
     if (document) document.languageId = languageId;
     return Promise.resolve(document);
@@ -7135,6 +7278,8 @@ const ViewColumn = {
 };
 
 const EndOfLine = { LF: 2, CRLF: 1 };
+const IndentAction = { None: 0, Indent: 1, IndentOutdent: 2, Outdent: 3 };
+const SyntaxTokenType = { Other: 0, Comment: 1, String: 2, RegEx: 3 };
 const TextEditorRevealType = { Default: 0, InCenter: 1, InCenterIfOutsideViewport: 2, AtTop: 3 };
 const FileType = { Unknown: 0, File: 1, Directory: 2, SymbolicLink: 64 };
 const FileChangeType = { Changed: 1, Created: 2, Deleted: 3 };
@@ -7261,6 +7406,8 @@ const api = {
   StatusBarAlignment,
   ViewColumn,
   EndOfLine,
+  IndentAction,
+  SyntaxTokenType,
   TextEditorRevealType,
   FileType,
   FileChangeType,

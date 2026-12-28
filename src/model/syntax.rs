@@ -62,11 +62,72 @@ pub struct GrammarSpec {
     pub path: PathBuf,
 }
 
+/// One auto-closing pair from a language configuration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AutoClosingPair {
+    pub open: String,
+    pub close: String,
+}
+
+/// Compiled indentation rules from a language configuration.
+#[derive(Clone, Debug, Default)]
+pub struct IndentationRules {
+    pub increase_indent: Option<Regex>,
+    pub decrease_indent: Option<Regex>,
+    pub indent_next_line: Option<Regex>,
+    pub unindented_line: Option<Regex>,
+}
+
+/// What pressing Enter should do with indentation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndentAction {
+    None,
+    Indent,
+    IndentOutdent,
+    Outdent,
+}
+
+impl Default for IndentAction {
+    fn default() -> Self {
+        IndentAction::None
+    }
+}
+
+/// Compiled `action` of an `onEnterRules` entry.
+#[derive(Clone, Debug, Default)]
+pub struct EnterAction {
+    pub indent_action: IndentAction,
+    pub append_text: Option<String>,
+    pub remove_text: usize,
+}
+
+/// One compiled `onEnterRules` entry.
+#[derive(Clone, Debug)]
+pub struct OnEnterRule {
+    pub before_text: Regex,
+    pub after_text: Option<Regex>,
+    pub previous_line_text: Option<Regex>,
+    pub action: EnterAction,
+}
+
+/// Compiled, effective language configuration (manifest merged with any
+/// runtime `languages.setLanguageConfiguration` override).
+#[derive(Clone, Debug, Default)]
+pub struct LanguageConfiguration {
+    pub line_comment: Option<&'static str>,
+    pub line_comment_no_indent: bool,
+    pub block_comment: Option<(String, String)>,
+    pub brackets: Option<Vec<(String, String)>>,
+    pub auto_closing_pairs: Option<Vec<AutoClosingPair>>,
+    pub word_pattern: Option<Regex>,
+    pub indentation_rules: Option<IndentationRules>,
+    pub on_enter_rules: Vec<OnEnterRule>,
+}
+
 struct CustomLanguageInfo {
     id: &'static str,
     name: &'static str,
     badge: &'static str,
-    line_comment: Option<&'static str>,
 }
 
 #[derive(Default)]
@@ -82,6 +143,9 @@ struct LanguageRegistry {
     loaded_grammar_scopes: HashSet<String>,
     attempted_grammar_scopes: HashSet<String>,
     custom_syntax_set: Option<&'static SyntaxSet>,
+    manifest_configurations: HashMap<String, serde_json::Value>,
+    runtime_configurations: HashMap<String, serde_json::Value>,
+    compiled_configurations: HashMap<String, LanguageConfiguration>,
 }
 
 static LANGUAGE_REGISTRY: LazyLock<RwLock<LanguageRegistry>> =
@@ -138,17 +202,213 @@ fn strip_jsonc(input: &str) -> String {
     out
 }
 
-fn read_language_line_comment(path: &Path) -> Option<String> {
+fn read_language_configuration_value(path: &Path) -> Option<serde_json::Value> {
     let raw = fs::read_to_string(path).ok()?;
     let cleaned = strip_jsonc(&raw);
     let value: serde_json::Value = serde_json::from_str(&cleaned).ok()?;
-    value
-        .get("comments")?
-        .get("lineComment")?
-        .as_str()
-        .map(str::trim_end)
+    value.is_object().then_some(value)
+}
+
+fn normalize_line_comment(raw: &str) -> Option<String> {
+    let trimmed = raw.trim_end();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(format!("{trimmed} "))
+    }
+}
+
+fn regex_source(value: &serde_json::Value) -> Option<String> {
+    if let Some(text) = value.as_str() {
+        return Some(text.to_string());
+    }
+    let obj = value.as_object()?;
+    obj.get("source").and_then(serde_json::Value::as_str).map(str::to_string)
+}
+
+fn compile_regex(source: &str) -> Option<Regex> {
+    Regex::new(source).ok()
+}
+
+fn parse_string_pair(value: &serde_json::Value) -> Option<(String, String)> {
+    let pair = value.as_array()?;
+    if pair.len() < 2 {
+        return None;
+    }
+    let open = pair[0].as_str()?.to_string();
+    let close = pair[1].as_str()?.to_string();
+    if open.is_empty() && close.is_empty() {
+        return None;
+    }
+    Some((open, close))
+}
+
+fn parse_on_enter_rule(value: &serde_json::Value) -> Option<OnEnterRule> {
+    let obj = value.as_object()?;
+    let before_text = compile_regex(&regex_source(obj.get("beforeText")?)?)?;
+    let after_text = match obj.get("afterText") {
+        Some(value) => Some(compile_regex(&regex_source(value)?)?),
+        None => None,
+    };
+    let previous_line_text = match obj.get("previousLineText") {
+        Some(value) => Some(compile_regex(&regex_source(value)?)?),
+        None => None,
+    };
+    let action_obj = obj.get("action")?.as_object()?;
+    let indent_action = match action_obj
+        .get("indentAction")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0)
+    {
+        1 => IndentAction::Indent,
+        2 => IndentAction::IndentOutdent,
+        3 => IndentAction::Outdent,
+        _ => IndentAction::None,
+    };
+    let append_text = action_obj
+        .get("appendText")
+        .and_then(serde_json::Value::as_str)
         .filter(|s| !s.is_empty())
-        .map(|s| format!("{s} "))
+        .map(str::to_string);
+    let remove_text = action_obj
+        .get("removeText")
+        .and_then(serde_json::Value::as_f64)
+        .unwrap_or(0.0)
+        .max(0.0) as usize;
+    Some(OnEnterRule {
+        before_text,
+        after_text,
+        previous_line_text,
+        action: EnterAction {
+            indent_action,
+            append_text,
+            remove_text,
+        },
+    })
+}
+
+fn compile_language_configuration(value: &serde_json::Value) -> LanguageConfiguration {
+    let mut out = LanguageConfiguration::default();
+    let Some(obj) = value.as_object() else {
+        return out;
+    };
+    if let Some(comments) = obj.get("comments").and_then(serde_json::Value::as_object) {
+        if let Some(line_comment) = comments.get("lineComment") {
+            if let Some(text) = line_comment.as_str() {
+                out.line_comment = normalize_line_comment(text).map(leak_str);
+            } else if let Some(rule) = line_comment.as_object() {
+                if let Some(text) = rule.get("comment").and_then(serde_json::Value::as_str) {
+                    out.line_comment = normalize_line_comment(text).map(leak_str);
+                }
+                out.line_comment_no_indent = rule
+                    .get("noIndent")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+            }
+        }
+        if let Some(pair) = comments
+            .get("blockComment")
+            .and_then(parse_string_pair)
+        {
+            out.block_comment = Some(pair);
+        }
+    }
+    if let Some(brackets) = obj.get("brackets").and_then(serde_json::Value::as_array) {
+        out.brackets = Some(brackets.iter().filter_map(parse_string_pair).collect());
+    }
+    if let Some(pairs) = obj
+        .get("autoClosingPairs")
+        .and_then(serde_json::Value::as_array)
+    {
+        let parsed = pairs
+            .iter()
+            .filter_map(|item| {
+                if let Some(pair) = parse_string_pair(item) {
+                    return Some(AutoClosingPair {
+                        open: pair.0,
+                        close: pair.1,
+                    });
+                }
+                let item = item.as_object()?;
+                let open = item.get("open")?.as_str()?.to_string();
+                let close = item.get("close")?.as_str()?.to_string();
+                if open.is_empty() && close.is_empty() {
+                    return None;
+                }
+                Some(AutoClosingPair { open, close })
+            })
+            .collect();
+        out.auto_closing_pairs = Some(parsed);
+    }
+    if let Some(source) = obj.get("wordPattern").and_then(regex_source) {
+        out.word_pattern = compile_regex(&source);
+    }
+    if let Some(rules) = obj
+        .get("indentationRules")
+        .and_then(serde_json::Value::as_object)
+    {
+        let regex = |key: &str| {
+            rules
+                .get(key)
+                .and_then(regex_source)
+                .and_then(|source| compile_regex(&source))
+        };
+        out.indentation_rules = Some(IndentationRules {
+            increase_indent: regex("increaseIndentPattern"),
+            decrease_indent: regex("decreaseIndentPattern"),
+            indent_next_line: regex("indentNextLinePattern"),
+            unindented_line: regex("unIndentedLinePattern"),
+        });
+    }
+    if let Some(rules) = obj.get("onEnterRules").and_then(serde_json::Value::as_array) {
+        out.on_enter_rules = rules.iter().filter_map(parse_on_enter_rule).collect();
+    }
+    out
+}
+
+fn merge_configuration_value(
+    base: Option<&serde_json::Value>,
+    overlay: Option<&serde_json::Value>,
+) -> Option<serde_json::Value> {
+    match (base, overlay) {
+        (None, None) => None,
+        (Some(base), None) => Some(base.clone()),
+        (None, Some(overlay)) => Some(overlay.clone()),
+        (Some(base), Some(overlay)) => {
+            let mut merged = base.clone();
+            if let (Some(base_obj), Some(overlay_obj)) =
+                (merged.as_object_mut(), overlay.as_object())
+            {
+                for (key, value) in overlay_obj {
+                    if matches!(key.as_str(), "comments" | "indentationRules") {
+                        if let (Some(base_nested), Some(overlay_nested)) = (
+                            base_obj.get_mut(key).and_then(serde_json::Value::as_object_mut),
+                            value.as_object(),
+                        ) {
+                            for (nested_key, nested_value) in overlay_nested {
+                                base_nested.insert(nested_key.clone(), nested_value.clone());
+                            }
+                            continue;
+                        }
+                    }
+                    base_obj.insert(key.clone(), value.clone());
+                }
+            } else {
+                merged = overlay.clone();
+            }
+            Some(merged)
+        }
+    }
+}
+
+fn effective_configuration_value(
+    reg: &LanguageRegistry,
+    key: &str,
+) -> Option<serde_json::Value> {
+    merge_configuration_value(
+        reg.manifest_configurations.get(key),
+        reg.runtime_configurations.get(key),
+    )
 }
 
 fn make_badge(id: &str, name: &str) -> String {
@@ -342,7 +602,6 @@ impl LanguageRegistry {
                 id: "",
                 name: "",
                 badge: "",
-                line_comment: None,
             });
             idx
         };
@@ -356,10 +615,19 @@ impl LanguageRegistry {
             .first()
             .cloned()
             .unwrap_or_else(|| id.to_string());
-        let line_comment = spec
+        match spec
             .configuration
             .as_deref()
-            .and_then(read_language_line_comment);
+            .and_then(read_language_configuration_value)
+        {
+            Some(value) => {
+                self.manifest_configurations.insert(key.clone(), value);
+            }
+            None => {
+                self.manifest_configurations.remove(&key);
+            }
+        }
+        self.compiled_configurations.remove(&key);
         let previous = self.custom[idx as usize].id;
         let leaked_id = if previous == id {
             previous
@@ -370,7 +638,6 @@ impl LanguageRegistry {
             id: leaked_id,
             name: leak_str(name.clone()),
             badge: leak_str(make_badge(id, &name)),
-            line_comment: line_comment.map(leak_str),
         };
         self.by_id.insert(key, idx);
         self.by_ext.retain(|_, v| *v != idx);
@@ -445,6 +712,44 @@ pub fn register_extension_languages(languages: &[LanguageSpec], grammars: &[Gram
                 .insert(lang.to_lowercase(), scope.to_string());
         }
     }
+}
+
+/// Apply (or clear, with `None`) a runtime language configuration override for
+/// `language_id`. The override is merged field-by-field over the language's
+/// manifest configuration and takes effect immediately for open documents.
+pub fn set_runtime_language_configuration(
+    language_id: &str,
+    configuration: Option<serde_json::Value>,
+) {
+    let key = language_id.trim().to_lowercase();
+    if key.is_empty() {
+        return;
+    }
+    let mut reg = LANGUAGE_REGISTRY
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match configuration {
+        Some(value) if value.is_object() => {
+            reg.runtime_configurations.insert(key.clone(), value);
+        }
+        _ => {
+            reg.runtime_configurations.remove(&key);
+        }
+    }
+    reg.compiled_configurations.remove(&key);
+}
+
+/// Drop all runtime language configuration overrides (extension host exit or
+/// workspace reset).
+pub fn clear_runtime_language_configurations() {
+    let mut reg = LANGUAGE_REGISTRY
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if reg.runtime_configurations.is_empty() {
+        return;
+    }
+    reg.runtime_configurations.clear();
+    reg.compiled_configurations.clear();
 }
 
 fn rebuild_custom_syntax_set(reg: &mut LanguageRegistry) {
@@ -909,8 +1214,62 @@ impl Language {
         }
     }
 
+    fn language_id_key(self) -> Option<String> {
+        match self {
+            Language::Custom(idx) => {
+                let reg = LANGUAGE_REGISTRY
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                reg.custom
+                    .get(idx as usize)
+                    .map(|info| info.id)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_lowercase)
+            }
+            other => other.lsp_id().map(str::to_lowercase),
+        }
+    }
+
+    fn with_language_configuration<R>(
+        self,
+        f: impl FnOnce(Option<&LanguageConfiguration>) -> R,
+    ) -> R {
+        let Some(key) = self.language_id_key() else {
+            return f(None);
+        };
+        {
+            let reg = LANGUAGE_REGISTRY
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(config) = reg.compiled_configurations.get(&key) {
+                return f(Some(config));
+            }
+        }
+        let mut reg = LANGUAGE_REGISTRY
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !reg.compiled_configurations.contains_key(&key) {
+            if let Some(value) = effective_configuration_value(&reg, &key) {
+                let compiled = compile_language_configuration(&value);
+                reg.compiled_configurations.insert(key.clone(), compiled);
+            }
+        }
+        f(reg.compiled_configurations.get(&key))
+    }
+
+    /// Effective compiled language configuration (manifest contribution merged
+    /// with any active runtime `languages.setLanguageConfiguration` override).
+    pub fn language_configuration(self) -> Option<LanguageConfiguration> {
+        self.with_language_configuration(|config| config.cloned())
+    }
+
     /// Line comment prefix for comment toggling, if the language has one.
     pub fn line_comment(self) -> Option<&'static str> {
+        if let Some(comment) =
+            self.with_language_configuration(|config| config.and_then(|c| c.line_comment))
+        {
+            return Some(comment);
+        }
         match self {
             Language::Rust
             | Language::C
@@ -933,14 +1292,7 @@ impl Language {
             Language::Html | Language::Css | Language::Markdown | Language::Xml | Language::Plain => {
                 None
             }
-            Language::Custom(idx) => {
-                let reg = LANGUAGE_REGISTRY
-                    .read()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                reg.custom
-                    .get(idx as usize)
-                    .and_then(|info| info.line_comment)
-            }
+            Language::Custom(_) => None,
         }
     }
 
@@ -1770,6 +2122,138 @@ mod tests {
         assert!(toks.iter().any(|(text, kind)| text == "let" && *kind == TokenKind::Control));
         assert!(toks.iter().any(|(text, kind)| text == "// go" && *kind == TokenKind::Comment));
         assert!(toks.iter().any(|(text, kind)| text.contains('"') && *kind == TokenKind::String));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn language_configuration_merges_manifest_and_runtime_and_parses_rules() {
+        let dir = std::env::temp_dir().join(format!(
+            "bucode-syntax-cfg-merge-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("language-configuration.json");
+        fs::write(
+            &config_path,
+            r#"{
+                // JSONC comments are accepted
+                "comments": {
+                    "lineComment": ";;",
+                    "blockComment": ["/*", "*/"]
+                },
+                "brackets": [["(", ")"], ["<", ">"]],
+                "autoClosingPairs": [{ "open": "<", "close": ">" }],
+                "wordPattern": "[A-Za-z]+",
+                "indentationRules": {
+                    "increaseIndentPattern": "^\\s*\\{$",
+                    "decreaseIndentPattern": "^\\s*\\}$",
+                    "indentNextLinePattern": "^\\s*=>$",
+                    "unIndentedLinePattern": "^\\s*#"
+                },
+                "onEnterRules": [
+                    {
+                        "beforeText": "^\\s*//",
+                        "action": { "indentAction": 0, "appendText": "// " }
+                    },
+                    {
+                        "beforeText": "a",
+                        "afterText": "b",
+                        "previousLineText": "c",
+                        "action": { "indentAction": 3, "removeText": 2 }
+                    },
+                    {
+                        "beforeText": "x",
+                        "action": { "indentAction": 99 }
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let spec = LanguageSpec {
+            id: "bucode-cfg-merge-test".into(),
+            aliases: vec!["Cfg Merge".into()],
+            configuration: Some(config_path),
+            ..Default::default()
+        };
+        register_extension_languages(&[spec], &[]);
+        let lang = Language::from_id("bucode-cfg-merge-test");
+        let config = lang.language_configuration().expect("manifest config");
+        assert_eq!(config.line_comment, Some(";; "));
+        assert_eq!(
+            config.block_comment,
+            Some(("/*".into(), "*/".into()))
+        );
+        assert_eq!(
+            config.brackets,
+            Some(vec![
+                ("(".into(), ")".into()),
+                ("<".into(), ">".into())
+            ])
+        );
+        assert_eq!(
+            config.auto_closing_pairs,
+            Some(vec![AutoClosingPair {
+                open: "<".into(),
+                close: ">".into()
+            }])
+        );
+        let word = config.word_pattern.as_ref().expect("word pattern");
+        assert!(word.is_match("abc"));
+        assert!(!word.is_match("123"));
+        let rules = config.indentation_rules.as_ref().expect("indent rules");
+        assert!(rules.increase_indent.as_ref().unwrap().is_match("  {"));
+        assert!(!rules.increase_indent.as_ref().unwrap().is_match("  { x"));
+        assert!(rules.decrease_indent.as_ref().unwrap().is_match("  }"));
+        assert!(rules.indent_next_line.as_ref().unwrap().is_match(" =>"));
+        assert!(rules.unindented_line.as_ref().unwrap().is_match("  # x"));
+        assert_eq!(config.on_enter_rules.len(), 3);
+        assert_eq!(config.on_enter_rules[0].action.indent_action, IndentAction::None);
+        assert_eq!(
+            config.on_enter_rules[0].action.append_text.as_deref(),
+            Some("// ")
+        );
+        assert!(config.on_enter_rules[0].after_text.is_none());
+        assert!(config.on_enter_rules[1].after_text.is_some());
+        assert!(config.on_enter_rules[1].previous_line_text.is_some());
+        assert_eq!(config.on_enter_rules[1].action.indent_action, IndentAction::Outdent);
+        assert_eq!(config.on_enter_rules[1].action.remove_text, 2);
+        assert_eq!(config.on_enter_rules[2].action.indent_action, IndentAction::None);
+
+        // Runtime registration merges field-by-field over the manifest config.
+        set_runtime_language_configuration(
+            "bucode-cfg-merge-test",
+            Some(serde_json::json!({
+                "comments": {
+                    "lineComment": { "comment": "##", "noIndent": true }
+                },
+                "onEnterRules": [
+                    { "beforeText": "(?!bad)ok", "action": { "indentAction": 1 } },
+                    { "beforeText": "^ok$", "action": { "indentAction": 1 } }
+                ]
+            })),
+        );
+        let runtime = lang.language_configuration().expect("runtime config");
+        assert_eq!(runtime.line_comment, Some("## "));
+        assert!(runtime.line_comment_no_indent);
+        assert_eq!(
+            runtime.block_comment,
+            Some(("/*".into(), "*/".into()))
+        );
+        assert_eq!(runtime.brackets, config.brackets);
+        assert_eq!(runtime.auto_closing_pairs, config.auto_closing_pairs);
+        assert!(runtime.word_pattern.is_some());
+        assert!(runtime.indentation_rules.is_some());
+        assert_eq!(runtime.on_enter_rules.len(), 1);
+        assert_eq!(
+            runtime.on_enter_rules[0].action.indent_action,
+            IndentAction::Indent
+        );
+
+        set_runtime_language_configuration("bucode-cfg-merge-test", None);
+        let restored = lang.language_configuration().expect("restored config");
+        assert_eq!(restored.line_comment, Some(";; "));
+        assert_eq!(restored.on_enter_rules.len(), 3);
         let _ = fs::remove_dir_all(&dir);
     }
 

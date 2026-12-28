@@ -98,6 +98,7 @@ const state = {
   customEditorProviders: new Map(), // viewType -> token
   terminalProfileProviders: new Map(), // profile id -> token
   languageProviders: new Map(), // providerId -> { id, kind, selector, provider, token, extra }
+  languageConfigurations: new Map(), // languageId -> [{ token, configuration }] registration stack
   chatParticipants: new Map(), // participantId -> { id, participant, token }
   uriHandlerTokens: new Set(), // tokens from window.registerUriHandler
   chatRequests: new Map(), // requestId -> { cancelled, done, source, contentParts }
@@ -2227,6 +2228,40 @@ const bridge = {
     if (!existing) return;
     if (token && existing.token && existing.token !== token) return;
     state.languageProviders.delete(key);
+  },
+  setLanguageConfiguration(languageId, configuration, token) {
+    const key = String(languageId === undefined || languageId === null ? '' : languageId).trim();
+    if (!key) return;
+    const effective =
+      configuration && typeof configuration === 'object' ? configuration : {};
+    let stack = state.languageConfigurations.get(key);
+    if (!stack) {
+      stack = [];
+      state.languageConfigurations.set(key, stack);
+    }
+    if (token !== undefined && token !== null) {
+      const existing = stack.findIndex((entry) => entry.token === token);
+      if (existing >= 0) stack.splice(existing, 1);
+    }
+    stack.push({ token, configuration: effective });
+    send({ type: 'languageConfiguration', languageId: key, configuration: effective });
+  },
+  unregisterLanguageConfiguration(languageId, token) {
+    const key = String(languageId === undefined || languageId === null ? '' : languageId).trim();
+    if (!key) return;
+    const stack = state.languageConfigurations.get(key);
+    if (!stack || stack.length === 0) return;
+    const index =
+      token !== undefined && token !== null
+        ? stack.findIndex((entry) => entry.token === token)
+        : stack.length - 1;
+    if (index < 0) return;
+    stack.splice(index, 1);
+    if (stack.length === 0) {
+      state.languageConfigurations.delete(key);
+    }
+    const effective = stack.length > 0 ? stack[stack.length - 1].configuration : null;
+    send({ type: 'languageConfiguration', languageId: key, configuration: effective });
   },
   registerChatParticipant(id, participant, token) {
     const key = String(id === undefined || id === null ? '' : id);

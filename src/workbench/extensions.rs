@@ -238,6 +238,7 @@ impl Workbench {
         self.ext_active = None;
         self.ext_active_selection = None;
         self.ext_clipboard.clear();
+        crate::model::syntax::clear_runtime_language_configurations();
         self.ext_terminals.clear();
         self.ext_terminal_active = None;
         self.ext_lang_pending.clear();
@@ -297,6 +298,7 @@ impl Workbench {
         self.ext_active = None;
         self.ext_active_selection = None;
         self.ext_clipboard.clear();
+        crate::model::syntax::clear_runtime_language_configurations();
         self.ext_terminals.clear();
         self.ext_terminal_active = None;
         self.ext_lang_pending.clear();
@@ -1298,6 +1300,16 @@ impl Workbench {
                     self.send_debug_ack(request_id, false, Some(error), Some(list));
                 }
             },
+            ExtHostEvent::LanguageConfiguration {
+                language_id,
+                configuration,
+            } => {
+                crate::model::syntax::set_runtime_language_configuration(
+                    &language_id,
+                    configuration,
+                );
+                cx.notify();
+            }
             ExtHostEvent::ChatPart { request_id, part } => {
                 self.on_chat_part(request_id, part);
             }
@@ -1337,6 +1349,7 @@ impl Workbench {
                 self.ext_active = None;
                 self.ext_active_selection = None;
                 self.ext_clipboard.clear();
+                crate::model::syntax::clear_runtime_language_configurations();
                 self.ext_terminals.clear();
                 self.ext_terminal_active = None;
                 self.ext_lang_pending.clear();

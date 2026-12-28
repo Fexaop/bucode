@@ -1134,6 +1134,13 @@ pub enum ExtHostEvent {
     WebviewViewPostMessage { view_id: String, message: Value },
     /// `webviewView.show(...)` asked to reveal a sidebar webview view.
     WebviewViewShow { view_id: String },
+    /// Effective runtime language configuration registered by an extension
+    /// through `vscode.languages.setLanguageConfiguration`. `configuration`
+    /// is `None` when the last registration for the language was disposed.
+    LanguageConfiguration {
+        language_id: String,
+        configuration: Option<Value>,
+    },
     /// Reply to a `LanguageRequest`. `result` is normalized to the LSP JSON
     /// shape the workbench already parses (so LSP and extension providers
     /// share code). `matched` is false when no registered provider matched the
@@ -2463,6 +2470,15 @@ struct RawWebviewViewEvent {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct RawLanguageConfiguration {
+    #[serde(default)]
+    language_id: String,
+    #[serde(default)]
+    configuration: Option<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RawLanguageResponse {
     #[serde(default)]
     request_id: i64,
@@ -2910,6 +2926,14 @@ fn parse_event(value: Value) -> Result<Option<ExtHostEvent>, String> {
             ExtHostEvent::ContextKey {
                 key: raw.key,
                 value: raw.value,
+            }
+        }
+        "languageConfiguration" => {
+            let raw: RawLanguageConfiguration = serde_json::from_value(value)
+                .map_err(|e| format!("bad languageConfiguration event: {e}"))?;
+            ExtHostEvent::LanguageConfiguration {
+                language_id: raw.language_id,
+                configuration: raw.configuration,
             }
         }
         "languageResponse" => {
