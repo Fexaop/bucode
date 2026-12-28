@@ -136,6 +136,9 @@ impl ColorTheme {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IconDefinition {
     pub icon_path: Option<PathBuf>,
+    /// Optional foreground-mask image layered over `icon_path` (or used
+    /// alone) in VS Code icon themes.
+    pub icon_mask_path: Option<PathBuf>,
     pub font_character: Option<String>,
     pub font_color: Option<String>,
     pub font_size: Option<String>,
@@ -143,15 +146,23 @@ pub struct IconDefinition {
     /// Validated icon path string for the UI, populated once when the theme
     /// loads so rendering does not stat the file per frame.
     pub(crate) icon_path_css: Option<String>,
+    pub(crate) icon_mask_path_css: Option<String>,
     /// Precomputed CSS declaration text for a renderable glyph; `None` when
-    /// the glyph needs a custom icon font or is empty.
+    /// the glyph needs an unbundled custom icon font or is empty.
     pub(crate) glyph_style: Option<String>,
 }
 
 impl IconDefinition {
     pub fn has_visual(&self) -> bool {
-        self.icon_path.is_some() || self.font_character.is_some()
+        self.icon_path.is_some()
+            || self.icon_mask_path.is_some()
+            || self.font_character.is_some()
     }
+}
+
+/// Icon fonts bundled with bucode and registered in `app::load_fonts`.
+fn bundled_font_family(family: &str) -> bool {
+    matches!(family, "seti" | "codicon")
 }
 
 /// Validate a CSS color from an untrusted icon theme before it is embedded
@@ -205,43 +216,64 @@ fn sanitize_css_font_size(value: &str) -> Option<String> {
 
 fn build_icon_definition(
     icon_path: Option<PathBuf>,
+    icon_mask_path: Option<PathBuf>,
     font_character: Option<String>,
     font_color: Option<String>,
     font_size: Option<String>,
     font_family: Option<String>,
 ) -> IconDefinition {
-    let icon_path_css = icon_path
-        .as_ref()
-        .filter(|path| path.is_file())
-        .map(|path| path.to_string_lossy().into_owned());
+    let existing = |path: &PathBuf| {
+        path.is_file()
+            .then(|| path.to_string_lossy().into_owned())
+    };
+    let icon_path_css = icon_path.as_ref().and_then(existing);
+    let icon_mask_path_css = icon_mask_path.as_ref().and_then(existing);
     let font_color = font_color.and_then(|color| sanitize_css_color(&color));
     let font_size = font_size.and_then(|size| sanitize_css_font_size(&size));
     let glyph_style = font_character.as_deref().and_then(|glyph| {
-        if glyph.is_empty()
-            || font_family.is_some()
-            || glyph
-                .chars()
-                .all(|c| ('\u{e000}'..='\u{f8ff}').contains(&c) || c.is_control())
-        {
+        if glyph.is_empty() {
             return None;
+        }
+        match font_family.as_deref() {
+            Some(family) if !bundled_font_family(family) => return None,
+            None
+                if glyph
+                    .chars()
+                    .all(|c| ('\u{e000}'..='\u{f8ff}').contains(&c) || c.is_control()) =>
+            {
+                return None;
+            }
+            _ => {}
         }
         let mut style = String::from("color: ");
         style.push_str(font_color.as_deref().unwrap_or("#cccccc"));
         style.push(';');
+        if let Some(family) = font_family.as_deref() {
+            style.push_str("font-family: ");
+            style.push_str(family);
+            style.push(';');
+        }
         if let Some(size) = font_size.as_deref() {
             style.push_str("font-size: ");
             style.push_str(size);
             style.push(';');
+        } else if font_family.as_deref() == Some("seti") {
+            style.push_str("font-size: 16px;");
+        }
+        if font_family.as_deref() == Some("seti") {
+            style.push_str("font-weight: normal;");
         }
         Some(style)
     });
     IconDefinition {
         icon_path,
+        icon_mask_path,
         font_character,
         font_color,
         font_size,
         font_family,
         icon_path_css,
+        icon_mask_path_css,
         glyph_style,
     }
 }
@@ -361,8 +393,12 @@ pub struct IconTheme {
     pub id: String,
     pub label: String,
     pub is_builtin: bool,
-    /// The built-in classic look renders the existing colored CSS badges.
+    /// Built-in classic theme flag (kept for settings/tests compatibility; it
+    /// now renders the bundled Seti font icons).
     pub builtin_badges: bool,
+    /// Theme-level `usesCurrentColor`: render `iconPath` itself as a mask
+    /// filled with the current foreground color.
+    pub uses_current_color: bool,
     pub definitions: BTreeMap<String, IconDefinition>,
     pub file: Option<String>,
     pub folder: Option<String>,
@@ -427,9 +463,6 @@ impl IconTheme {
     /// Icon definition for a file, in VS Code precedence order: exact file
     /// name, longest extension suffix, language id, then the default file icon.
     pub fn file_definition(&self, name: &str, language_id: Option<&str>) -> Option<&IconDefinition> {
-        if self.builtin_badges {
-            return None;
-        }
         if let Some(cached) = self.file_cache.lookup(name, language_id, &self.definitions) {
             return cached;
         }
@@ -437,6 +470,14 @@ impl IconTheme {
         if let Some(id) = self.file_names.get(name) {
             if self.definition(id).is_some() {
                 matched_id = Some(id);
+            }
+        }
+        if matched_id.is_none() && name.bytes().any(|b| b.is_ascii_uppercase()) {
+            let lower_name = name.to_ascii_lowercase();
+            if let Some(id) = self.file_names.get(lower_name.as_str()) {
+                if self.definition(id).is_some() {
+                    matched_id = Some(id);
+                }
             }
         }
         if matched_id.is_none() {
@@ -548,6 +589,8 @@ const BASE_DARK: &[(&str, &str)] = &[
     ("fg-dim", "#9d9d9d"),
     ("fg-title", "#e7e7e7"),
     ("fg-section", "#bbbbbb"),
+    ("activity-fg", "#d7d7d7"),
+    ("activity-fg-inactive", "#868686"),
     ("hover", "#2a2d2e"),
     ("selected", "#37373d"),
     ("input-bg", "#313131"),
@@ -617,6 +660,8 @@ const BASE_LIGHT: &[(&str, &str)] = &[
     ("fg-dim", "#6f6f6f"),
     ("fg-title", "#1d1d1d"),
     ("fg-section", "#424242"),
+    ("activity-fg", "#1f1f1f"),
+    ("activity-fg-inactive", "#616161"),
     ("hover", "#e8e8e8"),
     ("selected", "#dce8f5"),
     ("input-bg", "#ffffff"),
@@ -686,6 +731,8 @@ const BASE_HC: &[(&str, &str)] = &[
     ("fg-dim", "#d4d4d4"),
     ("fg-title", "#ffffff"),
     ("fg-section", "#ffffff"),
+    ("activity-fg", "#ffffff"),
+    ("activity-fg-inactive", "#ffffff"),
     ("hover", "#1f1f1f"),
     ("selected", "#0f4a85"),
     ("input-bg", "#000000"),
@@ -1191,6 +1238,8 @@ fn vscode_color_var(key: &str) -> Option<&'static str> {
         "tab.activeBackground" => "tab-active-bg",
         "tab.inactiveBackground" | "editorGroupHeader.tabsBackground" => "tabbar-bg",
         "editor.foreground" | "sideBar.foreground" | "foreground" => "fg",
+        "activityBar.foreground" => "activity-fg",
+        "activityBar.inactiveForeground" => "activity-fg-inactive",
         "descriptionForeground" | "editorLineNumber.foreground" => "line-number",
         "editorLineNumber.activeForeground" => "fg",
         "editorCursor.foreground" => "cursor",
@@ -1687,39 +1736,66 @@ fn parse_icon_definitions(
     let Some(defs) = value.get("iconDefinitions").and_then(Value::as_object) else {
         return out;
     };
+    // Icon themes with a top-level `fonts` table (e.g. Seti) refer to the
+    // declared font implicitly; only bundled families are renderable.
+    let default_font_family = value
+        .get("fonts")
+        .and_then(Value::as_array)
+        .and_then(|fonts| {
+            fonts
+                .iter()
+                .filter_map(|font| font.get("id").and_then(Value::as_str))
+                .find(|id| bundled_font_family(id))
+                .map(str::to_string)
+        });
     for (id, raw) in defs {
         let Some(obj) = raw.as_object() else {
             continue;
         };
-        let icon_path = obj.get("iconPath").and_then(Value::as_str).and_then(|p| {
-            if p.trim().is_empty() {
-                return None;
-            }
-            let path = Path::new(p);
-            let resolved = if path.is_absolute() {
-                path.to_path_buf()
-            } else {
-                base_dir.join(path)
-            };
-            let resolved = match root {
-                Some(root) => resolve_within_root(&resolved, root)?,
-                None => resolved,
-            };
-            if resolved.exists() && !resolved.is_file() {
-                return None;
-            }
-            Some(resolved)
-        });
+        let resolve_icon_path = |key: &str| {
+            obj.get(key).and_then(Value::as_str).and_then(|p| {
+                if p.trim().is_empty() {
+                    return None;
+                }
+                let path = Path::new(p);
+                let resolved = if path.is_absolute() {
+                    path.to_path_buf()
+                } else {
+                    base_dir.join(path)
+                };
+                let resolved = match root {
+                    Some(root) => resolve_within_root(&resolved, root)?,
+                    None => resolved,
+                };
+                if resolved.exists() && !resolved.is_file() {
+                    return None;
+                }
+                Some(resolved)
+            })
+        };
+        let icon_path = resolve_icon_path("iconPath");
+        let icon_mask_path = resolve_icon_path("iconMaskPath");
         let font_character = obj
             .get("fontCharacter")
             .and_then(Value::as_str)
             .map(decode_font_character);
         let font_color = obj.get("fontColor").and_then(Value::as_str).map(str::to_string);
         let font_size = obj.get("fontSize").and_then(Value::as_str).map(str::to_string);
-        let font_family = obj.get("fontFamily").and_then(Value::as_str).map(str::to_string);
+        let font_family = obj
+            .get("fontFamily")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| default_font_family.clone());
         out.insert(
             id.clone(),
-            build_icon_definition(icon_path, font_character, font_color, font_size, font_family),
+            build_icon_definition(
+                icon_path,
+                icon_mask_path,
+                font_character,
+                font_color,
+                font_size,
+                font_family,
+            ),
         );
     }
     out
@@ -1790,6 +1866,10 @@ fn parse_icon_theme_json_with_root(
         label,
         is_builtin: false,
         builtin_badges: false,
+        uses_current_color: value
+            .get("usesCurrentColor")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         definitions: parse_icon_definitions(value, base_dir, root),
         file: value.get("file").and_then(Value::as_str).map(str::to_string),
         folder: value.get("folder").and_then(Value::as_str).map(str::to_string),
@@ -1857,6 +1937,7 @@ fn glyph_icon_theme(
             def_id.to_string(),
             build_icon_definition(
                 None,
+                None,
                 Some(glyph.to_string()),
                 Some(color.to_string()),
                 Some("11px".to_string()),
@@ -1878,6 +1959,7 @@ fn glyph_icon_theme(
         label: label.to_string(),
         is_builtin: true,
         builtin_badges: false,
+        uses_current_color: false,
         definitions: defs,
         file: None,
         folder: None,
@@ -1893,13 +1975,19 @@ fn glyph_icon_theme(
 }
 
 static BUILTIN_ICON_THEMES: LazyLock<Vec<IconTheme>> = LazyLock::new(|| {
-    let classic = IconTheme {
-        id: "bucode-classic".to_string(),
-        label: "Bucode Classic".to_string(),
-        is_builtin: true,
-        builtin_badges: true,
-        ..Default::default()
-    };
+    let seti_value: Value =
+        serde_json::from_str(include_str!("../../assets/icons/seti-icon-theme.json"))
+            .expect("bundled Seti icon theme JSON");
+    let mut classic = parse_icon_theme_json(
+        &seti_value,
+        Path::new("assets/icons"),
+        "bucode-classic",
+        "Bucode Classic",
+    )
+    .expect("parse bundled Seti icon theme");
+    classic.label = "Bucode Classic".to_string();
+    classic.is_builtin = true;
+    classic.builtin_badges = true;
     let glyphs = &[
         ("R:#dea584", "rs", "", "rust"),
         ("P:#4b8bbe", "py pyw", "", "python"),
@@ -2329,10 +2417,110 @@ mod tests {
         assert!(themes.len() >= 3);
         let classic = find_icon_theme(&themes, "Bucode Classic").unwrap();
         assert!(classic.builtin_badges);
+        let rust = classic.file_definition("main.rs", Some("rust")).unwrap();
+        assert_eq!(rust.font_family.as_deref(), Some("seti"));
+        assert_eq!(rust.font_character.as_deref(), Some("\u{E082}"));
+        assert!(rust.glyph_style.as_deref().unwrap().contains("font-family: seti;"));
+        assert_eq!(
+            classic.file_definition("README.md", None).unwrap().font_character.as_deref(),
+            Some("\u{E04D}")
+        );
         let glyphs = find_icon_theme(&themes, "Bucode Glyphs").unwrap();
         assert_eq!(glyphs.file_definition("main.rs", Some("rust")).unwrap().font_character.as_deref(), Some("R"));
         assert_eq!(glyphs.file_definition("Cargo.toml", Some("toml")).unwrap().font_character.as_deref(), Some("T"));
         assert_eq!(glyphs.file_definition("app.tsx", None).unwrap().font_color.as_deref(), Some("#3178c6"));
+    }
+
+    #[test]
+    fn parses_icon_masks_current_color_and_bundled_icon_fonts() {
+        let dir = std::env::temp_dir().join(format!(
+            "bucode-icon-mask-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("base.svg"), "<svg/>").unwrap();
+        std::fs::write(dir.join("mask.svg"), "<svg/>").unwrap();
+        let value = serde_json::json!({
+            "fonts": [{ "id": "seti", "src": [{ "path": "./seti.woff" }] }],
+            "iconDefinitions": {
+                "layered": { "iconPath": "./base.svg", "iconMaskPath": "./mask.svg" },
+                "mask_only": { "iconMaskPath": "./mask.svg" },
+                "glyph": { "fontCharacter": "\\E001", "fontColor": "#519aba" },
+                "unknown_font": { "fontCharacter": "A", "fontFamily": "Unbundled" }
+            }
+        });
+        let theme = parse_icon_theme_json(&value, &dir, "ext.icons", "Icons").unwrap();
+        assert!(!theme.uses_current_color);
+        let layered = theme.definition("layered").unwrap();
+        assert!(layered.icon_path_css.is_some());
+        assert!(layered.icon_mask_path_css.is_some());
+        let mask_only = theme.definition("mask_only").unwrap();
+        assert!(mask_only.icon_path_css.is_none());
+        assert!(mask_only.icon_mask_path_css.is_some());
+        let glyph = theme.definition("glyph").unwrap();
+        assert_eq!(glyph.font_family.as_deref(), Some("seti"));
+        assert_eq!(glyph.font_character.as_deref(), Some("\u{E001}"));
+        assert!(glyph.glyph_style.as_deref().unwrap().contains("font-family: seti;"));
+        let unknown = theme.definition("unknown_font").unwrap();
+        assert!(unknown.glyph_style.is_none());
+
+        let current = parse_icon_theme_json(
+            &serde_json::json!({
+                "usesCurrentColor": true,
+                "iconDefinitions": { "a": { "iconPath": "./base.svg" } },
+                "file": "a"
+            }),
+            &dir,
+            "ext.current",
+            "Current",
+        )
+        .unwrap();
+        assert!(current.uses_current_color);
+        assert!(current.file_definition("main.rs", None).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn root_aware_icon_theme_loader_rejects_escaped_mask_paths() {
+        let base = std::env::temp_dir().join(format!(
+            "bucode-icon-mask-root-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("ext");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(root.join("icons")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(root.join("icons/base.svg"), "<svg/>").unwrap();
+        std::fs::write(outside.join("mask.svg"), "<svg/>").unwrap();
+        std::fs::write(
+            root.join("icons/theme.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "label": "Icons",
+                "iconDefinitions": {
+                    "escaped": {
+                        "iconPath": "./base.svg",
+                        "iconMaskPath": "../../outside/mask.svg"
+                    }
+                },
+                "file": "escaped"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let theme = load_icon_theme_file_in_root(
+            &root.join("icons/theme.json"),
+            &root,
+            "icons",
+            "Icons",
+        )
+        .unwrap();
+        let escaped = theme.definition("escaped").unwrap();
+        assert!(escaped.icon_path_css.is_some());
+        assert!(escaped.icon_mask_path.is_none());
+        assert!(escaped.icon_mask_path_css.is_none());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

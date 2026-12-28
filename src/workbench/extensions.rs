@@ -25,6 +25,7 @@ use crate::services::{marketplace, vsix};
 use lsp_types::Uri as LspUri;
 use serde_json::Value;
 
+use super::icons;
 use super::{
     ContextMenuTarget, ExtClipboardOp, ExtInputState, ExtLanguagePending, ExtNotification,
     ExtPickState, ExtProgressState, ExtQuickPickRequest, ExtToastNotification, FocusArea,
@@ -1597,7 +1598,7 @@ impl Workbench {
                         }
                         cx.notify();
                     }))
-                    .child("×"),
+                    .child(icons::icon(icons::CLOSE)),
             );
             stack = stack.child(toast);
         }
@@ -1923,7 +1924,18 @@ impl Workbench {
                     .iter()
                     .any(|view| view.container.trim() == id)
                 {
-                    containers.push(container.clone());
+                    let mut container = container.clone();
+                    // The host resolves activity-bar icons from the manifest;
+                    // re-validate them against the extension root and require a
+                    // readable image before rendering (fall back to a codicon).
+                    container.icon = container.icon.take().and_then(|icon| {
+                        let resolved = crate::model::theme::resolve_theme_contribution_path(
+                            &icon,
+                            &ext.path,
+                        )?;
+                        resolved.is_file().then_some(resolved)
+                    });
+                    containers.push(container);
                 }
             }
         }
@@ -3229,7 +3241,7 @@ impl Workbench {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.respond_ext_notification(request_id, None, cx);
                                 }))
-                                .child("×"),
+                                .child(icons::icon(icons::CLOSE)),
                         ),
                 );
             if !notification.detail.is_empty() {
@@ -5472,11 +5484,11 @@ impl Workbench {
                 .pl(px(pad));
             if node.is_collapsible() {
                 let chev = if expanded {
-                    "assets/icons/chevron-down.svg"
+                    icons::CHEVRON_DOWN
                 } else {
-                    "assets/icons/chevron-right.svg"
+                    icons::CHEVRON_RIGHT
                 };
-                row = row.child(div().class("chevron").child(img().src(chev)));
+                row = row.child(div().class("chevron").child(icons::icon(chev)));
             } else {
                 row = row.child(div().class("chevron"));
             }
@@ -5488,10 +5500,18 @@ impl Workbench {
                             .child(img().src(icon.clone())),
                     );
                 } else {
-                    row = row.child(div().class("ext-tree-icon-fallback").child("◆"));
+                    row = row.child(
+                        div()
+                            .class("ext-tree-icon-fallback")
+                            .child(icons::icon(icons::CIRCLE_OUTLINE)),
+                    );
                 }
             } else {
-                row = row.child(div().class("ext-tree-icon-fallback").child("◆"));
+                row = row.child(
+                    div()
+                        .class("ext-tree-icon-fallback")
+                        .child(icons::icon(icons::CIRCLE_OUTLINE)),
+                );
             }
             row = row.child(span().class("tree-label").child(node.label.clone()));
             if let Some(desc) = &node.description {
@@ -5588,7 +5608,7 @@ impl Workbench {
                     .child(
                         div()
                             .class("chevron")
-                            .child(img().src("assets/icons/chevron-down.svg")),
+                            .child(icons::icon(icons::CHEVRON_DOWN)),
                     )
                     .child(view_name),
             )
@@ -5683,7 +5703,8 @@ impl Workbench {
                         this.open_input(InputPurpose::InstallVsix, "Install from VSIX...", "");
                         cx.notify();
                     }))
-                    .child("⬇ Install from VSIX..."),
+                    .child(icons::icon(icons::DESKTOP_DOWNLOAD))
+                    .child(span().child("Install from VSIX...")),
             ),
         );
 
@@ -5836,7 +5857,7 @@ impl Workbench {
                                     cx.notify();
                                 }
                             }))
-                            .child("⚙"),
+                            .child(icons::icon(icons::GEAR)),
                     );
                 item = item.child(row);
                 if menu_open {
@@ -6572,6 +6593,60 @@ mod tests {
             views,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn contributed_container_icons_must_stay_inside_the_extension_root() {
+        let base = std::env::temp_dir().join(format!(
+            "bucode-container-icon-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("ext");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let valid_icon = root.join("icon.svg");
+        let escaped_icon = outside.join("icon.svg");
+        std::fs::write(&valid_icon, "<svg/>").unwrap();
+        std::fs::write(&escaped_icon, "<svg/>").unwrap();
+
+        let (mut wb, cfg) = test_workbench("container-icon");
+        let mut valid = container_fixture("valid", "Valid");
+        valid.icon = Some(valid_icon.clone());
+        let mut escaped = container_fixture("escaped", "Escaped");
+        escaped.icon = Some(escaped_icon);
+        let mut ext = extension_fixture(
+            "acme.icons",
+            vec![valid, escaped],
+            vec![
+                view_fixture("acme.valid", "valid"),
+                view_fixture("acme.escaped", "escaped"),
+            ],
+        );
+        ext.path = root.clone();
+        wb.on_exthost_ready(vec![ext], Vec::new());
+
+        assert_eq!(wb.ext_view_containers.len(), 2);
+        let valid = wb
+            .ext_view_containers
+            .iter()
+            .find(|c| c.id == "valid")
+            .unwrap();
+        assert_eq!(
+            valid.icon.as_deref(),
+            Some(std::fs::canonicalize(&valid_icon).unwrap().as_path())
+        );
+        let escaped = wb
+            .ext_view_containers
+            .iter()
+            .find(|c| c.id == "escaped")
+            .unwrap();
+        assert!(escaped.icon.is_none());
+
+        drop(wb);
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&cfg);
     }
 
     #[test]
