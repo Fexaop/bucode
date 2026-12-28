@@ -787,6 +787,10 @@ pub enum ExtHostMessage {
         view_id: String,
         message: Value,
     },
+    /// Deliver a system-wide URI to registered `window.registerUriHandler`
+    /// handlers (lazily activating `onUri` extensions).
+    #[serde(rename = "handleUri")]
+    HandleUri { uri: String },
     /// Ask extension language providers (`vscode.languages.register*Provider`)
     /// to answer a request for an open document. `kind` selects the provider
     /// family (completion, hover, definition, documentSymbol, formatting,
@@ -1627,6 +1631,14 @@ impl ExtensionHost {
         self.send(ExtHostMessage::WebviewViewMessage {
             view_id: view_id.to_string(),
             message,
+        })
+    }
+
+    /// Deliver a system-wide URI to registered `window.registerUriHandler`
+    /// handlers.
+    pub fn handle_uri(&self, uri: &str) -> bool {
+        self.send(ExtHostMessage::HandleUri {
+            uri: uri.to_string(),
         })
     }
 

@@ -1375,6 +1375,89 @@ exports.activate = function () {
 }
 
 #[test]
+fn uri_handlers_activate_lazily_and_receive_parsed_uris() {
+    let root = temp_root("uri-handler");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    let source = r#"
+const vscode = require('vscode');
+let registration;
+exports.activate = function () {
+  registration = vscode.window.registerUriHandler({
+    async handleUri(uri) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      vscode.window.showInformationMessage(
+        'uri:' +
+          uri.scheme +
+          ':' +
+          uri.authority +
+          ':' +
+          uri.path +
+          ':' +
+          uri.query +
+          ':' +
+          uri.fragment +
+          ':' +
+          uri.toString()
+      );
+    },
+  });
+  vscode.commands.registerCommand('demo.disposeUriHandler', () => {
+    if (registration) registration.dispose();
+  });
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "uri-demo",
+        &json!({
+            "name": "uri-demo",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "index.js",
+            "activationEvents": ["onUri"],
+            "contributes": {
+                "commands": [
+                    { "command": "demo.disposeUriHandler", "title": "Dispose URI Handler" }
+                ]
+            }
+        }),
+        "index.js",
+        source,
+    );
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    let _ = h.wait_ready(timeout);
+    assert!(h
+        .host
+        .handle_uri("bucode://acme/auth/callback?code=abc&state=1#frag"));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text
+            == "uri:bucode:acme:/auth/callback:code=abc&state=1:frag:bucode://acme/auth/callback?code=abc&state=1#frag")
+    })
+    .expect("URI handler should receive the parsed URI");
+
+    assert!(h.host.execute_command("demo.disposeUriHandler", 51));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::CommandResult { request_id: 51, .. })
+    });
+    assert!(h.host.handle_uri("bucode://acme/after-dispose"));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Log { message } if message.contains("no URI handler registered"))
+    })
+    .expect("disposed URI handler should not be called");
+
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn debug_shim_breakpoints_sessions_and_promises() {
     let root = temp_root("debug-shim");
     let extensions_dir = root.join("extensions");

@@ -96,6 +96,7 @@ const state = {
   webviewViews: new Map(), // viewId -> { view, tokenSource, resolved, resolving }
   languageProviders: new Map(), // providerId -> { id, kind, selector, provider, token, extra }
   chatParticipants: new Map(), // participantId -> { id, participant, token }
+  uriHandlerTokens: new Set(), // tokens from window.registerUriHandler
   chatRequests: new Map(), // requestId -> { cancelled, done, source, contentParts }
   chatHistory: new Map(), // participantId -> array of ChatRequestTurn | ChatResponseTurn
   themeKind: 'dark',
@@ -2180,6 +2181,12 @@ const bridge = {
     if (token && existing.token && existing.token !== token) return;
     state.chatParticipants.delete(key);
   },
+  registerUriHandler(token) {
+    state.uriHandlerTokens.add(token);
+  },
+  unregisterUriHandler(token) {
+    state.uriHandlerTokens.delete(token);
+  },
   dispatch: {
     activeEditorChanged() {},
     configurationChanged() {},
@@ -2194,6 +2201,9 @@ const bridge = {
       }
     },
     webviewViewMessage() {},
+    handleUri() {
+      return false;
+    },
     progressCancel() {},
     themeChanged() {},
     logLevelChanged() {},
@@ -3598,6 +3608,28 @@ function handleChatCancel(msg) {
 // Parent -> host messages
 // ---------------------------------------------------------------------------
 
+async function handleUri(msg) {
+  const uri = String(msg.uri === undefined || msg.uri === null ? '' : msg.uri);
+  if (!uri) return;
+  const candidates = state.extensions.filter(
+    (ext) =>
+      !ext.disabled &&
+      !ext.activated &&
+      !ext.failed &&
+      ext.activationEvents.includes('onUri')
+  );
+  for (const ext of candidates) {
+    await activateExtension(ext);
+  }
+  let handled = false;
+  if (bridge.dispatch && typeof bridge.dispatch.handleUri === 'function') {
+    handled = Boolean(bridge.dispatch.handleUri(uri));
+  }
+  if (!handled) {
+    log(`no URI handler registered for ${uri}`);
+  }
+}
+
 function handleInit(msg) {
   if (state.initialized) return;
   state.initialized = true;
@@ -4054,6 +4086,9 @@ function handleLine(line) {
         break;
       case 'webviewViewMessage':
         handleWebviewViewMessage(msg);
+        break;
+      case 'handleUri':
+        handleUri(msg);
         break;
       case 'languageRequest':
         handleLanguageRequest(msg);

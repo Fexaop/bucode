@@ -160,6 +160,8 @@ function standaloneBridge() {
     showWebviewView() {},
     registerChatParticipant() {},
     unregisterChatParticipant() {},
+    registerUriHandler() {},
+    unregisterUriHandler() {},
   };
 }
 
@@ -1982,6 +1984,9 @@ bridge.dispatch = {
   },
   webviewViewMessage(viewId, message) {
     fireWebviewViewMessage(viewId, message);
+  },
+  handleUri(uriString) {
+    return fireUriHandler(uriString);
   },
   activeEditorChanged(snapshot) {
     cachedActiveKey = null;
@@ -4417,6 +4422,52 @@ function registerWebviewViewProvider(viewId, provider, options) {
   });
 }
 
+let uriHandlerProvider;
+const uriHandlers = new Set();
+
+function registerUriHandler(provider) {
+  if (!provider || typeof provider.handleUri !== 'function') {
+    throw new Error('registerUriHandler requires a provider with handleUri');
+  }
+  const token = {};
+  uriHandlers.add(token);
+  uriHandlerProvider = provider;
+  if (typeof bridge.registerUriHandler === 'function') {
+    bridge.registerUriHandler(token);
+  }
+  return new Disposable(() => {
+    uriHandlers.delete(token);
+    if (uriHandlerProvider === provider) uriHandlerProvider = undefined;
+    if (typeof bridge.unregisterUriHandler === 'function') {
+      bridge.unregisterUriHandler(token);
+    }
+  });
+}
+
+function fireUriHandler(uriValue) {
+  if (!uriHandlerProvider) return false;
+  const uri = uriValue instanceof Uri ? uriValue : Uri.parse(String(uriValue));
+  try {
+    const result = uriHandlerProvider.handleUri(uri);
+    if (result && typeof result.then === 'function') {
+      result.catch((err) => {
+        try {
+          bridge.log(`URI handler failed: ${err && err.stack ? err.stack : err}`);
+        } catch (_err) {
+          // ignore
+        }
+      });
+    }
+  } catch (err) {
+    try {
+      bridge.log(`URI handler failed: ${err && err.stack ? err.stack : err}`);
+    } catch (_err) {
+      // ignore
+    }
+  }
+  return true;
+}
+
 const progressSources = new Map();
 
 function messageActionRequest(level, message, rest) {
@@ -5162,6 +5213,9 @@ const window = {
   createTextEditorDecorationType(_options) {
     return { key: `decoration.${Date.now()}`, dispose() {} };
   },
+  registerUriHandler(provider) {
+    return registerUriHandler(provider);
+  },
   registerWebviewViewProvider(viewId, provider, options) {
     return registerWebviewViewProvider(viewId, provider, options);
   },
@@ -5838,8 +5892,8 @@ const workspace = {
   registerTaskProvider() {
     return noopDisposable();
   },
-  registerUriHandler() {
-    return noopDisposable();
+  registerUriHandler(provider) {
+    return registerUriHandler(provider);
   },
   registerTextDocumentContentProvider(scheme, provider) {
     return registerTextDocumentContentProvider(scheme, provider);
