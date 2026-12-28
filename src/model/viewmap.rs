@@ -290,12 +290,15 @@ pub fn detect_folds(doc: &TextDocument) -> Vec<(usize, usize)> {
     } else if lang.brace_folds() {
             let mut stack: Vec<usize> = Vec::new();
             let mut in_block_comment = false;
+            // Template literals may span lines; single/double quotes are reset
+            // at each line end below so Rust lifetimes ('a) don't look like
+            // unclosed strings.
+            let mut in_string: Option<u8> = None;
             for i in 0..line_count {
                 let line = doc.line(i);
                 let bytes = line.as_bytes();
                 let len = bytes.len();
                 let mut k = 0usize;
-                let mut in_string: Option<u8> = None;
                 while k < len {
                     let ch = bytes[k];
                     if in_block_comment {
@@ -344,6 +347,9 @@ pub fn detect_folds(doc: &TextDocument) -> Vec<(usize, usize)> {
                         }
                     }
                     k += 1;
+                }
+                if in_string != Some(b'`') {
+                    in_string = None;
                 }
             }
     }
@@ -463,6 +469,18 @@ mod tests {
         assert!(w.rows_for_line(2).is_empty());
         assert_eq!(w.row_of_position(2, 0), None);
         assert_eq!(w.row_of_position(4, 0).map(|(r, _)| r), Some(1));
+    }
+
+    #[test]
+    fn braces_inside_multiline_template_literals_do_not_create_folds() {
+        let js = TextDocument::from_text(
+            Some(std::path::PathBuf::from("a.js")),
+            "function f() {\n  const s = `\n    } {\n  `;\n  if (x) {\n    y();\n  }\n}\n",
+        );
+        let ranges = detect_folds(&js);
+        assert!(ranges.contains(&(0, 7)), "{ranges:?}");
+        assert!(ranges.contains(&(4, 6)), "{ranges:?}");
+        assert!(!ranges.iter().any(|&(s, e)| s == 0 && e != 7), "{ranges:?}");
     }
 
     #[test]
