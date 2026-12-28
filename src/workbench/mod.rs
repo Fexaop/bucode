@@ -1476,6 +1476,7 @@ pub(super) enum ExtClipboardOp {
 #[derive(Clone, Debug)]
 pub enum ContextMenuTarget {
     Editor,
+    EditorTab { group: usize, doc: usize },
     Explorer { path: PathBuf, is_dir: bool },
 }
 
@@ -5107,6 +5108,60 @@ impl Workbench {
             "explorerResourceIsFolder".to_string(),
             serde_json::Value::Bool(is_dir),
         );
+        ctx
+    }
+
+    /// Context keys for a tab context menu, including resource metadata for
+    /// the right-clicked document.
+    pub(crate) fn key_context_for_editor_tab(&self, doc: usize) -> KeyContext {
+        let mut ctx = self.key_context();
+        ctx.editor_focus = true;
+        ctx.editor_text_focus = false;
+        ctx.has_selection = false;
+        let Some(open) = self.docs.get(doc) else {
+            return ctx;
+        };
+        let (scheme, filename, extname, dirname, path_str) = match open.doc.path.as_deref() {
+            Some(path) => {
+                let filename = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let extname = path
+                    .extension()
+                    .map(|e| format!(".{}", e.to_string_lossy()))
+                    .unwrap_or_default();
+                let dirname = path
+                    .parent()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                (
+                    "file".to_string(),
+                    filename,
+                    extname,
+                    dirname,
+                    path.display().to_string(),
+                )
+            }
+            None => {
+                let name = open
+                    .untitled
+                    .clone()
+                    .unwrap_or_else(|| open.doc.name());
+                ("untitled".to_string(), name, String::new(), String::new(), String::new())
+            }
+        };
+        ctx.resource_scheme = scheme;
+        ctx.resource_filename = filename;
+        ctx.resource_extname = extname;
+        ctx.resource_dirname = dirname;
+        ctx.resource_path = path_str;
+        ctx.resource_language = open
+            .doc
+            .language
+            .lsp_id()
+            .unwrap_or("plaintext")
+            .to_string();
         ctx
     }
 

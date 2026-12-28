@@ -6720,6 +6720,9 @@ impl Workbench {
                 ctx.editor_focus = true;
                 ctx
             }
+            ContextMenuTarget::EditorTab { doc, .. } => {
+                self.key_context_for_editor_tab(*doc)
+            }
             ContextMenuTarget::Explorer { path, is_dir } => {
                 self.key_context_for_path(path, *is_dir)
             }
@@ -6737,6 +6740,19 @@ impl Workbench {
                     ("edit.copy", "9_cutcopypaste@20"),
                     ("edit.paste", "9_cutcopypaste@30"),
                     ("selection.select_all", "9_cutcopypaste@40"),
+                ],
+            ),
+            ContextMenuTarget::EditorTab { .. } => (
+                "editor/title/context",
+                &[
+                    ("file.close_editor", "0_close@10"),
+                    ("file.close_others", "0_close@20"),
+                    ("file.close_saved", "0_close@30"),
+                    ("file.close_all", "0_close@40"),
+                    ("view.split_editor", "1_layout@10"),
+                    ("view.split_editor_down", "1_layout@20"),
+                    ("view.close_editor_group", "1_layout@30"),
+                    ("file.reopen_closed_editor", "2_reopen@10"),
                 ],
             ),
             ContextMenuTarget::Explorer { .. } => (
@@ -6866,10 +6882,20 @@ impl Workbench {
                 .class("menu-row")
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.context_menu = None;
+                    if let ContextMenuTarget::EditorTab { group, doc } = &click_target {
+                        this.focus_editor_group(*group);
+                        this.activate_doc(*doc);
+                    }
                     if is_extension {
                         let args = match &click_target {
                             ContextMenuTarget::Editor => this
                                 .active_doc()
+                                .and_then(|open| open.doc.path.clone())
+                                .map(|path| vec![serialize_path_uri(&path)])
+                                .unwrap_or_default(),
+                            ContextMenuTarget::EditorTab { doc, .. } => this
+                                .docs
+                                .get(*doc)
                                 .and_then(|open| open.doc.path.clone())
                                 .map(|path| vec![serialize_path_uri(&path)])
                                 .unwrap_or_default(),

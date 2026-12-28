@@ -781,6 +781,80 @@ fn close_others_in_split_group_keeps_shared_documents_open() {
 }
 
 #[test]
+fn tab_context_menu_targets_right_clicked_editor() {
+    let dir = temp_dir("tab-context-menu");
+    let a = dir.join("a.txt");
+    let b = dir.join("b.txt");
+    std::fs::write(&a, "a\n").unwrap();
+    std::fs::write(&b, "b\n").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&a));
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            wb.load_file(&b);
+        });
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).active, Some(1));
+
+        // Right-clicking a tab selects it and opens the tab context menu with
+        // VS Code's close/layout/reopen actions.
+        let tab = cx.element_bounds(w, "tab-0").expect("tab 0");
+        cx.simulate_button(
+            w,
+            tab.origin.x + 20.0,
+            tab.origin.y + 12.0,
+            MouseButton::Right,
+        );
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.active, Some(0));
+            assert!(matches!(
+                &wb.context_menu,
+                Some(bucode::workbench::ContextMenuState {
+                    target: bucode::workbench::ContextMenuTarget::EditorTab { group: 0, doc: 0 },
+                    ..
+                })
+            ));
+        }
+        assert!(cx.element_bounds(w, "context-menu-file.close_editor").is_some());
+        assert!(cx.element_bounds(w, "context-menu-file.close_others").is_some());
+        assert!(cx.element_bounds(w, "context-menu-file.close_saved").is_some());
+        assert!(
+            cx.element_bounds(w, "context-menu-file.reopen_closed_editor")
+                .is_some()
+        );
+
+        // Choosing Close Other Editors runs against the right-clicked tab and
+        // records the closed editor for reopen.
+        let row = cx
+            .element_bounds(w, "context-menu-file.close_others")
+            .expect("Close Other Editors entry");
+        cx.simulate_click(
+            w,
+            row.origin.x + 20.0,
+            row.origin.y + row.size.height / 2.0,
+        );
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs.len(), 1);
+            assert_eq!(wb.docs[0].doc.path.as_deref(), Some(a.as_path()));
+            assert_eq!(wb.active, Some(0));
+            assert!(wb.context_menu.is_none());
+        }
+        cx.simulate_key_with(w, "", "t", true, true);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs.len(), 2);
+            assert_eq!(wb.active, Some(1));
+            assert_eq!(wb.docs[1].doc.path.as_deref(), Some(b.as_path()));
+        }
+    });
+}
+
+#[test]
 fn explorer_file_management_creates_renames_and_deletes() {
     let dir = temp_dir("explorer-ops");
     let root = dir.canonicalize().unwrap();

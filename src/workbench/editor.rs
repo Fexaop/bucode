@@ -1755,6 +1755,19 @@ impl Workbench {
                         cx.notify();
                     }),
                 )
+                .on_context_menu(cx.listener(
+                    move |this, e: &ContextMenuEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.focus_editor_group(group);
+                        this.activate_doc(i);
+                        this.context_menu = Some(super::ContextMenuState {
+                            x: e.position.x.0,
+                            y: e.position.y.0,
+                            target: super::ContextMenuTarget::EditorTab { group, doc: i },
+                        });
+                        cx.notify();
+                    },
+                ))
                 .child(div().class("tab-top"))
                 .child(icon)
                 .child(span().class("tab-name").child(name));
@@ -1924,6 +1937,20 @@ impl Workbench {
                         cx.notify();
                     }),
                 )
+                .on_context_menu(cx.listener(
+                    move |this, e: &ContextMenuEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.settings_open = false;
+                        this.active_webview = None;
+                        this.activate_doc(i);
+                        this.context_menu = Some(super::ContextMenuState {
+                            x: e.position.x.0,
+                            y: e.position.y.0,
+                            target: super::ContextMenuTarget::EditorTab { group: 0, doc: i },
+                        });
+                        cx.notify();
+                    },
+                ))
                 .child(div().class("tab-top"))
                 .child(icon)
                 .child(span().class("tab-name").child(name));
