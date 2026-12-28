@@ -201,6 +201,12 @@ impl Workbench {
         if raw.is_empty() {
             return;
         }
+        // Reject before clearing so a busy request does not discard the user's draft.
+        if self.chat_active_request.is_some() {
+            self.status_message = Some("A chat request is already in progress".to_string());
+            cx.notify();
+            return;
+        }
         self.chat_input.clear();
         let participant = self.chat_selected_participant_id();
         let mut command = None;
@@ -752,5 +758,53 @@ impl Workbench {
         body = body.child(input_row);
         let _ = active_request;
         body
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_config(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "bucode-chat-unit-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn busy_submit_preserves_draft_and_transcript() {
+        let cfg = temp_config("busy");
+        Application::headless().run(|cx| {
+            let opts = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: point(px(0.0), px(0.0)),
+                    size: size(px(800.0), px(600.0)),
+                })),
+                ..Default::default()
+            };
+            let h = cx
+                .open_window(opts, |_, cx| {
+                    cx.new(|_| Workbench::new_with_config(None, Some(cfg.clone())))
+                })
+                .unwrap();
+            h.root()
+                .update(cx, |wb, cx| {
+                    wb.chat_active_request = Some(41);
+                    wb.chat_input = "keep this draft".to_string();
+                    wb.submit_chat_input(cx);
+                    assert_eq!(wb.chat_input, "keep this draft");
+                    assert!(wb.chat_messages.is_empty());
+                    assert_eq!(wb.chat_active_request, Some(41));
+                    assert_eq!(
+                        wb.status_message.as_deref(),
+                        Some("A chat request is already in progress")
+                    );
+                });
+        });
+        let _ = std::fs::remove_dir_all(&cfg);
     }
 }
