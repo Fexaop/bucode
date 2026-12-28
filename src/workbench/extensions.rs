@@ -4920,17 +4920,6 @@ impl Workbench {
         Ok(())
     }
 
-    fn apply_ext_text_edits_to_doc(
-        doc: &mut TextDocument,
-        edits: &[ExtWorkspaceTextEdit],
-    ) -> Result<(), String> {
-        let converted = Self::convert_workspace_text_edits(doc, edits)?;
-        for (start, end, text) in converted {
-            doc.apply_edit(start, end, &text);
-        }
-        Ok(())
-    }
-
     fn apply_extension_edits(&mut self, path: &Path, edits: &[ExtEdit]) -> bool {
         let key = Self::diag_key(path);
         let Some(idx) = self.docs.iter().position(|o| {
