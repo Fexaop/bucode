@@ -1327,6 +1327,10 @@ pub struct ExtTreeItemNode {
     pub description: Option<String>,
     pub tooltip: Option<String>,
     pub icon: Option<String>,
+    /// Whether `icon` resolved to an existing filesystem path when the item
+    /// was received from the extension host. Cached so rendering never stats
+    /// the filesystem per frame.
+    pub icon_path_ok: bool,
     /// 0 none, 1 collapsed, 2 expanded.
     pub collapsible_state: u8,
     pub command: Option<(String, Vec<Value>)>,
@@ -1343,6 +1347,10 @@ impl ExtTreeItemNode {
         let command = item
             .command
             .map(|cmd| (cmd.command, cmd.arguments));
+        let icon_path_ok = item
+            .icon
+            .as_deref()
+            .is_some_and(|icon| std::path::Path::new(icon).exists());
         Self {
             handle: item.handle,
             key,
@@ -1350,6 +1358,7 @@ impl ExtTreeItemNode {
             description: item.description,
             tooltip: item.tooltip,
             icon: item.icon,
+            icon_path_ok,
             collapsible_state: item.collapsible_state,
             command,
             context_value: item.context_value,

@@ -1031,6 +1031,8 @@ struct PlannedDiskWrite {
     content: String,
 }
 
+const MAX_EXT_TREE_DEPTH: usize = 64;
+const MAX_EXT_TREE_ROWS: usize = 2048;
 const MAX_WEBVIEW_MESSAGE_HISTORY: usize = 64;
 const MAX_WEBVIEW_MESSAGE_LOG_BYTES: usize = 512;
 
@@ -1056,6 +1058,55 @@ fn bound_webview_message_log(message: &Value) -> String {
     out.push_str(&text[..end]);
     out.push_str(MARKER);
     out
+}
+
+/// Drop cached subtrees and handle mappings for nodes removed from a replaced
+/// tree level, so long-lived views do not retain stale provider data.
+fn prune_removed_tree_nodes(
+    state: &mut super::ExtTreeViewState,
+    old_nodes: &[super::ExtTreeItemNode],
+    new_keys: &HashSet<String>,
+    new_handles: &HashSet<String>,
+    visited: &mut HashSet<String>,
+) {
+    let mut stack: Vec<String> = Vec::new();
+    for node in old_nodes {
+        if new_keys.contains(&node.key) {
+            continue;
+        }
+        if !new_handles.contains(&node.handle)
+            && state
+                .handle_keys
+                .get(&node.handle)
+                .is_some_and(|key| key == &node.key)
+        {
+            state.handle_keys.remove(&node.handle);
+        }
+        stack.push(node.key.clone());
+    }
+    while let Some(key) = stack.pop() {
+        if !visited.insert(key.clone()) {
+            continue;
+        }
+        state.expanded.remove(&key);
+        state.pending.remove(&key);
+        let Some(children) = state.children.remove(&key) else {
+            continue;
+        };
+        for child in children {
+            if !new_handles.contains(&child.handle)
+                && state
+                    .handle_keys
+                    .get(&child.handle)
+                    .is_some_and(|mapped| mapped == &child.key)
+            {
+                state.handle_keys.remove(&child.handle);
+            }
+            if !new_keys.contains(&child.key) {
+                stack.push(child.key);
+            }
+        }
+    }
 }
 
 impl Workbench {
@@ -3273,16 +3324,37 @@ impl Workbench {
                 .into_iter()
                 .map(super::ExtTreeItemNode::from_contribution)
                 .collect();
+            let new_handles: HashSet<String> =
+                nodes.iter().map(|node| node.handle.clone()).collect();
+            let new_keys: HashSet<String> =
+                nodes.iter().map(|node| node.key.clone()).collect();
             let parent_key = parent
                 .as_ref()
                 .and_then(|handle| state.handle_keys.get(handle).cloned());
             if let Some(key) = parent_key.clone() {
                 state.pending.remove(&key);
-                state.children.insert(key, nodes.clone());
+                let old = state.children.insert(key.clone(), nodes.clone());
+                let mut pruned = HashSet::new();
+                prune_removed_tree_nodes(
+                    state,
+                    old.as_deref().unwrap_or(&[]),
+                    &new_keys,
+                    &new_handles,
+                    &mut pruned,
+                );
             } else if parent.is_none() {
+                let old = std::mem::take(&mut state.roots);
                 state.roots = nodes.clone();
                 state.requested = true;
                 state.pending.clear();
+                let mut pruned = HashSet::new();
+                prune_removed_tree_nodes(
+                    state,
+                    &old,
+                    &new_keys,
+                    &new_handles,
+                    &mut pruned,
+                );
             }
             for node in &nodes {
                 state
@@ -5456,10 +5528,22 @@ impl Workbench {
         nodes: &[super::ExtTreeItemNode],
         depth: usize,
         state: &super::ExtTreeViewState,
+        ancestors: &mut Vec<String>,
+        rows_left: &mut usize,
         cx: &mut Context<Self>,
     ) -> Vec<Div> {
         let mut rows = Vec::new();
+        if depth > MAX_EXT_TREE_DEPTH {
+            return rows;
+        }
         for node in nodes {
+            if *rows_left == 0 {
+                break;
+            }
+            if ancestors.contains(&node.key) {
+                continue;
+            }
+            *rows_left = rows_left.saturating_sub(1);
             let expanded = node.is_collapsible() && state.expanded.contains(&node.key);
             let pad = 8.0 + depth as f32 * 12.0;
             let mut row = div()
@@ -5477,7 +5561,7 @@ impl Workbench {
                 row = row.child(div().class("chevron"));
             }
             if let Some(icon) = &node.icon {
-                if Path::new(icon).exists() {
+                if node.icon_path_ok {
                     row = row.child(
                         div()
                             .class("icon ext-tree-icon")
@@ -5513,16 +5597,27 @@ impl Workbench {
             rows.push(row);
             if expanded {
                 if let Some(children) = state.children.get(&node.key) {
+                    ancestors.push(node.key.clone());
                     rows.extend(Self::render_ext_tree_nodes(
-                        view_id, children, depth + 1, state, cx,
+                        view_id,
+                        children,
+                        depth + 1,
+                        state,
+                        ancestors,
+                        rows_left,
+                        cx,
                     ));
+                    ancestors.pop();
                 } else if state.pending.contains(&node.key) {
-                    rows.push(
-                        div()
-                            .class("ext-tree-loading")
-                            .pl(px(24.0 + depth as f32 * 12.0))
-                            .child("Loading…"),
-                    );
+                    if *rows_left > 0 {
+                        *rows_left -= 1;
+                        rows.push(
+                            div()
+                                .class("ext-tree-loading")
+                                .pl(px(24.0 + depth as f32 * 12.0))
+                                .child("Loading…"),
+                        );
+                    }
                 }
             }
         }
@@ -5555,7 +5650,17 @@ impl Workbench {
                     .child(if state.requested { "No items" } else { "Loading…" }),
             );
         }
-        let rows = Self::render_ext_tree_nodes(view_id, &state.roots, 0, state, cx);
+        let mut ancestors = Vec::new();
+        let mut rows_left = MAX_EXT_TREE_ROWS;
+        let rows = Self::render_ext_tree_nodes(
+            view_id,
+            &state.roots,
+            0,
+            state,
+            &mut ancestors,
+            &mut rows_left,
+            cx,
+        );
         for row in rows {
             container = container.child(row);
         }
