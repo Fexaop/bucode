@@ -1031,6 +1031,33 @@ struct PlannedDiskWrite {
     content: String,
 }
 
+const MAX_WEBVIEW_MESSAGE_HISTORY: usize = 64;
+const MAX_WEBVIEW_MESSAGE_LOG_BYTES: usize = 512;
+
+fn push_bounded_webview_history(queue: &mut Vec<Value>, message: Value) {
+    if queue.len() >= MAX_WEBVIEW_MESSAGE_HISTORY {
+        let drop = queue.len() + 1 - MAX_WEBVIEW_MESSAGE_HISTORY;
+        queue.drain(..drop);
+    }
+    queue.push(message);
+}
+
+fn bound_webview_message_log(message: &Value) -> String {
+    let text = message.to_string();
+    if text.len() <= MAX_WEBVIEW_MESSAGE_LOG_BYTES {
+        return text;
+    }
+    const MARKER: &str = "… [truncated]";
+    let mut end = MAX_WEBVIEW_MESSAGE_LOG_BYTES.saturating_sub(MARKER.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + MARKER.len());
+    out.push_str(&text[..end]);
+    out.push_str(MARKER);
+    out
+}
+
 impl Workbench {
     /// Push enabled extensions' language/grammar contributions into the
     /// global language registry and reclassify already-open documents.
@@ -2709,11 +2736,12 @@ impl Workbench {
                 }
             }
             ExtHostEvent::WebviewPostMessage { panel_id, message } => {
+                let summary = bound_webview_message_log(&message);
                 if let Some(panel) = self.ext_webviews.get_mut(&panel_id) {
-                    panel.received_messages.push(message.clone());
+                    push_bounded_webview_history(&mut panel.received_messages, message);
                 }
-                self.push_output(format!("[webview {panel_id}] {message}"));
-                self.status_message = Some(format!("Webview message: {message}"));
+                self.push_output(format!("[webview {panel_id}] {summary}"));
+                self.status_message = Some(format!("Webview message: {summary}"));
             }
             ExtHostEvent::WebviewReveal { panel_id } => {
                 if self.ext_webviews.contains_key(&panel_id) {
@@ -2740,11 +2768,12 @@ impl Workbench {
                 view.html = html;
             }
             ExtHostEvent::WebviewViewPostMessage { view_id, message } => {
+                let summary = bound_webview_message_log(&message);
                 if let Some(view) = self.ext_webview_views.get_mut(&view_id) {
-                    view.received_messages.push(message.clone());
+                    push_bounded_webview_history(&mut view.received_messages, message);
                 }
-                self.push_output(format!("[webview view {view_id}] {message}"));
-                self.status_message = Some(format!("Webview view message: {message}"));
+                self.push_output(format!("[webview view {view_id}] {summary}"));
+                self.status_message = Some(format!("Webview view message: {summary}"));
             }
             ExtHostEvent::WebviewViewShow { view_id } => {
                 if let Some(contribution) = self
@@ -3379,11 +3408,12 @@ impl Workbench {
             cx.notify();
             return;
         };
+        let summary = bound_webview_message_log(&message);
         if let Some(view) = self.ext_webview_views.get_mut(view_id) {
-            view.sent_messages.push(message.clone());
+            push_bounded_webview_history(&mut view.sent_messages, message.clone());
         }
-        host.webview_view_message(view_id, message.clone());
-        self.status_message = Some(format!("Webview view sent: {message}"));
+        host.webview_view_message(view_id, message);
+        self.status_message = Some(format!("Webview view sent: {summary}"));
         cx.notify();
     }
 
@@ -3398,11 +3428,12 @@ impl Workbench {
             cx.notify();
             return;
         };
+        let summary = bound_webview_message_log(&message);
         if let Some(panel) = self.ext_webviews.get_mut(panel_id) {
-            panel.sent_messages.push(message.clone());
+            push_bounded_webview_history(&mut panel.sent_messages, message.clone());
         }
-        host.webview_message(panel_id, message.clone());
-        self.status_message = Some(format!("Webview sent: {message}"));
+        host.webview_message(panel_id, message);
+        self.status_message = Some(format!("Webview sent: {summary}"));
         cx.notify();
     }
 
