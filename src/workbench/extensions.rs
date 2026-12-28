@@ -91,6 +91,22 @@ fn ext_retry_delay(attempts: u32) -> Duration {
     Duration::from_millis(millis)
 }
 
+/// Whether a `when` expression contains `key` as a standalone word token.
+/// Quoted strings and regexes are intentionally not treated as key references.
+fn when_mentions_key(when: &str, key: &str) -> bool {
+    if when.is_empty() || key.is_empty() {
+        return false;
+    }
+    let is_boundary = |ch: char| {
+        ch.is_whitespace() || matches!(ch, '!' | '=' | '~' | '&' | '|' | '(' | ')')
+    };
+    when.match_indices(key).any(|(idx, _)| {
+        let before = when[..idx].chars().next_back();
+        let after = when[idx + key.len()..].chars().next();
+        before.is_none_or(is_boundary) && after.is_none_or(is_boundary)
+    })
+}
+
 /// Lexically normalize a path without touching the filesystem.
 fn lexical_normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
@@ -1000,6 +1016,17 @@ impl Workbench {
     /// Push enabled extensions' language/grammar contributions into the
     /// global language registry and reclassify already-open documents.
     fn register_extension_languages(&mut self) {
+        // Most extension sets (theme-only, command-only) contribute no
+        // languages or grammars. Skip the registry write lock and document
+        // reclassification entirely in that case.
+        let has_language_contributions = self
+            .extensions
+            .iter()
+            .filter(|ext| ext.enabled)
+            .any(|ext| !ext.languages.is_empty() || !ext.grammars.is_empty());
+        if !has_language_contributions {
+            return;
+        }
         let mut languages: Vec<LanguageSpec> = Vec::new();
         let mut grammars: Vec<GrammarSpec> = Vec::new();
         for ext in self.extensions.iter().filter(|ext| ext.enabled) {
@@ -1174,15 +1201,36 @@ impl Workbench {
     }
 
     fn prune_pending_requests(&mut self) {
+        // The common idle frame has no in-flight provider requests. Skip the
+        // scope-state lock and path canonicalization entirely in that case.
+        if self.ext_language_pending.is_empty()
+            && self.ext_lang_pending.is_empty()
+            && self.ext_inline_pending.is_empty()
+        {
+            return;
+        }
         let now = Instant::now();
         let timestamps: HashMap<i64, Instant> = self
             .with_ext_scope_state(|state| state.pending_requests.clone())
             .unwrap_or_default();
-        let open_paths: HashSet<PathBuf> = self
+        // Pending paths almost always come straight from an open document, so
+        // match the raw path first and only canonicalize on a mismatch (e.g.
+        // the document was closed or a symlink alias was used).
+        let open_raw: Vec<&Path> = self
             .docs
             .iter()
-            .filter_map(|open| open.doc.path.as_deref().map(Self::diag_key))
+            .filter_map(|open| open.doc.path.as_deref())
             .collect();
+        let mut canonical_open: Option<HashSet<PathBuf>> = None;
+        let mut open_matches = |path: &Path| -> bool {
+            if open_raw.iter().any(|open| *open == path) {
+                return true;
+            }
+            let canonical = canonical_open.get_or_insert_with(|| {
+                open_raw.iter().map(|open| Self::diag_key(open)).collect()
+            });
+            canonical.contains(&Self::diag_key(path))
+        };
         let stale = |request_id: i64| {
             timestamps
                 .get(&request_id)
@@ -1190,17 +1238,16 @@ impl Workbench {
         };
         self.ext_language_pending.retain(|id, pending| {
             let path = Self::ext_language_pending_path(pending);
-            open_paths.contains(&Self::diag_key(path)) && !stale(*id)
+            open_matches(path) && !stale(*id)
         });
         self.ext_lang_pending.retain(|id, tag| {
             Self::lsp_request_tag_path(tag)
-                .map(|path| open_paths.contains(&Self::diag_key(path)))
+                .map(|path| open_matches(path))
                 .unwrap_or(true)
                 && !stale(*id)
         });
-        self.ext_inline_pending.retain(|id, pending| {
-            open_paths.contains(&Self::diag_key(&pending.path)) && !stale(*id)
-        });
+        self.ext_inline_pending
+            .retain(|id, pending| open_matches(&pending.path) && !stale(*id));
         // Cap total outstanding requests, evicting the oldest entries.
         loop {
             let total = self.ext_language_pending.len()
@@ -1248,17 +1295,15 @@ impl Workbench {
             }
         }
         // Drop timestamps for requests no longer tracked in any pending map.
-        let retained_ids: HashSet<i64> = self
-            .ext_language_pending
-            .keys()
-            .chain(self.ext_lang_pending.keys())
-            .chain(self.ext_inline_pending.keys())
-            .copied()
-            .collect();
+        let language_pending = &self.ext_language_pending;
+        let lang_pending = &self.ext_lang_pending;
+        let inline_pending = &self.ext_inline_pending;
         self.with_ext_scope_state(|state| {
-            state
-                .pending_requests
-                .retain(|id, _| retained_ids.contains(id));
+            state.pending_requests.retain(|id, _| {
+                language_pending.contains_key(id)
+                    || lang_pending.contains_key(id)
+                    || inline_pending.contains_key(id)
+            });
         });
     }
 
@@ -1611,9 +1656,15 @@ impl Workbench {
     /// Start the Bun extension host once per workspace when an extensions
     /// directory with at least one extension folder exists.
     pub(super) fn ensure_exthost(&mut self, cx: &mut Context<Self>) {
-        let Some(root) = self.workspace.root.clone() else {
+        let Some(root) = self.workspace.root.as_deref() else {
             return;
         };
+        // Steady-state fast path: a host is already running for this root.
+        // Skip per-frame path clones and the scope-state lock.
+        if self.exthost.is_some() && self.exthost_root.as_deref() == Some(root) {
+            return;
+        }
+        let root = root.to_path_buf();
         let scope = ExtHostScope {
             config_dir: self.config_dir.clone(),
             root: root.clone(),
@@ -1761,63 +1812,118 @@ impl Workbench {
         host.set_theme_kind(kind);
     }
 
+    /// Whether any enabled view or container `when` clause references `key`.
+    fn extension_views_reference_key(&self, key: &str) -> bool {
+        self.extensions.iter().filter(|ext| ext.enabled).any(|ext| {
+            ext.views.iter().any(|view| {
+                (view.kind == "tree" || view.kind == "webview")
+                    && view
+                        .when
+                        .as_deref()
+                        .is_some_and(|when| when_mentions_key(when, key))
+            }) || ext.view_containers.iter().any(|container| {
+                container
+                    .when
+                    .as_deref()
+                    .is_some_and(|when| when_mentions_key(when, key))
+            })
+        })
+    }
+
     /// Rebuild the contributed tree/webview view lists from the current key
     /// context (including extension `setContext` keys) and container filters.
     fn refresh_extension_views(&mut self, reset_tree: bool) {
-        let ctx = self.key_context();
+        let needs_context = self.extensions.iter().filter(|ext| ext.enabled).any(|ext| {
+            ext.views.iter().any(|view| {
+                (view.kind == "tree" || view.kind == "webview")
+                    && view
+                        .when
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|when| !when.is_empty())
+            }) || ext.view_containers.iter().any(|container| {
+                container
+                    .when
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|when| !when.is_empty())
+            })
+        });
+        let ctx = needs_context.then(|| self.key_context());
         let when_ok = |when: &Option<String>| {
-            when.as_deref()
+            let Some(when) = when
+                .as_deref()
                 .map(str::trim)
                 .filter(|when| !when.is_empty())
-                .map(|when| ctx.eval(when))
-                .unwrap_or(true)
+            else {
+                return true;
+            };
+            match ctx.as_ref() {
+                Some(ctx) => ctx.eval(when),
+                None => true,
+            }
         };
-        let views: Vec<ViewContribution> = self
-            .extensions
-            .iter()
-            .filter(|ext| ext.enabled)
-            .flat_map(|ext| ext.views.iter().cloned())
-            .filter(|view| {
-                (view.kind == "tree" || view.kind == "webview") && when_ok(&view.when)
-            })
-            .collect();
+        let mut views: Vec<ViewContribution> = Vec::new();
+        for ext in self.extensions.iter().filter(|ext| ext.enabled) {
+            for view in &ext.views {
+                if (view.kind == "tree" || view.kind == "webview")
+                    && when_ok(&view.when)
+                {
+                    views.push(view.clone());
+                }
+            }
+        }
         self.ext_views = views;
-        let containers: Vec<ViewContainerContribution> = self
-            .extensions
-            .iter()
-            .filter(|ext| ext.enabled)
-            .flat_map(|ext| ext.view_containers.iter().cloned())
-            .filter(|container| {
-                when_ok(&container.when)
+        let mut containers: Vec<ViewContainerContribution> = Vec::new();
+        for ext in self.extensions.iter().filter(|ext| ext.enabled) {
+            for container in &ext.view_containers {
+                if when_ok(&container.when)
                     && self
                         .ext_views
                         .iter()
                         .any(|view| view.container == container.id)
-            })
-            .collect();
+                {
+                    containers.push(container.clone());
+                }
+            }
+        }
         self.ext_view_containers = containers;
         if reset_tree {
             self.clear_tree_expectations(None);
             self.ext_tree.clear();
             self.ext_webview_views.clear();
+        } else {
+            let views = &self.ext_views;
+            let removed_tree_ids: Vec<String> = self
+                .ext_tree
+                .keys()
+                .filter(|id| {
+                    !views
+                        .iter()
+                        .any(|view| view.kind == "tree" && view.id == **id)
+                })
+                .cloned()
+                .collect();
+            if !removed_tree_ids.is_empty() {
+                self.ext_tree.retain(|id, _| {
+                    views
+                        .iter()
+                        .any(|view| view.kind == "tree" && view.id == *id)
+                });
+                for view_id in removed_tree_ids {
+                    self.clear_tree_expectations(Some(&view_id));
+                }
+            }
+            if !self.ext_webview_views.is_empty() {
+                self.ext_webview_views.retain(|id, _| {
+                    views
+                        .iter()
+                        .any(|view| view.kind == "webview" && view.id == *id)
+                });
+            }
         }
-        let tree_ids: std::collections::HashSet<String> = self
-            .ext_views
-            .iter()
-            .filter(|view| view.kind == "tree")
-            .map(|view| view.id.clone())
-            .collect();
-        let removed_tree_ids: Vec<String> = self
-            .ext_tree
-            .keys()
-            .filter(|id| !tree_ids.contains(*id))
-            .cloned()
-            .collect();
-        self.ext_tree.retain(|id, _| tree_ids.contains(id));
-        for view_id in removed_tree_ids {
-            self.clear_tree_expectations(Some(&view_id));
-        }
-        for view in self.ext_views.iter().filter(|view| view.kind == "tree") {
+        let views = &self.ext_views;
+        for view in views.iter().filter(|view| view.kind == "tree") {
             self.ext_tree
                 .entry(view.id.clone())
                 .or_insert_with(|| super::ExtTreeViewState {
@@ -1825,14 +1931,6 @@ impl Workbench {
                     ..Default::default()
                 });
         }
-        let webview_ids: std::collections::HashSet<String> = self
-            .ext_views
-            .iter()
-            .filter(|view| view.kind == "webview")
-            .map(|view| view.id.clone())
-            .collect();
-        self.ext_webview_views
-            .retain(|id, _| webview_ids.contains(id));
         if self.ext_sidebar_container.is_empty()
             || !self
                 .ext_view_containers
@@ -1854,27 +1952,43 @@ impl Workbench {
                 commands,
             } => {
                 self.extensions = extensions;
-                self.sync_chat_participants();
+                if self.chat_participant.is_some()
+                    || self.extensions.iter().any(|ext| {
+                        ext.enabled
+                            && ext
+                                .chat_participants
+                                .iter()
+                                .any(|participant| !participant.id.is_empty())
+                    })
+                {
+                    self.sync_chat_participants();
+                }
                 self.ext_context_keys.clear();
                 let key_warnings = self.rebuild_keymap();
                 if !key_warnings.is_empty() {
                     self.push_output(format!("Keybindings: {}", key_warnings.join("; ")));
                 }
-                self.ext_commands = commands
-                    .into_iter()
-                    .filter(|cmd| {
-                        cmd.extension
-                            .as_deref()
-                            .map(|ext_id| {
-                                self.extensions
-                                    .iter()
-                                    .find(|e| e.id == ext_id)
-                                    .map(|e| e.enabled)
-                                    .unwrap_or(true)
-                            })
-                            .unwrap_or(true)
-                    })
-                    .collect();
+                if self.extensions.iter().any(|ext| !ext.enabled) {
+                    let enabled: HashMap<&str, bool> = self
+                        .extensions
+                        .iter()
+                        .fold(HashMap::with_capacity(self.extensions.len()), |mut map, ext| {
+                            map.entry(ext.id.as_str()).or_insert(ext.enabled);
+                            map
+                        });
+                    let filtered: Vec<_> = commands
+                        .into_iter()
+                        .filter(|cmd| {
+                            cmd.extension
+                                .as_deref()
+                                .and_then(|ext_id| enabled.get(ext_id).copied())
+                                .unwrap_or(true)
+                        })
+                        .collect();
+                    self.ext_commands = filtered;
+                } else {
+                    self.ext_commands = commands;
+                }
                 self.exthost_ready = true;
                 self.with_ext_scope_state(|state| {
                     state.attempts = 0;
@@ -1897,7 +2011,23 @@ impl Workbench {
                 self.ext_terminal_id = None;
                 self.ext_terminal_name = None;
                 self.reset_extension_folds();
-                self.load_extension_themes();
+                let has_theme_contributions = self.extensions.iter().any(|ext| {
+                    ext.enabled
+                        && (ext
+                            .themes
+                            .iter()
+                            .any(|theme| !theme.path.as_os_str().is_empty())
+                            || ext
+                                .icon_themes
+                                .iter()
+                                .any(|theme| !theme.path.as_os_str().is_empty()))
+                });
+                if has_theme_contributions
+                    || !self.extension_color_themes.is_empty()
+                    || !self.extension_icon_themes.is_empty()
+                {
+                    self.load_extension_themes();
+                }
                 self.sync_exthost_documents();
             }
             ExtHostEvent::Log { message } => {
@@ -2430,9 +2560,12 @@ impl Workbench {
                 }
             }
             ExtHostEvent::ContextKey { key, value } => {
-                if !key.is_empty() {
+                if !key.is_empty() && self.ext_context_keys.get(&key) != Some(&value) {
+                    let affects_views = self.extension_views_reference_key(&key);
                     self.ext_context_keys.insert(key, value);
-                    self.refresh_extension_views(false);
+                    if affects_views {
+                        self.refresh_extension_views(false);
+                    }
                 }
             }
             ExtHostEvent::TreeProvider { view_id } => {
@@ -3299,98 +3432,119 @@ impl Workbench {
         let Some(host) = self.exthost.clone() else {
             return;
         };
-        let present: std::collections::HashSet<PathBuf> = self
-            .docs
-            .iter()
-            .filter_map(|open| open.doc.path.clone())
-            .collect();
-        let closed: Vec<PathBuf> = self
-            .ext_open_docs
-            .keys()
-            .filter(|path| !present.contains(*path))
-            .cloned()
-            .collect();
-        for path in closed {
-            if host.did_close(path.clone()) {
-                self.ext_open_docs.remove(&path);
-            }
-        }
+        // Fast path: check whether every open document is already present in
+        // the host at its current version with no stale host-only documents.
+        // This avoids building a path set or cloning paths on idle frames.
+        let mut all_docs_synced = true;
         for open in &self.docs {
-            let Some(path) = open.doc.path.clone() else {
+            let Some(path) = open.doc.path.as_deref() else {
                 continue;
             };
-            let version = open.doc.version;
-            let previous = match self.ext_open_docs.get(&path) {
-                Some(&latest) if latest == version => continue,
-                Some(&latest) => Some(latest),
-                None => None,
-            };
-            let lang = open
-                .doc
-                .language
-                .lsp_id()
-                .unwrap_or("plaintext")
-                .to_string();
-            let ver = version as i64;
-            let sent = if let Some(previous) = previous {
-                let changes = open.doc.changes();
-                let contiguous = version.wrapping_sub(previous) == changes.len() as u64
-                    && !changes.is_empty();
-                if contiguous {
-                    let ext_changes: Vec<ExtTextChange> = changes
+            if self.ext_open_docs.get(path).copied() != Some(open.doc.version) {
+                all_docs_synced = false;
+                break;
+            }
+        }
+        let host_has_stale = all_docs_synced
+            && self.ext_open_docs.keys().any(|path| {
+                !self
+                    .docs
+                    .iter()
+                    .any(|open| open.doc.path.as_deref() == Some(path.as_path()))
+            });
+        if !all_docs_synced || host_has_stale {
+            let closed: Vec<PathBuf> = self
+                .ext_open_docs
+                .keys()
+                .filter(|path| {
+                    !self
+                        .docs
                         .iter()
-                        .map(|ch| ExtTextChange {
-                            start: ExtPosition {
-                                line: ch.start.line as u32,
-                                character: ch.start_utf16,
-                            },
-                            end: ExtPosition {
-                                line: ch.end.line as u32,
-                                character: ch.end_utf16,
-                            },
-                            text: ch.inserted.clone(),
-                        })
-                        .collect();
-                    host.did_change_incremental(path.clone(), ext_changes, ver)
-                } else {
-                    host.did_change(path.clone(), open.doc.text(), ver)
+                        .any(|open| open.doc.path.as_deref() == Some(path.as_path()))
+                })
+                .cloned()
+                .collect();
+            for path in closed {
+                if host.did_close(path.clone()) {
+                    self.ext_open_docs.remove(&path);
                 }
-            } else {
-                host.did_open(path.clone(), lang, open.doc.text(), ver)
-            };
-            if sent {
-                self.ext_open_docs.insert(path, version);
+            }
+            for open in &self.docs {
+                let Some(path) = open.doc.path.as_deref() else {
+                    continue;
+                };
+                let version = open.doc.version;
+                let previous = match self.ext_open_docs.get(path) {
+                    Some(&latest) if latest == version => continue,
+                    Some(&latest) => Some(latest),
+                    None => None,
+                };
+                let ver = version as i64;
+                let sent = if let Some(previous) = previous {
+                    let changes = open.doc.changes();
+                    let contiguous = version.wrapping_sub(previous) == changes.len() as u64
+                        && !changes.is_empty();
+                    if contiguous {
+                        let ext_changes: Vec<ExtTextChange> = changes
+                            .iter()
+                            .map(|ch| ExtTextChange {
+                                start: ExtPosition {
+                                    line: ch.start.line as u32,
+                                    character: ch.start_utf16,
+                                },
+                                end: ExtPosition {
+                                    line: ch.end.line as u32,
+                                    character: ch.end_utf16,
+                                },
+                                text: ch.inserted.clone(),
+                            })
+                            .collect();
+                        host.did_change_incremental(path.to_path_buf(), ext_changes, ver)
+                    } else {
+                        host.did_change(path.to_path_buf(), open.doc.text(), ver)
+                    }
+                } else {
+                    let lang = open
+                        .doc
+                        .language
+                        .lsp_id()
+                        .unwrap_or("plaintext")
+                        .to_string();
+                    host.did_open(path.to_path_buf(), lang, open.doc.text(), ver)
+                };
+                if sent {
+                    self.ext_open_docs.insert(path.to_path_buf(), version);
+                }
             }
         }
         // The active editor snapshot only needs to be pushed when the active
         // path changes (or on first sync). Edits already update the host's
         // copy through didChange above, and the host fires active-editor
         // changes itself when that document is active.
-        let snapshot = self.active.and_then(|idx| {
+        let active_info = self.active.and_then(|idx| {
             let open = self.docs.get(idx)?;
-            let path = open.doc.path.clone()?;
-            Some((
-                path,
-                open.doc
-                    .language
-                    .lsp_id()
-                    .unwrap_or("plaintext")
-                    .to_string(),
-                open.doc.version as i64,
-                Self::ext_selection_of(&open.doc),
-            ))
+            let path = open.doc.path.as_deref()?;
+            Some((path, open))
         });
-        match snapshot {
-            Some((path, lang, version, selection)) => {
-                if self.ext_active.as_deref() != Some(path.as_path())
-                    || self.ext_active_selection != Some(selection)
-                {
+        match active_info {
+            Some((path, open)) => {
+                let path_changed = self.ext_active.as_deref() != Some(path);
+                let selection = Self::ext_selection_of(&open.doc);
+                if path_changed || self.ext_active_selection != Some(selection) {
+                    let lang = open
+                        .doc
+                        .language
+                        .lsp_id()
+                        .unwrap_or("plaintext")
+                        .to_string();
+                    let version = open.doc.version as i64;
+                    let owned_path = path.to_path_buf();
                     if host.set_active_editor(Some(
-                        ActiveEditorSnapshot::new(path.clone(), lang, "")
+                        ActiveEditorSnapshot::new(owned_path.clone(), lang, "")
                             .with_version(version)
                             .with_selection(selection),
                     )) {
-                        self.ext_active = Some(path);
+                        self.ext_active = Some(owned_path);
                         self.ext_active_selection = Some(selection);
                     }
                 }
@@ -3568,6 +3722,24 @@ impl Workbench {
     /// host when either changed. Called per render and after bridge requests.
     pub(super) fn sync_exthost_debug(&mut self) {
         if !self.exthost_ready {
+            return;
+        }
+        // Idle frames with no debug session or breakpoints serialize the same
+        // `null` / `[]` snapshot every frame; skip once that snapshot is
+        // already recorded as sent.
+        if !self.debug.is_active()
+            && self.debug.breakpoints.is_empty()
+            && self.debug.function_breakpoints.is_empty()
+            && self
+                .debug
+                .exthost_session_sent
+                .as_ref()
+                .is_some_and(Value::is_null)
+            && matches!(
+                self.debug.exthost_breakpoints_sent.as_ref(),
+                Some(Value::Array(items)) if items.is_empty()
+            )
+        {
             return;
         }
         let Some(host) = self.exthost.clone() else {
@@ -3926,19 +4098,42 @@ impl Workbench {
     /// the last frame. A change dismisses the current ghost and schedules a
     /// fresh automatic inline completion request.
     pub(super) fn sync_inline_completion_activity(&mut self) {
-        let snapshot = self.inline_activity_snapshot();
-        if self.inline_activity.as_ref() == Some(&snapshot) {
+        let open = self.active.and_then(|idx| self.docs.get(idx));
+        let current_focus = self.focus == FocusArea::Editor;
+        let current_path = open.and_then(|o| o.doc.path.as_deref());
+        let current_version = open.map(|o| o.doc.version);
+        let current_cursor = open.map(|o| o.doc.cursor());
+        let current_selection = open.and_then(|o| o.doc.selected_range());
+        let unchanged = self.inline_activity.as_ref().is_some_and(|prev| {
+            prev.active == self.active
+                && prev.editor_focus == current_focus
+                && prev.path.as_deref() == current_path
+                && prev.version == current_version
+                && prev.cursor == current_cursor
+                && prev.selection == current_selection
+        });
+        if unchanged {
             return;
         }
+        let snapshot = InlineActivitySnapshot {
+            active: self.active,
+            editor_focus: current_focus,
+            path: current_path.map(Path::to_path_buf),
+            version: current_version,
+            cursor: current_cursor,
+            selection: current_selection,
+        };
         let was_initial = self.inline_activity.is_none();
-        self.inline_activity = Some(snapshot.clone());
+        let editor_focus = snapshot.editor_focus;
+        let has_path = snapshot.path.is_some();
+        self.inline_activity = Some(snapshot);
         if !was_initial
             || self.inline_completion.is_some()
             || !self.ext_inline_pending.is_empty()
         {
             self.invalidate_inline_completion();
         }
-        if !was_initial && snapshot.editor_focus && snapshot.path.is_some() {
+        if !was_initial && editor_focus && has_path {
             self.inline_auto_pending = true;
         }
     }
@@ -5195,7 +5390,6 @@ impl Workbench {
     }
 
     fn render_ext_tree_nodes(
-        &mut self,
         view_id: &str,
         nodes: &[super::ExtTreeItemNode],
         depth: usize,
@@ -5257,7 +5451,7 @@ impl Workbench {
             rows.push(row);
             if expanded {
                 if let Some(children) = state.children.get(&node.key) {
-                    rows.extend(self.render_ext_tree_nodes(
+                    rows.extend(Self::render_ext_tree_nodes(
                         view_id, children, depth + 1, state, cx,
                     ));
                 } else if state.pending.contains(&node.key) {
@@ -5279,14 +5473,16 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Div {
         self.ensure_ext_tree_root(view_id, cx);
-        let state = self
-            .ext_tree
-            .get(view_id)
-            .cloned()
-            .unwrap_or_default();
         let mut container = div()
             .id(format!("ext-tree-{view_id}"))
             .class("ext-tree");
+        let Some(state) = self.ext_tree.get(view_id) else {
+            return container.child(
+                div()
+                    .class("ext-tree-empty")
+                    .child("Loading…"),
+            );
+        };
         if let Some(error) = &state.error {
             return container.child(div().class("ext-tree-empty").child(error.clone()));
         }
@@ -5297,7 +5493,7 @@ impl Workbench {
                     .child(if state.requested { "No items" } else { "Loading…" }),
             );
         }
-        let rows = self.render_ext_tree_nodes(view_id, &state.roots, 0, &state, cx);
+        let rows = Self::render_ext_tree_nodes(view_id, &state.roots, 0, state, cx);
         for row in rows {
             container = container.child(row);
         }
@@ -5306,17 +5502,19 @@ impl Workbench {
 
     fn render_ext_view_section(
         &mut self,
-        view: &ViewContribution,
+        view_id: &str,
+        view_name: String,
+        is_webview: bool,
         cx: &mut Context<Self>,
     ) -> Div {
-        let body = if view.kind == "webview" {
-            self.ensure_ext_webview_view(&view.id);
-            self.render_webview_view(&view.id, cx)
+        let body = if is_webview {
+            self.ensure_ext_webview_view(view_id);
+            self.render_webview_view(view_id, cx)
         } else {
-            self.render_ext_tree_view(&view.id, cx)
+            self.render_ext_tree_view(view_id, cx)
         };
         div()
-            .id(format!("ext-view-{}", view.id))
+            .id(format!("ext-view-{view_id}"))
             .class("ext-view-section")
             .child(
                 div()
@@ -5326,49 +5524,49 @@ impl Workbench {
                             .class("chevron")
                             .child(img().src("assets/icons/chevron-down.svg")),
                     )
-                    .child(view.name.clone()),
+                    .child(view_name),
             )
             .child(body)
     }
 
     pub(crate) fn render_ext_explorer_views(&mut self, cx: &mut Context<Self>) -> Div {
-        let views: Vec<ViewContribution> = self
-            .ext_views
-            .iter()
-            .filter(|v| {
-                v.container == "explorer" && (v.kind == "tree" || v.kind == "webview")
-            })
-            .cloned()
-            .collect();
         let mut wrap = div().class("ext-explorer-views");
-        for view in &views {
-            wrap = wrap.child(self.render_ext_view_section(view, cx));
+        for idx in 0..self.ext_views.len() {
+            let view = &self.ext_views[idx];
+            if !matches!(view.kind.as_str(), "tree" | "webview") || view.container != "explorer" {
+                continue;
+            }
+            let view_id = view.id.clone();
+            let view_name = view.name.clone();
+            let is_webview = view.kind == "webview";
+            wrap = wrap.child(self.render_ext_view_section(&view_id, view_name, is_webview, cx));
         }
         wrap
     }
 
     pub(crate) fn render_ext_custom_sidebar_body(&mut self, cx: &mut Context<Self>) -> Div {
         let container = self.ext_sidebar_container.clone();
-        let views: Vec<ViewContribution> = self
-            .ext_views
-            .iter()
-            .filter(|v| {
-                v.container == container && (v.kind == "tree" || v.kind == "webview")
-            })
-            .cloned()
-            .collect();
         let mut body = div()
             .id(format!("ext-container-{container}"))
             .class("sidebar-body ext-container-body");
-        if views.is_empty() {
+        let mut has_view = false;
+        for idx in 0..self.ext_views.len() {
+            let view = &self.ext_views[idx];
+            if !matches!(view.kind.as_str(), "tree" | "webview") || view.container != container {
+                continue;
+            }
+            has_view = true;
+            let view_id = view.id.clone();
+            let view_name = view.name.clone();
+            let is_webview = view.kind == "webview";
+            body = body.child(self.render_ext_view_section(&view_id, view_name, is_webview, cx));
+        }
+        if !has_view {
             return body.child(
                 div()
                     .class("placeholder-panel")
                     .child("No views are contributed in this container."),
             );
-        }
-        for view in &views {
-            body = body.child(self.render_ext_view_section(view, cx));
         }
         body
     }
@@ -6211,5 +6409,38 @@ mod tests {
     fn test_expand_snippet_escape() {
         assert_eq!(expand_snippet("\\$1"), "$1");
         assert_eq!(expand_snippet("\\}"), "}");
+    }
+
+    // ---- when_mentions_key -------------------------------------------------
+
+    #[test]
+    fn test_when_mentions_key_matches_tokens() {
+        assert!(when_mentions_key("demo.flagEnabled", "demo.flagEnabled"));
+        assert!(when_mentions_key("!demo.flagEnabled", "demo.flagEnabled"));
+        assert!(when_mentions_key(
+            "editorTextFocus && demo.flagEnabled",
+            "demo.flagEnabled"
+        ));
+        assert!(when_mentions_key(
+            "demo.flagEnabled == true",
+            "demo.flagEnabled"
+        ));
+        assert!(when_mentions_key("(foo||bar)&&baz", "foo"));
+        assert!(when_mentions_key("(foo||bar)&&baz", "baz"));
+    }
+
+    #[test]
+    fn test_when_mentions_key_rejects_partial_or_quoted() {
+        assert!(!when_mentions_key("demo.flagEnabledMore", "demo.flagEnabled"));
+        assert!(!when_mentions_key(
+            "demo.flagEnabled/extra",
+            "demo.flagEnabled"
+        ));
+        assert!(!when_mentions_key(
+            "editorTextFocus && resourceScheme == 'demo.flagEnabled'",
+            "demo.flagEnabled"
+        ));
+        assert!(!when_mentions_key("", "demo.flagEnabled"));
+        assert!(!when_mentions_key("demo.flagEnabled", ""));
     }
 }
