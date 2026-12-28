@@ -56,6 +56,9 @@ pub(super) fn classic_file_icon(lang: Language) -> Div {
 
 impl Workbench {
     pub(crate) fn render_activity(&mut self, cx: &mut Context<Self>) -> Div {
+        if self.sidebar == SidebarView::ExtensionView {
+            self.normalize_extension_sidebar_selection();
+        }
         let items: [(SidebarView, &str, &str); 5] = [
             (
                 SidebarView::Explorer,
@@ -196,6 +199,9 @@ impl Workbench {
     }
 
     pub(crate) fn render_sidebar(&mut self, cx: &mut Context<Self>) -> Div {
+        if self.sidebar == SidebarView::ExtensionView {
+            self.normalize_extension_sidebar_selection();
+        }
         let title = match self.sidebar {
             SidebarView::Explorer => "Explorer".to_string(),
             SidebarView::Search => "Search".to_string(),

@@ -15,10 +15,10 @@ use crate::model::document::{Position, TextDocument, char_col_from_utf16, utf16_
 use crate::model::launch::parse_configuration_value;
 use crate::model::syntax::{GrammarSpec, Language, LanguageSpec};
 use crate::services::exthost::{
-    ActiveEditorSnapshot, ExtDebugBreakpoint, ExtDebugSession, ExtEdit, ExtFileOperation,
-    ExtHostEvent, ExtHostEventCallback, ExtHostMessage, ExtPosition, ExtRange, ExtSelection,
-    ExtTextChange, ExtWorkspaceTextEdit, ExtensionHost, ExtensionHostOptions, ExtTreeItem,
-    ViewContainerContribution, ViewContribution,
+    ActiveEditorSnapshot, CommandContribution, ExtDebugBreakpoint, ExtDebugSession, ExtEdit,
+    ExtFileOperation, ExtHostEvent, ExtHostEventCallback, ExtHostMessage, ExtPosition, ExtRange,
+    ExtSelection, ExtTextChange, ExtWorkspaceTextEdit, ExtensionHost, ExtensionHostOptions,
+    ExtensionInfo, ExtTreeItem, ViewContainerContribution, ViewContribution,
 };
 use crate::services::lsp::Diagnostic;
 use crate::services::{marketplace, vsix};
@@ -105,6 +105,25 @@ fn when_mentions_key(when: &str, key: &str) -> bool {
         let after = when[idx + key.len()..].chars().next();
         before.is_none_or(is_boundary) && after.is_none_or(is_boundary)
     })
+}
+
+/// Collapse duplicate extension records by case-insensitive id, keeping the
+/// first (discovery already prefers the newest version).
+fn dedupe_extensions_by_id(extensions: Vec<ExtensionInfo>) -> Vec<ExtensionInfo> {
+    let mut seen = HashSet::with_capacity(extensions.len());
+    let mut out = Vec::with_capacity(extensions.len());
+    for ext in extensions {
+        let id = ext.id.trim();
+        let key = if id.is_empty() {
+            format!("\0path:{}", ext.path.to_string_lossy().to_ascii_lowercase())
+        } else {
+            id.to_ascii_lowercase()
+        };
+        if seen.insert(key) {
+            out.push(ext);
+        }
+    }
+    out
 }
 
 /// Lexically normalize a path without touching the filesystem.
@@ -1863,25 +1882,40 @@ impl Workbench {
                 None => true,
             }
         };
+        // Two enabled extensions can contribute the same container or view id
+        // (for example stable and insider builds of the same extension). Keep
+        // one contribution so activity-bar items and view sections do not
+        // duplicate or collide on DOM ids.
         let mut views: Vec<ViewContribution> = Vec::new();
+        let mut seen_view_ids: HashSet<String> = HashSet::new();
         for ext in self.extensions.iter().filter(|ext| ext.enabled) {
             for view in &ext.views {
                 if (view.kind == "tree" || view.kind == "webview")
                     && when_ok(&view.when)
                 {
-                    views.push(view.clone());
+                    let id = view.id.trim();
+                    if !id.is_empty() && seen_view_ids.insert(id.to_string()) {
+                        views.push(view.clone());
+                    }
                 }
             }
         }
         self.ext_views = views;
         let mut containers: Vec<ViewContainerContribution> = Vec::new();
+        let mut seen_container_ids: HashSet<String> = HashSet::new();
         for ext in self.extensions.iter().filter(|ext| ext.enabled) {
             for container in &ext.view_containers {
-                if when_ok(&container.when)
-                    && self
-                        .ext_views
-                        .iter()
-                        .any(|view| view.container == container.id)
+                let id = container.id.trim();
+                if id.is_empty()
+                    || !when_ok(&container.when)
+                    || !seen_container_ids.insert(id.to_string())
+                {
+                    continue;
+                }
+                if self
+                    .ext_views
+                    .iter()
+                    .any(|view| view.container.trim() == id)
                 {
                     containers.push(container.clone());
                 }
@@ -1931,18 +1965,115 @@ impl Workbench {
                     ..Default::default()
                 });
         }
-        if self.ext_sidebar_container.is_empty()
-            || !self
-                .ext_view_containers
-                .iter()
-                .any(|container| container.id == self.ext_sidebar_container)
-        {
-            self.ext_sidebar_container = self
-                .ext_view_containers
-                .first()
-                .map(|container| container.id.clone())
-                .unwrap_or_default();
+        self.normalize_extension_sidebar_selection();
+    }
+
+    fn extension_sidebar_container_valid(&self, id: &str) -> bool {
+        !id.is_empty()
+            && (self.ext_view_containers.iter().any(|container| container.id == id)
+                || self.ext_views.iter().any(|view| view.container == id))
+    }
+
+    /// Keep a still-valid selected extension container across host restarts,
+    /// but never show an arbitrary contributed container (for example Python)
+    /// when a restored `ExtensionView` selection has no container id.
+    pub(super) fn normalize_extension_sidebar_selection(&mut self) {
+        if self.extension_sidebar_container_valid(&self.ext_sidebar_container) {
+            return;
         }
+        self.ext_sidebar_container = self
+            .ext_view_containers
+            .first()
+            .map(|container| container.id.clone())
+            .unwrap_or_default();
+        if self.sidebar == SidebarView::ExtensionView {
+            self.sidebar = SidebarView::Extensions;
+        }
+    }
+
+    fn on_exthost_ready(
+        &mut self,
+        extensions: Vec<ExtensionInfo>,
+        commands: Vec<CommandContribution>,
+    ) {
+        let extensions = dedupe_extensions_by_id(extensions);
+        self.extensions = extensions;
+        if self.chat_participant.is_some()
+            || self.extensions.iter().any(|ext| {
+                ext.enabled
+                    && ext
+                        .chat_participants
+                        .iter()
+                        .any(|participant| !participant.id.is_empty())
+            })
+        {
+            self.sync_chat_participants();
+        }
+        self.ext_context_keys.clear();
+        let key_warnings = self.rebuild_keymap();
+        if !key_warnings.is_empty() {
+            self.push_output(format!("Keybindings: {}", key_warnings.join("; ")));
+        }
+        if self.extensions.iter().any(|ext| !ext.enabled) {
+            let enabled: HashMap<&str, bool> = self
+                .extensions
+                .iter()
+                .fold(HashMap::with_capacity(self.extensions.len()), |mut map, ext| {
+                    map.entry(ext.id.as_str()).or_insert(ext.enabled);
+                    map
+                });
+            let filtered: Vec<_> = commands
+                .into_iter()
+                .filter(|cmd| {
+                    cmd.extension
+                        .as_deref()
+                        .and_then(|ext_id| enabled.get(ext_id).copied())
+                        .unwrap_or(true)
+                })
+                .collect();
+            self.ext_commands = filtered;
+        } else {
+            self.ext_commands = commands;
+        }
+        self.exthost_ready = true;
+        self.with_ext_scope_state(|state| {
+            state.attempts = 0;
+            state.next_retry = None;
+            state.tree_requests.clear();
+        });
+        self.push_output(format!(
+            "extension host ready: {} extension(s), {} command(s)",
+            self.extensions.len(),
+            self.ext_commands.len()
+        ));
+        self.register_extension_languages();
+        self.refresh_extension_views(true);
+        self.ext_open_docs.clear();
+        self.ext_active = None;
+        self.ext_active_selection = None;
+        self.ext_clipboard.clear();
+        self.ext_terminals.clear();
+        self.ext_terminal_id = None;
+        self.ext_terminal_name = None;
+        self.reset_extension_folds();
+        let has_theme_contributions = self.extensions.iter().any(|ext| {
+            ext.enabled
+                && (ext
+                    .themes
+                    .iter()
+                    .any(|theme| !theme.path.as_os_str().is_empty())
+                    || ext
+                        .icon_themes
+                        .iter()
+                        .any(|theme| !theme.path.as_os_str().is_empty()))
+        });
+        if has_theme_contributions
+            || !self.extension_color_themes.is_empty()
+            || !self.extension_icon_themes.is_empty()
+        {
+            self.load_extension_themes();
+        }
+        self.sync_exthost_documents();
     }
 
     pub(super) fn on_exthost_event(&mut self, event: ExtHostEvent, cx: &mut Context<Self>) {
@@ -1951,84 +2082,7 @@ impl Workbench {
                 extensions,
                 commands,
             } => {
-                self.extensions = extensions;
-                if self.chat_participant.is_some()
-                    || self.extensions.iter().any(|ext| {
-                        ext.enabled
-                            && ext
-                                .chat_participants
-                                .iter()
-                                .any(|participant| !participant.id.is_empty())
-                    })
-                {
-                    self.sync_chat_participants();
-                }
-                self.ext_context_keys.clear();
-                let key_warnings = self.rebuild_keymap();
-                if !key_warnings.is_empty() {
-                    self.push_output(format!("Keybindings: {}", key_warnings.join("; ")));
-                }
-                if self.extensions.iter().any(|ext| !ext.enabled) {
-                    let enabled: HashMap<&str, bool> = self
-                        .extensions
-                        .iter()
-                        .fold(HashMap::with_capacity(self.extensions.len()), |mut map, ext| {
-                            map.entry(ext.id.as_str()).or_insert(ext.enabled);
-                            map
-                        });
-                    let filtered: Vec<_> = commands
-                        .into_iter()
-                        .filter(|cmd| {
-                            cmd.extension
-                                .as_deref()
-                                .and_then(|ext_id| enabled.get(ext_id).copied())
-                                .unwrap_or(true)
-                        })
-                        .collect();
-                    self.ext_commands = filtered;
-                } else {
-                    self.ext_commands = commands;
-                }
-                self.exthost_ready = true;
-                self.with_ext_scope_state(|state| {
-                    state.attempts = 0;
-                    state.next_retry = None;
-                    state.tree_requests.clear();
-                });
-                self.push_output(format!(
-                    "extension host ready: {} extension(s), {} command(s)",
-                    self.extensions.len(),
-                    self.ext_commands.len()
-                ));
-                self.register_extension_languages();
-                self.ext_sidebar_container.clear();
-                self.refresh_extension_views(true);
-                self.ext_open_docs.clear();
-                self.ext_active = None;
-                self.ext_active_selection = None;
-                self.ext_clipboard.clear();
-                self.ext_terminals.clear();
-                self.ext_terminal_id = None;
-                self.ext_terminal_name = None;
-                self.reset_extension_folds();
-                let has_theme_contributions = self.extensions.iter().any(|ext| {
-                    ext.enabled
-                        && (ext
-                            .themes
-                            .iter()
-                            .any(|theme| !theme.path.as_os_str().is_empty())
-                            || ext
-                                .icon_themes
-                                .iter()
-                                .any(|theme| !theme.path.as_os_str().is_empty()))
-                });
-                if has_theme_contributions
-                    || !self.extension_color_themes.is_empty()
-                    || !self.extension_icon_themes.is_empty()
-                {
-                    self.load_extension_themes();
-                }
-                self.sync_exthost_documents();
+                self.on_exthost_ready(extensions, commands);
             }
             ExtHostEvent::Log { message } => {
                 self.push_output(format!("[extension host] {message}"));
@@ -6431,5 +6485,231 @@ mod tests {
         ));
         assert!(!when_mentions_key("", "demo.flagEnabled"));
         assert!(!when_mentions_key("demo.flagEnabled", ""));
+    }
+
+    // ---- extension discovery/rendering dedupe and sidebar restore ---------
+
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static EXT_TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn test_workbench(name: &str) -> (Workbench, PathBuf) {
+        let n = EXT_TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let cfg = std::env::temp_dir().join(format!(
+            "bucode-ext-ui-{name}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&cfg);
+        std::fs::create_dir_all(&cfg).unwrap();
+        let wb = Workbench::new_with_config(None, Some(cfg.clone()));
+        (wb, cfg)
+    }
+
+    fn view_fixture(id: &str, container: &str) -> ViewContribution {
+        ViewContribution {
+            id: id.to_string(),
+            name: id.to_string(),
+            container: container.to_string(),
+            kind: "tree".to_string(),
+            extension: Some("fixture".to_string()),
+            ..Default::default()
+        }
+    }
+
+    fn container_fixture(id: &str, title: &str) -> ViewContainerContribution {
+        ViewContainerContribution {
+            id: id.to_string(),
+            title: title.to_string(),
+            extension: Some("fixture".to_string()),
+            ..Default::default()
+        }
+    }
+
+    fn extension_fixture(
+        id: &str,
+        view_containers: Vec<ViewContainerContribution>,
+        views: Vec<ViewContribution>,
+    ) -> ExtensionInfo {
+        ExtensionInfo {
+            id: id.to_string(),
+            name: id.to_string(),
+            display_name: format!("Display {id}"),
+            publisher: "fixture".to_string(),
+            enabled: true,
+            view_containers,
+            views,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn duplicate_extensions_and_contributed_views_are_deduplicated() {
+        let (mut wb, cfg) = test_workbench("dedupe");
+        let mut first = extension_fixture(
+            "Prisma.prisma",
+            vec![container_fixture("prismaActivitybar", "Prisma")],
+            vec![view_fixture("prisma.view", "prismaActivitybar")],
+        );
+        first.version = "2.0.0".to_string();
+        let mut duplicate_id = extension_fixture(
+            "prisma.prisma",
+            vec![container_fixture("prismaActivitybar", "Prisma duplicate")],
+            vec![view_fixture("prisma.duplicate", "prismaActivitybar")],
+        );
+        duplicate_id.version = "1.0.0".to_string();
+        duplicate_id.display_name = "Duplicate".to_string();
+        let insider = extension_fixture(
+            "Prisma.prisma-insider",
+            vec![container_fixture("prismaActivitybar", "Prisma Insider")],
+            vec![
+                view_fixture("prisma.view", "prismaActivitybar"),
+                view_fixture("prisma.extra", "prismaActivitybar"),
+            ],
+        );
+
+        wb.on_exthost_ready(vec![first, duplicate_id, insider], Vec::new());
+
+        assert_eq!(wb.extensions.len(), 2);
+        assert_eq!(wb.extensions[0].id, "Prisma.prisma");
+        assert_eq!(wb.extensions[0].version, "2.0.0");
+        assert_eq!(wb.extensions[0].display_name, "Display Prisma.prisma");
+        assert_eq!(wb.extensions[1].id, "Prisma.prisma-insider");
+        assert_eq!(wb.ext_view_containers.len(), 1);
+        assert_eq!(wb.ext_view_containers[0].id, "prismaActivitybar");
+        assert_eq!(wb.ext_view_containers[0].title, "Prisma");
+        let view_ids: Vec<&str> = wb.ext_views.iter().map(|view| view.id.as_str()).collect();
+        assert_eq!(view_ids, vec!["prisma.view", "prisma.extra"]);
+
+        // Replacing on a second Ready must not append duplicates, and
+        // case-variant ids inside one payload must collapse to the first.
+        wb.on_exthost_ready(
+            vec![
+                extension_fixture(
+                    "Acme.One",
+                    vec![container_fixture("acme", "Acme")],
+                    vec![view_fixture("acme.view", "acme")],
+                ),
+                extension_fixture(
+                    "acme.one",
+                    vec![container_fixture("acme", "Acme again")],
+                    vec![view_fixture("acme.view", "acme")],
+                ),
+            ],
+            Vec::new(),
+        );
+        assert_eq!(wb.extensions.len(), 1);
+        assert_eq!(wb.extensions[0].id, "Acme.One");
+        assert_eq!(wb.ext_view_containers.len(), 1);
+        assert_eq!(wb.ext_views.len(), 1);
+
+        drop(wb);
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn restored_extension_view_without_container_falls_back_to_extensions() {
+        let (mut wb, cfg) = test_workbench("restore-sidebar");
+        let session = crate::model::session::SessionState {
+            sidebar: Some("ExtensionView".to_string()),
+            sidebar_visible: true,
+            ..Default::default()
+        };
+        wb.restore_session(Some(&session));
+        assert_eq!(wb.sidebar, SidebarView::ExtensionView);
+        assert!(wb.ext_sidebar_container.is_empty());
+
+        // Before the host is ready, a restored ExtensionView without a
+        // container id falls back to Extensions instead of an empty custom view.
+        wb.normalize_extension_sidebar_selection();
+        assert_eq!(wb.sidebar, SidebarView::Extensions);
+
+        // When Ready arrives, Python is the first contributed container; the
+        // restored ExtensionView must not silently turn into Python's sidebar.
+        wb.sidebar = SidebarView::ExtensionView;
+        wb.ext_sidebar_container.clear();
+        let python = extension_fixture(
+            "ms-python.python",
+            vec![container_fixture("python", "Python")],
+            vec![view_fixture("python.environments", "python")],
+        );
+        let prisma = extension_fixture(
+            "Prisma.prisma",
+            vec![container_fixture("prismaActivitybar", "Prisma")],
+            vec![view_fixture("prisma.view", "prismaActivitybar")],
+        );
+        wb.on_exthost_ready(vec![python.clone(), prisma.clone()], Vec::new());
+        assert_eq!(wb.sidebar, SidebarView::Extensions);
+        assert_eq!(wb.ext_sidebar_container, "python");
+
+        // A valid custom container selection survives a later host Ready
+        // instead of being cleared back to the first container.
+        wb.sidebar = SidebarView::ExtensionView;
+        wb.ext_sidebar_container = "prismaActivitybar".to_string();
+        wb.on_exthost_ready(vec![python, prisma], Vec::new());
+        assert_eq!(wb.sidebar, SidebarView::ExtensionView);
+        assert_eq!(wb.ext_sidebar_container, "prismaActivitybar");
+
+        // A stale container selection also falls back to Extensions.
+        wb.ext_sidebar_container = "removed-container".to_string();
+        wb.on_exthost_ready(
+            vec![extension_fixture(
+                "ms-python.python",
+                vec![container_fixture("python", "Python")],
+                vec![view_fixture("python.environments", "python")],
+            )],
+            Vec::new(),
+        );
+        assert_eq!(wb.sidebar, SidebarView::Extensions);
+        assert_eq!(wb.ext_sidebar_container, "python");
+
+        drop(wb);
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn duplicate_extensions_render_once_in_extensions_view() {
+        let n = EXT_TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let cfg = std::env::temp_dir().join(format!(
+            "bucode-ext-render-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&cfg);
+        std::fs::create_dir_all(&cfg).unwrap();
+        let ext_a = extension_fixture("acme.alpha", Vec::new(), Vec::new());
+        let ext_dup = extension_fixture("ACME.ALPHA", Vec::new(), Vec::new());
+        let ext_b = extension_fixture("acme.beta", Vec::new(), Vec::new());
+
+        Application::headless().run(|cx| {
+            let opts = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: point(px(0.0), px(0.0)),
+                    size: size(px(1280.0), px(800.0)),
+                })),
+                window_decorations: WindowDecorations::Client,
+                ..Default::default()
+            };
+            let h = cx
+                .open_window(opts, |_, cx| {
+                    cx.new(|_| Workbench::new_with_config(None, Some(cfg.clone())))
+                })
+                .unwrap();
+            let w = h.id;
+            h.update(cx, |wb, _, _| {
+                wb.sidebar = SidebarView::Extensions;
+                wb.sidebar_visible = true;
+                wb.on_exthost_ready(vec![ext_a, ext_dup, ext_b], Vec::new());
+            })
+            .unwrap();
+            for _ in 0..3 {
+                cx.run_pending();
+                cx.draw(w);
+            }
+            assert!(cx.element_bounds(w, "ext-row-0").is_some());
+            assert!(cx.element_bounds(w, "ext-row-1").is_some());
+            assert!(cx.element_bounds(w, "ext-row-2").is_none());
+        });
+
+        let _ = std::fs::remove_dir_all(&cfg);
     }
 }
