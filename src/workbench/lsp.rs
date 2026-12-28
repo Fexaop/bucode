@@ -2807,11 +2807,19 @@ impl Workbench {
                     .map(|_| open.doc.version)
             })
         })?;
+        // Snapshot only open documents the edit can touch rather than copying
+        // every open buffer into the worker on each code action/rename.
+        let (edit_targets, edit_subtrees) =
+            workspace_edit_open_paths(&edit, &root_raw);
         let snapshots: Vec<OpenWorkspaceDocSnapshot> = self
             .docs
             .iter()
             .filter_map(|open| {
                 let path = open.doc.path.clone()?;
+                let key = canonical_path_key(&path);
+                if !workspace_edit_references_open_path(&key, &edit_targets, &edit_subtrees) {
+                    return None;
+                }
                 Some(OpenWorkspaceDocSnapshot {
                     path,
                     version: open.doc.version,
@@ -4864,6 +4872,54 @@ fn validate_workspace_edit_versions(
     Ok(())
 }
 
+/// Canonical paths directly targeted by text edits, plus resource-operation
+/// subtrees whose open documents may be renamed/replaced before an edit maps
+/// onto them. Used to avoid snapshotting unrelated open documents.
+fn workspace_edit_open_paths(
+    edit: &WorkspaceEdit,
+    root_raw: &Path,
+) -> (HashSet<PathBuf>, Vec<PathBuf>) {
+    let mut exact = HashSet::new();
+    let mut subtrees = Vec::new();
+    if !edit.files.iter().any(|(_, edits)| !edits.is_empty()) {
+        return (exact, subtrees);
+    }
+    let root_key = canonical_path_key(root_raw);
+    let resolve_key = |raw: &Path| -> PathBuf {
+        let candidate = if raw.is_absolute() {
+            raw.to_path_buf()
+        } else {
+            root_key.join(raw)
+        };
+        canonical_path_key(&candidate)
+    };
+    for (path, edits) in &edit.files {
+        if !edits.is_empty() {
+            exact.insert(resolve_key(path));
+        }
+    }
+    for op in &edit.resource_operations {
+        subtrees.push(resolve_key(&op.path));
+        if let Some(new_path) = &op.new_path {
+            subtrees.push(resolve_key(new_path));
+        }
+    }
+    (exact, subtrees)
+}
+
+fn workspace_edit_references_open_path(
+    key: &Path,
+    exact: &HashSet<PathBuf>,
+    subtrees: &[PathBuf],
+) -> bool {
+    if exact.contains(key) {
+        return true;
+    }
+    subtrees
+        .iter()
+        .any(|root| key == root || key.starts_with(root))
+}
+
 /// Worker-thread half of applying an LSP WorkspaceEdit: validates that every
 /// path stays inside the workspace, preflights resource operations and text
 /// edits against an in-memory overlay, commits file operations, and writes
@@ -5797,6 +5853,66 @@ mod tests {
         assert_eq!(plan.edits[0].0, Position::new(0, 8));
         assert_eq!(plan.edits[0].1, Position::new(0, 14));
         assert_eq!(plan.edits[0].2, "other");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn workspace_edit_snapshots_only_referenced_open_paths() {
+        let root = lsp_test_dir("snapshot-filter");
+        let edited = root.join("edited.py");
+        let renamed_dir = root.join("old");
+        let renamed_child = renamed_dir.join("child.py");
+        let unrelated = root.join("unrelated.py");
+        let canonical = |path: &Path| canonical_path_key(path);
+
+        let mut edit = WorkspaceEdit::default();
+        edit.files.push((
+            canonical(&edited),
+            vec![TextEdit {
+                range: LspRange {
+                    start: LspPosition { line: 0, character: 0 },
+                    end: LspPosition { line: 0, character: 1 },
+                },
+                new_text: "x".into(),
+            }],
+        ));
+        edit.resource_operations.push(ResourceOperation {
+            kind: ResourceOperationKind::Rename,
+            path: canonical(&renamed_dir),
+            new_path: Some(canonical(&root.join("new"))),
+            overwrite: false,
+            ignore_if_exists: false,
+            ignore_if_not_exists: false,
+            recursive: true,
+        });
+        let (exact, subtrees) = workspace_edit_open_paths(&edit, &root);
+        assert!(workspace_edit_references_open_path(
+            &canonical(&edited),
+            &exact,
+            &subtrees
+        ));
+        assert!(workspace_edit_references_open_path(
+            &canonical(&renamed_child),
+            &exact,
+            &subtrees
+        ));
+        assert!(!workspace_edit_references_open_path(
+            &canonical(&unrelated),
+            &exact,
+            &subtrees
+        ));
+
+        // With no text edits, no open snapshots are required for file ops.
+        edit.files.clear();
+        let (exact, subtrees) = workspace_edit_open_paths(&edit, &root);
+        assert!(exact.is_empty());
+        assert!(subtrees.is_empty());
+        assert!(!workspace_edit_references_open_path(
+            &canonical(&edited),
+            &exact,
+            &subtrees
+        ));
 
         let _ = std::fs::remove_dir_all(&root);
     }
