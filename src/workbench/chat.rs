@@ -7,6 +7,59 @@ use crate::services::exthost::{ExtChatFollowup, ExtChatPart};
 
 use super::{FocusArea, PanelTab, Workbench, delete_word_backward, delete_word_forward};
 
+const MAX_CHAT_MESSAGES: usize = 200;
+const MAX_CHAT_PARTS: usize = 256;
+const MAX_CHAT_FOLLOWUPS: usize = 16;
+const MAX_CHAT_PART_TEXT_BYTES: usize = 256 * 1024;
+
+fn bound_chat_text(text: &str) -> String {
+    if text.len() <= MAX_CHAT_PART_TEXT_BYTES {
+        return text.to_string();
+    }
+    const MARKER: &str = "… [truncated]";
+    let mut end = MAX_CHAT_PART_TEXT_BYTES.saturating_sub(MARKER.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + MARKER.len());
+    out.push_str(&text[..end]);
+    out.push_str(MARKER);
+    out
+}
+
+fn append_bounded_chat_text(target: &mut String, text: &str) {
+    if target.len() >= MAX_CHAT_PART_TEXT_BYTES {
+        return;
+    }
+    if target.len() + text.len() <= MAX_CHAT_PART_TEXT_BYTES {
+        target.push_str(text);
+        return;
+    }
+    const MARKER: &str = "… [truncated]";
+    let mut end = (MAX_CHAT_PART_TEXT_BYTES - target.len()).min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    // Leave room for the marker by trimming the existing tail if necessary.
+    target.push_str(&text[..end]);
+    if target.len() + MARKER.len() > MAX_CHAT_PART_TEXT_BYTES {
+        let mut keep = MAX_CHAT_PART_TEXT_BYTES.saturating_sub(MARKER.len());
+        while keep > 0 && !target.is_char_boundary(keep) {
+            keep -= 1;
+        }
+        target.truncate(keep);
+    }
+    target.push_str(MARKER);
+}
+
+fn push_chat_message(queue: &mut Vec<ChatMessage>, msg: ChatMessage) {
+    if queue.len() >= MAX_CHAT_MESSAGES {
+        let drop = queue.len() + 1 - MAX_CHAT_MESSAGES;
+        queue.drain(..drop);
+    }
+    queue.push(msg);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChatRole {
     User,
@@ -27,11 +80,11 @@ impl From<ExtChatPart> for ChatPart {
     fn from(part: ExtChatPart) -> Self {
         ChatPart {
             kind: part.kind,
-            text: part.text,
+            text: bound_chat_text(&part.text),
             uri: part.uri,
             language: part.language,
             command: part.command,
-            args: part.args,
+            args: part.args.into_iter().take(64).collect(),
         }
     }
 }
@@ -241,8 +294,10 @@ impl Workbench {
             cx.notify();
             return;
         }
-        self.chat_messages
-            .push(ChatMessage::user(&prompt, command.clone()));
+        push_chat_message(
+            &mut self.chat_messages,
+            ChatMessage::user(&prompt, command.clone()),
+        );
         if participant.is_empty() {
             let mut msg = ChatMessage::assistant(String::new(), command, 0);
             msg.pending = false;
@@ -251,7 +306,7 @@ impl Workbench {
                 "No chat participants are available. Install an extension that contributes a chat participant."
                     .to_string(),
             );
-            self.chat_messages.push(msg);
+            push_chat_message(&mut self.chat_messages, msg);
             self.status_message = Some("No chat participants available".to_string());
             cx.notify();
             return;
@@ -261,15 +316,17 @@ impl Workbench {
             msg.pending = false;
             msg.request_id = None;
             msg.error = Some("Extension host is not running".to_string());
-            self.chat_messages.push(msg);
+            push_chat_message(&mut self.chat_messages, msg);
             self.status_message = Some("Extension host is not running".to_string());
             cx.notify();
             return;
         };
         self.ext_request_counter += 1;
         let request_id = self.ext_request_counter;
-        self.chat_messages
-            .push(ChatMessage::assistant(participant.clone(), command.clone(), request_id));
+        push_chat_message(
+            &mut self.chat_messages,
+            ChatMessage::assistant(participant.clone(), command.clone(), request_id),
+        );
         if host.send_chat_request(
             request_id,
             &participant,
@@ -336,19 +393,23 @@ impl Workbench {
         match part.kind.as_str() {
             "markdown" => {
                 if let Some(last) = msg.parts.last_mut().filter(|p| p.kind == "markdown") {
-                    last.text.push_str(&part.text);
-                } else {
+                    append_bounded_chat_text(&mut last.text, &part.text);
+                } else if msg.parts.len() < MAX_CHAT_PARTS {
                     msg.parts.push(part);
                 }
             }
             "progress" => {
                 if let Some(last) = msg.parts.last_mut().filter(|p| p.kind == "progress") {
                     last.text = part.text;
-                } else {
+                } else if msg.parts.len() < MAX_CHAT_PARTS {
                     msg.parts.push(part);
                 }
             }
-            _ => msg.parts.push(part),
+            _ => {
+                if msg.parts.len() < MAX_CHAT_PARTS {
+                    msg.parts.push(part);
+                }
+            }
         }
     }
 
@@ -359,7 +420,11 @@ impl Workbench {
             .rev()
             .find(|m| m.role == ChatRole::Assistant && m.request_id == Some(request_id))
         {
-            msg.followups = items.into_iter().map(ChatFollowup::from).collect();
+            msg.followups = items
+                .into_iter()
+                .take(MAX_CHAT_FOLLOWUPS)
+                .map(ChatFollowup::from)
+                .collect();
         }
     }
 
@@ -382,6 +447,7 @@ impl Workbench {
                     .parts
                     .last()
                     .is_some_and(|p| p.kind == "progress" && p.text == "Cancelled")
+                    && msg.parts.len() < MAX_CHAT_PARTS
                 {
                     msg.parts.push(ChatPart {
                         kind: "progress".to_string(),
@@ -453,7 +519,10 @@ impl Workbench {
     pub(super) fn render_chat_body(&mut self, cx: &mut Context<Self>) -> Div {
         let participants = self.chat_participants();
         let selected_id = self.chat_selected_participant_id();
-        let messages = self.chat_messages.clone();
+        // Move the transcript out for the duration of rendering instead of
+        // deep-cloning every part on each frame, then put it back before
+        // returning.
+        let messages = std::mem::take(&mut self.chat_messages);
         let active_request = self.chat_active_request;
         let focused = self.focus == FocusArea::Chat;
 
@@ -568,12 +637,19 @@ impl Workbench {
                                 if let Some(path) =
                                     crate::services::lsp::path_from_uri(&uri)
                                 {
-                                    if path.is_file() {
-                                        this.load_file(&path);
+                                    if !path.is_file() {
+                                        this.status_message = Some(format!(
+                                            "Cannot open {}: file not found",
+                                            path.display()
+                                        ));
+                                    } else if let Some(allowed) =
+                                        this.chat_reference_path_in_workspace(&path)
+                                    {
+                                        this.load_file(&allowed);
                                         this.focus = FocusArea::Editor;
                                     } else {
                                         this.status_message = Some(format!(
-                                            "Cannot open {}: file not found",
+                                            "Cannot open {}: outside the workspace",
                                             path.display()
                                         ));
                                     }
@@ -757,7 +833,17 @@ impl Workbench {
         );
         body = body.child(input_row);
         let _ = active_request;
+        self.chat_messages = messages;
         body
+    }
+
+    /// Resolve an extension-provided chat reference and only allow opening
+    /// regular files whose canonical path stays inside the workspace root.
+    fn chat_reference_path_in_workspace(&self, path: &std::path::Path) -> Option<std::path::PathBuf> {
+        let root = self.workspace.root.as_deref()?;
+        let root_canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let path_canon = path.canonicalize().ok()?;
+        (path_canon == root_canon || path_canon.starts_with(&root_canon)).then_some(path_canon)
     }
 }
 
