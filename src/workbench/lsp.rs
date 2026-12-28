@@ -3925,7 +3925,7 @@ impl Workbench {
     }
 
     pub(super) fn render_completion_popup(&mut self, cx: &mut Context<Self>) -> Option<Div> {
-        let state = self.completion.clone()?;
+        let state = self.completion.as_ref()?;
         let idx = self.active?;
         let open = &self.docs[idx];
         let vp_w = self.geom.vp_w;
@@ -3937,14 +3937,14 @@ impl Workbench {
         x = x.clamp(4.0, (vp_w - 380.0).max(4.0));
         let rows_shown = state.filtered.len().min(MAX_COMPLETION_ROWS).max(1);
         let doc_selected = !state.filtered.is_empty();
-        let doc_lines = if doc_selected {
+        let doc_lines: &str = if doc_selected {
             state
                 .items
                 .get(state.filtered[state.selected.min(state.filtered.len() - 1)])
-                .map(|it| it.documentation.clone())
-                .unwrap_or_default()
+                .map(|it| it.documentation.as_str())
+                .unwrap_or("")
         } else {
-            String::new()
+            ""
         };
         let has_doc = !doc_lines.trim().is_empty();
         let popup_h = rows_shown as f32 * 22.0 + 8.0 + if has_doc { 54.0 } else { 0.0 };
@@ -4010,12 +4010,11 @@ impl Workbench {
     }
 
     pub(super) fn render_hover_popup(&mut self, cx: &mut Context<Self>) -> Option<Div> {
-        let hover = self.hover.clone()?;
         let Some(idx) = self.active else {
             self.hover = None;
             return None;
         };
-        let valid = {
+        let valid = self.hover.as_ref().is_some_and(|hover| {
             let open = &self.docs[idx];
             open.doc.version == hover.version
                 && open
@@ -4023,11 +4022,12 @@ impl Workbench {
                     .path
                     .as_deref()
                     .is_some_and(|p| Self::same_path(p, &hover.path))
-        };
+        });
         if !valid {
             self.hover = None;
             return None;
         }
+        let hover = self.hover.as_ref()?;
         let open = &self.docs[idx];
         let vp_w = self.geom.vp_w;
         let vp_h = self.geom.vp_h;
@@ -4073,7 +4073,7 @@ impl Workbench {
     }
 
     pub(super) fn render_signature_popup(&mut self, cx: &mut Context<Self>) -> Option<Div> {
-        let state = self.signature_help.clone()?;
+        let state = self.signature_help.as_ref()?;
         let idx = self.active?;
         let open = &self.docs[idx];
         if !open
