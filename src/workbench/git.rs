@@ -8,7 +8,9 @@ use blenderui::prelude::*;
 
 use crate::model::git::{self, GitChange};
 
-use super::{ConfirmAction, ConfirmState, FocusArea, Overlay, SidebarView, Workbench};
+use super::{
+    ConfirmAction, ConfirmState, FocusArea, Overlay, PaletteMode, SidebarView, Workbench,
+};
 
 pub(super) enum GitAction {
     Stage(String),
@@ -114,6 +116,11 @@ impl Workbench {
         if self.git_root != root {
             self.git_root = root.clone();
             self.git_status = Default::default();
+            self.git_branches.clear();
+            self.workspace.git_branch = None;
+            // Invalidate any in-flight query for the previous workspace even if
+            // the new state has no root (e.g. the folder was closed).
+            self.git_generation += 1;
             if root.is_some() {
                 self.refresh_git(cx);
             }
@@ -121,44 +128,84 @@ impl Workbench {
     }
 
     pub(super) fn refresh_git(&mut self, cx: &mut Context<Self>) {
-        let Some(root) = self.workspace.root.clone() else {
-            return;
-        };
         self.git_generation += 1;
         let generation = self.git_generation;
+        let Some(root) = self.workspace.root.clone() else {
+            self.git_root = None;
+            self.git_status = Default::default();
+            self.git_branches.clear();
+            self.workspace.git_branch = None;
+            cx.notify();
+            return;
+        };
+        // Startup only needs the branch/status header. Branch list, log and
+        // stashes load once the Source Control panel is visible (its open,
+        // refresh and actions all call back here), keeping the initial worker
+        // to a single git process.
+        let include_extras = self.sidebar_visible && self.sidebar == SidebarView::SourceControl;
+        let expected_root = root.clone();
         let sender = cx.ui_sender();
         let weak = cx.weak_entity();
         let _ = thread::Builder::new()
             .name("bucode-git".into())
             .spawn(move || {
-                let status = git::query_status(&root);
-                let branches = if status.is_repo {
-                    git::branches(&root)
+                let mut status = git::query_status_core(&root);
+                let (branches, extras) = if include_extras && status.is_repo {
+                    // Three independent read-only queries: bounded to two
+                    // scoped helper threads so their latencies overlap.
+                    thread::scope(|scope| {
+                        let branches = scope.spawn(|| git::branches(&root));
+                        let extras = git::query_extras(&root);
+                        (branches.join().unwrap_or_default(), extras)
+                    })
                 } else {
-                    Vec::new()
+                    (Vec::new(), git::GitExtras::default())
                 };
+                status.recent_commits = extras.recent_commits;
+                status.stashes = extras.stashes;
                 sender.send(move |app| {
                     weak.update(app, |wb, cx| {
-                        if generation == wb.git_generation {
-                            if status.branch.is_some() {
-                                wb.workspace.git_branch = status.branch.clone();
-                            }
+                        if generation == wb.git_generation
+                            && wb.workspace.root.as_deref() == Some(expected_root.as_path())
+                        {
+                            wb.workspace.git_branch = status.branch.clone();
                             if status.is_repo {
-                                wb.git_branches = branches;
-                                if let Some(branch) = status.branch.clone() {
-                                    if !wb.git_branches.contains(&branch) {
-                                        wb.git_branches.insert(0, branch);
+                                if include_extras {
+                                    wb.git_branches = branches;
+                                    if let Some(branch) = status.branch.clone() {
+                                        if !wb.git_branches.contains(&branch) {
+                                            wb.git_branches.insert(0, branch);
+                                        }
                                     }
                                 }
                             } else {
                                 wb.git_branches.clear();
                             }
                             wb.git_status = status;
+                            wb.refresh_branch_palette_items();
                         }
                         cx.notify();
                     });
                 });
             });
+    }
+
+    /// Rebuild an open branch palette when a background refresh delivers the
+    /// branch list, so opening it before the worker finishes still populates.
+    fn refresh_branch_palette_items(&mut self) {
+        let query = match &self.overlay {
+            Overlay::Palette(state) if state.mode == PaletteMode::Branches => state.query.clone(),
+            _ => return,
+        };
+        let items = self.build_palette_items(PaletteMode::Branches, &query);
+        if let Overlay::Palette(state) = &mut self.overlay {
+            if state.mode == PaletteMode::Branches {
+                state.items = items;
+                if state.selected >= state.items.len() {
+                    state.selected = state.items.len().saturating_sub(1);
+                }
+            }
+        }
     }
 
     pub(super) fn run_git_action(&mut self, action: GitAction, cx: &mut Context<Self>) {
@@ -312,7 +359,7 @@ impl Workbench {
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.refresh_git(cx);
                             this.scm_more_open = false;
-                            this.open_palette(super::PaletteMode::Branches);
+                            this.open_palette(PaletteMode::Branches);
                             cx.notify();
                         }))
                         .child(branch_text),
@@ -548,10 +595,13 @@ impl Workbench {
                 Some((d, n)) => (n.to_string(), format!("{d}/")),
                 None => (path.clone(), String::new()),
             };
+            let is_changes = title == "Changes";
             let row_id = if staged {
                 format!("scm-staged-{i}")
-            } else {
+            } else if is_changes {
                 format!("scm-change-{i}")
+            } else {
+                format!("scm-merge-{i}")
             };
             let status_label = if status == '?' { 'U' } else { status };
             let lang = crate::model::syntax::Language::from_path(Path::new(&path));
@@ -591,9 +641,19 @@ impl Workbench {
             } else {
                 let p = change.path.clone();
                 let p_discard = change.path.clone();
+                let stage_id = if is_changes {
+                    format!("scm-stage-{i}")
+                } else {
+                    format!("scm-merge-stage-{i}")
+                };
+                let discard_id = if is_changes {
+                    format!("scm-discard-{i}")
+                } else {
+                    format!("scm-merge-discard-{i}")
+                };
                 row = row.child(
                     div()
-                        .id(format!("scm-stage-{i}"))
+                        .id(stage_id)
                         .class("scm-btn")
                         .on_mouse_down(
                             MouseButton::Left,
@@ -607,7 +667,7 @@ impl Workbench {
                 );
                 row = row.child(
                     div()
-                        .id(format!("scm-discard-{i}"))
+                        .id(discard_id)
                         .class("scm-btn")
                         .on_mouse_down(
                             MouseButton::Left,

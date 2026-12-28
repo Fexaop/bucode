@@ -3,9 +3,10 @@
 //!
 //! Plain model with no UI: runs `git` in a given directory and returns
 //! structured results. All functions are blocking and are called from worker
-//! threads by the workbench.
+//! threads by the workbench. Startup only queries status/branch in one
+//! process; log and stash lists load separately via [`query_extras`].
 
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,13 +43,18 @@ impl GitStatus {
     }
 }
 
-fn run_git(root: &Path, args: &[&str]) -> Result<String, String> {
-    let output = Command::new("git")
+fn run_git_command(root: &Path, args: &[&str], c_locale: bool) -> Result<String, String> {
+    let mut command = Command::new("git");
+    command
         .args(args)
         .current_dir(root)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .output()
-        .map_err(|e| format!("git: {e}"))?;
+        .env("GIT_OPTIONAL_LOCKS", "0");
+    if c_locale {
+        // Parsed query output (porcelain branch header, line-oriented log and
+        // stash lists) must not depend on the user's locale.
+        command.env("LC_ALL", "C");
+    }
+    let output = command.output().map_err(|e| format!("git: {e}"))?;
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     } else {
@@ -59,6 +65,23 @@ fn run_git(root: &Path, args: &[&str]) -> Result<String, String> {
             err
         })
     }
+}
+
+fn run_git(root: &Path, args: &[&str]) -> Result<String, String> {
+    run_git_command(root, args, false)
+}
+
+/// Run a read-only query whose output is parsed by this module.
+fn run_git_query(root: &Path, args: &[&str]) -> Result<String, String> {
+    run_git_command(root, args, true)
+}
+
+fn non_empty_lines(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 fn is_conflict_xy(x: char, y: char) -> bool {
@@ -173,11 +196,37 @@ fn parse_branch_header(header: &str) -> (Option<String>, Option<String>, usize, 
     (branch, upstream, ahead, behind)
 }
 
-/// Query the repository containing `root`: branch, ahead/behind and changes.
-pub fn query_status(root: &Path) -> GitStatus {
-    // One `git status --branch` call supplies branch, upstream, ahead/behind
-    // and the working-tree entries (instead of five separate git processes).
-    let out = match run_git(
+fn parse_status_output(out: &str) -> Option<GitStatus> {
+    let (header, body) = match out.split_once('\0') {
+        Some((header, body)) => (header, body),
+        None => (out, ""),
+    };
+    if !header.starts_with("## ") {
+        return None;
+    }
+    let (branch, upstream, ahead, behind) = parse_branch_header(header);
+    let (staged, unstaged, conflicts) = parse_porcelain_z(body);
+    Some(GitStatus {
+        is_repo: true,
+        branch,
+        upstream,
+        ahead,
+        behind,
+        staged,
+        unstaged,
+        conflicts,
+        recent_commits: Vec::new(),
+        stashes: Vec::new(),
+    })
+}
+
+/// Query only the branch header and working-tree changes for `root` in one
+/// `git status` call. Commit log and stash lists stay empty; load them with
+/// [`query_extras`] when the Source Control panel actually needs them.
+pub fn query_status_core(root: &Path) -> GitStatus {
+    // One `git status --branch` supplies branch, upstream, ahead/behind and
+    // the working-tree entries instead of five separate git processes.
+    let out = match run_git_query(
         root,
         &[
             "status",
@@ -190,69 +239,125 @@ pub fn query_status(root: &Path) -> GitStatus {
         Ok(out) => out,
         Err(_) => return GitStatus::default(),
     };
-    let (header, body) = match out.split_once('\0') {
-        Some((header, body)) => (header, body),
-        None => (out.as_str(), ""),
-    };
-    if !header.starts_with("## ") {
-        return GitStatus::default();
-    }
-    let (branch, upstream, ahead, behind) = parse_branch_header(header);
-    let (staged, unstaged, conflicts) = parse_porcelain_z(body);
-    let recent_commits = run_git(root, &["log", "--pretty=format:%h %s", "-n", "8"])
-        .map(|out| {
-            out.lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    let stashes = run_git(root, &["stash", "list", "-n", "5"])
-        .map(|out| {
-            out.lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    GitStatus {
-        is_repo: true,
-        branch,
-        upstream,
-        ahead,
-        behind,
-        staged,
-        unstaged,
-        conflicts,
+    parse_status_output(&out).unwrap_or_default()
+}
+
+/// Recent commit summaries and stashes, loaded independently from status.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GitExtras {
+    pub recent_commits: Vec<String>,
+    pub stashes: Vec<String>,
+}
+
+fn query_log(root: &Path) -> Vec<String> {
+    run_git_query(root, &["log", "--pretty=format:%h %s", "-n", "8"])
+        .map(|out| non_empty_lines(&out))
+        .unwrap_or_default()
+}
+
+fn query_stashes(root: &Path) -> Vec<String> {
+    run_git_query(root, &["stash", "list", "-n", "5"])
+        .map(|out| non_empty_lines(&out))
+        .unwrap_or_default()
+}
+
+/// Fetch commit log and stash list. Both commands are independent, so they
+/// run concurrently on one scoped helper thread (bounded, joined before
+/// return) to keep extra data from adding their latencies together.
+pub fn query_extras(root: &Path) -> GitExtras {
+    let (recent_commits, stashes) = std::thread::scope(|scope| {
+        let log = scope.spawn(|| query_log(root));
+        let stashes = query_stashes(root);
+        (log.join().unwrap_or_default(), stashes)
+    });
+    GitExtras {
         recent_commits,
         stashes,
     }
 }
 
+/// Query the repository containing `root`: branch, ahead/behind, changes,
+/// recent commits and stashes. Startup paths should use [`query_status_core`]
+/// and load [`query_extras`] on demand.
+pub fn query_status(root: &Path) -> GitStatus {
+    let mut status = query_status_core(root);
+    if status.is_repo {
+        let extras = query_extras(root);
+        status.recent_commits = extras.recent_commits;
+        status.stashes = extras.stashes;
+    }
+    status
+}
+
+/// Resolve the repository top-level directory containing `root`.
+fn repo_top_level(root: &Path) -> Result<PathBuf, String> {
+    let out = run_git(root, &["rev-parse", "--show-toplevel"])?;
+    let top = out.trim();
+    if top.is_empty() {
+        return Err("git: repository root not found".into());
+    }
+    Ok(PathBuf::from(top))
+}
+
+/// Join a repo-root-relative path onto the repository top-level, rejecting
+/// absolute paths and parent traversal so filesystem deletion stays inside
+/// the repository.
+fn repo_path(top: &Path, path: &str) -> Result<PathBuf, String> {
+    if path.is_empty() {
+        return Err("empty path".into());
+    }
+    let rel = Path::new(path);
+    if rel.is_absolute()
+        || rel
+            .components()
+            .any(|part| matches!(part, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+    {
+        return Err(format!("path escapes repository: {path}"));
+    }
+    let full = top.join(rel);
+    if full == top {
+        return Err(format!("invalid repository path: {path}"));
+    }
+    Ok(full)
+}
+
 pub fn stage(root: &Path, path: &str) -> Result<String, String> {
-    run_git(root, &["add", "--", path]).map(|_| format!("Staged {path}"))
+    let top = repo_top_level(root)?;
+    repo_path(&top, path)?;
+    run_git(&top, &["add", "--", path]).map(|_| format!("Staged {path}"))
 }
 
 pub fn unstage(root: &Path, path: &str) -> Result<String, String> {
-    match run_git(root, &["reset", "-q", "HEAD", "--", path]) {
+    let top = repo_top_level(root)?;
+    repo_path(&top, path)?;
+    match run_git(&top, &["reset", "-q", "HEAD", "--", path]) {
         Ok(_) => Ok(format!("Unstaged {path}")),
-        Err(_) => run_git(root, &["rm", "--cached", "-q", "--", path])
+        Err(_) => run_git(&top, &["rm", "--cached", "-q", "--", path])
             .map(|_| format!("Unstaged {path}")),
     }
 }
 
 pub fn discard(root: &Path, path: &str, untracked: bool) -> Result<String, String> {
+    let top = repo_top_level(root)?;
+    let full = repo_path(&top, path)?;
     if untracked {
-        let full = root.join(path);
-        match std::fs::remove_file(&full) {
-            Ok(()) => Ok(format!("Deleted {path}")),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(format!("Deleted {path}")),
-            Err(e) => Err(format!("delete {path}: {e}")),
+        let meta = match std::fs::symlink_metadata(&full) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(format!("{path} does not exist"));
+            }
+            Err(e) => return Err(format!("inspect {path}: {e}")),
+        };
+        if meta.is_dir() {
+            std::fs::remove_dir_all(&full)
+                .map_err(|e| format!("delete {path}: {e}"))?;
+        } else {
+            std::fs::remove_file(&full).map_err(|e| format!("delete {path}: {e}"))?;
         }
+        Ok(format!("Deleted {path}"))
     } else {
-        run_git(root, &["checkout", "--", path]).map(|_| format!("Discarded changes in {path}"))
+        run_git(&top, &["checkout", "--", path])
+            .map(|_| format!("Discarded changes in {path}"))
     }
 }
 
@@ -333,17 +438,11 @@ pub fn push(root: &Path) -> Result<String, String> {
 }
 
 pub fn branches(root: &Path) -> Vec<String> {
-    let mut out: Vec<String> = run_git(
+    let mut out: Vec<String> = run_git_query(
         root,
         &["branch", "--format=%(refname:short)", "--sort=-committerdate"],
     )
-    .map(|text| {
-        text.lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .map(str::to_string)
-            .collect()
-    })
+    .map(|text| non_empty_lines(&text))
     .unwrap_or_default();
     out.sort();
     out.dedup();
@@ -406,6 +505,35 @@ mod tests {
             .output()
             .map(|o| o.status.success())
             .unwrap_or(false)
+    }
+
+    #[test]
+    fn parses_branch_headers_and_status_output() {
+        let (branch, upstream, ahead, behind) =
+            parse_branch_header("## main...origin/main [ahead 2, behind 1]");
+        assert_eq!(branch.as_deref(), Some("main"));
+        assert_eq!(upstream.as_deref(), Some("origin/main"));
+        assert_eq!((ahead, behind), (2, 1));
+
+        let (branch, upstream, ahead, behind) = parse_branch_header("## feature");
+        assert_eq!(branch.as_deref(), Some("feature"));
+        assert_eq!(upstream, None);
+        assert_eq!((ahead, behind), (0, 0));
+
+        let (branch, _, _, _) = parse_branch_header("## No commits yet on develop");
+        assert_eq!(branch.as_deref(), Some("develop"));
+        let (branch, _, _, _) = parse_branch_header("## HEAD (no branch)");
+        assert_eq!(branch.as_deref(), Some("HEAD"));
+
+        let status = parse_status_output("## main...origin/main [ahead 1]\0 M src/a.rs\0")
+            .expect("valid status output");
+        assert!(status.is_repo);
+        assert_eq!(status.branch.as_deref(), Some("main"));
+        assert_eq!(status.ahead, 1);
+        assert_eq!(status.unstaged.len(), 1);
+        assert!(status.recent_commits.is_empty());
+        assert!(status.stashes.is_empty());
+        assert!(parse_status_output("fatal: not a git repository").is_none());
     }
 
     #[test]
@@ -477,8 +605,26 @@ mod tests {
         commit(&dir, "initial commit").unwrap();
         let st = query_status(&dir);
         assert_eq!(st.change_count(), 0, "clean after commit: {st:?}");
+        assert_eq!(st.recent_commits.len(), 1);
+        assert!(st.stashes.is_empty());
+
+        // Core status is one query; extras/branches load on demand.
+        let core = query_status_core(&dir);
+        assert!(core.is_repo);
+        assert_eq!(core.branch, st.branch);
+        assert!(core.recent_commits.is_empty());
+        assert!(core.stashes.is_empty());
+        let extras = query_extras(&dir);
+        assert_eq!(extras.recent_commits.len(), 1);
+        assert!(extras.stashes.is_empty());
+        assert!(branches(&dir).contains(core.branch.as_ref().unwrap()));
 
         std::fs::write(dir.join("a.txt"), "two\n").unwrap();
+        stash_push(&dir, "wip").unwrap();
+        assert_eq!(query_extras(&dir).stashes.len(), 1);
+        assert!(query_status_core(&dir).change_count() == 0);
+        stash_pop(&dir).unwrap();
+        assert!(query_extras(&dir).stashes.is_empty());
         let st = query_status(&dir);
         assert_eq!(st.unstaged.len(), 1);
         assert_eq!(st.unstaged[0].status, 'M');
@@ -489,6 +635,62 @@ mod tests {
         std::fs::write(dir.join("tmp.txt"), "x\n").unwrap();
         discard(&dir, "tmp.txt", true).unwrap();
         assert!(!dir.join("tmp.txt").exists());
+        // Missing untracked paths must report an error.
+        assert!(discard(&dir, "tmp.txt", true).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn actions_from_subdirectory_use_repo_root_relative_paths() {
+        if !git_available() {
+            return;
+        }
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("bucode-git-sub-{}-{}", std::process::id(), n));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("workspace")).unwrap();
+        let init = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        assert!(init.success());
+        for (k, v) in [("user.email", "test@example.com"), ("user.name", "Test")] {
+            let ok = Command::new("git")
+                .args(["config", k, v])
+                .current_dir(&dir)
+                .status()
+                .unwrap();
+            assert!(ok.success());
+        }
+        let sub = dir.join("workspace");
+        std::fs::write(sub.join("a.txt"), "one\n").unwrap();
+        let st = query_status(&sub);
+        assert!(st.is_repo);
+        assert_eq!(st.unstaged.len(), 1);
+        assert_eq!(st.unstaged[0].status, '?');
+        stage(&sub, "workspace/a.txt").unwrap();
+        let st = query_status(&sub);
+        assert_eq!(st.staged.len(), 1);
+        assert_eq!(st.staged[0].path, "workspace/a.txt");
+        unstage(&sub, "workspace/a.txt").unwrap();
+        assert!(query_status(&sub).staged.is_empty());
+        // Commit baseline, modify and discard through the subdirectory.
+        stage(&sub, "workspace/a.txt").unwrap();
+        commit(&sub, "initial").unwrap();
+        std::fs::write(sub.join("a.txt"), "two\n").unwrap();
+        let st = query_status(&sub);
+        assert_eq!(st.unstaged.len(), 1);
+        assert_eq!(st.unstaged[0].path, "workspace/a.txt");
+        discard(&sub, "workspace/a.txt", false).unwrap();
+        assert_eq!(std::fs::read_to_string(sub.join("a.txt")).unwrap(), "one\n");
+        // Untracked directory is removed; missing path errors.
+        std::fs::create_dir_all(sub.join("untracked-dir/nested")).unwrap();
+        std::fs::write(sub.join("untracked-dir/nested/x.txt"), "x").unwrap();
+        discard(&sub, "workspace/untracked-dir", true).unwrap();
+        assert!(!sub.join("untracked-dir").exists());
+        assert!(discard(&sub, "workspace/missing.txt", true).is_err());
+        assert!(discard(&sub, "../escape.txt", true).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
