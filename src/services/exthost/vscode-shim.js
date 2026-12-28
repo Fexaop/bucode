@@ -569,6 +569,26 @@ class CompletionList {
   }
 }
 
+const InlineCompletionTriggerKind = {
+  Invoke: 0,
+  Automatic: 1,
+};
+
+class InlineCompletionList {
+  constructor(items) {
+    this.items = Array.isArray(items) ? items : [];
+  }
+}
+
+class InlineCompletionItem {
+  constructor(insertText, range, command) {
+    this.insertText = insertText;
+    this.filterText = undefined;
+    this.range = range;
+    this.command = command;
+  }
+}
+
 class Hover {
   constructor(contents, range) {
     this.contents = Array.isArray(contents) ? contents : contents === undefined ? [] : [contents];
@@ -5186,6 +5206,8 @@ function registerLanguageProvider(kind, selector, provider, extra) {
 const languages = {
   registerCompletionItemProvider: (selector, provider, ...triggerCharacters) =>
     registerLanguageProvider('completion', selector, provider, { triggerCharacters }),
+  registerInlineCompletionItemProvider: (selector, provider) =>
+    registerLanguageProvider('inlineCompletion', selector, provider),
   registerHoverProvider: (selector, provider) => registerLanguageProvider('hover', selector, provider),
   registerDefinitionProvider: (selector, provider) =>
     registerLanguageProvider('definition', selector, provider),
@@ -5481,6 +5503,9 @@ const api = {
   CompletionItemTag,
   CompletionTriggerKind,
   InsertTextRules,
+  InlineCompletionItem,
+  InlineCompletionList,
+  InlineCompletionTriggerKind,
   Hover,
   DocumentSymbol,
   SymbolInformation,

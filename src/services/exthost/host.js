@@ -828,9 +828,49 @@ function normalizeLanguageResult(kind, results) {
         if (edit) return edit;
       }
       return { changes: {} };
+    case 'inlineCompletion':
+      return normalizeInlineCompletionResult(results);
     default:
       return null;
   }
+}
+
+function normalizeInlineCompletionResult(results) {
+  const items = [];
+  for (const result of results) {
+    if (!result) continue;
+    let rawItems;
+    if (Array.isArray(result)) rawItems = result;
+    else if (Array.isArray(result.items)) rawItems = result.items;
+    else if (typeof result === 'object' && result.insertText !== undefined) rawItems = [result];
+    else continue;
+    for (const raw of rawItems) {
+      if (!raw || typeof raw !== 'object') continue;
+      let insertText = raw.insertText;
+      let snippet = false;
+      if (insertText && typeof insertText === 'object' && typeof insertText.value === 'string') {
+        insertText = insertText.value;
+        snippet = true;
+      }
+      if (typeof insertText !== 'string') continue;
+      const out = { insertText };
+      if (snippet) out.snippet = true;
+      if (typeof raw.filterText === 'string' && raw.filterText) out.filterText = raw.filterText;
+      if (raw.range && typeof raw.range === 'object') out.range = lspRange(raw.range);
+      if (raw.command && typeof raw.command === 'object' && raw.command.command) {
+        out.command = {
+          command: String(raw.command.command),
+          title:
+            raw.command.title === undefined || raw.command.title === null
+              ? ''
+              : String(raw.command.title),
+          arguments: Array.isArray(raw.command.arguments) ? raw.command.arguments : [],
+        };
+      }
+      items.push(out);
+    }
+  }
+  return items;
 }
 
 function callLanguageProvider(reg, vscode, document, position, range, msg, token) {
@@ -871,6 +911,35 @@ function callLanguageProvider(reg, vscode, document, position, range, msg, token
     }
     case 'rename':
       return provider.provideRenameEdits(document, position, String(msg.newName || ''), token);
+    case 'inlineCompletion': {
+      const rawContext = msg.context && typeof msg.context === 'object' ? msg.context : {};
+      const triggerKind =
+        typeof msg.triggerKind === 'number'
+          ? msg.triggerKind
+          : typeof rawContext.triggerKind === 'number'
+            ? rawContext.triggerKind
+            : 1;
+      let selectedCompletionInfo;
+      const rawSelected = rawContext.selectedCompletionInfo;
+      if (rawSelected && typeof rawSelected === 'object') {
+        selectedCompletionInfo = { text: String(rawSelected.text || ''), range: undefined };
+        const r = rawSelected.range;
+        if (r && r.start && r.end) {
+          selectedCompletionInfo.range = new vscode.Range(
+            Number(r.start.line) || 0,
+            Number(r.start.character) || 0,
+            Number(r.end.line) || 0,
+            Number(r.end.character) || 0
+          );
+        }
+      }
+      return provider.provideInlineCompletionItems(
+        document,
+        position,
+        { triggerKind, selectedCompletionInfo },
+        token
+      );
+    }
     default:
       return undefined;
   }

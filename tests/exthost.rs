@@ -1967,6 +1967,214 @@ exports.activate = function () {
 }
 
 #[test]
+fn inline_completion_providers_are_bridged_and_normalized() {
+    let root = temp_root("inline-completions");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+
+    let source = r#"
+const vscode = require('vscode');
+
+exports.activate = function () {
+  const selector = { language: 'inlinetest', scheme: 'file' };
+  vscode.languages.registerInlineCompletionItemProvider(selector, {
+    provideInlineCompletionItems(document, position, context, token) {
+      const line = document.lineAt(position.line).text;
+      if (line.includes('FAIL')) throw new Error('provider boom');
+      if (line.includes('LIST')) {
+        const item = new vscode.InlineCompletionItem(
+          'LISTED',
+          new vscode.Range(position.line, 0, position.line, position.character),
+          new vscode.Command('Run Thing', 'sample.run', 7)
+        );
+        item.filterText = 'list';
+        return new vscode.InlineCompletionList([item]);
+      }
+      if (line.includes('SNIP')) {
+        return [
+          new vscode.InlineCompletionItem(new vscode.SnippetString('snip ${1:body} $0'))
+        ];
+      }
+      if (line.includes('CTX')) {
+        const selected = context.selectedCompletionInfo;
+        return new vscode.InlineCompletionItem(
+          'kind=' + context.triggerKind + ';selected=' +
+            (selected ? selected.range.start.character + ':' + selected.text : 'none')
+        );
+      }
+      return [new vscode.InlineCompletionItem('plain')];
+    }
+  });
+  vscode.languages.registerInlineCompletionItemProvider({ language: 'otherinline' }, {
+    provideInlineCompletionItems() {
+      return [new vscode.InlineCompletionItem('wrong')];
+    }
+  });
+  return {};
+};
+"#;
+
+    write_extension(
+        &extensions_dir,
+        "inline-ext",
+        &json!({
+            "name": "inline-ext",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "index.js",
+            "contributes": {
+                "languages": [{
+                    "id": "inlinetest",
+                    "extensions": [".inlinetest"],
+                    "aliases": ["Inline Test"]
+                }]
+            }
+        }),
+        "index.js",
+        source,
+    );
+
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace.clone()),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    let (extensions, _) = h.wait_ready(timeout);
+    assert!(
+        extensions.iter().any(|ext| ext.id == "acme.inline-ext"),
+        "fixture extension should be discovered: {extensions:?}"
+    );
+
+    let doc_path = workspace.join("doc.inlinetest");
+    assert!(h
+        .host
+        .did_open(&doc_path, "inlinetest", "LIST\nSNIP\nCTX\nFAIL\n", 1));
+    let other_path = workspace.join("other.other");
+    assert!(h.host.did_open(&other_path, "nomatch", "x", 1));
+
+    // InlineCompletionList with range, filterText, and a command.
+    assert!(h.host.request_language(
+        1,
+        "inlineCompletion",
+        &doc_path,
+        "inlinetest",
+        0,
+        4,
+        None,
+        json!({ "triggerKind": 0 }),
+    ));
+    let (kind, matched, ok, result, error) = wait_language_response(&mut h, 1, timeout);
+    assert_eq!(kind, "inlineCompletion");
+    assert!(matched, "inline completion provider should match");
+    assert!(ok, "inline completion failed: {error:?}");
+    let items = result.as_array().expect("inline completion items array");
+    assert_eq!(items.len(), 1, "items: {items:?}");
+    assert_eq!(items[0]["insertText"], json!("LISTED"));
+    assert_eq!(items[0]["filterText"], json!("list"));
+    assert_eq!(
+        items[0]["range"],
+        json!({
+            "start": { "line": 0, "character": 0 },
+            "end": { "line": 0, "character": 4 }
+        })
+    );
+    assert_eq!(
+        items[0]["command"],
+        json!({
+            "command": "sample.run",
+            "title": "Run Thing",
+            "arguments": [7]
+        })
+    );
+
+    // Plain array return with a SnippetString insertText.
+    assert!(h.host.request_language(
+        2,
+        "inlineCompletion",
+        &doc_path,
+        "inlinetest",
+        1,
+        4,
+        None,
+        json!({ "triggerKind": 1 }),
+    ));
+    let (_, matched, ok, result, error) = wait_language_response(&mut h, 2, timeout);
+    assert!(matched && ok, "snippet request failed: {error:?}");
+    let items = result.as_array().expect("inline completion items array");
+    assert_eq!(items.len(), 1, "items: {items:?}");
+    assert_eq!(items[0]["insertText"], json!("snip ${1:body} $0"));
+    assert_eq!(items[0]["snippet"], json!(true));
+
+    // Context passes triggerKind and a Range-shaped selectedCompletionInfo.
+    assert!(h.host.request_language(
+        3,
+        "inlineCompletion",
+        &doc_path,
+        "inlinetest",
+        2,
+        3,
+        None,
+        json!({
+            "triggerKind": 1,
+            "selectedCompletionInfo": {
+                "range": {
+                    "start": { "line": 2, "character": 0 },
+                    "end": { "line": 2, "character": 3 }
+                },
+                "text": "CTX"
+            }
+        }),
+    ));
+    let (_, matched, ok, result, error) = wait_language_response(&mut h, 3, timeout);
+    assert!(matched && ok, "context request failed: {error:?}");
+    let items = result.as_array().expect("inline completion items array");
+    assert_eq!(items.len(), 1, "items: {items:?}");
+    assert_eq!(items[0]["insertText"], json!("kind=1;selected=0:CTX"));
+
+    // No matching provider for the document selector.
+    assert!(h.host.request_language(
+        4,
+        "inlineCompletion",
+        &other_path,
+        "nomatch",
+        0,
+        0,
+        None,
+        json!({ "triggerKind": 1 }),
+    ));
+    let (kind, matched, ok, result, _) = wait_language_response(&mut h, 4, timeout);
+    assert_eq!(kind, "inlineCompletion");
+    assert!(!matched, "no provider should match 'nomatch'");
+    assert!(ok);
+    assert_eq!(result, Value::Null);
+
+    // A throwing provider reports failure.
+    assert!(h.host.request_language(
+        5,
+        "inlineCompletion",
+        &doc_path,
+        "inlinetest",
+        3,
+        4,
+        None,
+        json!({ "triggerKind": 1 }),
+    ));
+    let (_, matched, ok, _, error) = wait_language_response(&mut h, 5, timeout);
+    assert!(matched, "provider matched before failing");
+    assert!(!ok, "throwing inline completion provider should fail");
+    assert!(
+        error.as_deref().is_some_and(|e| e.contains("provider boom")),
+        "unexpected error: {error:?}"
+    );
+
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn extension_storage_and_secrets_persist_across_restarts() {
     use std::os::unix::fs::PermissionsExt;
 
