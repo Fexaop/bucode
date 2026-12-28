@@ -62,14 +62,7 @@ def run_once(app, data_dir, env, args, scratch, round_index):
     app_env = app.environment(data_dir, env)
     app_env['BENCH_DATA'] = data_dir
     app_env['FOLDER'] = data_dir
-    start = time.time()
-    log_file = open(app_log_path, 'ab')
-    proc = subprocess.Popen(cmd, env=app_env, stdin=subprocess.DEVNULL, stdout=log_file,
-                            stderr=subprocess.STDOUT, start_new_session=True)
-    sampler_proc = subprocess.Popen(
-        [sys.executable, os.path.join(HERE, 'sampler.py'), 'watch', str(proc.pid), cpu_log, app_log_path],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-    )
+    proc, sampler_proc, log_file, start = harness.launch_app(cmd, app_env, app_log_path, cpu_log)
     metrics = {'app': app.name, 'round': round_index, 'sample_lines': sample_info['lines'],
                'sample_bytes': sample_info['bytes']}
     probe = None

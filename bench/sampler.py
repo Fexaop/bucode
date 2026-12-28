@@ -3,8 +3,11 @@
 
 Adapted from rscode's port/tools/perf/bench-memory.py (Apache-2.0, rokartur/rscode).
 
-    sampler.py watch <root-pid> <cpu-log> [app-log]
+    sampler.py watch <root-pid|-> <cpu-log> [app-log]
         Samples the process tree under <root-pid> every 50 ms until SIGTERM.
+        With "-", prints "ready" and waits for the root pid on stdin, so the
+        sampler is already running before the app is launched and cannot miss
+        its first CPU samples.
         Appends "<epoch> <CPU s of the tree so far>" to <cpu-log> on every scan.
         On SIGTERM prints one summary line to stdout:
           <peak anonymous> <peak RSS> <sum of per-process peak RSS> <settled PSS>
@@ -145,10 +148,21 @@ def host_groups(processes, parents, root, agent_roots=()):
 
 
 def watch(root, cpu_log, app_log=None):
+    bench = os.getppid()
+    if root is None:
+        # Handshake: the sampler is spawned before the app so its Python startup
+        # time does not eat the app's first CPU/memory samples.
+        print('ready', flush=True)
+        line = sys.stdin.readline().strip()
+        if not line:
+            sys.exit('sampler: no root pid on stdin')
+        try:
+            root = int(line)
+        except ValueError:
+            sys.exit(f'sampler: bad root pid {line!r}')
     members = {key for key in list_processes() if key[0] == root}
     if not members:
         sys.exit(f'sampler: no process {root}')
-    bench = os.getppid()
     stop_requested = []
     signal.signal(signal.SIGTERM, lambda *_: stop_requested.append(True))
     peak_anonymous = peak_rss = peak_swap = peak_load = exited_cpu = 0
@@ -262,8 +276,10 @@ if __name__ == '__main__':
     if sys.argv[1:] == ['selftest']:
         selftest()
     elif sys.argv[1:2] == ['watch']:
-        watch(int(sys.argv[2]), sys.argv[3], sys.argv[4] if len(sys.argv) > 4 else None)
+        root_arg = sys.argv[2]
+        watch(None if root_arg == '-' else int(root_arg), sys.argv[3],
+              sys.argv[4] if len(sys.argv) > 4 else None)
     elif sys.argv[1:2] == ['ready']:
         ready_command(sys.argv[2], float(sys.argv[3]))
     else:
-        sys.exit('usage: sampler.py watch <root-pid> <cpu-log> [app-log] | ready <cpu-log> <shown epoch> | selftest')
+        sys.exit('usage: sampler.py watch <root-pid|-> <cpu-log> [app-log] | ready <cpu-log> <shown epoch> | selftest')

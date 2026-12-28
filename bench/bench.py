@@ -195,6 +195,47 @@ def kill_group(proc):
             pass
 
 
+def start_sampler(cpu_log, app_log_path):
+    """Start the sampler and wait until it is ready for the app's pid."""
+    proc = subprocess.Popen(
+        [sys.executable, os.path.join(HERE, 'sampler.py'), 'watch', '-', cpu_log, app_log_path],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    ready = proc.stdout.readline().strip()
+    if ready != 'ready':
+        err = proc.stderr.read().strip()
+        proc.kill()
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+        raise RuntimeError(f'sampler did not start: {ready or err[:200]!r}')
+    return proc
+
+
+def launch_app(cmd, app_env, app_log_path, cpu_log):
+    """Launch an app with an already-running sampler attached to its root pid."""
+    os.makedirs(os.path.dirname(app_log_path), exist_ok=True)
+    log_file = open(app_log_path, 'ab')
+    sampler_proc = start_sampler(cpu_log, app_log_path)
+    try:
+        start = time.time()
+        proc = subprocess.Popen(cmd, env=app_env, stdin=subprocess.DEVNULL, stdout=log_file,
+                                stderr=subprocess.STDOUT, start_new_session=True)
+        sampler_proc.stdin.write(f'{proc.pid}\n')
+        sampler_proc.stdin.flush()
+        return proc, sampler_proc, log_file, start
+    except Exception:
+        if sampler_proc.poll() is None:
+            sampler_proc.kill()
+            try:
+                sampler_proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+        log_file.close()
+        raise
+
+
 def quit_app(win_id, root_pid, pids, timeout=30.0):
     """Send WM_DELETE_WINDOW and wait until every tracked process is gone."""
     tracked = set(pids) | {root_pid}
@@ -417,14 +458,7 @@ def run_once(app, data_dir, folder, env, long_run, args, scratch, round_index):
     marker = os.path.join(data_dir, 'first-call')
     if os.path.exists(marker):
         os.remove(marker)
-    start = time.time()
-    log_file = open(app_log_path, 'ab')
-    proc = subprocess.Popen(cmd, env=app_env, stdin=subprocess.DEVNULL, stdout=log_file,
-                            stderr=subprocess.STDOUT, start_new_session=True)
-    sampler_proc = subprocess.Popen(
-        [sys.executable, os.path.join(HERE, 'sampler.py'), 'watch', str(proc.pid), cpu_log, app_log_path],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-    )
+    proc, sampler_proc, log_file, start = launch_app(cmd, app_env, app_log_path, cpu_log)
     metrics = {'app': app.name, 'round': round_index, 'long': int(long_run)}
     win_id = None
     try:
