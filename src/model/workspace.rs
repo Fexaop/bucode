@@ -827,7 +827,29 @@ pub fn search_text_in_files_with_options(
     excludes: &[String],
     options: &SearchOptions,
 ) -> Result<Vec<SearchHit>, String> {
-    if is_blank_query(query) || limit == 0 {
+    search_text_in_files_with_options_cancellable(
+        root,
+        files,
+        query,
+        limit,
+        excludes,
+        options,
+        &|| false,
+    )
+}
+
+/// Same as [`search_text_in_files_with_options`] but polls `cancelled`
+/// between files so a superseded workspace search stops doing I/O promptly.
+pub(crate) fn search_text_in_files_with_options_cancellable(
+    root: &Path,
+    files: &[PathBuf],
+    query: &str,
+    limit: usize,
+    excludes: &[String],
+    options: &SearchOptions,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<SearchHit>, String> {
+    if is_blank_query(query) || limit == 0 || cancelled() {
         return Ok(Vec::new());
     }
     let regex = if options.regex {
@@ -883,7 +905,7 @@ pub fn search_text_in_files_with_options(
     let need_name = need_names || need_paths;
     let mut hits = Vec::new();
     for path in files {
-        if hits.len() >= limit {
+        if hits.len() >= limit || cancelled() {
             break;
         }
         let name = if need_name {
@@ -1338,6 +1360,36 @@ mod tests {
         assert!(!glob_match("*.rs", "MAIN.RS"));
         assert!(glob_match("[abc", "[abc"));
         assert!(!glob_match("{unclosed", "unclosed"));
+    }
+
+    #[test]
+    fn search_cancellation_skips_remaining_files() {
+        let dir = temp_workspace("search-cancel");
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        std::fs::write(&a, "hit a\n").unwrap();
+        std::fs::write(&b, "hit b\n").unwrap();
+        let files = vec![a.clone(), b.clone()];
+        let calls = std::cell::Cell::new(0usize);
+        let cancelled = || {
+            let n = calls.get();
+            calls.set(n + 1);
+            // Allow the initial check and the first file, cancel before the second.
+            n >= 2
+        };
+        let hits = search_text_in_files_with_options_cancellable(
+            &dir,
+            &files,
+            "hit",
+            100,
+            &[],
+            &SearchOptions::default(),
+            &cancelled,
+        )
+        .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, a);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
