@@ -722,7 +722,7 @@ impl Keymap {
     /// returned as warnings and skipped.
     pub fn load_user(&mut self, path: &Path) -> Vec<String> {
         let mut warnings = Vec::new();
-        let text = match std::fs::read_to_string(path) {
+        let text = match super::read_text_file_limited(path, super::MAX_WORKSPACE_TEXT_BYTES) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return warnings,
             Err(e) => {
@@ -757,8 +757,11 @@ impl Keymap {
                 continue;
             };
             if let Some(removed) = raw.command.strip_prefix('-') {
-                self.bindings
-                    .retain(|b| !(b.keys == keys && b.command == removed && b.when.as_deref() == raw.when.as_deref()));
+                self.bindings.retain(|b| {
+                    !(b.keys == keys
+                        && b.command == removed
+                        && (raw.when.is_none() || b.when.as_deref() == raw.when.as_deref()))
+                });
                 continue;
             }
             // A user binding replaces defaults and earlier user bindings on
@@ -807,7 +810,7 @@ impl Keymap {
                 self.bindings.retain(|b| {
                     !(b.keys == keys
                         && b.command == removed
-                        && b.when.as_deref() == raw.when.as_deref())
+                        && (raw.when.is_none() || b.when.as_deref() == raw.when.as_deref()))
                 });
                 continue;
             }
@@ -1117,6 +1120,31 @@ mod tests {
         .unwrap();
         assert!(km.load_user(&path).is_empty());
         assert_eq!(km.lookup(&[chord], &ctx), Lookup::Exact("user.cmd".into()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn removal_without_when_removes_default_binding_regardless_of_context() {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "bucode-keys-remove-{}-{}",
+            std::process::id(),
+            n
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("keybindings.json");
+        std::fs::write(
+            &path,
+            r#"[{ "key": "ctrl+shift+z", "command": "-edit.redo" }]"#,
+        )
+        .unwrap();
+        let mut km = Keymap::with_defaults();
+        assert!(km.load_user(&path).is_empty());
+        let chord = Chord::parse("ctrl+shift+z").unwrap();
+        assert_ne!(
+            km.lookup(&[chord], &ctx_editor()),
+            Lookup::Exact("edit.redo".into())
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
