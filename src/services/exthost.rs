@@ -3921,26 +3921,22 @@ mod tests {
 
     #[test]
     fn parse_event_malformed_payload_returns_error() {
-        // Ready event missing required fields.
-        let err = parse_event(json!({ "type": "ready" })).unwrap_err();
-        assert!(!err.is_empty(), "error must not be empty");
+        // Type mismatch on a string field must be rejected, not silently
+        // defaulted: #[serde(default)] only applies when the field is absent.
+        let err = parse_event(json!({ "type": "log", "message": 123 })).unwrap_err();
+        assert!(err.contains("bad log event"), "unexpected error: {err}");
 
-        // Log event with non-string message should still deserialize.
-        let result = parse_event(json!({ "type": "log", "message": 123 }))
-            .unwrap()
-            .unwrap();
-        // message defaults to "" because of #[serde(default)]; 123 is not a string
-        // so serde will fail to deserialize. Let's check it returns an error.
-        // Actually #[serde(default)] on message: String means it defaults to "" on failure.
-        // Let's verify: serde_json from_value for a struct where field is String but value is integer
-        // DOES fail because String cannot deserialize from integer even with default.
-        // Wait — #[serde(default)] only applies when the field is missing, not when the type mismatches.
-        match result {
-            ExtHostEvent::Log { message } => {
-                assert!(message.is_empty() || message == "123");
-            }
-            other => panic!("expected Log, got {other:?}"),
-        }
+        // Invalid enum/target value must also be rejected.
+        let err = parse_event(json!({
+            "type": "settingUpdate",
+            "requestId": 1,
+            "target": "workspace",
+        }))
+        .unwrap_err();
+        assert!(
+            err.contains("bad settingUpdate event"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
@@ -4086,16 +4082,87 @@ mod tests {
         }
     }
 
+    fn test_temp_base(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "bucode-exthost-test-{tag}-{}-{}",
+            std::process::id(),
+            TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+
+    #[cfg(unix)]
     #[test]
-    fn validate_private_dir_rejects_symlinks() {
-        // Symlink detection: the function uses symlink_metadata which does
-        // not follow symlinks, and checks file_type().is_symlink().
-        // This is tested logically rather than on the filesystem.
-        // We verify the rejection path by constructing a Metadata-like
-        // check: is_symlink returns true when the path itself is a symlink.
-        //
-        // Functional test via the write_if_changed path:
-        assert!(scripts_hash().len() == 16);
+    fn validate_private_dir_rejects_symlinks_non_dirs_and_other_owners() {
+        use std::os::unix::fs::symlink;
+
+        let base = test_temp_base("validate");
+        let real = base.join("real");
+        let link = base.join("link");
+        let file = base.join("file");
+        std::fs::create_dir_all(&real).unwrap();
+        symlink(&real, &link).unwrap();
+        std::fs::write(&file, b"x").unwrap();
+
+        let uid = current_uid();
+        let meta = std::fs::symlink_metadata(&link).unwrap();
+        let err = validate_private_dir(&link, &meta, uid).unwrap_err();
+        assert!(err.contains("symlink"), "unexpected error: {err}");
+
+        let meta = std::fs::symlink_metadata(&file).unwrap();
+        let err = validate_private_dir(&file, &meta, uid).unwrap_err();
+        assert!(err.contains("not a directory"), "unexpected error: {err}");
+
+        let meta = std::fs::symlink_metadata(&real).unwrap();
+        let err = validate_private_dir(&real, &meta, uid.wrapping_add(1)).unwrap_err();
+        assert!(err.contains("owned by uid"), "unexpected error: {err}");
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn ensure_private_dir_and_write_if_changed_roundtrip() {
+        let base = test_temp_base("write");
+        ensure_private_dir(&base).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::symlink_metadata(&base)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+
+        let file = base.join("host.js");
+        write_if_changed(&file, "a").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "a");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::symlink_metadata(&file)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        // Identical content is a no-op; changed content replaces the file.
+        write_if_changed(&file, "a").unwrap();
+        write_if_changed(&file, "b").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "b");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link = base.join("link.js");
+            symlink(&file, &link).unwrap();
+            let err = write_if_changed(&link, "c").unwrap_err();
+            assert!(err.contains("symlink"), "unexpected error: {err}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "b");
+        }
+
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
