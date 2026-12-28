@@ -1338,6 +1338,7 @@ impl Workbench {
         let replacement = self.find.replace.clone();
         if let Some(open) = self.active_doc_mut() {
             open.doc.apply_edit(m.start, m.end, &replacement);
+            open.refresh_max_line_cols();
         }
         let after = self.find_matches();
         if after.is_empty() {
@@ -1366,6 +1367,7 @@ impl Workbench {
             for m in matches.iter().rev() {
                 open.doc.apply_edit(m.start, m.end, &replacement);
             }
+            open.refresh_max_line_cols();
         }
         let after = self.find_matches();
         if after.is_empty() {

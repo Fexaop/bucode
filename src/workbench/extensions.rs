@@ -5025,6 +5025,7 @@ impl Workbench {
             None => (cursor, cursor),
         };
         self.docs[idx].doc.apply_edit(start, end, &text);
+        self.docs[idx].refresh_max_line_cols();
         self.inline_generation = self.inline_generation.wrapping_add(1);
         self.inline_completion = None;
         let pending_ids: Vec<i64> = self.ext_inline_pending.keys().copied().collect();
@@ -5525,6 +5526,7 @@ impl Workbench {
             for (start, end, replacement) in plan.edits {
                 self.docs[idx].doc.apply_edit(start, end, &replacement);
             }
+            self.docs[idx].refresh_max_line_cols();
         }
         if apply_result.is_ok() {
             for write in planned_disk {
@@ -5572,6 +5574,7 @@ impl Workbench {
         for (start, end, text) in converted {
             self.docs[idx].doc.apply_edit(start, end, &text);
         }
+        self.docs[idx].refresh_max_line_cols();
         true
     }
 
@@ -5586,9 +5589,11 @@ impl Workbench {
             return false;
         };
         let file_path = self.docs[idx].doc.path.clone();
-        self.docs[idx]
+        let result = self.docs[idx]
             .doc
-            .insert_snippet(snippet, file_path.as_deref())
+            .insert_snippet(snippet, file_path.as_deref());
+        self.docs[idx].refresh_max_line_cols();
+        result
     }
 
     pub(super) fn request_ext_language(

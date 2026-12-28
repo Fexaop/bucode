@@ -2930,8 +2930,7 @@ impl Workbench {
                     for (start, end, replacement) in plan.edits {
                         self.docs[idx].doc.apply_edit(start, end, &replacement);
                     }
-                    self.docs[idx].max_line_cols =
-                        super::compute_max_line_cols(&self.docs[idx].doc);
+                    self.docs[idx].refresh_max_line_cols();
                     stats.files += 1;
                     stats.edits += edit_count;
                     open_changed = true;
@@ -3674,8 +3673,7 @@ impl Workbench {
                     return;
                 }
                 apply_edits_to_doc(&mut self.docs[idx].doc, &edits);
-                self.docs[idx].max_line_cols =
-                    super::compute_max_line_cols(&self.docs[idx].doc);
+                self.docs[idx].refresh_max_line_cols();
                 let clamped = self.docs[idx].doc.clamp_pos(self.docs[idx].doc.cursor());
                 self.docs[idx].doc.set_cursor(clamped, false);
                 self.ensure_cursor_visible();
@@ -3848,6 +3846,7 @@ impl Workbench {
                     return;
                 }
                 apply_edits_to_doc(&mut self.docs[idx].doc, &edits);
+                self.docs[idx].refresh_max_line_cols();
                 self.ensure_cursor_visible();
                 self.status_message = Some(format!("Color applied: {}", first.label));
             }
@@ -3869,6 +3868,7 @@ impl Workbench {
             return;
         };
         apply_edits_to_doc(&mut self.docs[idx].doc, edits);
+        self.docs[idx].refresh_max_line_cols();
         self.ensure_cursor_visible();
         self.status_message = Some(status.to_string());
     }
@@ -3940,6 +3940,7 @@ impl Workbench {
             )
         };
         self.docs[active].doc.apply_edit(start, end, &text);
+        self.docs[active].refresh_max_line_cols();
         self.completion = None;
         self.auto_completion_pending = false;
         self.completion_refresh_pending = false;

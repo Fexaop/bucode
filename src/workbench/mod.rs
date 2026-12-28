@@ -215,6 +215,13 @@ impl OpenDoc {
         self.semantic_tokens_by_line = by_line;
     }
 
+    /// Refresh the cached maximum display width after edits that do not go
+    /// through the incremental typing/cursor path (formatting, completion,
+    /// extension edits, deletes, workspace edits).
+    pub(super) fn refresh_max_line_cols(&mut self) {
+        self.max_line_cols = compute_max_line_cols(&self.doc);
+    }
+
     pub(super) fn set_inlay_hints(&mut self, version: u64, hints: Vec<InlayHintSpan>) {
         let mut by_line: HashMap<usize, Vec<InlayHintSpan>> = HashMap::new();
         for hint in &hints {
@@ -3226,6 +3233,7 @@ impl Workbench {
             open.doc.apply_edit(start, end, "");
             open.doc.set_cursor(start, false);
         }
+        open.refresh_max_line_cols();
         self.ensure_cursor_visible();
     }
 
@@ -5782,6 +5790,22 @@ mod tests {
             scroll_x: 0.0,
             scroll_y: 0.0,
         }
+    }
+
+    #[test]
+    fn refresh_max_line_cols_tracks_non_typing_edits() {
+        let doc = TextDocument::from_text(None, "short\n");
+        let mut open = OpenDoc::blank(doc, 0.0, 0.0, None, None);
+        assert_eq!(open.max_line_cols, 5);
+        open.doc
+            .apply_edit(Position::new(0, 0), Position::new(0, 5), "a much longer line");
+        open.refresh_max_line_cols();
+        assert_eq!(open.max_line_cols, 18);
+        let end = open.doc.line_len(0);
+        open.doc
+            .apply_edit(Position::new(0, 0), Position::new(0, end), "x");
+        open.refresh_max_line_cols();
+        assert_eq!(open.max_line_cols, 1);
     }
 
     #[test]
