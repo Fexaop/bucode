@@ -843,69 +843,159 @@ pub(super) fn emit_extension_fs_event(host: &Option<ExtensionHost>, kind: &str, 
     }
 }
 
-/// Roll back a committed file operation. Best-effort: logs on failure but
-/// never returns an error to the caller (the original failure takes priority).
-pub(super) fn rollback_file_operation(op: &ResolvedFileOp) -> Result<(), String> {
-    match op {
-        ResolvedFileOp::Create { path, .. } => {
-            if path.exists() {
-                std::fs::remove_file(path)
-                    .map_err(|e| format!("rollback create (remove) {}: {e}", path.display()))?;
-            }
+/// Unique sibling path used to stage destructive file operations so a
+/// partially applied workspace edit can restore overwritten or deleted data.
+fn unique_backup_path(path: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static BACKUP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "item".to_string());
+    loop {
+        let n = BACKUP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(
+            ".bucode-backup-{}-{n}-{name}",
+            std::process::id()
+        ));
+        if std::fs::symlink_metadata(&candidate).is_err() {
+            return candidate;
         }
-        ResolvedFileOp::Delete {
-            path,
-            recursive,
-            ignore_if_not_exists: _,
-        } => {
-            // Directories can only be recreated if they existed before; since
-            // we don't track that, best-effort is the best we can do.
-            if !path.exists() {
-                if let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent).ok();
-                }
-                if *recursive {
-                    std::fs::create_dir_all(path).ok();
-                } else {
-                    // Flat delete: just recreate the leaf (file or dir).
-                    // Non-recursive dir deletion won't leave anything to
-                    // restore unless it was empty.
-                    if path.extension().is_some() {
-                        std::fs::write(path, b"").ok();
-                    } else {
-                        std::fs::create_dir(path).ok();
+    }
+}
+
+fn remove_path_if_exists(path: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
+        Ok(_) => std::fs::remove_file(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn stage_existing_path(path: &Path) -> Result<PathBuf, String> {
+    let backup = unique_backup_path(path);
+    std::fs::rename(path, &backup).map_err(|e| {
+        format!(
+            "failed to stage {} for rollback: {e}",
+            path.display()
+        )
+    })?;
+    Ok(backup)
+}
+
+fn restore_staged_path(backup: &Path, path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "rollback create parent {}: {e}",
+                parent.display()
+            )
+        })?;
+    }
+    remove_path_if_exists(path).map_err(|e| {
+        format!("rollback remove {}: {e}", path.display())
+    })?;
+    std::fs::rename(backup, path).map_err(|e| {
+        format!(
+            "rollback restore {} -> {}: {e}",
+            backup.display(),
+            path.display()
+        )
+    })
+}
+
+#[derive(Clone, Debug)]
+enum FileOpUndo {
+    None,
+    CreatedFile { path: PathBuf },
+    RestoreBackup { path: PathBuf, backup: PathBuf },
+    Rename {
+        old_path: PathBuf,
+        new_path: PathBuf,
+        replaced_backup: Option<PathBuf>,
+    },
+}
+
+/// A committed file operation plus the state needed to undo it or clean up
+/// its rollback backup after the whole edit succeeds.
+#[derive(Clone, Debug)]
+pub(super) struct CommittedFileOp {
+    undo: FileOpUndo,
+}
+
+impl CommittedFileOp {
+    pub(super) fn rollback(&self) -> Result<(), String> {
+        match &self.undo {
+            FileOpUndo::None => Ok(()),
+            FileOpUndo::CreatedFile { path } => remove_path_if_exists(path)
+                .map_err(|e| format!("rollback create (remove) {}: {e}", path.display())),
+            FileOpUndo::RestoreBackup { path, backup } => {
+                restore_staged_path(backup, path)
+            }
+            FileOpUndo::Rename {
+                old_path,
+                new_path,
+                replaced_backup,
+            } => {
+                if std::fs::symlink_metadata(new_path).is_ok() {
+                    if let Some(parent) = old_path.parent() {
+                        std::fs::create_dir_all(parent).map_err(|e| {
+                            format!("rollback rename (parent) {}: {e}", parent.display())
+                        })?;
                     }
+                    std::fs::rename(new_path, old_path).map_err(|e| {
+                        format!(
+                            "rollback rename {} -> {}: {e}",
+                            new_path.display(),
+                            old_path.display()
+                        )
+                    })?;
                 }
-            }
-        }
-        ResolvedFileOp::Rename {
-            old_path,
-            new_path,
-            ..
-        } => {
-            if new_path.exists() && !old_path.exists() {
-                if let Some(parent) = old_path.parent() {
-                    std::fs::create_dir_all(parent)
-                        .map_err(|e| format!("rollback rename (parent) {}: {e}", parent.display()))?;
+                if let Some(backup) = replaced_backup {
+                    restore_staged_path(backup, new_path)?;
                 }
-                std::fs::rename(new_path, old_path)
-                    .map_err(|e| format!("rollback rename {} -> {}: {e}", new_path.display(), old_path.display()))?;
+                Ok(())
             }
         }
     }
-    Ok(())
+
+    /// Remove rollback backups once the complete edit succeeded.
+    pub(super) fn finish(&self) -> Result<(), String> {
+        let backup = match &self.undo {
+            FileOpUndo::RestoreBackup { backup, .. } => Some(backup),
+            FileOpUndo::Rename {
+                replaced_backup: Some(backup),
+                ..
+            } => Some(backup),
+            _ => None,
+        };
+        if let Some(backup) = backup {
+            remove_path_if_exists(backup).map_err(|e| {
+                format!(
+                    "failed to remove rollback backup {}: {e}",
+                    backup.display()
+                )
+            })?;
+        }
+        Ok(())
+    }
 }
 
-pub(super) fn commit_file_operation(op: &ResolvedFileOp) -> Result<(), String> {
+pub(super) fn commit_file_operation(op: &ResolvedFileOp) -> Result<CommittedFileOp, String> {
     match op {
         ResolvedFileOp::Create {
             path,
             overwrite,
             ignore_if_exists,
         } => {
-            if path.exists() {
+            let existed = std::fs::symlink_metadata(path).is_ok();
+            if existed {
                 if *ignore_if_exists {
-                    return Ok(());
+                    return Ok(CommittedFileOp {
+                        undo: FileOpUndo::None,
+                    });
                 }
                 if !*overwrite {
                     return Err(format!("file already exists: {}", path.display()));
@@ -921,30 +1011,54 @@ pub(super) fn commit_file_operation(op: &ResolvedFileOp) -> Result<(), String> {
                 std::fs::create_dir_all(parent)
                     .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
             }
-            std::fs::write(path, b"")
-                .map_err(|e| format!("failed to create {}: {e}", path.display()))?;
+            let backup = if existed {
+                Some(stage_existing_path(path)?)
+            } else {
+                None
+            };
+            if let Err(error) = std::fs::write(path, b"") {
+                if let Some(backup) = backup {
+                    if let Err(restore_error) = restore_staged_path(&backup, path) {
+                        return Err(format!(
+                            "failed to create {}: {error}; {restore_error}",
+                            path.display()
+                        ));
+                    }
+                }
+                return Err(format!("failed to create {}: {error}", path.display()));
+            }
+            Ok(CommittedFileOp {
+                undo: match backup {
+                    Some(backup) => FileOpUndo::RestoreBackup {
+                        path: path.clone(),
+                        backup,
+                    },
+                    None => FileOpUndo::CreatedFile {
+                        path: path.clone(),
+                    },
+                },
+            })
         }
         ResolvedFileOp::Delete {
             path,
-            recursive,
+            recursive: _,
             ignore_if_not_exists,
         } => {
-            if !path.exists() {
+            if std::fs::symlink_metadata(path).is_err() {
                 if *ignore_if_not_exists {
-                    return Ok(());
+                    return Ok(CommittedFileOp {
+                        undo: FileOpUndo::None,
+                    });
                 }
                 return Err(format!("file not found: {}", path.display()));
             }
-            let result = if path.is_dir() {
-                if *recursive {
-                    std::fs::remove_dir_all(path)
-                } else {
-                    std::fs::remove_dir(path)
-                }
-            } else {
-                std::fs::remove_file(path)
-            };
-            result.map_err(|e| format!("failed to delete {}: {e}", path.display()))?;
+            let backup = stage_existing_path(path)?;
+            Ok(CommittedFileOp {
+                undo: FileOpUndo::RestoreBackup {
+                    path: path.clone(),
+                    backup,
+                },
+            })
         }
         ResolvedFileOp::Rename {
             old_path,
@@ -952,15 +1066,20 @@ pub(super) fn commit_file_operation(op: &ResolvedFileOp) -> Result<(), String> {
             overwrite,
             ignore_if_exists,
         } => {
-            if !old_path.exists() {
+            if std::fs::symlink_metadata(old_path).is_err() {
                 return Err(format!("file not found: {}", old_path.display()));
             }
             if old_path == new_path {
-                return Ok(());
+                return Ok(CommittedFileOp {
+                    undo: FileOpUndo::None,
+                });
             }
-            if new_path.exists() {
+            let mut replaced_backup = None;
+            if std::fs::symlink_metadata(new_path).is_ok() {
                 if *ignore_if_exists {
-                    return Ok(());
+                    return Ok(CommittedFileOp {
+                        undo: FileOpUndo::None,
+                    });
                 }
                 if !*overwrite {
                     return Err(format!(
@@ -968,32 +1087,37 @@ pub(super) fn commit_file_operation(op: &ResolvedFileOp) -> Result<(), String> {
                         new_path.display()
                     ));
                 }
-                if new_path.is_dir() {
-                    std::fs::remove_dir_all(new_path)
-                } else {
-                    std::fs::remove_file(new_path)
-                }
-                .map_err(|e| {
-                    format!("failed to replace {}: {e}", new_path.display())
-                })?;
+                replaced_backup = Some(stage_existing_path(new_path)?);
             }
             if let Some(parent) = new_path.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+                if let Err(error) = std::fs::create_dir_all(parent) {
+                    if let Some(backup) = &replaced_backup {
+                        let _ = restore_staged_path(backup, new_path);
+                    }
+                    return Err(format!("failed to create {}: {error}", parent.display()));
+                }
             }
-            std::fs::rename(old_path, new_path).map_err(|e| {
-                format!(
-                    "failed to rename {} to {}: {e}",
+            if let Err(error) = std::fs::rename(old_path, new_path) {
+                if let Some(backup) = &replaced_backup {
+                    let _ = restore_staged_path(backup, new_path);
+                }
+                return Err(format!(
+                    "failed to rename {} to {}: {error}",
                     old_path.display(),
                     new_path.display()
-                )
-            })?;
+                ));
+            }
+            Ok(CommittedFileOp {
+                undo: FileOpUndo::Rename {
+                    old_path: old_path.clone(),
+                    new_path: new_path.clone(),
+                    replaced_backup,
+                },
+            })
         }
     }
-    Ok(())
 }
 
-#[derive(Clone, Debug)]
 pub(super) enum ResolvedFileOp {
     Create {
         path: PathBuf,
@@ -1113,9 +1237,9 @@ fn prune_removed_tree_nodes(
 ) {
     let mut stack: Vec<String> = Vec::new();
     for node in old_nodes {
-        if new_keys.contains(&node.key) {
-            continue;
-        }
+        // Drop the old handle mapping even when the key is retained: a
+        // refreshed item usually gets a fresh handle, and keeping the old one
+        // would leak one entry per refresh.
         if !new_handles.contains(&node.handle)
             && state
                 .handle_keys
@@ -1123,6 +1247,9 @@ fn prune_removed_tree_nodes(
                 .is_some_and(|key| key == &node.key)
         {
             state.handle_keys.remove(&node.handle);
+        }
+        if new_keys.contains(&node.key) {
+            continue;
         }
         stack.push(node.key.clone());
     }
@@ -5039,14 +5166,14 @@ impl Workbench {
 
         // All validation succeeded: commit filesystem operations.
         // Track committed ops so we can roll back on partial failure.
-        let mut committed: Vec<&ResolvedFileOp> = Vec::new();
+        let mut committed: Vec<CommittedFileOp> = Vec::new();
         for op in &resolved_ops {
             match commit_file_operation(op) {
-                Ok(()) => committed.push(op),
+                Ok(done) => committed.push(done),
                 Err(e) => {
                     // Roll back committed operations in reverse order.
                     for prev in committed.iter().rev() {
-                        if let Err(rollback_err) = rollback_file_operation(prev) {
+                        if let Err(rollback_err) = prev.rollback() {
                             self.push_output(format!(
                                 "workspace edit rollback failure: {rollback_err}"
                             ));
@@ -5054,6 +5181,11 @@ impl Workbench {
                     }
                     return Err(e);
                 }
+            }
+        }
+        for done in &committed {
+            if let Err(e) = done.finish() {
+                self.push_output(format!("workspace edit cleanup failure: {e}"));
             }
         }
         for effect in &effects {
@@ -6927,6 +7059,150 @@ mod tests {
             vfs.rename_path(&old, &existing, true, false).unwrap(),
             (true, true)
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tree_pruning_drops_old_handles_for_retained_and_removed_keys() {
+        let mut state = super::super::ExtTreeViewState::default();
+        let node = |handle: &str, key: &str| super::super::ExtTreeItemNode {
+            handle: handle.to_string(),
+            key: key.to_string(),
+            label: key.to_string(),
+            description: None,
+            tooltip: None,
+            icon: None,
+            icon_path_ok: false,
+            collapsible_state: 0,
+            command: None,
+            context_value: None,
+        };
+        let old = vec![node("old-keep", "keep"), node("old-gone", "gone")];
+        for item in &old {
+            state
+                .handle_keys
+                .insert(item.handle.clone(), item.key.clone());
+        }
+        state
+            .children
+            .insert("gone".to_string(), vec![node("old-child", "child")]);
+        state
+            .handle_keys
+            .insert("old-child".to_string(), "child".to_string());
+        state.expanded.insert("child".to_string());
+        state
+            .children
+            .insert("keep".to_string(), vec![node("kept-child", "kept")]);
+        state
+            .handle_keys
+            .insert("kept-child".to_string(), "kept".to_string());
+
+        let new_keys: HashSet<String> = ["keep".to_string()].into_iter().collect();
+        let new_handles: HashSet<String> = ["new-keep".to_string()].into_iter().collect();
+        let mut visited = HashSet::new();
+        prune_removed_tree_nodes(&mut state, &old, &new_keys, &new_handles, &mut visited);
+        assert!(!state.handle_keys.contains_key("old-keep"));
+        assert!(!state.handle_keys.contains_key("old-gone"));
+        assert!(!state.handle_keys.contains_key("old-child"));
+        assert!(!state.expanded.contains("child"));
+        assert!(!state.children.contains_key("gone"));
+        // A retained node keeps its cached subtree until its own refresh.
+        assert!(state.children.contains_key("keep"));
+        assert!(state.handle_keys.contains_key("kept-child"));
+    }
+
+    #[test]
+    fn file_operation_rollback_restores_overwritten_deleted_and_renamed_content() {
+        let root = std::env::temp_dir().join(format!(
+            "bucode-ext-op-rollback-{}-{}",
+            std::process::id(),
+            EXT_TEST_COUNTER.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        // Create with overwrite backs up and restores the original file.
+        let create = root.join("create.txt");
+        std::fs::write(&create, "original").unwrap();
+        let op = ResolvedFileOp::Create {
+            path: create.clone(),
+            overwrite: true,
+            ignore_if_exists: false,
+        };
+        let done = commit_file_operation(&op).unwrap();
+        assert_eq!(std::fs::read_to_string(&create).unwrap(), "");
+        done.rollback().unwrap();
+        assert_eq!(std::fs::read_to_string(&create).unwrap(), "original");
+
+        // Delete backs up and restores file and directory contents.
+        let deleted = root.join("deleted.txt");
+        let dir = root.join("deleted-dir");
+        std::fs::write(&deleted, "keep me").unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("nested.txt"), "nested").unwrap();
+        let op = ResolvedFileOp::Delete {
+            path: deleted.clone(),
+            recursive: false,
+            ignore_if_not_exists: false,
+        };
+        let done = commit_file_operation(&op).unwrap();
+        assert!(!deleted.exists());
+        done.rollback().unwrap();
+        assert_eq!(std::fs::read_to_string(&deleted).unwrap(), "keep me");
+        let op = ResolvedFileOp::Delete {
+            path: dir.clone(),
+            recursive: true,
+            ignore_if_not_exists: false,
+        };
+        let done = commit_file_operation(&op).unwrap();
+        assert!(!dir.exists());
+        done.rollback().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("nested.txt")).unwrap(),
+            "nested"
+        );
+
+        // Rename over an existing destination restores both sides.
+        let old = root.join("old.txt");
+        let new = root.join("new.txt");
+        std::fs::write(&old, "moved").unwrap();
+        std::fs::write(&new, "destination").unwrap();
+        let op = ResolvedFileOp::Rename {
+            old_path: old.clone(),
+            new_path: new.clone(),
+            overwrite: true,
+            ignore_if_exists: false,
+        };
+        let done = commit_file_operation(&op).unwrap();
+        assert!(!old.exists());
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), "moved");
+        done.rollback().unwrap();
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "moved");
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), "destination");
+
+        // Finishing a committed delete removes the staging backup.
+        let finish_target = root.join("finish.txt");
+        std::fs::write(&finish_target, "gone").unwrap();
+        let op = ResolvedFileOp::Delete {
+            path: finish_target.clone(),
+            recursive: false,
+            ignore_if_not_exists: false,
+        };
+        let done = commit_file_operation(&op).unwrap();
+        done.finish().unwrap();
+        assert!(!finish_target.exists());
+        let backups: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".bucode-backup-")
+            })
+            .collect();
+        assert!(backups.is_empty(), "leftover backups: {backups:?}");
 
         let _ = std::fs::remove_dir_all(&root);
     }

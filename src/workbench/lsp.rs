@@ -31,9 +31,9 @@ use crate::services::lsp::{
 };
 
 use super::extensions::{
-    CreateOutcome, FileOpEffect, ResolvedFileOp, VirtualFs, canonical_path_key,
-    commit_file_operation, emit_extension_fs_event, rebase_path_through_effects,
-    resolve_workspace_edit_path, rollback_file_operation,
+    CommittedFileOp, CreateOutcome, FileOpEffect, ResolvedFileOp, VirtualFs,
+    canonical_path_key, commit_file_operation, emit_extension_fs_event,
+    rebase_path_through_effects, resolve_workspace_edit_path,
 };
 use super::{
     CodeLensSpan, CompletionState, ExtLanguagePending, HoverState, InlayHintSpan, LINE_H,
@@ -5020,14 +5020,14 @@ fn run_lsp_workspace_edit_worker(
 
     // All validation succeeded: commit filesystem operations with rollback on
     // partial failure.
-    let mut committed: Vec<&ResolvedFileOp> = Vec::new();
+    let mut committed: Vec<CommittedFileOp> = Vec::new();
     for op in &resolved_ops {
         match commit_file_operation(op) {
-            Ok(()) => committed.push(op),
+            Ok(done) => committed.push(done),
             Err(error) => {
                 let mut message = error;
                 for previous in committed.iter().rev() {
-                    if let Err(rollback_error) = rollback_file_operation(previous) {
+                    if let Err(rollback_error) = previous.rollback() {
                         message.push_str(&format!(
                             "; workspace edit rollback failure: {rollback_error}"
                         ));
@@ -5039,6 +5039,11 @@ fn run_lsp_workspace_edit_worker(
     }
 
     let mut stats = WorkspaceEditStats::default();
+    for done in &committed {
+        if let Err(error) = done.finish() {
+            stats.errors.push(error);
+        }
+    }
     let mut disk_changes = Vec::new();
     for write in planned_disk {
         let write_result = (|| -> Result<(), String> {
