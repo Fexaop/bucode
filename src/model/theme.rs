@@ -740,13 +740,14 @@ pub fn builtin_theme_kind(name: &str) -> Option<Theme> {
 
 fn parse_color_hex(value: &str) -> Option<(u8, u8, u8)> {
     let hex = value.trim().trim_start_matches('#');
-    if hex.len() == 3 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+    let bytes = hex.as_bytes();
+    if bytes.len() == 3 && bytes.iter().all(|b| b.is_ascii_hexdigit()) {
         let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
         let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
         let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
         return Some((r, g, b));
     }
-    if hex.len() >= 6 && hex[..6].chars().all(|c| c.is_ascii_hexdigit()) {
+    if bytes.len() >= 6 && bytes[..6].iter().all(|b| b.is_ascii_hexdigit()) {
         let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
         let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
         let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
@@ -931,17 +932,35 @@ fn load_theme_value(path: &Path, depth: u8) -> Result<Value, String> {
         return Err("theme include nesting too deep".into());
     }
     let text = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    let value = super::settings::parse_jsonc(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-    let Some(include) = value.get("include").and_then(Value::as_str) else {
+    let mut value = super::settings::parse_jsonc(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    // Resolve relative string tokenColors paths against the file that declared
+    // them, before merging an included base theme into its child.
+    absolutize_token_colors_path(&mut value, dir);
+    let include = value
+        .get("include")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let Some(include) = include else {
         return Ok(value);
     };
-    let base_path = path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(include);
+    let base_path = dir.join(include);
     let mut base = load_theme_value(&base_path, depth + 1)?;
     merge_theme_values(&mut base, &value);
     Ok(base)
+}
+
+fn absolutize_token_colors_path(value: &mut Value, dir: &Path) {
+    let Some(obj) = value.as_object_mut() else {
+        return;
+    };
+    let Some(Value::String(rel)) = obj.get_mut("tokenColors") else {
+        return;
+    };
+    let path = Path::new(rel.as_str());
+    if !path.is_absolute() {
+        *rel = dir.join(path).to_string_lossy().into_owned();
+    }
 }
 
 fn merge_theme_values(base: &mut Value, overlay: &Value) {
@@ -1439,6 +1458,50 @@ mod tests {
         assert_eq!(glyphs.file_definition("main.rs", Some("rust")).unwrap().font_character.as_deref(), Some("R"));
         assert_eq!(glyphs.file_definition("Cargo.toml", Some("toml")).unwrap().font_character.as_deref(), Some("T"));
         assert_eq!(glyphs.file_definition("app.tsx", None).unwrap().font_color.as_deref(), Some("#3178c6"));
+    }
+
+    #[test]
+    fn parse_color_hex_handles_non_ascii_without_panicking() {
+        assert_eq!(parse_color_hex("#abc"), Some((0xaa, 0xbb, 0xcc)));
+        assert_eq!(parse_color_hex("#112233"), Some((0x11, 0x22, 0x33)));
+        assert!(parse_color_hex("#ééé").is_none());
+        assert!(parse_color_hex("é12345").is_none());
+        let value = serde_json::json!({
+            "name": "Bad Color",
+            "colors": { "editor.background": "#ééé" }
+        });
+        assert!(parse_color_theme_json(&value, Path::new("/tmp"), "bad", "Bad", None).is_ok());
+    }
+
+    #[test]
+    fn included_base_theme_resolves_its_own_relative_token_colors() {
+        let dir = std::env::temp_dir().join(format!(
+            "bucode-theme-include-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("base")).unwrap();
+        std::fs::create_dir_all(dir.join("child")).unwrap();
+        std::fs::write(
+            dir.join("base/tokens.json"),
+            r##"[{ "scope": "comment", "settings": { "foreground": "#112233" } }]"##,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("base/theme.json"),
+            r#"{ "name": "Base", "type": "dark", "tokenColors": "tokens.json" }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("child/theme.json"),
+            r##"{ "name": "Child", "include": "../base/theme.json", "colors": { "editor.background": "#010203" } }"##,
+        )
+        .unwrap();
+        let theme = load_color_theme_file(&dir.join("child/theme.json"), "child", "Child")
+            .unwrap();
+        assert_eq!(theme.vars.get("tk-comment").map(String::as_str), Some("#112233"));
+        assert_eq!(theme.vars.get("bg").map(String::as_str), Some("#010203"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
