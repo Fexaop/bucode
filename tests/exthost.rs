@@ -6308,7 +6308,10 @@ exports.activate = function (context) {
     const deleted = vscode.Uri.file(path.join(root, 'gone.txt'));
     edit.createFile(created, { overwrite: true });
     edit.insert(created, new vscode.Position(0, 0), 'created!');
-    edit.renameFile(oldFile, vscode.Uri.file(path.join(root, 'moved.txt')), { overwrite: true });
+    edit.renameFile(oldFile, vscode.Uri.file(path.join(root, 'moved.txt')), {
+      overwrite: true,
+      ignoreIfExists: true
+    });
     edit.deleteFile(deleted, { ignoreIfNotExists: true });
     const applied = await vscode.workspace.applyEdit(edit);
     report('edit', applied);
@@ -6477,6 +6480,7 @@ exports.activate = function (context) {
                     old_path: workspace.join("old.txt"),
                     new_path: workspace.join("moved.txt"),
                     overwrite: true,
+                    ignore_if_exists: true,
                 }
             );
             assert_eq!(

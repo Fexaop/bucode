@@ -260,8 +260,9 @@ function fileWatcherMatches(watcher, pathValue) {
     if (regex.test(rel)) return true;
   }
   // Absolute patterns (starting with `/`) and patterns without a configured
-  // base still get a chance to match the full path.
-  if (!base || watcher.pattern.startsWith('/') || full.startsWith('/')) {
+  // base still get a chance to match the full path. Relative patterns must
+  // not match paths outside the workspace/base directory.
+  if (!base || watcher.pattern.startsWith('/')) {
     if (regex.test(full)) return true;
   }
   return false;

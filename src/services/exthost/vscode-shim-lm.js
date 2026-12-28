@@ -794,11 +794,41 @@ function lmSendRequest(entry, modelInfo, messages, options, token) {
       new LanguageModelError('language model provider does not support chat requests', 'Unknown')
     );
   }
-  const requestToken = token || new CancellationTokenSource().token;
+  const internalSource = new CancellationTokenSource();
+  const requestToken = internalSource.token;
+  let cancelledSub;
+  if (token) {
+    if (token.isCancellationRequested) {
+      internalSource.cancel();
+    } else if (typeof token.onCancellationRequested === 'function') {
+      try {
+        cancelledSub = token.onCancellationRequested(() => internalSource.cancel());
+      } catch (_err) {
+        cancelledSub = undefined;
+      }
+    }
+  }
+  const MAX_QUEUED_PARTS = 4096;
   const queue = [];
   let wake = null;
   let ended = false;
   let failure = null;
+  let stopped = false;
+  let cleanedUp = false;
+  const cleanup = () => {
+    if (cleanedUp) return;
+    cleanedUp = true;
+    try {
+      if (cancelledSub && typeof cancelledSub.dispose === 'function') cancelledSub.dispose();
+    } catch (_err) {
+      // ignore
+    }
+    try {
+      internalSource.dispose();
+    } catch (_err) {
+      // ignore
+    }
+  };
   const notify = () => {
     if (wake) {
       const fn = wake;
@@ -808,6 +838,7 @@ function lmSendRequest(entry, modelInfo, messages, options, token) {
   };
   const progress = {
     report(part) {
+      if (stopped || ended || requestToken.isCancellationRequested) return;
       let normalized = part;
       if (typeof part === 'string') {
         normalized = new LanguageModelTextPart(part);
@@ -822,6 +853,21 @@ function lmSendRequest(entry, modelInfo, messages, options, token) {
         Object.keys(part).length === 1
       ) {
         normalized = new LanguageModelTextPart(part.value);
+      }
+      if (queue.length >= MAX_QUEUED_PARTS) {
+        failure = new LanguageModelError(
+          'language model response exceeded the buffered part limit',
+          'Unknown'
+        );
+        ended = true;
+        try {
+          internalSource.cancel();
+        } catch (_err) {
+          // ignore
+        }
+        cleanup();
+        notify();
+        return;
       }
       queue.push(normalized);
       notify();
@@ -842,18 +888,27 @@ function lmSendRequest(entry, modelInfo, messages, options, token) {
     const result = responseFn.call(provider, modelInfo, messages, providerOptions, progress, requestToken);
     Promise.resolve(result).then(
       () => {
-        ended = true;
-        notify();
+        if (!stopped) {
+          ended = true;
+          notify();
+        }
+        cleanup();
       },
       (err) => {
-        failure = lmWrapError(err);
-        ended = true;
-        notify();
+        if (!stopped) {
+          failure = lmWrapError(err);
+          ended = true;
+          notify();
+        }
+        cleanup();
       }
     );
   } catch (err) {
-    failure = lmWrapError(err);
-    ended = true;
+    if (!stopped) {
+      failure = lmWrapError(err);
+      ended = true;
+    }
+    cleanup();
   }
 
   const stream = {
@@ -861,6 +916,7 @@ function lmSendRequest(entry, modelInfo, messages, options, token) {
       return {
         async next() {
           while (true) {
+            if (stopped) return { value: undefined, done: true };
             if (queue.length > 0) {
               return { value: queue.shift(), done: false };
             }
@@ -876,7 +932,32 @@ function lmSendRequest(entry, modelInfo, messages, options, token) {
           }
         },
         async return() {
+          if (!stopped) {
+            stopped = true;
+            queue.length = 0;
+            try {
+              internalSource.cancel();
+            } catch (_err) {
+              // ignore
+            }
+            cleanup();
+            notify();
+          }
           return { value: undefined, done: true };
+        },
+        async throw(err) {
+          if (!stopped) {
+            stopped = true;
+            queue.length = 0;
+            try {
+              internalSource.cancel();
+            } catch (_err) {
+              // ignore
+            }
+            cleanup();
+            notify();
+          }
+          throw err;
         },
       };
     },

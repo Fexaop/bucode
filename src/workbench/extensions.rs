@@ -4878,6 +4878,7 @@ impl Workbench {
                     old_path,
                     new_path,
                     overwrite,
+                    ignore_if_exists,
                 } => {
                     let old_path = resolve_workspace_edit_path(old_path, &root)?;
                     let new_path = resolve_workspace_edit_path(new_path, &root)?;
@@ -4885,7 +4886,7 @@ impl Workbench {
                         old_path,
                         new_path,
                         overwrite: *overwrite,
-                        ignore_if_exists: false,
+                        ignore_if_exists: *ignore_if_exists,
                     });
                 }
             }
@@ -6900,6 +6901,34 @@ mod tests {
         });
 
         let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn virtual_fs_rename_respects_ignore_if_exists_and_overwrite() {
+        let root = std::env::temp_dir().join(format!(
+            "bucode-ext-vfs-rename-{}-{}",
+            std::process::id(),
+            EXT_TEST_COUNTER.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("old.txt"), b"old").unwrap();
+        std::fs::write(root.join("existing.txt"), b"existing").unwrap();
+
+        let mut vfs = VirtualFs::new(root.clone());
+        let old = root.join("old.txt");
+        let existing = root.join("existing.txt");
+        assert_eq!(
+            vfs.rename_path(&old, &existing, false, true).unwrap(),
+            (false, false)
+        );
+        assert!(vfs.rename_path(&old, &existing, false, false).is_err());
+        assert_eq!(
+            vfs.rename_path(&old, &existing, true, false).unwrap(),
+            (true, true)
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

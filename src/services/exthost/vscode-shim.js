@@ -1075,13 +1075,27 @@ class ShellExecution {
     this.command = undefined;
     this.args = undefined;
     this.options = {};
-    if (typeof commandLineOrCommand === 'string') {
+    if (typeof commandLineOrCommand === 'string' || commandLineOrCommand instanceof ShellQuotedString) {
       if (Array.isArray(argsOrOptions) || typeof argsOrOptions === 'string') {
         this.command = commandLineOrCommand;
+        const normalizeArg = (arg) => {
+          if (arg instanceof ShellQuotedString) return arg;
+          if (arg && typeof arg === 'object' && arg.value !== undefined) {
+            return new ShellQuotedString(String(arg.value), arg.quoting);
+          }
+          return String(arg);
+        };
         this.args = Array.isArray(argsOrOptions)
-          ? argsOrOptions.map((arg) => (arg && typeof arg === 'object' && arg.value !== undefined ? String(arg.value) : String(arg)))
+          ? argsOrOptions.map(normalizeArg)
           : [String(argsOrOptions)];
         this.options = options && typeof options === 'object' ? options : {};
+      } else if (commandLineOrCommand instanceof ShellQuotedString) {
+        this.command = commandLineOrCommand;
+        this.args = [];
+        this.options =
+          argsOrOptions && typeof argsOrOptions === 'object' && !Array.isArray(argsOrOptions)
+            ? argsOrOptions
+            : {};
       } else {
         this.commandLine = commandLineOrCommand;
         this.options =
@@ -1319,6 +1333,7 @@ class WorkspaceEdit {
       oldPath: pathOfUriOrPath(oldUri),
       newPath: pathOfUriOrPath(newUri),
       overwrite: !!opts.overwrite,
+      ignoreIfExists: !!opts.ignoreIfExists,
     });
   }
   entries() {
@@ -4515,6 +4530,10 @@ function taskPayload(task) {
           arg && typeof arg === 'object' && arg.value !== undefined ? String(arg.value) : String(arg)
         )
       : [];
+    const unwrapCommand = (value) =>
+      value && typeof value === 'object' && value.value !== undefined
+        ? String(value.value)
+        : String(value);
     const cwd = options.cwd ? pathOfUriOrPath(options.cwd) || String(options.cwd) : undefined;
     return {
       name,
@@ -4522,11 +4541,11 @@ function taskPayload(task) {
       kind: 'shell',
       commandLine:
         execution.commandLine !== undefined && execution.commandLine !== null
-          ? String(execution.commandLine)
+          ? unwrapCommand(execution.commandLine)
           : undefined,
       command:
         execution.command !== undefined && execution.command !== null
-          ? String(execution.command)
+          ? unwrapCommand(execution.command)
           : undefined,
       args,
       cwd,
@@ -4727,12 +4746,6 @@ const window = {
   get visibleTextEditors() {
     const editor = activeEditor();
     return editor ? [editor] : [];
-  },
-  get terminals() {
-    return terminals.slice();
-  },
-  get activeTerminal() {
-    return activeTerminal;
   },
   get state() {
     return { ...currentWindowState };
@@ -5065,6 +5078,16 @@ function registerTextDocumentContentProvider(scheme, provider) {
   if (!provider || typeof provider !== 'object') {
     throw new Error('Text document content provider must be an object');
   }
+  const previous = textDocumentContentProviders.get(key);
+  if (previous && previous.changeSub && typeof previous.changeSub.dispose === 'function') {
+    const oldSub = previous.changeSub;
+    previous.changeSub = undefined;
+    try {
+      oldSub.dispose();
+    } catch (_err) {
+      // ignore disposal failures from a superseded provider
+    }
+  }
   const entry = { provider, changeSub: undefined };
   textDocumentContentProviders.set(key, entry);
   if (typeof provider.onDidChange === 'function') {
@@ -5097,8 +5120,10 @@ function registerTextDocumentContentProvider(scheme, provider) {
       textDocumentContentProviders.delete(key);
     }
     if (entry.changeSub && typeof entry.changeSub.dispose === 'function') {
+      const sub = entry.changeSub;
+      entry.changeSub = undefined;
       try {
-        entry.changeSub.dispose();
+        sub.dispose();
       } catch (_err) {
         // ignore
       }
@@ -5184,10 +5209,52 @@ function taskTypeOf(task) {
     : undefined;
 }
 
+const SHELL_UNSAFE_CHARS = /[\s"'`$\\|&;<>()*?[\]{}!#~]/;
+const SHELL_SAFE_WORD = /^[A-Za-z0-9_@%+=:,./-]+$/;
+
+function shellStrongQuote(text, quote) {
+  const q = quote || "'";
+  if (q === "'") {
+    // POSIX single-quote escaping: close quote, escape a literal quote, reopen.
+    return `'${text.replace(/'/g, "'\\''")}'`;
+  }
+  const escaped = text.split('\\').join('\\\\').split(q).join('\\' + q);
+  return `${q}${escaped}${q}`;
+}
+
+function shellWeakQuote(text, quote) {
+  const q = quote || '"';
+  if (q === '"') {
+    const escaped = text.replace(/[\\"$`]/g, '\\$&');
+    return `"${escaped}"`;
+  }
+  const escaped = text.split('\\').join('\\\\').split(q).join('\\' + q);
+  return `${q}${escaped}${q}`;
+}
+
+function shellEscapeArg(text, escapeOption) {
+  if (escapeOption && typeof escapeOption === 'object') {
+    const chars = String(escapeOption.charsToEscape || '');
+    const esc =
+      typeof escapeOption.escapeChar === 'string'
+        ? escapeOption.escapeChar
+        : typeof escapeOption.escapeCharacter === 'string'
+          ? escapeOption.escapeCharacter
+          : '\\';
+    return Array.from(text)
+      .map((ch) => (chars.includes(ch) ? esc + ch : ch))
+      .join('');
+  }
+  const esc = typeof escapeOption === 'string' && escapeOption ? escapeOption : '\\';
+  return Array.from(text)
+    .map((ch) => (SHELL_UNSAFE_CHARS.test(ch) ? esc + ch : ch))
+    .join('');
+}
+
 function taskShellQuote(value, shellQuoting) {
   const text =
-    value && typeof value === 'object' && typeof value.value === 'string'
-      ? value.value
+    value && typeof value === 'object' && value.value !== undefined && value.value !== null
+      ? String(value.value)
       : String(value === undefined || value === null ? '' : value);
   const mode =
     value && typeof value === 'object' && typeof value.quoting === 'number'
@@ -5195,33 +5262,19 @@ function taskShellQuote(value, shellQuoting) {
       : undefined;
   const opts = shellQuoting && typeof shellQuoting === 'object' ? shellQuoting : {};
   if (mode === ShellQuoting.Strong) {
-    const q = typeof opts.strong === 'string' && opts.strong ? opts.strong : "'";
-    return `${q}${text.split(q).join('\\' + q)}${q}`;
+    const strong = typeof opts.strong === 'string' ? opts.strong : undefined;
+    return shellStrongQuote(text, strong);
   }
   if (mode === ShellQuoting.Weak) {
-    const q = typeof opts.weak === 'string' && opts.weak ? opts.weak : '"';
-    return `${q}${text.split(q).join('\\' + q)}${q}`;
+    const weak = typeof opts.weak === 'string' ? opts.weak : undefined;
+    return shellWeakQuote(text, weak);
   }
   if (mode === ShellQuoting.Escape) {
-    if (typeof opts.escape === 'string') {
-      return Array.from(text)
-        .map((ch) => (/\s/.test(ch) ? opts.escape + ch : ch))
-        .join('');
-    }
-    if (opts.escape && typeof opts.escape === 'object') {
-      const chars = String(opts.escape.charsToEscape || '');
-      const esc = String(opts.escape.escapeChar || '');
-      return Array.from(text)
-        .map((ch) => (chars.includes(ch) ? esc + ch : ch))
-        .join('');
-    }
-    return text.replace(/ /g, '\\ ');
+    return shellEscapeArg(text, opts.escape);
   }
-  if (/\s/.test(text)) {
-    const q = typeof opts.strong === 'string' && opts.strong ? opts.strong : "'";
-    return `${q}${text.split(q).join('\\' + q)}${q}`;
-  }
-  return text;
+  if (SHELL_SAFE_WORD.test(text)) return text;
+  const strong = typeof opts.strong === 'string' ? opts.strong : undefined;
+  return shellStrongQuote(text, strong);
 }
 
 function shellExecutionCommandLine(execution) {
@@ -5232,7 +5285,9 @@ function shellExecutionCommandLine(execution) {
   const args = Array.isArray(execution.args)
     ? execution.args.map((arg) => taskShellQuote(arg, opts.shellQuoting))
     : [];
-  return [command, ...args].filter((part) => part.length > 0).join(' ');
+  if (!command && args.length === 0) return '';
+  const parts = command ? [command, ...args] : args;
+  return parts.join(' ');
 }
 
 function taskOptionsCwd(options) {
@@ -5712,6 +5767,7 @@ const workspace = {
           oldPath: op.oldPath,
           newPath: op.newPath,
           overwrite: !!op.overwrite,
+          ignoreIfExists: !!op.ignoreIfExists,
         });
       }
     }
@@ -6137,6 +6193,7 @@ function emitDiagnostics(uri, diagnostics) {
 function diagnosticCollection(name) {
   const map = new Map();
   const paths = new Map();
+  let disposed = false;
   const keyOf = (uri) => (uri && typeof uri.toString === 'function' ? uri.toString() : String(uri));
   const remember = (uri) => {
     const key = keyOf(uri);
@@ -6144,9 +6201,26 @@ function diagnosticCollection(name) {
     if (path) paths.set(key, path);
     return key;
   };
+  const notifyChanged = (uris) => {
+    if (uris.length === 0) return;
+    try {
+      onDidChangeDiagnosticsEmitter.fire({ uris });
+    } catch (_err) {
+      // Listener failures must not break diagnostic cleanup.
+    }
+  };
+  const clearOne = (key) => {
+    map.delete(key);
+    const path = paths.get(key);
+    paths.delete(key);
+    if (!path) return undefined;
+    bridge.send({ type: 'diagnostics', path, diagnostics: [] });
+    return asUriOrParse(path);
+  };
   return {
     name,
     set(uriOrEntries, diagnostics) {
+      if (disposed) return;
       if (Array.isArray(uriOrEntries)) {
         for (const pair of uriOrEntries) {
           if (pair && pair[0] !== undefined) {
@@ -6170,17 +6244,19 @@ function diagnosticCollection(name) {
       return map.has(keyOf(uri));
     },
     delete(uri) {
-      const key = keyOf(uri);
-      map.delete(key);
-      const path = paths.get(key);
-      if (path) bridge.send({ type: 'diagnostics', path, diagnostics: [] });
+      if (disposed) return;
+      const changed = clearOne(keyOf(uri));
+      if (changed) notifyChanged([changed]);
     },
     clear() {
-      for (const [key] of Array.from(map)) {
-        const path = paths.get(key);
-        if (path) bridge.send({ type: 'diagnostics', path, diagnostics: [] });
+      if (disposed) return;
+      const changed = [];
+      for (const key of Array.from(map.keys())) {
+        const uri = clearOne(key);
+        if (uri) changed.push(uri);
       }
-      map.clear();
+      paths.clear();
+      notifyChanged(changed);
     },
     forEach(callback, thisArg) {
       for (const [key, value] of map) {
@@ -6188,7 +6264,10 @@ function diagnosticCollection(name) {
       }
     },
     dispose() {
+      if (disposed) return;
       this.clear();
+      disposed = true;
+      paths.clear();
     },
   };
 }

@@ -533,6 +533,8 @@ pub enum ExtFileOperation {
         new_path: PathBuf,
         #[serde(default)]
         overwrite: bool,
+        #[serde(default, rename = "ignoreIfExists")]
+        ignore_if_exists: bool,
     },
 }
 
@@ -4822,5 +4824,37 @@ mod tests {
     fn scripts_hash_is_stable() {
         assert_eq!(scripts_hash(), scripts_hash());
         assert_eq!(scripts_hash().len(), 16);
+    }
+
+    #[test]
+    fn parses_workspace_edit_rename_ignore_if_exists() {
+        let event = parse_event(json!({
+            "type": "applyWorkspaceEdit",
+            "requestId": 4,
+            "edits": [],
+            "fileOperations": [{
+                "kind": "rename",
+                "oldPath": "/tmp/old.txt",
+                "newPath": "/tmp/new.txt",
+                "overwrite": false,
+                "ignoreIfExists": true
+            }]
+        }))
+        .unwrap()
+        .unwrap();
+        match event {
+            ExtHostEvent::ApplyWorkspaceEdit { file_operations, .. } => {
+                assert_eq!(
+                    file_operations,
+                    vec![ExtFileOperation::Rename {
+                        old_path: PathBuf::from("/tmp/old.txt"),
+                        new_path: PathBuf::from("/tmp/new.txt"),
+                        overwrite: false,
+                        ignore_if_exists: true,
+                    }]
+                );
+            }
+            other => panic!("expected ApplyWorkspaceEdit, got {other:?}"),
+        }
     }
 }
