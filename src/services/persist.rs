@@ -16,6 +16,9 @@ pub struct DebouncedWriter {
 struct Inner {
     state: Mutex<WriterState>,
     cv: Condvar,
+    /// Serializes disk writes between the worker and `flush_pending` so a
+    /// stale worker snapshot can never overwrite a newer synchronous flush.
+    write_lock: Mutex<()>,
 }
 
 struct WriterState {
@@ -59,6 +62,7 @@ impl DebouncedWriter {
                 worker: None,
             }),
             cv: Condvar::new(),
+            write_lock: Mutex::new(()),
         });
         DebouncedWriter { inner }
     }
@@ -90,14 +94,23 @@ impl DebouncedWriter {
     }
 
     /// Write any queued snapshot synchronously and wait for it to complete.
+    /// Waits for an in-flight worker write first, and its snapshot takes
+    /// precedence over any older worker snapshot still in its debounce window.
     pub fn flush_pending(&self) {
-        let mut state = self
+        let _write = self
             .inner
-            .state
+            .write_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some((path, contents)) = state.pending.take() {
-            drop(state);
+        let pending = {
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.pending.take()
+        };
+        if let Some((path, contents)) = pending {
             if let Err(e) = write_atomic(&path, &contents) {
                 eprintln!("bucode: failed to write {}: {e}", path.display());
             }
@@ -160,12 +173,11 @@ fn writer_loop(weak: std::sync::Weak<Inner>) {
                 Err(poisoned) => poisoned.into_inner(),
             };
         }
-        let Some((mut path, mut contents)) = guard.pending.take() else {
-            if guard.shutdown {
-                return;
-            }
-            continue;
-        };
+        if guard.pending.is_none() && guard.shutdown {
+            return;
+        }
+        // Keep the pending snapshot in shared state during the debounce so a
+        // concurrent `flush_pending` can claim it and supersede this wait.
         let deadline = std::time::Instant::now() + DEBOUNCE;
         loop {
             if guard.shutdown {
@@ -180,19 +192,30 @@ fn writer_loop(weak: std::sync::Weak<Inner>) {
                 Err(poisoned) => poisoned.into_inner(),
             };
             guard = g;
-            if let Some(next) = guard.pending.take() {
-                path = next.0;
-                contents = next.1;
-            }
             if timeout.timed_out() || guard.shutdown {
                 break;
             }
         }
-        let shutting_down = guard.shutdown;
         drop(guard);
-        if let Err(e) = write_atomic(&path, &contents) {
-            eprintln!("bucode: failed to write {}: {e}", path.display());
+
+        let write_guard = inner
+            .write_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (pending, shutting_down) = {
+            let mut state = inner
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (state.pending.take(), state.shutdown)
+        };
+        if let Some((path, contents)) = pending {
+            if let Err(e) = write_atomic(&path, &contents) {
+                eprintln!("bucode: failed to write {}: {e}", path.display());
+            }
         }
+        drop(write_guard);
+
         guard = match inner.state.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
@@ -333,6 +356,33 @@ mod tests {
         writer.schedule(path.clone(), "queued".into());
         drop(writer);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "queued");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flush_pending_is_not_overwritten_by_stale_worker_snapshot() {
+        let dir = std::env::temp_dir().join(format!(
+            "bucode-persist-flush-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("state.json");
+        let writer = DebouncedWriter::new();
+        writer.schedule(path.clone(), "first".into());
+        // Let the worker enter its debounce window with the first snapshot.
+        thread::sleep(Duration::from_millis(100));
+        writer.schedule(path.clone(), "second".into());
+        writer.flush_pending();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "second");
+        // Wait past the original debounce deadline; the worker must not write
+        // the stale first snapshot over the flushed latest one.
+        thread::sleep(DEBOUNCE + Duration::from_millis(150));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "second");
+        drop(writer);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
