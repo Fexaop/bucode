@@ -31,6 +31,10 @@ pub struct ProblemPatternDef {
     #[serde(default)]
     pub column: Option<usize>,
     #[serde(default)]
+    pub end_line: Option<usize>,
+    #[serde(default)]
+    pub end_column: Option<usize>,
+    #[serde(default)]
     pub severity: Option<usize>,
     #[serde(default)]
     pub code_index: Option<usize>,
@@ -97,7 +101,7 @@ struct CompiledBackground {
     active_on_start: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct PartialProblem {
     file: Option<String>,
     line: Option<usize>,
@@ -147,6 +151,9 @@ pub struct TaskDefinition {
     pub shell_path: Option<String>,
     pub shell_args: Vec<String>,
     pub is_background: bool,
+    /// Hidden tasks are omitted from pickers but can still be depended on or
+    /// referenced by preLaunchTask.
+    pub hidden: bool,
     /// Labels of tasks that must run before this task.
     pub depends_on: Vec<String>,
     /// `parallel` (default in tasks.json) or `sequence`.
@@ -206,13 +213,10 @@ fn task_string_list(value: Option<&Value>) -> Vec<String> {
 
 fn parse_task_definition(value: &Value) -> Option<TaskDefinition> {
     let obj = value.as_object()?;
-    if obj
+    let hidden = obj
         .get("hidden")
         .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        return None;
-    }
+        .unwrap_or(false);
     let label = obj
         .get("label")
         .or_else(|| obj.get("name"))
@@ -294,6 +298,7 @@ fn parse_task_definition(value: &Value) -> Option<TaskDefinition> {
         shell_path,
         shell_args,
         is_background,
+        hidden,
         depends_on,
         depends_order,
     })
@@ -382,6 +387,149 @@ impl TaskPlan {
     }
 }
 
+fn collect_task_labels(plan: &TaskPlan, out: &mut BTreeSet<String>) {
+    match plan {
+        TaskPlan::Task(task) => {
+            out.insert(task.label.clone());
+        }
+        TaskPlan::Sequence(children) | TaskPlan::Parallel(children) => {
+            for child in children {
+                collect_task_labels(child, out);
+            }
+        }
+    }
+}
+
+fn count_task_labels(plan: &TaskPlan, counts: &mut BTreeMap<String, usize>) {
+    match plan {
+        TaskPlan::Task(task) => {
+            *counts.entry(task.label.clone()).or_insert(0) += 1;
+        }
+        TaskPlan::Sequence(children) | TaskPlan::Parallel(children) => {
+            for child in children {
+                count_task_labels(child, counts);
+            }
+        }
+    }
+}
+
+fn task_depends_on(
+    tasks: &[TaskDefinition],
+    from: &str,
+    target: &str,
+    seen: &mut BTreeSet<String>,
+) -> bool {
+    let Some(task) = tasks.iter().find(|task| task.label == from) else {
+        return false;
+    };
+    for dep in &task.depends_on {
+        if dep == target {
+            return true;
+        }
+        if seen.insert(dep.clone()) && task_depends_on(tasks, dep, target, seen) {
+            return true;
+        }
+    }
+    false
+}
+
+fn collect_ordered_labels(
+    plan: &TaskPlan,
+    wanted: &BTreeSet<String>,
+    seen: &mut BTreeSet<String>,
+    out: &mut Vec<String>,
+) {
+    match plan {
+        TaskPlan::Task(task) => {
+            if wanted.contains(&task.label) && !seen.contains(&task.label) {
+                seen.insert(task.label.clone());
+                out.push(task.label.clone());
+            }
+        }
+        TaskPlan::Sequence(children) | TaskPlan::Parallel(children) => {
+            for child in children {
+                collect_ordered_labels(child, wanted, seen, out);
+            }
+        }
+    }
+}
+
+/// Order shared prerequisite roots by first appearance in the branches so
+/// hoisting keeps declaration order and each root's own `dependsOrder` shape.
+fn shared_task_order(
+    tasks: &[TaskDefinition],
+    shared: &BTreeSet<String>,
+    branches: &[TaskPlan],
+) -> Vec<String> {
+    let mut roots: BTreeSet<String> = BTreeSet::new();
+    for label in shared {
+        let has_shared_parent = shared.iter().any(|other| {
+            other != label && task_depends_on(tasks, other, label, &mut BTreeSet::new())
+        });
+        if !has_shared_parent {
+            roots.insert(label.clone());
+        }
+    }
+    let mut order = Vec::new();
+    let mut seen = BTreeSet::new();
+    for branch in branches {
+        collect_ordered_labels(branch, &roots, &mut seen, &mut order);
+    }
+    order
+}
+
+/// Remove every task occurrence whose label is in `shared`. Returns the pruned
+/// plan and whether anything was removed.
+fn remove_shared_tasks(plan: TaskPlan, shared: &BTreeSet<String>) -> (Option<TaskPlan>, bool) {
+    match plan {
+        TaskPlan::Task(task) => {
+            if shared.contains(&task.label) {
+                (None, true)
+            } else {
+                (Some(TaskPlan::Task(task)), false)
+            }
+        }
+        TaskPlan::Sequence(children) => {
+            let mut removed = false;
+            let mut kept = Vec::with_capacity(children.len());
+            for child in children {
+                let (plan, child_removed) = remove_shared_tasks(child, shared);
+                removed |= child_removed;
+                if let Some(plan) = plan {
+                    kept.push(plan);
+                }
+            }
+            if !removed {
+                return (Some(TaskPlan::Sequence(kept)), false);
+            }
+            match kept.len() {
+                0 => (None, true),
+                1 => (kept.pop(), true),
+                _ => (Some(TaskPlan::Sequence(kept)), true),
+            }
+        }
+        TaskPlan::Parallel(children) => {
+            let mut removed = false;
+            let mut kept = Vec::with_capacity(children.len());
+            for child in children {
+                let (plan, child_removed) = remove_shared_tasks(child, shared);
+                removed |= child_removed;
+                if let Some(plan) = plan {
+                    kept.push(plan);
+                }
+            }
+            if !removed {
+                return (Some(TaskPlan::Parallel(kept)), false);
+            }
+            match kept.len() {
+                0 => (None, true),
+                1 => (kept.pop(), true),
+                _ => (Some(TaskPlan::Parallel(kept)), true),
+            }
+        }
+    }
+}
+
 /// Resolve a task and its `dependsOn` chain into a tree that preserves
 /// `dependsOrder: "sequence"` barriers and `"parallel"` fan-out. Compound tasks
 /// without commands are omitted (only their dependency plan remains), repeated
@@ -415,26 +563,90 @@ pub fn resolve_task_plan_tree(
             return Err(format!("task '{label}' not found"));
         };
         visiting.push(label.to_string());
-        let mut children = Vec::new();
-        for dep in &task.depends_on {
-            if !tasks.iter().any(|candidate| candidate.label == *dep) {
-                return Err(format!(
-                    "task '{label}' depends on unknown task '{dep}'"
-                ));
+        let mut dependencies = None;
+        if !task.depends_on.is_empty() {
+            for dep in &task.depends_on {
+                if !tasks.iter().any(|candidate| candidate.label == *dep) {
+                    return Err(format!(
+                        "task '{label}' depends on unknown task '{dep}'"
+                    ));
+                }
             }
-            if let Some(child) = visit(dep, tasks, visiting, done)? {
-                children.push(child);
+            if task.depends_order == "sequence" {
+                let mut children = Vec::new();
+                for dep in &task.depends_on {
+                    if let Some(child) = visit(dep, tasks, visiting, done)? {
+                        children.push(child);
+                    }
+                }
+                if !children.is_empty() {
+                    dependencies = Some(TaskPlan::Sequence(children));
+                }
+            } else {
+                // Resolve each parallel branch against the same completed set so
+                // shared prerequisites are not silently missing from later
+                // branches, then hoist shared tasks to run once up front.
+                let mut branch_plans = Vec::new();
+                for dep in &task.depends_on {
+                    let mut branch_done = done.clone();
+                    if let Some(child) = visit(dep, tasks, visiting, &mut branch_done)? {
+                        branch_plans.push(child);
+                    }
+                }
+                if !branch_plans.is_empty() {
+                    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+                    for plan in &branch_plans {
+                        count_task_labels(plan, &mut counts);
+                    }
+                    let shared: BTreeSet<String> = counts
+                        .into_iter()
+                        .filter_map(|(label, count)| (count > 1).then_some(label))
+                        .collect();
+                    if shared.is_empty() {
+                        dependencies = Some(TaskPlan::Parallel(branch_plans));
+                    } else {
+                        let order = shared_task_order(tasks, &shared, &branch_plans);
+                        let mut hoisted = Vec::new();
+                        let mut hoist_done = done.clone();
+                        for shared_label in order {
+                            if hoist_done.contains(&shared_label) {
+                                continue;
+                            }
+                            if let Some(plan) =
+                                visit(&shared_label, tasks, visiting, &mut hoist_done)?
+                            {
+                                hoisted.push(plan);
+                            }
+                        }
+                        let mut remaining = Vec::new();
+                        for plan in branch_plans {
+                            let (kept, _) = remove_shared_tasks(plan, &shared);
+                            if let Some(plan) = kept {
+                                remaining.push(plan);
+                            }
+                        }
+                        let hoisted_plan = if hoisted.len() == 1 {
+                            hoisted.pop().unwrap()
+                        } else {
+                            TaskPlan::Sequence(hoisted)
+                        };
+                        dependencies = Some(if remaining.is_empty() {
+                            hoisted_plan
+                        } else {
+                            TaskPlan::Sequence(vec![
+                                hoisted_plan,
+                                TaskPlan::Parallel(remaining),
+                            ])
+                        });
+                    }
+                    if let Some(deps) = &dependencies {
+                        collect_task_labels(deps, done);
+                    }
+                }
             }
         }
         visiting.pop();
         done.insert(label.to_string());
-        let dependencies = if children.is_empty() {
-            None
-        } else if task.depends_order == "sequence" {
-            Some(TaskPlan::Sequence(children))
-        } else {
-            Some(TaskPlan::Parallel(children))
-        };
         if task.is_compound() {
             return Ok(dependencies);
         }
@@ -506,6 +718,33 @@ pub fn strip_ansi(text: &str) -> String {
         }
     }
     out
+}
+
+fn clear_pattern_captures(partial: &mut PartialProblem, pattern: &ProblemPatternDef) {
+    if pattern.file.is_some() {
+        partial.file = None;
+    }
+    if pattern.line.is_some() {
+        partial.line = None;
+    }
+    if pattern.column.is_some() {
+        partial.column = None;
+    }
+    if pattern.end_line.is_some() {
+        partial.end_line = None;
+    }
+    if pattern.end_column.is_some() {
+        partial.end_column = None;
+    }
+    if pattern.severity.is_some() {
+        partial.severity = None;
+    }
+    if pattern.message.is_some() {
+        partial.message = None;
+    }
+    if pattern.code_index.is_some() || pattern.code_literal.is_some() {
+        partial.code = None;
+    }
 }
 
 impl CompiledMatcher {
@@ -642,6 +881,16 @@ impl CompiledMatcher {
         {
             self.partial.column = Some(column.saturating_sub(1));
         }
+        if let Some(end_line) =
+            capture(pattern.end_line).and_then(|s| s.trim().parse::<usize>().ok())
+        {
+            self.partial.end_line = Some(end_line.saturating_sub(1));
+        }
+        if let Some(end_column) =
+            capture(pattern.end_column).and_then(|s| s.trim().parse::<usize>().ok())
+        {
+            self.partial.end_column = Some(end_column.saturating_sub(1));
+        }
         if let Some(severity) = capture(pattern.severity).and_then(|s| severity_from_str(&s)) {
             self.partial.severity = Some(severity);
         }
@@ -691,9 +940,21 @@ impl CompiledMatcher {
                 self.apply_captures(&def, &caps);
                 self.stage += 1;
                 if self.stage >= self.patterns.len() {
+                    let looping = self
+                        .patterns
+                        .last()
+                        .is_some_and(|pattern| pattern.def.loop_pattern);
+                    let kept = looping.then(|| self.partial.clone());
                     found = self.finish_problem();
                     self.stage = 0;
                     self.partial = PartialProblem::default();
+                    if let (Some(mut kept), Some(last)) =
+                        (kept, self.patterns.last())
+                    {
+                        clear_pattern_captures(&mut kept, &last.def);
+                        self.stage = self.patterns.len().saturating_sub(1);
+                        self.partial = kept;
+                    }
                 }
                 break;
             }
@@ -719,7 +980,7 @@ impl CompiledMatcher {
 /// Line-buffered problem matcher runtime for one task execution.
 pub struct TaskProblemMatcherSet {
     matchers: Vec<CompiledMatcher>,
-    pending: String,
+    pending: Vec<u8>,
 }
 
 impl TaskProblemMatcherSet {
@@ -734,7 +995,7 @@ impl TaskProblemMatcherSet {
             .collect();
         Self {
             matchers,
-            pending: String::new(),
+            pending: Vec::new(),
         }
     }
 
@@ -746,20 +1007,38 @@ impl TaskProblemMatcherSet {
         if self.matchers.is_empty() {
             return Vec::new();
         }
-        self.pending.push_str(&String::from_utf8_lossy(bytes));
+        // Keep raw bytes until a complete line arrives so UTF-8 characters
+        // split across reads are decoded intact rather than corrupted into
+        // replacement characters.
+        self.pending.extend_from_slice(bytes);
         let mut out = Vec::new();
-        while let Some(newline) = self.pending.find('\n') {
-            let line: String = self.pending.drain(..=newline).collect();
-            let line = line.trim_end_matches(['\r', '\n']);
+        let mut consumed = 0;
+        while let Some(rel) = memchr::memchr(b'\n', &self.pending[consumed..]) {
+            let end = consumed + rel;
+            let line = String::from_utf8_lossy(&self.pending[consumed..end]);
+            let line = line.trim_end_matches('\r');
             for matcher in &mut self.matchers {
                 if let Some(problem) = matcher.feed_line(line) {
                     out.push(problem);
                 }
             }
+            consumed = end + 1;
+        }
+        if consumed > 0 {
+            self.pending.drain(..consumed);
         }
         if self.pending.len() > 1_048_576 {
             let drain = self.pending.len() - 65_536;
             self.pending.drain(..drain);
+            // Do not start the retained tail in the middle of a multi-byte
+            // character; raw bytes make this safe either way, but skipping
+            // continuation bytes avoids a leading replacement character.
+            let skip = self
+                .pending
+                .iter()
+                .position(|&b| b & 0b1100_0000 != 0b1000_0000)
+                .unwrap_or(self.pending.len());
+            self.pending.drain(..skip);
         }
         out
     }
@@ -768,7 +1047,8 @@ impl TaskProblemMatcherSet {
         if self.matchers.is_empty() || self.pending.is_empty() {
             return Vec::new();
         }
-        let line = std::mem::take(&mut self.pending);
+        let line_bytes = std::mem::take(&mut self.pending);
+        let line = String::from_utf8_lossy(&line_bytes);
         let line = line.trim_end_matches('\r');
         let mut out = Vec::new();
         for matcher in &mut self.matchers {
@@ -990,5 +1270,233 @@ mod tests {
         let out = set.feed_bytes(b" there\n");
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].message, "hi there");
+    }
+
+    #[test]
+    fn loop_pattern_repeats_last_line_and_captures_end_positions() {
+        let def = matcher(json!({
+            "name": "loop",
+            "fileLocation": {"kind": "absolute"},
+            "pattern": [
+                {"regexp": "^File (.*)$", "file": 1},
+                {
+                    "regexp": "^Line (\\d+): (\\d+)-(\\d+):(\\d+), (.*)$",
+                    "line": 1,
+                    "column": 2,
+                    "endLine": 3,
+                    "endColumn": 4,
+                    "message": 5,
+                    "loop": true
+                }
+            ]
+        }));
+        let mut set = TaskProblemMatcherSet::new(&[def], None, None);
+        let out = set.feed_bytes(
+            b"File /tmp/a.rs\nLine 1: 2-3:4, one\nLine 5: 6-7:8, two\nFile /tmp/b.rs\nLine 9: 10-11:12, three\n",
+        );
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].path, PathBuf::from("/tmp/a.rs"));
+        assert_eq!(out[0].line, 0);
+        assert_eq!(out[0].column, 1);
+        assert_eq!(out[0].end_line, Some(2));
+        assert_eq!(out[0].end_column, Some(3));
+        assert_eq!(out[0].message, "one");
+        assert_eq!(out[1].path, PathBuf::from("/tmp/a.rs"));
+        assert_eq!(out[1].line, 4);
+        assert_eq!(out[1].column, 5);
+        assert_eq!(out[1].end_line, Some(6));
+        assert_eq!(out[1].end_column, Some(7));
+        assert_eq!(out[1].message, "two");
+        assert_eq!(out[2].path, PathBuf::from("/tmp/b.rs"));
+        assert_eq!(out[2].line, 8);
+        assert_eq!(out[2].message, "three");
+    }
+
+    #[test]
+    fn hidden_tasks_are_retained_for_dependencies() {
+        let dir = std::env::temp_dir().join(format!(
+            "bucode-task-hidden-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".vscode")).unwrap();
+        std::fs::write(
+            dir.join(".vscode/tasks.json"),
+            r#"{"tasks":[
+                {"label":"Hidden","type":"shell","command":"echo hi","hidden":true},
+                {"label":"Visible","type":"shell","command":"echo hi"},
+                {"label":"All","dependsOn":["Hidden"]}
+            ]}"#,
+        )
+        .unwrap();
+        let hidden = load_task_by_label(&dir, "Hidden").unwrap().unwrap();
+        assert!(hidden.hidden);
+        let visible = load_task_by_label(&dir, "Visible").unwrap().unwrap();
+        assert!(!visible.hidden);
+        let plan = resolve_task_plan(&dir, "All").unwrap().unwrap();
+        let labels: Vec<&str> = plan.iter().map(|task| task.label.as_str()).collect();
+        assert_eq!(labels, vec!["Hidden"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_branches_share_hoisted_prerequisites_once() {
+        let dir = std::env::temp_dir().join(format!(
+            "bucode-task-shared-deps-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".vscode")).unwrap();
+        std::fs::write(
+            dir.join(".vscode/tasks.json"),
+            r#"{"tasks":[
+                {"label":"Base","type":"shell","command":"true"},
+                {"label":"Shared","type":"shell","command":"true","dependsOn":["Base"],"dependsOrder":"sequence"},
+                {"label":"A","type":"shell","command":"true","dependsOn":["Shared"],"dependsOrder":"sequence"},
+                {"label":"B","type":"shell","command":"true","dependsOn":["Shared"],"dependsOrder":"sequence"},
+                {"label":"All","dependsOn":["A","B"],"dependsOrder":"parallel"}
+            ]}"#,
+        )
+        .unwrap();
+        let tree = resolve_task_plan_tree(&dir, "All").unwrap().unwrap();
+        assert!(tree.has_parallel(), "A and B should still run in parallel");
+        let plan = resolve_task_plan(&dir, "All").unwrap().unwrap();
+        let labels: Vec<&str> = plan.iter().map(|task| task.label.as_str()).collect();
+        assert_eq!(labels, vec!["Base", "Shared", "A", "B"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_shared_prerequisites_preserve_branch_sequence_order() {
+        let dir = std::env::temp_dir().join(format!(
+            "bucode-task-shared-order-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".vscode")).unwrap();
+        std::fs::write(
+            dir.join(".vscode/tasks.json"),
+            r#"{"tasks":[
+                {"label":"Zed","type":"shell","command":"true"},
+                {"label":"Alpha","type":"shell","command":"true"},
+                {"label":"Left","type":"shell","command":"true","dependsOn":["Zed","Alpha"],"dependsOrder":"sequence"},
+                {"label":"Right","type":"shell","command":"true","dependsOn":["Zed","Alpha"],"dependsOrder":"sequence"},
+                {"label":"All","dependsOn":["Left","Right"],"dependsOrder":"parallel"}
+            ]}"#,
+        )
+        .unwrap();
+        let plan = resolve_task_plan(&dir, "All").unwrap().unwrap();
+        let labels: Vec<&str> = plan.iter().map(|task| task.label.as_str()).collect();
+        assert_eq!(labels, vec!["Zed", "Alpha", "Left", "Right"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_shared_prerequisites_keep_nested_parallel_shape() {
+        fn has_parallel_pair(plan: &TaskPlan, left: &str, right: &str) -> bool {
+            match plan {
+                TaskPlan::Task(_) => false,
+                TaskPlan::Sequence(children) => children
+                    .iter()
+                    .any(|child| has_parallel_pair(child, left, right)),
+                TaskPlan::Parallel(children) => {
+                    let direct_tasks: Vec<&str> = children
+                        .iter()
+                        .filter_map(|child| match child {
+                            TaskPlan::Task(task) => Some(task.label.as_str()),
+                            _ => None,
+                        })
+                        .collect();
+                    (direct_tasks.contains(&left) && direct_tasks.contains(&right))
+                        || children
+                            .iter()
+                            .any(|child| has_parallel_pair(child, left, right))
+                }
+            }
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "bucode-task-shared-parallel-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".vscode")).unwrap();
+        std::fs::write(
+            dir.join(".vscode/tasks.json"),
+            r#"{"tasks":[
+                {"label":"Zed","type":"shell","command":"true"},
+                {"label":"Alpha","type":"shell","command":"true"},
+                {"label":"Shared","type":"shell","command":"true","dependsOn":["Zed","Alpha"],"dependsOrder":"parallel"},
+                {"label":"A","type":"shell","command":"true","dependsOn":["Shared"],"dependsOrder":"sequence"},
+                {"label":"B","type":"shell","command":"true","dependsOn":["Shared"],"dependsOrder":"sequence"},
+                {"label":"All","dependsOn":["A","B"],"dependsOrder":"parallel"}
+            ]}"#,
+        )
+        .unwrap();
+        let tree = resolve_task_plan_tree(&dir, "All").unwrap().unwrap();
+        assert!(
+            has_parallel_pair(&tree, "Zed", "Alpha"),
+            "shared parallel prerequisites should stay parallel: {tree:?}"
+        );
+        let plan = resolve_task_plan(&dir, "All").unwrap().unwrap();
+        let labels: Vec<&str> = plan.iter().map(|task| task.label.as_str()).collect();
+        assert_eq!(labels, vec!["Zed", "Alpha", "Shared", "A", "B"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn out_of_range_capture_indices_are_ignored() {
+        let def = matcher(json!({
+            "name": "bounds",
+            "pattern": [{
+                "regexp": "^(.*)$",
+                "file": 999,
+                "line": 999,
+                "message": 1
+            }]
+        }));
+        let mut set = TaskProblemMatcherSet::new(&[def], None, None);
+        assert!(set.feed_bytes(b"hello\n").is_empty());
+    }
+
+    #[test]
+    fn feeds_split_utf8_and_large_pending_lines_without_corruption_or_panic() {
+        let def = matcher(json!({
+            "name": "utf8",
+            "fileLocation": {"kind": "relative", "base": "/tmp"},
+            "pattern": [{
+                "regexp": "^([a-z.]+): (.*)$",
+                "file": 1,
+                "message": 2
+            }]
+        }));
+        let mut set = TaskProblemMatcherSet::new(&[def.clone()], None, None);
+        let line = "a.rs: café 😀\n".as_bytes();
+        let mut problems = Vec::new();
+        for byte in line {
+            problems.extend(set.feed_bytes(&[*byte]));
+        }
+        assert_eq!(problems.len(), 1);
+        assert_eq!(problems[0].path, PathBuf::from("/tmp/a.rs"));
+        assert_eq!(problems[0].message, "café 😀");
+
+        let mut finished = TaskProblemMatcherSet::new(&[def.clone()], None, None);
+        let bytes = "a.rs: fin é".as_bytes();
+        let (head, tail) = bytes.split_at(bytes.len() - 2);
+        assert!(finished.feed_bytes(head).is_empty());
+        assert!(finished.feed_bytes(tail).is_empty());
+        let done = finished.finish();
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].message, "fin é");
+
+        // Overflow truncation used to panic if the drain point fell inside a
+        // multi-byte character. An odd total length forces a non-boundary drain.
+        let mut overflow = TaskProblemMatcherSet::new(&[def], None, None);
+        let mut blob = "é".repeat(550_000).into_bytes();
+        blob.push(b'x');
+        let _ = overflow.feed_bytes(&blob);
+        let _ = overflow.feed_bytes(b"\n");
+        let out = overflow.feed_bytes(b"a.rs: after overflow\n");
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].message, "after overflow");
     }
 }
