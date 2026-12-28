@@ -16,8 +16,9 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
+use globset::{GlobBuilder, GlobMatcher};
 use regex::Regex;
 use syntect::parsing::{
     ParseState, Scope, ScopeStack, ScopeStackOp, SyntaxDefinition, SyntaxReference, SyntaxSet,
@@ -41,7 +42,18 @@ const RESYNC_LINES: usize = 48;
 /// reuse them instead of re-running the grammar on every visible line.
 const TOKEN_CACHE_LINES: usize = 512;
 
-static SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(two_face::syntax::extra_newlines);
+static SYNTAX_SET: LazyLock<Arc<SyntaxSet>> =
+    LazyLock::new(|| Arc::new(two_face::syntax::extra_newlines()));
+
+/// Eagerly initialize the shared built-in TextMate syntax set.
+///
+/// `SYNTAX_SET` decodes two-face's ~1 MB embedded grammar dump on first use.
+/// Call this once from a background thread during startup to keep that
+/// one-time cost off the UI thread; plain-text documents never force the load
+/// themselves, and calls after the set is initialized are cheap no-ops.
+pub fn prewarm() {
+    let _ = &*SYNTAX_SET;
+}
 
 /// Metadata for a `contributes.languages` entry.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -125,9 +137,9 @@ pub struct LanguageConfiguration {
 }
 
 struct CustomLanguageInfo {
-    id: &'static str,
-    name: &'static str,
-    badge: &'static str,
+    id: String,
+    name: String,
+    badge: String,
 }
 
 #[derive(Default)]
@@ -136,13 +148,13 @@ struct LanguageRegistry {
     by_id: HashMap<String, u32>,
     by_ext: HashMap<String, u32>,
     by_filename: HashMap<String, u32>,
-    patterns: Vec<(Regex, u32)>,
+    patterns: Vec<(GlobMatcher, u32)>,
     grammar_scope_by_lang: HashMap<String, String>,
     pending_grammars: HashMap<String, PathBuf>,
     loaded_grammar_defs: Vec<SyntaxDefinition>,
     loaded_grammar_scopes: HashSet<String>,
     attempted_grammar_scopes: HashSet<String>,
-    custom_syntax_set: Option<&'static SyntaxSet>,
+    custom_syntax_set: Option<Arc<SyntaxSet>>,
     manifest_configurations: HashMap<String, serde_json::Value>,
     runtime_configurations: HashMap<String, serde_json::Value>,
     compiled_configurations: HashMap<String, LanguageConfiguration>,
@@ -151,61 +163,26 @@ struct LanguageRegistry {
 static LANGUAGE_REGISTRY: LazyLock<RwLock<LanguageRegistry>> =
     LazyLock::new(|| RwLock::new(LanguageRegistry::default()));
 
-fn leak_str(value: String) -> &'static str {
-    Box::leak(value.into_boxed_str())
-}
-
-fn strip_jsonc(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    while i < bytes.len() {
-        let ch = bytes[i] as char;
-        if in_string {
-            out.push(ch);
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_string = false;
-            }
-            i += 1;
-            continue;
-        }
-        if ch == '"' {
-            in_string = true;
-            out.push(ch);
-            i += 1;
-            continue;
-        }
-        if ch == '/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-            i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if ch == '/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(bytes.len());
-            continue;
-        }
-        out.push(ch);
-        i += 1;
+/// Deduplicated interning for the few public APIs that still return
+/// `&'static str`. Re-registering or recompiling identical language metadata
+/// reuses the existing allocation instead of leaking a new copy every time.
+fn intern_str(value: &str) -> &'static str {
+    static INTERNED: LazyLock<Mutex<HashSet<&'static str>>> =
+        LazyLock::new(|| Mutex::new(HashSet::new()));
+    let mut set = INTERNED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(existing) = set.get(value) {
+        return existing;
     }
-    out
+    let leaked: &'static str = Box::leak(value.to_string().into_boxed_str());
+    set.insert(leaked);
+    leaked
 }
 
 fn read_language_configuration_value(path: &Path) -> Option<serde_json::Value> {
     let raw = fs::read_to_string(path).ok()?;
-    let cleaned = strip_jsonc(&raw);
-    let value: serde_json::Value = serde_json::from_str(&cleaned).ok()?;
+    let value = super::settings::parse_jsonc_ast(&raw).ok()??;
     value.is_object().then_some(value)
 }
 
@@ -295,10 +272,10 @@ fn compile_language_configuration(value: &serde_json::Value) -> LanguageConfigur
     if let Some(comments) = obj.get("comments").and_then(serde_json::Value::as_object) {
         if let Some(line_comment) = comments.get("lineComment") {
             if let Some(text) = line_comment.as_str() {
-                out.line_comment = normalize_line_comment(text).map(leak_str);
+                out.line_comment = normalize_line_comment(text).map(|s| intern_str(&s));
             } else if let Some(rule) = line_comment.as_object() {
                 if let Some(text) = rule.get("comment").and_then(serde_json::Value::as_str) {
-                    out.line_comment = normalize_line_comment(text).map(leak_str);
+                    out.line_comment = normalize_line_comment(text).map(|s| intern_str(&s));
                 }
                 out.line_comment_no_indent = rule
                     .get("noIndent")
@@ -441,88 +418,20 @@ fn make_badge(id: &str, name: &str) -> String {
     }
 }
 
-fn glob_body_to_regex(pattern: &str) -> String {
-    let chars: Vec<char> = pattern.chars().collect();
-    let mut out = String::new();
-    let mut i = 0usize;
-    while i < chars.len() {
-        let ch = chars[i];
-        match ch {
-            '*' => {
-                if i + 1 < chars.len() && chars[i + 1] == '*' {
-                    i += 1;
-                    if i + 1 < chars.len() && chars[i + 1] == '/' {
-                        i += 1;
-                        out.push_str("(?:.*/)?");
-                    } else {
-                        out.push_str(".*");
-                    }
-                } else {
-                    out.push_str("[^/]*");
-                }
-            }
-            '?' => out.push_str("[^/]"),
-            '{' => {
-                let mut depth = 0usize;
-                let mut close = None;
-                for (j, &c) in chars.iter().enumerate().skip(i) {
-                    if c == '{' {
-                        depth += 1;
-                    } else if c == '}' {
-                        depth -= 1;
-                        if depth == 0 {
-                            close = Some(j);
-                            break;
-                        }
-                    }
-                }
-                if let Some(end) = close {
-                    let inner: String = chars[i + 1..end].iter().collect();
-                    let options: Vec<String> = inner
-                        .split(',')
-                        .map(|part| format!("(?:{})", glob_body_to_regex(part)))
-                        .collect();
-                    out.push_str(&options.join("|"));
-                    i = end;
-                } else {
-                    out.push_str("\\{");
-                }
-            }
-            '[' => {
-                out.push('[');
-                i += 1;
-                if i < chars.len() && (chars[i] == '!' || chars[i] == '^') {
-                    out.push('^');
-                    i += 1;
-                }
-                while i < chars.len() && chars[i] != ']' {
-                    if chars[i] == '[' || chars[i] == '\\' {
-                        out.push('\\');
-                    }
-                    out.push(chars[i]);
-                    i += 1;
-                }
-                if i < chars.len() && chars[i] == ']' {
-                    out.push(']');
-                }
-            }
-            c if ".+()|^$\\\\".contains(c) => {
-                out.push('\\');
-                out.push(c);
-            }
-            c => out.push(c),
-        }
-        i += 1;
-    }
-    out
-}
-
-fn compile_filename_pattern(pattern: &str) -> Option<Regex> {
-    let body = glob_body_to_regex(pattern.trim());
-    if body.is_empty() {
+fn compile_filename_pattern(pattern: &str) -> Option<GlobMatcher> {
+    let pattern = pattern.trim();
+    if pattern.is_empty() {
         return None;
     }
-    Regex::new(&format!("(?i)^{}$", body)).ok()
+    let glob = GlobBuilder::new(pattern)
+        .case_insensitive(true)
+        .literal_separator(true)
+        .backslash_escape(false)
+        .empty_alternates(true)
+        .allow_unclosed_class(false)
+        .build()
+        .ok()?;
+    Some(glob.compile_matcher())
 }
 
 fn load_grammar_json(path: &Path) -> Result<serde_json::Value, String> {
@@ -536,7 +445,8 @@ fn load_grammar_json(path: &Path) -> Result<serde_json::Value, String> {
         let value = plist::Value::from_file(path).map_err(|e| format!("{e}"))?;
         serde_json::to_value(&value).map_err(|e| format!("{e}"))
     } else {
-        serde_json::from_str(&strip_jsonc(&text)).map_err(|e| format!("{e}"))
+        super::settings::parse_jsonc_ast(&text)?
+            .ok_or_else(|| "expected a JSON value".to_string())
     }
 }
 
@@ -599,9 +509,9 @@ impl LanguageRegistry {
         } else {
             let idx = self.custom.len() as u32;
             self.custom.push(CustomLanguageInfo {
-                id: "",
-                name: "",
-                badge: "",
+                id: String::new(),
+                name: String::new(),
+                badge: String::new(),
             });
             idx
         };
@@ -628,16 +538,17 @@ impl LanguageRegistry {
             }
         }
         self.compiled_configurations.remove(&key);
-        let previous = self.custom[idx as usize].id;
-        let leaked_id = if previous == id {
-            previous
-        } else {
-            leak_str(id.to_string())
-        };
+        if let Some(builtin) = Language::builtin_from_id(id) {
+            eprintln!(
+                "bucode: contributed language '{}' conflicts with built-in language '{}'; built-in takes precedence",
+                id,
+                builtin.name()
+            );
+        }
         self.custom[idx as usize] = CustomLanguageInfo {
-            id: leaked_id,
-            name: leak_str(name.clone()),
-            badge: leak_str(make_badge(id, &name)),
+            id: id.to_string(),
+            name,
+            badge: make_badge(id, aliases.first().map(String::as_str).unwrap_or(id)),
         };
         self.by_id.insert(key, idx);
         self.by_ext.retain(|_, v| *v != idx);
@@ -646,18 +557,52 @@ impl LanguageRegistry {
         for raw in &spec.extensions {
             let ext = raw.trim().trim_start_matches('.').to_lowercase();
             if !ext.is_empty() {
+                if let Some(builtin) = Language::builtin_from_extension(&ext) {
+                    eprintln!(
+                        "bucode: contributed language '{}' extension '.{}' conflicts with built-in language '{}'; built-in takes precedence",
+                        id,
+                        ext,
+                        builtin.name()
+                    );
+                }
+                if let Some(&owner) = self.by_ext.get(&ext) {
+                    if owner != idx {
+                        eprintln!(
+                            "bucode: contributed language '{}' extension '.{}' conflicts with language '{}'",
+                            id,
+                            ext,
+                            self.custom
+                                .get(owner as usize)
+                                .map(|info| info.id.as_str())
+                                .unwrap_or("?")
+                        );
+                    }
+                }
                 self.by_ext.insert(ext, idx);
             }
         }
         for raw in &spec.filenames {
             let filename = raw.trim().to_lowercase();
             if !filename.is_empty() {
+                if let Some(&owner) = self.by_filename.get(&filename) {
+                    if owner != idx {
+                        eprintln!(
+                            "bucode: contributed language '{}' filename '{}' conflicts with language '{}'",
+                            id,
+                            filename,
+                            self.custom
+                                .get(owner as usize)
+                                .map(|info| info.id.as_str())
+                                .unwrap_or("?")
+                        );
+                    }
+                }
                 self.by_filename.insert(filename, idx);
             }
         }
         for raw in &spec.filename_patterns {
-            if let Some(re) = compile_filename_pattern(raw) {
-                self.patterns.push((re, idx));
+            if let Some(matcher) = compile_filename_pattern(raw) {
+                self.patterns.push((matcher, idx));
             }
         }
     }
@@ -673,8 +618,8 @@ impl LanguageRegistry {
             }
         }
         let full = path.to_string_lossy();
-        for (re, idx) in self.patterns.iter().rev() {
-            if re.is_match(&filename) || re.is_match(&full) {
+        for (matcher, idx) in self.patterns.iter().rev() {
+            if matcher.is_match(filename.as_ref()) || matcher.is_match(full.as_ref()) {
                 return Some(*idx);
             }
         }
@@ -753,7 +698,9 @@ pub fn clear_runtime_language_configurations() {
 }
 
 fn rebuild_custom_syntax_set(reg: &mut LanguageRegistry) {
-    let mut builder = two_face::syntax::extra_newlines().into_builder();
+    // `into_builder` consumes an owned SyntaxSet: clone the already-decoded
+    // shared base rather than deserializing two-face's dump a second time.
+    let mut builder = (**SYNTAX_SET).clone().into_builder();
     for def in &reg.loaded_grammar_defs {
         builder.add(def.clone());
     }
@@ -762,7 +709,7 @@ fn rebuild_custom_syntax_set(reg: &mut LanguageRegistry) {
     if !unlinked.is_empty() {
         eprintln!("bucode: unlinked grammar contexts: {unlinked:?}");
     }
-    reg.custom_syntax_set = Some(Box::leak(Box::new(built)));
+    reg.custom_syntax_set = Some(Arc::new(built));
 }
 
 fn ensure_grammar_scope_loaded(reg: &mut LanguageRegistry, target_scope: &str) {
@@ -834,9 +781,10 @@ fn ensure_grammar_scope_loaded(reg: &mut LanguageRegistry, target_scope: &str) {
     }
 }
 
-fn syntax_for_language(
-    lang: Language,
-) -> Option<(&'static SyntaxSet, &'static SyntaxReference)> {
+fn syntax_for_language(lang: Language) -> Option<(Arc<SyntaxSet>, SyntaxReference)> {
+    if lang == Language::Plain {
+        return None;
+    }
     let (custom_id, lang_id, grammar_scope) = {
         let reg = LANGUAGE_REGISTRY
             .read()
@@ -845,19 +793,19 @@ fn syntax_for_language(
             Language::Custom(idx) => reg
                 .custom
                 .get(idx as usize)
-                .map(|info| (info.id, idx as usize)),
+                .map(|info| (info.id.clone(), idx as usize)),
             _ => None,
         };
-        let lang_id = match custom_id {
-            Some((id, _)) => Some(id),
-            None => lang.lsp_id(),
+        let lang_id: Option<String> = match &custom_id {
+            Some((id, _)) => Some(id.clone()),
+            None => lang.lsp_id().map(str::to_string),
         };
-        let grammar_scope = lang_id.and_then(|id| {
+        let grammar_scope = lang_id.as_deref().and_then(|id| {
             reg.grammar_scope_by_lang
                 .get(&id.to_lowercase())
                 .cloned()
         });
-        (custom_id, lang_id.map(|id| id.to_string()), grammar_scope)
+        (custom_id, lang_id, grammar_scope)
     };
     if let Some(scope) = grammar_scope.as_deref() {
         let need_load = {
@@ -880,38 +828,38 @@ fn syntax_for_language(
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(ref id) = lang_id {
         if let Some(scope_name) = reg.grammar_scope_by_lang.get(&id.to_lowercase()) {
-            if let Some(set) = reg.custom_syntax_set {
+            if let Some(set) = reg.custom_syntax_set.as_ref() {
                 if let Ok(scope) = Scope::new(scope_name) {
                     if let Some(syntax) = set.find_syntax_by_scope(scope) {
-                        return Some((set, syntax));
+                        return Some((Arc::clone(set), syntax.clone()));
                     }
                 }
             }
         }
-        if let Some((_, _)) = custom_id {
-            if let Some(set) = reg.custom_syntax_set {
+        if custom_id.is_some() {
+            if let Some(set) = reg.custom_syntax_set.as_ref() {
                 if let Ok(scope) = Scope::new(id) {
                     if let Some(syntax) = set.find_syntax_by_scope(scope) {
-                        return Some((set, syntax));
+                        return Some((Arc::clone(set), syntax.clone()));
                     }
                 }
                 if let Some(syntax) = set.find_syntax_by_token(id) {
-                    return Some((set, syntax));
+                    return Some((Arc::clone(set), syntax.clone()));
                 }
             }
             if let Ok(scope) = Scope::new(id) {
                 if let Some(syntax) = SYNTAX_SET.find_syntax_by_scope(scope) {
-                    return Some((&SYNTAX_SET, syntax));
+                    return Some((Arc::clone(&SYNTAX_SET), syntax.clone()));
                 }
             }
             if let Some(syntax) = SYNTAX_SET.find_syntax_by_token(id) {
-                return Some((&SYNTAX_SET, syntax));
+                return Some((Arc::clone(&SYNTAX_SET), syntax.clone()));
             }
         }
     }
     if let Some(ext) = lang.grammar_extension() {
         if let Some(syntax) = SYNTAX_SET.find_syntax_by_extension(ext) {
-            return Some((&SYNTAX_SET, syntax));
+            return Some((Arc::clone(&SYNTAX_SET), syntax.clone()));
         }
     }
     None
@@ -960,6 +908,10 @@ impl Language {
             return Some(Language::Shell);
         }
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        Self::builtin_from_extension(ext)
+    }
+
+    fn builtin_from_extension(ext: &str) -> Option<Language> {
         if ext.is_empty() {
             return None;
         }
@@ -1062,7 +1014,7 @@ impl Language {
         Language::Plain
     }
 
-    pub fn from_id(id: &str) -> Language {
+    fn builtin_from_id(id: &str) -> Option<Language> {
         let lower = id.trim().to_lowercase();
         for builtin in [
             Language::Rust,
@@ -1089,8 +1041,16 @@ impl Language {
             Language::Xml,
         ] {
             if builtin.lsp_id().is_some_and(|l| l.eq_ignore_ascii_case(&lower)) {
-                return builtin;
+                return Some(builtin);
             }
+        }
+        None
+    }
+
+    pub fn from_id(id: &str) -> Language {
+        let lower = id.trim().to_lowercase();
+        if let Some(builtin) = Self::builtin_from_id(&lower) {
+            return builtin;
         }
         let reg = LANGUAGE_REGISTRY
             .read()
@@ -1132,7 +1092,7 @@ impl Language {
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 reg.custom
                     .get(idx as usize)
-                    .map(|info| info.name)
+                    .map(|info| intern_str(&info.name))
                     .unwrap_or("Plain Text")
             }
         }
@@ -1170,7 +1130,7 @@ impl Language {
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 reg.custom
                     .get(idx as usize)
-                    .map(|info| info.badge)
+                    .map(|info| intern_str(&info.badge))
                     .unwrap_or("")
             }
         }
@@ -1208,8 +1168,9 @@ impl Language {
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 reg.custom
                     .get(idx as usize)
-                    .map(|info| info.id)
+                    .map(|info| info.id.as_str())
                     .filter(|id| !id.is_empty())
+                    .map(intern_str)
             }
         }
     }
@@ -1222,7 +1183,7 @@ impl Language {
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 reg.custom
                     .get(idx as usize)
-                    .map(|info| info.id)
+                    .map(|info| info.id.as_str())
                     .filter(|id| !id.is_empty())
                     .map(str::to_lowercase)
             }
@@ -1398,8 +1359,10 @@ struct LineState {
 #[derive(Clone)]
 pub struct SyntaxHighlighter {
     lang: Language,
-    syntax: Option<&'static SyntaxReference>,
-    syntax_set: &'static SyntaxSet,
+    syntax: Option<SyntaxReference>,
+    /// Only populated when a grammar was found, so plain/no-grammar
+    /// highlighters never initialize the global syntax set.
+    syntax_set: Option<Arc<SyntaxSet>>,
     /// `states[i]` is the state at the start of line `i`; `states[0..=valid_states]`
     /// are valid. `None` entries are stale and never read.
     states: Vec<Option<LineState>>,
@@ -1419,8 +1382,8 @@ pub struct SyntaxHighlighter {
 impl SyntaxHighlighter {
     pub fn new(lang: Language) -> Self {
         let (syntax_set, syntax) = match syntax_for_language(lang) {
-            Some((set, syntax)) => (set, Some(syntax)),
-            None => (&*SYNTAX_SET, None),
+            Some((set, syntax)) => (Some(set), Some(syntax)),
+            None => (None, None),
         };
         SyntaxHighlighter {
             lang,
@@ -1442,11 +1405,11 @@ impl SyntaxHighlighter {
         self.lang = lang;
         match syntax_for_language(lang) {
             Some((set, syntax)) => {
-                self.syntax_set = set;
+                self.syntax_set = Some(set);
                 self.syntax = Some(syntax);
             }
             None => {
-                self.syntax_set = &SYNTAX_SET;
+                self.syntax_set = None;
                 self.syntax = None;
             }
         }
@@ -1465,7 +1428,7 @@ impl SyntaxHighlighter {
         }
         // The state table is grown lazily as lines are parsed, so opening a
         // large file doesn't allocate one slot per line up front.
-        if let Some(syntax) = self.syntax {
+        if let Some(syntax) = self.syntax.as_ref() {
             self.states.push(Some(LineState {
                 parse: ParseState::new(syntax),
                 scopes: ScopeStack::new(),
@@ -1481,7 +1444,7 @@ impl SyntaxHighlighter {
         if line == 0 {
             // State 0 (empty scope stack, fresh parser) is always valid.
             if self.states.is_empty() {
-                if let Some(syntax) = self.syntax {
+                if let Some(syntax) = self.syntax.as_ref() {
                     self.states.push(Some(LineState {
                         parse: ParseState::new(syntax),
                         scopes: ScopeStack::new(),
@@ -1519,7 +1482,7 @@ impl SyntaxHighlighter {
         self.last_idx = usize::MAX;
         self.token_cache.remove(&line);
         if start == 0 && self.states.is_empty() {
-            if let Some(syntax) = self.syntax {
+            if let Some(syntax) = self.syntax.as_ref() {
                 self.states.push(Some(LineState {
                     parse: ParseState::new(syntax),
                     scopes: ScopeStack::new(),
@@ -1586,7 +1549,7 @@ impl SyntaxHighlighter {
         }
         if idx > self.valid_states.saturating_add(RESYNC_WINDOW) {
             let start = idx.saturating_sub(RESYNC_LINES).min(line_count - 1);
-            let fresh = self.syntax.map(|syntax| LineState {
+            let fresh = self.syntax.as_ref().map(|syntax| LineState {
                 parse: ParseState::new(syntax),
                 scopes: ScopeStack::new(),
             });
@@ -1601,7 +1564,7 @@ impl SyntaxHighlighter {
             self.last_idx = usize::MAX;
         }
         if self.states.is_empty() || (self.valid_states == 0 && self.states[0].is_none()) {
-            if let Some(syntax) = self.syntax {
+            if let Some(syntax) = self.syntax.as_ref() {
                 if self.states.len() <= idx + 1 {
                     self.states.resize_with(idx + 2, || None);
                 }
@@ -1616,13 +1579,20 @@ impl SyntaxHighlighter {
             self.states.resize_with(idx + 2, || None);
         }
         let mut line_buf = std::mem::take(&mut self.line_buf);
-        let syntax_set = self.syntax_set;
+        let Some(syntax_set) = self.syntax_set.as_ref().map(Arc::clone) else {
+            // No grammar (plain text / unresolved custom language): tokenization
+            // is disabled, so there is nothing to parse.
+            self.line_buf = line_buf;
+            self.last_tokens.clear();
+            self.last_idx = usize::MAX;
+            return &self.last_tokens;
+        };
         let mut k = idx.min(self.valid_states);
         while k <= idx && k < line_count {
             let Some(mut state) = self.states[k].clone() else {
                 // Should not happen inside 0..=valid_states; recover from 0.
                 k = 0;
-                self.states[0] = self.syntax.map(|s| LineState {
+                self.states[0] = self.syntax.as_ref().map(|s| LineState {
                     parse: ParseState::new(s),
                     scopes: ScopeStack::new(),
                 });
@@ -1635,7 +1605,7 @@ impl SyntaxHighlighter {
             line_buf.push_str(&line);
             line_buf.push('\n');
             let line_bytes = line_buf.len() - 1;
-            let ops = match state.parse.parse_line(&line_buf, syntax_set) {
+            let ops = match state.parse.parse_line(&line_buf, &syntax_set) {
                 Ok(ops) => ops,
                 Err(_) => Vec::new(),
             };
@@ -2033,6 +2003,25 @@ mod tests {
     }
 
     #[test]
+    fn plain_highlighter_holds_no_syntax_set() {
+        let mut h = SyntaxHighlighter::new(Language::Plain);
+        assert!(h.syntax.is_none());
+        assert!(h.syntax_set.is_none());
+        h.set_language(Language::Plain, 1);
+        assert!(h.syntax_set.is_none());
+        let rope = Rope::from_str("hello");
+        assert!(!h.is_enabled_for(&rope));
+        assert!(h.tokens_for(&rope, 0).is_empty());
+    }
+
+    #[test]
+    fn prewarm_keeps_builtin_highlighting_working() {
+        prewarm();
+        let toks = kinds_of_line(Language::Rust, "fn main() {}");
+        assert!(toks.contains(&TokenKind::Keyword));
+    }
+
+    #[test]
     fn plain_and_large_files_skip_tokens() {
         assert!(kinds_of_line(Language::Plain, "hello").is_empty());
         let big = "a\n".repeat(MAX_SYNTAX_LINES + 1);
@@ -2255,6 +2244,147 @@ mod tests {
         assert_eq!(restored.line_comment, Some(";; "));
         assert_eq!(restored.on_enter_rules.len(), 3);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn jsonc_parsing_preserves_utf8_and_string_literals() {
+        let raw = r#"
+        {
+            // 顶部注释 😀
+            "name": "中文 😀",
+            "slash": "a // not comment and /* still string */",
+            "escaped": "quote \" and backslash \\ and }",
+            /* 块注释
+               多行 😀 */
+            "nested": { "ok": true }, // trailing
+        }
+        "#;
+        let value = crate::model::settings::parse_jsonc(raw).expect("valid JSONC");
+        assert_eq!(value["name"], "中文 😀");
+        assert_eq!(value["slash"], "a // not comment and /* still string */");
+        assert_eq!(value["escaped"], "quote \" and backslash \\ and }");
+        assert_eq!(value["nested"]["ok"], true);
+        let object = value.as_object().expect("object");
+        assert_eq!(object.len(), 4);
+        assert!(!object.contains_key("顶部注释"));
+        assert!(!object.contains_key("块注释"));
+        assert!(!object.contains_key("trailing"));
+    }
+
+    #[test]
+    fn filename_globs_group_alternatives_and_nested_braces() {
+        let grouped = compile_filename_pattern("*.{ts,tsx}").expect("glob");
+        assert!(grouped.is_match("x.ts"));
+        assert!(grouped.is_match("x.tsx"));
+        assert!(!grouped.is_match("x.ts.bak"));
+        assert!(!grouped.is_match("x.tsx.bak"));
+
+        let nested = compile_filename_pattern("{a,{b,c}}.txt").expect("nested glob");
+        assert!(nested.is_match("a.txt"));
+        assert!(nested.is_match("b.txt"));
+        assert!(nested.is_match("c.txt"));
+        assert!(!nested.is_match("d.txt"));
+        assert!(!nested.is_match("b.txt.bak"));
+
+        let comma = compile_filename_pattern("a,b.txt").expect("literal comma");
+        assert!(comma.is_match("a,b.txt"));
+        assert!(!comma.is_match("a.txt"));
+
+        let path_group =
+            compile_filename_pattern("src/{*.{rs,toml},*.md}").expect("path group");
+        assert!(path_group.is_match("src/a.rs"));
+        assert!(path_group.is_match("src/a.toml"));
+        assert!(path_group.is_match("src/README.md"));
+        assert!(!path_group.is_match("src/a.rs.bak"));
+        assert!(!path_group.is_match("other/a.rs"));
+    }
+
+    #[test]
+    fn filename_globs_are_case_insensitive_and_reject_invalid_patterns() {
+        let glob = compile_filename_pattern("*.{ts,tsx}").expect("glob");
+        assert!(glob.is_match("MAIN.TS"));
+        assert!(glob.is_match("Main.Tsx"));
+        assert!(!glob.is_match("dir/Main.Ts"));
+
+        let single = compile_filename_pattern("file?.txt").expect("single glob");
+        assert!(single.is_match("FILE1.TXT"));
+        assert!(!single.is_match("file12.txt"));
+        assert!(!single.is_match("file/.txt"));
+
+        let deep = compile_filename_pattern("**/*.acmepat").expect("recursive glob");
+        assert!(deep.is_match("root.acmepat"));
+        assert!(deep.is_match("nested/dir/root.ACMEPAT"));
+        assert!(!deep.is_match("nested/dir/root.other"));
+
+        assert!(compile_filename_pattern("   ").is_none());
+        assert!(compile_filename_pattern("[abc").is_none());
+        assert!(compile_filename_pattern("{a,b").is_none());
+    }
+
+    #[test]
+    fn repeated_language_registration_reuses_interned_metadata() {
+        let id = "bucode-syntax-intern-test";
+        let spec = LanguageSpec {
+            id: id.into(),
+            aliases: vec!["Intern Test".into()],
+            extensions: vec![".intern".into()],
+            ..Default::default()
+        };
+        register_extension_languages(std::slice::from_ref(&spec), &[]);
+        let first = Language::from_id(id);
+        assert_eq!(first.name(), "Intern Test");
+        assert_eq!(first.badge(), "IT");
+        assert_eq!(first.lsp_id(), Some(id));
+        let name_ptr = first.name().as_ptr();
+        let badge_ptr = first.badge().as_ptr();
+        let id_ptr = first.lsp_id().expect("id").as_ptr();
+
+        register_extension_languages(std::slice::from_ref(&spec), &[]);
+        let second = Language::from_id(id);
+        assert_eq!(second.name(), "Intern Test");
+        assert_eq!(second.badge(), "IT");
+        assert_eq!(second.lsp_id(), Some(id));
+        assert_eq!(second.name().as_ptr(), name_ptr);
+        assert_eq!(second.badge().as_ptr(), badge_ptr);
+        assert_eq!(second.lsp_id().expect("id").as_ptr(), id_ptr);
+    }
+
+    #[test]
+    fn builtin_languages_and_latest_contributed_owner_take_precedence() {
+        let builtin_spec = LanguageSpec {
+            id: "rust".into(),
+            aliases: vec!["Contributed Rust".into()],
+            extensions: vec!["rs".into()],
+            ..Default::default()
+        };
+        register_extension_languages(&[builtin_spec], &[]);
+        assert_eq!(Language::from_id("rust"), Language::Rust);
+        assert_eq!(Language::from_path(Path::new("main.rs")), Language::Rust);
+
+        let a = LanguageSpec {
+            id: "bucode-syntax-conflict-a".into(),
+            aliases: vec!["Conflict A".into()],
+            extensions: vec!["bconf".into()],
+            filenames: vec!["BucodeConflictFile".into()],
+            filename_patterns: vec!["**/*.bpat".into()],
+            ..Default::default()
+        };
+        let b = LanguageSpec {
+            id: "bucode-syntax-conflict-b".into(),
+            aliases: vec!["Conflict B".into()],
+            extensions: vec!["bconf".into()],
+            filenames: vec!["BucodeConflictFile".into()],
+            filename_patterns: vec!["**/*.bpat".into()],
+            ..Default::default()
+        };
+        register_extension_languages(&[a, b], &[]);
+        let lang_b = Language::from_id("bucode-syntax-conflict-b");
+        assert_eq!(Language::from_path(Path::new("x.bconf")), lang_b);
+        assert_eq!(
+            Language::from_path(Path::new("dir/BucodeConflictFile")),
+            lang_b
+        );
+        assert_eq!(Language::from_path(Path::new("dir/x.bpat")), lang_b);
     }
 
 }
