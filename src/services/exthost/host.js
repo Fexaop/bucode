@@ -1834,6 +1834,22 @@ const bridge = {
     if (ext.disabled) return Promise.reject(new Error(`extension '${extensionId}' is disabled`));
     return activateExtension(ext);
   },
+  async activateTaskProviders(type) {
+    const wanted = typeof type === 'string' && type ? type : null;
+    const event = wanted ? `onTaskType:${wanted}` : null;
+    const candidates = state.extensions.filter(
+      (ext) =>
+        !ext.disabled &&
+        !ext.activated &&
+        !ext.failed &&
+        ext.activationEvents.some((ev) =>
+          event ? ev === event : typeof ev === 'string' && ev.startsWith('onTaskType:')
+        )
+    );
+    for (const ext of candidates) {
+      await activateExtension(ext);
+    }
+  },
   updateSetting(key, value, target) {
     const settingKey = String(key);
     const isRemove = value === undefined || value === null;

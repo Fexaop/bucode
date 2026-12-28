@@ -80,6 +80,9 @@ function standaloneBridge() {
     activateExtension() {
       return Promise.reject(new Error('extension host bridge is not installed'));
     },
+    activateTaskProviders() {
+      return Promise.resolve();
+    },
     updateSetting() {
       return false;
     },
@@ -1038,7 +1041,7 @@ class ShellQuotedString {
 
 class ShellExecution {
   constructor(commandLineOrCommand, argsOrOptions, options) {
-    if (typeof commandLineOrCommand === 'string') {
+    if (typeof commandLineOrCommand === 'string' && !Array.isArray(argsOrOptions)) {
       this.commandLine = commandLineOrCommand;
       this.options = argsOrOptions;
     } else {
@@ -1064,18 +1067,52 @@ class CustomExecution {
 }
 
 const TaskScope = { Global: 1, Workspace: 2 };
+const ShellQuoting = { Escape: 1, Strong: 2, Weak: 3 };
+
+function normalizeTaskMatchers(value) {
+  if (value === undefined || value === null) return [];
+  const list = Array.isArray(value) ? value : [value];
+  return list.filter((v) => v !== undefined && v !== null).map(String);
+}
+
+class TaskGroup {
+  constructor(id, label) {
+    this.id = id;
+    this.isDefault = false;
+    this._label = label;
+  }
+}
+TaskGroup.Clean = new TaskGroup('clean', 'Clean');
+TaskGroup.Build = new TaskGroup('build', 'Build');
+TaskGroup.Rebuild = new TaskGroup('rebuild', 'Rebuild');
+TaskGroup.Test = new TaskGroup('test', 'Test');
 
 class Task {
   constructor(taskDefinition, scope, name, source, execution, problemMatchers) {
-    this.definition = taskDefinition;
-    this.scope = scope;
-    this.name = name;
-    this.source = source;
-    this.execution = execution;
-    this.problemMatchers = problemMatchers;
+    let taskName = name;
+    let taskSource = source;
+    let taskExecution = execution;
+    let matchers = problemMatchers;
+    let taskScope = scope;
+    if (typeof scope === 'string') {
+      // Deprecated signature: (definition, name, source, execution, problemMatchers)
+      taskName = scope;
+      taskSource = name;
+      taskExecution = source;
+      matchers = execution;
+      taskScope = TaskScope.Workspace;
+    }
+    this.definition = taskDefinition || {};
+    this.scope = taskScope;
+    this.name = typeof taskName === 'string' ? taskName : String(taskName === undefined || taskName === null ? '' : taskName);
+    this.source = typeof taskSource === 'string' ? taskSource : String(taskSource === undefined || taskSource === null ? '' : taskSource);
+    this.execution = taskExecution;
+    this.problemMatchers = normalizeTaskMatchers(matchers);
     this.isBackground = false;
+    this.detail = undefined;
     this.presentationOptions = {};
     this.group = undefined;
+    this.runOptions = { reevaluateOnRerun: true };
   }
 }
 
@@ -5049,6 +5086,12 @@ function createInputBoxImpl() {
   return box;
 }
 
+class TerminalProfile {
+  constructor(options) {
+    this.options = options;
+  }
+}
+
 const terminals = [];
 let activeTerminal;
 const onDidOpenTerminalEmitter = new EventEmitter();
@@ -5578,6 +5621,293 @@ function fireFileSystemWatcherEvent(id, kind, pathValue) {
   }
 }
 
+const taskProviders = new Map(); // type -> [{ type, provider, token }]
+const activeTaskExecutions = [];
+let nextTaskExecutionId = 1;
+const onDidStartTaskEmitter = new EventEmitter();
+const onDidEndTaskEmitter = new EventEmitter();
+const onDidStartTaskProcessEmitter = new EventEmitter();
+const onDidEndTaskProcessEmitter = new EventEmitter();
+
+function taskTypeOf(task) {
+  return task && task.definition && typeof task.definition.type === 'string'
+    ? task.definition.type
+    : undefined;
+}
+
+function taskShellQuote(value, shellQuoting) {
+  const text =
+    value && typeof value === 'object' && typeof value.value === 'string'
+      ? value.value
+      : String(value === undefined || value === null ? '' : value);
+  const mode =
+    value && typeof value === 'object' && typeof value.quoting === 'number'
+      ? value.quoting
+      : undefined;
+  const opts = shellQuoting && typeof shellQuoting === 'object' ? shellQuoting : {};
+  if (mode === ShellQuoting.Strong) {
+    const q = typeof opts.strong === 'string' && opts.strong ? opts.strong : "'";
+    return `${q}${text.split(q).join('\\' + q)}${q}`;
+  }
+  if (mode === ShellQuoting.Weak) {
+    const q = typeof opts.weak === 'string' && opts.weak ? opts.weak : '"';
+    return `${q}${text.split(q).join('\\' + q)}${q}`;
+  }
+  if (mode === ShellQuoting.Escape) {
+    if (typeof opts.escape === 'string') {
+      return Array.from(text)
+        .map((ch) => (/\s/.test(ch) ? opts.escape + ch : ch))
+        .join('');
+    }
+    if (opts.escape && typeof opts.escape === 'object') {
+      const chars = String(opts.escape.charsToEscape || '');
+      const esc = String(opts.escape.escapeChar || '');
+      return Array.from(text)
+        .map((ch) => (chars.includes(ch) ? esc + ch : ch))
+        .join('');
+    }
+    return text.replace(/ /g, '\\ ');
+  }
+  if (/\s/.test(text)) {
+    const q = typeof opts.strong === 'string' && opts.strong ? opts.strong : "'";
+    return `${q}${text.split(q).join('\\' + q)}${q}`;
+  }
+  return text;
+}
+
+function shellExecutionCommandLine(execution) {
+  if (typeof execution.commandLine === 'string') return execution.commandLine;
+  if (execution.command === undefined || execution.command === null) return '';
+  const opts = execution.options && typeof execution.options === 'object' ? execution.options : {};
+  const command = taskShellQuote(execution.command, opts.shellQuoting);
+  const args = Array.isArray(execution.args)
+    ? execution.args.map((arg) => taskShellQuote(arg, opts.shellQuoting))
+    : [];
+  return [command, ...args].filter((part) => part.length > 0).join(' ');
+}
+
+function taskOptionsCwd(options) {
+  if (!options || typeof options !== 'object') return undefined;
+  if (!options.cwd) return undefined;
+  return pathOfUriOrPath(options.cwd);
+}
+
+function taskOptionsEnv(options) {
+  const env = {};
+  if (options && typeof options === 'object' && options.env && typeof options.env === 'object') {
+    for (const [key, value] of Object.entries(options.env)) {
+      if (value !== undefined && value !== null) env[key] = String(value);
+    }
+  }
+  return env;
+}
+
+function registerTaskProviderImpl(type, provider) {
+  const key = String(type === undefined || type === null ? '' : type);
+  if (!key) throw new Error('registerTaskProvider requires a task type');
+  if (!provider || typeof provider !== 'object' || typeof provider.provideTasks !== 'function') {
+    throw new Error('registerTaskProvider requires a provider with provideTasks');
+  }
+  const entry = { type: key, provider, token: {} };
+  const list = taskProviders.get(key) || [];
+  list.push(entry);
+  taskProviders.set(key, list);
+  return new Disposable(() => {
+    const current = taskProviders.get(key);
+    if (!current) return;
+    const next = current.filter((item) => item.token !== entry.token);
+    if (next.length > 0) taskProviders.set(key, next);
+    else taskProviders.delete(key);
+  });
+}
+
+async function fetchTasksImpl(filter) {
+  const opts = filter && typeof filter === 'object' ? filter : {};
+  const typeFilter = typeof opts.type === 'string' && opts.type ? opts.type : undefined;
+  if (typeof bridge.activateTaskProviders === 'function') {
+    try {
+      await Promise.resolve(bridge.activateTaskProviders(typeFilter));
+    } catch (err) {
+      try {
+        bridge.log(`task provider activation failed: ${err && err.stack ? err.stack : err}`);
+      } catch (_err) {
+        // ignore
+      }
+    }
+  }
+  const tasks = [];
+  for (const [type, entries] of taskProviders) {
+    if (typeFilter && type !== typeFilter) continue;
+    for (const entry of entries) {
+      const source = new CancellationTokenSource();
+      try {
+        const provided = await Promise.resolve(
+          entry.provider.provideTasks(source.token)
+        );
+        if (!Array.isArray(provided)) continue;
+        for (const task of provided) {
+          if (!task || typeof task !== 'object') continue;
+          if (typeFilter && taskTypeOf(task) !== typeFilter) continue;
+          tasks.push(task);
+        }
+      } catch (err) {
+        try {
+          bridge.log(`task provider '${type}' failed: ${err && err.stack ? err.stack : err}`);
+        } catch (_err) {
+          // ignore
+        }
+      } finally {
+        try {
+          source.dispose();
+        } catch (_err) {
+          // ignore
+        }
+      }
+    }
+  }
+  return tasks;
+}
+
+async function executeTaskImpl(task) {
+  if (!task || typeof task !== 'object') {
+    throw new Error('executeTask requires a Task');
+  }
+  let resolved = task;
+  if (!resolved.execution) {
+    const type = taskTypeOf(resolved);
+    const entries = type ? taskProviders.get(type) || [] : [];
+    for (const entry of entries) {
+      if (!entry.provider || typeof entry.provider.resolveTask !== 'function') continue;
+      const source = new CancellationTokenSource();
+      try {
+        const candidate = await Promise.resolve(entry.provider.resolveTask(resolved, source.token));
+        if (candidate && typeof candidate === 'object') {
+          resolved = candidate;
+        }
+      } finally {
+        try {
+          source.dispose();
+        } catch (_err) {
+          // ignore
+        }
+      }
+      if (resolved && resolved.execution) break;
+    }
+  }
+  const execution = resolved && resolved.execution;
+  if (!execution || typeof execution !== 'object') {
+    throw new Error('Task has no execution');
+  }
+  let terminal;
+  let ended = false;
+  let executionId = 0;
+  const finishTask = (disposeTerminal) => {
+    if (ended) return;
+    ended = true;
+    const idx = activeTaskExecutions.indexOf(taskExecution);
+    if (idx >= 0) activeTaskExecutions.splice(idx, 1);
+    if (disposeTerminal !== false && terminal) {
+      try {
+        terminal.dispose();
+      } catch (_err) {
+        // ignore
+      }
+    }
+    try {
+      onDidEndTaskEmitter.fire({ execution: taskExecution });
+    } catch (_err) {
+      // ignore
+    }
+    try {
+      onDidEndTaskProcessEmitter.fire({ execution: taskExecution, exitCode: undefined });
+    } catch (_err) {
+      // ignore
+    }
+  };
+  const taskExecution = {
+    task: resolved,
+    terminate() {
+      finishTask(true);
+    },
+  };
+  const taskName =
+    typeof resolved.name === 'string' && resolved.name
+      ? resolved.name
+      : typeof resolved.source === 'string' && resolved.source
+        ? resolved.source
+        : 'task';
+  if (execution instanceof ShellExecution || typeof execution.commandLine === 'string') {
+    const opts = execution.options && typeof execution.options === 'object' ? execution.options : {};
+    const terminalOptions = {
+      name: taskName,
+      cwd: taskOptionsCwd(opts),
+      env: taskOptionsEnv(opts),
+    };
+    if (typeof opts.executable === 'string' && opts.executable) {
+      terminalOptions.shellPath = opts.executable;
+    }
+    if (Array.isArray(opts.shellArgs) && opts.shellArgs.length > 0) {
+      terminalOptions.shellArgs = opts.shellArgs.map(String);
+    }
+    terminal = window.createTerminal(terminalOptions);
+    terminal.show();
+    const commandLine = shellExecutionCommandLine(execution);
+    if (commandLine) terminal.sendText(commandLine, true);
+  } else if (
+    execution instanceof ProcessExecution ||
+    (typeof execution.process === 'string' && Array.isArray(execution.args))
+  ) {
+    const opts = execution.options && typeof execution.options === 'object' ? execution.options : {};
+    terminal = window.createTerminal({
+      name: taskName,
+      shellPath: String(execution.process),
+      shellArgs: Array.isArray(execution.args) ? execution.args.map(String) : [],
+      cwd: taskOptionsCwd(opts),
+      env: taskOptionsEnv(opts),
+    });
+    terminal.show();
+  } else if (execution instanceof CustomExecution) {
+    throw new Error('CustomExecution tasks require a pseudoterminal and are not supported yet');
+  } else {
+    throw new Error('Task execution type is not supported');
+  }
+  activeTaskExecutions.push(taskExecution);
+  executionId = nextTaskExecutionId++;
+  try {
+    onDidStartTaskEmitter.fire({ execution: taskExecution });
+  } catch (_err) {
+    // ignore
+  }
+  try {
+    onDidStartTaskProcessEmitter.fire({
+      execution: taskExecution,
+      processId: terminal && typeof terminal._id === 'number' ? terminal._id : executionId,
+    });
+  } catch (_err) {
+    // ignore
+  }
+  return taskExecution;
+}
+
+const tasks = {
+  registerTaskProvider(type, provider) {
+    return registerTaskProviderImpl(type, provider);
+  },
+  fetchTasks(filter) {
+    return fetchTasksImpl(filter);
+  },
+  executeTask(task) {
+    return executeTaskImpl(task);
+  },
+  get taskExecutions() {
+    return activeTaskExecutions.slice();
+  },
+  onDidStartTask: onDidStartTaskEmitter.event,
+  onDidEndTask: onDidEndTaskEmitter.event,
+  onDidStartTaskProcess: onDidStartTaskProcessEmitter.event,
+  onDidEndTaskProcess: onDidEndTaskProcessEmitter.event,
+};
+
 const workspace = {
   isTrusted: true,
   onDidGrantWorkspaceTrust: new EventEmitter().event,
@@ -5945,8 +6275,8 @@ const workspace = {
       ignoreDeleteEvents
     );
   },
-  registerTaskProvider() {
-    return noopDisposable();
+  registerTaskProvider(type, provider) {
+    return registerTaskProviderImpl(type, provider);
   },
   registerUriHandler(provider) {
     return registerUriHandler(provider);
@@ -6438,7 +6768,11 @@ const api = {
   ProcessExecution,
   CustomExecution,
   Task,
+  TaskGroup,
   TaskScope,
+  tasks,
+  ShellQuoting,
+  TerminalProfile,
   DebugAdapterExecutable,
   DebugAdapterServer,
   DebugAdapterInlineImplementation,

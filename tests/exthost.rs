@@ -1556,6 +1556,270 @@ exports.activate = function () {
 }
 
 #[test]
+fn task_providers_fetch_and_execute_shell_and_process_tasks() {
+    let root = temp_root("tasks");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    let provider_source = r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  vscode.tasks.registerTaskProvider('demo', {
+    provideTasks() {
+      const root = vscode.workspace.workspaceFolders[0].uri.fsPath;
+      const build = new vscode.Task(
+        { type: 'demo', label: 'build' },
+        vscode.TaskScope.Workspace,
+        'Build Demo',
+        'demo',
+        new vscode.ShellExecution('echo', ['build', 'with space'], { cwd: root, env: { DEMO: 'yes' } }),
+        '$demo'
+      );
+      build.group = vscode.TaskGroup.Build;
+      build.detail = 'Builds demo';
+      const proc = new vscode.Task(
+        { type: 'demo', label: 'proc' },
+        vscode.TaskScope.Workspace,
+        'Process Demo',
+        'demo',
+        new vscode.ProcessExecution('/bin/echo', ['hello'], { env: { PROC: '1' } })
+      );
+      proc.isBackground = true;
+      return [build, proc];
+    },
+    resolveTask(task) {
+      return task;
+    },
+  });
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "task-provider",
+        &json!({
+            "name": "task-provider",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "index.js",
+            "activationEvents": ["onTaskType:demo"],
+            "contributes": {}
+        }),
+        "index.js",
+        provider_source,
+    );
+    let runner_source = r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  const started = [];
+  const ended = [];
+  let firstExecution;
+  let secondExecution;
+  vscode.tasks.onDidStartTask((e) => {
+    started.push(e.execution.task.name);
+    const group = e.execution.task.group ? e.execution.task.group.id : '-';
+    const detail = e.execution.task.detail || 'none';
+    vscode.window.showInformationMessage('task-start:' + e.execution.task.name + ':' + group + ':' + detail);
+  });
+  vscode.tasks.onDidEndTask((e) => {
+    ended.push(e.execution.task.name);
+    vscode.window.showInformationMessage(
+      'task-end:' + e.execution.task.name + ':' + started.length + ':' + ended.length
+    );
+  });
+  vscode.commands.registerCommand('demo.runTasks', async () => {
+    const provider = vscode.extensions.getExtension('acme.task-provider');
+    vscode.window.showInformationMessage('provider-before:' + provider.isActive);
+    const tasks = await vscode.tasks.fetchTasks({ type: 'demo' });
+    vscode.window.showInformationMessage(
+      'tasks:' +
+        tasks
+          .map(
+            (t) =>
+              t.name +
+              '/' +
+              (t.group ? t.group.id : '-') +
+              '/' +
+              (t.detail || 'none') +
+              '/' +
+              t.problemMatchers.join('|') +
+              '/' +
+              t.isBackground
+          )
+          .join(',')
+    );
+    vscode.window.showInformationMessage('provider-after:' + provider.isActive);
+    firstExecution = await vscode.tasks.executeTask(tasks[0]);
+    vscode.window.showInformationMessage(
+      'active:' + vscode.tasks.taskExecutions.length + ':' + firstExecution.task.name
+    );
+    secondExecution = await vscode.tasks.executeTask(tasks[1]);
+    vscode.window.showInformationMessage(
+      'active2:' + vscode.tasks.taskExecutions.length + ':' + secondExecution.task.name
+    );
+  });
+  vscode.commands.registerCommand('demo.terminateFirst', () => {
+    if (firstExecution) firstExecution.terminate();
+  });
+  vscode.commands.registerCommand('demo.disposeTaskProvider', async () => {
+    const provider = vscode.extensions.getExtension('acme.task-provider');
+    vscode.window.showInformationMessage('provider-active:' + provider.isActive);
+    // Disposing happens through the provider command registered below.
+    await vscode.commands.executeCommand('demo.disposeProviderRegistration');
+    const remaining = await vscode.tasks.fetchTasks({ type: 'demo' });
+    vscode.window.showInformationMessage('after-dispose:' + remaining.length);
+  });
+};
+"#;
+    // Add provider disposal command to the provider extension.
+    let mut provider_with_dispose = provider_source.replace(
+        "  vscode.tasks.registerTaskProvider('demo', {",
+        "  const registration = vscode.tasks.registerTaskProvider('demo', {"
+    );
+    provider_with_dispose = provider_with_dispose.replace(
+        "    resolveTask(task) {\n      return task;\n    },\n  });",
+        "    resolveTask(task) {\n      return task;\n    },\n  });\n  vscode.commands.registerCommand('demo.disposeProviderRegistration', () => registration.dispose());"
+    );
+    // Overwrite provider extension with disposal command registered.
+    write_extension(
+        &extensions_dir,
+        "task-provider",
+        &json!({
+            "name": "task-provider",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "index.js",
+            "activationEvents": ["onTaskType:demo"],
+            "contributes": {}
+        }),
+        "index.js",
+        &provider_with_dispose,
+    );
+    write_extension(
+        &extensions_dir,
+        "task-runner",
+        &json!({
+            "name": "task-runner",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "index.js",
+            "activationEvents": [
+                "onCommand:demo.runTasks",
+                "onCommand:demo.terminateFirst",
+                "onCommand:demo.disposeTaskProvider"
+            ],
+            "contributes": {
+                "commands": [
+                    { "command": "demo.runTasks", "title": "Run Tasks" },
+                    { "command": "demo.terminateFirst", "title": "Terminate First Task" },
+                    { "command": "demo.disposeTaskProvider", "title": "Dispose Task Provider" }
+                ]
+            }
+        }),
+        "index.js",
+        runner_source,
+    );
+
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace.clone()),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    let _ = h.wait_ready(timeout);
+    assert!(h.host.execute_command("demo.runTasks", 71));
+
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "provider-before:false")
+    })
+    .expect("task provider extension starts inactive");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. }
+            if text == "tasks:Build Demo/build/Builds demo/$demo/false,Process Demo/-/none//true")
+    })
+    .expect("fetchTasks should return provider tasks");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "provider-after:true")
+    })
+    .expect("fetchTasks should activate onTaskType extensions");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. }
+            if text == "task-start:Build Demo:build:Builds demo")
+    })
+    .expect("shell task start event");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. }
+            if text == "task-start:Process Demo:-:none")
+    })
+    .expect("process task start event");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "active2:2:Process Demo")
+    })
+    .expect("both task executions should be tracked");
+
+    let build_id = match h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::TerminalCreate { name, .. } if name == "Build Demo")
+        })
+        .expect("shell task terminal")
+    {
+        ExtHostEvent::TerminalCreate {
+            id, cwd, env, ..
+        } => {
+            assert_eq!(cwd.as_deref(), Some(workspace.as_path()));
+            assert_eq!(env.get("DEMO").map(String::as_str), Some("yes"));
+            id
+        }
+        _ => unreachable!(),
+    };
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::TerminalSendText { text, .. } if text == "echo build 'with space'")
+    })
+    .expect("shell task command sent to terminal");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::TerminalCreate { name, shell_path, shell_args, env, .. }
+            if name == "Process Demo"
+                && shell_path.as_deref() == Some("/bin/echo")
+                && shell_args == &vec!["hello".to_string()]
+                && env.get("PROC").map(String::as_str) == Some("1"))
+    })
+    .expect("process task terminal");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::TerminalShow { .. })
+    })
+    .expect("task terminals should be revealed");
+
+    assert!(h.host.execute_command("demo.terminateFirst", 72));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::TerminalDispose { id } if *id == build_id)
+    })
+    .expect("terminating task should dispose its terminal");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "task-end:Build Demo:2:1")
+    })
+    .expect("task end event after termination");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::CommandResult { request_id: 72, ok: true, .. })
+    });
+
+    assert!(h.host.execute_command("demo.disposeTaskProvider", 73));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "provider-active:true")
+    })
+    .expect("provider stays active after registration disposal");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "after-dispose:0")
+    })
+    .expect("disposed task provider should stop returning tasks");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::CommandResult { request_id: 73, ok: true, .. })
+    });
+
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn debug_shim_breakpoints_sessions_and_promises() {
     let root = temp_root("debug-shim");
     let extensions_dir = root.join("extensions");
