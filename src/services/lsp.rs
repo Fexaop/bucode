@@ -2166,6 +2166,10 @@ pub fn parse_folding_ranges(result: &Value, line_count: usize) -> Vec<(usize, us
 const INIT_ID: i32 = 1;
 const MAX_PENDING_MESSAGES: usize = 1024;
 const MAX_TAGS: usize = 4096;
+/// Upper bound on `workspace/configuration` items answered from server input.
+/// bucode supports a single workspace folder, so more items are malformed or
+/// hostile and must not amplify into an unbounded response vector.
+const MAX_CONFIGURATION_ITEMS: usize = 64;
 
 struct Shared {
     tx: Mutex<Option<Sender<Message>>>,
@@ -2391,7 +2395,10 @@ impl LspClient {
                             }
                             Ok(None) => break,
                             Err(error) => {
-                                if weak.upgrade().is_some() {
+                                if weak
+                                    .upgrade()
+                                    .is_some_and(|shared| !shared.closed.load(Ordering::SeqCst))
+                                {
                                     callback(LspEvent::Log {
                                         level: 1,
                                         message: format!("LSP protocol error: {error}"),
@@ -2665,7 +2672,8 @@ fn handle_incoming(shared: &Arc<Shared>, msg: &Message, callback: &LspCallback) 
                             .and_then(Value::as_array)
                             .map(Vec::len)
                             .unwrap_or(0)
-                    });
+                    })
+                    .min(MAX_CONFIGURATION_ITEMS);
                     Value::Array(vec![Value::Null; n])
                 }
                 "workspace/applyEdit" => {
@@ -3338,9 +3346,11 @@ mod tests {
         });
         let client = LspClient::start(&spec, callback).unwrap();
         let mut initialized = false;
+        let mut started = 0usize;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while std::time::Instant::now() < deadline {
             match rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                Ok(LspEvent::Started { .. }) => started += 1,
                 Ok(LspEvent::Initialized) => {
                     initialized = true;
                     break;
@@ -3354,6 +3364,16 @@ mod tests {
             }
         }
         assert!(initialized, "client did not initialize");
+        // No duplicate Started event may follow the synchronous one.
+        let drain_until = std::time::Instant::now() + std::time::Duration::from_millis(100);
+        while std::time::Instant::now() < drain_until {
+            match rx.recv_timeout(std::time::Duration::from_millis(10)) {
+                Ok(LspEvent::Started { .. }) => started += 1,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        assert_eq!(started, 1, "LspClient::start emitted Started {started} times");
         assert!(client.is_initialized());
         // Diagnostics arrive after didOpen.
         client.notify(

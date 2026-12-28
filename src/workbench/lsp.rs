@@ -6,7 +6,7 @@
 //! arrive on the UI thread through BUI's `UiSender` and mutate the workbench
 //! from `on_lsp_event`. Rendering reads only model state.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
@@ -59,6 +59,12 @@ thread_local! {
         RefCell::new(HashMap::new());
     static LSP_PENDING_FORMATS: RefCell<HashMap<usize, Vec<PendingFormatSave>>> =
         RefCell::new(HashMap::new());
+    /// Generation of the active spawn/connection per language. Async events
+    /// carry the generation they were spawned for so shutdown/reload and
+    /// rapid re-spawns cannot interleave stale worker events with a new client.
+    static LSP_SPAWN_GENERATIONS: RefCell<HashMap<usize, HashMap<Language, u64>>> =
+        RefCell::new(HashMap::new());
+    static LSP_SPAWN_NEXT_GENERATION: Cell<u64> = const { Cell::new(1) };
 }
 
 fn workbench_lsp_key(wb: &Workbench) -> usize {
@@ -146,6 +152,16 @@ fn clear_lsp_thread_state_for_lang(key: usize, lang: Language) {
             pending.remove(&key);
         }
     });
+    LSP_SPAWN_GENERATIONS.with(|generations| {
+        let mut generations = generations.borrow_mut();
+        let Some(by_lang) = generations.get_mut(&key) else {
+            return;
+        };
+        by_lang.remove(&lang);
+        if by_lang.is_empty() {
+            generations.remove(&key);
+        }
+    });
 }
 
 fn clear_lsp_thread_state(key: usize) {
@@ -155,6 +171,36 @@ fn clear_lsp_thread_state(key: usize) {
     LSP_PENDING_FORMATS.with(|pending| {
         pending.borrow_mut().remove(&key);
     });
+    LSP_SPAWN_GENERATIONS.with(|generations| {
+        generations.borrow_mut().remove(&key);
+    });
+}
+
+fn next_spawn_generation(key: usize, lang: Language) -> u64 {
+    let generation = LSP_SPAWN_NEXT_GENERATION.with(|next| {
+        let value = next.get().wrapping_add(1).max(1);
+        next.set(value);
+        value
+    });
+    LSP_SPAWN_GENERATIONS.with(|generations| {
+        generations
+            .borrow_mut()
+            .entry(key)
+            .or_default()
+            .insert(lang, generation);
+    });
+    generation
+}
+
+fn spawn_generation_matches(key: usize, lang: Language, generation: u64) -> bool {
+    LSP_SPAWN_GENERATIONS.with(|generations| {
+        generations
+            .borrow()
+            .get(&key)
+            .and_then(|by_lang| by_lang.get(&lang))
+            .copied()
+            == Some(generation)
+    })
 }
 
 fn default_server_command(lang: Language) -> Option<Vec<String>> {
@@ -231,6 +277,16 @@ fn auto_completion_trigger_char(c: char) -> bool {
 }
 
 fn completion_response_is_stale(
+    path_matches: bool,
+    req_version: u64,
+    cur_version: u64,
+    req_pos: Position,
+    cur_pos: Position,
+) -> bool {
+    !path_matches || req_version != cur_version || req_pos != cur_pos
+}
+
+fn signature_help_response_is_stale(
     path_matches: bool,
     req_version: u64,
     cur_version: u64,
@@ -428,6 +484,13 @@ impl Workbench {
         path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
     }
 
+    /// Compare paths without paying `canonicalize()` (a filesystem syscall)
+    /// when the paths are already identical, which is the common case on every
+    /// mouse move, keystroke and rendered frame.
+    fn same_path(a: &Path, b: &Path) -> bool {
+        a == b || Self::diag_key(a) == Self::diag_key(b)
+    }
+
     pub(super) fn push_output(&mut self, line: String) {
         self.lsp_output.push(line);
         if self.lsp_output.len() > 2000 {
@@ -507,12 +570,16 @@ impl Workbench {
                 }
             }
             self.lsp_spawning.insert(lang);
+            let generation = next_spawn_generation(key, lang);
             let sender = cx.ui_sender();
             let weak = cx.weak_entity();
             let callback: LspCallback = Arc::new(move |event| {
                 let sender = sender.clone();
                 sender.send(move |app| {
                     weak.update(app, |wb, cx| {
+                        if !spawn_generation_matches(key, lang, generation) {
+                            return;
+                        }
                         wb.on_lsp_event(lang, event);
                         cx.notify();
                     });
@@ -534,9 +601,10 @@ impl Workbench {
                         });
                         return;
                     }
-                    match LspClient::start(&spec, cb.clone()) {
-                        Ok(client) => cb(LspEvent::Started { client }),
-                        Err(error) => cb(LspEvent::Failed { error }),
+                    // `LspClient::start` emits `Started` synchronously before
+                    // returning, so only report startup failures here.
+                    if let Err(error) = LspClient::start(&spec, cb.clone()) {
+                        cb(LspEvent::Failed { error });
                     }
                 });
             if let Err(error) = spawned {
@@ -550,7 +618,11 @@ impl Workbench {
     pub(super) fn on_lsp_event(&mut self, lang: Language, event: LspEvent) {
         match event {
             LspEvent::Started { client } => {
-                self.lsp_spawning.remove(&lang);
+                if !self.lsp_spawning.remove(&lang) {
+                    // Late event from a spawn that was shut down or superseded.
+                    client.shutdown();
+                    return;
+                }
                 self.lsp_failed.remove(&lang);
                 self.lsp_clients.insert(lang, client);
                 self.lsp_open_docs(lang);
@@ -560,15 +632,36 @@ impl Workbench {
                 }
             }
             LspEvent::Failed { error } => {
-                if self.lsp_spawning.remove(&lang) {
-                    self.lsp_failed.insert(lang);
-                    let pending = take_pending_formats(self.lsp_demand_key(), lang);
-                    for entry in pending {
-                        self.dispatch_pending_format(entry);
-                    }
-                    self.status_message =
-                        Some(format!("Language server ({}) failed: {}", lang.name(), error));
-                    self.push_output(format!("LSP [{}] failed to start: {error}", lang.name()));
+                let was_spawning = self.lsp_spawning.remove(&lang);
+                let client = self.lsp_clients.remove(&lang);
+                if !was_spawning && client.is_none() {
+                    return;
+                }
+                let had_client = client.is_some();
+                if let Some(client) = client {
+                    client.shutdown();
+                }
+                self.lsp_failed.insert(lang);
+                self.lsp_open_docs.retain(|(l, _), _| *l != lang);
+                let key = self.lsp_demand_key();
+                let pending = take_pending_formats(key, lang);
+                clear_lsp_thread_state_for_lang(key, lang);
+                for entry in pending {
+                    self.dispatch_pending_format(entry);
+                }
+                self.workspace_symbol_generation =
+                    self.workspace_symbol_generation.wrapping_add(1);
+                self.workspace_symbol_pending = 0;
+                self.workspace_symbol_results.clear();
+                self.status_message =
+                    Some(format!("Language server ({}) failed: {}", lang.name(), error));
+                if had_client {
+                    self.push_output(format!("LSP [{}] failed: {error}", lang.name()));
+                } else {
+                    self.push_output(format!(
+                        "LSP [{}] failed to start: {error}",
+                        lang.name()
+                    ));
                 }
             }
             LspEvent::Initialized => {
@@ -590,19 +683,23 @@ impl Workbench {
                 self.push_output(message);
             }
             LspEvent::Exited { code } => {
-                self.lsp_spawning.remove(&lang);
+                let was_spawning = self.lsp_spawning.remove(&lang);
+                let client = self.lsp_clients.remove(&lang);
                 clear_lsp_thread_state_for_lang(self.lsp_demand_key(), lang);
-                if let Some(client) = self.lsp_clients.remove(&lang) {
+                if !was_spawning && client.is_none() {
+                    return;
+                }
+                if let Some(client) = client {
                     client.shutdown();
-                    self.lsp_failed.insert(lang);
-                    self.lsp_open_docs.retain(|(l, _), _| *l != lang);
-                    self.workspace_symbol_generation =
-                        self.workspace_symbol_generation.wrapping_add(1);
-                    self.workspace_symbol_pending = 0;
-                    self.workspace_symbol_results.clear();
-                    if let Some(code) = code {
-                        self.push_output(format!("LSP [{}] exited with code {code}", lang.name()));
-                    }
+                }
+                self.lsp_failed.insert(lang);
+                self.lsp_open_docs.retain(|(l, _), _| *l != lang);
+                self.workspace_symbol_generation =
+                    self.workspace_symbol_generation.wrapping_add(1);
+                self.workspace_symbol_pending = 0;
+                self.workspace_symbol_results.clear();
+                if let Some(code) = code {
+                    self.push_output(format!("LSP [{}] exited with code {code}", lang.name()));
                 }
             }
         }
@@ -921,9 +1018,7 @@ impl Workbench {
         let pos = open.doc.cursor();
         let version = open.doc.version;
         if let Some(state) = self.completion.as_ref() {
-            let key = Self::diag_key(&path);
-            let matches = state.auto && Self::diag_key(&state.path) == key;
-            if !matches {
+            if !(state.auto && Self::same_path(&state.path, &path)) {
                 return;
             }
         }
@@ -1147,7 +1242,7 @@ impl Workbench {
         let Some(path) = self.docs[idx].doc.path.clone() else {
             return;
         };
-        if Self::diag_key(&pending_path) == Self::diag_key(&path) && pending_version == version {
+        if pending_version == version && Self::same_path(&pending_path, &path) {
             let lang = self.docs[idx].doc.language;
             self.send_on_type_formatting_request(idx, &path, lang, version, ch);
         }
@@ -1439,8 +1534,7 @@ impl Workbench {
             let Some(active_path) = open.doc.path.as_ref() else {
                 return;
             };
-            let key = Self::diag_key(&path);
-            if active_path != &path && Self::diag_key(active_path) != key {
+            if !Self::same_path(active_path, &path) {
                 return;
             }
             if open.doc.version != version {
@@ -1547,11 +1641,10 @@ impl Workbench {
             self.lsp_mouse_hover_leave(cx);
             return;
         };
-        let key = Self::diag_key(&path);
         if let Some(hover) = self.hover.as_ref() {
             let same = hover.pos == pos
                 && hover.version == version
-                && (hover.path == path || Self::diag_key(&hover.path) == key);
+                && Self::same_path(&hover.path, &path);
             if same {
                 if self.hover_pending.take().is_some() {
                     self.hover_generation = self.hover_generation.wrapping_add(1);
@@ -1561,12 +1654,12 @@ impl Workbench {
             }
         }
         if self.hover_pending.as_ref().is_some_and(|(pp, ppos)| {
-            *ppos == pos && (*pp == path || Self::diag_key(pp) == key)
+            *ppos == pos && Self::same_path(pp, &path)
         }) {
             return;
         }
         if self.hover_requested.as_ref().is_some_and(|(rp, rpos)| {
-            *rpos == pos && (*rp == path || Self::diag_key(rp) == key)
+            *rpos == pos && Self::same_path(rp, &path)
         }) {
             return;
         }
@@ -1605,12 +1698,11 @@ impl Workbench {
                                 let Some((path, pos)) = wb.hover_pending.take() else {
                                     return None;
                                 };
-                                let key = Self::diag_key(&path);
                                 let Some(idx) = wb.active.filter(|&i| {
                                     wb.docs
                                         .get(i)
-                                        .and_then(|o| o.doc.path.as_ref())
-                                        .is_some_and(|p| Self::diag_key(p) == key)
+                                        .and_then(|o| o.doc.path.as_deref())
+                                        .is_some_and(|p| Self::same_path(p, &path))
                                 }) else {
                                     return None;
                                 };
@@ -1696,10 +1788,9 @@ impl Workbench {
                 return;
             }
         }
-        let key = Self::diag_key(&path);
         let auto_popup_valid = self.completion.as_ref().is_some_and(|c| {
             c.auto
-                && (c.path == path || Self::diag_key(&c.path) == key)
+                && Self::same_path(&c.path, &path)
                 && c.pos.line == cursor.line
                 && no_extra
         });
@@ -1735,10 +1826,6 @@ impl Workbench {
         if no_extra && matches!(typed, Some(c) if auto_completion_trigger_char(c)) {
             self.auto_completion_pending = true;
         }
-    }
-
-    pub(super) fn lsp_request_signature_help(&mut self, cx: &mut Context<Self>) {
-        self.lsp_trigger_signature_help(1, None, cx);
     }
 
     /// Request parameter hints from the language server or an extension
@@ -2310,8 +2397,8 @@ impl Workbench {
 
     fn active_path_matches(&self, path: &Path) -> bool {
         self.active_doc()
-            .and_then(|o| o.doc.path.as_ref())
-            .is_some_and(|p| Self::diag_key(p) == Self::diag_key(path))
+            .and_then(|o| o.doc.path.as_deref())
+            .is_some_and(|p| Self::same_path(p, path))
     }
 
     fn active_doc_version_matches(&self, path: &Path, version: u64) -> bool {
@@ -2323,11 +2410,39 @@ impl Workbench {
         }
         open.doc
             .path
-            .as_ref()
-            .is_some_and(|p| p == path || Self::diag_key(p) == Self::diag_key(path))
+            .as_deref()
+            .is_some_and(|p| Self::same_path(p, path))
+    }
+
+    fn active_signature_help_is_current(
+        &self,
+        path: &Path,
+        pos: Position,
+        version: u64,
+    ) -> bool {
+        let Some(open) = self.active_doc() else {
+            return false;
+        };
+        let path_matches = open
+            .doc
+            .path
+            .as_deref()
+            .is_some_and(|p| Self::same_path(p, path));
+        !signature_help_response_is_stale(
+            path_matches,
+            version,
+            open.doc.version,
+            pos,
+            open.doc.cursor(),
+        )
     }
 
     fn doc_idx_current_version(&self, path: &Path, version: u64) -> Option<usize> {
+        if let Some(idx) = self.docs.iter().position(|o| {
+            o.doc.version == version && o.doc.path.as_deref() == Some(path)
+        }) {
+            return Some(idx);
+        }
         let key = Self::diag_key(path);
         self.docs.iter().position(|o| {
             o.doc.version == version
@@ -2809,14 +2924,13 @@ impl Workbench {
         let path_ok = open
             .doc
             .path
-            .as_ref()
-            .is_some_and(|p| p == path || (Self::diag_key(p) == Self::diag_key(path)));
+            .as_deref()
+            .is_some_and(|p| Self::same_path(p, path));
         if !path_ok || open.doc.version != version {
             return false;
         }
-        let key = Self::diag_key(path);
         self.hover_requested.as_ref().is_some_and(|(rp, rpos)| {
-            *rpos == pos && (*rp == path || Self::diag_key(rp) == key)
+            *rpos == pos && Self::same_path(rp, path)
         })
     }
 
@@ -3036,12 +3150,12 @@ impl Workbench {
                 pos,
                 version,
             } => {
-                if !self.active_doc_version_matches(&path, version) {
+                if !self.active_signature_help_is_current(&path, pos, version) {
                     return;
                 }
                 if result.is_null() {
                     if self.signature_help.as_ref().is_some_and(|s| {
-                        Self::diag_key(&s.path) == Self::diag_key(&path) && s.pos == pos
+                        Self::same_path(&s.path, &path) && s.pos == pos
                     }) {
                         self.signature_help = None;
                     }
@@ -3049,7 +3163,7 @@ impl Workbench {
                 }
                 let Some(data) = parse_signature_help(&result) else {
                     if self.signature_help.as_ref().is_some_and(|s| {
-                        Self::diag_key(&s.path) == Self::diag_key(&path) && s.pos == pos
+                        Self::same_path(&s.path, &path) && s.pos == pos
                     }) {
                         self.signature_help = None;
                     }
@@ -3153,13 +3267,13 @@ impl Workbench {
                 pos,
                 version,
             } => {
-                if !self.active_doc_version_matches(&path, version) {
+                if !self.active_signature_help_is_current(&path, pos, version) {
                     return;
                 }
                 let Ok(value) = result else {
                     self.status_message = Some("Signature help request failed".into());
                     if self.signature_help.as_ref().is_some_and(|s| {
-                        Self::diag_key(&s.path) == Self::diag_key(&path) && s.pos == pos
+                        Self::same_path(&s.path, &path) && s.pos == pos
                     }) {
                         self.signature_help = None;
                     }
@@ -3168,7 +3282,7 @@ impl Workbench {
                 if let Some(help) = parse_signature_help(&value) {
                     self.signature_help = Some(signature_help_state(help, pos, path));
                 } else if self.signature_help.as_ref().is_some_and(|s| {
-                    Self::diag_key(&s.path) == Self::diag_key(&path) && s.pos == pos
+                    Self::same_path(&s.path, &path) && s.pos == pos
                 }) {
                     self.signature_help = None;
                 }
@@ -3597,12 +3711,12 @@ impl Workbench {
         let Some(active) = self.active else {
             return;
         };
-        let active_key = self.docs[active]
+        let path_ok = self.docs[active]
             .doc
             .path
-            .as_ref()
-            .map(|p| Self::diag_key(p));
-        if active_key != Some(Self::diag_key(&state.path)) {
+            .as_deref()
+            .is_some_and(|p| Self::same_path(p, &state.path));
+        if !path_ok {
             self.completion = None;
             return;
         }
@@ -3898,9 +4012,11 @@ impl Workbench {
         let valid = {
             let open = &self.docs[idx];
             open.doc.version == hover.version
-                && open.doc.path.as_ref().is_some_and(|p| {
-                    p == &hover.path || Self::diag_key(p) == Self::diag_key(&hover.path)
-                })
+                && open
+                    .doc
+                    .path
+                    .as_deref()
+                    .is_some_and(|p| Self::same_path(p, &hover.path))
         };
         if !valid {
             self.hover = None;
@@ -3954,8 +4070,11 @@ impl Workbench {
         let state = self.signature_help.clone()?;
         let idx = self.active?;
         let open = &self.docs[idx];
-        if open.doc.path.as_ref().map(|p| Self::diag_key(p))
-            != Some(Self::diag_key(&state.path))
+        if !open
+            .doc
+            .path
+            .as_deref()
+            .is_some_and(|p| Self::same_path(p, &state.path))
         {
             return None;
         }
@@ -4100,12 +4219,24 @@ impl Workbench {
     // ---- diagnostics helpers ------------------------------------------------
 
     pub fn diagnostics_for(&self, path: &Path) -> Vec<Diagnostic> {
+        if self.diagnostics.is_empty() && self.task_diagnostics.is_empty() {
+            return Vec::new();
+        }
+        if let Some(hit) = self.diagnostics.get(path) {
+            let mut out = hit.clone();
+            if !self.task_diagnostics.is_empty() {
+                if let Some(extra) = self.task_diagnostics.get(&Self::diag_key(path)) {
+                    out.extend(extra.iter().cloned());
+                }
+            }
+            return out;
+        }
         let key = Self::diag_key(path);
-        let mut out = if let Some(hit) = self.diagnostics.get(path) {
-            hit.clone()
-        } else {
-            self.diagnostics.get(&key).cloned().unwrap_or_default()
-        };
+        let mut out = self
+            .diagnostics
+            .get(&key)
+            .cloned()
+            .unwrap_or_default();
         if let Some(extra) = self.task_diagnostics.get(&key) {
             out.extend(extra.iter().cloned());
         }
@@ -4593,6 +4724,39 @@ mod tests {
     }
 
     #[test]
+    fn signature_help_response_staleness_checks_path_version_and_position() {
+        let pos = Position::new(1, 2);
+        assert!(!signature_help_response_is_stale(true, 3, 3, pos, pos));
+        assert!(signature_help_response_is_stale(false, 3, 3, pos, pos));
+        assert!(signature_help_response_is_stale(true, 2, 3, pos, pos));
+        assert!(signature_help_response_is_stale(
+            true,
+            3,
+            3,
+            Position::new(1, 2),
+            Position::new(1, 3),
+        ));
+        assert!(signature_help_response_is_stale(
+            true,
+            3,
+            3,
+            Position::new(0, 2),
+            Position::new(1, 2),
+        ));
+    }
+
+    #[test]
+    fn same_path_compares_equal_paths_without_canonicalization() {
+        let a = Path::new("/no/such/bucode-path-a.rs");
+        let b = Path::new("/no/such/bucode-path-b.rs");
+        assert!(Workbench::same_path(a, a));
+        assert!(!Workbench::same_path(a, b));
+        // Canonical fallback still equates relative paths with their cwd.
+        let cwd = std::env::current_dir().unwrap();
+        assert!(Workbench::same_path(Path::new("."), &cwd));
+    }
+
+    #[test]
     fn raw_col_in_span_maps_columns_and_tab_halves() {
         assert_eq!(raw_col_in_span("abcdef", 0, 6, 0), Some(0));
         assert_eq!(raw_col_in_span("abcdef", 0, 6, 5), Some(5));
@@ -4793,5 +4957,27 @@ mod tests {
         queue_pending_format(key, Language::Rust, b, false);
         clear_lsp_thread_state(key);
         assert!(take_pending_formats(key, Language::Rust).is_empty());
+    }
+
+    #[test]
+    fn lsp_spawn_generation_rejects_stale_events_and_clears() {
+        let key = 1003usize;
+        clear_lsp_thread_state(key);
+        let first = next_spawn_generation(key, Language::Rust);
+        assert!(spawn_generation_matches(key, Language::Rust, first));
+        assert!(!spawn_generation_matches(key, Language::Python, first));
+
+        let second = next_spawn_generation(key, Language::Rust);
+        assert_ne!(first, second);
+        assert!(!spawn_generation_matches(key, Language::Rust, first));
+        assert!(spawn_generation_matches(key, Language::Rust, second));
+
+        clear_lsp_thread_state_for_lang(key, Language::Rust);
+        assert!(!spawn_generation_matches(key, Language::Rust, second));
+
+        let third = next_spawn_generation(key, Language::Python);
+        assert!(spawn_generation_matches(key, Language::Python, third));
+        clear_lsp_thread_state(key);
+        assert!(!spawn_generation_matches(key, Language::Python, third));
     }
 }
