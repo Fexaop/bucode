@@ -13,6 +13,7 @@
 use std::borrow::Cow;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::SystemTime;
 
 use regex::Regex;
@@ -95,10 +96,18 @@ enum Coalesce {
 }
 
 #[derive(Clone, Debug)]
-struct UndoEntry {
+struct UndoEdit {
     start: Position,
     old_text: String,
     new_text: String,
+}
+
+#[derive(Clone, Debug)]
+struct UndoEntry {
+    /// Edits in application order. Undo applies their inverses in reverse;
+    /// redo applies them forwards. Each start position is relative to the
+    /// document state at the time that edit was applied.
+    edits: Vec<UndoEdit>,
     before: Selection,
     after: Selection,
     coalesce: Coalesce,
@@ -174,7 +183,10 @@ pub fn byte_of_col(line: &str, col: usize) -> usize {
 }
 
 pub fn col_of_byte(line: &str, byte: usize) -> usize {
-    let byte = byte.min(line.len());
+    let mut byte = byte.min(line.len());
+    while byte > 0 && !line.is_char_boundary(byte) {
+        byte -= 1;
+    }
     if line.is_ascii() {
         return byte;
     }
@@ -294,7 +306,15 @@ fn is_word_char_with(c: char, pattern: Option<&Regex>) -> bool {
     }
 }
 
-fn builtin_auto_closing_pairs() -> Vec<AutoClosingPair> {
+fn single_char(text: &str) -> Option<char> {
+    let mut chars = text.chars();
+    match (chars.next(), chars.next()) {
+        (Some(ch), None) => Some(ch),
+        _ => None,
+    }
+}
+
+static BUILTIN_AUTO_CLOSING_PAIRS: LazyLock<Vec<AutoClosingPair>> = LazyLock::new(|| {
     [
         ("(", ")"),
         ("[", "]"),
@@ -309,13 +329,21 @@ fn builtin_auto_closing_pairs() -> Vec<AutoClosingPair> {
         close: close.to_string(),
     })
     .collect()
+});
+
+fn builtin_auto_closing_pairs() -> &'static [AutoClosingPair] {
+    &BUILTIN_AUTO_CLOSING_PAIRS
 }
 
-fn builtin_bracket_pairs() -> Vec<(String, String)> {
+static BUILTIN_BRACKET_PAIRS: LazyLock<Vec<(String, String)>> = LazyLock::new(|| {
     [("(", ")"), ("[", "]"), ("{", "}")]
         .into_iter()
         .map(|(open, close)| (open.to_string(), close.to_string()))
         .collect()
+});
+
+fn builtin_bracket_pairs() -> &'static [(String, String)] {
+    &BUILTIN_BRACKET_PAIRS
 }
 
 fn outdent_indent(leading: &str) -> String {
@@ -356,7 +384,9 @@ impl TextDocument {
             .map(Language::from_path)
             .unwrap_or(Language::Plain);
         let mut syntax = SyntaxHighlighter::new(language);
-        syntax.set_language(language, line_count);
+        // `new` already resolved the language's syntax; avoid a second
+        // registry lookup/lock and just initialize the per-line state.
+        syntax.reset(line_count);
         TextDocument {
             path,
             language,
@@ -417,6 +447,7 @@ impl TextDocument {
             self.clamp_pos(self.selection.anchor),
             self.clamp_pos(self.selection.cursor),
         );
+        self.goal_col = None;
         self.revision = 0;
         self.saved_revision = 0;
         self.next_revision = 1;
@@ -550,10 +581,10 @@ impl TextDocument {
         let cursor = self.cursor();
         let line_count = self.rope.line_count();
         let at = |p: Position| -> Option<char> {
-            if p.line >= line_count {
+            if p.line >= line_count || p.col >= self.line_len(p.line) {
                 return None;
             }
-            self.line(p.line).chars().nth(p.col)
+            self.rope.char_at(self.rope.line_start(p.line) + p.col)
         };
         let (start_pos, ch) = match at(cursor) {
             Some(ch) if pair(ch).is_some() => (cursor, ch),
@@ -596,14 +627,19 @@ impl TextDocument {
             let mut depth = 1i32;
             for li in (0..=start_pos.line).rev() {
                 let line = self.line(li);
+                let line_len = self.line_len(li);
                 let end_col = if li == start_pos.line {
-                    start_pos.col
+                    start_pos.col.min(line_len)
                 } else {
-                    line.chars().count()
+                    line_len
                 };
-                let chars: Vec<char> = line.chars().take(end_col).collect();
-                for col in (0..chars.len()).rev() {
-                    let c = chars[col];
+                let mut col = end_col;
+                for c in line
+                    .chars()
+                    .rev()
+                    .skip(line_len.saturating_sub(end_col))
+                {
+                    col -= 1;
                     scanned += 1;
                     if scanned > BRACKET_SCAN_LIMIT {
                         return None;
@@ -628,12 +664,13 @@ impl TextDocument {
             return out;
         }
         let ascii_ci = !case_sensitive && query.is_ascii();
-        let needle = if case_sensitive {
+        let needle_folded: Cow<'_, str> = if case_sensitive {
             Cow::Borrowed(query)
         } else {
-            Cow::Owned(query.to_lowercase())
+            Cow::Owned(query.chars().flat_map(|ch| ch.to_lowercase()).collect())
         };
-        let finder = memchr::memmem::Finder::new(needle.as_bytes());
+        let needle_chars = needle_folded.chars().count();
+        let finder = memchr::memmem::Finder::new(needle_folded.as_bytes());
         let qbytes = query.as_bytes();
         self.rope.for_each_line_while(|li, line| {
             if ascii_ci && line.is_ascii() {
@@ -671,30 +708,66 @@ impl TextDocument {
                 }
                 return true;
             }
-            let hay = if case_sensitive {
-                Cow::Borrowed(line)
-            } else {
-                Cow::Owned(line.to_lowercase())
-            };
-            let ascii = hay.is_ascii();
-            let hay_bytes = hay.as_bytes();
-            let mut from = 0;
-            while from <= hay_bytes.len() {
-                let Some(rel) = finder.find(&hay_bytes[from..]) else {
+            if case_sensitive {
+                let hay = line.as_bytes();
+                let mut from = 0usize;
+                let mut cursor_byte = 0usize;
+                let mut cursor_col = 0usize;
+                while from <= hay.len() {
+                    let Some(rel) = finder.find(&hay[from..]) else {
+                        break;
+                    };
+                    let bstart = from + rel;
+                    let bend = bstart + needle_folded.len();
+                    cursor_col += line[cursor_byte..bstart].chars().count();
+                    let start_col = cursor_col;
+                    let end_col = start_col + needle_chars;
+                    out.push(FindMatch {
+                        start: Position::new(li, start_col),
+                        end: Position::new(li, end_col),
+                    });
+                    if out.len() >= limit {
+                        return false;
+                    }
+                    from = bend.max(bstart + 1);
+                    cursor_byte = from;
+                    cursor_col = end_col;
+                }
+                return true;
+            }
+            // Case-insensitive on a non-ASCII line: lowercase may expand a
+            // character (İ -> i + combining dot), so keep a mapping from each
+            // folded character back to the original character index.
+            let mut folded = String::with_capacity(line.len());
+            let mut folded_orig: Vec<usize> = Vec::with_capacity(line.chars().count());
+            for (orig_idx, ch) in line.chars().enumerate() {
+                for lower in ch.to_lowercase() {
+                    folded.push(lower);
+                    folded_orig.push(orig_idx);
+                }
+            }
+            let line_chars = folded_orig.len();
+            let hay = folded.as_bytes();
+            let mut from = 0usize;
+            let mut cursor_byte = 0usize;
+            let mut folded_cursor = 0usize;
+            while from <= hay.len() {
+                let Some(rel) = finder.find(&hay[from..]) else {
                     break;
                 };
                 let bstart = from + rel;
-                let bend = bstart + needle.len();
-                let start_col = if ascii {
-                    bstart
-                } else {
-                    hay[..bstart].chars().count()
-                };
-                let end_col = if ascii {
-                    bend
-                } else {
-                    hay[..bend].chars().count()
-                };
+                let bend = bstart + needle_folded.len();
+                let folded_start =
+                    folded_cursor + folded[cursor_byte..bstart].chars().count();
+                let folded_end = folded_start + needle_chars;
+                let start_col = folded_orig
+                    .get(folded_start)
+                    .copied()
+                    .unwrap_or(line_chars.saturating_sub(1));
+                let end_col = folded_orig
+                    .get(folded_end.saturating_sub(1))
+                    .map(|orig| orig + 1)
+                    .unwrap_or(start_col);
                 out.push(FindMatch {
                     start: Position::new(li, start_col),
                     end: Position::new(li, end_col),
@@ -703,6 +776,8 @@ impl TextDocument {
                     return false;
                 }
                 from = bend.max(bstart + 1);
+                cursor_byte = from;
+                folded_cursor = folded_end;
             }
             true
         });
@@ -876,12 +951,13 @@ impl TextDocument {
                 pos = Position::new(pos.line - 1, self.line_len(pos.line - 1));
                 continue;
             }
-            let chars: Vec<char> = self.line(pos.line).chars().collect();
-            let mut i = pos.col;
-            while i > 0 && !is_word(chars[i - 1]) {
+            let len = self.line_len(pos.line);
+            let line_start = self.rope.line_start(pos.line);
+            let mut i = pos.col.min(len);
+            while i > 0 && !is_word(self.rope.char_at(line_start + i - 1).unwrap_or('\0')) {
                 i -= 1;
             }
-            while i > 0 && is_word(chars[i - 1]) {
+            while i > 0 && is_word(self.rope.char_at(line_start + i - 1).unwrap_or('\0')) {
                 i -= 1;
             }
             if i == pos.col {
@@ -900,21 +976,21 @@ impl TextDocument {
             if guard > 100_000 {
                 return pos;
             }
-            if pos.col >= self.line_len(pos.line) {
+            let len = self.line_len(pos.line);
+            if pos.col >= len {
                 if pos.line + 1 >= self.rope.line_count() {
                     return pos;
                 }
                 pos = Position::new(pos.line + 1, 0);
                 continue;
             }
-            let chars: Vec<char> = self.line(pos.line).chars().collect();
+            let line_start = self.rope.line_start(pos.line);
             let mut i = pos.col;
-            let len = chars.len();
             // skip punctuation/whitespace, then move to the end of the next word
-            while i < len && !is_word(chars[i]) {
+            while i < len && !is_word(self.rope.char_at(line_start + i).unwrap_or('\0')) {
                 i += 1;
             }
-            while i < len && is_word(chars[i]) {
+            while i < len && is_word(self.rope.char_at(line_start + i).unwrap_or('\0')) {
                 i += 1;
             }
             if i == pos.col {
@@ -938,39 +1014,41 @@ impl TextDocument {
         let pos = self.clamp_pos(pos);
         let pattern = self.language.language_configuration().and_then(|c| c.word_pattern);
         let is_word = |c: char| is_word_char_with(c, pattern.as_ref());
-        let chars: Vec<char> = self.line(pos.line).chars().collect();
-        let len = chars.len();
+        let len = self.line_len(pos.line);
         if len == 0 {
             self.set_cursor(pos, false);
             return;
         }
+        let line_start = self.rope.line_start(pos.line);
         let idx = pos.col.min(len.saturating_sub(1));
+        let ch_at = |i: usize| self.rope.char_at(line_start + i).unwrap_or('\0');
         let (mut s, mut e);
-        if is_word(chars[idx]) {
+        let start_ch = ch_at(idx);
+        if is_word(start_ch) {
             s = idx;
             e = idx + 1;
-            while s > 0 && is_word(chars[s - 1]) {
+            while s > 0 && is_word(ch_at(s - 1)) {
                 s -= 1;
             }
-            while e < len && is_word(chars[e]) {
+            while e < len && is_word(ch_at(e)) {
                 e += 1;
             }
-        } else if chars[idx].is_whitespace() {
+        } else if start_ch.is_whitespace() {
             s = idx;
             e = idx + 1;
-            while s > 0 && chars[s - 1].is_whitespace() {
+            while s > 0 && ch_at(s - 1).is_whitespace() {
                 s -= 1;
             }
-            while e < len && chars[e].is_whitespace() {
+            while e < len && ch_at(e).is_whitespace() {
                 e += 1;
             }
         } else {
             s = idx;
             e = idx + 1;
-            while s > 0 && !is_word(chars[s - 1]) && !chars[s - 1].is_whitespace() {
+            while s > 0 && !is_word(ch_at(s - 1)) && !ch_at(s - 1).is_whitespace() {
                 s -= 1;
             }
-            while e < len && !is_word(chars[e]) && !chars[e].is_whitespace() {
+            while e < len && !is_word(ch_at(e)) && !ch_at(e).is_whitespace() {
                 e += 1;
             }
         }
@@ -1091,93 +1169,357 @@ impl TextDocument {
                 Position::new(el, end.col.min(self.line_len(el))),
             )
         };
+        #[derive(Clone, Copy)]
+        enum EditKind {
+            None,
+            Main(usize),
+            RepeatStop(usize),
+            Mirror(usize),
+        }
+
+        struct PendingOp {
+            orig_start: usize,
+            orig_end: usize,
+            replacement: String,
+            new_len: usize,
+            kind: EditKind,
+        }
+
         let (start, end) = design;
         let edit_start_offset = self.offset_of(start);
         let edit_end_offset = self.offset_of(end);
         let inserted_chars = text.chars().count();
+        let was_snippet_active = self.snippet.is_some();
+
+        // Snapshot the snippet target and derive the new value before mutating
+        // the document. Collapsed point stops cover their current value text
+        // immediately before the point.
         let snippet_target = self.snippet.as_ref().and_then(|session| {
             let (ordinal, index) = session.edit_target(edit_start_offset, edit_end_offset)?;
             if index == 0 {
                 return None;
             }
-            let stop = session.stops.get(ordinal)?;
+            let (span_start, _) = session.stop_span(ordinal)?;
             let old_value = session.values.get(&index).cloned().unwrap_or_default();
-            let new_value = if stop.start == stop.end {
-                if edit_start_offset == stop.start && edit_end_offset == stop.end {
-                    format!("{old_value}{text}")
-                } else {
-                    old_value.clone()
-                }
-            } else if edit_start_offset == stop.start && edit_end_offset == stop.end {
-                text.to_string()
-            } else if edit_start_offset >= stop.start && edit_end_offset <= stop.end {
-                let old_chars: Vec<char> = old_value.chars().collect();
-                let rel_start = (edit_start_offset - stop.start).min(old_chars.len());
-                let rel_end = (edit_end_offset - stop.start).min(old_chars.len());
-                let mut value: String = old_chars.iter().take(rel_start).collect();
-                value.push_str(text);
-                value.extend(old_chars.iter().skip(rel_end));
-                value
-            } else {
-                old_value.clone()
-            };
+            let old_chars: Vec<char> = old_value.chars().collect();
+            let rel_start = edit_start_offset
+                .saturating_sub(span_start)
+                .min(old_chars.len());
+            let rel_end = edit_end_offset
+                .saturating_sub(span_start)
+                .min(old_chars.len());
+            let mut new_value: String = old_chars.iter().take(rel_start).collect();
+            new_value.push_str(text);
+            new_value.extend(old_chars.iter().skip(rel_end));
             Some((ordinal, index, new_value))
         });
+
+        // Repeated stops and transformed mirrors are extra edits that belong
+        // to the same undo entry as the main edit.
+        let mut ops: Vec<PendingOp> = Vec::new();
+        let mut main_kind = EditKind::None;
+        if let Some((ordinal, index, new_value)) = &snippet_target {
+            let session = self.snippet.as_ref().expect("snippet checked above");
+            main_kind = EditKind::Main(*ordinal);
+            for (other_ordinal, stop) in session.stops.iter().enumerate() {
+                if other_ordinal == *ordinal || stop.index != *index {
+                    continue;
+                }
+                let (s, e) = session
+                    .stop_span(other_ordinal)
+                    .unwrap_or((stop.start, stop.end));
+                let replacement = new_value.clone();
+                ops.push(PendingOp {
+                    orig_start: s,
+                    orig_end: e,
+                    new_len: replacement.chars().count(),
+                    replacement,
+                    kind: EditKind::RepeatStop(other_ordinal),
+                });
+            }
+            for (mirror_index, mirror) in session.mirrors.iter().enumerate() {
+                if mirror.index != *index {
+                    continue;
+                }
+                let replacement = apply_snippet_transform(
+                    new_value,
+                    &mirror.regex,
+                    &mirror.format,
+                    &mirror.options,
+                );
+                ops.push(PendingOp {
+                    orig_start: mirror.start,
+                    orig_end: mirror.end,
+                    new_len: replacement.chars().count(),
+                    replacement,
+                    kind: EditKind::Mirror(mirror_index),
+                });
+            }
+        }
+        ops.sort_by(|a, b| {
+            b.orig_start
+                .cmp(&a.orig_start)
+                .then_with(|| b.orig_end.cmp(&a.orig_end))
+        });
+
         let before = self.selection;
-        let old_text = self.replace_span_valid(start, end, text);
+        let main_old_text = self.replace_span_valid(start, end, text);
         let before_rev = self.revision;
         let after_rev = self.next_revision;
         self.next_revision = self.next_revision.wrapping_add(1);
         self.revision = after_rev;
         self.redo.clear();
-        let mut old_text = old_text;
+        let main_delta =
+            inserted_chars as isize - (edit_end_offset.saturating_sub(edit_start_offset)) as isize;
+        let mut undo_edits = vec![UndoEdit {
+            start,
+            old_text: main_old_text,
+            new_text: text.to_string(),
+        }];
+        let mut all_ops: Vec<PendingOp> = vec![PendingOp {
+            orig_start: edit_start_offset,
+            orig_end: edit_end_offset,
+            replacement: text.to_string(),
+            new_len: inserted_chars,
+            kind: main_kind,
+        }];
+
+        // selection_after is relative to the document after the main edit;
+        // track its offsets while the mirror/repeated-stop edits are applied.
+        let sel_anchor = self.clamp_pos(selection_after.anchor);
+        let sel_cursor = self.clamp_pos(selection_after.cursor);
+        let mut anchor_offset = self.offset_of(sel_anchor);
+        let mut cursor_offset = self.offset_of(sel_cursor);
+
+        // Move extra edits into post-main coordinates. They are disjoint from
+        // the main edit, so an extra before it is unchanged and one after it
+        // shifts by the main delta. Apply from the end of the document toward
+        // the start so the remaining coordinates stay valid.
+        let mut doc_ops: Vec<(usize, usize, PendingOp)> = Vec::new();
+        for op in ops {
+            let (doc_start, doc_end) = if op.orig_end <= edit_start_offset {
+                (op.orig_start, op.orig_end)
+            } else if op.orig_start >= edit_end_offset {
+                (
+                    (op.orig_start as isize + main_delta).max(0) as usize,
+                    (op.orig_end as isize + main_delta).max(0) as usize,
+                )
+            } else {
+                // Nested/overlapping snippet ranges are unusual; skipping is
+                // safer than corrupting unrelated text.
+                continue;
+            };
+            doc_ops.push((doc_start, doc_end, op));
+        }
+        doc_ops.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        for (doc_start, doc_end, op) in doc_ops {
+            let start_pos = self.position_of_offset(doc_start);
+            let end_pos = self.position_of_offset(doc_end);
+            let old_text = self.replace_span_valid(start_pos, end_pos, &op.replacement);
+            let delta = op.new_len as isize - doc_end.saturating_sub(doc_start) as isize;
+            if doc_end <= anchor_offset && delta != 0 {
+                anchor_offset = (anchor_offset as isize + delta).max(0) as usize;
+            }
+            if doc_end <= cursor_offset && delta != 0 {
+                cursor_offset = (cursor_offset as isize + delta).max(0) as usize;
+            }
+            undo_edits.push(UndoEdit {
+                start: start_pos,
+                old_text,
+                new_text: op.replacement.clone(),
+            });
+            all_ops.push(op);
+        }
+
+        // Recompute all snippet stop/mirror offsets against the final document
+        // in pre-edit coordinates. Offsets at an insertion point use left
+        // affinity for a range start and right affinity for a range end.
+        if let Some(session) = self.snippet.as_mut() {
+            let mut ordered: Vec<&PendingOp> = all_ops.iter().collect();
+            ordered.sort_by(|a, b| {
+                a.orig_start
+                    .cmp(&b.orig_start)
+                    .then_with(|| a.orig_end.cmp(&b.orig_end))
+            });
+            let map_offset = |p: usize, right_affinity: bool| -> usize {
+                let mut shift = 0isize;
+                for op in &ordered {
+                    if p < op.orig_start {
+                        return (p as isize + shift).max(0) as usize;
+                    }
+                    if p == op.orig_start && op.orig_start == op.orig_end {
+                        let start = (p as isize + shift).max(0) as usize;
+                        return if right_affinity {
+                            start + op.new_len
+                        } else {
+                            start
+                        };
+                    }
+                    if p <= op.orig_start {
+                        return (p as isize + shift).max(0) as usize;
+                    }
+                    if p <= op.orig_end {
+                        let start = (op.orig_start as isize + shift).max(0) as usize;
+                        return start + op.new_len;
+                    }
+                    shift += op.new_len as isize
+                        - (op.orig_end as isize - op.orig_start as isize);
+                }
+                (p as isize + shift).max(0) as usize
+            };
+
+            let old_effective: Vec<(usize, usize)> = (0..session.stops.len())
+                .map(|ordinal| {
+                    let stop = &session.stops[ordinal];
+                    session
+                        .stop_span(ordinal)
+                        .unwrap_or((stop.start, stop.end))
+                })
+                .collect();
+            let old_stops: Vec<(usize, usize)> = session
+                .stops
+                .iter()
+                .map(|stop| (stop.start, stop.end))
+                .collect();
+            let old_mirrors: Vec<(usize, usize)> = session
+                .mirrors
+                .iter()
+                .map(|mirror| (mirror.start, mirror.end))
+                .collect();
+
+            let mut stop_spans: Vec<(usize, usize)> = Vec::with_capacity(old_stops.len());
+            for (ordinal, &(old_start, old_end)) in old_stops.iter().enumerate() {
+                let (eff_start, eff_end) = old_effective[ordinal];
+                let was_point = old_start == old_end;
+                let mut span = if was_point {
+                    let point = map_offset(old_end, true);
+                    (point, point)
+                } else {
+                    (
+                        map_offset(old_start, false),
+                        map_offset(old_end, true),
+                    )
+                };
+                for op in &ordered {
+                    match op.kind {
+                        EditKind::Main(o) if o == ordinal => {
+                            if was_point {
+                                let point = map_offset(old_end, true);
+                                span = (point, point);
+                            } else if op.orig_start == eff_start && op.orig_end == eff_end {
+                                let point = map_offset(eff_end, true);
+                                span = (point, point);
+                            } else {
+                                span = (
+                                    map_offset(old_start, false),
+                                    map_offset(old_end, true),
+                                );
+                            }
+                        }
+                        EditKind::RepeatStop(o) if o == ordinal => {
+                            // Repeated stops receive the full replacement value
+                            // and collapse to a point at its end.
+                            let point = map_offset(op.orig_end, true);
+                            span = (point, point);
+                        }
+                        _ => {}
+                    }
+                }
+                stop_spans.push(span);
+            }
+            let mut mirror_spans: Vec<(usize, usize)> = old_mirrors
+                .iter()
+                .map(|&(start, end)| {
+                    (map_offset(start, false), map_offset(end, true))
+                })
+                .collect();
+            for op in &ordered {
+                if let EditKind::Mirror(mirror_index) = op.kind {
+                    if let Some(span) = mirror_spans.get_mut(mirror_index) {
+                        *span = (
+                            map_offset(op.orig_start, false),
+                            map_offset(op.orig_end, true),
+                        );
+                    }
+                }
+            }
+            for (stop, (s, e)) in session.stops.iter_mut().zip(stop_spans) {
+                stop.start = s;
+                stop.end = e;
+            }
+            for (mirror, (s, e)) in session.mirrors.iter_mut().zip(mirror_spans) {
+                mirror.start = s;
+                mirror.end = e;
+            }
+            if let Some((ordinal, index, new_value)) = snippet_target {
+                session.values.insert(index, new_value);
+                session.current = ordinal;
+            }
+        }
+
+        let anchor = self.position_of_offset(anchor_offset);
+        let cursor = self.position_of_offset(cursor_offset);
+        let after = Selection::between(self.clamp_pos(anchor), self.clamp_pos(cursor));
+
+        // Only plain single-edit entries created outside snippet mode may
+        // coalesce with the previous entry.
         let mut merged = false;
-        if let Some(last) = self.undo.last_mut() {
-            match coalesce {
-                Coalesce::Insert
-                    if last.coalesce == Coalesce::Insert && last.new_text.len() < 4096 =>
-                {
-                    if Self::end_of_text(last.start, &last.new_text) == start && start == end {
-                        last.new_text.push_str(text);
-                        last.after = selection_after;
-                        last.after_rev = after_rev;
-                        merged = true;
+        if !was_snippet_active && undo_edits.len() == 1 {
+            let current = &undo_edits[0];
+            if let Some(last) = self.undo.last_mut() {
+                if last.edits.len() == 1 {
+                    let edit = &mut last.edits[0];
+                    match coalesce {
+                        Coalesce::Insert
+                            if last.coalesce == Coalesce::Insert
+                                && edit.new_text.len() < 4096 =>
+                        {
+                            if Self::end_of_text(edit.start, &edit.new_text) == start
+                                && start == end
+                            {
+                                edit.new_text.push_str(&current.new_text);
+                                last.after = after;
+                                last.after_rev = after_rev;
+                                merged = true;
+                            }
+                        }
+                        Coalesce::Backspace
+                            if last.coalesce == Coalesce::Backspace && edit.new_text.is_empty() =>
+                        {
+                            if edit.start == end {
+                                edit.old_text = format!("{}{}", current.old_text, edit.old_text);
+                                edit.start = start;
+                                last.after = after;
+                                last.after_rev = after_rev;
+                                merged = true;
+                            }
+                        }
+                        Coalesce::Delete
+                            if last.coalesce == Coalesce::Delete && edit.new_text.is_empty() =>
+                        {
+                            if edit.start == start {
+                                edit.old_text.push_str(&current.old_text);
+                                last.after = after;
+                                last.after_rev = after_rev;
+                                merged = true;
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                Coalesce::Backspace
-                    if last.coalesce == Coalesce::Backspace && last.new_text.is_empty() =>
-                {
-                    if last.start == end {
-                        last.old_text = format!("{old_text}{}", last.old_text);
-                        last.start = start;
-                        last.after = selection_after;
-                        last.after_rev = after_rev;
-                        old_text = String::new();
-                        merged = true;
-                    }
-                }
-                Coalesce::Delete
-                    if last.coalesce == Coalesce::Delete && last.new_text.is_empty() =>
-                {
-                    if last.start == start {
-                        last.old_text.push_str(&old_text);
-                        last.after = selection_after;
-                        last.after_rev = after_rev;
-                        old_text = String::new();
-                        merged = true;
-                    }
-                }
-                _ => {}
             }
         }
         if !merged {
+            let entry_coalesce = if was_snippet_active || undo_edits.len() > 1 {
+                Coalesce::None
+            } else {
+                coalesce
+            };
             self.undo.push(UndoEntry {
-                start,
-                old_text,
-                new_text: text.to_string(),
+                edits: undo_edits,
                 before,
-                after: selection_after,
-                coalesce,
+                after,
+                coalesce: entry_coalesce,
                 before_rev,
                 after_rev,
             });
@@ -1185,86 +1527,8 @@ impl TextDocument {
                 self.undo.remove(0);
             }
         }
+        self.selection = after;
         self.refresh_dirty();
-        self.selection = Selection::between(
-            self.clamp_pos(selection_after.anchor),
-            self.clamp_pos(selection_after.cursor),
-        );
-        if let Some(snippet) = self.snippet.as_mut() {
-            snippet.after_edit(edit_start_offset, edit_end_offset, inserted_chars);
-            if let Some((ordinal, index, new_value)) = &snippet_target {
-                snippet.values.insert(*index, new_value.clone());
-                snippet.current = *ordinal;
-            }
-        }
-        if let Some((edited_ordinal, index, new_value)) = snippet_target {
-            let jobs: Vec<(usize, usize, String, Option<usize>)> = self
-                .snippet
-                .as_ref()
-                .map(|session| {
-                    let mut jobs: Vec<(usize, usize, String, Option<usize>)> = session
-                        .stops
-                        .iter()
-                        .enumerate()
-                        .filter(|(ordinal, stop)| {
-                            *ordinal != edited_ordinal && stop.index == index
-                        })
-                        .map(|(_, stop)| (stop.start, stop.end, text.to_string(), None))
-                        .collect();
-                    for (mirror_index, mirror) in session.mirrors.iter().enumerate() {
-                        if mirror.index == index {
-                            let transformed = apply_snippet_transform(
-                                &new_value,
-                                &mirror.regex,
-                                &mirror.format,
-                                &mirror.options,
-                            );
-                            jobs.push((
-                                mirror.start,
-                                mirror.end,
-                                transformed,
-                                Some(mirror_index),
-                            ));
-                        }
-                    }
-                    jobs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-                    jobs
-                })
-                .unwrap_or_default();
-            let mut anchor_offset = self.offset_of(self.selection.anchor);
-            let mut cursor_offset = self.offset_of(self.selection.cursor);
-            for (old_start, old_end, replacement, _) in &jobs {
-                let delta = replacement.chars().count() as isize
-                    - (old_end.saturating_sub(*old_start)) as isize;
-                if *old_end <= anchor_offset && delta != 0 {
-                    anchor_offset = (anchor_offset as isize + delta).max(0) as usize;
-                }
-                if *old_end <= cursor_offset && delta != 0 {
-                    cursor_offset = (cursor_offset as isize + delta).max(0) as usize;
-                }
-            }
-            for (old_start, old_end, replacement, mirror_index) in jobs {
-                let start_pos = self.position_of_offset(old_start);
-                let end_pos = self.position_of_offset(old_end);
-                self.replace_span(start_pos, end_pos, &replacement);
-                let inserted = replacement.chars().count();
-                if let Some(session) = self.snippet.as_mut() {
-                    session.after_edit(old_start, old_end, inserted);
-                    if let Some(mirror_index) = mirror_index {
-                        if let Some(mirror) = session.mirrors.get_mut(mirror_index) {
-                            mirror.start = old_start;
-                            mirror.end = old_start + inserted;
-                        }
-                    }
-                }
-            }
-            if !self.snippet.as_ref().is_some_and(|s| s.stops.is_empty()) {
-                let anchor = self.position_of_offset(anchor_offset);
-                let cursor = self.position_of_offset(cursor_offset);
-                self.selection = Selection::between(anchor, cursor);
-            }
-            self.refresh_dirty();
-        }
         self.goal_col = None;
     }
 
@@ -1324,7 +1588,11 @@ impl TextDocument {
         };
         let base = self.offset_of(start);
         if snippet.text.is_empty() {
-            self.set_cursor(start, false);
+            if start != end {
+                self.apply_edit(start, end, "");
+            } else {
+                self.set_cursor(start, false);
+            }
         } else {
             self.apply_edit(start, end, &snippet.text);
         }
@@ -1479,64 +1747,90 @@ impl TextDocument {
             return;
         }
         let config = self.language.language_configuration();
-        let pairs = config
-            .as_ref()
-            .and_then(|c| c.auto_closing_pairs.clone())
-            .unwrap_or_else(builtin_auto_closing_pairs);
+        let pairs: &[AutoClosingPair] =
+            match config.as_ref().and_then(|c| c.auto_closing_pairs.as_deref()) {
+                Some(pairs) => pairs,
+                None => builtin_auto_closing_pairs(),
+            };
         let c = self.cursor();
-        let line = self.line(c.line).to_string();
-        let chars: Vec<char> = line.chars().collect();
-        let next = chars.get(c.col).copied();
-        let prev = c.col.checked_sub(1).and_then(|i| chars.get(i)).copied();
+        let line_len = self.line_len(c.line);
+        let line_start = self.rope.line_start(c.line);
+        let next = if c.col < line_len {
+            self.rope.char_at(line_start + c.col)
+        } else {
+            None
+        };
+        let prev = if c.col > 0 {
+            self.rope.char_at(line_start + c.col - 1)
+        } else {
+            None
+        };
 
-        if next == Some(ch) {
-            let ch_string = ch.to_string();
-            if pairs.iter().any(|pair| pair.close == ch_string) {
-                self.set_cursor(Position::new(c.line, c.col + 1), false);
-                return;
-            }
+        if next == Some(ch)
+            && pairs
+                .iter()
+                .any(|pair| single_char(&pair.close) == Some(ch))
+        {
+            self.set_cursor(Position::new(c.line, c.col + 1), false);
+            return;
         }
-        let before_with_char: String = chars
-            .iter()
-            .take(c.col)
-            .copied()
-            .chain(std::iter::once(ch))
-            .collect();
         let mut matched: Option<&AutoClosingPair> = None;
-        for pair in &pairs {
-            let mut open_chars = pair.open.chars();
-            if !pair.open.is_empty()
-                && open_chars.next() == Some(ch)
-                && open_chars.next().is_none()
-            {
+        for pair in pairs {
+            if single_char(&pair.open) == Some(ch) {
                 matched = Some(pair);
                 break;
             }
         }
         if matched.is_none() {
-            for pair in &pairs {
-                if pair.open.chars().count() > 1 && before_with_char.ends_with(&pair.open) {
-                    matched = Some(pair);
-                    break;
+            for pair in pairs {
+                if pair.open.chars().count() > 1 {
+                    let mut open_rev = pair.open.chars().rev();
+                    if open_rev.next() != Some(ch) {
+                        continue;
+                    }
+                    let mut pos = c.col;
+                    let mut ok = true;
+                    for expected in open_rev {
+                        if pos == 0 {
+                            ok = false;
+                            break;
+                        }
+                        pos -= 1;
+                        if self.rope.char_at(line_start + pos) != Some(expected) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        matched = Some(pair);
+                        break;
+                    }
                 }
             }
         }
         if let Some(pair) = matched {
-            let quote = pair.open == pair.close && pair.open.chars().count() == 1;
+            let quote = pair.open == pair.close && single_char(&pair.open).is_some();
             let before_ok = !quote || !prev.is_some_and(|p| p.is_alphanumeric() || p == '_');
             let close_first = pair.close.chars().next();
+            let suffix_matches = |pattern: &str| -> bool {
+                let mut col = c.col;
+                for expected in pattern.chars() {
+                    if col >= line_len
+                        || self.rope.char_at(line_start + col) != Some(expected)
+                    {
+                        return false;
+                    }
+                    col += 1;
+                }
+                true
+            };
             let after_ok = match next {
                 None => true,
                 Some(n) => {
                     n.is_whitespace()
                         || matches!(n, ')' | ']' | '}' | ',' | ';' | ':' | '.')
                         || (quote && Some(n) == close_first)
-                        || (pair.close.chars().count() > 1
-                            && chars
-                                .iter()
-                                .skip(c.col)
-                                .collect::<String>()
-                                .starts_with(&pair.close))
+                        || (pair.close.chars().count() > 1 && suffix_matches(&pair.close))
                 }
             };
             if before_ok && after_ok {
@@ -1556,6 +1850,13 @@ impl TextDocument {
             return false;
         };
         let prefix_core = prefix.trim_end();
+        if prefix_core.is_empty() {
+            return false;
+        }
+        let no_indent = self
+            .language
+            .language_configuration()
+            .is_some_and(|config| config.line_comment_no_indent);
         let (first, last) = match self.selected_range() {
             Some((s, e)) => {
                 let mut last = e.line;
@@ -1570,6 +1871,17 @@ impl TextDocument {
         let end = Position::new(last, self.line_len(last));
         let old = self.slice(start, end);
         let old_lines: Vec<&str> = old.split('\n').collect();
+
+        // Character column of `prefix_core` when it follows only leading
+        // whitespace on `line`.
+        let comment_start = |line: &str| -> Option<usize> {
+            let trimmed = line.trim_start();
+            if !trimmed.starts_with(prefix_core) {
+                return None;
+            }
+            Some(line[..line.len() - trimmed.len()].chars().count())
+        };
+
         let non_empty: Vec<usize> = old_lines
             .iter()
             .enumerate()
@@ -1579,26 +1891,45 @@ impl TextDocument {
         let all_commented = !non_empty.is_empty()
             && non_empty
                 .iter()
-                .all(|&i| old_lines[i].trim_start().starts_with(prefix_core));
+                .all(|&i| comment_start(old_lines[i]).is_some());
 
-        let mut removed = vec![0usize; old_lines.len()];
+        #[derive(Clone, Copy)]
+        enum Change {
+            None,
+            Insert { at: usize, count: usize },
+            Remove { at: usize, count: usize },
+        }
+        let prefix_chars = prefix.chars().count();
+        let mut changes: Vec<Change> = Vec::with_capacity(old_lines.len());
         let new_lines: Vec<String> = old_lines
             .iter()
-            .enumerate()
-            .map(|(k, line)| {
+            .map(|line| {
                 if all_commented {
-                    if let Some(pos) = line.find(prefix_core) {
-                        let mut cut = pos + prefix_core.len();
-                        if line[cut..].starts_with(' ') {
-                            cut += 1;
-                        }
-                        removed[k] = cut;
-                        format!("{}{}", &line[..pos], &line[cut..])
-                    } else {
-                        (*line).to_string()
+                    let Some(indent_chars) = comment_start(line) else {
+                        changes.push(Change::None);
+                        return (*line).to_string();
+                    };
+                    let byte_at = byte_of_col(line, indent_chars);
+                    let rest = &line[byte_at..];
+                    let mut cut = prefix_core.len();
+                    if rest[cut..].starts_with(' ') {
+                        cut += 1;
                     }
+                    let removed_chars = rest[..cut].chars().count();
+                    changes.push(Change::Remove {
+                        at: indent_chars,
+                        count: removed_chars,
+                    });
+                    format!("{}{}", &line[..byte_at], &line[byte_at + cut..])
                 } else {
-                    format!("{prefix}{line}")
+                    let indent_chars = line.chars().take_while(|ch| ch.is_whitespace()).count();
+                    let insert_col = if no_indent { 0 } else { indent_chars };
+                    let byte = byte_of_col(line, insert_col);
+                    changes.push(Change::Insert {
+                        at: insert_col,
+                        count: prefix_chars,
+                    });
+                    format!("{}{}{}", &line[..byte], prefix, &line[byte..])
                 }
             })
             .collect();
@@ -1607,11 +1938,25 @@ impl TextDocument {
             if p.line < first || p.line > last {
                 return p;
             }
-            let k = (p.line - first).min(removed.len().saturating_sub(1));
-            if all_commented {
-                Position::new(p.line, p.col.saturating_sub(removed[k]))
-            } else {
-                Position::new(p.line, p.col + prefix.chars().count())
+            match changes
+                .get(p.line - first)
+                .copied()
+                .unwrap_or(Change::None)
+            {
+                Change::None => p,
+                Change::Insert { at, count } => Position::new(
+                    p.line,
+                    if p.col >= at { p.col + count } else { p.col },
+                ),
+                Change::Remove { at, count } => {
+                    if p.col >= at + count {
+                        Position::new(p.line, p.col - count)
+                    } else if p.col > at {
+                        Position::new(p.line, at)
+                    } else {
+                        p
+                    }
+                }
             }
         };
         let anchor = adjust(self.selection.anchor);
@@ -1634,22 +1979,48 @@ impl TextDocument {
                 (c, c)
             }
         };
-        let line = self.line(s.line).to_string();
-        let leading: String = line
-            .chars()
-            .take_while(|c| *c == ' ' || *c == '\t')
-            .collect();
-        let before_cursor: String = line.chars().take(s.col).collect();
-        let after_cursor: String = line.chars().skip(s.col).collect();
-        let previous_line: String = if s.line > 0 {
-            self.line(s.line - 1).to_string()
-        } else {
-            String::new()
-        };
         let config = self.language.language_configuration();
+        let on_enter_rules = config
+            .as_ref()
+            .map(|cfg| cfg.on_enter_rules.as_slice())
+            .unwrap_or(&[]);
+        let indentation_rules = config.as_ref().and_then(|c| {
+            c.indentation_rules.as_ref().filter(|rules| {
+                rules.increase_indent.is_some()
+                    || rules.decrease_indent.is_some()
+                    || rules.indent_next_line.is_some()
+                    || rules.unindented_line.is_some()
+            })
+        });
+        let line_len = self.line_len(s.line);
+        let line_start = self.rope.line_start(s.line);
+        let mut leading = String::new();
+        for col in 0..line_len {
+            match self.rope.char_at(line_start + col) {
+                Some(ch) if ch == ' ' || ch == '\t' => leading.push(ch),
+                _ => break,
+            }
+        }
+        // Full-line strings are only needed by regex-based rules.
+        let line = if !on_enter_rules.is_empty() || indentation_rules.is_some() {
+            Some(self.line(s.line).to_string())
+        } else {
+            None
+        };
 
-        if let Some(rule) = config.as_ref().and_then(|cfg| {
-            cfg.on_enter_rules.iter().find(|rule| {
+        if !on_enter_rules.is_empty() {
+            let line_text = line.as_deref().unwrap_or("");
+            let before_cursor: String = line_text.chars().take(s.col).collect();
+            let after_cursor: String = line_text.chars().skip(s.col).collect();
+            let need_previous = on_enter_rules
+                .iter()
+                .any(|rule| rule.previous_line_text.is_some());
+            let previous_line = if need_previous && s.line > 0 {
+                self.line(s.line - 1).to_string()
+            } else {
+                String::new()
+            };
+            if let Some(rule) = on_enter_rules.iter().find(|rule| {
                 rule.before_text.is_match(&before_cursor)
                     && rule
                         .after_text
@@ -1659,102 +2030,137 @@ impl TextDocument {
                         .previous_line_text
                         .as_ref()
                         .is_none_or(|re| re.is_match(&previous_line))
-            })
-        }) {
-            let action = &rule.action;
-            let append = action.append_text.as_deref().unwrap_or("");
-            let (indent, trailing, cursor) = match action.indent_action {
-                IndentAction::None => {
-                    let indent = trim_indent_chars(leading, action.remove_text);
-                    let col = indent.chars().count() + append.chars().count();
-                    (indent, String::new(), Position::new(s.line + 1, col))
-                }
-                IndentAction::Indent => {
-                    let indent =
-                        trim_indent_chars(format!("{leading}{INDENT}"), action.remove_text);
-                    let col = indent.chars().count() + append.chars().count();
-                    (indent, String::new(), Position::new(s.line + 1, col))
-                }
-                IndentAction::IndentOutdent => {
-                    let indent =
-                        trim_indent_chars(format!("{leading}{INDENT}"), action.remove_text);
-                    let col = indent.chars().count() + append.chars().count();
-                    (
-                        indent,
-                        format!("\n{leading}"),
-                        Position::new(s.line + 1, col),
-                    )
-                }
-                IndentAction::Outdent => {
-                    let indent =
-                        trim_indent_chars(outdent_indent(&leading), action.remove_text);
-                    let col = indent.chars().count() + append.chars().count();
-                    (indent, String::new(), Position::new(s.line + 1, col))
-                }
-            };
-            let text = format!("\n{indent}{append}{trailing}");
-            self.commit(s, e, &text, Selection::new(cursor), Coalesce::None);
-            return;
+            }) {
+                let action = &rule.action;
+                let append = action.append_text.as_deref().unwrap_or("");
+                let (indent, trailing, cursor) = match action.indent_action {
+                    IndentAction::None => {
+                        let indent = trim_indent_chars(leading, action.remove_text);
+                        let col = indent.chars().count() + append.chars().count();
+                        (indent, String::new(), Position::new(s.line + 1, col))
+                    }
+                    IndentAction::Indent => {
+                        let indent =
+                            trim_indent_chars(format!("{leading}{INDENT}"), action.remove_text);
+                        let col = indent.chars().count() + append.chars().count();
+                        (indent, String::new(), Position::new(s.line + 1, col))
+                    }
+                    IndentAction::IndentOutdent => {
+                        let indent =
+                            trim_indent_chars(format!("{leading}{INDENT}"), action.remove_text);
+                        let col = indent.chars().count() + append.chars().count();
+                        (
+                            indent,
+                            format!("\n{leading}"),
+                            Position::new(s.line + 1, col),
+                        )
+                    }
+                    IndentAction::Outdent => {
+                        let indent =
+                            trim_indent_chars(outdent_indent(&leading), action.remove_text);
+                        let col = indent.chars().count() + append.chars().count();
+                        (indent, String::new(), Position::new(s.line + 1, col))
+                    }
+                };
+                let text = format!("\n{indent}{append}{trailing}");
+                self.commit(s, e, &text, Selection::new(cursor), Coalesce::None);
+                return;
+            }
         }
 
-        let bracket_pairs = config
-            .as_ref()
-            .and_then(|c| c.brackets.clone())
-            .unwrap_or_else(builtin_bracket_pairs);
-        let next_char = after_cursor.chars().next();
-        let before_trimmed = before_cursor.trim_end();
+        let bracket_pairs: &[(String, String)] =
+            match config.as_ref().and_then(|c| c.brackets.as_deref()) {
+                Some(pairs) => pairs,
+                None => builtin_bracket_pairs(),
+            };
+        let next_char = if s.col < line_len {
+            self.rope.char_at(line_start + s.col)
+        } else {
+            None
+        };
+        let mut trimmed_end = s.col.min(line_len);
+        while trimmed_end > 0 {
+            match self.rope.char_at(line_start + trimmed_end - 1) {
+                Some(ch) if ch.is_whitespace() => trimmed_end -= 1,
+                _ => break,
+            }
+        }
+        let prefix_ends_with = |pattern: &str| -> bool {
+            let count = pattern.chars().count();
+            if count == 0 || count > trimmed_end {
+                return false;
+            }
+            let start = trimmed_end - count;
+            pattern.chars().enumerate().all(|(k, expected)| {
+                self.rope.char_at(line_start + start + k) == Some(expected)
+            })
+        };
+        let suffix_after_ws_starts_with = |pattern: &str| -> bool {
+            if pattern.is_empty() {
+                return true;
+            }
+            let mut col = s.col.min(line_len);
+            while col < line_len {
+                if self
+                    .rope
+                    .char_at(line_start + col)
+                    .is_some_and(|ch| ch.is_whitespace())
+                {
+                    col += 1;
+                } else {
+                    break;
+                }
+            }
+            pattern.chars().enumerate().all(|(k, expected)| {
+                let idx = col + k;
+                idx < line_len && self.rope.char_at(line_start + idx) == Some(expected)
+            })
+        };
         let closes = bracket_pairs.iter().any(|(_, close)| {
             if close.is_empty() {
                 false
             } else if close.chars().count() == 1 {
                 next_char == close.chars().next()
             } else {
-                after_cursor.trim_start().starts_with(close.as_str())
+                suffix_after_ws_starts_with(close)
             }
         });
         let matched_bracket = bracket_pairs.iter().any(|(open, close)| {
-            if open.is_empty() || close.is_empty() || !before_trimmed.ends_with(open.as_str()) {
+            if open.is_empty() || close.is_empty() || !prefix_ends_with(open) {
                 return false;
             }
             if close.chars().count() == 1 {
                 next_char == close.chars().next()
             } else {
-                after_cursor.trim_start().starts_with(close.as_str())
+                suffix_after_ws_starts_with(close)
             }
         });
         let fallback_opens = bracket_pairs
             .iter()
-            .any(|(open, _)| !open.is_empty() && before_trimmed.ends_with(open.as_str()))
-            || (self.language == Language::Python && before_trimmed.ends_with(':'));
+            .any(|(open, _)| !open.is_empty() && prefix_ends_with(open))
+            || (self.language == Language::Python && prefix_ends_with(":"));
 
-        let indentation_rules = config.as_ref().and_then(|c| {
-            c.indentation_rules.as_ref().filter(|rules| {
-                rules.increase_indent.is_some()
-                    || rules.decrease_indent.is_some()
-                    || rules.indent_next_line.is_some()
-                    || rules.unindented_line.is_some()
-            })
-        });
         let (base_indent, extra) = if let Some(rules) = indentation_rules {
+            let line_text = line.as_deref().unwrap_or("");
             let unindented = rules
                 .unindented_line
                 .as_ref()
-                .is_some_and(|re| re.is_match(&line));
+                .is_some_and(|re| re.is_match(line_text));
             if unindented {
                 (leading, false)
             } else {
                 let decrease = rules
                     .decrease_indent
                     .as_ref()
-                    .is_some_and(|re| re.is_match(&line));
+                    .is_some_and(|re| re.is_match(line_text));
                 let increase = rules
                     .increase_indent
                     .as_ref()
-                    .is_some_and(|re| re.is_match(&line));
+                    .is_some_and(|re| re.is_match(line_text));
                 let indent_next = rules
                     .indent_next_line
                     .as_ref()
-                    .is_some_and(|re| re.is_match(&line));
+                    .is_some_and(|re| re.is_match(line_text));
                 let base = if decrease {
                     outdent_indent(&leading)
                 } else {
@@ -1795,22 +2201,23 @@ impl TextDocument {
             // Backspace between an empty configured pair deletes both characters.
             let is_pair = {
                 let config = self.language.language_configuration();
-                let pairs = config
-                    .as_ref()
-                    .and_then(|c| c.auto_closing_pairs.clone())
-                    .unwrap_or_else(builtin_auto_closing_pairs);
-                let line = self.line(c.line);
-                let chars: Vec<char> = line.chars().collect();
-                let prev = chars.get(c.col - 1).copied();
-                let next = chars.get(c.col).copied();
+                let pairs: &[AutoClosingPair] =
+                    match config.as_ref().and_then(|c| c.auto_closing_pairs.as_deref()) {
+                        Some(pairs) => pairs,
+                        None => builtin_auto_closing_pairs(),
+                    };
+                let line_len = self.line_len(c.line);
+                let line_start = self.rope.line_start(c.line);
+                let prev = self.rope.char_at(line_start + c.col - 1);
+                let next = if c.col < line_len {
+                    self.rope.char_at(line_start + c.col)
+                } else {
+                    None
+                };
                 match (prev, next) {
                     (Some(prev), Some(next)) => pairs.iter().any(|pair| {
-                        let mut open = pair.open.chars();
-                        let mut close = pair.close.chars();
-                        open.next() == Some(prev)
-                            && open.next().is_none()
-                            && close.next() == Some(next)
-                            && close.next().is_none()
+                        single_char(&pair.open) == Some(prev)
+                            && single_char(&pair.close) == Some(next)
                     }),
                     _ => false,
                 }
@@ -1859,12 +2266,13 @@ impl TextDocument {
         }
         let pattern = self.language.language_configuration().and_then(|c| c.word_pattern);
         let is_word = |c: char| is_word_char_with(c, pattern.as_ref());
-        let chars: Vec<char> = self.line(c.line).chars().collect();
-        let mut i = c.col.min(chars.len());
-        while i > 0 && !is_word(chars[i - 1]) {
+        let len = self.line_len(c.line);
+        let line_start = self.rope.line_start(c.line);
+        let mut i = c.col.min(len);
+        while i > 0 && !is_word(self.rope.char_at(line_start + i - 1).unwrap_or('\0')) {
             i -= 1;
         }
-        while i > 0 && is_word(chars[i - 1]) {
+        while i > 0 && is_word(self.rope.char_at(line_start + i - 1).unwrap_or('\0')) {
             i -= 1;
         }
         if i == c.col {
@@ -2009,21 +2417,23 @@ impl TextDocument {
     }
 
     pub fn undo(&mut self) -> bool {
-        let Some(entry) = self.undo.pop() else {
+        let Some(mut entry) = self.undo.pop() else {
             return false;
         };
         self.snippet = None;
-        let end_new = Self::end_of_text(entry.start, &entry.new_text);
-        self.replace_span(entry.start, end_new, &entry.old_text);
+        let edits = std::mem::take(&mut entry.edits);
+        for edit in edits.iter().rev() {
+            let end_new = Self::end_of_text(edit.start, &edit.new_text);
+            self.replace_span(edit.start, end_new, &edit.old_text);
+        }
+        entry.edits = edits;
         self.selection = Selection::between(
             self.clamp_pos(entry.before.anchor),
             self.clamp_pos(entry.before.cursor),
         );
         let before_rev = entry.before_rev;
-        self.redo.push(UndoEntry {
-            coalesce: Coalesce::None,
-            ..entry
-        });
+        entry.coalesce = Coalesce::None;
+        self.redo.push(entry);
         self.revision = before_rev;
         self.goal_col = None;
         self.refresh_dirty();
@@ -2031,21 +2441,23 @@ impl TextDocument {
     }
 
     pub fn redo(&mut self) -> bool {
-        let Some(entry) = self.redo.pop() else {
+        let Some(mut entry) = self.redo.pop() else {
             return false;
         };
         self.snippet = None;
-        let end_old = Self::end_of_text(entry.start, &entry.old_text);
-        self.replace_span(entry.start, end_old, &entry.new_text);
+        let edits = std::mem::take(&mut entry.edits);
+        for edit in edits.iter() {
+            let end_old = Self::end_of_text(edit.start, &edit.old_text);
+            self.replace_span(edit.start, end_old, &edit.new_text);
+        }
+        entry.edits = edits;
         self.selection = Selection::between(
             self.clamp_pos(entry.after.anchor),
             self.clamp_pos(entry.after.cursor),
         );
         let after_rev = entry.after_rev;
-        self.undo.push(UndoEntry {
-            coalesce: Coalesce::None,
-            ..entry
-        });
+        entry.coalesce = Coalesce::None;
+        self.undo.push(entry);
         self.revision = after_rev;
         self.goal_col = None;
         self.refresh_dirty();
@@ -2829,6 +3241,291 @@ mod tests {
         d.set_cursor(Position::new(0, 0), false);
         d.move_cursor(Motion::WordRight, false);
         assert_eq!(d.cursor(), Position::new(0, 7));
+        crate::model::syntax::set_runtime_language_configuration(id, None);
+    }
+
+    #[test]
+    fn snippet_mirror_and_repeated_stop_updates_are_atomic_for_undo_redo() {
+        let mut d = doc("");
+        assert!(d.insert_snippet("${1:name} = $1;", None));
+        assert_eq!(d.text(), "name = name;");
+        d.type_char('f');
+        assert_eq!(d.text(), "f = f;");
+        assert_eq!(d.cursor(), Position::new(0, 1));
+        d.type_char('n');
+        assert_eq!(d.text(), "fn = fn;");
+        assert!(d.undo());
+        assert_eq!(d.text(), "f = f;");
+        assert_eq!(d.selection, Selection::new(Position::new(0, 1)));
+        assert!(d.undo());
+        assert_eq!(d.text(), "name = name;");
+        assert_eq!(
+            d.selection,
+            Selection::between(Position::new(0, 0), Position::new(0, 4))
+        );
+        assert!(!d.snippet_active());
+        assert!(d.redo());
+        assert_eq!(d.text(), "f = f;");
+        assert_eq!(d.cursor(), Position::new(0, 1));
+        assert!(d.redo());
+        assert_eq!(d.text(), "fn = fn;");
+        assert_eq!(d.cursor(), Position::new(0, 2));
+
+        // Editing the second occurrence also updates the first one in the
+        // same undo entry.
+        let mut second = doc("");
+        assert!(second.insert_snippet("${1:name} = $1;", None));
+        second.set_selection(Position::new(0, 7), Position::new(0, 11));
+        second.type_char('f');
+        assert_eq!(second.text(), "f = f;");
+        assert!(second.undo());
+        assert_eq!(second.text(), "name = name;");
+        assert!(second.redo());
+        assert_eq!(second.text(), "f = f;");
+
+        // Transformed mirrors are reverted/reapplied with the main edit.
+        let mut t = doc("");
+        assert!(t.insert_snippet("${1:foo} ${1/(.*)/${1:/upcase}/}", None));
+        assert_eq!(t.text(), "foo FOO");
+        t.type_char('b');
+        assert_eq!(t.text(), "b B");
+        t.type_char('a');
+        assert_eq!(t.text(), "ba BA");
+        assert!(t.undo());
+        assert_eq!(t.text(), "b B");
+        assert!(t.undo());
+        assert_eq!(t.text(), "foo FOO");
+        assert_eq!(
+            t.selection,
+            Selection::between(Position::new(0, 0), Position::new(0, 3))
+        );
+        assert!(t.redo());
+        assert_eq!(t.text(), "b B");
+        assert!(t.redo());
+        assert_eq!(t.text(), "ba BA");
+
+        // A mirror before the edited stop must still be restored atomically.
+        let mut before = doc("");
+        assert!(before.insert_snippet("${1/(.*)/${1:/upcase}/} $1", None));
+        before.type_char('a');
+        assert_eq!(before.text(), "A a");
+        assert!(before.undo());
+        assert_eq!(before.text(), " ");
+        assert!(before.redo());
+        assert_eq!(before.text(), "A a");
+    }
+
+    #[test]
+    fn snippet_point_stop_edits_track_value_span_and_undo() {
+        let mut d = doc("");
+        assert!(d.insert_snippet("$1", None));
+        d.type_char('a');
+        d.type_char('b');
+        d.type_char('c');
+        assert_eq!(d.text(), "abc");
+        assert_eq!(d.cursor(), Position::new(0, 3));
+        d.delete_backward();
+        assert_eq!(d.text(), "ab");
+        assert_eq!(d.cursor(), Position::new(0, 2));
+        assert!(d.undo());
+        assert_eq!(d.text(), "abc");
+        assert!(d.undo());
+        assert_eq!(d.text(), "ab");
+        assert!(d.undo());
+        assert_eq!(d.text(), "a");
+        assert!(d.undo());
+        assert_eq!(d.text(), "");
+
+        // Inserting in the middle of a non-collapsed placeholder keeps the
+        // stop range covering the whole updated value.
+        let mut inside = doc("");
+        assert!(inside.insert_snippet("${1:abc}", None));
+        inside.set_cursor(Position::new(0, 1), false);
+        inside.type_char('X');
+        assert_eq!(inside.text(), "aXbc");
+        assert!(inside.snippet_active());
+        inside.set_cursor(Position::new(0, 4), false);
+        inside.type_char('!');
+        assert_eq!(inside.text(), "aXbc!");
+        assert!(inside.undo());
+        assert_eq!(inside.text(), "aXbc");
+        assert!(inside.undo());
+        assert_eq!(inside.text(), "abc");
+    }
+
+    #[test]
+    fn empty_snippet_deletes_nonempty_selection() {
+        let mut d = doc("hello");
+        d.set_selection(Position::new(0, 0), Position::new(0, 5));
+        assert!(d.insert_snippet("", None));
+        assert_eq!(d.text(), "");
+        assert_eq!(d.cursor(), Position::new(0, 0));
+        assert!(!d.snippet_active());
+        assert!(d.undo());
+        assert_eq!(d.text(), "hello");
+        assert_eq!(
+            d.selection,
+            Selection::between(Position::new(0, 0), Position::new(0, 5))
+        );
+    }
+
+    #[test]
+    fn toggle_line_comment_respects_indentation_no_indent_and_unicode_columns() {
+        let mut indented = TextDocument::from_text(
+            Some(PathBuf::from("a.rs")),
+            "  let a = 1;\n\tlet b = 2;",
+        );
+        indented.set_selection(Position::new(0, 2), Position::new(1, 5));
+        let before_selection = indented.selection;
+        assert!(indented.toggle_line_comment());
+        assert_eq!(indented.text(), "  // let a = 1;\n\t// let b = 2;");
+        assert!(indented.toggle_line_comment());
+        assert_eq!(indented.text(), "  let a = 1;\n\tlet b = 2;");
+        assert_eq!(indented.selection, before_selection);
+
+        let mut unicode = TextDocument::from_text(
+            Some(PathBuf::from("a.rs")),
+            "  // héllo",
+        );
+        unicode.set_cursor(Position::new(0, 10), false);
+        assert!(unicode.toggle_line_comment());
+        assert_eq!(unicode.text(), "  héllo");
+        assert_eq!(unicode.cursor(), Position::new(0, 7));
+        assert!(unicode.toggle_line_comment());
+        assert_eq!(unicode.text(), "  // héllo");
+        assert_eq!(unicode.cursor(), Position::new(0, 10));
+
+        let id = "bucode-doc-cfg-comment-no-indent-test";
+        let mut no_indent = configured_doc(
+            id,
+            serde_json::json!({
+                "comments": { "lineComment": { "comment": "//", "noIndent": true } }
+            }),
+            "    code",
+        );
+        no_indent.set_cursor(Position::new(0, 4), false);
+        assert!(no_indent.toggle_line_comment());
+        assert_eq!(no_indent.text(), "//     code");
+        assert_eq!(no_indent.cursor(), Position::new(0, 7));
+        assert!(no_indent.toggle_line_comment());
+        assert_eq!(no_indent.text(), "    code");
+        assert_eq!(no_indent.cursor(), Position::new(0, 4));
+        crate::model::syntax::set_runtime_language_configuration(id, None);
+    }
+
+    #[test]
+    fn find_all_maps_unicode_case_folding_to_character_columns() {
+        let d = doc("İx\nÄpfel äpfel");
+        let x = d.find_all("x", false, 10);
+        assert_eq!(x.len(), 1);
+        assert_eq!(x[0].start, Position::new(0, 1));
+        assert_eq!(x[0].end, Position::new(0, 2));
+        let folded_i = d.find_all("i", false, 10);
+        assert_eq!(folded_i.len(), 1);
+        assert_eq!(folded_i[0].start, Position::new(0, 0));
+        assert_eq!(folded_i[0].end, Position::new(0, 1));
+        let x_cs = d.find_all("x", true, 10);
+        assert_eq!(x_cs.len(), 1);
+        assert_eq!(x_cs[0].start, Position::new(0, 1));
+        assert_eq!(x_cs[0].end, Position::new(0, 2));
+
+        let a = d.find_all("ä", false, 10);
+        assert_eq!(a.len(), 2);
+        assert_eq!(a[0].start, Position::new(1, 0));
+        assert_eq!(a[0].end, Position::new(1, 1));
+        assert_eq!(a[1].start, Position::new(1, 6));
+        assert_eq!(a[1].end, Position::new(1, 7));
+        let a_cs = d.find_all("ä", true, 10);
+        assert_eq!(a_cs.len(), 1);
+        assert_eq!(a_cs[0].start, Position::new(1, 6));
+        assert_eq!(a_cs[0].end, Position::new(1, 7));
+        let limited = d.find_all("ä", false, 1);
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited[0].start, Position::new(1, 0));
+
+        let greek = doc("αβxγx");
+        let matches = greek.find_all("x", true, 10);
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0].start, Position::new(0, 2));
+        assert_eq!(matches[0].end, Position::new(0, 3));
+        assert_eq!(matches[1].start, Position::new(0, 4));
+        assert_eq!(matches[1].end, Position::new(0, 5));
+    }
+
+    #[test]
+    fn col_of_byte_clamps_to_character_boundaries() {
+        let line = "a😀b";
+        assert_eq!(col_of_byte(line, 0), 0);
+        assert_eq!(col_of_byte(line, 1), 1);
+        assert_eq!(col_of_byte(line, 2), 1);
+        assert_eq!(col_of_byte(line, 3), 1);
+        assert_eq!(col_of_byte(line, 4), 1);
+        assert_eq!(col_of_byte(line, 5), 2);
+        assert_eq!(col_of_byte(line, 6), 3);
+        assert_eq!(col_of_byte(line, 99), 3);
+    }
+
+    #[test]
+    fn reload_from_disk_clears_goal_column() {
+        let dir = std::env::temp_dir().join(format!(
+            "bucode-reload-goal-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.txt");
+        std::fs::write(&path, "12345\n1\n12345").unwrap();
+        let mut d = TextDocument::open(&path).unwrap();
+        d.set_cursor(Position::new(0, 4), false);
+        d.move_cursor(Motion::Down, false);
+        assert_eq!(d.cursor(), Position::new(1, 1));
+        std::fs::write(&path, "1234567\n1\n1234567").unwrap();
+        d.disk_mtime = None;
+        assert!(d.reload_from_disk().unwrap());
+        assert_eq!(d.cursor(), Position::new(1, 1));
+        d.move_cursor(Motion::Down, false);
+        assert_eq!(d.cursor(), Position::new(2, 1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unicode_word_bracket_and_multichar_pair_helpers_use_character_columns() {
+        let mut d = doc("héllo 世界_x");
+        d.set_cursor(Position::new(0, 0), false);
+        d.move_cursor(Motion::WordRight, false);
+        assert_eq!(d.cursor(), Position::new(0, 5));
+        d.move_cursor(Motion::WordRight, false);
+        assert_eq!(d.cursor(), Position::new(0, 10));
+        d.move_cursor(Motion::WordLeft, false);
+        assert_eq!(d.cursor(), Position::new(0, 6));
+        d.select_word_at(Position::new(0, 7));
+        assert_eq!(d.selected_text(), "世界_x");
+
+        let mut brackets = doc("é(中)è");
+        brackets.set_cursor(Position::new(0, 1), false);
+        assert_eq!(
+            brackets.matching_bracket(),
+            Some((Position::new(0, 1), Position::new(0, 3)))
+        );
+        brackets.set_cursor(Position::new(0, 4), false);
+        assert_eq!(
+            brackets.matching_bracket(),
+            Some((Position::new(0, 1), Position::new(0, 3)))
+        );
+
+        let id = "bucode-doc-cfg-multichar-pair-test";
+        let mut m = configured_doc(
+            id,
+            serde_json::json!({
+                "autoClosingPairs": [{ "open": "<!--", "close": "-->" }]
+            }),
+            "",
+        );
+        for ch in "<!--".chars() {
+            m.type_char(ch);
+        }
+        assert_eq!(m.text(), "<!---->");
+        assert_eq!(m.cursor(), Position::new(0, 4));
         crate::model::syntax::set_runtime_language_configuration(id, None);
     }
 
