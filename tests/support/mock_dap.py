@@ -33,17 +33,75 @@ STDIN = sys.stdin.buffer
 STDOUT = sys.stdout.buffer
 LOG_PATH = os.environ.get("MOCK_DAP_LOG")
 MODE = None  # selected on launch: "mock" or "bucode-mock"
+MAX_MESSAGE_BYTES = 64 * 1024 * 1024
+MAX_DAP_LINE = 0xFFFFFFFF
+
+
+class TransportClosed(Exception):
+    """Raised when the DAP client closes its end of the transport."""
+
+
+# Shared breakpoint bookkeeping. Breakpoints are keyed by canonical source path.
+# DAP lines are 1-based; a line <= 0 is the documented mock convention for an
+# unverified breakpoint (returned with ``verified: false`` and a message).
+NEXT_BREAKPOINT_ID = 1
+
+
+def next_breakpoint_id():
+    global NEXT_BREAKPOINT_ID
+    value = NEXT_BREAKPOINT_ID
+    NEXT_BREAKPOINT_ID += 1
+    return value
+
+
+def requested_breakpoint_line(line):
+    if isinstance(line, bool) or line is None:
+        return None
+    if isinstance(line, int):
+        return line
+    if isinstance(line, float):
+        return int(line) if line.is_integer() else None
+    if isinstance(line, str):
+        try:
+            return int(line.strip(), 10)
+        except ValueError:
+            return None
+    return None
+
+
+def source_key(source):
+    path = (source or {}).get("path") or ""
+    return os.path.realpath(path) if path else ""
+
+
+def breakpoint_entry(line, raw_line):
+    number = requested_breakpoint_line(line)
+    verified = number is not None and 0 < number <= MAX_DAP_LINE
+    entry = {"line": number, "id": next_breakpoint_id(), "verified": verified}
+    if not verified:
+        entry["message"] = f"Invalid line {raw_line!r}"
+    return entry
+
+
+def breakpoint_response_line(entry):
+    number = entry["line"]
+    if number is None or number < 0 or number > MAX_DAP_LINE:
+        return 0
+    return number
+
 
 # Shared / bucode-mock state
 launch_args = {}
-breakpoint_lines = []
+remote_breakpoints = {}  # source path -> list of breakpoint dicts
+remote_stop_path = None
 current_line = 3
 program_path = ""
 
 # "mock" adapter state
 MOCK = {
     "program": "",
-    "breakpoints": [],
+    "breakpoints": {},  # source path -> list of breakpoint dicts
+    "stop_path": None,
     "stop_line": 2,
     "no_debug": False,
     "stop_on_entry": False,
@@ -78,23 +136,53 @@ def log(event_name, data=None):
 
 
 def read_message():
-    headers = {}
-    while True:
-        line = STDIN.readline()
-        if not line:
+    try:
+        headers = {}
+        while True:
+            line = STDIN.readline()
+            if not line:
+                return None
+            text = line.decode("utf-8", "replace").strip()
+            if not text:
+                break
+            key, separator, value = text.partition(":")
+            if not separator:
+                continue
+            headers[key.strip().lower()] = value.strip()
+        raw_length = headers.get("content-length")
+        try:
+            length = int(raw_length, 10) if raw_length is not None else 0
+        except ValueError:
+            log("framing-error", {"error": f"invalid Content-Length {raw_length!r}"})
             return None
-        text = line.decode("utf-8", "replace")
-        if text in ("\r\n", "\n"):
-            break
-        key, _, value = text.partition(":")
-        headers[key.strip().lower()] = value.strip()
-    length = int(headers.get("content-length", "0"))
-    if length <= 0:
+        if length <= 0 or length > MAX_MESSAGE_BYTES:
+            log("framing-error", {"error": f"invalid Content-Length {raw_length!r}"})
+            return None
+        chunks = []
+        remaining = length
+        while remaining > 0:
+            chunk = STDIN.read(remaining)
+            if not chunk:
+                log("framing-error", {"error": "unexpected EOF in message body"})
+                return None
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        data = b"".join(chunks) if len(chunks) > 1 else chunks[0]
+        try:
+            message = json.loads(data.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            log("framing-error", {"error": repr(error)})
+            return None
+        if not isinstance(message, dict):
+            log(
+                "framing-error",
+                {"error": f"message is not an object: {type(message).__name__}"},
+            )
+            return None
+        return message
+    except OSError as error:
+        log("transport-error", {"error": repr(error)})
         return None
-    data = STDIN.read(length)
-    if not data:
-        return None
-    return json.loads(data.decode("utf-8"))
 
 
 def send(obj):
@@ -103,9 +191,19 @@ def send(obj):
     obj = dict(obj)
     obj["seq"] = SEQ
     data = json.dumps(obj, separators=(",", ":")).encode("utf-8")
-    STDOUT.write(f"Content-Length: {len(data)}\r\n\r\n".encode("ascii"))
-    STDOUT.write(data)
-    STDOUT.flush()
+    payload = f"Content-Length: {len(data)}\r\n\r\n".encode("ascii") + data
+    try:
+        # Write unbuffered so a closed peer cannot leave dirty data for Python
+        # to flush (and fail on) during interpreter shutdown.
+        fd = STDOUT.fileno()
+        view = memoryview(payload)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise TransportClosed("short write")
+            view = view[written:]
+    except OSError as error:
+        raise TransportClosed(str(error)) from error
     return SEQ
 
 
@@ -142,8 +240,51 @@ def send_reverse_request(command, arguments):
 
 
 def mock_source_obj():
-    path = MOCK["program"] or "mock_program.py"
+    path = MOCK.get("stop_path") or MOCK["program"] or "mock_program.py"
     return {"name": os.path.basename(path), "path": path}
+
+
+def mock_all_breakpoints():
+    entries = []
+    for path, breakpoints in MOCK["breakpoints"].items():
+        for bp in breakpoints:
+            if bp.get("verified"):
+                entries.append((path, bp))
+    return entries
+
+
+def mock_sorted_breakpoints():
+    entries = mock_all_breakpoints()
+    program = os.path.realpath(MOCK["program"]) if MOCK.get("program") else ""
+    if program:
+        own = [entry for entry in entries if entry[0] == program]
+        if own:
+            entries = own
+    return sorted(entries, key=lambda entry: (entry[1]["line"], entry[1]["id"], entry[0]))
+
+
+def mock_session_breakpoints():
+    stop_path = MOCK.get("stop_path")
+    if stop_path:
+        own = [
+            (stop_path, bp)
+            for bp in MOCK["breakpoints"].get(stop_path, [])
+            if bp.get("verified")
+        ]
+        if own:
+            return sorted(own, key=lambda entry: (entry[1]["line"], entry[1]["id"]))
+    return mock_sorted_breakpoints()
+
+
+def mock_hit_ids():
+    stop_line = MOCK["stop_line"]
+    return sorted(
+        {
+            bp["id"]
+            for _path, bp in mock_session_breakpoints()
+            if bp["line"] == stop_line
+        }
+    )
 
 
 def mock_frames():
@@ -167,16 +308,17 @@ def mock_frames():
 
 
 def mock_emit_stopped(reason):
-    event(
-        "stopped",
-        {
-            "reason": reason,
-            "description": f"Paused on {reason}",
-            "threadId": 1,
-            "allThreadsStopped": True,
-            "hitBreakpointIds": [1],
-        },
-    )
+    body = {
+        "reason": reason,
+        "description": f"Paused on {reason}",
+        "threadId": 1,
+        "allThreadsStopped": True,
+    }
+    if reason == "breakpoint":
+        hit_ids = mock_hit_ids()
+        if hit_ids:
+            body["hitBreakpointIds"] = hit_ids
+    event("stopped", body)
 
 
 def mock_evaluate(expression):
@@ -219,42 +361,53 @@ def mock_evaluate(expression):
     return {"result": "0", "type": "int", "variablesReference": 0}
 
 
+def mock_capabilities():
+    return {
+        "supportsConfigurationDoneRequest": True,
+        "supportsEvaluateForHovers": True,
+        "supportsTerminateRequest": True,
+        "supportsSetVariable": True,
+        "supportsCompletionsRequest": True,
+        "completionTriggerCharacters": [".", "["],
+        "supportsFunctionBreakpoints": True,
+        "supportsDataBreakpoints": True,
+        "supportsConditionalBreakpoints": True,
+        "supportsHitConditionalBreakpoints": True,
+        "exceptionBreakpointFilters": [
+            {
+                "filter": "all",
+                "label": "All Exceptions",
+                "default": False,
+            },
+            {
+                "filter": "uncaught",
+                "label": "Uncaught Exceptions",
+                "default": True,
+                "supportsCondition": True,
+                "conditionDescription": "Only break when the condition is true",
+            },
+        ],
+    }
+
+
+def remote_capabilities():
+    return {
+        "supportsConfigurationDoneRequest": True,
+        "supportsEvaluateForHovers": True,
+        "supportsSetVariable": False,
+        "supportsTerminateRequest": True,
+    }
+
+
 def handle_mock(req):
     command = req.get("command", "")
     args = req.get("arguments") or {}
     if command == "initialize":
         log("initialize", {"adapterID": args.get("adapterID")})
-        respond(
-            req,
-            {
-                "supportsConfigurationDoneRequest": True,
-                "supportsEvaluateForHovers": True,
-                "supportsTerminateRequest": True,
-                "supportsSetVariable": True,
-                "supportsCompletionsRequest": True,
-                "completionTriggerCharacters": [".", "["],
-                "supportsFunctionBreakpoints": True,
-                "supportsDataBreakpoints": True,
-                "supportsConditionalBreakpoints": True,
-                "supportsHitConditionalBreakpoints": True,
-                "exceptionBreakpointFilters": [
-                    {
-                        "filter": "all",
-                        "label": "All Exceptions",
-                        "default": False,
-                    },
-                    {
-                        "filter": "uncaught",
-                        "label": "Uncaught Exceptions",
-                        "default": True,
-                        "supportsCondition": True,
-                        "conditionDescription": "Only break when the condition is true",
-                    },
-                ],
-            },
-        )
+        respond(req, mock_capabilities())
     elif command in ("launch", "attach"):
         MOCK["program"] = args.get("program", "") or ""
+        MOCK["stop_path"] = None
         MOCK["stop_line"] = 2
         MOCK["no_debug"] = bool(args.get("noDebug"))
         MOCK["stop_on_entry"] = bool(args.get("stopOnEntry"))
@@ -309,8 +462,26 @@ def handle_mock(req):
         event("initialized", {})
     elif command == "setBreakpoints":
         source = args.get("source") or {}
+        path = source_key(source)
         breakpoints = args.get("breakpoints") or []
-        lines = [int(bp.get("line")) for bp in breakpoints if bp.get("line") is not None]
+        lines = []
+        stored = []
+        response = []
+        for bp in breakpoints:
+            raw_line = bp.get("line")
+            entry = breakpoint_entry(raw_line, raw_line)
+            if entry["line"] is not None:
+                lines.append(entry["line"])
+            stored.append(entry)
+            item = {
+                "id": entry["id"],
+                "verified": entry["verified"],
+                "line": breakpoint_response_line(entry),
+                "source": {"path": source.get("path")},
+            }
+            if not entry["verified"]:
+                item["message"] = entry["message"]
+            response.append(item)
         log(
             "setBreakpoints",
             {
@@ -319,21 +490,9 @@ def handle_mock(req):
                 "breakpoints": breakpoints,
             },
         )
-        MOCK["breakpoints"] = lines
-        respond(
-            req,
-            {
-                "breakpoints": [
-                    {
-                        "id": i + 1,
-                        "verified": True,
-                        "line": bp.get("line"),
-                        "source": {"path": source.get("path")},
-                    }
-                    for i, bp in enumerate(breakpoints)
-                ]
-            },
-        )
+        # Empty requests clear this source's breakpoints.
+        MOCK["breakpoints"][path] = stored
+        respond(req, {"breakpoints": response})
         event("output", {"category": "console", "output": f"Set breakpoints: lines={lines}\n"})
     elif command == "setExceptionBreakpoints":
         filters = args.get("filters") or []
@@ -416,12 +575,15 @@ def handle_mock(req):
             if name:
                 log("customEvent", {"event": name, "body": custom_event.get("body")})
                 event(name, custom_event.get("body"))
-        bps = sorted(MOCK["breakpoints"])
+        bps = mock_sorted_breakpoints()
         if MOCK["legacy"] or MOCK["stop_on_entry"] or not bps:
+            MOCK["stop_path"] = None
             MOCK["stop_line"] = 2
             mock_emit_stopped("entry")
         else:
-            MOCK["stop_line"] = bps[0]
+            stop_path, bp = bps[0]
+            MOCK["stop_path"] = stop_path
+            MOCK["stop_line"] = bp["line"]
             mock_emit_stopped("breakpoint")
     elif command == "threads":
         log("threads")
@@ -694,14 +856,20 @@ def handle_mock(req):
         log("continue", {"threadId": args.get("threadId")})
         respond(req, {"allThreadsContinued": True})
         event("continued", {"threadId": 1, "allThreadsContinued": True})
-        bps = sorted(MOCK["breakpoints"])
-        next_bp = next((line for line in bps if line > MOCK["stop_line"]), None)
-        if next_bp is not None:
-            MOCK["stop_line"] = next_bp
+        bps = mock_session_breakpoints()
+        next_entry = next(
+            (entry for entry in bps if entry[1]["line"] > MOCK["stop_line"]), None
+        )
+        if next_entry is not None:
+            stop_path, bp = next_entry
+            MOCK["stop_path"] = stop_path
+            MOCK["stop_line"] = bp["line"]
             mock_emit_stopped("breakpoint")
         elif MOCK["repeat"] > 0 and bps:
             MOCK["repeat"] -= 1
-            MOCK["stop_line"] = bps[0]
+            stop_path, bp = bps[0]
+            MOCK["stop_path"] = stop_path
+            MOCK["stop_line"] = bp["line"]
             mock_emit_stopped("breakpoint")
         else:
             event("output", {"category": "stdout", "output": "Program finished\n"})
@@ -728,8 +896,8 @@ def handle_mock(req):
             },
         )
         respond(req, {})
-        event("terminated", {})
         event("exited", {"exitCode": 0})
+        event("terminated", {})
         time.sleep(0.02)
         return True
     else:
@@ -744,8 +912,26 @@ def handle_mock(req):
 
 
 def remote_source_obj():
-    path = program_path or "mock_program.py"
+    path = remote_stop_path or program_path or "mock_program.py"
     return {"name": os.path.basename(path), "path": path}
+
+
+def remote_session_breakpoints():
+    if program_path:
+        own = [
+            (program_path, bp)
+            for bp in remote_breakpoints.get(program_path, [])
+            if bp.get("verified")
+        ]
+        if own:
+            return sorted(own, key=lambda entry: (entry[1]["line"], entry[1]["id"]))
+    entries = [
+        (path, bp)
+        for path, breakpoints in remote_breakpoints.items()
+        for bp in breakpoints
+        if bp.get("verified")
+    ]
+    return sorted(entries, key=lambda entry: (entry[1]["line"], entry[1]["id"], entry[0]))
 
 
 def remote_local_variables():
@@ -767,43 +953,47 @@ def remote_local_variables():
 
 
 def handle_remote(req):
-    global launch_args, breakpoint_lines, current_line, program_path
+    global launch_args, remote_stop_path, current_line, program_path
     command = req.get("command", "")
     args = req.get("arguments") or {}
     if command == "initialize":
-        respond(
-            req,
-            body={
-                "supportsConfigurationDoneRequest": True,
-                "supportsEvaluateForHovers": True,
-                "supportsSetVariable": False,
-                "supportsTerminateRequest": True,
-            },
-        )
+        respond(req, body=remote_capabilities())
     elif command == "launch" or command == "attach":
         launch_args = args
         program_path = (
             os.path.realpath(args.get("program", "")) if args.get("program") else ""
         )
+        remote_stop_path = None
         respond(req)
         event("output", {"category": "console", "output": "Mock debug adapter launched\n"})
         event("initialized", {})
     elif command == "setBreakpoints":
         source = args.get("source") or {}
-        lines = [bp.get("line") for bp in args.get("breakpoints", [])]
-        lines = [int(line) for line in lines if line is not None]
-        if lines:
-            breakpoint_lines = lines
+        path = source_key(source)
+        breakpoints = args.get("breakpoints") or []
+        lines = []
+        stored = []
+        response = []
+        for bp in breakpoints:
+            raw_line = bp.get("line")
+            entry = breakpoint_entry(raw_line, raw_line)
+            if entry["line"] is not None:
+                lines.append(entry["line"])
+            stored.append(entry)
+            item = {
+                "id": entry["id"],
+                "verified": entry["verified"],
+                "line": breakpoint_response_line(entry),
+                "source": source,
+            }
+            if not entry["verified"]:
+                item["message"] = entry["message"]
+            response.append(item)
+        # An empty request replaces (clears) this source's breakpoints.
+        remote_breakpoints[path] = stored
         if not program_path and source.get("path"):
             program_path = os.path.realpath(source["path"])
-        respond(
-            req,
-            body={
-                "breakpoints": [
-                    {"verified": True, "line": line, "source": source} for line in lines
-                ]
-            },
-        )
+        respond(req, body={"breakpoints": response})
         event("output", {"category": "console", "output": f"Set breakpoints: lines={lines}\n"})
     elif command == "setExceptionBreakpoints":
         respond(req, body={"breakpoints": []})
@@ -814,8 +1004,24 @@ def handle_remote(req):
             event("exited", {"exitCode": 0})
             event("terminated", {})
             return True
-        current_line = breakpoint_lines[0] if breakpoint_lines else 2
-        reason = "breakpoint" if breakpoint_lines else "entry"
+        bps = remote_session_breakpoints()
+        hit_ids = []
+        if bps:
+            save_path, selected = bps[0]
+            remote_stop_path = save_path
+            current_line = selected["line"]
+            reason = "breakpoint"
+            hit_ids = sorted(
+                {
+                    bp["id"]
+                    for path, bp in bps
+                    if path == save_path and bp["line"] == current_line
+                }
+            )
+        else:
+            remote_stop_path = None
+            current_line = 2
+            reason = "entry"
         event(
             "output",
             {
@@ -823,17 +1029,17 @@ def handle_remote(req):
                 "output": f"Paused at mock line {current_line} ({reason})\n",
             },
         )
-        event(
-            "stopped",
-            {
-                "reason": reason,
-                "threadId": 1,
-                "allThreadsStopped": True,
-                "description": "Paused on breakpoint"
-                if reason == "breakpoint"
-                else "Paused on entry",
-            },
-        )
+        stopped_body = {
+            "reason": reason,
+            "threadId": 1,
+            "allThreadsStopped": True,
+            "description": "Paused on breakpoint"
+            if reason == "breakpoint"
+            else "Paused on entry",
+        }
+        if hit_ids:
+            stopped_body["hitBreakpointIds"] = hit_ids
+        event("stopped", stopped_body)
     elif command == "threads":
         respond(req, body={"threads": [{"id": 1, "name": "MainThread"}]})
     elif command == "stackTrace":
@@ -992,39 +1198,31 @@ def run_session():
                 done = handle_remote(req)
             else:
                 # Requests before launch (normally initialize).
-                log("initialize", {"adapterID": args.get("adapterID")})
-                capabilities = {
-                    "supportsConfigurationDoneRequest": True,
-                    "supportsEvaluateForHovers": True,
-                    "supportsSetVariable": False,
-                    "supportsTerminateRequest": True,
-                }
-                if args.get("adapterID") == "mock":
-                    capabilities["supportsCompletionsRequest"] = True
-                    capabilities["completionTriggerCharacters"] = [".", "["]
-                    capabilities["supportsFunctionBreakpoints"] = True
-                    capabilities["supportsDataBreakpoints"] = True
-                    capabilities["supportsConditionalBreakpoints"] = True
-                    capabilities["supportsHitConditionalBreakpoints"] = True
-                    capabilities["exceptionBreakpointFilters"] = [
-                        {
-                            "filter": "all",
-                            "label": "All Exceptions",
-                            "default": False,
-                        },
-                        {
-                            "filter": "uncaught",
-                            "label": "Uncaught Exceptions",
-                            "default": True,
-                            "supportsCondition": True,
-                            "conditionDescription": "Only break when the condition is true",
-                        },
-                    ]
-                respond(req, capabilities)
+                if command == "initialize":
+                    log("initialize", {"adapterID": args.get("adapterID")})
+                    capabilities = (
+                        mock_capabilities()
+                        if args.get("adapterID") == "mock"
+                        else remote_capabilities()
+                    )
+                    respond(req, capabilities)
+                else:
+                    log("unsupported", {"command": command})
+                    respond(
+                        req,
+                        None,
+                        success=False,
+                        message=f"unsupported request: {command}",
+                    )
                 done = False
+        except TransportClosed:
+            break
         except Exception as error:  # pragma: no cover - diagnostic aid
             log("adapter-error", {"error": repr(error)})
-            respond(req, None, success=False, message=str(error))
+            try:
+                respond(req, None, success=False, message=str(error))
+            except TransportClosed:
+                break
             done = False
         if done:
             break
@@ -1036,7 +1234,17 @@ def main():
     tcp_port = None
     if "--tcp" in sys.argv:
         index = sys.argv.index("--tcp")
-        tcp_port = int(sys.argv[index + 1]) if index + 1 < len(sys.argv) else 0
+        if index + 1 >= len(sys.argv):
+            print("--tcp requires a port", file=sys.stderr)
+            return 1
+        try:
+            tcp_port = int(sys.argv[index + 1], 10)
+        except ValueError:
+            print(f"invalid --tcp port: {sys.argv[index + 1]!r}", file=sys.stderr)
+            return 1
+        if not 0 <= tcp_port <= 65535:
+            print(f"invalid --tcp port: {tcp_port}", file=sys.stderr)
+            return 1
     MODE = None
     log(
         "started",
@@ -1048,30 +1256,36 @@ def main():
     )
     if tcp_port is not None:
         server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        server.bind(("127.0.0.1", tcp_port))
-        server.listen(1)
-        actual_port = server.getsockname()[1]
-        print(f"PORT {actual_port}", flush=True)
-        conn, _addr = server.accept()
         try:
-            STDIN = conn.makefile("rb")
-            STDOUT = conn.makefile("wb")
+            server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            server.bind(("127.0.0.1", tcp_port))
+            server.listen(1)
+            print(f"PORT {server.getsockname()[1]}", flush=True)
+            conn, _addr = server.accept()
+        finally:
+            server.close()
+        stdin_stream = stdout_stream = None
+        try:
+            stdin_stream = conn.makefile("rb")
+            stdout_stream = conn.makefile("wb")
+            STDIN = stdin_stream
+            STDOUT = stdout_stream
             run_session()
         finally:
+            for stream in (stdin_stream, stdout_stream):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
             try:
-                STDIN.close()
+                conn.close()
             except Exception:
                 pass
-            try:
-                STDOUT.close()
-            except Exception:
-                pass
-            conn.close()
-            server.close()
     else:
         run_session()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
