@@ -4112,6 +4112,21 @@ impl Workbench {
             "file.save" => self.save_active(),
             "file.save_as" => self.save_as_prompt(),
             "file.save_all" => self.save_all(),
+            "workbench.action.toggleAutoSave" => {
+                let next = match self.settings.auto_save.as_str() {
+                    "afterDelay" | "onFocusChange" | "onWindowChange" => "off",
+                    _ => "afterDelay",
+                };
+                if self.persist_user_setting(
+                    "files.autoSave",
+                    Value::String(next.to_string()),
+                ) {
+                    self.settings.auto_save = next.to_string();
+                    if next != "afterDelay" && !self.autosave_seen.is_empty() {
+                        self.autosave_seen.clear();
+                    }
+                }
+            }
             "file.revert" => self.request_revert_file(),
             "file.close_editor" => {
                 if self.settings_open {

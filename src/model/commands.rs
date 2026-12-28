@@ -124,6 +124,12 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Ctrl+Shift+T"),
     },
     Command {
+        id: "workbench.action.toggleAutoSave",
+        title: "Toggle Auto Save",
+        group: CommandGroup::File,
+        keybinding: None,
+    },
+    Command {
         id: "explorer.new_file",
         title: "New File...",
         group: CommandGroup::Explorer,

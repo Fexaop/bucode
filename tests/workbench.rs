@@ -9882,6 +9882,65 @@ fn toggle_word_wrap_inverts_enabled_setting_temporarily() {
 }
 
 #[test]
+fn toggle_auto_save_flips_between_off_and_after_delay() {
+    let dir = temp_dir("toggle-autosave");
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "alpha\n").unwrap();
+    let cfg = temp_config("toggle-autosave");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        assert_eq!(wb(&h, cx).settings.auto_save, "off");
+
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("workbench.action.toggleAutoSave", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).settings.auto_save, "afterDelay");
+        let disk = std::fs::read_to_string(cfg.join("User/settings.json")).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&disk).unwrap();
+        assert_eq!(json["files.autoSave"], "afterDelay");
+
+        // Enabled afterDelay turns off.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("workbench.action.toggleAutoSave", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).settings.auto_save, "off");
+        let disk = std::fs::read_to_string(cfg.join("User/settings.json")).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&disk).unwrap();
+        assert_eq!(json["files.autoSave"], "off");
+
+        // Any enabled mode (onFocusChange/onWindowChange) toggles to off;
+        // off toggles back to afterDelay.
+        h.update(cx, |wb, _, _| {
+            wb.settings.auto_save = "onFocusChange".to_string();
+        });
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("workbench.action.toggleAutoSave", window, cx);
+        });
+        assert_eq!(wb(&h, cx).settings.auto_save, "off");
+
+        h.update(cx, |wb, _, _| {
+            wb.settings.auto_save = "onWindowChange".to_string();
+        });
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("workbench.action.toggleAutoSave", window, cx);
+        });
+        assert_eq!(wb(&h, cx).settings.auto_save, "off");
+
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("workbench.action.toggleAutoSave", window, cx);
+        });
+        assert_eq!(wb(&h, cx).settings.auto_save, "afterDelay");
+
+        // Fresh workbench loads the persisted mode.
+        let h2 = open_with_config(cx, Some(&file), &cfg);
+        assert_eq!(wb(&h2, cx).settings.auto_save, "afterDelay");
+    });
+}
+
+#[test]
 fn toggle_minimap_persists_and_rerenders() {
     let dir = temp_dir("toggle-minimap");
     let file = dir.join("a.txt");
