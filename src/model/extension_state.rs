@@ -52,13 +52,49 @@ fn read_set(value: Option<&Value>, key: &str) -> BTreeSet<String> {
 }
 
 fn read_state(path: &Path) -> Value {
-    std::fs::read_to_string(path)
+    super::read_text_file_limited(path, super::MAX_WORKSPACE_TEXT_BYTES)
         .ok()
         .and_then(|text| parse_jsonc(&text).ok())
         .unwrap_or_else(|| Value::Object(Map::new()))
 }
 
+/// Refuse to write through a symlink or other non-regular file; workspace
+/// extension state lives in a repository-controlled path.
+fn ensure_regular_or_missing(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(format!(
+            "{}: refusing symlinked extension state file",
+            path.display()
+        )),
+        Ok(meta) if !meta.file_type().is_file() => Err(format!(
+            "{}: extension state path is not a regular file",
+            path.display()
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+fn ensure_workspace_state_dir(root: &Path) -> Result<(), String> {
+    let dir = root.join(".bucode");
+    match std::fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(format!(
+            "{}: refusing symlinked workspace state directory",
+            dir.display()
+        )),
+        Ok(meta) if !meta.file_type().is_dir() => Err(format!(
+            "{}: workspace extension state path is not a directory",
+            dir.display()
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("{}: {e}", dir.display())),
+    }
+}
+
 fn write_state(path: &Path, disabled: &BTreeSet<String>, enabled: &BTreeSet<String>) -> Result<(), String> {
+    ensure_regular_or_missing(path)?;
     let mut obj = Map::new();
     obj.insert(
         "disabled".to_string(),
@@ -75,7 +111,8 @@ fn write_state(path: &Path, disabled: &BTreeSet<String>, enabled: &BTreeSet<Stri
     }
     let pretty =
         serde_json::to_string_pretty(&Value::Object(obj)).map_err(|e| e.to_string())?;
-    std::fs::write(path, format!("{pretty}\n")).map_err(|e| e.to_string())
+    crate::services::persist::write_atomic(path, &format!("{pretty}\n"))
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 impl ExtensionState {
@@ -102,6 +139,7 @@ impl ExtensionState {
     }
 
     pub fn save_workspace(&self, root: &Path) -> Result<(), String> {
+        ensure_workspace_state_dir(root)?;
         write_state(
             &workspace_state_path(root),
             &self.workspace_disabled,
@@ -225,5 +263,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(&config);
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&other);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_state_refuses_symlinks_and_symlinked_directory() {
+        use std::os::unix::fs::symlink;
+
+        let root = temp_dir("ws-symlink");
+        let outside = temp_dir("outside");
+        let victim = outside.join("victim.json");
+        std::fs::write(&victim, "sentinel").unwrap();
+        std::fs::create_dir_all(root.join(".bucode")).unwrap();
+        symlink(&victim, root.join(".bucode/extensions.json")).unwrap();
+
+        let mut state = ExtensionState::load(&outside, Some(&root));
+        state.toggle_workspace("acme.tools");
+        assert!(state.save_workspace(&root).is_err());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "sentinel");
+
+        // A symlinked `.bucode` directory is rejected too.
+        let root2 = temp_dir("ws-symlink-dir");
+        let link_target = temp_dir("link-target");
+        std::fs::create_dir_all(&link_target).unwrap();
+        symlink(&link_target, root2.join(".bucode")).unwrap();
+        let mut state2 = ExtensionState::load(&outside, Some(&root2));
+        state2.toggle_workspace("acme.tools");
+        assert!(state2.save_workspace(&root2).is_err());
+        assert!(!Path::new(&link_target).join("extensions.json").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&root2);
+        let _ = std::fs::remove_dir_all(&link_target);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 }
