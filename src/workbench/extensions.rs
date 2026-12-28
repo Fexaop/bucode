@@ -216,14 +216,15 @@ fn validate_external_uri(uri: &str) -> Result<String, String> {
         }
 
         // bucode-specific host validation for registered names (DNS-like
-        // labels).  fluent-uri already validated RFC syntax; we enforce
-        // additional policy rules as VS Code does.  Skip this check for
-        // bracketed IPv6 addresses and raw IPv4 addresses — fluent-uri
-        // distinguishes them via HostData, but we can cheaply check for
-        // brackets to decide whether the host is a reg-name.
-        if !host_str.starts_with('[') && !host_str.chars().all(|c| c.is_ascii_digit() || c == '.')
-        {
-            if host_str.is_empty() || host_str.chars().all(|ch| ch == '.') {
+        // labels). fluent-uri already validated RFC syntax; we enforce
+        // additional policy rules as VS Code does. Bracketed IPv6 literals
+        // and valid dotted-quad IPv4 addresses skip the label rules; all
+        // other hosts (including ".", "..", leading/trailing dots) must be
+        // valid DNS-style labels.
+        let host_is_ipv6 = host_str.starts_with('[') && host_str.ends_with(']');
+        let host_is_ipv4 = host_str.parse::<std::net::Ipv4Addr>().is_ok();
+        if !host_is_ipv6 && !host_is_ipv4 {
+            if host_str.chars().all(|ch| ch == '.') {
                 return Err("URI host is empty".to_string());
             }
             if host_str.starts_with('.') || host_str.ends_with('.') || host_str.contains("..") {
@@ -6061,6 +6062,11 @@ mod tests {
         assert!(validate_external_uri("http://example..com").is_err());
         assert!(validate_external_uri("http://.example.com").is_err());
         assert!(validate_external_uri("http://example.com.").is_err());
+        assert!(validate_external_uri("http://./").is_err());
+        assert!(validate_external_uri("http://../").is_err());
+        assert!(validate_external_uri("http://.../").is_err());
+        assert!(validate_external_uri("https://example.com:8080/").is_ok());
+        assert!(validate_external_uri("http://127.0.0.1:8080/").is_ok());
     }
 
     // ---- lexical_normalize -------------------------------------------------
@@ -6119,18 +6125,25 @@ mod tests {
 
     #[test]
     fn test_resolve_workspace_edit_path_relative() {
-        // Uses canonicalize_with_missing which does touch the filesystem in
-        // the general case, but when neither root nor path exist on disk the
-        // path must not be empty.  This test verifies logic — it expects a
-        // path error (no fs root), not containment failure.
-        let root = Path::new("/tmp/bucode-test-root-nonexistent");
-        let raw = Path::new("foo/bar");
-        let result = resolve_workspace_edit_path(raw, root);
-        // "/tmp/bucode-test-root-nonexistent" doesn't exist, so
-        // canonicalize_with_missing returns the lexical form, and starts_with
-        // should hold.  The path will fail at canonicalize_with_missing
-        // because the root doesn't exist.
-        assert!(result.is_err());
+        let root = std::env::temp_dir().join(format!(
+            "bucode-ext-resolve-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+
+        let resolved = resolve_workspace_edit_path(Path::new("foo/bar"), &root).unwrap();
+        assert_eq!(resolved, root.join("foo/bar"));
+
+        let escaped = resolve_workspace_edit_path(Path::new("../outside"), &root);
+        assert!(escaped.is_err(), "parent traversal must be rejected");
+        let escaped_abs = resolve_workspace_edit_path(Path::new("/etc/passwd"), &root);
+        assert!(escaped_abs.is_err(), "absolute path outside root must be rejected");
+        let empty = resolve_workspace_edit_path(Path::new(""), &root);
+        assert!(empty.is_err(), "empty path must be rejected");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Test that .. components cannot escape the workspace root.
