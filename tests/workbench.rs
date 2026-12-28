@@ -1516,6 +1516,28 @@ fn join_lines_command_updates_buffer() {
 }
 
 #[test]
+fn reverse_lines_command_updates_buffer() {
+    let dir = temp_dir("reverse-lines");
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "one\ntwo\nthree").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.reverse_lines", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "three\ntwo\none");
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.undo", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "one\ntwo\nthree");
+    });
+}
+
+#[test]
 fn settings_keybindings_and_theme_palette() {
     let dir = temp_dir("config");
     std::fs::write(dir.join("a.txt"), "hello\n").unwrap();

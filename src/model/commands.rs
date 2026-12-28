@@ -400,6 +400,12 @@ pub const COMMANDS: &[Command] = &[
         keybinding: None,
     },
     Command {
+        id: "edit.reverse_lines",
+        title: "Reverse Lines",
+        group: CommandGroup::Edit,
+        keybinding: None,
+    },
+    Command {
         id: "selection.select_all",
         title: "Select All",
         group: CommandGroup::Selection,

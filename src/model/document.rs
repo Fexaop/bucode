@@ -2498,6 +2498,72 @@ impl TextDocument {
         self.apply_edits_atomic(&edits, selection_after)
     }
 
+    /// Reverse the selected lines, matching VS Code's Reverse Lines command
+    /// (`editor.action.reverseLines`). A single-line selection applies to the
+    /// whole document; an empty trailing line at the end of the document is
+    /// excluded from the reversal. Returns true when the buffer changed.
+    pub fn reverse_lines(&mut self) -> bool {
+        let original = self.selection;
+        let (start, end) = original.normalized();
+        let whole_document = start.line == end.line;
+        let (range_start_line, mut range_end_line) = if whole_document {
+            (0, self.line_count().saturating_sub(1))
+        } else {
+            let mut end_line = end.line;
+            if start.line < end.line && end.col == 0 {
+                end_line = end_line.saturating_sub(1);
+            }
+            (start.line, end_line)
+        };
+
+        if range_start_line >= self.line_count() {
+            return false;
+        }
+        range_end_line = range_end_line.min(self.line_count() - 1);
+        // Exclude a trailing empty line at the end of the document.
+        if range_end_line + 1 == self.line_count()
+            && range_start_line < range_end_line
+            && self.line_len(range_end_line) == 0
+        {
+            range_end_line -= 1;
+        }
+        if range_start_line >= range_end_line {
+            return false;
+        }
+
+        let update_line = |line: usize| -> usize {
+            if line <= range_end_line {
+                range_end_line - line + range_start_line
+            } else {
+                line
+            }
+        };
+        let selection_after = Selection::between(
+            Position::new(update_line(original.anchor.line), original.anchor.col),
+            Position::new(update_line(original.cursor.line), original.cursor.col),
+        );
+
+        let mut lines: Vec<String> = (range_start_line..=range_end_line)
+            .map(|line| self.line_owned(line))
+            .collect();
+        let original_text = lines.join("\n");
+        lines.reverse();
+        let reversed = lines.join("\n");
+        if reversed == original_text {
+            if selection_after != self.selection {
+                self.set_selection(selection_after.anchor, selection_after.cursor);
+            }
+            return false;
+        }
+        let range_end_col = self.line_len(range_end_line);
+        let edits = [(
+            Position::new(range_start_line, 0),
+            Position::new(range_end_line, range_end_col),
+            reversed.as_str(),
+        )];
+        self.apply_edits_atomic(&edits, selection_after)
+    }
+
     /// Remove duplicate lines in the selected line range. A single-line
     /// selection (including a collapsed cursor) applies to the whole document,
     /// matching VS Code's Delete Duplicate Lines command. Returns true when
@@ -4067,6 +4133,86 @@ mod tests {
         assert!(d.undo());
         assert_eq!(d.text(), "hello my dear\nworld");
         assert_eq!(d.selection, Selection::new(Position::new(0, 13)));
+    }
+
+    #[test]
+    fn reverse_lines_matches_vscode() {
+        // Whole document by default.
+        let mut whole = doc("alice\nbob\ncharlie");
+        assert!(whole.reverse_lines());
+        assert_eq!(whole.text(), "charlie\nbob\nalice");
+
+        // Trailing empty line is excluded from the reversal.
+        let mut trailing = doc("alice\nbob\ncharlie\n");
+        assert!(trailing.reverse_lines());
+        assert_eq!(trailing.text(), "charlie\nbob\nalice\n");
+
+        // Cursor mapping follows the reversed line order.
+        let mut cursor = doc("alice\nbob\ncharlie");
+        cursor.set_cursor(Position::new(2, 2), false);
+        assert!(cursor.reverse_lines());
+        assert_eq!(cursor.cursor(), Position::new(0, 2));
+
+        // Cursor on the excluded empty last line stays put.
+        let mut last = doc("alice\nbob\ncharlie\n");
+        last.set_cursor(Position::new(3, 0), false);
+        assert!(last.reverse_lines());
+        assert_eq!(last.text(), "charlie\nbob\nalice\n");
+        assert_eq!(last.cursor(), Position::new(3, 0));
+
+        // Reverses only the selected lines.
+        let mut range = doc("line1\nline2\nline3\nline4\nline5");
+        range.set_selection(Position::new(1, 0), Position::new(3, 5));
+        assert!(range.reverse_lines());
+        assert_eq!(range.text(), "line1\nline4\nline3\nline2\nline5");
+        assert_eq!(
+            range.selection,
+            Selection::between(Position::new(3, 0), Position::new(1, 5))
+        );
+
+        // Partial selections preserve columns while swapping lines.
+        let mut partial = doc("line1\nline2\nline3\nline4\nline5");
+        partial.set_selection(Position::new(1, 2), Position::new(3, 2));
+        assert!(partial.reverse_lines());
+        assert_eq!(partial.text(), "line1\nline4\nline3\nline2\nline5");
+        assert_eq!(
+            partial.selection,
+            Selection::between(Position::new(3, 2), Position::new(1, 2))
+        );
+
+        // A single-line selection applies to the whole document.
+        let mut single = doc("line1\nline2\nline3");
+        single.set_selection(Position::new(1, 0), Position::new(1, 5));
+        assert!(single.reverse_lines());
+        assert_eq!(single.text(), "line3\nline2\nline1");
+        assert_eq!(
+            single.selection,
+            Selection::between(Position::new(1, 0), Position::new(1, 5))
+        );
+
+        // An end column of 0 excludes the trailing selected line.
+        let mut excluding = doc("line1\nline2\nline3\nline4\nline5");
+        excluding.set_selection(Position::new(1, 0), Position::new(3, 0));
+        assert!(excluding.reverse_lines());
+        assert_eq!(excluding.text(), "line1\nline3\nline2\nline4\nline5");
+
+        // Empty documents are no-ops.
+        let mut empty = doc("");
+        assert!(!empty.reverse_lines());
+        assert_eq!(empty.text(), "");
+    }
+
+    #[test]
+    fn reverse_lines_is_one_undo_step() {
+        let mut d = doc("a\nb\nc");
+        let original = Selection::new(Position::new(0, 0));
+        assert!(d.reverse_lines());
+        assert_eq!(d.text(), "c\nb\na");
+        assert!(d.undo());
+        assert_eq!(d.text(), "a\nb\nc");
+        assert_eq!(d.selection, original);
+        assert!(d.redo());
+        assert_eq!(d.text(), "c\nb\na");
     }
 
     #[test]
