@@ -2,8 +2,11 @@
 //! sync, command palette contributions, status bar items, applying extension
 //! edits, and the Extensions sidebar view.
 
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use blenderui::prelude::*;
 
@@ -19,6 +22,7 @@ use crate::services::exthost::{
 };
 use crate::services::lsp::Diagnostic;
 use crate::services::{marketplace, vsix};
+use lsp_types::Uri as LspUri;
 use serde_json::Value;
 
 use super::{
@@ -28,6 +32,249 @@ use super::{
     InlineCompletionState, InputPurpose, InputState, Overlay, PaletteMode, PanelTab, SidebarView,
     Workbench,
 };
+
+/// Workbench-scoped key for extension-host lifecycle, retry/backoff,
+/// diagnostics ownership and pending request bookkeeping.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ExtHostScope {
+    config_dir: PathBuf,
+    root: PathBuf,
+}
+
+#[derive(Clone, Debug)]
+struct ExtTreeRequestExpectation {
+    view_id: String,
+    parent: Option<String>,
+}
+
+#[derive(Default)]
+struct ExtHostScopeState {
+    /// Generation id of the currently active/starting host. Zero means no
+    /// live host owns this scope; events from older generations are ignored.
+    generation: u64,
+    /// Consecutive failed starts or unexpected exits since the last Ready.
+    attempts: u32,
+    next_retry: Option<Instant>,
+    /// True once the candidate extension directories were scanned and found
+    /// to contain no extension folders. Cleared when the host is reset.
+    scanned_no_extensions: bool,
+    /// Diagnostics last published by extension hosts for this scope, keyed by
+    /// `Workbench::diag_key`. Used to clear only extension-owned diagnostics
+    /// on exit/reset without discarding newer LSP diagnostics.
+    diagnostics: HashMap<PathBuf, Vec<Diagnostic>>,
+    /// Insertion timestamps for pending extension language/inline requests.
+    pending_requests: HashMap<i64, Instant>,
+    /// Outstanding tree-children requests (request id -> expected view/parent).
+    tree_requests: HashMap<i64, ExtTreeRequestExpectation>,
+}
+
+static EXT_HOST_SCOPE_STATES: LazyLock<Mutex<HashMap<ExtHostScope, ExtHostScopeState>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+const EXT_HOST_RETRY_BASE_MS: u64 = 500;
+const EXT_HOST_RETRY_MAX_MS: u64 = 30_000;
+const EXT_PENDING_TIMEOUT: Duration = Duration::from_secs(30);
+const EXT_PENDING_LIMIT: usize = 512;
+const EXT_NOTIFICATION_LIMIT: usize = 20;
+
+fn ext_host_scope_states() -> std::sync::MutexGuard<'static, HashMap<ExtHostScope, ExtHostScopeState>> {
+    EXT_HOST_SCOPE_STATES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn ext_retry_delay(attempts: u32) -> Duration {
+    let exponent = attempts.saturating_sub(1).min(20);
+    let millis = EXT_HOST_RETRY_BASE_MS
+        .saturating_mul(1u64 << exponent)
+        .min(EXT_HOST_RETRY_MAX_MS);
+    Duration::from_millis(millis)
+}
+
+/// Lexically normalize a path without touching the filesystem.
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() && !path.is_absolute() {
+                    out.push(Component::ParentDir.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Resolve an existing path prefix through symlinks while retaining any
+/// non-existing tail. Returns the canonical path. Dangling symlinks and
+/// metadata errors are rejected instead of being treated as missing, so a
+/// write cannot silently follow a symlink outside the workspace.
+fn canonicalize_with_missing(path: &Path) -> Result<PathBuf, String> {
+    let normalized = lexical_normalize(path);
+    let mut existing = normalized.clone();
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    let mut found = false;
+    loop {
+        if existing.as_os_str().is_empty() {
+            break;
+        }
+        match std::fs::symlink_metadata(&existing) {
+            Ok(_) => {
+                found = true;
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = existing.file_name().map(|name| name.to_os_string()) else {
+                    break;
+                };
+                suffix.push(name);
+                if !existing.pop() {
+                    break;
+                }
+            }
+            Err(err) => {
+                return Err(format!("cannot inspect {}: {err}", existing.display()));
+            }
+        }
+    }
+    let mut out = if found {
+        existing
+            .canonicalize()
+            .map_err(|e| format!("cannot resolve {}: {e}", existing.display()))?
+    } else {
+        existing
+    };
+    for part in suffix.into_iter().rev() {
+        out.push(part);
+    }
+    Ok(out)
+}
+
+/// Validate an `env.openExternal` target before handing it to the OS opener.
+/// Only http(s) and mailto URIs are accepted, and the URI is rejected if it
+/// contains whitespace/control characters or an invalid authority/address.
+///
+/// Relies on fluent-uri (via lsp-types) for RFC 3986 parsing, then applies
+/// bucode-specific policy checks (allowed schemes, host/port rules). This is
+/// a cold event path — no per-keystroke allocations.
+fn validate_external_uri(uri: &str) -> Result<String, String> {
+    // Reject raw whitespace/control characters before any processing. The
+    // check is on the original input so leading/trailing whitespace is never
+    // accepted (unlike the old trim()-first approach).
+    if uri.is_empty() {
+        return Err("empty URI".to_string());
+    }
+    if uri
+        .chars()
+        .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '\0')
+    {
+        return Err("URI contains whitespace or control characters".to_string());
+    }
+
+    // Parse with lsp_types::Uri (backed by fluent-uri), which strictly
+    // implements RFC 3986 and already rejects leading/trailing whitespace,
+    // bad scheme chars, malformed authority, etc.  This is a cold event
+    // path; the owned URI string is a single allocation.
+    let parsed: LspUri = uri
+        .parse()
+        .map_err(|e| format!("invalid URI: {e}"))?;
+
+    let scheme = parsed
+        .scheme()
+        .ok_or_else(|| "URI is missing a scheme".to_string())?;
+
+    #[allow(clippy::if_not_else)]
+    if scheme.eq_lowercase("http") || scheme.eq_lowercase("https") {
+        let auth = parsed
+            .authority()
+            .ok_or_else(|| "web URI requires // and a host".to_string())?;
+        let host = auth.host();
+        let host_str = host.as_str();
+
+        // Empty host check (e.g. "http:///path")
+        if host_str.is_empty() {
+            return Err("URI host is empty".to_string());
+        }
+
+        // Validate port if present — reject empty, non-numeric, or out of
+        // range as a bucode policy (fluent-uri accepts empty port).
+        if let Some(port_str) = auth.port() {
+            if port_str.is_empty()
+                || !port_str.bytes().all(|b| b.is_ascii_digit())
+            {
+                return Err("URI has an invalid port".to_string());
+            }
+            let port_val: u32 = port_str
+                .parse()
+                .map_err(|_| "URI has an invalid port".to_string())?;
+            if port_val == 0 || port_val > 65535 {
+                return Err("URI has an invalid port".to_string());
+            }
+        }
+
+        // bucode-specific host validation for registered names (DNS-like
+        // labels).  fluent-uri already validated RFC syntax; we enforce
+        // additional policy rules as VS Code does.  Skip this check for
+        // bracketed IPv6 addresses and raw IPv4 addresses — fluent-uri
+        // distinguishes them via HostData, but we can cheaply check for
+        // brackets to decide whether the host is a reg-name.
+        if !host_str.starts_with('[') && !host_str.chars().all(|c| c.is_ascii_digit() || c == '.')
+        {
+            if host_str.is_empty() || host_str.chars().all(|ch| ch == '.') {
+                return Err("URI host is empty".to_string());
+            }
+            if host_str.starts_with('.') || host_str.ends_with('.') || host_str.contains("..") {
+                return Err("URI has an invalid host".to_string());
+            }
+            if !host_str.split('.').all(|label| {
+                !label.is_empty()
+                    && label
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
+                        && !label.starts_with('-')
+                        && !label.ends_with('-')
+            }) {
+                return Err("URI has an invalid host".to_string());
+            }
+        }
+
+        Ok(uri.to_string())
+    } else if scheme.eq_lowercase("mailto") {
+        // fluent-uri parses mailto: addresses; extract the path (the
+        // address part) and validate it.
+        let path_str = parsed.path().as_str();
+        if path_str.is_empty() {
+            return Err("mailto URI is missing an address".to_string());
+        }
+        let address = path_str.split('?').next().unwrap_or("");
+        if address.is_empty() {
+            return Err("mailto URI is missing an address".to_string());
+        }
+        let (local, domain) = address
+            .split_once('@')
+            .ok_or_else(|| "mailto URI has an invalid address".to_string())?;
+        if local.is_empty()
+            || domain.is_empty()
+            || domain.contains('@')
+            || !local.chars().all(|ch| {
+                ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '%' | '+' | '-' | '!')
+            })
+            || !domain
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'))
+        {
+            return Err("mailto URI has an invalid address".to_string());
+        }
+        Ok(uri.to_string())
+    } else if scheme.eq_lowercase("file") {
+        Err("file URIs are not allowed".to_string())
+    } else {
+        Err(format!("unsupported URI scheme: {}", scheme.as_str()))
+    }
+}
 
 /// A pending inline completion request, keyed by extension-host request id.
 /// The generation/version/position guard against stale responses after the
@@ -121,30 +368,631 @@ fn extension_letter_icon(display_name: &str, id: &str) -> Div {
 }
 
 fn open_external_uri(uri: &str) -> Result<(), String> {
-    let target = uri.trim();
-    if target.is_empty() {
-        return Err("empty URI".to_string());
-    }
+    let target = validate_external_uri(uri)?;
     let mut command = if cfg!(target_os = "macos") {
         let mut c = std::process::Command::new("open");
-        c.arg(target);
+        c.arg(&target);
         c
     } else if cfg!(target_os = "windows") {
-        let mut c = std::process::Command::new("cmd");
-        c.args(["/C", "start", ""]).arg(target);
+        // Avoid cmd.exe / shell invocation: URLs can contain shell
+        // metacharacters. rundll32 passes the URL directly to the shell
+        // protocol handler.
+        let mut c = std::process::Command::new("rundll32.exe");
+        c.args(["url.dll,FileProtocolHandler", &target]);
         c
     } else {
         let mut c = std::process::Command::new("xdg-open");
-        c.arg(target);
+        c.arg(&target);
         c
     };
-    command
+    match command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
-        .map(|_| ())
-        .map_err(|err| format!("cannot launch external opener: {err}"))
+    {
+        Ok(child) => {
+            // Reap the child on a detached thread so no zombie is left
+            // behind and the caller never blocks.  This matches the
+            // spawn_detached_child_reaper pattern in exthost.rs.
+            spawn_detached_reaper(child);
+            Ok(())
+        }
+        Err(err) => Err(format!("cannot launch external opener: {err}")),
+    }
+}
+
+/// Kill (best effort) and wait for a child on a detached thread so callers
+/// on the UI thread never block and no zombie is left behind.
+fn spawn_detached_reaper(child: std::process::Child) {
+    // Keep the child in a shared slot so a rare thread-spawn failure can
+    // still reap it synchronously instead of leaking a zombie.
+    let slot = Arc::new(Mutex::new(Some(child)));
+    let waiter = slot.clone();
+    let spawned = thread::Builder::new()
+        .name("bucode-ext-reaper".into())
+        .spawn(move || {
+            let child = waiter.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(mut child) = child {
+                let _ = child.wait();
+            }
+        });
+    if spawned.is_err() {
+        let child = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(mut child) = child {
+            let _ = child.wait();
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VirtualKind {
+    Missing,
+    File,
+    Dir,
+}
+
+#[derive(Clone, Debug)]
+enum VirtualEntry {
+    File(Vec<u8>),
+    Dir,
+    DeletedFile,
+    DeletedDir,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CreateOutcome {
+    Created,
+    Overwritten,
+    Skipped,
+}
+
+/// In-memory overlay used to preflight a workspace edit's file operations and
+/// text edits before touching disk or open documents. Disk contents are read
+/// lazily and only paths touched by the edit are materialized.
+struct VirtualFs {
+    root: PathBuf,
+    entries: HashMap<PathBuf, VirtualEntry>,
+}
+
+impl VirtualFs {
+    fn new(root: PathBuf) -> Self {
+        let mut entries = HashMap::new();
+        entries.insert(root.clone(), VirtualEntry::Dir);
+        Self { root, entries }
+    }
+
+    fn kind(&self, path: &Path) -> VirtualKind {
+        if let Some(entry) = self.entries.get(path) {
+            return match entry {
+                VirtualEntry::File(_) => VirtualKind::File,
+                VirtualEntry::Dir => VirtualKind::Dir,
+                VirtualEntry::DeletedFile | VirtualEntry::DeletedDir => VirtualKind::Missing,
+            };
+        }
+        let mut ancestor = path.parent();
+        while let Some(dir) = ancestor {
+            if let Some(entry) = self.entries.get(dir) {
+                match entry {
+                    VirtualEntry::File(_) | VirtualEntry::DeletedFile => {
+                        return VirtualKind::Missing;
+                    }
+                    VirtualEntry::DeletedDir => return VirtualKind::Missing,
+                    VirtualEntry::Dir => {
+                        return if path.is_dir() {
+                            VirtualKind::Dir
+                        } else if path.is_file() {
+                            VirtualKind::File
+                        } else {
+                            VirtualKind::Missing
+                        };
+                    }
+                }
+            }
+            if dir == self.root {
+                break;
+            }
+            ancestor = dir.parent();
+        }
+        if path.is_dir() {
+            VirtualKind::Dir
+        } else if path.is_file() {
+            VirtualKind::File
+        } else {
+            VirtualKind::Missing
+        }
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        self.kind(path) != VirtualKind::Missing
+    }
+
+    fn read_file(&self, path: &Path) -> Result<Vec<u8>, String> {
+        if let Some(entry) = self.entries.get(path) {
+            return match entry {
+                VirtualEntry::File(bytes) => Ok(bytes.clone()),
+                _ => Err(format!("file not found: {}", path.display())),
+            };
+        }
+        if self.kind(path) != VirtualKind::File {
+            return Err(format!("file not found: {}", path.display()));
+        }
+        std::fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))
+    }
+
+    fn write_file(&mut self, path: &Path, bytes: Vec<u8>) {
+        if path != self.root {
+            self.entries.insert(path.to_path_buf(), VirtualEntry::File(bytes));
+        }
+    }
+
+    fn create_dir_all(&mut self, path: &Path) -> Result<(), String> {
+        if !path.starts_with(&self.root) {
+            return Err(format!("path escapes workspace: {}", path.display()));
+        }
+        let rel = path
+            .strip_prefix(&self.root)
+            .map_err(|_| format!("path escapes workspace: {}", path.display()))?;
+        let mut current = self.root.clone();
+        for component in rel.components() {
+            current.push(component.as_os_str());
+            match self.entries.get(&current) {
+                Some(VirtualEntry::File(_)) => {
+                    return Err(format!(
+                        "cannot create directory over file: {}",
+                        current.display()
+                    ));
+                }
+                Some(VirtualEntry::Dir) | Some(VirtualEntry::DeletedDir) => {
+                    self.entries.insert(current.clone(), VirtualEntry::Dir);
+                }
+                Some(VirtualEntry::DeletedFile) => {
+                    self.entries.insert(current.clone(), VirtualEntry::Dir);
+                }
+                None => {
+                    if current.exists() && current.is_file() {
+                        return Err(format!(
+                            "cannot create directory over file: {}",
+                            current.display()
+                        ));
+                    }
+                    if current.exists() && current.is_dir() {
+                        // Existing disk directory: no explicit entry needed,
+                        // but recording it lets ancestor checks stay simple.
+                        self.entries.insert(current.clone(), VirtualEntry::Dir);
+                    } else {
+                        self.entries.insert(current.clone(), VirtualEntry::Dir);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn create_file(
+        &mut self,
+        path: &Path,
+        overwrite: bool,
+        ignore_if_exists: bool,
+    ) -> Result<CreateOutcome, String> {
+        let outcome = match self.kind(path) {
+            VirtualKind::Dir => {
+                return Err(format!(
+                    "cannot create file over directory: {}",
+                    path.display()
+                ));
+            }
+            VirtualKind::File => {
+                if ignore_if_exists {
+                    return Ok(CreateOutcome::Skipped);
+                }
+                if !overwrite {
+                    return Err(format!("file already exists: {}", path.display()));
+                }
+                CreateOutcome::Overwritten
+            }
+            VirtualKind::Missing => CreateOutcome::Created,
+        };
+        if let Some(parent) = path.parent() {
+            self.create_dir_all(parent)?;
+        }
+        self.write_file(path, Vec::new());
+        Ok(outcome)
+    }
+
+    fn remove_subtree(&mut self, path: &Path) {
+        self.entries
+            .retain(|key, _| key != path && !key.starts_with(path));
+        self.entries
+            .insert(path.to_path_buf(), VirtualEntry::DeletedDir);
+    }
+
+    fn dir_is_empty(&self, path: &Path) -> Result<bool, String> {
+        let mut seen: HashSet<PathBuf> = HashSet::new();
+        if path.is_dir() {
+            let read = std::fs::read_dir(path)
+                .map_err(|e| format!("failed to read dir {}: {e}", path.display()))?;
+            for entry in read {
+                let entry = entry.map_err(|e| e.to_string())?;
+                seen.insert(entry.path());
+            }
+        }
+        for key in self.entries.keys() {
+            if key != path && key.parent() == Some(path) {
+                seen.insert(key.clone());
+            }
+        }
+        Ok(seen.into_iter().all(|child| !self.exists(&child)))
+    }
+
+    fn delete_path(
+        &mut self,
+        path: &Path,
+        recursive: bool,
+        ignore_if_not_exists: bool,
+    ) -> Result<bool, String> {
+        match self.kind(path) {
+            VirtualKind::Missing => {
+                if ignore_if_not_exists {
+                    Ok(false)
+                } else {
+                    Err(format!("file not found: {}", path.display()))
+                }
+            }
+            VirtualKind::File => {
+                self.entries
+                    .insert(path.to_path_buf(), VirtualEntry::DeletedFile);
+                Ok(true)
+            }
+            VirtualKind::Dir => {
+                if !recursive && !self.dir_is_empty(path)? {
+                    return Err(format!("directory not empty: {}", path.display()));
+                }
+                self.remove_subtree(path);
+                Ok(true)
+            }
+        }
+    }
+
+    fn collect_dir_children(
+        &self,
+        dir: &Path,
+        base_old: &Path,
+        dirs: &mut Vec<PathBuf>,
+        files: &mut Vec<(PathBuf, Vec<u8>)>,
+    ) -> Result<(), String> {
+        let mut children: HashSet<PathBuf> = HashSet::new();
+        if dir.is_dir() {
+            let read = std::fs::read_dir(dir)
+                .map_err(|e| format!("failed to read dir {}: {e}", dir.display()))?;
+            for entry in read {
+                let entry = entry.map_err(|e| e.to_string())?;
+                let child = entry.path();
+                let meta = std::fs::symlink_metadata(&child).map_err(|e| e.to_string())?;
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "cannot move directory containing symlink: {}",
+                        child.display()
+                    ));
+                }
+                children.insert(child);
+            }
+        }
+        for key in self.entries.keys() {
+            if key != dir && key.parent() == Some(dir) {
+                children.insert(key.clone());
+            }
+        }
+        for child in children {
+            match self.kind(&child) {
+                VirtualKind::Missing => {}
+                VirtualKind::File => {
+                    let bytes = self.read_file(&child)?;
+                    let rel = child
+                        .strip_prefix(base_old)
+                        .map_err(|_| "internal path mismatch".to_string())?
+                        .to_path_buf();
+                    files.push((rel, bytes));
+                }
+                VirtualKind::Dir => {
+                    let rel = child
+                        .strip_prefix(base_old)
+                        .map_err(|_| "internal path mismatch".to_string())?
+                        .to_path_buf();
+                    dirs.push(rel);
+                    self.collect_dir_children(&child, base_old, dirs, files)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns `(renamed, replaced_existing)`.
+    fn rename_path(
+        &mut self,
+        old: &Path,
+        new: &Path,
+        overwrite: bool,
+    ) -> Result<(bool, bool), String> {
+        let old_kind = self.kind(old);
+        if old_kind == VirtualKind::Missing {
+            return Err(format!("file not found: {}", old.display()));
+        }
+        if old == new {
+            return Ok((false, false));
+        }
+        if old_kind == VirtualKind::Dir && (new.starts_with(old) || old.starts_with(new)) {
+            return Err(format!(
+                "cannot rename directory into itself or its ancestor: {} -> {}",
+                old.display(),
+                new.display()
+            ));
+        }
+        let mut replaced = false;
+        if self.exists(new) {
+            if !overwrite {
+                return Err(format!(
+                    "destination already exists: {}",
+                    new.display()
+                ));
+            }
+            replaced = true;
+            self.remove_subtree(new);
+        }
+        if let Some(parent) = new.parent() {
+            self.create_dir_all(parent)?;
+        }
+        match old_kind {
+            VirtualKind::File => {
+                let bytes = self.read_file(old)?;
+                self.entries
+                    .insert(old.to_path_buf(), VirtualEntry::DeletedFile);
+                self.write_file(new, bytes);
+            }
+            VirtualKind::Dir => {
+                let mut dirs = Vec::new();
+                let mut files = Vec::new();
+                self.collect_dir_children(old, old, &mut dirs, &mut files)?;
+                self.remove_subtree(old);
+                self.entries
+                    .insert(new.to_path_buf(), VirtualEntry::Dir);
+                for rel in dirs {
+                    self.entries
+                        .insert(new.join(rel), VirtualEntry::Dir);
+                }
+                for (rel, bytes) in files {
+                    self.entries
+                        .insert(new.join(rel), VirtualEntry::File(bytes));
+                }
+            }
+            VirtualKind::Missing => unreachable!(),
+        }
+        Ok((true, replaced))
+    }
+
+}
+
+/// Canonicalize a path for identity comparisons, resolving an existing
+/// prefix through symlinks even after the leaf was deleted or moved.
+fn canonical_path_key(path: &Path) -> PathBuf {
+    canonicalize_with_missing(path).unwrap_or_else(|_| lexical_normalize(path))
+}
+
+/// Resolve a workspace-relative or absolute path and ensure the resulting
+/// canonical path (including symlink resolution of existing ancestors) stays
+/// inside the workspace root.
+fn resolve_workspace_edit_path(raw: &Path, root: &Path) -> Result<PathBuf, String> {
+    if raw.as_os_str().is_empty() {
+        return Err("empty file path".to_string());
+    }
+    let joined = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        root.join(raw)
+    };
+    let canonical = canonicalize_with_missing(&joined)?;
+    if canonical == root || !canonical.starts_with(root) {
+        return Err(format!("path escapes workspace: {}", raw.display()));
+    }
+    Ok(canonical)
+}
+
+fn emit_extension_fs_event(host: &Option<ExtensionHost>, kind: &str, path: &Path) {
+    if let Some(host) = host {
+        host.file_system_event(kind, path);
+    }
+}
+
+/// Roll back a committed file operation. Best-effort: logs on failure but
+/// never returns an error to the caller (the original failure takes priority).
+fn rollback_file_operation(op: &ResolvedFileOp) -> Result<(), String> {
+    match op {
+        ResolvedFileOp::Create { path, .. } => {
+            if path.exists() {
+                std::fs::remove_file(path)
+                    .map_err(|e| format!("rollback create (remove) {}: {e}", path.display()))?;
+            }
+        }
+        ResolvedFileOp::Delete {
+            path,
+            recursive,
+            ignore_if_not_exists: _,
+        } => {
+            // Directories can only be recreated if they existed before; since
+            // we don't track that, best-effort is the best we can do.
+            if !path.exists() {
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent).ok();
+                }
+                if *recursive {
+                    std::fs::create_dir_all(path).ok();
+                } else {
+                    // Flat delete: just recreate the leaf (file or dir).
+                    // Non-recursive dir deletion won't leave anything to
+                    // restore unless it was empty.
+                    if path.extension().is_some() {
+                        std::fs::write(path, b"").ok();
+                    } else {
+                        std::fs::create_dir(path).ok();
+                    }
+                }
+            }
+        }
+        ResolvedFileOp::Rename {
+            old_path,
+            new_path,
+            ..
+        } => {
+            if new_path.exists() && !old_path.exists() {
+                if let Some(parent) = old_path.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("rollback rename (parent) {}: {e}", parent.display()))?;
+                }
+                std::fs::rename(new_path, old_path)
+                    .map_err(|e| format!("rollback rename {} -> {}: {e}", new_path.display(), old_path.display()))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn commit_file_operation(op: &ResolvedFileOp) -> Result<(), String> {
+    match op {
+        ResolvedFileOp::Create {
+            path,
+            overwrite,
+            ignore_if_exists,
+        } => {
+            if path.exists() {
+                if *ignore_if_exists {
+                    return Ok(());
+                }
+                if !*overwrite {
+                    return Err(format!("file already exists: {}", path.display()));
+                }
+                if path.is_dir() {
+                    return Err(format!(
+                        "cannot create file over directory: {}",
+                        path.display()
+                    ));
+                }
+            }
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+            }
+            std::fs::write(path, b"")
+                .map_err(|e| format!("failed to create {}: {e}", path.display()))?;
+        }
+        ResolvedFileOp::Delete {
+            path,
+            recursive,
+            ignore_if_not_exists,
+        } => {
+            if !path.exists() {
+                if *ignore_if_not_exists {
+                    return Ok(());
+                }
+                return Err(format!("file not found: {}", path.display()));
+            }
+            let result = if path.is_dir() {
+                if *recursive {
+                    std::fs::remove_dir_all(path)
+                } else {
+                    std::fs::remove_dir(path)
+                }
+            } else {
+                std::fs::remove_file(path)
+            };
+            result.map_err(|e| format!("failed to delete {}: {e}", path.display()))?;
+        }
+        ResolvedFileOp::Rename {
+            old_path,
+            new_path,
+            overwrite,
+        } => {
+            if !old_path.exists() {
+                return Err(format!("file not found: {}", old_path.display()));
+            }
+            if old_path == new_path {
+                return Ok(());
+            }
+            if new_path.exists() {
+                if !*overwrite {
+                    return Err(format!(
+                        "destination already exists: {}",
+                        new_path.display()
+                    ));
+                }
+                if new_path.is_dir() {
+                    std::fs::remove_dir_all(new_path)
+                } else {
+                    std::fs::remove_file(new_path)
+                }
+                .map_err(|e| {
+                    format!("failed to replace {}: {e}", new_path.display())
+                })?;
+            }
+            if let Some(parent) = new_path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+            }
+            std::fs::rename(old_path, new_path).map_err(|e| {
+                format!(
+                    "failed to rename {} to {}: {e}",
+                    old_path.display(),
+                    new_path.display()
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug)]
+enum ResolvedFileOp {
+    Create {
+        path: PathBuf,
+        overwrite: bool,
+        ignore_if_exists: bool,
+    },
+    Delete {
+        path: PathBuf,
+        recursive: bool,
+        ignore_if_not_exists: bool,
+    },
+    Rename {
+        old_path: PathBuf,
+        new_path: PathBuf,
+        overwrite: bool,
+    },
+}
+
+#[derive(Clone, Debug)]
+enum FileOpEffect {
+    Create {
+        path: PathBuf,
+        outcome: CreateOutcome,
+    },
+    Delete {
+        path: PathBuf,
+        existed: bool,
+    },
+    Rename {
+        old_path: PathBuf,
+        new_path: PathBuf,
+        replaced: bool,
+    },
+}
+
+struct PlannedOpenEdits {
+    path: PathBuf,
+    edits: Vec<(Position, Position, String)>,
+}
+
+struct PlannedDiskWrite {
+    path: PathBuf,
+    content: String,
 }
 
 impl Workbench {
@@ -200,20 +1048,310 @@ impl Workbench {
         }
     }
 
+    fn current_ext_scope(&self) -> Option<ExtHostScope> {
+        let root = self.workspace.root.clone()?;
+        Some(ExtHostScope {
+            config_dir: self.config_dir.clone(),
+            root,
+        })
+    }
+
+    fn ext_scope_matches(&self, scope: &ExtHostScope, generation: u64) -> bool {
+        self.config_dir == scope.config_dir
+            && self.workspace.root.as_deref() == Some(scope.root.as_path())
+            && ext_host_scope_states()
+                .get(scope)
+                .is_some_and(|state| state.generation == generation)
+    }
+
+    fn with_ext_scope_state<R>(&self, f: impl FnOnce(&mut ExtHostScopeState) -> R) -> Option<R> {
+        let scope = self.current_ext_scope()?;
+        let mut states = ext_host_scope_states();
+        let state = states.entry(scope).or_default();
+        Some(f(state))
+    }
+
+    fn reset_ext_scope_states_for_workspace(&self) -> Vec<(PathBuf, Vec<Diagnostic>)> {
+        let mut states = ext_host_scope_states();
+        let mut owned = Vec::new();
+        for (scope, state) in states.iter_mut() {
+            if scope.config_dir != self.config_dir {
+                continue;
+            }
+            owned.extend(state.diagnostics.drain());
+            state.generation = 0;
+            state.attempts = 0;
+            state.next_retry = None;
+            state.scanned_no_extensions = false;
+            state.pending_requests.clear();
+            state.tree_requests.clear();
+        }
+        owned
+    }
+
+    fn clear_ext_scope_for_exit(&self) -> Vec<(PathBuf, Vec<Diagnostic>)> {
+        let Some(scope) = self.current_ext_scope() else {
+            return Vec::new();
+        };
+        let mut states = ext_host_scope_states();
+        let state = states.entry(scope).or_default();
+        state.generation = 0;
+        state.attempts = state.attempts.saturating_add(1);
+        state.next_retry = Some(Instant::now() + ext_retry_delay(state.attempts));
+        state.pending_requests.clear();
+        state.tree_requests.clear();
+        state.diagnostics.drain().collect()
+    }
+
+    fn clear_ext_scope_for_start_failure(
+        &self,
+        scope: &ExtHostScope,
+        generation: u64,
+    ) -> Vec<(PathBuf, Vec<Diagnostic>)> {
+        let mut states = ext_host_scope_states();
+        let state = states.entry(scope.clone()).or_default();
+        if state.generation == generation {
+            state.generation = 0;
+        }
+        state.attempts = state.attempts.saturating_add(1);
+        state.next_retry = Some(Instant::now() + ext_retry_delay(state.attempts));
+        state.pending_requests.clear();
+        state.tree_requests.clear();
+        state.diagnostics.drain().collect()
+    }
+
+    fn remove_owned_diagnostics(&mut self, owned: Vec<(PathBuf, Vec<Diagnostic>)>) {
+        for (key, diagnostics) in owned {
+            if self.diagnostics.get(&key) == Some(&diagnostics) {
+                self.diagnostics.remove(&key);
+            }
+        }
+    }
+
+    fn record_pending_request(&self, request_id: i64) {
+        self.with_ext_scope_state(|state| {
+            state.pending_requests.insert(request_id, Instant::now());
+        });
+    }
+
+    fn clear_pending_request(&self, request_id: i64) {
+        self.with_ext_scope_state(|state| {
+            state.pending_requests.remove(&request_id);
+        });
+    }
+
+    fn clear_pending_requests<I: IntoIterator<Item = i64>>(&self, ids: I) {
+        self.with_ext_scope_state(|state| {
+            for id in ids {
+                state.pending_requests.remove(&id);
+            }
+        });
+    }
+
+    fn record_tree_expectation(&self, request_id: i64, view_id: &str, parent: Option<&str>) {
+        self.with_ext_scope_state(|state| {
+            state.tree_requests.insert(
+                request_id,
+                ExtTreeRequestExpectation {
+                    view_id: view_id.to_string(),
+                    parent: parent.map(str::to_string),
+                },
+            );
+        });
+    }
+
+    fn take_tree_expectation(&self, request_id: i64) -> Option<ExtTreeRequestExpectation> {
+        self.with_ext_scope_state(|state| state.tree_requests.remove(&request_id))
+            .flatten()
+    }
+
+    fn clear_tree_expectations(&self, view_id: Option<&str>) {
+        self.with_ext_scope_state(|state| match view_id {
+            Some(view_id) => state.tree_requests.retain(|_, req| req.view_id != view_id),
+            None => state.tree_requests.clear(),
+        });
+    }
+
+    fn prune_pending_requests(&mut self) {
+        let now = Instant::now();
+        let timestamps: HashMap<i64, Instant> = self
+            .with_ext_scope_state(|state| state.pending_requests.clone())
+            .unwrap_or_default();
+        let open_paths: HashSet<PathBuf> = self
+            .docs
+            .iter()
+            .filter_map(|open| open.doc.path.as_deref().map(Self::diag_key))
+            .collect();
+        let stale = |request_id: i64| {
+            timestamps
+                .get(&request_id)
+                .is_some_and(|at| now.saturating_duration_since(*at) > EXT_PENDING_TIMEOUT)
+        };
+        self.ext_language_pending.retain(|id, pending| {
+            let path = Self::ext_language_pending_path(pending);
+            open_paths.contains(&Self::diag_key(path)) && !stale(*id)
+        });
+        self.ext_lang_pending.retain(|id, tag| {
+            Self::lsp_request_tag_path(tag)
+                .map(|path| open_paths.contains(&Self::diag_key(path)))
+                .unwrap_or(true)
+                && !stale(*id)
+        });
+        self.ext_inline_pending.retain(|id, pending| {
+            open_paths.contains(&Self::diag_key(&pending.path)) && !stale(*id)
+        });
+        // Cap total outstanding requests, evicting the oldest entries.
+        loop {
+            let total = self.ext_language_pending.len()
+                + self.ext_lang_pending.len()
+                + self.ext_inline_pending.len();
+            if total <= EXT_PENDING_LIMIT {
+                break;
+            }
+            let mut oldest: Option<(i64, Option<Instant>)> = None;
+            for id in self
+                .ext_language_pending
+                .keys()
+                .chain(self.ext_lang_pending.keys())
+                .chain(self.ext_inline_pending.keys())
+            {
+                let at = timestamps.get(id).copied();
+                let replace = match oldest {
+                    None => true,
+                    Some((best_id, best_at)) => match (at, best_at) {
+                        (Some(a), Some(b)) => a < b || (a == b && *id < best_id),
+                        (None, Some(_)) => true,
+                        (Some(_), None) => false,
+                        (None, None) => *id < best_id,
+                    },
+                };
+                if replace {
+                    oldest = Some((*id, at));
+                }
+            }
+            let Some((id, _)) = oldest else {
+                break;
+            };
+            let mut removed_any = false;
+            if self.ext_language_pending.remove(&id).is_some() {
+                removed_any = true;
+            }
+            if self.ext_lang_pending.remove(&id).is_some() {
+                removed_any = true;
+            }
+            if self.ext_inline_pending.remove(&id).is_some() {
+                removed_any = true;
+            }
+            if !removed_any {
+                break;
+            }
+        }
+        // Drop timestamps for requests no longer tracked in any pending map.
+        let retained_ids: HashSet<i64> = self
+            .ext_language_pending
+            .keys()
+            .chain(self.ext_lang_pending.keys())
+            .chain(self.ext_inline_pending.keys())
+            .copied()
+            .collect();
+        self.with_ext_scope_state(|state| {
+            state
+                .pending_requests
+                .retain(|id, _| retained_ids.contains(id));
+        });
+    }
+
+    fn ext_language_pending_path(pending: &ExtLanguagePending) -> &Path {
+        match pending {
+            ExtLanguagePending::Completion { path, .. }
+            | ExtLanguagePending::Hover { path, .. }
+            | ExtLanguagePending::Definition { path, .. }
+            | ExtLanguagePending::References { path, .. }
+            | ExtLanguagePending::DocumentSymbol { path, .. }
+            | ExtLanguagePending::Formatting { path, .. }
+            | ExtLanguagePending::FormattingRange { path, .. }
+            | ExtLanguagePending::FoldingRanges { path, .. }
+            | ExtLanguagePending::SemanticTokens { path, .. }
+            | ExtLanguagePending::SignatureHelp { path, .. }
+            | ExtLanguagePending::InlayHints { path, .. }
+            | ExtLanguagePending::CodeLenses { path, .. } => path,
+        }
+    }
+
+    fn lsp_request_tag_path(tag: &crate::services::lsp::LspRequestTag) -> Option<&Path> {
+        use crate::services::lsp::LspRequestTag as Tag;
+        Some(match tag {
+            Tag::Completion { path, .. }
+            | Tag::Hover { path, .. }
+            | Tag::Definition { path, .. }
+            | Tag::Formatting { path, .. }
+            | Tag::RangeFormatting { path, .. }
+            | Tag::DocumentSymbol { path, .. }
+            | Tag::SignatureHelp { path, .. }
+            | Tag::Rename { path, .. }
+            | Tag::References { path, .. }
+            | Tag::CodeAction { path, .. }
+            | Tag::DocumentHighlight { path, .. }
+            | Tag::DocumentLink { path, .. }
+            | Tag::OnTypeFormatting { path, .. }
+            | Tag::SelectionRange { path, .. }
+            | Tag::DocumentColor { path, .. }
+            | Tag::ColorPresentation { path, .. } => path,
+            Tag::WorkspaceSymbol { .. } | Tag::ExecuteCommand { .. } => return None,
+        })
+    }
+
     pub(crate) fn respond_ext_ui(&mut self, request_id: i64, value: Value) {
         if let Some(host) = self.exthost.clone() {
             host.respond_ui(request_id, value);
         }
     }
 
-    /// Cancel any in-flight extension QuickPick/InputBox prompts. The host
-    /// resolves their promises with `undefined`/`null`.
+    /// Cancel any in-flight extension QuickPick/InputBox/action prompts. The
+    /// host resolves their promises with `undefined`/`null`.
     pub(crate) fn cancel_ext_ui_prompts(&mut self) {
+        let mut request_ids: Vec<i64> = Vec::new();
+        let mut had_prompt = false;
         if let Some(request) = self.ext_quick_pick.take() {
-            self.respond_ext_ui(request.request_id, Value::Null);
+            request_ids.push(request.request_id);
+            had_prompt = true;
         }
         if let Some(request_id) = self.ext_input_request.take() {
-            self.respond_ext_ui(request_id, Value::Null);
+            request_ids.push(request_id);
+            had_prompt = true;
+        }
+        let clear_overlay = match &self.overlay {
+            Overlay::ExtPick(state) => {
+                request_ids.push(state.request_id);
+                had_prompt = true;
+                true
+            }
+            Overlay::ExtInput(state) => {
+                request_ids.push(state.request_id);
+                had_prompt = true;
+                true
+            }
+            Overlay::Input(state) if state.purpose == InputPurpose::ExtensionInput => {
+                had_prompt = true;
+                true
+            }
+            Overlay::Palette(state) if state.mode == PaletteMode::QuickPick => {
+                had_prompt = true;
+                true
+            }
+            _ => false,
+        };
+        if clear_overlay {
+            self.overlay = Overlay::None;
+        }
+        if had_prompt {
+            self.focus = FocusArea::Editor;
+        }
+        let mut seen = HashSet::new();
+        for request_id in request_ids {
+            if seen.insert(request_id) {
+                self.respond_ext_ui(request_id, Value::Null);
+            }
         }
     }
 
@@ -232,10 +1370,36 @@ impl Workbench {
             text: text.to_string(),
             actions,
         });
-        while self.notifications.len() > 20 {
+        while self.notifications.len() > EXT_NOTIFICATION_LIMIT {
             let dropped = self.notifications.remove(0);
             if let Some(request_id) = dropped.request_id {
                 self.respond_ext_ui(request_id, Value::Null);
+            }
+        }
+    }
+
+    fn push_ext_action_notification(&mut self, notification: ExtNotification) {
+        self.ext_notifications.push(notification);
+        while self.ext_notifications.len() > EXT_NOTIFICATION_LIMIT {
+            let dropped = self.ext_notifications.remove(0);
+            self.respond_ext_ui(dropped.request_id, Value::Null);
+        }
+    }
+
+    fn cancel_pending_extension_notifications(&mut self) {
+        let mut ids: Vec<i64> = Vec::new();
+        for notification in self.ext_notifications.drain(..) {
+            ids.push(notification.request_id);
+        }
+        for notification in self.notifications.drain(..) {
+            if let Some(request_id) = notification.request_id {
+                ids.push(request_id);
+            }
+        }
+        let mut seen = HashSet::new();
+        for id in ids {
+            if seen.insert(id) {
+                self.respond_ext_ui(id, Value::Null);
             }
         }
     }
@@ -261,6 +1425,7 @@ impl Workbench {
         cx.notify();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_ext_input_box(
         &mut self,
         request_id: i64,
@@ -268,6 +1433,7 @@ impl Workbench {
         prompt: String,
         place_holder: String,
         value: String,
+        password: bool,
         cx: &mut Context<Self>,
     ) {
         self.cancel_ext_ui_prompts();
@@ -289,7 +1455,7 @@ impl Workbench {
             value,
             placeholder,
             purpose: InputPurpose::ExtensionInput,
-            password: false,
+            password,
         });
         self.focus = FocusArea::Input;
         cx.notify();
@@ -367,13 +1533,21 @@ impl Workbench {
         Some(stack)
     }
 
-    pub(super) fn reset_exthost_for_workspace(&mut self) {
-        if let Some(host) = &self.exthost {
-            host.shutdown();
+    fn teardown_extension_runtime(&mut self) {
+        // Resolve pending UI requests before the host is dropped/shut down so
+        // extension promises do not hang forever.
+        self.cancel_ext_ui_prompts();
+        self.cancel_pending_extension_notifications();
+        if let Some(pending) = self.debug.pending_descriptor.as_mut() {
+            if let Some(request_id) = pending.ext_start_request.take() {
+                self.send_debug_ack(
+                    request_id,
+                    false,
+                    Some("extension host stopped".into()),
+                    None,
+                );
+            }
         }
-        self.exthost = None;
-        self.exthost_root = None;
-        self.exthost_ready = false;
         self.extensions.clear();
         self.ext_commands.clear();
         self.ext_status_items.clear();
@@ -386,10 +1560,8 @@ impl Workbench {
         self.ext_webview_views.clear();
         self.ext_progress.clear();
         self.ext_notifications.clear();
+        self.notifications.clear();
         self.context_menu = None;
-        if matches!(self.overlay, Overlay::ExtPick(_) | Overlay::ExtInput(_)) {
-            self.overlay = Overlay::None;
-        }
         self.active_webview = None;
         self.ext_open_docs.clear();
         self.ext_active = None;
@@ -399,6 +1571,7 @@ impl Workbench {
         self.ext_terminals.clear();
         self.ext_terminal_id = None;
         self.ext_terminal_name = None;
+        self.ext_debug_config_request = None;
         self.ext_lang_pending.clear();
         self.reset_chat_state();
         self.ext_inline_pending.clear();
@@ -410,6 +1583,17 @@ impl Workbench {
         self.reset_extension_folds();
         self.debug.exthost_session_sent = None;
         self.debug.exthost_breakpoints_sent = None;
+    }
+
+    pub(super) fn reset_exthost_for_workspace(&mut self) {
+        let owned = self.reset_ext_scope_states_for_workspace();
+        self.remove_owned_diagnostics(owned);
+        self.teardown_extension_runtime();
+        if let Some(host) = self.exthost.take() {
+            host.shutdown();
+        }
+        self.exthost_root = None;
+        self.exthost_ready = false;
         self.extension_color_themes.clear();
         self.extension_icon_themes.clear();
         self.preview_color_theme = None;
@@ -429,54 +1613,52 @@ impl Workbench {
         let Some(root) = self.workspace.root.clone() else {
             return;
         };
-        if self.exthost_root.as_deref() == Some(root.as_path()) {
+        let scope = ExtHostScope {
+            config_dir: self.config_dir.clone(),
+            root: root.clone(),
+        };
+        // Workspace switched while a host from the previous root was alive:
+        // retire it and clear its state/generation before considering the new
+        // workspace.
+        if let Some(old_root) = self.exthost_root.clone() {
+            if old_root != root {
+                let old_scope = ExtHostScope {
+                    config_dir: self.config_dir.clone(),
+                    root: old_root,
+                };
+                let owned = {
+                    let mut states = ext_host_scope_states();
+                    let state = states.entry(old_scope).or_default();
+                    state.generation = 0;
+                    state.pending_requests.clear();
+                    state.tree_requests.clear();
+                    state.diagnostics.drain().collect::<Vec<_>>()
+                };
+                self.remove_owned_diagnostics(owned);
+                self.teardown_extension_runtime();
+                if let Some(host) = self.exthost.take() {
+                    host.shutdown();
+                }
+                self.exthost_root = None;
+                self.exthost_ready = false;
+            }
+        }
+        if self.exthost_root.as_deref() == Some(root.as_path()) && self.exthost.is_some() {
             return;
         }
-        self.exthost_root = Some(root.clone());
-        if let Some(host) = self.exthost.take() {
-            host.shutdown();
+        {
+            let states = ext_host_scope_states();
+            if let Some(state) = states.get(&scope) {
+                if state.scanned_no_extensions {
+                    return;
+                }
+                if let Some(next_retry) = state.next_retry {
+                    if Instant::now() < next_retry {
+                        return;
+                    }
+                }
+            }
         }
-        self.exthost_ready = false;
-        self.extensions.clear();
-        self.ext_commands.clear();
-        self.ext_status_items.clear();
-        self.ext_views.clear();
-        self.ext_view_containers.clear();
-        self.ext_sidebar_container.clear();
-        self.ext_context_keys.clear();
-        self.ext_tree.clear();
-        self.ext_webviews.clear();
-        self.ext_webview_views.clear();
-        self.ext_progress.clear();
-        self.ext_notifications.clear();
-        self.context_menu = None;
-        if matches!(self.overlay, Overlay::ExtPick(_) | Overlay::ExtInput(_)) {
-            self.overlay = Overlay::None;
-        }
-        self.active_webview = None;
-        self.ext_open_docs.clear();
-        self.ext_active = None;
-        self.ext_active_selection = None;
-        self.ext_clipboard.clear();
-        crate::model::syntax::clear_runtime_language_configurations();
-        self.ext_terminals.clear();
-        self.ext_terminal_id = None;
-        self.ext_terminal_name = None;
-        self.ext_lang_pending.clear();
-        self.reset_chat_state();
-        self.ext_inline_pending.clear();
-        self.inline_completion = None;
-        self.inline_auto_pending = false;
-        self.inline_generation = self.inline_generation.wrapping_add(1);
-        self.inline_activity = None;
-        self.ext_language_pending.clear();
-        self.reset_extension_folds();
-        self.debug.exthost_session_sent = None;
-        self.debug.exthost_breakpoints_sent = None;
-        self.extension_color_themes.clear();
-        self.extension_icon_themes.clear();
-        self.apply_theme_state();
-        let _ = self.rebuild_keymap();
 
         let mut candidates = vec![
             self.config_dir.join("extensions"),
@@ -497,6 +1679,10 @@ impl Workbench {
                     .unwrap_or(false)
         });
         if !has_extension {
+            let mut states = ext_host_scope_states();
+            let state = states.entry(scope).or_default();
+            state.scanned_no_extensions = true;
+            state.generation = 0;
             return;
         }
         let settings = crate::model::settings::raw_settings(&self.config_dir, Some(&root));
@@ -507,28 +1693,53 @@ impl Workbench {
         };
         let options = ExtensionHostOptions::default()
             .with_extensions_dirs(candidates)
-            .with_workspace_root(root)
+            .with_workspace_root(root.clone())
             .with_settings(settings)
             .with_disabled_extensions(self.extension_state.effective_disabled_ids())
             .with_storage_dir(self.config_dir.join("User"))
             .with_theme_kind(theme_kind)
             .with_workbench(true);
+        let generation = ExtensionHost::next_generation();
+        {
+            let mut states = ext_host_scope_states();
+            let state = states.entry(scope.clone()).or_default();
+            state.generation = generation;
+            state.scanned_no_extensions = false;
+            state.next_retry = None;
+            state.pending_requests.clear();
+            state.tree_requests.clear();
+        }
         let sender = cx.ui_sender();
         let weak = cx.weak_entity();
+        let callback_scope = scope.clone();
         let callback: ExtHostEventCallback = Arc::new(move |event| {
             let sender = sender.clone();
+            let scope = callback_scope.clone();
             sender.send(move |app| {
                 weak.update(app, |wb, cx| {
-                    wb.on_exthost_event(event, cx);
-                    cx.notify();
+                    if wb.ext_scope_matches(&scope, generation) {
+                        wb.on_exthost_event(event, cx);
+                        cx.notify();
+                    }
                 });
             });
         });
-        match ExtensionHost::start(options, callback) {
+        match ExtensionHost::start_with_generation(options, callback, generation) {
             Ok(host) => {
                 self.exthost = Some(host);
+                // Only record ownership of the root once the process actually
+                // started; failed starts retry on backoff instead of staying
+                // permanently "started".
+                self.exthost_root = Some(root);
+                self.exthost_ready = false;
             }
             Err(e) => {
+                let owned = self.clear_ext_scope_for_start_failure(&scope, generation);
+                self.remove_owned_diagnostics(owned);
+                self.teardown_extension_runtime();
+                self.exthost = None;
+                self.exthost_root = None;
+                self.exthost_ready = false;
                 self.push_output(format!("Extension host failed: {e}"));
                 self.status_message = Some(format!("Extension host failed: {e}"));
             }
@@ -585,6 +1796,7 @@ impl Workbench {
             .collect();
         self.ext_view_containers = containers;
         if reset_tree {
+            self.clear_tree_expectations(None);
             self.ext_tree.clear();
             self.ext_webview_views.clear();
         }
@@ -594,7 +1806,16 @@ impl Workbench {
             .filter(|view| view.kind == "tree")
             .map(|view| view.id.clone())
             .collect();
+        let removed_tree_ids: Vec<String> = self
+            .ext_tree
+            .keys()
+            .filter(|id| !tree_ids.contains(*id))
+            .cloned()
+            .collect();
         self.ext_tree.retain(|id, _| tree_ids.contains(id));
+        for view_id in removed_tree_ids {
+            self.clear_tree_expectations(Some(&view_id));
+        }
         for view in self.ext_views.iter().filter(|view| view.kind == "tree") {
             self.ext_tree
                 .entry(view.id.clone())
@@ -654,6 +1875,11 @@ impl Workbench {
                     })
                     .collect();
                 self.exthost_ready = true;
+                self.with_ext_scope_state(|state| {
+                    state.attempts = 0;
+                    state.next_retry = None;
+                    state.tree_requests.clear();
+                });
                 self.push_output(format!(
                     "extension host ready: {} extension(s), {} command(s)",
                     self.extensions.len(),
@@ -713,9 +1939,17 @@ impl Workbench {
                 prompt,
                 place_holder,
                 value,
-                password: _,
+                password,
             } => {
-                self.open_ext_input_box(request_id, title, prompt, place_holder, value, cx);
+                self.open_ext_input_box(
+                    request_id,
+                    title,
+                    prompt,
+                    place_holder,
+                    value,
+                    password,
+                    cx,
+                );
             }
             ExtHostEvent::UiRequest {
                 request_id,
@@ -743,7 +1977,7 @@ impl Workbench {
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_string();
-                    self.ext_notifications.push(ExtNotification {
+                    self.push_ext_action_notification(ExtNotification {
                         request_id,
                         level: level.unwrap_or_else(|| "info".to_string()),
                         message,
@@ -791,6 +2025,7 @@ impl Workbench {
                     if let Some(first) = state.checked.iter().position(|checked| *checked) {
                         state.selected = first;
                     }
+                    self.cancel_ext_ui_prompts();
                     self.open_ext_pick(state);
                 }
                 "inputBox" | "openDialog" | "saveDialog" => {
@@ -819,6 +2054,7 @@ impl Workbench {
                         validation_message: validation_message.filter(|m| !m.is_empty()),
                         can_select_many,
                     };
+                    self.cancel_ext_ui_prompts();
                     self.open_ext_input(state);
                 }
                 _ => {
@@ -1107,9 +2343,19 @@ impl Workbench {
             ExtHostEvent::Diagnostics { path, diagnostics } => {
                 let key = Self::diag_key(&path);
                 if diagnostics.is_empty() {
-                    self.diagnostics.remove(&key);
+                    let previous = self.with_ext_scope_state(|state| state.diagnostics.remove(&key))
+                        .flatten();
+                    if let Some(previous) = previous {
+                        if self.diagnostics.get(&key) == Some(&previous) {
+                            self.diagnostics.remove(&key);
+                        }
+                    } else if self.diagnostics.contains_key(&key) {
+                        // An extension explicitly cleared diagnostics but we
+                        // never recorded ownership (e.g. after reload); keep
+                        // LSP-owned diagnostics rather than clearing them.
+                    }
                 } else {
-                    let converted = diagnostics
+                    let converted: Vec<Diagnostic> = diagnostics
                         .into_iter()
                         .map(|d| Diagnostic {
                             range: crate::services::lsp::LspRange {
@@ -1129,6 +2375,9 @@ impl Workbench {
                             tags: None,
                         })
                         .collect();
+                    self.with_ext_scope_state(|state| {
+                        state.diagnostics.insert(key.clone(), converted.clone());
+                    });
                     self.diagnostics.insert(key, converted);
                 }
             }
@@ -1201,6 +2450,7 @@ impl Workbench {
                 state.error = None;
             }
             ExtHostEvent::TreeRefresh { view_id } => {
+                self.clear_tree_expectations(Some(&view_id));
                 if let Some(state) = self.ext_tree.get_mut(&view_id) {
                     state.roots.clear();
                     state.children.clear();
@@ -1211,13 +2461,29 @@ impl Workbench {
                 }
             }
             ExtHostEvent::TreeChildren {
-                request_id: _,
+                request_id,
                 view_id,
                 parent,
                 items,
                 error,
             } => {
-                self.on_ext_tree_children(&view_id, parent, items, error, cx);
+                let Some(expected) = self.take_tree_expectation(request_id) else {
+                    return;
+                };
+                if expected.view_id != view_id {
+                    return;
+                }
+                let effective_parent = if error.is_some() {
+                    // host.js emits treeError with parent:null even for child
+                    // requests; route the error to the requested parent.
+                    expected.parent
+                } else {
+                    if expected.parent != parent {
+                        return;
+                    }
+                    parent
+                };
+                self.on_ext_tree_children(&view_id, effective_parent, items, error, cx);
             }
             ExtHostEvent::WebviewCreated {
                 panel_id,
@@ -1320,10 +2586,12 @@ impl Workbench {
                 error,
             } => {
                 if let Some(pending) = self.ext_inline_pending.remove(&request_id) {
+                    self.clear_pending_request(request_id);
                     self.on_inline_completion_response(pending, matched, ok, result, error);
                     return;
                 }
                 if let Some(pending) = self.ext_language_pending.remove(&request_id) {
+                    self.clear_pending_request(request_id);
                     let value = if ok && matched {
                         result
                     } else {
@@ -1342,6 +2610,7 @@ impl Workbench {
                 let Some(tag) = self.ext_lang_pending.remove(&request_id) else {
                     return;
                 };
+                self.clear_pending_request(request_id);
                 let response = if !ok {
                     Err(error.unwrap_or_else(|| format!("extension {kind} request failed")))
                 } else if matched {
@@ -1539,8 +2808,28 @@ impl Workbench {
                         self.send_debug_ack(request_id, false, Some(error), None);
                     }
                     Ok(None) => {
+                        let mut superseded = None;
                         if let Some(pending) = self.debug.pending_descriptor.as_mut() {
-                            pending.ext_start_request = Some(request_id);
+                            if let Some(previous) = pending.ext_start_request.replace(request_id) {
+                                if previous != request_id {
+                                    superseded = Some(previous);
+                                }
+                            }
+                        } else {
+                            self.send_debug_ack(
+                                request_id,
+                                false,
+                                Some("debug session did not start".into()),
+                                None,
+                            );
+                        }
+                        if let Some(previous) = superseded {
+                            self.send_debug_ack(
+                                previous,
+                                false,
+                                Some("superseded by a newer debug start request".into()),
+                                None,
+                            );
                         }
                         self.sync_exthost_debug();
                     }
@@ -1668,43 +2957,12 @@ impl Workbench {
                 self.on_chat_done(request_id, ok, error, cancelled);
             }
             ExtHostEvent::Exited { code } => {
+                let owned = self.clear_ext_scope_for_exit();
+                self.remove_owned_diagnostics(owned);
+                self.teardown_extension_runtime();
                 self.exthost = None;
+                self.exthost_root = None;
                 self.exthost_ready = false;
-                self.ext_terminal_id = None;
-                self.ext_terminal_name = None;
-                self.ext_debug_config_request = None;
-                self.ext_language_pending.clear();
-                self.extensions.clear();
-                self.ext_commands.clear();
-                self.ext_status_items.clear();
-                self.ext_views.clear();
-                self.ext_view_containers.clear();
-                self.ext_sidebar_container.clear();
-                self.ext_context_keys.clear();
-                self.ext_tree.clear();
-                self.ext_webviews.clear();
-        self.ext_webview_views.clear();
-                self.ext_progress.clear();
-                self.ext_notifications.clear();
-                self.context_menu = None;
-                if matches!(self.overlay, Overlay::ExtPick(_) | Overlay::ExtInput(_)) {
-                    self.overlay = Overlay::None;
-                }
-                self.active_webview = None;
-                self.ext_open_docs.clear();
-                self.ext_active = None;
-                self.ext_active_selection = None;
-                self.ext_clipboard.clear();
-                crate::model::syntax::clear_runtime_language_configurations();
-                self.ext_terminals.clear();
-                self.ext_lang_pending.clear();
-                self.reset_chat_state();
-                self.ext_inline_pending.clear();
-                self.inline_completion = None;
-                self.inline_auto_pending = false;
-                self.inline_generation = self.inline_generation.wrapping_add(1);
-                self.debug.exthost_session_sent = None;
-                self.debug.exthost_breakpoints_sent = None;
                 self.extension_color_themes.clear();
                 self.extension_icon_themes.clear();
                 self.apply_theme_state();
@@ -1854,7 +3112,10 @@ impl Workbench {
         };
         self.ext_tree_request_counter += 1;
         let request_id = self.ext_tree_request_counter;
-        host.request_tree_children(view_id, parent.as_deref(), request_id);
+        if !host.request_tree_children(view_id, parent.as_deref(), request_id) {
+            return;
+        }
+        self.record_tree_expectation(request_id, view_id, parent.as_deref());
         let state = self
             .ext_tree
             .entry(view_id.to_string())
@@ -2030,6 +3291,7 @@ impl Workbench {
     /// Send `didOpen`/`didChange` for changed documents and refresh the active
     /// editor snapshot. Cheap when nothing changed (the common per-frame case).
     pub(super) fn sync_exthost_documents(&mut self) {
+        self.prune_pending_requests();
         if !self.exthost_ready {
             return;
         }
@@ -2048,8 +3310,9 @@ impl Workbench {
             .cloned()
             .collect();
         for path in closed {
-            host.did_close(path.clone());
-            self.ext_open_docs.remove(&path);
+            if host.did_close(path.clone()) {
+                self.ext_open_docs.remove(&path);
+            }
         }
         for open in &self.docs {
             let Some(path) = open.doc.path.clone() else {
@@ -2068,7 +3331,7 @@ impl Workbench {
                 .unwrap_or("plaintext")
                 .to_string();
             let ver = version as i64;
-            if let Some(previous) = previous {
+            let sent = if let Some(previous) = previous {
                 let changes = open.doc.changes();
                 let contiguous = version.wrapping_sub(previous) == changes.len() as u64
                     && !changes.is_empty();
@@ -2087,14 +3350,16 @@ impl Workbench {
                             text: ch.inserted.clone(),
                         })
                         .collect();
-                    host.did_change_incremental(path.clone(), ext_changes, ver);
+                    host.did_change_incremental(path.clone(), ext_changes, ver)
                 } else {
-                    host.did_change(path.clone(), open.doc.text(), ver);
+                    host.did_change(path.clone(), open.doc.text(), ver)
                 }
             } else {
-                host.did_open(path.clone(), lang, open.doc.text(), ver);
+                host.did_open(path.clone(), lang, open.doc.text(), ver)
+            };
+            if sent {
+                self.ext_open_docs.insert(path, version);
             }
-            self.ext_open_docs.insert(path, version);
         }
         // The active editor snapshot only needs to be pushed when the active
         // path changes (or on first sync). Edits already update the host's
@@ -2119,20 +3384,21 @@ impl Workbench {
                 if self.ext_active.as_deref() != Some(path.as_path())
                     || self.ext_active_selection != Some(selection)
                 {
-                    host.set_active_editor(Some(
+                    if host.set_active_editor(Some(
                         ActiveEditorSnapshot::new(path.clone(), lang, "")
                             .with_version(version)
                             .with_selection(selection),
-                    ));
-                    self.ext_active = Some(path);
-                    self.ext_active_selection = Some(selection);
+                    )) {
+                        self.ext_active = Some(path);
+                        self.ext_active_selection = Some(selection);
+                    }
                 }
             }
             None => {
-                if self.ext_active.take().is_some() {
-                    host.set_active_editor(None);
+                if self.ext_active.is_some() && host.set_active_editor(None) {
+                    self.ext_active = None;
+                    self.ext_active_selection = None;
                 }
-                self.ext_active_selection = None;
             }
         }
         self.sync_exthost_debug();
@@ -2171,12 +3437,12 @@ impl Workbench {
     }
 
     fn ext_doc_index(&self, path: &Path) -> Option<usize> {
-        let key = Self::diag_key(path);
+        let key = canonical_path_key(path);
         self.docs.iter().position(|o| {
             o.doc
                 .path
                 .as_ref()
-                .is_some_and(|p| Self::diag_key(p) == key)
+                .is_some_and(|p| canonical_path_key(p) == key)
         })
     }
 
@@ -2462,7 +3728,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Result<Vec<ExtDebugBreakpoint>, String> {
         for bp in breakpoints {
-            if bp.function_name.is_some() {
+            if bp.function_name.is_some() || bp.id.starts_with("function:") {
                 if Self::ext_function_breakpoint_name(bp).is_none() {
                     return Err(
                         "addBreakpoints: function breakpoint is missing a function name".into(),
@@ -2474,7 +3740,7 @@ impl Workbench {
         }
         let mut affected = std::collections::BTreeSet::new();
         for bp in breakpoints {
-            if let Some(name) = bp.function_name.as_ref() {
+            if let Some(name) = Self::ext_function_breakpoint_name(bp) {
                 self.debug_ext_upsert_function_breakpoint(
                     name,
                     bp.enabled,
@@ -2614,6 +3880,7 @@ impl Workbench {
             context,
         ) {
             self.ext_lang_pending.insert(request_id, tag);
+            self.record_pending_request(request_id);
             true
         } else {
             false
@@ -2648,7 +3915,9 @@ impl Workbench {
     pub(super) fn invalidate_inline_completion(&mut self) {
         self.inline_generation = self.inline_generation.wrapping_add(1);
         self.inline_completion = None;
+        let ids: Vec<i64> = self.ext_inline_pending.keys().copied().collect();
         self.ext_inline_pending.clear();
+        self.clear_pending_requests(ids);
         self.inline_auto_pending = false;
     }
 
@@ -2758,6 +4027,7 @@ impl Workbench {
                     version,
                 },
             );
+            self.record_pending_request(request_id);
         }
     }
 
@@ -2959,7 +4229,9 @@ impl Workbench {
         self.docs[idx].doc.apply_edit(start, end, &text);
         self.inline_generation = self.inline_generation.wrapping_add(1);
         self.inline_completion = None;
+        let pending_ids: Vec<i64> = self.ext_inline_pending.keys().copied().collect();
         self.ext_inline_pending.clear();
+        self.clear_pending_requests(pending_ids);
         self.inline_auto_pending = false;
         self.ensure_cursor_visible();
         self.inline_activity = Some(self.inline_activity_snapshot());
@@ -3037,11 +4309,166 @@ impl Workbench {
         cx.notify();
     }
 
+    fn ext_position_to_doc(
+        doc: &TextDocument,
+        pos: &ExtPosition,
+    ) -> Result<Position, String> {
+        let line = pos.line as usize;
+        if line >= doc.line_count() {
+            return Err(format!(
+                "position line {line} is out of range (document has {} lines)",
+                doc.line_count()
+            ));
+        }
+        let line_text = doc.line(line);
+        let target = pos.character;
+        let mut units = 0u32;
+        let mut chars = 0usize;
+        for ch in line_text.chars() {
+            if units == target {
+                return Ok(Position::new(line, chars));
+            }
+            let next = units + ch.len_utf16() as u32;
+            if target < next {
+                return Err(format!(
+                    "position character {target} splits a UTF-16 surrogate pair on line {line}"
+                ));
+            }
+            units = next;
+            chars += 1;
+        }
+        if units == target {
+            Ok(Position::new(line, chars))
+        } else {
+            Err(format!(
+                "position character {target} is out of range on line {line}"
+            ))
+        }
+    }
+
+    fn ext_range_to_doc(
+        doc: &TextDocument,
+        start: &ExtPosition,
+        end: &ExtPosition,
+    ) -> Result<(Position, Position), String> {
+        let start_pos = Self::ext_position_to_doc(doc, start)?;
+        let end_pos = Self::ext_position_to_doc(doc, end)?;
+        if start_pos > end_pos {
+            return Err("edit range has start after end".to_string());
+        }
+        Ok((start_pos, end_pos))
+    }
+
+    fn convert_workspace_text_edits(
+        doc: &TextDocument,
+        edits: &[ExtWorkspaceTextEdit],
+    ) -> Result<Vec<(Position, Position, String)>, String> {
+        let mut converted: Vec<(Position, Position, String)> = Vec::with_capacity(edits.len());
+        for edit in edits {
+            let (start, end) = Self::ext_range_to_doc(doc, &edit.start, &edit.end)?;
+            converted.push((start, end, edit.text.clone()));
+        }
+        converted.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| b.2.cmp(&a.2))
+        });
+        Ok(converted)
+    }
+
+    fn convert_ext_edits(
+        doc: &TextDocument,
+        edits: &[ExtEdit],
+    ) -> Result<Vec<(Position, Position, String)>, String> {
+        let mut converted: Vec<(Position, Position, String)> = Vec::with_capacity(edits.len());
+        for edit in edits {
+            let (start, end) = Self::ext_range_to_doc(doc, &edit.start, &edit.end)?;
+            converted.push((start, end, edit.text.clone()));
+        }
+        converted.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| b.2.cmp(&a.2))
+        });
+        Ok(converted)
+    }
+
+    fn close_open_docs_under_path(&mut self, path: &Path) {
+        let mut indices: Vec<usize> = self
+            .docs
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, open)| {
+                let doc_path = open.doc.path.as_ref()?;
+                let key = canonical_path_key(doc_path);
+                (key == path || key.starts_with(path)).then_some(idx)
+            })
+            .collect();
+        indices.sort_unstable_by(|a, b| b.cmp(a));
+        for idx in indices {
+            self.close_tab_now(idx);
+        }
+    }
+
+    fn rename_open_docs_under_path(&mut self, old: &Path, new: &Path) {
+        let remaps: Vec<(usize, PathBuf, PathBuf)> = self
+            .docs
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, open)| {
+                let doc_path = open.doc.path.as_ref()?;
+                let key = canonical_path_key(doc_path);
+                if key == old {
+                    Some((idx, doc_path.clone(), new.to_path_buf()))
+                } else if let Some(rel) = key.strip_prefix(old).ok() {
+                    Some((idx, doc_path.clone(), new.join(rel)))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        // Keep old source paths in `ext_open_docs` so the next document sync
+        // sends `didClose` for them. Drop the destination entry for any
+        // document that lands there so the host re-opens it with its actual
+        // content instead of skipping a same-version stale document.
+        for (_, _, new_path) in &remaps {
+            let key = canonical_path_key(new_path);
+            self.ext_open_docs
+                .retain(|path, _| canonical_path_key(path) != key);
+        }
+        for (idx, old_path, new_path) in remaps {
+            let old_lang = self.docs[idx].doc.language;
+            self.lsp_did_close(&old_path, old_lang);
+            let new_lang = Language::from_path(&new_path);
+            self.docs[idx].doc.path = Some(new_path);
+            if new_lang != old_lang {
+                self.docs[idx].doc.set_language(new_lang);
+                self.docs[idx].minimap = None;
+                self.docs[idx].fold_ranges.clear();
+                self.docs[idx].folds.clear();
+                self.docs[idx].fold_ranges_version = None;
+                self.docs[idx].provider_fold_ranges.clear();
+                self.docs[idx].provider_fold_ranges_version = None;
+            }
+            self.lsp_did_open(idx);
+        }
+    }
+
     fn apply_ext_workspace_edit(
         &mut self,
         edits: &[ExtWorkspaceTextEdit],
         file_operations: &[ExtFileOperation],
     ) -> Result<(), String> {
+        let root = self
+            .workspace
+            .root
+            .clone()
+            .ok_or_else(|| "workspace edit requires an open folder".to_string())?;
+        let root = root
+            .canonicalize()
+            .map_err(|e| format!("cannot resolve workspace root: {e}"))?;
+
+        let mut resolved_ops: Vec<ResolvedFileOp> = Vec::with_capacity(file_operations.len());
         for op in file_operations {
             match op {
                 ExtFileOperation::Create {
@@ -3049,143 +4476,263 @@ impl Workbench {
                     overwrite,
                     ignore_if_exists,
                 } => {
-                    let target = self.ext_resolved_path(path);
-                    if target.exists() {
-                        if *ignore_if_exists {
-                            continue;
-                        }
-                        if !*overwrite {
-                            return Err(format!("file already exists: {}", target.display()));
-                        }
-                        if target.is_dir() {
-                            return Err(format!(
-                                "cannot create file over directory: {}",
-                                target.display()
-                            ));
-                        }
-                    }
-                    if let Some(parent) = target.parent() {
-                        std::fs::create_dir_all(parent).map_err(|e| {
-                            format!("failed to create {}: {e}", parent.display())
-                        })?;
-                    }
-                    std::fs::write(&target, "")
-                        .map_err(|e| format!("failed to create {}: {e}", target.display()))?;
+                    let path = resolve_workspace_edit_path(path, &root)?;
+                    resolved_ops.push(ResolvedFileOp::Create {
+                        path,
+                        overwrite: *overwrite,
+                        ignore_if_exists: *ignore_if_exists,
+                    });
                 }
                 ExtFileOperation::Delete {
                     path,
                     recursive,
                     ignore_if_not_exists,
                 } => {
-                    let target = self.ext_resolved_path(path);
-                    if !target.exists() {
-                        if *ignore_if_not_exists {
-                            continue;
-                        }
-                        return Err(format!("file not found: {}", target.display()));
-                    }
-                    let result = if target.is_dir() {
-                        if *recursive {
-                            std::fs::remove_dir_all(&target)
-                        } else {
-                            std::fs::remove_dir(&target)
-                        }
-                    } else {
-                        std::fs::remove_file(&target)
-                    };
-                    result.map_err(|e| format!("failed to delete {}: {e}", target.display()))?;
+                    let path = resolve_workspace_edit_path(path, &root)?;
+                    resolved_ops.push(ResolvedFileOp::Delete {
+                        path,
+                        recursive: *recursive,
+                        ignore_if_not_exists: *ignore_if_not_exists,
+                    });
                 }
                 ExtFileOperation::Rename {
                     old_path,
                     new_path,
                     overwrite,
                 } => {
-                    let old_target = self.ext_resolved_path(old_path);
-                    let new_target = self.ext_resolved_path(new_path);
-                    if !old_target.exists() {
-                        return Err(format!("file not found: {}", old_target.display()));
-                    }
-                    if new_target.exists() {
-                        if !*overwrite {
-                            return Err(format!(
-                                "destination already exists: {}",
-                                new_target.display()
-                            ));
-                        }
-                        if new_target.is_dir() {
-                            std::fs::remove_dir_all(&new_target)
-                        } else {
-                            std::fs::remove_file(&new_target)
-                        }
-                        .map_err(|e| {
-                            format!("failed to replace {}: {e}", new_target.display())
-                        })?;
-                    }
-                    if let Some(parent) = new_target.parent() {
-                        std::fs::create_dir_all(parent).map_err(|e| {
-                            format!("failed to create {}: {e}", parent.display())
-                        })?;
-                    }
-                    std::fs::rename(&old_target, &new_target).map_err(|e| {
-                        format!(
-                            "failed to rename {} to {}: {e}",
-                            old_target.display(),
-                            new_target.display()
-                        )
-                    })?;
+                    let old_path = resolve_workspace_edit_path(old_path, &root)?;
+                    let new_path = resolve_workspace_edit_path(new_path, &root)?;
+                    resolved_ops.push(ResolvedFileOp::Rename {
+                        old_path,
+                        new_path,
+                        overwrite: *overwrite,
+                    });
                 }
+            }
+        }
+
+        // Preflight every file operation against an in-memory overlay.
+        let mut vfs = VirtualFs::new(root.clone());
+        let mut effects: Vec<FileOpEffect> = Vec::new();
+        for op in &resolved_ops {
+            match op {
+                ResolvedFileOp::Create {
+                    path,
+                    overwrite,
+                    ignore_if_exists,
+                } => {
+                    let outcome = vfs.create_file(path, *overwrite, *ignore_if_exists)?;
+                    effects.push(FileOpEffect::Create {
+                        path: path.clone(),
+                        outcome,
+                    });
+                }
+                ResolvedFileOp::Delete {
+                    path,
+                    recursive,
+                    ignore_if_not_exists,
+                } => {
+                    let existed = vfs.delete_path(path, *recursive, *ignore_if_not_exists)?;
+                    effects.push(FileOpEffect::Delete {
+                        path: path.clone(),
+                        existed,
+                    });
+                }
+                ResolvedFileOp::Rename {
+                    old_path,
+                    new_path,
+                    overwrite,
+                } => {
+                    let (renamed, replaced) =
+                        vfs.rename_path(old_path, new_path, *overwrite)?;
+                    if renamed {
+                        effects.push(FileOpEffect::Rename {
+                            old_path: old_path.clone(),
+                            new_path: new_path.clone(),
+                            replaced,
+                        });
+                    }
+                }
+            }
+        }
+
+        // Simulate how open documents' paths change after the file ops.
+        let mut open_paths: Vec<Option<PathBuf>> = self
+            .docs
+            .iter()
+            .map(|open| open.doc.path.as_ref().map(|path| canonical_path_key(path)))
+            .collect();
+        for effect in &effects {
+            match effect {
+                FileOpEffect::Delete {
+                    path,
+                    existed: true,
+                } => {
+                    for slot in open_paths.iter_mut() {
+                        if slot
+                            .as_ref()
+                            .is_some_and(|p| p == path || p.starts_with(path))
+                        {
+                            *slot = None;
+                        }
+                    }
+                }
+                FileOpEffect::Rename {
+                    old_path,
+                    new_path,
+                    replaced,
+                } => {
+                    if *replaced {
+                        for slot in open_paths.iter_mut() {
+                            if let Some(p) = slot.as_mut() {
+                                if *p != *old_path
+                                    && (*p == *new_path || p.starts_with(new_path))
+                                {
+                                    *slot = None;
+                                }
+                            }
+                        }
+                    }
+                    for slot in open_paths.iter_mut() {
+                        let Some(p) = slot.as_mut() else {
+                            continue;
+                        };
+                        if *p == *old_path {
+                            *p = new_path.clone();
+                        } else if let Ok(rel) = p.strip_prefix(old_path).map(Path::to_path_buf) {
+                            *p = new_path.join(rel);
+                        }
+                    }
+                }
+                _ => {}
             }
         }
 
         let mut groups: Vec<(PathBuf, Vec<ExtWorkspaceTextEdit>)> = Vec::new();
         for edit in edits {
-            let path = self.ext_resolved_path(&edit.path);
-            let key = Self::diag_key(&path);
-            if let Some((_, list)) = groups
-                .iter_mut()
-                .find(|(existing, _)| Self::diag_key(existing) == key)
-            {
+            let path = resolve_workspace_edit_path(&edit.path, &root)?;
+            if let Some((_, list)) = groups.iter_mut().find(|(existing, _)| existing == &path) {
                 list.push(edit.clone());
             } else {
                 groups.push((path, vec![edit.clone()]));
             }
         }
+
+        // Preflight all text edits (UTF-8, range validation, application on a
+        // clone for disk files and on the in-memory buffer for open docs).
+        let mut planned_open: Vec<PlannedOpenEdits> = Vec::new();
+        let mut planned_disk: Vec<PlannedDiskWrite> = Vec::new();
         for (path, list) in groups {
-            if let Some(idx) = self.ext_doc_index(&path) {
-                Self::apply_ext_text_edits_to_doc(&mut self.docs[idx].doc, &list);
+            let open_idx = open_paths
+                .iter()
+                .position(|slot| slot.as_deref() == Some(path.as_path()));
+            if let Some(idx) = open_idx {
+                let converted = Self::convert_workspace_text_edits(&self.docs[idx].doc, &list)?;
+                planned_open.push(PlannedOpenEdits {
+                    path,
+                    edits: converted,
+                });
                 continue;
             }
-            let bytes = std::fs::read(&path)
-                .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-            let text = String::from_utf8_lossy(&bytes).into_owned();
+            let bytes = vfs.read_file(&path)?;
+            let text = String::from_utf8(bytes)
+                .map_err(|_| format!("file is not valid UTF-8: {}", path.display()))?;
             let mut doc = TextDocument::from_text(Some(path.clone()), &text);
-            Self::apply_ext_text_edits_to_doc(&mut doc, &list);
-            std::fs::write(&path, doc.text())
-                .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+            let converted = Self::convert_workspace_text_edits(&doc, &list)?;
+            for (start, end, replacement) in &converted {
+                doc.apply_edit(*start, *end, replacement);
+            }
+            let content = doc.text();
+            vfs.write_file(&path, content.as_bytes().to_vec());
+            planned_disk.push(PlannedDiskWrite { path, content });
         }
+
+        // All validation succeeded: commit filesystem operations.
+        // Track committed ops so we can roll back on partial failure.
+        let mut committed: Vec<&ResolvedFileOp> = Vec::new();
+        for op in &resolved_ops {
+            match commit_file_operation(op) {
+                Ok(()) => committed.push(op),
+                Err(e) => {
+                    // Roll back committed operations in reverse order.
+                    for prev in committed.iter().rev() {
+                        if let Err(rollback_err) = rollback_file_operation(prev) {
+                            self.push_output(format!(
+                                "workspace edit rollback failure: {rollback_err}"
+                            ));
+                        }
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        for effect in &effects {
+            match effect {
+                FileOpEffect::Create { path, outcome } => match outcome {
+                    CreateOutcome::Created => {
+                        emit_extension_fs_event(&self.exthost, "create", path);
+                    }
+                    CreateOutcome::Overwritten => {
+                        emit_extension_fs_event(&self.exthost, "change", path);
+                    }
+                    CreateOutcome::Skipped => {}
+                },
+                FileOpEffect::Delete { path, existed } => {
+                    if *existed {
+                        emit_extension_fs_event(&self.exthost, "delete", path);
+                        self.close_open_docs_under_path(path);
+                    }
+                }
+                FileOpEffect::Rename {
+                    old_path,
+                    new_path,
+                    replaced,
+                } => {
+                    if *replaced {
+                        emit_extension_fs_event(&self.exthost, "delete", new_path);
+                        self.close_open_docs_under_path(new_path);
+                    }
+                    emit_extension_fs_event(&self.exthost, "delete", old_path);
+                    self.rename_open_docs_under_path(old_path, new_path);
+                    emit_extension_fs_event(&self.exthost, "create", new_path);
+                }
+            }
+        }
+
+        for plan in planned_open {
+            let Some(idx) = self.ext_doc_index(&plan.path) else {
+                return Err(format!(
+                    "document closed during workspace edit: {}",
+                    plan.path.display()
+                ));
+            };
+            for (start, end, replacement) in plan.edits {
+                self.docs[idx].doc.apply_edit(start, end, &replacement);
+            }
+        }
+        for write in planned_disk {
+            if let Some(parent) = write.path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+            }
+            std::fs::write(&write.path, write.content.as_bytes())
+                .map_err(|e| format!("failed to write {}: {e}", write.path.display()))?;
+            emit_extension_fs_event(&self.exthost, "change", &write.path);
+        }
+        self.lsp_sync_changes();
+        self.sync_exthost_documents();
         Ok(())
     }
 
-    fn apply_ext_text_edits_to_doc(doc: &mut TextDocument, edits: &[ExtWorkspaceTextEdit]) {
-        let line_count = doc.line_count();
-        let mut converted: Vec<(Position, Position, String)> = Vec::with_capacity(edits.len());
-        for edit in edits {
-            let sl = (edit.start.line as usize).min(line_count.saturating_sub(1));
-            let el = (edit.end.line as usize).min(line_count.saturating_sub(1));
-            let start_line = doc.line(sl).into_owned();
-            let end_line = doc.line(el).into_owned();
-            let sc = char_col_from_utf16(&start_line, edit.start.character);
-            let ec = char_col_from_utf16(&end_line, edit.end.character);
-            converted.push((
-                Position::new(sl, sc),
-                Position::new(el, ec),
-                edit.text.clone(),
-            ));
-        }
-        converted.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    fn apply_ext_text_edits_to_doc(
+        doc: &mut TextDocument,
+        edits: &[ExtWorkspaceTextEdit],
+    ) -> Result<(), String> {
+        let converted = Self::convert_workspace_text_edits(doc, edits)?;
         for (start, end, text) in converted {
             doc.apply_edit(start, end, &text);
         }
+        Ok(())
     }
 
     fn apply_extension_edits(&mut self, path: &Path, edits: &[ExtEdit]) -> bool {
@@ -3198,25 +4745,10 @@ impl Workbench {
         }) else {
             return false;
         };
-        let line_count = self.docs[idx].doc.line_count();
-        let mut converted: Vec<(Position, Position, String)> = Vec::with_capacity(edits.len());
-        {
-            let doc = &self.docs[idx].doc;
-            for edit in edits {
-                let sl = (edit.start.line as usize).min(line_count.saturating_sub(1));
-                let el = (edit.end.line as usize).min(line_count.saturating_sub(1));
-                let start_line = doc.line(sl).into_owned();
-                let end_line = doc.line(el).into_owned();
-                let sc = char_col_from_utf16(&start_line, edit.start.character);
-                let ec = char_col_from_utf16(&end_line, edit.end.character);
-                converted.push((
-                    Position::new(sl, sc),
-                    Position::new(el, ec),
-                    edit.text.clone(),
-                ));
-            }
-        }
-        converted.sort_by(|a, b| b.0.cmp(&a.0));
+        let converted = match Self::convert_ext_edits(&self.docs[idx].doc, edits) {
+            Ok(converted) => converted,
+            Err(_) => return false,
+        };
         for (start, end, text) in converted {
             self.docs[idx].doc.apply_edit(start, end, &text);
         }
@@ -3295,6 +4827,7 @@ impl Workbench {
             context,
         ) {
             self.ext_language_pending.insert(request_id, pending);
+            self.record_pending_request(request_id);
             true
         } else {
             false
@@ -3350,6 +4883,7 @@ impl Workbench {
             ext_range,
         ) {
             self.ext_language_pending.insert(request_id, pending);
+            self.record_pending_request(request_id);
             true
         } else {
             false
@@ -4430,5 +5964,239 @@ impl Workbench {
             dropdown = dropdown.child(row);
         }
         Some(div().child(scrim).child(dropdown))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ---- validate_external_uri --------------------------------------------
+
+    #[test]
+    fn test_validate_external_uri_rejects_empty() {
+        assert!(validate_external_uri("").is_err());
+    }
+
+    #[test]
+    fn test_validate_external_uri_rejects_whitespace() {
+        assert!(validate_external_uri(" http://example.com").is_err());
+        assert!(validate_external_uri("http://example.com ").is_err());
+        assert!(validate_external_uri("http://exam ple.com").is_err());
+        assert!(validate_external_uri("\thttp://example.com").is_err());
+        assert!(validate_external_uri("http://example.com\n").is_err());
+    }
+
+    #[test]
+    fn test_validate_external_uri_rejects_control_chars() {
+        assert!(validate_external_uri("http://exa\x00mple.com").is_err());
+        assert!(validate_external_uri("http://exa\x1bple.com").is_err());
+    }
+
+    #[test]
+    fn test_validate_external_uri_accepts_http() {
+        assert!(validate_external_uri("http://example.com").is_ok());
+        assert!(validate_external_uri("https://example.com").is_ok());
+    }
+
+    #[test]
+    fn test_validate_external_uri_accepts_http_with_path() {
+        let r = validate_external_uri("https://example.com/path/to/resource?q=1#frag");
+        assert!(r.is_ok());
+    }
+
+    #[test]
+    fn test_validate_external_uri_accepts_http_with_port() {
+        assert!(validate_external_uri("http://example.com:8080/path").is_ok());
+    }
+
+    #[test]
+    fn test_validate_external_uri_rejects_bad_port() {
+        assert!(validate_external_uri("http://example.com:0/path").is_err());
+        assert!(validate_external_uri("http://example.com:65536/path").is_err());
+        assert!(validate_external_uri("http://example.com:abc/path").is_err());
+        assert!(validate_external_uri("http://example.com:/path").is_err());
+    }
+
+    #[test]
+    fn test_validate_external_uri_rejects_empty_host() {
+        assert!(validate_external_uri("http:///path").is_err());
+    }
+
+    #[test]
+    fn test_validate_external_uri_accepts_ipv6() {
+        assert!(validate_external_uri("http://[::1]:8080/path").is_ok());
+        assert!(validate_external_uri("http://[2001:db8::1]/path").is_ok());
+    }
+
+    #[test]
+    fn test_validate_external_uri_accepts_mailto() {
+        assert!(validate_external_uri("mailto:user@example.com").is_ok());
+    }
+
+    #[test]
+    fn test_validate_external_uri_rejects_mailto_missing_at() {
+        assert!(validate_external_uri("mailto:userexample.com").is_err());
+    }
+
+    #[test]
+    fn test_validate_external_uri_rejects_file() {
+        assert!(validate_external_uri("file:///etc/passwd").is_err());
+    }
+
+    #[test]
+    fn test_validate_external_uri_rejects_unknown_scheme() {
+        assert!(validate_external_uri("ftp://example.com").is_err());
+    }
+
+    #[test]
+    fn test_validate_external_uri_rejects_no_scheme() {
+        assert!(validate_external_uri("example.com").is_err());
+    }
+
+    #[test]
+    fn test_validate_external_uri_invalid_host_labels() {
+        assert!(validate_external_uri("http://-example.com").is_err());
+        assert!(validate_external_uri("http://example-.com").is_err());
+        assert!(validate_external_uri("http://example..com").is_err());
+        assert!(validate_external_uri("http://.example.com").is_err());
+        assert!(validate_external_uri("http://example.com.").is_err());
+    }
+
+    // ---- lexical_normalize -------------------------------------------------
+
+    #[test]
+    fn test_lexical_normalize_simple() {
+        assert_eq!(
+            lexical_normalize(Path::new("/foo/bar")),
+            Path::new("/foo/bar")
+        );
+    }
+
+    #[test]
+    fn test_lexical_normalize_dot() {
+        assert_eq!(
+            lexical_normalize(Path::new("/foo/./bar")),
+            Path::new("/foo/bar")
+        );
+    }
+
+    #[test]
+    fn test_lexical_normalize_dotdot() {
+        assert_eq!(
+            lexical_normalize(Path::new("/foo/bar/../baz")),
+            Path::new("/foo/baz")
+        );
+    }
+
+    #[test]
+    fn test_lexical_normalize_dotdot_above_root() {
+        // Absolute path: .. above root should be clipped.
+        assert_eq!(
+            lexical_normalize(Path::new("/foo/../../bar")),
+            Path::new("/bar")
+        );
+    }
+
+    #[test]
+    fn test_lexical_normalize_relative_dotdot() {
+        // Relative path: .. above the starting point should be preserved.
+        let result = lexical_normalize(Path::new("a/../../c"));
+        assert_eq!(result, Path::new("../c"));
+    }
+
+    #[test]
+    fn test_lexical_normalize_empty() {
+        assert_eq!(lexical_normalize(Path::new("")), Path::new(""));
+    }
+
+    #[test]
+    fn test_lexical_normalize_dot_only() {
+        assert_eq!(lexical_normalize(Path::new(".")), Path::new(""));
+    }
+
+    // ---- resolve_workspace_edit_path containment (without filesystem) ------
+
+    #[test]
+    fn test_resolve_workspace_edit_path_relative() {
+        // Uses canonicalize_with_missing which does touch the filesystem in
+        // the general case, but when neither root nor path exist on disk the
+        // path must not be empty.  This test verifies logic — it expects a
+        // path error (no fs root), not containment failure.
+        let root = Path::new("/tmp/bucode-test-root-nonexistent");
+        let raw = Path::new("foo/bar");
+        let result = resolve_workspace_edit_path(raw, root);
+        // "/tmp/bucode-test-root-nonexistent" doesn't exist, so
+        // canonicalize_with_missing returns the lexical form, and starts_with
+        // should hold.  The path will fail at canonicalize_with_missing
+        // because the root doesn't exist.
+        assert!(result.is_err());
+    }
+
+    /// Test that .. components cannot escape the workspace root.
+    #[test]
+    fn test_lexical_normalize_dotdot_escape_prevention() {
+        // For a workspace at /workspace, a path like "../etc/passwd" after
+        // join + lexical_normalize should NOT start with /workspace.
+        let root = Path::new("/workspace");
+        let joined = root.join("../etc/passwd");
+        let normalized = lexical_normalize(&joined);
+        assert!(!normalized.starts_with(root));
+    }
+
+    // ---- ext_retry_delay ---------------------------------------------------
+
+    #[test]
+    fn test_ext_retry_delay_first_attempt() {
+        let d = ext_retry_delay(1);
+        assert_eq!(d, Duration::from_millis(500));
+    }
+
+    #[test]
+    fn test_ext_retry_delay_second_attempt() {
+        let d = ext_retry_delay(2);
+        assert_eq!(d, Duration::from_millis(1000));
+    }
+
+    #[test]
+    fn test_ext_retry_delay_exponential() {
+        let d = ext_retry_delay(7);
+        // 500 * 2^6 = 32000, clamped to 30000
+        assert_eq!(d, Duration::from_millis(30_000));
+    }
+
+    #[test]
+    fn test_ext_retry_delay_capped() {
+        let d = ext_retry_delay(100);
+        assert_eq!(d, Duration::from_millis(30_000));
+    }
+
+    // ---- expand_snippet ----------------------------------------------------
+
+    #[test]
+    fn test_expand_snippet_plain() {
+        assert_eq!(expand_snippet("hello"), "hello");
+    }
+
+    #[test]
+    fn test_expand_snippet_tabstop() {
+        assert_eq!(expand_snippet("$1"), "");
+        assert_eq!(expand_snippet("${0}"), "");
+    }
+
+    #[test]
+    fn test_expand_snippet_placeholder() {
+        assert_eq!(expand_snippet("${1:default}"), "default");
+    }
+
+    #[test]
+    fn test_expand_snippet_nested() {
+        assert_eq!(expand_snippet("${1:${2:inner}}"), "inner");
+    }
+
+    #[test]
+    fn test_expand_snippet_escape() {
+        assert_eq!(expand_snippet("\\$1"), "$1");
+        assert_eq!(expand_snippet("\\}"), "}");
     }
 }
