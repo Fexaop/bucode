@@ -327,6 +327,19 @@ impl ExcludeMatcher {
             if rest.is_empty() {
                 continue;
             }
+            if rest.ends_with('/') {
+                let base = rest.trim_end_matches('/');
+                if !base.is_empty() {
+                    let qualified = if recursive {
+                        format!("**/{base}")
+                    } else {
+                        base.to_string()
+                    };
+                    add_workspace_glob(&mut paths, &qualified);
+                    add_workspace_glob(&mut paths, &format!("{qualified}/**"));
+                }
+                continue;
+            }
             if rest.contains('/') {
                 let full = if recursive {
                     format!("**/{rest}")
@@ -535,10 +548,39 @@ fn collect_files_in(root: &Path, limit: usize, excludes: &ExcludeMatcher) -> Vec
     out
 }
 
+/// Read the current branch (or short commit hash for a detached HEAD).
+/// Supports `.git` directories, gitdir pointer files (worktrees/submodules),
+/// and workspace folders opened below the repository root.
 pub fn read_git_branch(root: &Path) -> Option<String> {
-    let head = root.join(".git").join("HEAD");
-    let text = std::fs::read_to_string(head).ok()?;
-    let line = text.lines().next()?;
+    const MAX_GIT_META_BYTES: u64 = 64 * 1024;
+    let mut dir = root;
+    let git_dir = loop {
+        let dot_git = dir.join(".git");
+        match std::fs::metadata(&dot_git) {
+            Ok(meta) if meta.is_dir() => break dot_git,
+            Ok(meta) if meta.is_file() => {
+                let text =
+                    super::read_text_file_limited(&dot_git, MAX_GIT_META_BYTES).ok()?;
+                let target = text.lines().find_map(|line| {
+                    line.trim().strip_prefix("gitdir:").map(str::trim)
+                })?;
+                if target.is_empty() {
+                    return None;
+                }
+                let target = Path::new(target);
+                break if target.is_absolute() {
+                    target.to_path_buf()
+                } else {
+                    dir.join(target)
+                };
+            }
+            _ => {}
+        }
+        dir = dir.parent()?;
+    };
+    let head = git_dir.join("HEAD");
+    let text = super::read_text_file_limited(&head, MAX_GIT_META_BYTES).ok()?;
+    let line = text.lines().next()?.trim();
     if let Some(rest) = line.strip_prefix("ref: refs/heads/") {
         Some(rest.to_string())
     } else if line.len() >= 7 {
@@ -1575,6 +1617,44 @@ mod tests {
         )
         .unwrap()
         .is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trailing_slash_excludes_match_directory_and_contents() {
+        let excludes = vec!["dist/".to_string(), "**/generated/".to_string()];
+        assert!(is_excluded("dist", "dist", &excludes));
+        assert!(is_excluded("a.js", "dist/a.js", &excludes));
+        assert!(is_excluded("a.js", "dist/nested/a.js", &excludes));
+        assert!(!is_excluded("a.js", "src/a.js", &excludes));
+        assert!(is_excluded("generated", "pkg/generated", &excludes));
+        assert!(is_excluded("out.rs", "pkg/generated/out.rs", &excludes));
+        assert!(!is_excluded("src.rs", "pkg/src.rs", &excludes));
+    }
+
+    #[test]
+    fn read_git_branch_handles_nested_dirs_worktrees_and_detached_head() {
+        let dir = temp_workspace("git-branch");
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::write(dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert_eq!(read_git_branch(&dir).as_deref(), Some("main"));
+        let nested = dir.join("src/deep");
+        std::fs::create_dir_all(&nested).unwrap();
+        assert_eq!(read_git_branch(&nested).as_deref(), Some("main"));
+
+        // Worktree/submodule style `.git` pointer file.
+        let gitdir = dir.join(".git/worktrees/wt");
+        std::fs::create_dir_all(&gitdir).unwrap();
+        std::fs::write(gitdir.join("HEAD"), "ref: refs/heads/feature\n").unwrap();
+        let wt = dir.join("wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt.join(".git"), "gitdir: ../.git/worktrees/wt\n").unwrap();
+        assert_eq!(read_git_branch(&wt).as_deref(), Some("feature"));
+
+        // Detached HEAD reports a short commit hash.
+        std::fs::write(dir.join(".git/HEAD"), "0123456789abcdef\n").unwrap();
+        assert_eq!(read_git_branch(&dir).as_deref(), Some("0123456"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
