@@ -2506,6 +2506,7 @@ const bridge = {
       active: ext.activated,
       enabled: ext.enabled,
       failed: ext.failed,
+      exports: ext.api,
     }));
   },
   isExtensionActive(extensionId) {
@@ -3657,8 +3658,9 @@ function discoverExtensions() {
         typeof manifest.icon === 'string' && manifest.icon
           ? nodePath.resolve(extensionDir, manifest.icon)
           : undefined;
-      const mainRel = typeof manifest.main === 'string' && manifest.main ? manifest.main : 'index.js';
-      const mainPath = nodePath.resolve(extensionDir, mainRel);
+      const hasMain = typeof manifest.main === 'string' && manifest.main.trim().length > 0;
+      const mainRel = hasMain ? manifest.main.trim() : '';
+      const mainPath = hasMain ? nodePath.resolve(extensionDir, mainRel) : null;
       const enabled = !state.disabledExtensions.has(id.toLowerCase());
       const contributes =
         manifest.contributes && typeof manifest.contributes === 'object'
@@ -3971,6 +3973,7 @@ function discoverExtensions() {
         manifest,
         mainRel,
         mainPath,
+        hasMain,
         activationEvents,
         contributedCommands,
         contributions,
@@ -3991,6 +3994,25 @@ function discoverExtensions() {
         api: undefined,
       });
     }
+  }
+}
+
+// Resolve an extension `main` the same way Node/VS Code do: the manifest
+// commonly omits the `.js` suffix (e.g. `./out/client/extension`) and may point
+// at a directory with an index.js. Discovery resolves eagerly so activation
+// does not need to touch the filesystem on every command.
+function resolveExtensionModulePath(mainPath) {
+  if (!mainPath) return null;
+  try {
+    if (fs.statSync(mainPath).isFile()) return mainPath;
+  } catch (_err) {
+    // Fall through to Node resolution.
+  }
+  try {
+    const resolved = require.resolve(mainPath);
+    return typeof resolved === 'string' ? resolved : null;
+  } catch (_err) {
+    return null;
   }
 }
 
@@ -4285,10 +4307,14 @@ function activateExtension(ext) {
   ensureVscode();
   ext.activating = (async () => {
     try {
-      if (!fs.existsSync(ext.mainPath)) {
-        throw new Error(`main file not found: ${ext.mainRel}`);
+      let mod = null;
+      if (ext.hasMain) {
+        const resolvedMain = resolveExtensionModulePath(ext.mainPath);
+        if (!resolvedMain) {
+          throw new Error(`main file not found: ${ext.mainRel}`);
+        }
+        mod = await loadExtensionModule(resolvedMain);
       }
-      const mod = await loadExtensionModule(ext.mainPath);
       ext.module = mod;
       const activateFn =
         mod && typeof mod.activate === 'function'

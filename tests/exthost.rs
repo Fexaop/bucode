@@ -3472,6 +3472,176 @@ exports.activate = function () {
 }
 
 #[test]
+fn shim_exposes_testing_type_hierarchy_telemetry_and_terminal_shell_apis() {
+    let root = temp_root("shim-testing-api");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+
+    let source = r#"
+const vscode = require('vscode');
+
+exports.activate = function () {
+  vscode.commands.registerCommand('shim.api', function () {
+    const disposables = [];
+    disposables.push(vscode.languages.registerTypeHierarchyProvider('*', {
+      prepareTypeHierarchy: () => [],
+      provideTypeHierarchySupertypes: () => [],
+      provideTypeHierarchySubtypes: () => []
+    }));
+    const th = new vscode.TypeHierarchyItem(
+      vscode.SymbolKind.Class,
+      'Thing',
+      'detail',
+      vscode.Uri.file('/tmp/thing.ts'),
+      new vscode.Range(0, 0, 0, 1),
+      new vscode.Range(0, 0, 0, 4)
+    );
+    const trusted = new vscode.TelemetryTrustedValue('secret');
+    const telemetryEvents = [];
+    const logger = vscode.env.createTelemetryLogger({
+      sendEventData: function (name) { telemetryEvents.push(name); },
+      sendErrorData: function (name) { telemetryEvents.push('err:' + name); }
+    });
+    const hasTelemetryStateEvent = typeof logger.onDidChangeEnableStates === 'function';
+    logger.logUsage('evt', { a: 1 });
+    logger.logError('bad', { b: 2 });
+    disposables.push(logger);
+
+    disposables.push(vscode.window.onDidStartTerminalShellExecution(function () {}));
+    disposables.push(vscode.window.onDidEndTerminalShellExecution(function () {}));
+    disposables.push(vscode.window.onDidChangeTerminalShellIntegration(function () {}));
+    disposables.push(vscode.window.registerTerminalLinkProvider({
+      handleTerminalLink: function () { return undefined; }
+    }));
+    const notebookEvents = [
+      vscode.workspace.onDidOpenNotebookDocument,
+      vscode.workspace.onDidChangeNotebookDocument,
+      vscode.workspace.onDidSaveNotebookDocument,
+      vscode.workspace.onDidCloseNotebookDocument
+    ].every(function (fn) { return typeof fn === 'function'; });
+
+    const controller = vscode.tests.createTestController('test-id', 'Test Label');
+    controller.resolveHandler = function () {};
+    controller.refreshHandler = function () {};
+    const profile = controller.createRunProfile(
+      'Run',
+      vscode.TestRunProfileKind.Run,
+      function () {},
+      true,
+      vscode.TestTag.make('tag'),
+      false
+    );
+    const item = controller.createTestItem('root', 'Root', vscode.Uri.file('/tmp/root.ts'));
+    const child = controller.createTestItem('child', 'Child');
+    item.children.add(child);
+    controller.items.add(item);
+    const request = new vscode.TestRunRequest([item], undefined, profile, false);
+    const run = controller.createTestRun(request, 'Run name', true);
+    run.appendOutput('hello');
+    run.appendOutputWithLocation('!', new vscode.Position(0, 0), child);
+    const message = vscode.TestMessage.diff('mismatch', 'want', 'got');
+    run.failed(child, message, 5);
+    run.end();
+    const coverage = new vscode.FileCoverage(
+      vscode.Uri.file('/tmp/a.ts'),
+      new vscode.TestCoverageCount(2, 3),
+      new vscode.TestCoverageCount(1, 2)
+    );
+    const statement = new vscode.StatementCoverage(
+      true,
+      new vscode.Position(0, 0),
+      [new vscode.BranchCoverage(true, new vscode.Position(0, 0), 'if')]
+    );
+    const decl = new vscode.DeclarationCoverage('f', true, new vscode.Position(0, 0));
+    const summary = {
+      typeHierarchy: typeof vscode.TypeHierarchyItem === 'function' && th.name === 'Thing' &&
+        th.kind === vscode.SymbolKind.Class && th.selectionRange.end.character === 4 &&
+        typeof disposables[0].dispose === 'function',
+      trusted: trusted.value,
+      telemetry: hasTelemetryStateEvent && telemetryEvents.join(','),
+      terminal: disposables.slice(1).every(function (d) { return typeof d.dispose === 'function'; }),
+      notebooks: Array.isArray(vscode.workspace.notebookDocuments) &&
+        vscode.workspace.notebookDocuments.length === 0 && notebookEvents,
+      controller: vscode.tests.createTestController('extra', 'Extra').id,
+      items: controller.items.size + ':' + item.children.size + ':' +
+        (item.children.get('child') === child) + ':' +
+        (typeof controller.resolveHandler === 'function') + ':' +
+        (typeof controller.refreshHandler === 'function'),
+      profile: profile.label + ':' + profile.kind + ':' + profile.isDefault,
+      kinds: [vscode.TestRunProfileKind.Run, vscode.TestRunProfileKind.Debug,
+        vscode.TestRunProfileKind.Coverage].join(','),
+      run: run.output + ':' + run.isPersisted + ':' + request.include.length + ':' +
+        message.expectedOutput + ':' + message.actualOutput,
+      coverage: coverage.statementCoverage.covered + '/' +
+        coverage.statementCoverage.total + ':' + statement.branches[0].label + ':' + decl.name,
+      tag: vscode.TestTag.make('t').id
+    };
+    for (const disposable of disposables) disposable.dispose();
+    return JSON.stringify(summary);
+  });
+  return {};
+};
+"#;
+
+    write_extension(
+        &extensions_dir,
+        "testing-api",
+        &json!({
+            "name": "testing-api",
+            "publisher": "acme",
+            "version": "1.0.0",
+            "main": "./extension.js",
+            "activationEvents": ["onCommand:shim.api"],
+            "contributes": {
+                "commands": [{ "command": "shim.api", "title": "Shim API" }]
+            }
+        }),
+        "extension.js",
+        source,
+    );
+
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    h.wait_ready(timeout);
+    assert!(h.host.execute_command("shim.api", 42));
+    let result = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::CommandResult { request_id: 42, .. }))
+        .expect("shim.api result");
+    let value = match result {
+        ExtHostEvent::CommandResult { ok, error, result, .. } => {
+            assert!(ok, "shim.api failed: {error:?}");
+            result.expect("shim.api should return a JSON summary")
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    };
+    let json_text = value
+        .as_str()
+        .unwrap_or_else(|| panic!("command result should be JSON text: {value}"));
+    let summary: Value = serde_json::from_str(json_text).expect("summary should be JSON");
+    assert_eq!(summary["typeHierarchy"], json!(true));
+    assert_eq!(summary["trusted"], json!("secret"));
+    assert_eq!(summary["telemetry"], json!("evt,err:bad"));
+    assert_eq!(summary["terminal"], json!(true));
+    assert_eq!(summary["notebooks"], json!(true));
+    assert_eq!(summary["controller"], json!("extra"));
+    assert_eq!(summary["items"], json!("1:1:true:true:true"));
+    assert_eq!(summary["profile"], json!("Run:1:true"));
+    assert_eq!(summary["kinds"], json!("1,2,3"));
+    assert_eq!(summary["run"], json!("hello!:true:1:want:got"));
+    assert_eq!(summary["coverage"], json!("2/3:if:f"));
+    assert_eq!(summary["tag"], json!("t"));
+
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn language_providers_are_bridged_and_normalized() {
     let root = temp_root("language-providers");
     let extensions_dir = root.join("extensions");
@@ -7751,5 +7921,251 @@ exports.activate = function () {
 
     let code = h.shutdown_and_wait(timeout);
     assert_eq!(code, Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn extensionless_and_directory_mains_and_no_main_extensions_activate() {
+    let root = temp_root("main-resolution");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+
+    // Node resolution accepts `main` without the `.js` suffix; real extensions
+    // such as ms-python.python use `./out/client/extension`.
+    write_extension(
+        &extensions_dir,
+        "extensionless",
+        &json!({
+            "name": "extensionless-ext",
+            "publisher": "acme",
+            "version": "1.0.0",
+            "main": "./out/entry",
+            "activationEvents": ["onCommand:entry.run"],
+            "contributes": {
+                "commands": [{ "command": "entry.run", "title": "Entry" }]
+            }
+        }),
+        "out/entry.js",
+        r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  vscode.commands.registerCommand('entry.run', function () { return 'entry-ok'; });
+  return {};
+};
+"#,
+    );
+
+    // `main` may also point at a directory containing index.js.
+    write_extension(
+        &extensions_dir,
+        "directory-main",
+        &json!({
+            "name": "directory-ext",
+            "publisher": "acme",
+            "version": "1.0.0",
+            "main": "./lib",
+            "activationEvents": ["onCommand:dir.run"],
+            "contributes": {
+                "commands": [{ "command": "dir.run", "title": "Directory" }]
+            }
+        }),
+        "lib/index.js",
+        r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  vscode.commands.registerCommand('dir.run', function () { return 'dir-ok'; });
+  return {};
+};
+"#,
+    );
+
+    // A declarative extension with no `main` is valid: no module is loaded,
+    // activation is a no-op and must not fail looking for index.js.
+    let declarative_dir = extensions_dir.join("declarative");
+    fs::create_dir_all(&declarative_dir).unwrap();
+    fs::write(
+        declarative_dir.join("package.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "declarative-ext",
+            "publisher": "acme",
+            "version": "1.0.0",
+            "activationEvents": ["*"],
+            "contributes": {
+                "commands": [{ "command": "declarative.run", "title": "Declarative" }]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    let (extensions, commands) = h.wait_ready(timeout);
+    assert_eq!(extensions.len(), 3, "extensions: {extensions:?}");
+    assert!(command_exists(&commands, "entry.run").is_some());
+    assert!(command_exists(&commands, "dir.run").is_some());
+    assert!(command_exists(&commands, "declarative.run").is_some());
+
+    let declarative_log = h
+        .wait_for(timeout, |e| match e {
+            ExtHostEvent::Log { message } => message == "[acme.declarative-ext] activated",
+            _ => false,
+        })
+        .unwrap_or_else(|| panic!("manifest-only extension should activate; events: {:?}", h.events));
+    match declarative_log {
+        ExtHostEvent::Log { message } => assert_eq!(message, "[acme.declarative-ext] activated"),
+        other => unreachable!("unexpected: {other:?}"),
+    }
+
+    for (req_id, command) in [(1, "entry.run"), (2, "dir.run"), (3, "declarative.run")] {
+        assert!(h.host.execute_command(command, req_id));
+    }
+    let mut results = std::collections::HashMap::new();
+    let deadline = Instant::now() + timeout;
+    while results.len() < 3 && Instant::now() < deadline {
+        if let Some(event) = h.wait_for(
+            deadline.saturating_duration_since(Instant::now()),
+            |e| matches!(e, ExtHostEvent::CommandResult { .. }),
+        ) {
+            match event {
+                ExtHostEvent::CommandResult {
+                    request_id,
+                    ok,
+                    error,
+                    result,
+                } => {
+                    results.insert(request_id, (ok, error, result));
+                }
+                other => unreachable!("unexpected: {other:?}"),
+            }
+        }
+    }
+    for (req_id, command, expected) in [
+        (1, "entry.run", Some("entry-ok")),
+        (2, "dir.run", Some("dir-ok")),
+        (3, "declarative.run", None),
+    ] {
+        let (ok, error, result) = results
+            .remove(&req_id)
+            .unwrap_or_else(|| panic!("missing result for {command}"));
+        if let Some(expected) = expected {
+            assert!(ok, "{command} failed: {error:?}");
+            assert_eq!(result, Some(json!(expected)), "{command}");
+        } else {
+            // No JS module is loaded, so the contributed command is unavailable.
+            assert!(!ok, "{command} unexpectedly succeeded: {result:?}");
+            assert!(error.unwrap_or_default().contains(command));
+        }
+    }
+
+    let failures: Vec<_> = h
+        .events
+        .iter()
+        .chain(h.rx.try_iter().collect::<Vec<_>>().iter())
+        .filter_map(|event| match event {
+            ExtHostEvent::Log { message } if message.contains("activation failed") => {
+                Some(message.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(failures.is_empty(), "unexpected activation failures: {failures:?}");
+
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cross_extension_exports_are_live_after_activate() {
+    let root = temp_root("cross-exports");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+
+    write_extension(
+        &extensions_dir,
+        "provider",
+        &json!({
+            "name": "provider",
+            "publisher": "acme",
+            "version": "1.0.0",
+            "main": "./extension.js",
+            "activationEvents": ["onCommand:provider.ping"],
+            "contributes": {
+                "commands": [{ "command": "provider.ping", "title": "Provider Ping" }]
+            }
+        }),
+        "extension.js",
+        r#"
+exports.activate = function () {
+  return { value: 'live-api' };
+};
+"#,
+    );
+
+    write_extension(
+        &extensions_dir,
+        "consumer",
+        &json!({
+            "name": "consumer",
+            "publisher": "acme",
+            "version": "1.0.0",
+            "main": "./extension.js",
+            "activationEvents": ["onCommand:consumer.run"],
+            "contributes": {
+                "commands": [{ "command": "consumer.run", "title": "Consumer Run" }]
+            }
+        }),
+        "extension.js",
+        r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  vscode.commands.registerCommand('consumer.run', async function () {
+    const ext = vscode.extensions.getExtension('acme.provider');
+    if (!ext) return 'missing';
+    const beforeType = typeof ext.exports;
+    const beforeActive = ext.isActive;
+    const api = await ext.activate();
+    const afterActive = ext.isActive;
+    const live = ext.exports;
+    return [
+      beforeType,
+      beforeActive,
+      afterActive,
+      api && api.value,
+      live && live.value
+    ].join('|');
+  });
+};
+"#,
+    );
+
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    h.wait_ready(timeout);
+    assert!(h.host.execute_command("consumer.run", 11));
+    let result = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::CommandResult { request_id: 11, .. }))
+        .expect("consumer.run result");
+    match result {
+        ExtHostEvent::CommandResult { ok, error, result, .. } => {
+            assert!(ok, "consumer.run failed: {error:?}");
+            assert_eq!(result, Some(json!("undefined|false|true|live-api|live-api")));
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
     let _ = fs::remove_dir_all(&root);
 }
