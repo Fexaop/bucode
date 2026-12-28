@@ -3546,9 +3546,13 @@ function discoverExtensions() {
       const mainPath = nodePath.resolve(extensionDir, mainRel);
       const enabled = !state.disabledExtensions.has(id.toLowerCase());
       if (enabled) recordConfigurationContributions(manifest, id);
+      const contributes =
+        manifest.contributes && typeof manifest.contributes === 'object'
+          ? manifest.contributes
+          : null;
       const contributedCommands = [];
       const contributions = [];
-      const rawCommands = enabled && manifest.contributes && Array.isArray(manifest.contributes.commands) ? manifest.contributes.commands : [];
+      const rawCommands = enabled && contributes && Array.isArray(contributes.commands) ? contributes.commands : [];
       for (const item of rawCommands) {
         if (!item || typeof item.command !== 'string' || !item.command) continue;
         const title = typeof item.title === 'string' ? item.title : item.command;
@@ -3561,41 +3565,43 @@ function discoverExtensions() {
       const activationEvents = Array.isArray(manifest.activationEvents)
         ? manifest.activationEvents.filter((e) => typeof e === 'string')
         : [];
+      const activationEventSet = new Set(activationEvents);
       const addActivationEvent = (event) => {
-        if (event && !activationEvents.includes(event)) activationEvents.push(event);
+        if (event && !activationEventSet.has(event)) {
+          activationEventSet.add(event);
+          activationEvents.push(event);
+        }
       };
       // Implicit activation events generated from contributions (VS Code
       // 1.74+): commands, declared languages, and views activate their
       // extension when used even without explicit activationEvents entries.
-      if (enabled) {
+      if (enabled && contributes) {
         for (const command of contributedCommands) addActivationEvent(`onCommand:${command}`);
-        if (manifest.contributes && typeof manifest.contributes === 'object') {
-          if (Array.isArray(manifest.contributes.languages)) {
-            for (const item of manifest.contributes.languages) {
-              if (item && typeof item.id === 'string' && item.id.trim()) {
-                addActivationEvent(`onLanguage:${item.id.trim()}`);
-              }
+        if (Array.isArray(contributes.languages)) {
+          for (const item of contributes.languages) {
+            if (item && typeof item.id === 'string' && item.id.trim()) {
+              addActivationEvent(`onLanguage:${item.id.trim()}`);
             }
           }
-          const rawViewsForActivation =
-            manifest.contributes.views &&
-            typeof manifest.contributes.views === 'object' &&
-            !Array.isArray(manifest.contributes.views)
-              ? manifest.contributes.views
-              : {};
-          for (const list of Object.values(rawViewsForActivation)) {
-            if (!Array.isArray(list)) continue;
-            for (const item of list) {
-              if (item && typeof item.id === 'string' && item.id.trim()) {
-                addActivationEvent(`onView:${item.id.trim()}`);
-              }
+        }
+        const rawViewsForActivation =
+          contributes.views &&
+          typeof contributes.views === 'object' &&
+          !Array.isArray(contributes.views)
+            ? contributes.views
+            : {};
+        for (const list of Object.values(rawViewsForActivation)) {
+          if (!Array.isArray(list)) continue;
+          for (const item of list) {
+            if (item && typeof item.id === 'string' && item.id.trim()) {
+              addActivationEvent(`onView:${item.id.trim()}`);
             }
           }
-          if (Array.isArray(manifest.contributes.customEditors)) {
-            for (const item of manifest.contributes.customEditors) {
-              if (item && typeof item.viewType === 'string' && item.viewType.trim()) {
-                addActivationEvent(`onCustomEditor:${item.viewType.trim()}`);
-              }
+        }
+        if (Array.isArray(contributes.customEditors)) {
+          for (const item of contributes.customEditors) {
+            if (item && typeof item.viewType === 'string' && item.viewType.trim()) {
+              addActivationEvent(`onCustomEditor:${item.viewType.trim()}`);
             }
           }
         }
@@ -3605,7 +3611,7 @@ function discoverExtensions() {
       // extension's main module.
       const themes = [];
       const rawThemes =
-        enabled && manifest.contributes && Array.isArray(manifest.contributes.themes) ? manifest.contributes.themes : [];
+        enabled && contributes && Array.isArray(contributes.themes) ? contributes.themes : [];
       for (const item of rawThemes) {
         if (!item || typeof item.label !== 'string' || typeof item.path !== 'string') continue;
         const label = item.label.trim();
@@ -3624,8 +3630,8 @@ function discoverExtensions() {
       }
       const iconThemes = [];
       const rawIconThemes =
-        enabled && manifest.contributes && Array.isArray(manifest.contributes.iconThemes)
-          ? manifest.contributes.iconThemes
+        enabled && contributes && Array.isArray(contributes.iconThemes)
+          ? contributes.iconThemes
           : [];
       for (const item of rawIconThemes) {
         if (!item || typeof item.path !== 'string' || !item.path.trim()) continue;
@@ -3641,11 +3647,11 @@ function discoverExtensions() {
       }
       const viewContainers = [];
       const views = [];
-      if (enabled && manifest.contributes && typeof manifest.contributes === 'object') {
+      if (enabled && contributes) {
         const rawContainers =
-          manifest.contributes.viewsContainers &&
-          Array.isArray(manifest.contributes.viewsContainers.activitybar)
-            ? manifest.contributes.viewsContainers.activitybar
+          contributes.viewsContainers &&
+          Array.isArray(contributes.viewsContainers.activitybar)
+            ? contributes.viewsContainers.activitybar
             : [];
         for (const item of rawContainers) {
           if (!item || typeof item.id !== 'string' || !item.id.trim()) continue;
@@ -3664,10 +3670,10 @@ function discoverExtensions() {
           viewContainers.push(container);
         }
         const rawViews =
-          manifest.contributes.views &&
-          typeof manifest.contributes.views === 'object' &&
-          !Array.isArray(manifest.contributes.views)
-            ? manifest.contributes.views
+          contributes.views &&
+          typeof contributes.views === 'object' &&
+          !Array.isArray(contributes.views)
+            ? contributes.views
             : {};
         for (const [container, list] of Object.entries(rawViews)) {
           if (!Array.isArray(list)) continue;
@@ -3692,9 +3698,9 @@ function discoverExtensions() {
         }
       }
       const keybindings = [];
-      if (enabled && manifest.contributes && typeof manifest.contributes === 'object') {
-        const rawKeybindings = Array.isArray(manifest.contributes.keybindings)
-          ? manifest.contributes.keybindings
+      if (enabled && contributes) {
+        const rawKeybindings = Array.isArray(contributes.keybindings)
+          ? contributes.keybindings
           : [];
         for (const item of rawKeybindings) {
           if (!item || typeof item !== 'object') continue;
@@ -3711,9 +3717,9 @@ function discoverExtensions() {
       }
       const languages = [];
       const grammars = [];
-      if (enabled && manifest.contributes && typeof manifest.contributes === 'object') {
-        const rawLanguages = Array.isArray(manifest.contributes.languages)
-          ? manifest.contributes.languages
+      if (enabled && contributes) {
+        const rawLanguages = Array.isArray(contributes.languages)
+          ? contributes.languages
           : [];
         for (const item of rawLanguages) {
           if (!item || typeof item !== 'object') continue;
@@ -3737,8 +3743,8 @@ function discoverExtensions() {
           }
           languages.push(language);
         }
-        const rawGrammars = Array.isArray(manifest.contributes.grammars)
-          ? manifest.contributes.grammars
+        const rawGrammars = Array.isArray(contributes.grammars)
+          ? contributes.grammars
           : [];
         for (const item of rawGrammars) {
           if (!item || typeof item !== 'object') continue;
@@ -3756,9 +3762,9 @@ function discoverExtensions() {
         }
       }
       const chatParticipants = [];
-      if (enabled && manifest.contributes && typeof manifest.contributes === 'object') {
-        const rawParticipants = Array.isArray(manifest.contributes.chatParticipants)
-          ? manifest.contributes.chatParticipants
+      if (enabled && contributes) {
+        const rawParticipants = Array.isArray(contributes.chatParticipants)
+          ? contributes.chatParticipants
           : [];
         for (const item of rawParticipants) {
           if (!item || typeof item !== 'object') continue;
@@ -3806,8 +3812,8 @@ function discoverExtensions() {
         }
       }
       const menus = [];
-      if (enabled && manifest.contributes && typeof manifest.contributes === 'object') {
-        const rawMenus = manifest.contributes.menus;
+      if (enabled && contributes) {
+        const rawMenus = contributes.menus;
         if (rawMenus && typeof rawMenus === 'object' && !Array.isArray(rawMenus)) {
           for (const [location, list] of Object.entries(rawMenus)) {
             if (!Array.isArray(list)) continue;
@@ -3831,9 +3837,9 @@ function discoverExtensions() {
           }
         }
       }
-      if (enabled && manifest.contributes && typeof manifest.contributes === 'object') {
-        const rawPatterns = Array.isArray(manifest.contributes.problemPatterns)
-          ? manifest.contributes.problemPatterns
+      if (enabled && contributes) {
+        const rawPatterns = Array.isArray(contributes.problemPatterns)
+          ? contributes.problemPatterns
           : [];
         for (const item of rawPatterns) {
           if (!item || typeof item !== 'object' || typeof item.name !== 'string') continue;
@@ -3844,8 +3850,8 @@ function discoverExtensions() {
             patternRegistry.set(key, safeItem);
           }
         }
-        const rawMatchers = Array.isArray(manifest.contributes.problemMatchers)
-          ? manifest.contributes.problemMatchers
+        const rawMatchers = Array.isArray(contributes.problemMatchers)
+          ? contributes.problemMatchers
           : [];
         for (const item of rawMatchers) {
           if (typeof item === 'string') {
