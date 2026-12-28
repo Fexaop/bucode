@@ -825,15 +825,19 @@ fn dispose_dap_client_later(client: DapClient, delay_ms: u64) {
         });
 }
 
-fn teardown_dap_client(client: DapClient, should_disconnect: bool) {
+fn teardown_dap_client_with_restart(client: DapClient, should_disconnect: bool, restart: bool) {
     if should_disconnect {
         client.request_typed::<dapts::request::Disconnect>(&dapts::DisconnectArguments {
-            restart: Some(false),
+            restart: Some(restart),
             suspend_debuggee: None,
             terminate_debuggee: Some(true),
         });
     }
     dispose_dap_client_later(client, 80);
+}
+
+fn teardown_dap_client(client: DapClient, should_disconnect: bool) {
+    teardown_dap_client_with_restart(client, should_disconnect, false);
 }
 
 fn is_paused_scoped_pending(pending: &DapPending) -> bool {
@@ -1537,7 +1541,7 @@ impl DebugState {
             teardown_dap_client(client, active);
         }
         self.shutdown_compound_children();
-        self.cancel_pending_reverse("debug session ended");
+        let _ = self.cancel_pending_reverse("debug session ended");
         self.pending_connects.clear();
         self.pending_descriptor = None;
         self.pending_provider = None;
@@ -1557,7 +1561,10 @@ impl DebugState {
         self.selected_session = None;
     }
 
-    fn cancel_pending_reverse(&mut self, reason: &str) {
+    /// Cancel every in-flight launch/reverse request. Returns deferred
+    /// extension `startDebugging` request ids that still need an error ack.
+    fn cancel_pending_reverse(&mut self, reason: &str) -> Vec<i64> {
+        let mut deferred_acks = Vec::new();
         if let Some(pending) = self.pending_launch.take() {
             if let Some(reverse) = pending.reverse {
                 respond_reverse_cancelled(reverse, reason);
@@ -1574,15 +1581,26 @@ impl DebugState {
             }
         }
         if let Some(pending) = self.pending_descriptor.take() {
+            if let Some(request_id) = pending.ext_start_request {
+                deferred_acks.push(request_id);
+            }
             if let Some(reverse) = pending.reverse_response {
                 respond_reverse_cancelled(reverse, reason);
             }
         }
         for (_, pending) in self.pending_connects.drain() {
+            if let Some(request_id) = pending
+                .deferred
+                .as_ref()
+                .and_then(|deferred| deferred.ext_start_request)
+            {
+                deferred_acks.push(request_id);
+            }
             if let Some(continuation) = pending.child_reverse {
                 respond_reverse_cancelled(continuation.response, reason);
             }
         }
+        deferred_acks
     }
 
     pub(crate) fn child_active(&self, index: usize) -> bool {
@@ -1924,7 +1942,7 @@ impl DebugState {
     fn clear_session(&mut self) {
         self.shutdown_compound_children();
         self.active_config = None;
-        self.cancel_pending_reverse("debug session ended");
+        let _ = self.cancel_pending_reverse("debug session ended");
         self.pending_launch_command = None;
         self.pending_prelaunch_task_request = None;
         self.selected_session = None;
@@ -5207,8 +5225,9 @@ impl Workbench {
         spec: DapSpec,
         cx: &mut Context<Self>,
     ) -> bool {
+        let old_active = self.debug.is_active();
         if let Some(old) = self.debug.client.take() {
-            old.shutdown();
+            teardown_dap_client(old, old_active);
         }
         self.debug.generation += 1;
         let generation = self.debug.generation;
@@ -5486,11 +5505,12 @@ impl Workbench {
             return None;
         }
         if let Some(path) = frame.source.as_deref() {
-            let column = frame.column.saturating_sub(1);
-            if let Some(bp) = self
-                .debug
-                .breakpoints
-                .at_position(path, frame.line, Some(column))
+            // `parse_dap_stack_frames` already normalizes lines/columns to the
+            // model's 0-based convention.
+            if let Some(bp) =
+                self.debug
+                    .breakpoints
+                    .at_position(path, frame.line, Some(frame.column))
             {
                 if bp.enabled {
                     return Some(bp);
@@ -5667,6 +5687,7 @@ impl Workbench {
     }
 
     fn ignore_breakpoint_stop(&mut self, thread_id: i64) {
+        let snapshot = capture_primary_paused(&self.debug);
         self.debug.pending_bp_check = None;
         self.debug.stop_hit_ids.clear();
         self.debug.status = DebugStatus::Running;
@@ -5677,11 +5698,19 @@ impl Workbench {
             let args = dap_continue_args(thread_id);
             let seq = client.request_typed::<dapts::request::Continue>(&args);
             self.debug.pending.insert(seq, DapPending::Continue);
+            self.debug.pending_pause_rollbacks.insert(seq, snapshot);
         }
     }
 
     fn debug_tracker_session_id(&self) -> String {
         format!("bucode-debug-{}", self.debug.session_generation())
+    }
+
+    fn debug_cancel_pending_requests(&mut self, reason: &str) {
+        let deferred_acks = self.debug.cancel_pending_reverse(reason);
+        for request_id in deferred_acks {
+            self.send_debug_ack(request_id, false, Some(reason.to_string()), None);
+        }
     }
 
     fn debug_tracker_message(&self, outgoing: bool, message: &Value) {
@@ -5752,7 +5781,7 @@ impl Workbench {
                     }
                     self.debug.status = DebugStatus::Terminated;
                     self.debug.clear_frames();
-                    self.debug.cancel_pending_reverse("debug session ended");
+                    self.debug_cancel_pending_requests("debug session ended");
                     if let Some(client) = self.debug.client.take() {
                         dispose_dap_client_later(client, 0);
                     }
@@ -5854,7 +5883,7 @@ impl Workbench {
                         | DapPending::ConfigurationDone => {
                             self.debug.status = DebugStatus::Terminated;
                             self.debug.clear_frames();
-                            self.debug.cancel_pending_reverse("debug adapter error");
+                            self.debug_cancel_pending_requests("debug adapter error");
                             if let Some(client) = self.debug.client.take() {
                                 dispose_dap_client_later(client, 0);
                             }
@@ -6238,8 +6267,9 @@ impl Workbench {
                     }
                     self.debug.status = DebugStatus::Terminated;
                     self.debug.clear_frames();
+                    self.debug_cancel_pending_requests("debug session ended");
                     if let Some(client) = self.debug.client.take() {
-                        client.shutdown();
+                        dispose_dap_client_later(client, 0);
                     }
                     if self.debug.compound_stop_all && !self.debug.compound_children.is_empty() {
                         self.debug_stop(cx);
@@ -6251,8 +6281,9 @@ impl Workbench {
                     if self.debug.status != DebugStatus::Terminated {
                         self.debug.status = DebugStatus::Terminated;
                         self.debug.clear_frames();
+                        self.debug_cancel_pending_requests("debug session ended");
                         if let Some(client) = self.debug.client.take() {
-                            client.shutdown();
+                            dispose_dap_client_later(client, 0);
                         }
                         if self.debug.compound_stop_all && !self.debug.compound_children.is_empty()
                         {
@@ -6578,7 +6609,7 @@ impl Workbench {
                 if let Err(message) = self.start_compound_child(member, false, cx) {
                     while self.debug.compound_children.len() > before {
                         if let Some(child) = self.debug.compound_children.pop() {
-                            child.client.shutdown();
+                            teardown_dap_client(child.client, true);
                         }
                     }
                     return Err(message);
@@ -6630,7 +6661,7 @@ impl Workbench {
                 }
             }
             DapEvent::Response(resp) => {
-                let (pending, active, pending_set, pending_data_req) = {
+                let (pending, active, pending_set, pending_data_req, pause_rollback) = {
                     let child = &mut self.debug.compound_children[index];
                     let pending = child
                         .pending
@@ -6640,11 +6671,18 @@ impl Workbench {
                     let pending_data_req = child
                         .pending_data_breakpoint_requests
                         .remove(&resp.request_seq);
+                    let pause_rollback = child.pending_pause_rollbacks.remove(&resp.request_seq);
                     let active = matches!(
                         child.status,
                         DebugStatus::Starting | DebugStatus::Running | DebugStatus::Paused
                     );
-                    (pending, active, pending_set, pending_data_req)
+                    (
+                        pending,
+                        active,
+                        pending_set,
+                        pending_data_req,
+                        pause_rollback,
+                    )
                 };
                 if !resp.success {
                     if active
@@ -6657,6 +6695,11 @@ impl Workbench {
                             .unwrap_or_else(|| "request failed".to_string());
                         self.debug
                             .push_output(&format!("[{name}] [{}] error: {msg}", resp.command));
+                    }
+                    if let Some(snapshot) = pause_rollback {
+                        let child = &mut self.debug.compound_children[index];
+                        let watch = &mut self.debug.watch;
+                        restore_child_paused(child, watch, snapshot);
                     }
                     return;
                 }
@@ -7053,9 +7096,15 @@ impl Workbench {
                     if let Some(child) = self.debug.compound_children.get_mut(index) {
                         if child.status != DebugStatus::Terminated {
                             child.status = DebugStatus::Terminated;
+                            child.clear_frames();
+                            child.pending.clear();
+                            child.pending_breakpoints.clear();
+                            child.pending_function_breakpoints.clear();
+                            child.pending_data_breakpoints.clear();
+                            child.pending_pause_rollbacks.clear();
                         }
                     }
-                    client.shutdown();
+                    dispose_dap_client_later(client, 0);
                     if self.debug.compound_stop_all {
                         self.debug_stop(cx);
                     }
@@ -7067,22 +7116,29 @@ impl Workbench {
 
     pub(crate) fn debug_continue(&mut self, cx: &mut Context<Self>) {
         if let Some(index) = self.debug.selected_session {
-            let Some(child) = self.debug.compound_children.get(index) else {
-                return;
+            let (thread_id, client, snapshot) = {
+                let Some(child) = self.debug.compound_children.get(index) else {
+                    return;
+                };
+                if child.status != DebugStatus::Paused {
+                    cx.notify();
+                    return;
+                }
+                let thread_id = child
+                    .active_thread
+                    .or_else(|| child.threads.first().map(|thread| thread.id))
+                    .unwrap_or(1);
+                (
+                    thread_id,
+                    child.client.clone(),
+                    capture_child_paused(child, &self.debug.watch),
+                )
             };
-            if child.status != DebugStatus::Paused {
-                cx.notify();
-                return;
-            }
-            let thread_id = child
-                .active_thread
-                .or_else(|| child.threads.first().map(|thread| thread.id))
-                .unwrap_or(1);
-            let client = child.client.clone();
             let args = dap_continue_args(thread_id);
             let seq = client.request_typed::<dapts::request::Continue>(&args);
             if let Some(child) = self.debug.compound_children.get_mut(index) {
                 child.pending.insert(seq, DapPending::Continue);
+                child.pending_pause_rollbacks.insert(seq, snapshot);
                 child.status = DebugStatus::Running;
                 child.stop_reason = None;
                 child.clear_frames();
@@ -7104,9 +7160,11 @@ impl Workbench {
             cx.notify();
             return;
         };
+        let snapshot = capture_primary_paused(&self.debug);
         let args = dap_continue_args(thread_id);
         let seq = client.request_typed::<dapts::request::Continue>(&args);
         self.debug.pending.insert(seq, DapPending::Continue);
+        self.debug.pending_pause_rollbacks.insert(seq, snapshot);
         self.debug.status = DebugStatus::Running;
         self.debug.stop_reason = None;
         self.debug.clear_frames();
@@ -7136,22 +7194,29 @@ impl Workbench {
             }
         }
         if let Some(index) = self.debug.selected_session {
-            let Some(child) = self.debug.compound_children.get(index) else {
-                return;
+            let (thread_id, client, snapshot) = {
+                let Some(child) = self.debug.compound_children.get(index) else {
+                    return;
+                };
+                if child.status != DebugStatus::Paused {
+                    self.status_message = Some("Debug session is not paused".into());
+                    cx.notify();
+                    return;
+                }
+                let thread_id = child
+                    .active_thread
+                    .or_else(|| child.threads.first().map(|thread| thread.id))
+                    .unwrap_or(1);
+                (
+                    thread_id,
+                    child.client.clone(),
+                    capture_child_paused(child, &self.debug.watch),
+                )
             };
-            if child.status != DebugStatus::Paused {
-                self.status_message = Some("Debug session is not paused".into());
-                cx.notify();
-                return;
-            }
-            let thread_id = child
-                .active_thread
-                .or_else(|| child.threads.first().map(|thread| thread.id))
-                .unwrap_or(1);
-            let client = child.client.clone();
             let seq = send_step(&client, thread_id, &pending);
             if let Some(child) = self.debug.compound_children.get_mut(index) {
                 child.pending.insert(seq, pending);
+                child.pending_pause_rollbacks.insert(seq, snapshot);
                 child.status = DebugStatus::Running;
                 child.stop_reason = None;
                 child.clear_frames();
@@ -7176,8 +7241,10 @@ impl Workbench {
             return;
         }
         let thread_id = self.debug_thread_id().unwrap_or(1);
+        let snapshot = capture_primary_paused(&self.debug);
         let seq = send_step(&client, thread_id, &pending);
         self.debug.pending.insert(seq, pending);
+        self.debug.pending_pause_rollbacks.insert(seq, snapshot);
         self.debug.status = DebugStatus::Running;
         self.debug.stop_reason = None;
         self.debug.clear_frames();
@@ -7236,43 +7303,19 @@ impl Workbench {
         cx.notify();
     }
 
-    /// Close an adapter off the UI thread after a short grace period so a
-    /// preceding `disconnect` request is written and handled before SIGKILL.
-    fn debug_dispose_client_later(client: DapClient, delay_ms: u64) {
-        let _ = std::thread::Builder::new()
-            .name("bucode-dap-reap".into())
-            .spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-                client.shutdown();
-            });
-    }
-
     pub(crate) fn debug_stop(&mut self, cx: &mut Context<Self>) {
-        let had_session = self.debug.is_active() || self.debug.client.is_some();
+        let had_session = self.debug.is_active()
+            || self.debug.client.is_some()
+            || !self.debug.pending_connects.is_empty();
         let was_active = self.debug.is_active();
         let tracker_session_id = self.debug_tracker_session_id();
-        if let Some(pending) = self.debug.pending_descriptor.take() {
-            if let Some(request_id) = pending.ext_start_request {
-                self.send_debug_ack(
-                    request_id,
-                    false,
-                    Some("debug session stopped".into()),
-                    None,
-                );
-            }
-        }
+        self.debug_cancel_pending_requests("debug session stopped");
         self.debug.generation = self.debug.generation.wrapping_add(1);
         if was_active {
             self.debug_tracker_exit(None, tracker_session_id);
         }
         if let Some(client) = self.debug.client.take() {
-            if was_active {
-                let _ = client.request(
-                    "disconnect",
-                    json!({ "restart": false, "terminateDebuggee": true }),
-                );
-            }
-            Self::debug_dispose_client_later(client, 80);
+            teardown_dap_client(client, was_active);
         }
         self.debug.status = DebugStatus::Terminated;
         self.debug.clear_session();
@@ -7292,15 +7335,10 @@ impl Workbench {
         }
         let no_debug = self.debug.no_debug;
         let was_active = self.debug.is_active();
+        self.debug_cancel_pending_requests("debug session restarted");
         self.debug.generation = self.debug.generation.wrapping_add(1);
         if let Some(client) = self.debug.client.take() {
-            if was_active {
-                let _ = client.request(
-                    "disconnect",
-                    json!({ "restart": true, "terminateDebuggee": true }),
-                );
-            }
-            Self::debug_dispose_client_later(client, 80);
+            teardown_dap_client_with_restart(client, was_active, true);
         }
         self.debug.status = DebugStatus::Idle;
         self.debug.clear_session();
