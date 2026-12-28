@@ -1603,15 +1603,13 @@ impl Workbench {
         // extension promises do not hang forever.
         self.cancel_ext_ui_prompts();
         self.cancel_pending_extension_notifications();
-        if let Some(pending) = self.debug.pending_descriptor.as_mut() {
-            if let Some(request_id) = pending.ext_start_request.take() {
-                self.send_debug_ack(
-                    request_id,
-                    false,
-                    Some("extension host stopped".into()),
-                    None,
-                );
-            }
+        if let Some(request_id) = self.debug.pending_ext_start_request.take() {
+            self.send_debug_ack(
+                request_id,
+                false,
+                Some("extension host stopped".into()),
+                None,
+            );
         }
         self.extensions.clear();
         self.ext_commands.clear();
@@ -2982,6 +2980,16 @@ impl Workbench {
                 configuration,
                 folder: _,
             } => {
+                if let Some(previous) = self.debug.pending_ext_start_request.take() {
+                    if previous != request_id {
+                        self.send_debug_ack(
+                            previous,
+                            false,
+                            Some("superseded by a newer debug start request".into()),
+                            None,
+                        );
+                    }
+                }
                 let result = self.handle_ext_debug_start(name, configuration, cx);
                 match result {
                     Ok(Some(true)) => {
@@ -2996,29 +3004,9 @@ impl Workbench {
                         self.send_debug_ack(request_id, false, Some(error), None);
                     }
                     Ok(None) => {
-                        let mut superseded = None;
-                        if let Some(pending) = self.debug.pending_descriptor.as_mut() {
-                            if let Some(previous) = pending.ext_start_request.replace(request_id) {
-                                if previous != request_id {
-                                    superseded = Some(previous);
-                                }
-                            }
-                        } else {
-                            self.send_debug_ack(
-                                request_id,
-                                false,
-                                Some("debug session did not start".into()),
-                                None,
-                            );
-                        }
-                        if let Some(previous) = superseded {
-                            self.send_debug_ack(
-                                previous,
-                                false,
-                                Some("superseded by a newer debug start request".into()),
-                                None,
-                            );
-                        }
+                        // Deferred until inputs/provider/preLaunchTask/descriptor
+                        // resolve; the success or failure path acks this id.
+                        self.debug.pending_ext_start_request = Some(request_id);
                         self.sync_exthost_debug();
                     }
                     Err(error) => {
@@ -3918,7 +3906,7 @@ impl Workbench {
         }
         if self.debug.is_active() {
             Ok(Some(true))
-        } else if self.debug.pending_descriptor.is_some() {
+        } else if self.debug.has_pending_start() {
             Ok(None)
         } else {
             Ok(Some(false))

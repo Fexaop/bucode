@@ -5335,7 +5335,15 @@ impl Drop for Workbench {
         if self.session_dirty {
             self.save_session_now();
         }
-        self.debug.shutdown();
+        let deferred_debug_acks = self.debug.shutdown();
+        for request_id in deferred_debug_acks {
+            self.send_debug_ack(
+                request_id,
+                false,
+                Some("debug session ended".into()),
+                None,
+            );
+        }
         if let Some(host) = &self.exthost {
             host.shutdown();
         }

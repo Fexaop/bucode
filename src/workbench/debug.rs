@@ -29,6 +29,8 @@ use super::{
 };
 
 const MAX_DEBUG_OUTPUT: usize = 2000;
+const MAX_DEBUG_OUTPUT_LINE_BYTES: usize = 2048;
+const MAX_DEBUG_OUTPUT_BYTES: usize = 256 * 1024;
 pub const VARIABLE_PAGE_SIZE: usize = 100;
 const COMPOUND_GENERATION_BIT: u64 = 1 << 63;
 
@@ -787,7 +789,6 @@ fn exception_filter_args(filters: &[ExceptionFilter]) -> dapts::SetExceptionBrea
 
 #[derive(Clone, Debug)]
 struct DeferredPrimaryStart {
-    ext_start_request: Option<i64>,
     remaining: Vec<LaunchConfig>,
     no_debug: bool,
     stop_all: bool,
@@ -809,7 +810,8 @@ struct PendingConnect {
 }
 
 fn dispose_dap_client_later(client: DapClient, delay_ms: u64) {
-    let _ = std::thread::Builder::new()
+    let fallback = client.clone();
+    let spawned = std::thread::Builder::new()
         .name("bucode-dap-reap".into())
         .spawn(move || {
             if delay_ms > 0 {
@@ -817,6 +819,11 @@ fn dispose_dap_client_later(client: DapClient, delay_ms: u64) {
             }
             client.shutdown();
         });
+    if spawned.is_err() {
+        // Keep resource cleanup guaranteed even when the reaper thread cannot
+        // be spawned (thread exhaustion); kill and reap inline.
+        fallback.shutdown();
+    }
 }
 
 fn teardown_dap_client_with_restart(client: DapClient, should_disconnect: bool, restart: bool) {
@@ -1301,9 +1308,6 @@ pub struct PendingDescriptorLaunch {
     pub is_primary: bool,
     pub remaining: Vec<LaunchConfig>,
     pub stop_all: bool,
-    /// Extension `startDebugging` request id whose acknowledgement is deferred
-    /// until the descriptor resolves and the primary session starts.
-    pub ext_start_request: Option<i64>,
     /// Reverse `startDebugging` response deferred until the descriptor target
     /// session(s) start or fail.
     pub reverse_response: Option<PendingReverseResponse>,
@@ -1485,6 +1489,10 @@ pub struct DebugState {
     pub exthost_session_sent: Option<Value>,
     /// Last breakpoint snapshot sent to the extension host (sync cache).
     pub exthost_breakpoints_sent: Option<Value>,
+    /// Extension `startDebugging` request awaiting a deferred success/failure
+    /// ack after input prompts, provider resolution, preLaunchTask, or a
+    /// descriptor round-trip complete.
+    pub(crate) pending_ext_start_request: Option<i64>,
     client: Option<DapClient>,
     generation: u64,
     pending: HashMap<i64, DapPending>,
@@ -1572,23 +1580,25 @@ impl Default for DebugState {
             supports_config_done: false,
             exthost_session_sent: None,
             exthost_breakpoints_sent: None,
+            pending_ext_start_request: None,
         }
     }
 }
 
 impl DebugState {
-    pub(crate) fn shutdown(&mut self) {
+    pub(crate) fn shutdown(&mut self) -> Vec<i64> {
         let active = self.is_active();
         if let Some(client) = self.client.take() {
             teardown_dap_client(client, active);
         }
         self.shutdown_compound_children();
-        let _ = self.cancel_pending_reverse("debug session ended");
+        let deferred_acks = self.cancel_pending_reverse("debug session ended");
         self.pending_connects.clear();
         self.pending_descriptor = None;
         self.pending_provider = None;
         self.pending_prelaunch = None;
         self.pending_launch = None;
+        deferred_acks
     }
 
     pub(crate) fn shutdown_compound_children(&mut self) {
@@ -1607,6 +1617,9 @@ impl DebugState {
     /// extension `startDebugging` request ids that still need an error ack.
     fn cancel_pending_reverse(&mut self, reason: &str) -> Vec<i64> {
         let mut deferred_acks = Vec::new();
+        if let Some(request_id) = self.pending_ext_start_request.take() {
+            deferred_acks.push(request_id);
+        }
         if let Some(pending) = self.pending_launch.take() {
             if let Some(reverse) = pending.reverse {
                 respond_reverse_cancelled(reverse, reason);
@@ -1623,26 +1636,26 @@ impl DebugState {
             }
         }
         if let Some(pending) = self.pending_descriptor.take() {
-            if let Some(request_id) = pending.ext_start_request {
-                deferred_acks.push(request_id);
-            }
             if let Some(reverse) = pending.reverse_response {
                 respond_reverse_cancelled(reverse, reason);
             }
         }
         for (_, pending) in self.pending_connects.drain() {
-            if let Some(request_id) = pending
-                .deferred
-                .as_ref()
-                .and_then(|deferred| deferred.ext_start_request)
-            {
-                deferred_acks.push(request_id);
-            }
             if let Some(continuation) = pending.child_reverse {
                 respond_reverse_cancelled(continuation.response, reason);
             }
         }
         deferred_acks
+    }
+
+    pub(crate) fn has_pending_start(&self) -> bool {
+        self.pending_launch.is_some()
+            || self.pending_launch_command.is_some()
+            || self.pending_prelaunch.is_some()
+            || self.pending_prelaunch_task_request.is_some()
+            || self.pending_provider.is_some()
+            || self.pending_descriptor.is_some()
+            || self.pending_connects.values().any(|pending| pending.deferred.is_some())
     }
 
     pub(crate) fn child_active(&self, index: usize) -> bool {
@@ -1916,13 +1929,26 @@ impl DebugState {
             if line.is_empty() && clean.ends_with('\n') {
                 continue;
             }
-            self.output.push(line.to_string());
+            self.output.push(bound_debug_line(line));
         }
+        self.trim_output();
+        self.console_partial = false;
+    }
+
+    fn trim_output(&mut self) {
         if self.output.len() > MAX_DEBUG_OUTPUT {
             let drop = self.output.len() - MAX_DEBUG_OUTPUT;
             self.output.drain(..drop);
         }
-        self.console_partial = false;
+        let mut total: usize = self.output.iter().map(String::len).sum();
+        let mut drop = 0usize;
+        while total > MAX_DEBUG_OUTPUT_BYTES && drop < self.output.len() {
+            total -= self.output[drop].len();
+            drop += 1;
+        }
+        if drop > 0 {
+            self.output.drain(..drop);
+        }
     }
 
     /// Append text from `vscode.debug.activeDebugConsole`: `appendLine` ends
@@ -1933,11 +1959,12 @@ impl DebugState {
         if newline {
             if self.console_partial {
                 if let Some(last) = self.output.last_mut() {
-                    last.push_str(&clean);
+                    append_bounded_line(last, &clean);
                 } else {
-                    self.output.push(clean);
+                    self.output.push(bound_debug_line(&clean));
                 }
                 self.console_partial = false;
+                self.trim_output();
             } else {
                 self.push_output(&format!("{clean}\n"));
             }
@@ -1948,19 +1975,16 @@ impl DebugState {
         }
         if self.console_partial {
             if let Some(last) = self.output.last_mut() {
-                last.push_str(&clean);
+                append_bounded_line(last, &clean);
             } else {
-                self.output.push(clean);
+                self.output.push(bound_debug_line(&clean));
                 self.console_partial = true;
             }
         } else {
-            self.output.push(clean);
+            self.output.push(bound_debug_line(&clean));
             self.console_partial = true;
         }
-        if self.output.len() > MAX_DEBUG_OUTPUT {
-            let drop = self.output.len() - MAX_DEBUG_OUTPUT;
-            self.output.drain(..drop);
-        }
+        self.trim_output();
     }
 
     fn clear_frames(&mut self) {
@@ -1993,10 +2017,10 @@ impl DebugState {
         self.stop_hit_ids.clear();
     }
 
-    fn clear_session(&mut self) {
+    fn clear_session(&mut self) -> Vec<i64> {
         self.shutdown_compound_children();
         self.active_config = None;
-        let _ = self.cancel_pending_reverse("debug session ended");
+        let deferred_acks = self.cancel_pending_reverse("debug session ended");
         self.pending_launch_command = None;
         self.pending_prelaunch_task_request = None;
         self.selected_session = None;
@@ -2031,7 +2055,51 @@ impl DebugState {
         self.config_done_sent = false;
         self.supports_config_done = false;
         self.reset_watch_results();
+        deferred_acks
     }
+}
+
+/// Truncate a single debug console line on a UTF-8 boundary.
+fn bound_debug_line(line: &str) -> String {
+    if line.len() <= MAX_DEBUG_OUTPUT_LINE_BYTES {
+        return line.to_string();
+    }
+    const MARKER: &str = "… [truncated]";
+    let mut end = MAX_DEBUG_OUTPUT_LINE_BYTES.saturating_sub(MARKER.len());
+    while end > 0 && !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + MARKER.len());
+    out.push_str(&line[..end]);
+    out.push_str(MARKER);
+    out
+}
+
+fn append_bounded_line(target: &mut String, text: &str) {
+    if target.len() >= MAX_DEBUG_OUTPUT_LINE_BYTES {
+        return;
+    }
+    if target.len() + text.len() <= MAX_DEBUG_OUTPUT_LINE_BYTES {
+        target.push_str(text);
+        return;
+    }
+    const MARKER: &str = "… [truncated]";
+    let room = MAX_DEBUG_OUTPUT_LINE_BYTES.saturating_sub(target.len());
+    if room <= MARKER.len() {
+        let mut keep = MAX_DEBUG_OUTPUT_LINE_BYTES.saturating_sub(MARKER.len());
+        while keep > 0 && !target.is_char_boundary(keep) {
+            keep -= 1;
+        }
+        target.truncate(keep);
+        target.push_str(MARKER);
+        return;
+    }
+    let mut end = (room - MARKER.len()).min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    target.push_str(&text[..end]);
+    target.push_str(MARKER);
 }
 
 impl Workbench {
@@ -3439,9 +3507,13 @@ impl Workbench {
 
     fn debug_show_launch_error(&mut self, msg: String, cx: &mut Context<Self>) {
         self.debug.push_output(&msg);
-        self.status_message = Some(msg);
+        self.status_message = Some(msg.clone());
         self.sidebar = SidebarView::Run;
         self.sidebar_visible = true;
+        if let Some(request_id) = self.debug.pending_ext_start_request.take() {
+            self.sync_exthost_debug();
+            self.send_debug_ack(request_id, false, Some(msg), None);
+        }
         cx.notify();
     }
 
@@ -3507,9 +3579,14 @@ impl Workbench {
                     cx,
                 );
             } else {
-                self.status_message = Some("Debug configuration was cancelled".into());
+                let message = "Debug configuration was cancelled".to_string();
+                self.status_message = Some(message.clone());
                 self.sidebar = SidebarView::Run;
                 self.sidebar_visible = true;
+                if let Some(request_id) = self.debug.pending_ext_start_request.take() {
+                    self.sync_exthost_debug();
+                    self.send_debug_ack(request_id, false, Some(message), None);
+                }
                 cx.notify();
             }
             return;
@@ -4260,6 +4337,15 @@ impl Workbench {
             }
             self.status_message = Some("Launch input cancelled".into());
         }
+        if let Some(request_id) = self.debug.pending_ext_start_request.take() {
+            self.sync_exthost_debug();
+            self.send_debug_ack(
+                request_id,
+                false,
+                Some("startDebugging cancelled".into()),
+                None,
+            );
+        }
     }
 
     fn debug_fail_pending_launch(&mut self, message: String, cx: &mut Context<Self>) {
@@ -4805,6 +4891,20 @@ impl Workbench {
         }
     }
 
+    /// Settle an in-flight descriptor request before replacing it so a
+    /// reverse `startDebugging` response never hangs and its children (if any)
+    /// are not left dangling.
+    fn settle_pending_descriptor(&mut self, reason: &str) {
+        if let Some(pending) = self.debug.pending_descriptor.take() {
+            if let Some(reverse) = pending.reverse_response {
+                if let Some(start_index) = pending.reverse_start_index {
+                    self.debug_rollback_reverse_children(start_index);
+                }
+                respond_reverse_cancelled(reverse, reason);
+            }
+        }
+    }
+
     fn debug_request_descriptor(
         &mut self,
         config: LaunchConfig,
@@ -4835,6 +4935,7 @@ impl Workbench {
             session,
             executable,
         });
+        self.settle_pending_descriptor("superseded by a newer debug launch");
         self.debug.pending_descriptor = Some(PendingDescriptorLaunch {
             request_id,
             config,
@@ -4843,7 +4944,6 @@ impl Workbench {
             is_primary,
             remaining,
             stop_all,
-            ext_start_request: None,
             reverse_response: None,
             reverse_start_index: None,
         });
@@ -4878,6 +4978,7 @@ impl Workbench {
             session,
             executable,
         });
+        self.settle_pending_descriptor("superseded by a newer debug launch");
         self.debug.pending_descriptor = Some(PendingDescriptorLaunch {
             request_id,
             config,
@@ -4886,7 +4987,6 @@ impl Workbench {
             is_primary: false,
             remaining: continuation.remaining,
             stop_all: continuation.stop_all,
-            ext_start_request: None,
             reverse_response: Some(continuation.response),
             reverse_start_index: Some(continuation.start_index),
         });
@@ -5052,7 +5152,6 @@ impl Workbench {
             is_primary,
             remaining,
             stop_all,
-            ext_start_request,
             reverse_response,
             reverse_start_index,
             ..
@@ -5069,10 +5168,6 @@ impl Workbench {
             Err(message) => {
                 if is_primary {
                     self.debug_show_launch_error(message.clone(), cx);
-                    if let Some(request_id) = ext_start_request {
-                        self.sync_exthost_debug();
-                        self.send_debug_ack(request_id, false, Some(message), None);
-                    }
                 } else if let Some(response) = reverse_response {
                     let start_index =
                         reverse_start_index.unwrap_or(self.debug.compound_children.len());
@@ -5099,7 +5194,6 @@ impl Workbench {
         };
         if is_primary {
             let deferred = DeferredPrimaryStart {
-                ext_start_request,
                 remaining,
                 no_debug,
                 stop_all,
@@ -5170,7 +5264,6 @@ impl Workbench {
         match self.debug_adapter_spec(&config) {
             Ok(spec) => {
                 let deferred = DeferredPrimaryStart {
-                    ext_start_request: None,
                     remaining,
                     no_debug,
                     stop_all,
@@ -5189,9 +5282,13 @@ impl Workbench {
                 self.debug.no_debug = no_debug;
                 self.debug.session_name = None;
                 self.debug.session_type = None;
-                self.debug.clear_session();
+                let deferred_acks = self.debug.clear_session();
                 self.debug.push_output(&message);
-                self.status_message = Some(message);
+                self.status_message = Some(message.clone());
+                self.sync_exthost_debug();
+                for request_id in deferred_acks {
+                    self.send_debug_ack(request_id, false, Some(message.clone()), None);
+                }
                 self.sidebar = SidebarView::Run;
                 self.sidebar_visible = true;
                 cx.notify();
@@ -5340,7 +5437,16 @@ impl Workbench {
         }
         self.debug.generation += 1;
         let generation = self.debug.generation;
-        self.debug.clear_session();
+        let deferred_ext_ack = self.debug.pending_ext_start_request.take();
+        let stale_acks = self.debug.clear_session();
+        for request_id in stale_acks {
+            self.send_debug_ack(
+                request_id,
+                false,
+                Some("superseded by a newer debug launch".into()),
+                None,
+            );
+        }
         self.debug.breakpoints.reset_hits();
         self.debug.status = DebugStatus::Starting;
         self.debug.active_config = Some(config.clone());
@@ -5384,7 +5490,7 @@ impl Workbench {
                         .clone()
                         .unwrap_or_else(|| config.name.clone())
                 ));
-                if let Some(request_id) = deferred.ext_start_request {
+                if let Some(request_id) = deferred_ext_ack {
                     self.sync_exthost_debug();
                     self.send_debug_ack(request_id, true, None, None);
                 }
@@ -5399,10 +5505,17 @@ impl Workbench {
                 self.debug.status = DebugStatus::Idle;
                 self.debug.session_name = None;
                 self.debug.session_type = None;
-                self.debug.clear_session();
+                for request_id in self.debug.clear_session() {
+                    self.send_debug_ack(
+                        request_id,
+                        false,
+                        Some("debug launch failed".into()),
+                        None,
+                    );
+                }
                 self.debug.push_output(&format!("Debug adapter error: {e}"));
                 self.status_message = Some(format!("Debug adapter failed: {e}"));
-                if let Some(request_id) = deferred.ext_start_request {
+                if let Some(request_id) = deferred_ext_ack {
                     self.sync_exthost_debug();
                     self.send_debug_ack(request_id, false, self.status_message.clone(), None);
                 }
@@ -6733,6 +6846,11 @@ impl Workbench {
         request: DapReverseRequest,
         cx: &mut Context<Self>,
     ) {
+        if let Some(index) = child_index {
+            if !self.debug.child_active(index) {
+                return;
+            }
+        }
         let client = if let Some(index) = child_index {
             self.debug
                 .compound_children
@@ -6999,6 +7117,10 @@ impl Workbench {
         else {
             return;
         };
+        // Ignore late events/responses from children that already terminated.
+        if !self.debug.child_active(index) {
+            return;
+        }
         let name = self.debug.compound_children[index].name.clone();
         let root = self.workspace.root.clone();
         let active_file = self.active_doc().and_then(|o| o.doc.path.clone());
@@ -7950,7 +8072,16 @@ impl Workbench {
             teardown_dap_client(client, was_active);
         }
         self.debug.status = DebugStatus::Terminated;
-        self.debug.clear_session();
+        let deferred_acks = self.debug.clear_session();
+        self.sync_exthost_debug();
+        for request_id in deferred_acks {
+            self.send_debug_ack(
+                request_id,
+                false,
+                Some("debug session stopped".into()),
+                None,
+            );
+        }
         if had_session {
             self.status_message = Some("Debug session stopped".into());
         } else {
@@ -7973,7 +8104,16 @@ impl Workbench {
             teardown_dap_client_with_restart(client, was_active, true);
         }
         self.debug.status = DebugStatus::Idle;
-        self.debug.clear_session();
+        let deferred_acks = self.debug.clear_session();
+        self.sync_exthost_debug();
+        for request_id in deferred_acks {
+            self.send_debug_ack(
+                request_id,
+                false,
+                Some("debug session restarted".into()),
+                None,
+            );
+        }
         self.start_debugging(no_debug, cx);
     }
 
@@ -8704,5 +8844,69 @@ mod tests {
             adapter_command_part(literal, true, Some(root), Some(file)),
             "/tmp/workspace/adapter ${input:target}"
         );
+    }
+
+    #[test]
+    fn debug_output_bounds_lines_and_total_bytes() {
+        let mut state = DebugState::default();
+        let huge = "x".repeat(MAX_DEBUG_OUTPUT_LINE_BYTES * 4);
+        state.push_output(&huge);
+        assert_eq!(state.output.len(), 1);
+        assert!(state.output[0].len() <= MAX_DEBUG_OUTPUT_LINE_BYTES);
+        assert!(state.output[0].ends_with("[truncated]"));
+
+        // Many large lines are evicted oldest-first to keep the total bounded.
+        for i in 0..400 {
+            state.push_output(&format!("line-{i}-{}", "y".repeat(2000)));
+        }
+        let total: usize = state.output.iter().map(String::len).sum();
+        assert!(total <= MAX_DEBUG_OUTPUT_BYTES);
+        assert!(state.output.len() <= MAX_DEBUG_OUTPUT);
+        assert!(state.output.last().unwrap().starts_with("line-399-"));
+    }
+
+    #[test]
+    fn debug_console_append_preserves_partial_line_within_caps() {
+        let mut state = DebugState::default();
+        state.push_console_append("first ", false);
+        state.push_console_append("second", true);
+        assert_eq!(state.output, vec!["first second".to_string()]);
+        assert!(!state.console_partial);
+
+        state.push_console_append(&"z".repeat(MAX_DEBUG_OUTPUT_LINE_BYTES * 2), false);
+        assert_eq!(state.output.len(), 2);
+        assert!(state.output[1].len() <= MAX_DEBUG_OUTPUT_LINE_BYTES);
+        assert!(state.console_partial);
+    }
+
+    #[test]
+    fn shutdown_and_clear_session_return_deferred_extension_acks() {
+        let mut state = DebugState::default();
+        state.pending_ext_start_request = Some(42);
+        assert!(state.has_pending_start() == false);
+        let acks = state.shutdown();
+        assert_eq!(acks, vec![42]);
+        assert!(state.pending_ext_start_request.is_none());
+
+        state.pending_ext_start_request = Some(7);
+        state.pending_descriptor = Some(PendingDescriptorLaunch {
+            request_id: 1,
+            config: parse_configuration_value(
+                &json!({"name":"A","type":"mock","request":"launch"}),
+                None,
+            )
+            .unwrap(),
+            no_debug: false,
+            display_name: None,
+            is_primary: true,
+            remaining: Vec::new(),
+            stop_all: false,
+            reverse_response: None,
+            reverse_start_index: None,
+        });
+        assert!(state.has_pending_start());
+        let acks = state.clear_session();
+        assert_eq!(acks, vec![7]);
+        assert!(state.pending_descriptor.is_none());
     }
 }
