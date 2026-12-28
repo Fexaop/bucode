@@ -1,11 +1,11 @@
 //! Workspace: the opened folder, a lazily-loaded file tree and a flat file
 //! index for quick open and search.
 
-use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use fancy_regex::Regex;
+use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 
 pub const IGNORED_DIRS: &[&str] = &[
     ".git",
@@ -54,6 +54,8 @@ pub struct Workspace {
     pub excludes: Vec<String>,
     /// Cached flattened tree rows, invalidated by tree/expand mutations.
     rows_cache: std::cell::RefCell<Option<std::rc::Rc<Vec<TreeRow>>>>,
+    /// Compiled exclude matcher rebuilt alongside `excludes`.
+    exclude_matcher: ExcludeMatcher,
 }
 
 impl Workspace {
@@ -62,12 +64,38 @@ impl Workspace {
     }
 
     pub fn open(&mut self, root: PathBuf) -> std::io::Result<()> {
+        self.open_inner(root, None)
+    }
+
+    /// Open `root` with `excludes` as its `files.exclude` globs in one pass.
+    ///
+    /// Startup settings are known before the folder is opened; using this
+    /// instead of `open` + `set_excludes` + `reload` avoids listing the tree
+    /// and walking the file index twice. On error no workspace state
+    /// (including `excludes`) is modified.
+    pub fn open_with_excludes(
+        &mut self,
+        root: PathBuf,
+        excludes: &[String],
+    ) -> std::io::Result<()> {
+        self.open_inner(root, Some(excludes))
+    }
+
+    fn open_inner(
+        &mut self,
+        root: PathBuf,
+        excludes: Option<&[String]>,
+    ) -> std::io::Result<()> {
         let root = root.canonicalize().unwrap_or(root);
         if !root.is_dir() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 format!("not a directory: {}", root.display()),
             ));
+        }
+        if let Some(excludes) = excludes {
+            self.excludes.clear();
+            self.excludes.extend_from_slice(excludes);
         }
         self.root = Some(root.clone());
         self.root_name = root
@@ -78,14 +106,16 @@ impl Workspace {
         self.expanded.insert(root.clone());
         self.selected = None;
         self.rows_cache.get_mut().take();
-        let children = list_dir_ex(&root, &self.excludes);
+        self.exclude_matcher = ExcludeMatcher::from_patterns(&self.excludes);
+        let children = list_dir_in(&root, &root, &self.exclude_matcher);
         self.tree = Some(TreeNode {
             name: self.root_name.clone(),
             path: root.clone(),
             is_dir: true,
             children: Some(children),
         });
-        self.file_index = collect_files_ex(&root, 50_000, &self.excludes);
+        let file_index = collect_files_in(&root, 50_000, &self.exclude_matcher);
+        self.file_index = file_index;
         self.git_branch = read_git_branch(&root);
         Ok(())
     }
@@ -96,6 +126,7 @@ impl Workspace {
             return false;
         }
         self.excludes = patterns.to_vec();
+        self.exclude_matcher = ExcludeMatcher::from_patterns(&self.excludes);
         self.rows_cache.get_mut().take();
         true
     }
@@ -125,16 +156,18 @@ impl Workspace {
     }
 
     fn ensure_children(&mut self, path: &Path) {
+        let root = self.root.clone();
         if let Some(node) = find_node_mut(self.tree.as_mut(), path) {
             if node.children.is_none() {
-                node.children = Some(list_dir_ex(path, &self.excludes));
+                let root = root.as_deref().unwrap_or(path);
+                node.children = Some(list_dir_in(root, path, &self.exclude_matcher));
             }
-        } else if let Some(root) = &self.root {
+        } else if let Some(root) = root {
             // Path outside the loaded tree (e.g. revealed from search)
-            if path.starts_with(root) {
+            if path.starts_with(&root) {
                 let mut chain = Vec::new();
                 let mut cur = path.to_path_buf();
-                while cur != *root {
+                while cur != root {
                     chain.push(cur.clone());
                     if !cur.pop() {
                         break;
@@ -144,7 +177,7 @@ impl Workspace {
                 for dir in chain {
                     if let Some(node) = find_node_mut(self.tree.as_mut(), &dir) {
                         if node.children.is_none() {
-                            node.children = Some(list_dir_ex(&dir, &self.excludes));
+                            node.children = Some(list_dir_in(&root, &dir, &self.exclude_matcher));
                         }
                     }
                     self.expanded.insert(dir);
@@ -235,53 +268,99 @@ pub fn is_ignored_name(name: &str) -> bool {
     IGNORED_DIRS.contains(&name) || (name.starts_with('.') && name != ".env.example")
 }
 
-/// Simple glob matcher supporting `*` (any run) and `?` (one char).
+/// Build a workspace glob with the historical matching semantics: matching is
+/// case-sensitive, `*`/`?` may cross `/`, and backslashes are literal. Braces
+/// and character classes use globset syntax.
+fn workspace_glob(pattern: &str) -> Option<Glob> {
+    GlobBuilder::new(pattern)
+        .case_insensitive(false)
+        .literal_separator(false)
+        .backslash_escape(false)
+        .empty_alternates(true)
+        .allow_unclosed_class(true)
+        .build()
+        .ok()
+}
+
+fn add_workspace_glob(builder: &mut GlobSetBuilder, pattern: &str) {
+    if let Some(glob) = workspace_glob(pattern) {
+        builder.add(glob);
+    }
+}
+
+fn build_glob_set(builder: GlobSetBuilder) -> GlobSet {
+    builder.build().unwrap_or_else(|_| GlobSet::empty())
+}
+
+/// Glob matcher supporting `*`, `**`, `?`, `{a,b}` alternation and character
+/// classes. Invalid patterns match nothing.
 pub fn glob_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let (mut star, mut mark) = (usize::MAX, 0usize);
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star = pi;
-            mark = ti;
-            pi += 1;
-        } else if star != usize::MAX {
-            pi = star + 1;
-            mark += 1;
-            ti = mark;
-        } else {
-            return false;
+    match workspace_glob(pattern) {
+        Some(glob) => glob.compile_matcher().is_match(text),
+        None => false,
+    }
+}
+
+/// Compiled exclude globs, split by whether they match file names or paths
+/// relative to the workspace root.
+#[derive(Clone, Debug, Default)]
+struct ExcludeMatcher {
+    names: GlobSet,
+    paths: GlobSet,
+}
+
+impl ExcludeMatcher {
+    fn from_patterns(patterns: &[String]) -> Self {
+        let mut names = GlobSetBuilder::new();
+        let mut paths = GlobSetBuilder::new();
+        for raw in patterns {
+            let pat = raw.trim();
+            if pat.is_empty() {
+                continue;
+            }
+            let pat = pat.strip_prefix("**/").unwrap_or(pat);
+            if pat.is_empty() {
+                continue;
+            }
+            if pat.contains('/') {
+                add_workspace_glob(&mut paths, pat);
+                let mut trimmed = pat;
+                while let Some(next) = trimmed.strip_suffix("/**") {
+                    trimmed = next;
+                    if !trimmed.is_empty() {
+                        add_workspace_glob(&mut paths, trimmed);
+                    }
+                }
+            } else {
+                add_workspace_glob(&mut names, pat);
+            }
+        }
+        Self {
+            names: build_glob_set(names),
+            paths: build_glob_set(paths),
         }
     }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
+
+    fn is_empty(&self) -> bool {
+        self.names.is_empty() && self.paths.is_empty()
     }
-    pi == p.len()
+
+    fn has_path_patterns(&self) -> bool {
+        !self.paths.is_empty()
+    }
+
+    fn is_excluded(&self, name: &str, rel: &str) -> bool {
+        self.names.is_match(name) || self.paths.is_match(rel)
+    }
 }
 
 /// Does an exclude glob match this entry? Patterns without `/` match the file
 /// name; patterns with `/` (or a `**/` prefix) match the relative path.
 pub fn is_excluded(name: &str, rel: &str, excludes: &[String]) -> bool {
-    for raw in excludes {
-        let pat = raw.trim();
-        if pat.is_empty() {
-            continue;
-        }
-        let pat = pat.strip_prefix("**/").unwrap_or(pat);
-        let matched = if pat.contains('/') {
-            glob_match(pat, rel) || glob_match(pat.trim_end_matches("/**"), rel)
-        } else {
-            glob_match(pat, name)
-        };
-        if matched {
-            return true;
-        }
+    if excludes.is_empty() {
+        return false;
     }
-    false
+    ExcludeMatcher::from_patterns(excludes).is_excluded(name, rel)
 }
 
 fn cmp_names_ci(a: &str, b: &str) -> std::cmp::Ordering {
@@ -306,22 +385,43 @@ pub fn list_dir(dir: &Path) -> Vec<TreeNode> {
 }
 
 pub fn list_dir_ex(dir: &Path, excludes: &[String]) -> Vec<TreeNode> {
+    let matcher = ExcludeMatcher::from_patterns(excludes);
+    list_dir_in(dir, dir, &matcher)
+}
+
+/// List a directory, matching path-style exclude patterns against paths
+/// relative to `root`.
+fn list_dir_in(root: &Path, dir: &Path, excludes: &ExcludeMatcher) -> Vec<TreeNode> {
     let mut dirs: Vec<TreeNode> = Vec::new();
     let mut files: Vec<TreeNode> = Vec::new();
     let Ok(rd) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
     let has_excludes = !excludes.is_empty();
+    let path_excludes = excludes.has_path_patterns();
     for entry in rd.flatten() {
         let name_os = entry.file_name();
         let name = name_os.to_string_lossy();
         if is_ignored_name(&name) {
             continue;
         }
-        if has_excludes && is_excluded(&name, &name, excludes) {
+        // Name-only excludes are decided before allocating the entry path.
+        if has_excludes && !path_excludes && excludes.names.is_match(&*name) {
             continue;
         }
         let path = entry.path();
+        if has_excludes && path_excludes {
+            // Borrow UTF-8 relative paths as `Cow` instead of allocating a
+            // String for every entry while filtering.
+            let rel_cow = path
+                .strip_prefix(root)
+                .ok()
+                .map(|p| p.to_string_lossy());
+            let rel = rel_cow.as_deref().unwrap_or(name.as_ref());
+            if excludes.is_excluded(&name, rel) {
+                continue;
+            }
+        }
         let meta = match entry.metadata() {
             Ok(m) => m,
             Err(_) => continue,
@@ -350,30 +450,48 @@ pub fn collect_files(root: &Path, limit: usize) -> Vec<PathBuf> {
 }
 
 pub fn collect_files_ex(root: &Path, limit: usize, excludes: &[String]) -> Vec<PathBuf> {
+    let matcher = ExcludeMatcher::from_patterns(excludes);
+    collect_files_in(root, limit, &matcher)
+}
+
+fn collect_files_in(root: &Path, limit: usize, excludes: &ExcludeMatcher) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     let has_excludes = !excludes.is_empty();
+    let path_excludes = excludes.has_path_patterns();
     while let Some(dir) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(&dir) else {
             continue;
         };
-        let mut entries: Vec<_> = rd.flatten().collect();
-        entries.sort_by_cached_key(|e| e.file_name());
+        // Store each file name alongside its entry so it is allocated once
+        // instead of once as a sort key and again in the traversal loop.
+        let mut entries: Vec<_> = rd
+            .flatten()
+            .map(|entry| {
+                let name = entry.file_name();
+                (name, entry)
+            })
+            .collect();
+        // Names within a directory are unique, so an unstable sort keeps the
+        // exact deterministic traversal order used when `limit` truncates.
+        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         // push dirs in reverse so they are visited in order
-        for entry in entries.into_iter().rev() {
-            let name_os = entry.file_name();
+        for (name_os, entry) in entries.into_iter().rev() {
             let name = name_os.to_string_lossy();
             if is_ignored_name(&name) {
                 continue;
             }
+            if has_excludes && !path_excludes && excludes.names.is_match(&*name) {
+                continue;
+            }
             let path = entry.path();
-            if has_excludes {
-                let rel_path = path
+            if has_excludes && path_excludes {
+                let rel_cow = path
                     .strip_prefix(root)
                     .ok()
                     .map(|p| p.to_string_lossy());
-                let rel = rel_path.as_deref().unwrap_or(name.as_ref());
-                if is_excluded(&name, rel, excludes) {
+                let rel = rel_cow.as_deref().unwrap_or(name.as_ref());
+                if excludes.is_excluded(&name, rel) {
                     continue;
                 }
             }
@@ -388,7 +506,7 @@ pub fn collect_files_ex(root: &Path, limit: usize, excludes: &[String]) -> Vec<P
             }
         }
     }
-    out.sort();
+    out.sort_unstable();
     out
 }
 
@@ -445,6 +563,56 @@ fn is_word_boundary_bytes(text: &[u8], start: usize, end: usize) -> bool {
 /// Search with options: case sensitivity and whole-word matching. Returns
 /// every match on a line (up to a per-file cap), with the cursor column
 /// measured against the original line.
+fn is_blank_query(query: &str) -> bool {
+    query.is_empty() || query.chars().all(char::is_whitespace)
+}
+
+/// Find non-overlapping case-insensitive matches of `needle_lower` (which
+/// must already be lowercased) in `hay`, returning byte ranges into the
+/// original `hay`. Unicode case mapping can change byte lengths, so offsets in
+/// the lowercased string cannot be used directly on the original.
+fn find_case_insensitive_matches(hay: &str, needle_lower: &str) -> Vec<(usize, usize)> {
+    if needle_lower.is_empty() {
+        return Vec::new();
+    }
+    let mut lower = String::with_capacity(hay.len());
+    // (byte offset in lower, byte offset in original) for each original char
+    // start, plus a final sentinel at the end.
+    let mut bounds: Vec<(usize, usize)> = Vec::new();
+    for (orig_byte, ch) in hay.char_indices() {
+        bounds.push((lower.len(), orig_byte));
+        for lc in ch.to_lowercase() {
+            lower.push(lc);
+        }
+    }
+    bounds.push((lower.len(), hay.len()));
+    let orig_start = |pos: usize| -> usize {
+        let idx = bounds.partition_point(|(lower_pos, _)| *lower_pos <= pos);
+        bounds[idx.saturating_sub(1)].1
+    };
+    let orig_end = |pos: usize| -> usize {
+        let idx = bounds.partition_point(|(lower_pos, _)| *lower_pos < pos);
+        bounds
+            .get(idx)
+            .map(|(_, orig)| *orig)
+            .unwrap_or(hay.len())
+    };
+    let mut matches = Vec::new();
+    let mut from = 0usize;
+    while from < lower.len() {
+        let Some(rel) = lower[from..].find(needle_lower) else {
+            break;
+        };
+        let lstart = from + rel;
+        let lend = lstart + needle_lower.len();
+        let start = orig_start(lstart);
+        let end = orig_end(lend).max(start);
+        matches.push((start, end));
+        from = lend;
+    }
+    matches
+}
+
 pub fn search_text_options(
     root: &Path,
     query: &str,
@@ -453,8 +621,7 @@ pub fn search_text_options(
     case_sensitive: bool,
     whole_word: bool,
 ) -> Vec<SearchHit> {
-    let query = query.trim();
-    if query.is_empty() || limit == 0 {
+    if is_blank_query(query) || limit == 0 {
         return Vec::new();
     }
     let files = collect_files_ex(root, 20_000, excludes);
@@ -482,35 +649,63 @@ pub struct SearchOptions {
     pub exclude: Vec<String>,
 }
 
-fn search_path_matches(pattern: &str, name: &str, rel: &str) -> bool {
-    let pat = pattern.trim().trim_start_matches("./");
-    if pat.is_empty() {
-        return false;
-    }
-    if let Some(open) = pat.find('{') {
-        if let Some(close_rel) = pat[open + 1..].find('}') {
-            let close = open + 1 + close_rel;
-            let prefix = &pat[..open];
-            let suffix = &pat[close + 1..];
-            return pat[open + 1..close].split(',').any(|alt| {
-                search_path_matches(&format!("{prefix}{alt}{suffix}"), name, rel)
-            });
+/// Compiled include globs for workspace search: basename patterns match the
+/// file name, path patterns match the workspace-relative path, and literal
+/// patterns also include everything below a matching directory.
+#[derive(Clone, Debug, Default)]
+struct IncludeMatcher {
+    names: GlobSet,
+    paths: GlobSet,
+}
+
+impl IncludeMatcher {
+    fn from_patterns(patterns: &[String]) -> Self {
+        let mut names = GlobSetBuilder::new();
+        let mut paths = GlobSetBuilder::new();
+        for raw in patterns {
+            let pat = raw.trim().trim_start_matches("./");
+            if pat.is_empty() {
+                continue;
+            }
+            let norm = pat.strip_prefix("**/").unwrap_or(pat);
+            if norm.is_empty() {
+                continue;
+            }
+            if norm.ends_with('/') {
+                let base = norm.trim_end_matches('/');
+                if !base.is_empty() {
+                    add_workspace_glob(&mut paths, &format!("{base}/**"));
+                }
+                continue;
+            }
+            let has_wildcards = norm.contains('*') || norm.contains('?');
+            if has_wildcards {
+                if norm.contains('/') {
+                    add_workspace_glob(&mut paths, norm);
+                    let mut trimmed = norm;
+                    while let Some(next) = trimmed.strip_suffix("/**") {
+                        trimmed = next;
+                        if !trimmed.is_empty() {
+                            add_workspace_glob(&mut paths, trimmed);
+                        }
+                    }
+                } else {
+                    add_workspace_glob(&mut names, norm);
+                }
+            } else {
+                add_workspace_glob(&mut names, norm);
+                add_workspace_glob(&mut paths, norm);
+                add_workspace_glob(&mut paths, &format!("{norm}/**"));
+            }
+        }
+        Self {
+            names: build_glob_set(names),
+            paths: build_glob_set(paths),
         }
     }
-    let norm = pat.strip_prefix("**/").unwrap_or(pat);
-    if norm.ends_with('/') {
-        return rel.starts_with(norm)
-            || rel.starts_with(&format!("{}/", norm.trim_end_matches('/')));
-    }
-    if !norm.contains('*') && !norm.contains('?') {
-        return name == norm
-            || rel == norm
-            || rel.starts_with(&format!("{}/", norm.trim_end_matches('/')));
-    }
-    if norm.contains('/') {
-        glob_match(norm, rel) || glob_match(norm.trim_end_matches("/**"), rel)
-    } else {
-        glob_match(norm, name)
+
+    fn is_match(&self, name: &str, rel: &str) -> bool {
+        self.names.is_match(name) || self.paths.is_match(rel)
     }
 }
 
@@ -551,8 +746,7 @@ pub fn search_text_in_files_with_options(
     excludes: &[String],
     options: &SearchOptions,
 ) -> Result<Vec<SearchHit>, String> {
-    let query = query.trim();
-    if query.is_empty() || limit == 0 {
+    if is_blank_query(query) || limit == 0 {
         return Ok(Vec::new());
     }
     let regex = if options.regex {
@@ -568,12 +762,12 @@ pub fn search_text_in_files_with_options(
     } else {
         None
     };
-    let includes: Vec<String> = options
+    let has_include_filter = options
         .include
         .iter()
-        .map(|pattern| pattern.trim().to_string())
-        .filter(|pattern| !pattern.is_empty())
-        .collect();
+        .any(|pattern| !pattern.trim().is_empty());
+    let include_matcher = has_include_filter
+        .then(|| IncludeMatcher::from_patterns(&options.include));
     let mut all_excludes: Vec<String> = excludes
         .iter()
         .map(|pattern| pattern.trim().to_string())
@@ -585,6 +779,7 @@ pub fn search_text_in_files_with_options(
             all_excludes.push(trimmed.to_string());
         }
     }
+    let exclude_matcher = ExcludeMatcher::from_patterns(&all_excludes);
     let needle = if options.case_sensitive {
         query.to_string()
     } else {
@@ -592,7 +787,7 @@ pub fn search_text_in_files_with_options(
     };
     let finder = memchr::memmem::Finder::new(query.as_bytes());
     let ascii_query = query.is_ascii();
-    let has_excludes = !all_excludes.is_empty();
+    let has_excludes = !exclude_matcher.is_empty();
     let mut hits = Vec::new();
     for path in files {
         if hits.len() >= limit {
@@ -607,14 +802,12 @@ pub fn search_text_in_files_with_options(
             .ok()
             .map(|p| p.to_string_lossy().into_owned());
         let rel = rel_owned.as_deref().unwrap_or(name.as_ref());
-        if !includes.is_empty()
-            && !includes
-                .iter()
-                .any(|pattern| search_path_matches(pattern, &name, rel))
-        {
-            continue;
+        if let Some(matcher) = &include_matcher {
+            if !matcher.is_match(&name, rel) {
+                continue;
+            }
         }
-        if has_excludes && is_excluded(&name, rel, &all_excludes) {
+        if has_excludes && exclude_matcher.is_excluded(&name, rel) {
             continue;
         }
         let Ok(meta) = std::fs::metadata(path) else {
@@ -715,20 +908,23 @@ pub fn search_text_in_files_with_options(
                     }
                 }
             } else {
-                let hay = if options.case_sensitive {
-                    Cow::Borrowed(line)
+                let matches: Vec<(usize, usize)> = if options.case_sensitive {
+                    let mut found = Vec::new();
+                    let mut from = 0usize;
+                    while from < line.len() {
+                        let Some(rel) = line[from..].find(&needle) else {
+                            break;
+                        };
+                        let start = from + rel;
+                        let end = start + needle.len();
+                        found.push((start, end));
+                        from = end;
+                    }
+                    found
                 } else {
-                    Cow::Owned(line.to_lowercase())
+                    find_case_insensitive_matches(line, &needle)
                 };
-                let hay_str: &str = &hay;
-                let mut from = 0usize;
-                while from <= hay_str.len() {
-                    let Some(rel) = hay_str[from..].find(&needle) else {
-                        break;
-                    };
-                    let byte = from + rel;
-                    let end = byte + needle.len();
-                    from = end.max(byte + 1);
+                for (byte, end) in matches {
                     if options.whole_word && !is_word_boundary(line, byte, end) {
                         continue;
                     }
@@ -922,6 +1118,231 @@ mod tests {
         let rows = ws.rows();
         assert!(rows.iter().any(|r| r.name == "main.rs" && r.depth == 1));
         assert_eq!(ws.selected.as_deref(), Some(file.as_path()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn case_insensitive_search_preserves_original_offsets_with_unicode() {
+        let dir = temp_workspace("unicode-search");
+        std::fs::write(dir.join("uni.txt"), "İé needle\nİé\n").unwrap();
+        let files = vec![dir.join("uni.txt")];
+        let hits = search_text_in_files_with_options(
+            &dir,
+            &files,
+            "needle",
+            10,
+            &[],
+            &SearchOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].line, 0);
+        // Columns are Unicode scalar counts in the original line: İ, é, space.
+        assert_eq!(hits[0].col, 3);
+
+        let hits = search_text_in_files_with_options(
+            &dir,
+            &files,
+            "é",
+            10,
+            &[],
+            &SearchOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].col, 1);
+        // Whole-word matching on the same line must not slice the original
+        // line with lowercased byte offsets.
+        let hits = search_text_in_files_with_options(
+            &dir,
+            &files,
+            "é",
+            10,
+            &[],
+            &SearchOptions {
+                whole_word: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(hits.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn glob_matching_supports_braces_questions_and_case_sensitivity() {
+        assert!(glob_match("*.{rs,toml}", "main.rs"));
+        assert!(glob_match("*.{rs,toml}", "Cargo.toml"));
+        assert!(!glob_match("*.{rs,toml}", "main.py"));
+        assert!(glob_match("{src,lib}/**/*.rs", "lib/a/b.rs"));
+        assert!(!glob_match("{src,lib}/**/*.rs", "test/a.rs"));
+        assert!(glob_match("file?.txt", "file1.txt"));
+        assert!(!glob_match("file?.txt", "file10.txt"));
+        assert!(glob_match("a?c", "a/c"));
+        assert!(!glob_match("*.rs", "MAIN.RS"));
+        assert!(glob_match("[abc", "[abc"));
+        assert!(!glob_match("{unclosed", "unclosed"));
+    }
+
+    #[test]
+    fn exclude_matcher_handles_braces_case_and_relative_paths() {
+        let excludes = vec![
+            "**/*.{log,tmp}".to_string(),
+            "src/sub/**".to_string(),
+        ];
+        assert!(is_excluded("a.log", "nested/a.log", &excludes));
+        assert!(is_excluded("a.tmp", "a.tmp", &excludes));
+        assert!(is_excluded("nested.txt", "src/sub/nested.txt", &excludes));
+        assert!(is_excluded("sub", "src/sub", &excludes));
+        assert!(!is_excluded("a.rs", "src/a.rs", &excludes));
+        assert!(!is_excluded("ROOT.LOG", "ROOT.LOG", &["*.log".to_string()]));
+        assert!(!is_excluded("main.rs", "src/main.rs", &["**/".to_string()]));
+    }
+
+    #[test]
+    fn workspace_rebuilds_exclude_matcher_when_excludes_change() {
+        let dir = temp_workspace("exclude-refresh");
+        std::fs::create_dir_all(dir.join("src/sub")).unwrap();
+        std::fs::write(dir.join("src/sub/hidden.txt"), "x\n").unwrap();
+        std::fs::write(dir.join("src/keep.txt"), "x\n").unwrap();
+        let mut ws = Workspace::new();
+        ws.open(dir.clone()).unwrap();
+        ws.set_excludes(&["src/sub/**".to_string()]);
+        ws.expand(&dir.join("src"));
+        let rows = ws.rows();
+        assert!(!rows.iter().any(|row| row.name == "sub"));
+        assert!(rows.iter().any(|row| row.name == "keep.txt"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_include_supports_braces_paths_and_directory_prefixes() {
+        let dir = temp_workspace("search-include");
+        std::fs::create_dir_all(dir.join("src/nested")).unwrap();
+        std::fs::create_dir_all(dir.join("docs")).unwrap();
+        std::fs::write(dir.join("src/main.rs"), "hit\n").unwrap();
+        std::fs::write(dir.join("src/lib.toml"), "hit\n").unwrap();
+        std::fs::write(dir.join("src/nested/deep.md"), "hit\n").unwrap();
+        std::fs::write(dir.join("docs/guide.md"), "hit\n").unwrap();
+        std::fs::write(dir.join("notes.txt"), "hit\n").unwrap();
+        let files = collect_files_ex(&dir, 1000, &[]);
+        let run = |include: &[&str], exclude: &[&str]| -> Vec<String> {
+            let options = SearchOptions {
+                include: include.iter().map(|s| (*s).to_string()).collect(),
+                exclude: exclude.iter().map(|s| (*s).to_string()).collect(),
+                ..Default::default()
+            };
+            let mut hits = search_text_in_files_with_options(
+                &dir, &files, "hit", 100, &[], &options,
+            )
+            .unwrap();
+            hits.sort_by(|a, b| a.path.cmp(&b.path));
+            hits.into_iter()
+                .map(|hit| {
+                    hit.path
+                        .strip_prefix(&dir)
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect()
+        };
+        assert_eq!(
+            run(&["*.{rs,toml}"], &[]),
+            vec!["src/lib.toml".to_string(), "src/main.rs".to_string()]
+        );
+        assert_eq!(
+            run(&["src/{main.rs,nested/*.md}"], &[]),
+            vec![
+                "src/main.rs".to_string(),
+                "src/nested/deep.md".to_string()
+            ]
+        );
+        assert_eq!(run(&["docs/"], &[]), vec!["docs/guide.md".to_string()]);
+        assert_eq!(
+            run(&["src"], &[]),
+            vec![
+                "src/lib.toml".to_string(),
+                "src/main.rs".to_string(),
+                "src/nested/deep.md".to_string()
+            ]
+        );
+        assert_eq!(
+            run(&["**/guide.md"], &[]),
+            vec!["docs/guide.md".to_string()]
+        );
+        let all = run(&[], &["*.{toml,txt}"]);
+        assert!(!all.iter().any(|p| p.ends_with(".toml") || p.ends_with(".txt")));
+        assert!(all.iter().any(|p| p.ends_with("src/main.rs")));
+        assert!(all.iter().any(|p| p.ends_with("docs/guide.md")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explorer_path_excludes_match_relative_paths() {
+        let dir = temp_workspace("path-excludes");
+        std::fs::write(dir.join("src/extra.log"), "x\n").unwrap();
+        std::fs::write(dir.join("src/keep.log"), "x\n").unwrap();
+        let mut ws = Workspace::new();
+        ws.set_excludes(&["src/extra.log".to_string()]);
+        ws.open(dir.clone()).unwrap();
+        ws.expand(&dir.join("src"));
+        let rows = ws.rows();
+        assert!(rows.iter().any(|row| row.name == "keep.log"));
+        assert!(!rows.iter().any(|row| row.name == "extra.log"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_with_excludes_applies_filters_in_one_open() {
+        let dir = temp_workspace("open-with-excludes");
+        std::fs::write(dir.join("debug.log"), "needle\n").unwrap();
+        std::fs::write(dir.join("src/extra.log"), "needle\n").unwrap();
+        let excludes = vec!["*.log".to_string()];
+        let mut ws = Workspace::new();
+        ws.open_with_excludes(dir.clone(), &excludes).unwrap();
+        assert_eq!(ws.excludes, excludes);
+        let rows = ws.rows();
+        assert!(!rows.iter().any(|r| r.name == "debug.log"));
+        assert!(ws.file_index.iter().any(|p| p.ends_with("main.rs")));
+        assert!(!ws.file_index.iter().any(|p| p.ends_with(".log")));
+
+        let canon = dir.canonicalize().unwrap();
+        let missing = dir.join("does-not-exist");
+        assert!(ws
+            .open_with_excludes(missing, &["*.rs".to_string()])
+            .is_err());
+        assert_eq!(ws.excludes, excludes);
+        assert_eq!(ws.root.as_deref(), Some(canon.as_path()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_keeps_intentional_whitespace_in_query() {
+        let dir = temp_workspace("whitespace-query");
+        std::fs::write(dir.join("text.txt"), "needleX\nneedle Y\n").unwrap();
+        let files = vec![dir.join("text.txt")];
+        let hits = search_text_in_files_with_options(
+            &dir,
+            &files,
+            "needle ",
+            10,
+            &[],
+            &SearchOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].line, 1);
+        assert!(search_text_in_files_with_options(
+            &dir,
+            &files,
+            "   ",
+            10,
+            &[],
+            &SearchOptions::default(),
+        )
+        .unwrap()
+        .is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
