@@ -120,6 +120,57 @@ fn split_command_line(input: &str) -> Vec<String> {
     args
 }
 
+#[cfg(unix)]
+fn kill_process_group(pid: Option<u32>) {
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    const SIGKILL: i32 = 9;
+    if let Some(pid) = pid {
+        if pid > 0 && pid <= i32::MAX as u32 {
+            // SAFETY: plain signal delivery; negative pid targets the child's
+            // process group/session (portable-pty calls setsid before exec).
+            unsafe {
+                kill(-(pid as i32), SIGKILL);
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_process_group(_pid: Option<u32>) {}
+
+/// Kills and reaps the child if any setup/spawn step fails or is abandoned.
+/// Carries the shared `alive` flag so a failed setup path marks the session
+/// dead before reaping, preventing `Inner::drop` from signalling a recycled PID.
+struct ChildGuard {
+    child: Option<Box<dyn portable_pty::Child + Send + Sync>>,
+    pid: Option<u32>,
+    alive: Arc<AtomicBool>,
+}
+
+impl ChildGuard {
+    fn new(child: Box<dyn portable_pty::Child + Send + Sync>, alive: Arc<AtomicBool>) -> Self {
+        let pid = child.process_id();
+        ChildGuard {
+            child: Some(child),
+            pid,
+            alive,
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            self.alive.store(false, Ordering::SeqCst);
+            kill_process_group(self.pid);
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 struct Inner {
     master: Mutex<Box<dyn MasterPty + Send>>,
     writer: Mutex<Box<dyn Write + Send>>,
@@ -131,6 +182,7 @@ struct Inner {
 impl Drop for Inner {
     fn drop(&mut self) {
         if self.alive.swap(false, Ordering::SeqCst) {
+            kill_process_group(self.pid);
             if let Ok(mut killer) = self.killer.lock() {
                 let _ = killer.kill();
             }
@@ -184,34 +236,46 @@ impl TerminalSession {
         for (k, v) in &spec.env {
             cmd.env(k, v);
         }
-        let mut child = pair
+        let child = pair
             .slave
             .spawn_command(cmd)
             .map_err(|e| format!("spawn {}: {e}", spec.command[0]))?;
         drop(pair.slave);
-        let mut reader = pair
-            .master
-            .try_clone_reader()
-            .map_err(|e| format!("pty reader: {e}"))?;
-        let writer = pair
-            .master
-            .take_writer()
-            .map_err(|e| format!("pty writer: {e}"))?;
-        let killer = child.clone_killer();
-        let pid = child.process_id();
+        let alive = Arc::new(AtomicBool::new(true));
+        let child = ChildGuard::new(child, alive.clone());
+        let mut reader = match pair.master.try_clone_reader() {
+            Ok(reader) => reader,
+            Err(e) => {
+                drop(child);
+                return Err(format!("pty reader: {e}"));
+            }
+        };
+        let writer = match pair.master.take_writer() {
+            Ok(writer) => writer,
+            Err(e) => {
+                drop(child);
+                return Err(format!("pty writer: {e}"));
+            }
+        };
+        let killer = child
+            .child
+            .as_ref()
+            .expect("child present")
+            .clone_killer();
+        let pid = child.pid;
         let inner = Arc::new(Inner {
             master: Mutex::new(pair.master),
             writer: Mutex::new(writer),
             killer: Mutex::new(killer),
             pid,
-            alive: Arc::new(AtomicBool::new(true)),
+            alive,
         });
 
         // Reader thread: PTY output -> callback.
         let (drain_tx, drain_rx) = std::sync::mpsc::channel::<()>();
         {
             let callback = callback.clone();
-            let _ = thread::Builder::new()
+            let spawned = thread::Builder::new()
                 .name("bucode-pty-reader".into())
                 .spawn(move || {
                     let mut buf = [0u8; 8192];
@@ -224,21 +288,35 @@ impl TerminalSession {
                     }
                     let _ = drain_tx.send(());
                 });
+            if let Err(e) = spawned {
+                drop(child);
+                return Err(format!("pty reader thread: {e}"));
+            }
         }
         // Waiter thread: wait for the child, let the reader drain any final
         // output (so Exited never overtakes the last Output event), then report.
         {
             let callback = callback.clone();
-            let alive = inner.alive.clone();
-            let _ = thread::Builder::new()
+            let spawned = thread::Builder::new()
                 .name("bucode-pty-wait".into())
                 .spawn(move || {
-                    let status = child.wait();
-                    alive.store(false, Ordering::SeqCst);
+                    let mut guard = child;
+                    let status = guard
+                        .child
+                        .as_mut()
+                        .expect("child present")
+                        .wait();
+                    // No later Drop of `Inner` may signal a PID that has now
+                    // been reaped and could be recycled.
+                    guard.alive.store(false, Ordering::SeqCst);
+                    guard.child = None;
                     let _ = drain_rx.recv_timeout(std::time::Duration::from_millis(1000));
                     let code = status.ok().map(|s| s.exit_code() as i32);
                     callback(TerminalEvent::Exited(code));
                 });
+            if let Err(e) = spawned {
+                return Err(format!("pty waiter thread: {e}"));
+            }
         }
         Ok(TerminalSession { inner })
     }
@@ -262,7 +340,10 @@ impl TerminalSession {
     }
 
     pub fn kill(&self) {
-        self.inner.alive.store(false, Ordering::SeqCst);
+        if !self.inner.alive.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        kill_process_group(self.inner.pid);
         if let Ok(mut killer) = self.inner.killer.lock() {
             let _ = killer.kill();
         }
@@ -373,5 +454,149 @@ mod tests {
         assert!(text.contains("READY"), "{text:?}");
         assert!(text.contains("GOT:abc"), "{text:?}");
         session.kill();
+    }
+
+    #[test]
+    fn spawn_failure_returns_error() {
+        let cb: TerminalCallback = Arc::new(|_| {});
+        let spec = TerminalSpec {
+            command: vec!["/nonexistent/bucode-missing-command".into()],
+            cwd: None,
+            env: Vec::new(),
+            env_remove: Vec::new(),
+            rows: 10,
+            cols: 40,
+        };
+        assert!(TerminalSession::spawn(&spec, cb).is_err());
+    }
+
+    #[cfg(unix)]
+    fn pid_exists(pid: u32) -> bool {
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        pid > 0 && pid <= i32::MAX as u32 && unsafe { kill(pid as i32, 0) } == 0
+    }
+
+    #[cfg(target_os = "linux")]
+    fn process_running(pid: u32) -> bool {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        let Some((_, rest)) = stat.rsplit_once(')') else {
+            return false;
+        };
+        !matches!(rest.trim_start().chars().next(), Some('Z') | Some('X') | None)
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    fn process_running(pid: u32) -> bool {
+        pid_exists(pid)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_terminates_process_group_and_reports_exit() {
+        let (tx, rx) = mpsc::channel();
+        let cb: TerminalCallback = Arc::new(move |event| {
+            let _ = tx.send(event);
+        });
+        let spec = TerminalSpec {
+            command: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "trap '' HUP TERM; sleep 30 & echo BG:$!; wait".into(),
+            ],
+            cwd: None,
+            env: Vec::new(),
+            env_remove: Vec::new(),
+            rows: 10,
+            cols: 40,
+        };
+        let session = TerminalSession::spawn(&spec, cb).unwrap();
+        let mut output = Vec::new();
+        let mut child_pid = None;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && child_pid.is_none() {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(TerminalEvent::Output(bytes)) => {
+                    output.extend_from_slice(&bytes);
+                    let text = String::from_utf8_lossy(&output);
+                    if let Some((_, rest)) = text.split_once("BG:") {
+                        let digits: String =
+                            rest.chars().take_while(char::is_ascii_digit).collect();
+                        if !digits.is_empty() {
+                            child_pid = digits.parse().ok();
+                        }
+                    }
+                }
+                Ok(TerminalEvent::Exited(_)) => break,
+                Err(_) => {}
+            }
+        }
+        let child_pid = child_pid.expect("background child pid in output");
+        assert!(process_running(child_pid), "background child should be running");
+
+        session.kill();
+        assert!(!session.is_alive());
+
+        let mut exited = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !exited {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(TerminalEvent::Exited(_)) => exited = true,
+                Ok(TerminalEvent::Output(_)) => {}
+                Err(_) => {}
+            }
+        }
+        assert!(exited, "kill did not produce Exited promptly");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && process_running(child_pid) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !process_running(child_pid),
+            "process-group descendant {child_pid} survived terminal kill"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drop_kills_and_reaps_child() {
+        let (tx, rx) = mpsc::channel();
+        let cb: TerminalCallback = Arc::new(move |event| {
+            let _ = tx.send(event);
+        });
+        let spec = TerminalSpec {
+            command: vec!["/bin/sleep".into(), "30".into()],
+            cwd: None,
+            env: Vec::new(),
+            env_remove: Vec::new(),
+            rows: 10,
+            cols: 40,
+        };
+        let session = TerminalSession::spawn(&spec, cb).unwrap();
+        let pid = session.pid().expect("child pid");
+        assert!(process_running(pid), "child should be running");
+
+        drop(session);
+
+        let mut exited = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !exited {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(TerminalEvent::Exited(_)) => exited = true,
+                Ok(TerminalEvent::Output(_)) => {}
+                Err(_) => {}
+            }
+        }
+        assert!(exited, "dropping the session did not reap the child promptly");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && pid_exists(pid) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!pid_exists(pid), "child {pid} was not reaped after session drop");
     }
 }
