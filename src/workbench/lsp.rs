@@ -6,6 +6,8 @@
 //! arrive on the UI thread through BUI's `UiSender` and mutate the workbench
 //! from `on_lsp_event`. Rendering reads only model state.
 
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::thread;
@@ -38,6 +40,122 @@ const MAX_COMPLETION_ROWS: usize = 12;
 const HOVER_DEBOUNCE_MS: u64 = 300;
 const SCROLLBAR_W: f32 = 14.0;
 const MINIMAP_W: f32 = 70.0;
+
+/// A format-on-save request waiting for its language server to start.
+#[derive(Clone, Debug)]
+struct PendingFormatSave {
+    lang: Language,
+    path: PathBuf,
+    save_after: bool,
+}
+
+// Per-workbench demand queues live in thread-local maps keyed by the
+// workbench address so `lsp_shutdown_all` can release them without adding
+// state to `Workbench` (which is owned by the shared mod.rs). Demands are
+// consumed by `ensure_lsp_services` during render; startup-opened documents
+// never spawn servers on their own.
+thread_local! {
+    static LSP_DEMAND: RefCell<HashMap<usize, HashSet<Language>>> =
+        RefCell::new(HashMap::new());
+    static LSP_PENDING_FORMATS: RefCell<HashMap<usize, Vec<PendingFormatSave>>> =
+        RefCell::new(HashMap::new());
+}
+
+fn workbench_lsp_key(wb: &Workbench) -> usize {
+    wb as *const Workbench as usize
+}
+
+fn queue_lsp_demand(key: usize, lang: Language) {
+    if lang == Language::Plain {
+        return;
+    }
+    LSP_DEMAND.with(|demand| {
+        demand
+            .borrow_mut()
+            .entry(key)
+            .or_default()
+            .insert(lang);
+    });
+}
+
+fn take_lsp_demands(key: usize) -> Vec<Language> {
+    LSP_DEMAND.with(|demand| {
+        demand
+            .borrow_mut()
+            .remove(&key)
+            .map(|langs| langs.into_iter().collect())
+            .unwrap_or_default()
+    })
+}
+
+fn queue_pending_format(key: usize, lang: Language, path: PathBuf, save_after: bool) {
+    LSP_PENDING_FORMATS.with(|pending| {
+        let mut pending = pending.borrow_mut();
+        let entries = pending.entry(key).or_default();
+        entries.retain(|entry| {
+            !(entry.lang == lang && entry.path == path && entry.save_after == save_after)
+        });
+        entries.push(PendingFormatSave {
+            lang,
+            path,
+            save_after,
+        });
+    });
+}
+
+fn take_pending_formats(key: usize, lang: Language) -> Vec<PendingFormatSave> {
+    LSP_PENDING_FORMATS.with(|pending| {
+        let mut pending = pending.borrow_mut();
+        let Some(entries) = pending.get_mut(&key) else {
+            return Vec::new();
+        };
+        let mut taken = Vec::new();
+        entries.retain(|entry| {
+            if entry.lang == lang {
+                taken.push(entry.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if entries.is_empty() {
+            pending.remove(&key);
+        }
+        taken
+    })
+}
+
+fn clear_lsp_thread_state_for_lang(key: usize, lang: Language) {
+    LSP_DEMAND.with(|demand| {
+        let mut demand = demand.borrow_mut();
+        let Some(langs) = demand.get_mut(&key) else {
+            return;
+        };
+        langs.remove(&lang);
+        if langs.is_empty() {
+            demand.remove(&key);
+        }
+    });
+    LSP_PENDING_FORMATS.with(|pending| {
+        let mut pending = pending.borrow_mut();
+        let Some(entries) = pending.get_mut(&key) else {
+            return;
+        };
+        entries.retain(|entry| entry.lang != lang);
+        if entries.is_empty() {
+            pending.remove(&key);
+        }
+    });
+}
+
+fn clear_lsp_thread_state(key: usize) {
+    LSP_DEMAND.with(|demand| {
+        demand.borrow_mut().remove(&key);
+    });
+    LSP_PENDING_FORMATS.with(|pending| {
+        pending.borrow_mut().remove(&key);
+    });
+}
 
 fn default_server_command(lang: Language) -> Option<Vec<String>> {
     let cmd: &[&str] = match lang {
@@ -318,6 +436,31 @@ impl Workbench {
         }
     }
 
+    fn lsp_demand_key(&self) -> usize {
+        workbench_lsp_key(self)
+    }
+
+    /// Queue a demand for an LSP server for `lang`. The render loop consumes
+    /// it in `ensure_lsp_services`; no-op once a server is running, spawning
+    /// or has failed for the language.
+    fn demand_lsp_lang(&self, lang: Language) {
+        if lang == Language::Plain
+            || self.lsp_clients.contains_key(&lang)
+            || self.lsp_spawning.contains(&lang)
+            || self.lsp_failed.contains(&lang)
+        {
+            return;
+        }
+        queue_lsp_demand(self.lsp_demand_key(), lang);
+    }
+
+    fn ensure_lsp_for_active(&mut self, cx: &mut Context<Self>) {
+        if let Some(lang) = self.active_doc().map(|o| o.doc.language) {
+            self.demand_lsp_lang(lang);
+        }
+        self.ensure_lsp_services(cx);
+    }
+
     fn lsp_spec_for(&self, lang: Language) -> Option<ServerSpec> {
         let id = lang.lsp_id()?;
         let command: Vec<String> = self
@@ -327,9 +470,6 @@ impl Workbench {
             .or_else(|| self.settings.lsp_servers.get(lang.name()))
             .cloned()
             .or_else(|| default_server_command(lang))?;
-        if command.is_empty() || !command_available(&command[0]) {
-            return None;
-        }
         Some(ServerSpec {
             language_id: id.to_string(),
             command,
@@ -337,15 +477,13 @@ impl Workbench {
         })
     }
 
-    /// Start a language server for each open document whose language has none
-    /// yet. Cheap when nothing is missing; spawning happens on a worker thread.
+    /// Spawn language servers for languages requested since the previous
+    /// poll. Startup-opened documents never spawn servers on their own; an
+    /// edit, save, explicit command or feature request queues a demand.
     pub(super) fn ensure_lsp_services(&mut self, cx: &mut Context<Self>) {
-        let mut wanted: Vec<Language> = Vec::new();
-        for open in &self.docs {
-            if open.doc.path.is_none() {
-                continue;
-            }
-            let lang = open.doc.language;
+        let key = self.lsp_demand_key();
+        let wanted = take_lsp_demands(key);
+        for lang in wanted {
             if lang == Language::Plain
                 || self.lsp_clients.contains_key(&lang)
                 || self.lsp_spawning.contains(&lang)
@@ -353,11 +491,6 @@ impl Workbench {
             {
                 continue;
             }
-            if !wanted.contains(&lang) {
-                wanted.push(lang);
-            }
-        }
-        for lang in wanted {
             let Some(mut spec) = self.lsp_spec_for(lang) else {
                 self.lsp_failed.insert(lang);
                 continue;
@@ -386,12 +519,31 @@ impl Workbench {
                 });
             });
             let cb = callback.clone();
-            let _ = thread::Builder::new()
+            let spawned = thread::Builder::new()
                 .name(format!("bucode-lsp-{}", lang.name()))
-                .spawn(move || match LspClient::start(&spec, cb.clone()) {
-                    Ok(client) => cb(LspEvent::Started { client }),
-                    Err(error) => cb(LspEvent::Failed { error }),
+                .spawn(move || {
+                    if spec.command.is_empty() {
+                        cb(LspEvent::Failed {
+                            error: "empty server command".into(),
+                        });
+                        return;
+                    }
+                    if !command_available(&spec.command[0]) {
+                        cb(LspEvent::Failed {
+                            error: format!("language server not found: {}", spec.command[0]),
+                        });
+                        return;
+                    }
+                    match LspClient::start(&spec, cb.clone()) {
+                        Ok(client) => cb(LspEvent::Started { client }),
+                        Err(error) => cb(LspEvent::Failed { error }),
+                    }
                 });
+            if let Err(error) = spawned {
+                callback(LspEvent::Failed {
+                    error: format!("cannot start language server thread: {error}"),
+                });
+            }
         }
     }
 
@@ -399,12 +551,21 @@ impl Workbench {
         match event {
             LspEvent::Started { client } => {
                 self.lsp_spawning.remove(&lang);
+                self.lsp_failed.remove(&lang);
                 self.lsp_clients.insert(lang, client);
                 self.lsp_open_docs(lang);
+                let pending = take_pending_formats(self.lsp_demand_key(), lang);
+                for entry in pending {
+                    self.dispatch_pending_format(entry);
+                }
             }
             LspEvent::Failed { error } => {
                 if self.lsp_spawning.remove(&lang) {
                     self.lsp_failed.insert(lang);
+                    let pending = take_pending_formats(self.lsp_demand_key(), lang);
+                    for entry in pending {
+                        self.dispatch_pending_format(entry);
+                    }
                     self.status_message =
                         Some(format!("Language server ({}) failed: {}", lang.name(), error));
                     self.push_output(format!("LSP [{}] failed to start: {error}", lang.name()));
@@ -430,6 +591,7 @@ impl Workbench {
             }
             LspEvent::Exited { code } => {
                 self.lsp_spawning.remove(&lang);
+                clear_lsp_thread_state_for_lang(self.lsp_demand_key(), lang);
                 if let Some(client) = self.lsp_clients.remove(&lang) {
                     client.shutdown();
                     self.lsp_failed.insert(lang);
@@ -501,7 +663,15 @@ impl Workbench {
         else {
             return;
         };
-        let Some(client) = self.lsp_clients.get(&open.doc.language) else {
+        let lang = open.doc.language;
+        if lang != Language::Plain
+            && !self.lsp_clients.contains_key(&lang)
+            && !self.lsp_spawning.contains(&lang)
+            && !self.lsp_failed.contains(&lang)
+        {
+            queue_lsp_demand(self.lsp_demand_key(), lang);
+        }
+        let Some(client) = self.lsp_clients.get(&lang) else {
             return;
         };
         client.notify(
@@ -651,6 +821,12 @@ impl Workbench {
                 )
             };
             if !self.lsp_clients.contains_key(&lang) {
+                if lang != Language::Plain
+                    && !self.lsp_spawning.contains(&lang)
+                    && !self.lsp_failed.contains(&lang)
+                {
+                    queue_lsp_demand(self.lsp_demand_key(), lang);
+                }
                 continue;
             }
             if !self.lsp_open_docs.contains_key(&key) {
@@ -706,9 +882,12 @@ impl Workbench {
     }
 
     pub(super) fn lsp_can_format(&self, lang: Language) -> bool {
-        self.lsp_clients
-            .get(&lang)
-            .is_some_and(|client| client.capabilities().formatting)
+        if let Some(client) = self.lsp_clients.get(&lang) {
+            return client.capabilities().formatting;
+        }
+        lang != Language::Plain
+            && !self.lsp_failed.contains(&lang)
+            && self.lsp_spec_for(lang).is_some()
     }
 
     pub(super) fn flush_pending_completion(&mut self, cx: &mut Context<Self>) {
@@ -748,8 +927,13 @@ impl Workbench {
                 return;
             }
         }
+        self.demand_lsp_lang(lang);
         self.ensure_lsp_services(cx);
-        let _ = self.send_completion_request(idx, path, lang, pos, version, true);
+        let sent = self.send_completion_request(idx, path, lang, pos, version, true);
+        if !sent && self.lsp_spawning.contains(&lang) {
+            self.auto_completion_pending |= auto_pending;
+            self.completion_refresh_pending |= refresh_pending;
+        }
     }
 
     pub(super) fn lsp_shutdown_all(&mut self) {
@@ -790,6 +974,7 @@ impl Workbench {
         self.references.clear();
         self.code_actions.clear();
         self.rename_target = None;
+        clear_lsp_thread_state(self.lsp_demand_key());
     }
 
     // ---- requests -----------------------------------------------------------
@@ -800,12 +985,17 @@ impl Workbench {
     /// in `refresh_active_wrap`; direct LSP folding is intentionally absent.
     pub(super) fn poll_document_language_features(&mut self) {
         let Some(idx) = self.active else { return };
+        let lang = self.docs[idx].doc.language;
+        if !self.lsp_clients.contains_key(&lang)
+            && !(self.exthost_ready && self.exthost.is_some())
+        {
+            return;
+        }
         let Some(path) = self.docs[idx].doc.path.clone() else {
             self.on_type_pending = None;
             return;
         };
         let version = self.docs[idx].doc.version;
-        let lang = self.docs[idx].doc.language;
         let key = Self::diag_key(&path);
         let language_id = lang.lsp_id().unwrap_or("plaintext");
 
@@ -971,6 +1161,7 @@ impl Workbench {
         version: u64,
         ch: char,
     ) {
+        self.demand_lsp_lang(lang);
         let pos = self.docs[idx].doc.cursor();
         let line_text = self.docs[idx].doc.line(pos.line).into_owned();
         let character = utf16_col(&line_text, pos.col);
@@ -1124,7 +1315,7 @@ impl Workbench {
     }
 
     pub(super) fn lsp_goto_definition(&mut self, cx: &mut Context<Self>) {
-        self.ensure_lsp_services(cx);
+        self.ensure_lsp_for_active(cx);
         let Some((idx, path, lang, pos)) = self.active_doc_lsp_target() else {
             return;
         };
@@ -1213,7 +1404,7 @@ impl Workbench {
     }
 
     pub(super) fn lsp_trigger_completion(&mut self, cx: &mut Context<Self>) {
-        self.ensure_lsp_services(cx);
+        self.ensure_lsp_for_active(cx);
         let Some((idx, path, lang, pos)) = self.active_doc_lsp_target() else {
             return;
         };
@@ -1236,6 +1427,7 @@ impl Workbench {
         explicit: bool,
         cx: &mut Context<Self>,
     ) {
+        self.demand_lsp_lang(lang);
         self.ensure_lsp_services(cx);
         if self.active != Some(idx) {
             return;
@@ -1457,7 +1649,7 @@ impl Workbench {
     pub(super) fn lsp_after_editor_edit(
         &mut self,
         typed: Option<char>,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
         let _ = self.lsp_cancel_hover();
         // Explicit completion popups filter in place and leave the document
@@ -1471,15 +1663,26 @@ impl Workbench {
             Some((
                 idx,
                 path,
+                open.doc.language,
                 open.doc.cursor(),
                 open.doc.version,
                 open.extra_cursors.is_empty(),
             ))
         });
-        let Some((idx, path, cursor, version, no_extra)) = active else {
+        let Some((idx, path, lang, cursor, version, no_extra)) = active else {
             self.dismiss_auto_completion();
             return;
         };
+        // First edit/typing starts the language server lazily. Once it is
+        // spawning or running this guard avoids any TLS work per keystroke.
+        if lang != Language::Plain
+            && !self.lsp_clients.contains_key(&lang)
+            && !self.lsp_spawning.contains(&lang)
+            && !self.lsp_failed.contains(&lang)
+        {
+            self.demand_lsp_lang(lang);
+            self.ensure_lsp_services(cx);
+        }
         if typed == Some('.') {
             self.dismiss_auto_completion();
             if no_extra {
@@ -1546,7 +1749,7 @@ impl Workbench {
         trigger_character: Option<char>,
         cx: &mut Context<Self>,
     ) {
-        self.ensure_lsp_services(cx);
+        self.ensure_lsp_for_active(cx);
         let Some((idx, path, lang, pos)) = self.active_doc_lsp_target() else {
             return;
         };
@@ -1693,9 +1896,14 @@ impl Workbench {
     }
 
     pub(super) fn lsp_request_formatting_for(&mut self, idx: usize, path: PathBuf, save_after: bool) {
-        let version = self.docs.get(idx).map(|o| o.doc.version).unwrap_or(0);
-        let sent_lsp = if let Some(open) = self.docs.get(idx) {
-            if let Some(client) = self.lsp_clients.get(&open.doc.language).cloned() {
+        let (version, lang) = self
+            .docs
+            .get(idx)
+            .map(|o| (o.doc.version, o.doc.language))
+            .unwrap_or((0, Language::Plain));
+        self.demand_lsp_lang(lang);
+        let sent_lsp = if self.docs.get(idx).is_some() {
+            if let Some(client) = self.lsp_clients.get(&lang).cloned() {
                 client.request(
                     "textDocument/formatting",
                     json!({
@@ -1726,14 +1934,74 @@ impl Workbench {
             },
         );
         if !sent_lsp && !sent_ext && save_after {
+            let can_spawn = lang != Language::Plain
+                && !self.lsp_failed.contains(&lang)
+                && !self.lsp_clients.contains_key(&lang)
+                && (self.lsp_spawning.contains(&lang) || self.lsp_spec_for(lang).is_some());
+            if can_spawn {
+                queue_pending_format(self.lsp_demand_key(), lang, path, save_after);
+                return;
+            }
             self.formatting_before_save = true;
             self.save_doc(idx);
             self.formatting_before_save = false;
         }
     }
 
+    fn dispatch_pending_format(&mut self, entry: PendingFormatSave) {
+        if let Some(client) = self.lsp_clients.get(&entry.lang).cloned() {
+            let key = Self::diag_key(&entry.path);
+            let Some(idx) = self.docs.iter().position(|o| {
+                o.doc
+                    .path
+                    .as_ref()
+                    .is_some_and(|p| Self::diag_key(p) == key)
+            }) else {
+                return;
+            };
+            if self.docs[idx].doc.language != entry.lang {
+                if entry.save_after {
+                    self.fallback_save_after_format(&entry.path);
+                }
+                return;
+            }
+            let version = self.docs[idx].doc.version;
+            client.request(
+                "textDocument/formatting",
+                json!({
+                    "textDocument": { "uri": uri_from_path(&entry.path) },
+                    "options": { "tabSize": 4, "insertSpaces": true },
+                }),
+                LspRequestTag::Formatting {
+                    path: entry.path,
+                    save_after: entry.save_after,
+                    version,
+                },
+            );
+            return;
+        }
+        if entry.save_after {
+            self.fallback_save_after_format(&entry.path);
+        }
+    }
+
+    fn fallback_save_after_format(&mut self, path: &Path) {
+        let key = Self::diag_key(path);
+        let Some(idx) = self.docs.iter().position(|o| {
+            o.doc
+                .path
+                .as_ref()
+                .is_some_and(|p| Self::diag_key(p) == key)
+        }) else {
+            return;
+        };
+        self.formatting_before_save = true;
+        self.save_doc(idx);
+        self.formatting_before_save = false;
+    }
+
     pub(super) fn lsp_request_symbols(&mut self, cx: &mut Context<Self>) {
-        self.ensure_lsp_services(cx);
+        self.ensure_lsp_for_active(cx);
         let Some((idx, path, lang, _)) = self.active_doc_lsp_target() else {
             return;
         };
@@ -1766,7 +2034,7 @@ impl Workbench {
     }
 
     pub(super) fn lsp_request_workspace_symbols(&mut self, cx: &mut Context<Self>) {
-        self.ensure_lsp_services(cx);
+        self.ensure_lsp_for_active(cx);
         let lang = self
             .active_doc()
             .map(|o| o.doc.language)
@@ -1808,7 +2076,7 @@ impl Workbench {
     }
 
     pub(super) fn lsp_format_document(&mut self, cx: &mut Context<Self>) {
-        self.ensure_lsp_services(cx);
+        self.ensure_lsp_for_active(cx);
         let Some((idx, path, lang, _)) = self.active_doc_lsp_target() else {
             return;
         };
@@ -1846,7 +2114,7 @@ impl Workbench {
     }
 
     pub(super) fn lsp_format_selection(&mut self, cx: &mut Context<Self>) {
-        self.ensure_lsp_services(cx);
+        self.ensure_lsp_for_active(cx);
         let Some((idx, path, lang, _)) = self.active_doc_lsp_target() else {
             return;
         };
@@ -1912,7 +2180,7 @@ impl Workbench {
     }
 
     fn step_selection_range(&mut self, direction: SelectionDirection, cx: &mut Context<Self>) {
-        self.ensure_lsp_services(cx);
+        self.ensure_lsp_for_active(cx);
         let Some(idx) = self.active else { return };
         let Some(path) = self.docs[idx].doc.path.clone() else {
             self.status_message = Some("No language server for untitled document".into());
@@ -2097,7 +2365,7 @@ impl Workbench {
     }
 
     pub(super) fn lsp_rename_symbol(&mut self, cx: &mut Context<Self>) {
-        self.ensure_lsp_services(cx);
+        self.ensure_lsp_for_active(cx);
         if self.reject_no_lsp_target() {
             return;
         }
@@ -2173,7 +2441,7 @@ impl Workbench {
     }
 
     pub(super) fn lsp_find_references(&mut self, cx: &mut Context<Self>) {
-        self.ensure_lsp_services(cx);
+        self.ensure_lsp_for_active(cx);
         if self.reject_no_lsp_target() {
             return;
         }
@@ -2219,7 +2487,7 @@ impl Workbench {
     }
 
     pub(super) fn lsp_code_actions(&mut self, cx: &mut Context<Self>) {
-        self.ensure_lsp_services(cx);
+        self.ensure_lsp_for_active(cx);
         if self.reject_no_lsp_target() {
             return;
         }
