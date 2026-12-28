@@ -5228,6 +5228,7 @@ impl Workbench {
     }
 
     pub(super) fn close_open_docs_under_path(&mut self, path: &Path) {
+        self.navigation.remove_path_under(path);
         let mut indices: Vec<usize> = self
             .docs
             .iter()
@@ -5245,6 +5246,7 @@ impl Workbench {
     }
 
     pub(super) fn rename_open_docs_under_path(&mut self, old: &Path, new: &Path) {
+        self.navigation.rename_path(old, new);
         let remaps: Vec<(usize, PathBuf, PathBuf)> = self
             .docs
             .iter()

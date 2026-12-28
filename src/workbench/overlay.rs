@@ -884,6 +884,9 @@ impl Workbench {
                         self.clamp_scroll();
                         self.ensure_cursor_visible();
                         self.focus = FocusArea::Editor;
+                        self.sync_navigation_location(
+                            super::navigation::NavReason::Navigation,
+                        );
                     }
                 }
                 PalettePayload::ExtQuickPick(idx) => {

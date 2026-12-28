@@ -562,6 +562,18 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Ctrl+Shift+X"),
     },
     Command {
+        id: "go.back",
+        title: "Go Back",
+        group: CommandGroup::Go,
+        keybinding: None,
+    },
+    Command {
+        id: "go.forward",
+        title: "Go Forward",
+        group: CommandGroup::Go,
+        keybinding: None,
+    },
+    Command {
         id: "go.definition",
         title: "Go to Definition",
         group: CommandGroup::Go,

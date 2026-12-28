@@ -15867,3 +15867,313 @@ exports.activate = function (context) {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+#[test]
+fn go_back_and_forward_restore_files_selections_and_chords() {
+    let dir = temp_dir("navigation-history");
+    let a = dir.join("a.txt");
+    let b = dir.join("b.txt");
+    let a_text: String = (0..40).map(|i| format!("line {i}\n")).collect();
+    std::fs::write(&a, a_text).unwrap();
+    std::fs::write(&b, "beta\n").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&a));
+        let w = h.id;
+        {
+            let ctx = wb(&h, cx).key_context();
+            assert!(!ctx.can_navigate_back);
+            assert!(!ctx.can_navigate_forward);
+        }
+
+        // Moving far within a file adds a history stop.
+        h.update(cx, |wb, _, cx| {
+            let idx = wb.active.unwrap();
+            wb.docs[idx]
+                .doc
+                .set_cursor(Position::new(15, 0), false);
+            cx.notify();
+        });
+        cx.draw(w);
+        assert!(wb(&h, cx).key_context().can_navigate_back);
+
+        // Opening another file adds a stop and truncates no forward history
+        // (there is none yet).
+        h.update(cx, |wb, _, cx| {
+            wb.load_file(&b);
+            cx.notify();
+        });
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).active_doc().unwrap().doc.path.as_deref(), Some(b.as_path()));
+        assert!(!wb(&h, cx).key_context().can_navigate_forward);
+
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("go.back", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.active_doc().unwrap().doc.path.as_deref(), Some(a.as_path()));
+            assert_eq!(wb.active_doc().unwrap().doc.cursor(), Position::new(15, 0));
+            assert!(wb.key_context().can_navigate_forward);
+        }
+
+        // Ctrl+Shift+- goes forward globally.
+        cx.simulate_key_with(w, "", "-", true, true);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.active_doc().unwrap().doc.path.as_deref(), Some(b.as_path()));
+            assert_eq!(wb.active_doc().unwrap().doc.cursor(), Position::new(0, 0));
+            assert!(!wb.key_context().can_navigate_forward);
+        }
+
+        // Return to line 15, then make a same-line change: it replaces the
+        // current stop and preserves forward history.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("go.back", window, cx);
+        });
+        cx.draw(w);
+        h.update(cx, |wb, _, cx| {
+            let idx = wb.active.unwrap();
+            wb.docs[idx]
+                .doc
+                .set_cursor(Position::new(15, 4), false);
+            cx.notify();
+        });
+        cx.draw(w);
+        assert!(wb(&h, cx).key_context().can_navigate_forward);
+
+        cx.simulate_key_with(w, "", "-", true, true);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).active_doc().unwrap().doc.path.as_deref(), Some(b.as_path()));
+        assert!(!wb(&h, cx).key_context().can_navigate_forward);
+
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("go.back", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(
+            wb(&h, cx).active_doc().unwrap().doc.cursor(),
+            Position::new(15, 4)
+        );
+        assert!(wb(&h, cx).key_context().can_navigate_forward);
+
+        // A similar move fewer than 10 lines away also replaces the current
+        // stop (forward history remains).
+        h.update(cx, |wb, _, cx| {
+            let idx = wb.active.unwrap();
+            wb.docs[idx]
+                .doc
+                .set_cursor(Position::new(19, 0), false);
+            cx.notify();
+        });
+        cx.draw(w);
+        assert!(wb(&h, cx).key_context().can_navigate_forward);
+
+        // A far move (>= 10 lines) adds a stop and truncates forward history.
+        h.update(cx, |wb, _, cx| {
+            let idx = wb.active.unwrap();
+            wb.docs[idx]
+                .doc
+                .set_cursor(Position::new(30, 0), false);
+            cx.notify();
+        });
+        cx.draw(w);
+        assert!(!wb(&h, cx).key_context().can_navigate_forward);
+        assert!(wb(&h, cx).key_context().can_navigate_back);
+
+        // Forward is now a no-op.
+        cx.simulate_key_with(w, "", "-", true, true);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.active.unwrap(), 0);
+            assert_eq!(wb.active_doc().unwrap().doc.path.as_deref(), Some(a.as_path()));
+            assert_eq!(wb.active_doc().unwrap().doc.cursor(), Position::new(30, 0));
+        }
+    });
+}
+
+#[test]
+fn navigation_history_handles_untitled_close_and_save_as() {
+    let dir = temp_dir("navigation-untitled");
+    let a = dir.join("a.txt");
+    let saved = dir.join("saved.txt");
+    std::fs::write(&a, "alpha\n").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&a));
+        let w = h.id;
+        // Stack: [a, Untitled-1, Untitled-2].
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("file.new", window, cx);
+            wb.execute_command("file.new", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs.len(), 3);
+        assert_eq!(wb(&h, cx).active_doc().unwrap().untitled.as_deref(), Some("Untitled-2"));
+
+        // Closing the active untitled editor removes its history entry; one Go
+        // Back should land in Untitled-1 rather than a dead Untitled-2 stop.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("file.close_editor", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs.len(), 2);
+        assert_eq!(wb(&h, cx).active_doc().unwrap().untitled.as_deref(), Some("Untitled-1"));
+
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("go.back", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).active_doc().unwrap().doc.path.as_deref(), Some(a.as_path()));
+        assert!(wb(&h, cx).key_context().can_navigate_forward);
+
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("go.forward", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).active_doc().unwrap().untitled.as_deref(), Some("Untitled-1"));
+
+        // Save As migrates the untitled history entry to the new file path.
+        h.update(cx, |wb, _, cx| {
+            let idx = wb.active.unwrap();
+            wb.docs[idx].doc.insert_text("hello");
+            cx.notify();
+        });
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("file.save_as", window, cx);
+        });
+        cx.draw(w);
+        assert!(matches!(
+            &wb(&h, cx).overlay,
+            Overlay::Input(state) if state.purpose == InputPurpose::SaveAs
+        ));
+        h.update(cx, |wb, _, _| {
+            if let Overlay::Input(state) = &mut wb.overlay {
+                state.value = saved.display().to_string();
+            }
+        });
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        assert_eq!(std::fs::read_to_string(&saved).unwrap(), "hello");
+        assert_eq!(wb(&h, cx).active_doc().unwrap().doc.path.as_deref(), Some(saved.as_path()));
+
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("go.back", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).active_doc().unwrap().doc.path.as_deref(), Some(a.as_path()));
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("go.forward", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.active_doc().unwrap().doc.path.as_deref(), Some(saved.as_path()));
+            assert_eq!(wb.active_doc().unwrap().doc.text(), "hello");
+        }
+
+        // File entries survive closing their editor: Go Back reopens the file
+        // from disk.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("file.close_editor", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs.len(), 1);
+        assert_eq!(wb(&h, cx).active_doc().unwrap().doc.path.as_deref(), Some(a.as_path()));
+
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("go.back", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs.len(), 2);
+            assert_eq!(wb.active_doc().unwrap().doc.path.as_deref(), Some(saved.as_path()));
+            assert_eq!(wb.active_doc().unwrap().doc.text(), "hello");
+        }
+    });
+}
+
+#[test]
+fn navigation_history_migrates_on_rename_and_delete() {
+    let dir = temp_dir("navigation-fs");
+    let root = dir.canonicalize().unwrap();
+    let a = root.join("a.txt");
+    let b = root.join("b.txt");
+    std::fs::write(&a, "alpha\n").unwrap();
+    std::fs::write(&b, "beta\n").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&root));
+        let w = h.id;
+        h.update(cx, |wb, _, cx| {
+            wb.load_file(&a);
+            wb.load_file(&b);
+            cx.notify();
+        });
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).active_doc().unwrap().doc.path.as_deref(), Some(b.as_path()));
+        assert!(wb(&h, cx).key_context().can_navigate_back);
+
+        // Rename the inactive file through the Explorer. Its history entry
+        // rebases to the new path.
+        h.update(cx, |wb, window, cx| {
+            wb.focus = bucode::workbench::FocusArea::Explorer;
+            wb.workspace.selected = Some(a.clone());
+            wb.execute_command("explorer.rename", window, cx);
+        });
+        cx.draw(w);
+        h.update(cx, |wb, _, _| {
+            if let Overlay::Input(state) = &mut wb.overlay {
+                state.value = "renamed.txt".to_string();
+            }
+        });
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let renamed = root.join("renamed.txt");
+        assert!(!a.exists());
+        assert!(renamed.is_file());
+        assert_eq!(wb(&h, cx).active_doc().unwrap().doc.path.as_deref(), Some(b.as_path()));
+
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("go.back", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(
+                wb.active_doc().unwrap().doc.path.as_deref(),
+                Some(renamed.as_path())
+            );
+            assert_eq!(wb.active_doc().unwrap().doc.text(), "alpha\n");
+            assert!(wb.key_context().can_navigate_forward);
+        }
+
+        // Deleting the file prunes its history entries and resets the stack.
+        h.update(cx, |wb, _, cx| {
+            wb.focus = bucode::workbench::FocusArea::Explorer;
+            wb.workspace.selected = Some(renamed.clone());
+            cx.notify();
+        });
+        cx.draw(w);
+        cx.simulate_key(w, "", "Delete");
+        cx.draw(w);
+        assert!(matches!(
+            &wb(&h, cx).overlay,
+            Overlay::Confirm(state)
+                if matches!(state.action, bucode::workbench::ConfirmAction::DeletePath { .. })
+        ));
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        assert!(!renamed.exists());
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs.len(), 1);
+            assert_eq!(wb.active_doc().unwrap().doc.path.as_deref(), Some(b.as_path()));
+            let ctx = wb.key_context();
+            assert!(!ctx.can_navigate_back);
+            assert!(!ctx.can_navigate_forward);
+        }
+    });
+}

@@ -1414,9 +1414,12 @@ impl Workbench {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| path.display().to_string());
-                self.load_file(&path);
-                self.status_message = Some(format!("Opened link: {name}"));
-                return true;
+                if self.load_file_checked(&path) {
+                    self.sync_navigation_location(super::navigation::NavReason::Navigation);
+                    self.status_message = Some(format!("Opened link: {name}"));
+                    return true;
+                }
+                return false;
             }
         }
         if let Some(target) = link.target {
@@ -3149,23 +3152,35 @@ impl Workbench {
         let target = loc.path.clone();
         let line = loc.range.start.line as usize;
         let utf16 = loc.range.start.character;
-        self.load_file(&target);
-        if let Some(idx) = self.active {
-            let line_count = self.docs[idx].doc.line_count();
-            let line = line.min(line_count.saturating_sub(1));
-            let line_text = self.docs[idx].doc.line(line).into_owned();
-            let col = char_col_from_utf16(&line_text, utf16);
-            self.docs[idx].doc.set_cursor(Position::new(line, col), false);
-            self.docs[idx].scroll_y =
-                (line as f32 * LINE_H - self.geom.vp_h * 0.35).max(0.0);
-            self.clamp_scroll();
-            self.ensure_cursor_visible();
-            self.status_message = Some(format!(
-                "Definition: {}:{}",
-                self.docs[idx].doc.name(),
-                line + 1
-            ));
+        if !self.load_file_checked(&target) {
+            return;
         }
+        let Some(idx) = self.active else {
+            return;
+        };
+        let active_matches = self
+            .docs
+            .get(idx)
+            .and_then(|open| open.doc.path.as_deref())
+            .is_some_and(|path| Self::same_path(path, &target));
+        if !active_matches {
+            return;
+        }
+        let line_count = self.docs[idx].doc.line_count();
+        let line = line.min(line_count.saturating_sub(1));
+        let line_text = self.docs[idx].doc.line(line).into_owned();
+        let col = char_col_from_utf16(&line_text, utf16);
+        self.docs[idx].doc.set_cursor(Position::new(line, col), false);
+        self.docs[idx].scroll_y =
+            (line as f32 * LINE_H - self.geom.vp_h * 0.35).max(0.0);
+        self.clamp_scroll();
+        self.ensure_cursor_visible();
+        self.sync_navigation_location(super::navigation::NavReason::Navigation);
+        self.status_message = Some(format!(
+            "Definition: {}:{}",
+            self.docs[idx].doc.name(),
+            line + 1
+        ));
     }
 
     fn show_reference_locations(&mut self, path: &Path, locations: Vec<LspLocation>) {

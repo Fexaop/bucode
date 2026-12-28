@@ -12,6 +12,7 @@ mod extensions;
 mod git;
 mod icons;
 mod lsp;
+mod navigation;
 mod overlay;
 mod panel;
 mod settings;
@@ -1838,6 +1839,8 @@ pub struct Workbench {
     next_deferred_token: u64,
     /// Bounded most-recently-closed editor history for Reopen Closed Editor.
     closed_editors: Vec<ClosedEditor>,
+    /// Bounded Go Back / Go Forward navigation stack.
+    navigation: navigation::NavigationHistory,
     /// True while Save All is prompting Save As for dirty untitled buffers.
     pending_save_all: bool,
     /// Startup work (LSP/exthost) and background hydration wait for the first
@@ -2114,6 +2117,7 @@ impl Workbench {
             deferred_docs: HashMap::new(),
             next_deferred_token: 1,
             closed_editors: Vec::new(),
+            navigation: navigation::NavigationHistory::default(),
             pending_save_all: false,
             first_paint_done: false,
             first_paint_scheduled: false,
@@ -2653,6 +2657,13 @@ impl Workbench {
 
     /// Loads a file into a tab (or activates its existing tab).
     pub fn load_file(&mut self, path: &Path) {
+        let _ = self.load_file_checked(path);
+    }
+
+    /// Internal fallible file load used by Go Back / Go Forward so a missing
+    /// target can be pruned without leaving a dangling history stop.
+    fn load_file_checked(&mut self, path: &Path) -> bool {
+        self.sync_navigation_location(navigation::NavReason::Normal);
         let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         if let Some(i) = self
             .docs
@@ -2676,7 +2687,7 @@ impl Workbench {
                     .iter()
                     .position(|o| o.doc.path.as_deref() == Some(path.as_path()))
                 else {
-                    return;
+                    return false;
                 };
                 self.active = Some(i);
                 self.active_webview = None;
@@ -2684,7 +2695,7 @@ impl Workbench {
                 self.note_split_active();
                 self.focus = FocusArea::Editor;
                 self.find.index = 0;
-                return;
+                return true;
             }
         }
         match TextDocument::open(&path) {
@@ -2703,14 +2714,17 @@ impl Workbench {
                     self.probe_attempts = 0;
                 }
                 self.schedule_session_save();
+                true
             }
             Err(e) => {
                 self.status_message = Some(format!("Cannot open {}: {}", path.display(), e));
+                false
             }
         }
     }
 
     pub fn new_untitled(&mut self) {
+        self.sync_navigation_location(navigation::NavReason::Normal);
         self.untitled_counter += 1;
         let doc = TextDocument::empty();
         let untitled = Some(format!("Untitled-{}", self.untitled_counter));
@@ -2863,6 +2877,7 @@ impl Workbench {
     }
 
     pub(crate) fn focus_editor_group(&mut self, mut group: usize) {
+        self.sync_navigation_location(navigation::NavReason::Normal);
         let target = {
             let Some(split) = self.split.as_ref() else {
                 return;
@@ -3049,6 +3064,11 @@ impl Workbench {
     }
 
     pub fn activate_doc(&mut self, idx: usize) {
+        let _ = self.activate_doc_checked(idx);
+    }
+
+    fn activate_doc_checked(&mut self, idx: usize) -> bool {
+        self.sync_navigation_location(navigation::NavReason::Normal);
         if idx < self.docs.len() && self.ensure_doc_hydrated(idx) {
             self.active = Some(idx);
             self.active_webview = None;
@@ -3057,6 +3077,9 @@ impl Workbench {
             self.focus = FocusArea::Editor;
             self.find.index = 0;
             self.schedule_session_save();
+            true
+        } else {
+            false
         }
     }
 
@@ -3066,6 +3089,11 @@ impl Workbench {
     fn record_closed_editor(&mut self, idx: usize) {
         let Some(open) = self.docs.get(idx) else {
             return;
+        };
+        let disposed_untitled = if open.doc.path.is_none() {
+            open.untitled.clone()
+        } else {
+            None
         };
         let meta = open
             .restore_token
@@ -3097,6 +3125,9 @@ impl Workbench {
         if self.closed_editors.len() > MAX_CLOSED_EDITORS {
             let excess = self.closed_editors.len() - MAX_CLOSED_EDITORS;
             self.closed_editors.drain(..excess);
+        }
+        if let Some(name) = disposed_untitled {
+            self.navigation.remove_untitled(&name);
         }
     }
 
@@ -3169,6 +3200,7 @@ impl Workbench {
             .filter(|_| open.doc.path.is_none())
             .unwrap_or_else(|| open.doc.name());
         let path = open.doc.path.clone();
+        self.sync_navigation_location(navigation::NavReason::Normal);
         let idx = self.docs.len();
         self.docs.push(open);
         self.active = Some(idx);
@@ -4475,6 +4507,8 @@ impl Workbench {
             "debug.step_over" => self.debug_step_over(cx),
             "debug.step_into" => self.debug_step_into(cx),
             "debug.step_out" => self.debug_step_out(cx),
+            "go.back" => self.go_back(),
+            "go.forward" => self.go_forward(),
             "go.definition" => self.lsp_goto_definition(cx),
             "go.symbol" => self.lsp_request_symbols(cx),
             "go.workspace_symbol" => self.lsp_request_workspace_symbols(cx),
@@ -4679,6 +4713,7 @@ impl Workbench {
                         self.settings_open = false;
                         self.reset_exthost_for_workspace();
                         self.closed_editors.clear();
+                        self.navigation.clear();
                         self.pending_save_all = false;
                         self.reload_config();
                         self.debug_stop(cx);
@@ -4712,6 +4747,10 @@ impl Workbench {
                 let old_path = active_idx
                     .and_then(|i| self.docs.get(i))
                     .and_then(|o| o.doc.path.clone());
+                let old_untitled = active_idx
+                    .and_then(|i| self.docs.get(i))
+                    .filter(|open| open.doc.path.is_none())
+                    .and_then(|open| open.untitled.clone());
                 let old_lang = active_idx
                     .and_then(|i| self.docs.get(i))
                     .map(|o| o.doc.language);
@@ -4732,6 +4771,8 @@ impl Workbench {
                     }
                 }
                 if saved {
+                    self.navigation
+                        .remap_saved_as(old_path.as_deref(), old_untitled.as_deref(), &path);
                     if was_new {
                         self.workspace.reload();
                         self.workspace.reveal(&path);
@@ -5537,6 +5578,8 @@ impl Workbench {
                 || matches!(focus, FocusArea::Editor | FocusArea::Palette),
             has_selection,
             readonly: false,
+            can_navigate_back: self.navigation.can_go_back(),
+            can_navigate_forward: self.navigation.can_go_forward(),
             resource_language: language,
             resource_scheme: scheme,
             resource_filename: filename,
@@ -6014,6 +6057,7 @@ impl Workbench {
 
     fn restore_session(&mut self, state: Option<&SessionState>) {
         self.deferred_docs.clear();
+        self.navigation.clear();
         let Some(state) = state else {
             return;
         };
@@ -6670,6 +6714,7 @@ impl Render for Workbench {
                 continue;
             }
         }
+        self.sync_navigation_location(navigation::NavReason::Normal);
         let hydration_done = self.first_paint_done && self.deferred_docs.is_empty();
         self.flush_session_if_dirty();
         if hydration_done {

@@ -211,6 +211,8 @@ pub struct KeyContext {
     pub text_input_focus: bool,
     pub has_selection: bool,
     pub readonly: bool,
+    pub can_navigate_back: bool,
+    pub can_navigate_forward: bool,
     pub resource_language: String,
     pub resource_scheme: String,
     pub resource_filename: String,
@@ -613,6 +615,8 @@ impl KeyContext {
             "textInputFocus" => boolean(self.text_input_focus),
             "editorHasSelection" => boolean(self.has_selection),
             "editorReadonly" => boolean(self.readonly),
+            "canNavigateBack" => boolean(self.can_navigate_back),
+            "canNavigateForward" => boolean(self.can_navigate_forward),
             "resourceLangId" | "editorLangId" => {
                 WhenValue::Str(self.resource_language.clone())
             }
@@ -710,6 +714,9 @@ fn default_bindings() -> Vec<Keybinding> {
     for (key, command, when) in [
         ("ctrl+shift+z", "edit.redo", Some("editorTextFocus")),
         ("ctrl+shift+p", "view.command_palette", None),
+        // VS Code's navigation history chords are global on Linux.
+        ("ctrl+alt+-", "go.back", None),
+        ("ctrl+shift+-", "go.forward", None),
         // VS Code renames from the Explorer with F2 and deletes with Delete;
         // both share editor keys but are scoped by the focus context.
         ("f2", "explorer.rename", Some("explorerFocus")),
@@ -1326,6 +1333,40 @@ mod tests {
             km.lookup(&relative_editor, &editor),
             Lookup::Exact("explorer.copy_relative_path".into())
         );
+    }
+
+    #[test]
+    fn navigation_history_chords_and_context_keys() {
+        let km = Keymap::with_defaults();
+        let non_editor = KeyContext::default();
+        let editor = ctx_editor();
+        for (key, command) in [
+            ("ctrl+alt+-", "go.back"),
+            ("ctrl+shift+-", "go.forward"),
+        ] {
+            let chord = Chord::parse(key).unwrap();
+            assert_eq!(
+                km.lookup(std::slice::from_ref(&chord), &non_editor),
+                Lookup::Exact(command.into())
+            );
+            assert_eq!(
+                km.lookup(&[chord], &editor),
+                Lookup::Exact(command.into())
+            );
+        }
+        let back = KeyContext {
+            can_navigate_back: true,
+            ..Default::default()
+        };
+        assert!(back.eval("canNavigateBack"));
+        assert!(!back.eval("canNavigateForward"));
+        let both = KeyContext {
+            can_navigate_back: true,
+            can_navigate_forward: true,
+            ..Default::default()
+        };
+        assert!(both.eval("canNavigateBack && canNavigateForward"));
+        assert!(non_editor.eval("!canNavigateBack && !canNavigateForward"));
     }
 
     #[test]
