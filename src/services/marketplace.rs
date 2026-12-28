@@ -331,18 +331,46 @@ pub fn search(base_url: &str, query: &str) -> Result<Vec<MarketplaceExtension>, 
     Ok(parse_search_response(&value, base_url))
 }
 
-fn temp_download_path(dest: &Path) -> PathBuf {
+/// Create a fresh private (0700) directory next to `dest` for the in-progress
+/// download. `mkdir` is atomic and fails if a file/symlink already occupies the
+/// name, so a predictable sibling `.part` file cannot be pre-created or
+/// replaced with a symlink before curl opens it.
+fn create_private_download_dir(dest: &Path) -> Result<PathBuf, String> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let name = dest
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "download.vsix".to_string());
-    let tmp_name = format!(".{name}.{}.{}.part", std::process::id(), n);
-    match dest.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
-        _ => PathBuf::from(tmp_name),
+    let parent = match dest.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    for _ in 0..128 {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = parent.join(format!(
+            ".bucode-download-{}-{}-{}",
+            std::process::id(),
+            n,
+            nanos
+        ));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&tmp) {
+            Ok(()) => return Ok(tmp),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(format!("create {}: {error}", tmp.display()));
+            }
+        }
     }
+    Err(format!(
+        "cannot create a download directory in {}",
+        parent.display()
+    ))
 }
 
 /// Download a VSIX from `url` to `dest`.
@@ -354,9 +382,16 @@ pub fn download_vsix(url: &str, dest: &Path) -> Result<(), String> {
                 .map_err(|e| format!("create {}: {e}", parent.display()))?;
         }
     }
-    // Download to a sibling temporary file and rename on success so a failed
-    // transfer never leaves a partial/empty VSIX at `dest`.
-    let tmp = temp_download_path(dest);
+    // Download into a fresh private directory next to `dest` and rename on
+    // success so a failed transfer never leaves a partial/empty VSIX at `dest`
+    // and another user cannot pre-place a file/symlink at the temp path.
+    let tmp_dir = create_private_download_dir(dest)?;
+    let tmp = tmp_dir.join("download.vsix");
+    let finish = |result: Result<(), String>| {
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_dir(&tmp_dir);
+        result
+    };
     let result = run_curl(
         &[
             "--connect-timeout".to_string(),
@@ -373,31 +408,29 @@ pub fn download_vsix(url: &str, dest: &Path) -> Result<(), String> {
         MAX_CURL_STDOUT_BYTES,
     );
     if let Err(err) = result {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err);
+        return finish(Err(err));
     }
-    let meta = match std::fs::metadata(&tmp) {
-        Ok(meta) => meta,
+    let meta = match std::fs::symlink_metadata(&tmp) {
+        Ok(meta) if meta.file_type().is_file() => meta,
+        Ok(_) => {
+            return finish(Err("download did not produce a regular file".into()));
+        }
         Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(format!("download did not produce a file: {e}"));
+            return finish(Err(format!("download did not produce a file: {e}")));
         }
     };
     if meta.len() == 0 {
-        let _ = std::fs::remove_file(&tmp);
-        return Err("downloaded VSIX is empty".into());
+        return finish(Err("downloaded VSIX is empty".into()));
     }
     if meta.len() > MAX_VSIX_BYTES {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!(
+        return finish(Err(format!(
             "downloaded VSIX exceeds size limit ({MAX_VSIX_BYTES} bytes)"
-        ));
+        )));
     }
     if let Err(e) = std::fs::rename(&tmp, dest) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("finalize {}: {e}", dest.display()));
+        return finish(Err(format!("finalize {}: {e}", dest.display())));
     }
-    Ok(())
+    finish(Ok(()))
 }
 
 #[cfg(test)]
@@ -507,6 +540,33 @@ mod tests {
             items[0].download_url.as_deref(),
             Some("http://example.test/api/acme%20corp/tool%2Bx/1.0%2F2/file/acme%20corp.tool%2Bx-1.0%2F2.vsix")
         );
+    }
+
+    #[test]
+    fn private_download_dir_is_fresh_and_private() {
+        let base = std::env::temp_dir().join(format!(
+            "bucode-marketplace-dir-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let dest = base.join("out.vsix");
+        let first = create_private_download_dir(&dest).unwrap();
+        let second = create_private_download_dir(&dest).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(first.parent().unwrap(), base);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::symlink_metadata(&first)
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        std::fs::remove_dir(&first).unwrap();
+        std::fs::remove_dir(&second).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
