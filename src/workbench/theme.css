@@ -110,6 +110,12 @@ html, body {
   justify-content: center;
 }
 
+.app-logo {
+  width: 16px;
+  height: 19px;
+  object-fit: contain;
+}
+
 .logo {
   width: 20px;
   height: 20px;
@@ -1328,6 +1334,13 @@ html, body {
   gap: 8px;
   color: var(--fg-dim);
   background: var(--bg);
+}
+
+.welcome-logo {
+  width: 64px;
+  height: 75px;
+  object-fit: contain;
+  margin-bottom: 8px;
 }
 
 .welcome-title {

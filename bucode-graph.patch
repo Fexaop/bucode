@@ -1,0 +1,776 @@
+diff --git a/README.md b/README.md
+index 47e2d62..3227999 100644
+--- a/README.md
++++ b/README.md
+@@ -144,10 +144,9 @@ typing and scrolling latency, so do not read those rows as real-display speed.
+ 
+ ### Benchmark graph
+ 
+-![Four-way startup, memory, idle, and quit benchmark graph](bench/results/2026-12-27-4way.svg)
++![Startup, memory, typing, file open and install size benchmarks](bench/results/2026-12-27-4way-readme.svg)
+ 
+-The graph uses the benchmark report's Apple scale (log-ratio bars) so the large
+-memory range does not flatten the startup comparisons. The report also includes
++The graph uses a log-ratio "Apple scale"; lower is better. The report also includes
+ a detailed resource graph, typing and scrolling results, large-file results,
+ and raw data.
+ 
+diff --git a/bench/graph.py b/bench/graph.py
+index ff89ebd..f049870 100644
+--- a/bench/graph.py
++++ b/bench/graph.py
+@@ -27,10 +27,10 @@ MAX_BAR_PX = 600.0
+ 
+ APP_ORDER = ("bucode", "rscode", "vscode", "zed")
+ APP_COLORS = {
+-    "bucode": "#8b7cf6",
+-    "rscode": "#2fb392",
+-    "vscode": "#c9a227",
+-    "zed": "#e06c75",
++    "bucode": "url(#brand)",
++    "rscode": "#8c8c8c",
++    "vscode": "#5c5c5c",
++    "zed": "#3d3d3d",
+ }
+ APP_FALLBACK = {
+     "bucode": "bucode",
+@@ -76,7 +76,7 @@ EXTRA_METRICS = [
+     ("scrolls", "Wheel notches sampled", "int"),
+ ]
+ 
+-FONT = "Inter, 'Segoe UI', system-ui, sans-serif"
++FONT = "'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace"
+ 
+ 
+ def read_tsv(path, scenario=None):
+@@ -228,16 +228,24 @@ def render_svg(medians, labels, metrics, title, subtitle):
+         f'viewBox="0 0 {width} {height}" role="img" aria-label="{html.escape(title)}">'
+     )
+     parts.append(
+-        f'<rect width="{width}" height="{height}" fill="#1d1d2b"/>'
++        '<defs><linearGradient id="brand" x1="0" y1="0" x2="1" y2="1">'
++        '<stop offset="0" stop-color="#E7A8FF"/><stop offset=".5" stop-color="#BC13FE"/>'
++        '<stop offset="1" stop-color="#7409C9"/></linearGradient></defs>'
++    )
++    parts.append(
++        f'<rect width="{width}" height="{height}" fill="#0a0a0a"/>'
+         f'<rect x="0.5" y="0.5" width="{width - 1}" height="{height - 1}" '
+-        f'fill="none" stroke="#303045"/>'
++        f'fill="none" stroke="#262626"/>'
+     )
+     parts.append(
+-        f'<text x="22" y="27" fill="#ececf5" font-family="{FONT}" font-size="15" '
++        f'<g transform="translate(9 -12) scale(.11)"><path d="M392 160C328 160 318 356 214 356C154 356 118 314 118 256'
++        'C118 198 154 156 214 156C318 156 328 352 392 352" fill="none" stroke="url(#brand)" '
++        'stroke-width="48" stroke-linecap="round"/></g>'
++        f'<text x="60" y="27" fill="#F5F5F5" font-family="{FONT}" font-size="15" '
+         f'font-weight="600">{html.escape(title)}</text>'
+     )
+     parts.append(
+-        f'<text x="22" y="46" fill="#9a9ab4" font-family="{FONT}" font-size="10.5">'
++        f'<text x="60" y="46" fill="#A3A3A3" font-family="{FONT}" font-size="10.5">'
+         f'{html.escape(subtitle)}</text>'
+     )
+ 
+@@ -245,16 +253,16 @@ def render_svg(medians, labels, metrics, title, subtitle):
+     lx = width - 26
+     for app in reversed(apps):
+         name = labels.get(app, app)
+-        text_w = max(60, int(len(name) * 6.4))
++        text_w = int(len(name) * 6.9)
+         lx -= text_w
+         parts.append(
+             f'<circle cx="{lx - 12}" cy="65" r="4.2" fill="{APP_COLORS.get(app, "#999999")}"/>'
+         )
+         parts.append(
+-            f'<text x="{lx}" y="69" fill="#d6d6e4" font-family="{FONT}" font-size="11">'
++            f'<text x="{lx}" y="69" fill="#D4D4D4" font-family="{FONT}" font-size="11">'
+             f'{html.escape(name)}</text>'
+         )
+-        lx -= 20
++        lx -= 30
+ 
+     baseline_x = left
+     plot_w = width - left - right_pad
+@@ -268,17 +276,17 @@ def render_svg(medians, labels, metrics, title, subtitle):
+         minimum = min(positive) if positive else 0.0
+         # Row label and faint separator.
+         parts.append(
+-            f'<text x="22" y="{y + 15}" fill="#c9c9da" font-family="{FONT}" font-size="12.5">'
++            f'<text x="22" y="{y + 15}" fill="#E5E5E5" font-family="{FONT}" font-size="12.5">'
+             f'{html.escape(label)}</text>'
+         )
+         if y > header_h:
+             parts.append(
+                 f'<line x1="22" y1="{y - 12}" x2="{width - 22}" y2="{y - 12}" '
+-                f'stroke="#2b2b3d" stroke-width="1"/>'
++                f'stroke="#1c1c1c" stroke-width="1"/>'
+             )
+         parts.append(
+             f'<line x1="{baseline_x}" y1="{y - 2}" x2="{baseline_x}" '
+-            f'y2="{y + len(apps) * (bar_h + bar_gap) + 2}" stroke="#3a3a52" stroke-width="1"/>'
++            f'y2="{y + len(apps) * (bar_h + bar_gap) + 2}" stroke="#2a2a2a" stroke-width="1"/>'
+         )
+         for i, app in enumerate(apps):
+             value = values.get(app)
+@@ -286,7 +294,7 @@ def render_svg(medians, labels, metrics, title, subtitle):
+             color = APP_COLORS.get(app, "#999999")
+             if value is None:
+                 parts.append(
+-                    f'<text x="{left + 6}" y="{by + bar_h - 1}" fill="#6e6e86" '
++                    f'<text x="{left + 6}" y="{by + bar_h - 1}" fill="#737373" '
+                     f'font-family="{FONT}" font-size="10">n/a</text>'
+                 )
+                 continue
+@@ -295,18 +303,18 @@ def render_svg(medians, labels, metrics, title, subtitle):
+             if length > 0:
+                 parts.append(
+                     f'<rect x="{left}" y="{by}" width="{length:.2f}" height="{bar_h}" '
+-                    f'rx="{radius:.2f}" fill="{color}"/>'
++                    f'rx="{bar_h / 2 if length >= bar_h else radius:.2f}" fill="{color}"/>'
+                 )
+             value_text = fmt_value(value, kind)
+             tx = left + length + (6 if length > 0 else 4)
+             parts.append(
+-                f'<text x="{tx:.2f}" y="{by + bar_h - 1}" fill="#bdbdd0" '
++                f'<text x="{tx:.2f}" y="{by + bar_h - 1}" fill="#BDBDBD" '
+                 f'font-family="{FONT}" font-size="10.5">{html.escape(value_text)}</text>'
+             )
+         y += row_h
+ 
+     parts.append(
+-        f'<text x="22" y="{height - 16}" fill="#81819b" font-family="{FONT}" font-size="10">'
++        f'<text x="22" y="{height - 16}" fill="#737373" font-family="{FONT}" font-size="10">'
+         f'Apple scale (log ratio): +10% = 2× bar length; bar = 12px · (1 + ln(v/min) / ln 1.1), '
+         f'same 12px baseline grid for every metric.</text>'
+     )
+diff --git a/bench/readme_graph.py b/bench/readme_graph.py
+new file mode 100644
+index 0000000..40c9001
+--- /dev/null
++++ b/bench/readme_graph.py
+@@ -0,0 +1,110 @@
++#!/usr/bin/env python3
++"""Render the compact README chart from the summary TSV (run summary.py first)."""
++
++import math
++import os
++import sys
++
++# bench/typing.py would shadow the standard library, so search this folder last.
++sys.path.append(sys.path.pop(0))
++import urllib.request
++
++from fontTools.pens.svgPathPen import SVGPathPen
++from fontTools.ttLib import TTFont
++
++from graph import read_tsv
++
++RESULTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "results")
++medians = read_tsv(os.path.join(RESULTS, "2026-12-27-4way-summary.tsv"))
++APPS = (("bucode", "bucode", "url(#brand)"), ("rscode", "rscode", "#8c8c8c"),
++        ("vscode", "VS Code", "#5c5c5c"), ("zed", "Zed", "#424242"))
++PANELS = (
++    ("ready_s", "Time to ready", "s", 2),
++    ("peak_rss_mib", "Peak memory", "MiB", 0),
++    ("pss_mib", "Idle memory", "MiB", 0),
++    ("type_plain_ms", "Typing latency*", "ms", 2),
++    ("open_ready_s", "Open a 5 MiB file", "s", 2),
++    ("install_mib", "Install size", "MiB", 0),
++)
++
++
++def text(x, y, value, size=12, fill="#A3A3A3", weight=400, anchor="start"):
++    return (f'<text x="{x}" y="{y}" fill="{fill}" font-size="{size}" '
++            f'font-weight="{weight}" text-anchor="{anchor}">{value}</text>')
++
++
++BASE = "https://raw.githubusercontent.com/google/fonts/main/ofl/"
++CACHE = "/tmp/f"
++os.makedirs(CACHE, exist_ok=True)
++FONTS, GLYPHS = {}, {}
++for tag, name, url in (("s", "pixel.ttf", "pressstart2p/PressStart2P-Regular.ttf"),
++                       ("m", "plex.ttf", "ibmplexmono/IBMPlexMono-Regular.ttf")):
++    path = os.path.join(CACHE, name)
++    if not os.path.exists(path):
++        urllib.request.urlretrieve(BASE + url, path)
++    FONTS[tag] = TTFont(path)
++
++
++def type_(x, y, value, size, fill, font="m", track=0, anchor="start"):
++    """Text as outlines, so it looks the same on every machine."""
++    face = FONTS[font]
++    cmap, glyphs = face.getBestCmap(), face.getGlyphSet()
++    scale = size / face["head"].unitsPerEm
++    uses, cursor = [], 0.0
++    for char in value:
++        name = cmap.get(ord(char), ".notdef")
++        key = f"{font}{ord(char)}"
++        if key not in GLYPHS:
++            pen = SVGPathPen(glyphs)
++            glyphs[name].draw(pen)
++            GLYPHS[key] = pen.getCommands()
++        uses.append(f'<use href="#{key}" x="{cursor:.0f}"/>')
++        cursor += glyphs[name].width + track / scale
++    if anchor == "end":
++        x -= cursor * scale
++    return (f'<g fill="{fill}" transform="translate({x:.1f} {y}) scale({scale:.5f} {-scale:.5f})">'
++            + "".join(uses) + "</g>")
++
++
++SHADES = {"bucode": "#BC13FE", "rscode": "#8F8A94", "vscode": "#6B6670", "zed": "#55515A"}
++W, X0, K, TOP, GROUP = 900, 372, 0.74, 150, 108
++H = TOP + GROUP * len(PANELS) + 48
++out = [type_(36, 86, "Barely there.", 40, "#F4F0F6", "s"),
++       type_(W - 36, 66, "BUCODE 0.2.0", 11, "#BC13FE", track=2, anchor="end"),
++       type_(W - 36, 86, "LOG SCALE / LOWER IS BETTER", 10, "#8F8A94", track=1.5, anchor="end")]
++for index, (key, title, unit, places) in enumerate(PANELS):
++    y = TOP + index * GROUP
++    values = {app: medians[(app, key)] for app, _n, _c in APPS}
++    low = values["bucode"]
++    lead = min(v for a, v in values.items() if a != "bucode") / low
++    ratio = f"{lead:.0f}" if lead >= 10 else f"{lead:.1f}"
++    out.append(f'<path d="M36 {y - 8}H{W - 36}" stroke="#242126"/>')
++    out.append(type_(36, y + 52, f"{ratio}\u00d7", 32, "#F4F0F6", "s"))
++    out.append(type_(38, y + 78, title.upper(), 10, "#8F8A94", track=1.5))
++    for row, (app, name, _c) in enumerate(APPS):
++        cy = y + 10 + row * 22
++        length = max(16, K * 12 * (1 + math.log(values[app] / low) / math.log(1.1)))
++        end, color = X0 + length, SHADES[app]
++        ink = "#F4F0F6" if app == "bucode" else "#8F8A94"
++        delay = f"style=\"animation-delay:{index * .09 + row * .05:.2f}s\""
++        out.append(type_(X0 - 14, cy + 4, name, 11, ink, anchor="end"))
++        out.append(f'<path class="t" {delay} d="M{X0} {cy}L{end - 5:.1f} {cy - 4.5}V{cy + 4.5}Z" fill="url(#{app})"/>')
++        out.append(f'<g class="h" {delay.replace(chr(34) + "animation", chr(34) + f"--d:{-length:.0f}px;animation")}>'
++                   f'<circle cx="{end - 5:.1f}" cy="{cy}" r="5" fill="{color}"/>'
++                   f'<circle cx="{end - 5:.1f}" cy="{cy}" r="1.8" fill="#fff"/></g>')
++        out.append(type_(end + 10, cy + 4, f"{values[app]:,.{places}f} {unit}", 11, ink))
++out.append(type_(36, H - 18, "Big figures: lead over next best. Medians, Linux/X11, Ryzen 7 5800HS. *Typing: software rendering.",
++                 10, "#6B6670"))
++
++defs = "".join(f'<linearGradient id="{a}"><stop stop-color="{c}" stop-opacity="0"/>'
++               f'<stop offset="1" stop-color="{c}"/></linearGradient>' for a, c in SHADES.items())
++defs += "".join(f'<path id="{k}" d="{d}"/>' for k, d in GLYPHS.items())
++style = ("<style>.t{transform-box:fill-box;transform-origin:left;animation:t 1s cubic-bezier(.16,1,.3,1) backwards}"
++         ".h{animation:h 1s cubic-bezier(.16,1,.3,1) backwards}"
++         "@keyframes t{from{transform:scaleX(0)}}@keyframes h{from{transform:translateX(var(--d))}}"
++         "@media (prefers-reduced-motion:reduce){.t,.h{animation:none}}</style>")
++svg = (f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" role="img" '
++       'aria-label="bucode benchmarks against rscode, VS Code and Zed, log scale">'
++       f'{style}<defs>{defs}</defs><rect width="{W}" height="{H}" rx="18" fill="#0A090B"/>' + "".join(out) + "</svg>")
++with open(os.path.join(RESULTS, "2026-12-27-4way-readme.svg"), "w", encoding="utf-8") as handle:
++    handle.write(svg + "\n")
+diff --git a/bench/results/2026-12-27-4way-readme.svg b/bench/results/2026-12-27-4way-readme.svg
+new file mode 100644
+index 0000000..553bc7c
+--- /dev/null
++++ b/bench/results/2026-12-27-4way-readme.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" width="900" height="846" viewBox="0 0 900 846" role="img" aria-label="bucode benchmarks against rscode, VS Code and Zed, log scale"><style>.t{transform-box:fill-box;transform-origin:left;animation:t 1s cubic-bezier(.16,1,.3,1) backwards}.h{animation:h 1s cubic-bezier(.16,1,.3,1) backwards}@keyframes t{from{transform:scaleX(0)}}@keyframes h{from{transform:translateX(var(--d))}}@media (prefers-reduced-motion:reduce){.t,.h{animation:none}}</style><defs><linearGradient id="bucode"><stop stop-color="#BC13FE" stop-opacity="0"/><stop offset="1" stop-color="#BC13FE"/></linearGradient><linearGradient id="rscode"><stop stop-color="#8F8A94" stop-opacity="0"/><stop offset="1" stop-color="#8F8A94"/></linearGradient><linearGradient id="vscode"><stop stop-color="#6B6670" stop-opacity="0"/><stop offset="1" stop-color="#6B6670"/></linearGradient><linearGradient id="zed"><stop stop-color="#55515A" stop-opacity="0"/><stop offset="1" stop-color="#55515A"/></linearGradient><path id="s66" d="M0 125V1000H750V875H875V625H750V500H875V250H750V125ZM250 625H625V875H250ZM250 250H625V500H250Z"/><path id="s97" d="M125 125V250H0V375H125V500H625V625H125V750H750V625H875V125ZM250 250H625V375H250Z"/><path id="s114" d="M375 625H500V500H375V125H125V750H375ZM875 750V625H500V750Z"/><path id="s101" d="M125 125V250H0V625H125V750H750V625H875V375H250V250H750V125ZM250 500H625V625H250Z"/><path id="s108" d="M125 125V250H375V875H250V1000H625V250H875V125Z"/><path id="s121" d="M125 0V125H625V250H125V375H0V750H250V375H625V750H875V125H750V0Z"/><path id="s32" d=""/><path id="s116" d="M375 125V625H125V750H375V1000H625V750H875V625H625V125Z"/><path id="s104" d="M0 125V1000H250V750H750V625H875V125H625V625H250V125Z"/><path id="s46" d="M250 125V375H500V125Z"/><path id="m66" d="M88 698H325Q415 698 466.0 649.0Q517 600 517 518Q517 455 486.5 419.0Q456 383 408 368V365Q467 351 505.0 312.5Q543 274 543 201Q543 159 529.0 122.0Q515 85 489.5 58.0Q464 31 429.5 15.5Q395 0 355 0H88ZM330 73Q388 73 421.0 99.0Q454 125 454 179V220Q454 273 421.0 299.5Q388 326 330 326H172V73ZM316 395Q369 395 399.0 418.5Q429 442 429 490V529Q429 577 399.0 601.0Q369 625 316 625H172V395Z"/><path id="m85" d="M164 698V279Q164 228 167.0 188.0Q170 148 183.0 119.5Q196 91 223.5 76.0Q251 61 300 61Q349 61 376.5 76.0Q404 91 417.0 119.5Q430 148 433.0 188.0Q436 228 436 279V698H520V299Q520 221 512.5 163.0Q505 105 481.5 66.0Q458 27 414.5 7.5Q371 -12 300 -12Q229 -12 185.5 7.5Q142 27 118.5 66.0Q95 105 87.5 163.0Q80 221 80 299V698Z"/><path id="m67" d="M323 -12Q195 -12 132.5 81.0Q70 174 70 349Q70 524 132.5 617.0Q195 710 323 710Q371 710 406.0 697.0Q441 684 466.0 662.0Q491 640 508.0 612.5Q525 585 538 557L466 524Q457 547 445.0 567.5Q433 588 416.5 603.5Q400 619 377.5 628.0Q355 637 323 637Q240 637 199.5 574.0Q159 511 159 406V292Q159 187 199.5 124.0Q240 61 323 61Q355 61 377.5 70.0Q400 79 416.5 94.5Q433 110 445.0 130.5Q457 151 466 174L538 141Q525 112 508.0 85.0Q491 58 466.0 36.0Q441 14 406.0 1.0Q371 -12 323 -12Z"/><path id="m79" d="M300 -12Q236 -12 190.0 12.5Q144 37 114.0 83.0Q84 129 70.0 196.0Q56 263 56 349Q56 434 70.0 501.5Q84 569 114.0 615.0Q144 661 190.0 685.5Q236 710 300 710Q364 710 410.0 685.5Q456 661 486.0 615.0Q516 569 530.0 501.5Q544 434 544 349Q544 263 530.0 196.0Q516 129 486.0 83.0Q456 37 410.0 12.5Q364 -12 300 -12ZM300 61Q342 61 371.0 77.5Q400 94 419.0 124.0Q438 154 446.5 196.5Q455 239 455 292V406Q455 458 446.5 501.0Q438 544 419.0 574.0Q400 604 371.0 620.5Q342 637 300 637Q258 637 229.0 620.5Q200 604 181.0 574.0Q162 544 153.5 501.0Q145 458 145 406V292Q145 239 153.5 196.5Q162 154 181.0 124.0Q200 94 229.0 77.5Q258 61 300 61Z"/><path id="m68" d="M95 698H290Q418 698 481.0 610.0Q544 522 544 349Q544 176 481.0 88.0Q418 0 290 0H95ZM286 73Q370 73 412.5 131.0Q455 189 455 295V403Q455 509 412.5 567.0Q370 625 286 625H179V73Z"/><path id="m69" d="M90 0V698H520V625H174V390H508V317H174V73H520V0Z"/><path id="m32" d=""/><path id="m48" d="M300 -12Q236 -12 190.0 12.5Q144 37 114.0 83.0Q84 129 70.0 196.0Q56 263 56 349Q56 434 70.0 501.5Q84 569 114.0 615.0Q144 661 190.0 685.5Q236 710 300 710Q364 710 410.0 685.5Q456 661 486.0 615.0Q516 569 530.0 501.5Q544 434 544 349Q544 263 530.0 196.0Q516 129 486.0 83.0Q456 37 410.0 12.5Q364 -12 300 -12ZM300 61Q342 61 372.0 77.5Q402 94 420.5 124.0Q439 154 448.0 196.5Q457 239 457 292V406Q457 458 448.0 501.0Q439 544 420.5 574.0Q402 604 372.0 620.5Q342 637 300 637Q258 637 228.0 620.5Q198 604 179.5 574.0Q161 544 152.0 501.0Q143 458 143 406V292Q143 239 152.0 196.5Q161 154 179.5 124.0Q198 94 228.0 77.5Q258 61 300 61ZM300 290Q265 290 251.5 304.0Q238 318 238 338V360Q238 380 251.5 394.0Q265 408 300 408Q335 408 348.5 394.0Q362 380 362 360V338Q362 318 348.5 304.0Q335 290 300 290Z"/><path id="m46" d="M300 -9Q259 -9 242.5 8.0Q226 25 226 51V69Q226 95 242.5 112.0Q259 129 300 129Q341 129 357.5 112.0Q374 95 374 69V51Q374 25 357.5 8.0Q341 -9 300 -9Z"/><path id="m50" d="M537 0H71V86L304 296Q355 342 388.0 390.5Q421 439 421 493V505Q421 568 388.0 602.5Q355 637 290 637Q226 637 191.5 604.5Q157 572 140 518L65 546Q75 577 92.5 606.5Q110 636 137.0 659.0Q164 682 202.5 696.0Q241 710 292 710Q344 710 384.5 695.0Q425 680 452.5 653.0Q480 626 494.5 589.0Q509 552 509 508Q509 468 497.5 433.0Q486 398 465.5 366.0Q445 334 416.5 303.5Q388 273 353 243L158 73H537Z"/><path id="m76" d="M120 0V698H204V73H535V0Z"/><path id="m71" d="M444 93H439Q430 73 418.0 54.0Q406 35 387.5 20.5Q369 6 343.0 -3.0Q317 -12 281 -12Q167 -12 111.5 80.0Q56 172 56 344Q56 524 117.0 617.0Q178 710 305 710Q354 710 390.0 697.0Q426 684 451.5 662.0Q477 640 494.0 612.5Q511 585 522 557L450 524Q441 547 429.5 567.5Q418 588 401.5 603.5Q385 619 362.0 628.0Q339 637 308 637Q224 637 184.5 574.0Q145 511 145 406V298Q145 245 153.0 201.5Q161 158 179.5 126.0Q198 94 227.5 76.5Q257 59 300 59Q368 59 406.0 100.0Q444 141 444 206V278H297V345H522V0H444Z"/><path id="m83" d="M298 -12Q204 -12 144.0 22.5Q84 57 45 111L106 161Q147 110 192.5 85.0Q238 60 301 60Q377 60 417.0 95.0Q457 130 457 193Q457 244 428.0 272.5Q399 301 327 313L249 326Q198 335 163.5 353.0Q129 371 108.0 396.5Q87 422 78.0 452.5Q69 483 69 516Q69 612 132.0 661.0Q195 710 302 710Q386 710 443.5 682.0Q501 654 536 603L477 552Q448 590 407.0 614.0Q366 638 301 638Q230 638 192.0 608.0Q154 578 154 518Q154 471 182.5 441.5Q211 412 285 399L360 386Q411 377 446.0 359.0Q481 341 502.5 316.0Q524 291 533.0 260.0Q542 229 542 195Q542 98 478.5 43.0Q415 -12 298 -12Z"/><path id="m65" d="M481 0 422 199H177L118 0H31L245 698H356L570 0ZM304 609H295L197 272H402Z"/><path id="m47" d="M90 -138 438 760H510L162 -138Z"/><path id="m87" d="M90 0 35 698H110L139 298L154 87H162L254 516H348L440 87H448L463 298L492 698H565L510 0H389L304 417H296L211 0Z"/><path id="m82" d="M174 0H90V698H344Q441 698 492.0 645.0Q543 592 543 497Q543 412 499.0 361.0Q455 310 371 302L549 0H455L285 298H174ZM342 369Q395 369 424.5 395.5Q454 422 454 471V523Q454 572 424.5 598.5Q395 625 342 625H174V369Z"/><path id="m73" d="M84 0V67H258V631H84V698H516V631H342V67H516V0Z"/><path id="m84" d="M342 625V0H258V625H25V698H575V625Z"/><path id="s52" d="M500 125V375H0V625H125V750H250V875H375V1000H750V500H875V375H750V125ZM250 500H500V750H375V625H250Z"/><path id="s215" d="M250 875V750H125V875ZM750 875V750H625V875ZM375 750V625H250V750ZM500 750H625V625H500ZM375 625H500V500H375ZM250 500H375V375H250ZM500 375V500H625V375ZM125 375H250V250H125ZM625 250V375H750V250Z"/><path id="m77" d="M455 350V571H447L300 212L153 571H145V350V0H68V698H176L299 390H305L428 698H532V0H455Z"/><path id="m89" d="M258 0V274L17 698H113L213 516L298 357H302L389 516L489 698H583L342 274V0Z"/><path id="m98" d="M95 740H175V432H179Q229 528 338 528Q433 528 486.5 457.0Q540 386 540 258Q540 130 486.5 59.0Q433 -12 338 -12Q229 -12 179 84H175V0H95ZM307 59Q377 59 415.5 101.5Q454 144 454 214V302Q454 372 415.5 414.5Q377 457 307 457Q280 457 256.0 450.0Q232 443 214.0 429.5Q196 416 185.5 396.5Q175 377 175 351V165Q175 139 185.5 119.5Q196 100 214.0 86.5Q232 73 256.0 66.0Q280 59 307 59Z"/><path id="m117" d="M422 84H418Q410 65 398.0 47.5Q386 30 368.5 17.0Q351 4 327.0 -4.0Q303 -12 271 -12Q190 -12 141.0 39.5Q92 91 92 185V516H172V199Q172 128 203.0 93.5Q234 59 294 59Q318 59 341.0 65.0Q364 71 382.0 83.0Q400 95 411.0 113.5Q422 132 422 158V516H502V0H422Z"/><path id="m99" d="M318 -12Q262 -12 218.5 7.5Q175 27 145.0 62.0Q115 97 99.5 147.0Q84 197 84 258Q84 319 100.0 369.0Q116 419 146.0 454.5Q176 490 219.0 509.0Q262 528 317 528Q392 528 439.0 495.0Q486 462 508 409L444 375Q430 415 397.5 437.0Q365 459 317 459Q282 459 254.5 447.5Q227 436 208.0 415.0Q189 394 179.5 365.0Q170 336 170 302V214Q170 180 179.5 151.0Q189 122 208.0 101.0Q227 80 255.0 68.5Q283 57 319 57Q371 57 405.0 81.0Q439 105 459 147L516 108Q493 56 444.5 22.0Q396 -12 318 -12Z"/><path id="m111" d="M300 -12Q246 -12 202.5 7.0Q159 26 128.5 61.5Q98 97 82.0 146.5Q66 196 66 258Q66 319 82.0 369.0Q98 419 128.5 454.5Q159 490 202.5 509.0Q246 528 300 528Q354 528 397.5 509.0Q441 490 471.5 454.5Q502 419 518.0 369.0Q534 319 534 258Q534 196 518.0 146.5Q502 97 471.5 61.5Q441 26 397.5 7.0Q354 -12 300 -12ZM300 57Q367 57 408.0 97.0Q449 137 449 221V295Q449 379 408.0 419.0Q367 459 300 459Q233 459 192.0 419.0Q151 379 151 295V221Q151 137 192.0 97.0Q233 57 300 57Z"/><path id="m100" d="M425 84H421Q371 -12 262 -12Q167 -12 113.5 59.0Q60 130 60 258Q60 386 113.5 457.0Q167 528 262 528Q371 528 421 432H425V740H505V0H425ZM293 59Q320 59 344.0 66.0Q368 73 386.0 86.5Q404 100 414.5 119.5Q425 139 425 165V351Q425 377 414.5 396.5Q404 416 386.0 429.5Q368 443 344.0 450.0Q320 457 293 457Q223 457 184.5 414.5Q146 372 146 302V214Q146 144 184.5 101.5Q223 59 293 59Z"/><path id="m101" d="M309 -12Q253 -12 208.5 7.0Q164 26 132.5 61.5Q101 97 84.0 146.5Q67 196 67 257Q67 319 84.5 369.0Q102 419 133.0 454.5Q164 490 207.5 509.0Q251 528 304 528Q356 528 398.5 509.0Q441 490 471.0 456.5Q501 423 517.0 377.0Q533 331 533 276V238H151V214Q151 180 162.0 151.0Q173 122 193.5 101.0Q214 80 243.5 68.5Q273 57 309 57Q361 57 399.0 81.0Q437 105 457 147L516 107Q493 55 439.5 21.5Q386 -12 309 -12ZM304 462Q271 462 243.0 450.0Q215 438 194.5 417.0Q174 396 162.5 367.5Q151 339 151 305V298H447V309Q447 343 436.5 371.0Q426 399 407.5 419.5Q389 440 362.5 451.0Q336 462 304 462Z"/><path id="m54" d="M301 -12Q246 -12 202.0 6.5Q158 25 127.5 59.5Q97 94 80.5 144.0Q64 194 64 256Q64 334 87.5 402.5Q111 471 147.5 527.5Q184 584 229.0 627.5Q274 671 317 698H425Q368 657 323.5 618.0Q279 579 245.0 536.5Q211 494 188.0 445.5Q165 397 150 336L155 334Q180 377 221.0 405.5Q262 434 327 434Q373 434 411.0 419.0Q449 404 477.0 376.0Q505 348 520.5 308.0Q536 268 536 219Q536 168 519.0 125.5Q502 83 471.5 52.5Q441 22 397.5 5.0Q354 -12 301 -12ZM300 59Q372 59 411.5 98.0Q451 137 451 208V216Q451 287 411.5 326.0Q372 365 300 365Q228 365 188.5 326.0Q149 287 149 216V208Q149 137 188.5 98.0Q228 59 300 59Z"/><path id="m115" d="M306 -12Q225 -12 166.5 15.5Q108 43 67 89L121 136Q158 97 202.0 76.0Q246 55 308 55Q368 55 406.5 76.5Q445 98 445 144Q445 164 437.5 177.5Q430 191 417.0 199.0Q404 207 388.0 211.5Q372 216 354 219L273 231Q246 235 214.5 242.0Q183 249 157.0 264.5Q131 280 113.5 306.0Q96 332 96 374Q96 413 111.5 441.5Q127 470 155.0 489.5Q183 509 221.0 518.5Q259 528 304 528Q374 528 425.5 506.0Q477 484 514 445L462 396Q453 407 439.5 418.5Q426 430 406.5 439.5Q387 449 361.0 455.0Q335 461 301 461Q240 461 207.5 440.0Q175 419 175 379Q175 359 182.5 345.5Q190 332 203.0 324.0Q216 316 232.5 311.5Q249 307 266 304L347 292Q375 288 406.0 281.0Q437 274 463.0 258.5Q489 243 506.5 217.0Q524 191 524 149Q524 72 464.5 30.0Q405 -12 306 -12Z"/><path id="m114" d="M77 68H228V448H77V516H308V386H313Q329 447 373.5 481.5Q418 516 487 516H559V436H462Q393 436 350.5 396.0Q308 356 308 291V68H508V0H77Z"/><path id="m49" d="M85 0V73H285V636H278L102 472L53 525L238 698H369V73H553V0Z"/><path id="m52" d="M378 0V137H34V211L336 698H458V206H562V137H458V0ZM109 206H378V633H374Z"/><path id="m86" d="M243 0 36 698H125L224 349L299 85H304L379 349L478 698H564L357 0Z"/><path id="m53" d="M501 625H189L169 358H176Q202 393 234.0 413.5Q266 434 322 434Q368 434 406.5 419.5Q445 405 473.0 377.0Q501 349 517.0 309.5Q533 270 533 219Q533 168 517.0 125.5Q501 83 470.0 52.5Q439 22 395.0 5.0Q351 -12 295 -12Q251 -12 216.5 -2.0Q182 8 155.5 25.0Q129 42 109.0 63.0Q89 84 73 107L136 155Q150 134 164.5 117.0Q179 100 198.0 87.5Q217 75 241.0 68.0Q265 61 297 61Q369 61 407.5 100.0Q446 139 446 208V216Q446 285 407.0 324.0Q368 363 295 363Q245 363 217.5 346.0Q190 329 167 304L96 314L121 698H501Z"/><path id="m57" d="M536 442Q536 364 512.5 295.5Q489 227 452.0 170.5Q415 114 370.5 70.5Q326 27 283 0H175Q232 41 276.5 80.0Q321 119 355.0 161.5Q389 204 412.0 252.5Q435 301 450 362L445 364Q419 321 378.5 292.5Q338 264 273 264Q227 264 188.5 279.0Q150 294 122.5 322.0Q95 350 79.5 389.5Q64 429 64 479Q64 530 80.5 572.5Q97 615 128.0 645.5Q159 676 202.5 693.0Q246 710 299 710Q354 710 398.0 691.5Q442 673 472.5 638.5Q503 604 519.5 554.0Q536 504 536 442ZM300 333Q372 333 411.5 372.0Q451 411 451 482V490Q451 561 411.5 600.0Q372 639 300 639Q228 639 188.5 600.0Q149 561 149 490V482Q149 411 188.5 372.0Q228 333 300 333Z"/><path id="m90" d="M552 0H48V75L443 625H65V698H535V623L139 73H552Z"/><path id="s51" d="M125 125V250H0V375H250V250H625V500H250V625H375V750H500V875H125V1000H875V875H750V750H625V625H750V500H875V250H750V125Z"/><path id="m80" d="M90 0V698H344Q441 698 492.0 645.0Q543 592 543 497Q543 402 492.0 349.0Q441 296 344 296H174V0ZM174 369H342Q395 369 424.5 395.5Q454 422 454 471V523Q454 572 424.5 598.5Q395 625 342 625H174Z"/><path id="m75" d="M269 342 169 224V0H85V698H169V334H172L264 450L470 698H571L326 404L578 0H480Z"/><path id="m56" d="M300 -12Q239 -12 193.0 3.5Q147 19 116.5 46.0Q86 73 70.5 110.0Q55 147 55 190Q55 262 94.0 304.0Q133 346 197 363V371Q141 390 108.5 432.5Q76 475 76 535Q76 615 135.0 662.5Q194 710 300 710Q406 710 465.0 662.5Q524 615 524 535Q524 475 491.5 432.5Q459 390 403 371V363Q467 346 506.0 304.0Q545 262 545 190Q545 147 529.5 110.0Q514 73 483.0 46.0Q452 19 406.5 3.5Q361 -12 300 -12ZM300 59Q374 59 416.0 92.0Q458 125 458 185V207Q458 267 416.5 300.0Q375 333 300 333Q225 333 183.5 300.0Q142 267 142 207V185Q142 125 184.0 92.0Q226 59 300 59ZM300 401Q368 401 403.5 430.0Q439 459 439 513V527Q439 581 402.5 610.0Q366 639 300 639Q234 639 197.5 610.0Q161 581 161 527V513Q161 459 196.5 430.0Q232 401 300 401Z"/><path id="m105" d="M332 630Q297 630 283.0 644.5Q269 659 269 681V697Q269 719 283.0 733.5Q297 748 332 748Q367 748 381.0 733.5Q395 719 395 697V681Q395 659 381.0 644.5Q367 630 332 630ZM106 68H292V448H106V516H372V68H546V0H106Z"/><path id="m44" d="M257 136H386L271 -141H204Z"/><path id="m55" d="M173 0 446 626H140V496H65V698H531V624L263 0Z"/><path id="m51" d="M270 402Q343 402 379.5 434.5Q416 467 416 518V525Q416 581 380.5 609.0Q345 637 288 637Q232 637 197.5 612.5Q163 588 141 548L78 596Q91 617 110.0 637.5Q129 658 154.5 674.0Q180 690 213.5 700.0Q247 710 290 710Q335 710 374.0 698.5Q413 687 442.0 664.5Q471 642 487.5 609.0Q504 576 504 534Q504 500 493.5 473.0Q483 446 464.5 426.0Q446 406 421.0 392.0Q396 378 368 371V367Q397 361 424.0 347.5Q451 334 472.0 312.5Q493 291 505.5 260.5Q518 230 518 191Q518 146 500.5 108.5Q483 71 451.5 44.5Q420 18 375.5 3.0Q331 -12 277 -12Q231 -12 195.5 -2.0Q160 8 132.5 25.0Q105 42 84.5 63.0Q64 84 48 107L111 155Q125 134 140.0 117.0Q155 100 174.5 87.5Q194 75 219.0 68.0Q244 61 277 61Q351 61 390.5 95.0Q430 129 430 192V200Q430 262 391.5 296.0Q353 330 276 330H193V402Z"/><path id="s55" d="M250 125V500H375V625H500V750H625V875H250V750H0V1000H875V750H750V625H625V500H500V125Z"/><path id="s54" d="M125 125V250H0V750H125V875H250V1000H750V875H375V750H250V625H750V500H875V250H750V125ZM250 250H625V500H250Z"/><path id="m78" d="M163 588H156V0H80V698H199L437 110H444V698H520V0H401Z"/><path id="m42" d="M175 72 118 114 242 284 43 350 64 416 263 352V568H337V352L536 416L557 350L358 284L482 114L425 72L300 244Z"/><path id="m109" d="M54 0V516H128V456H132Q144 486 166.0 507.0Q188 528 231 528Q276 528 298.0 505.5Q320 483 325 447H328Q342 482 368.0 505.0Q394 528 440 528Q503 528 524.5 484.0Q546 440 546 358V0H472V345Q472 411 458.5 436.5Q445 462 409 462Q377 462 357.0 441.5Q337 421 337 379V0H263V345Q263 411 249.5 436.5Q236 462 201 462Q169 462 148.5 441.5Q128 421 128 379V0Z"/><path id="m70" d="M90 0V698H530V625H174V390H500V317H174V0Z"/><path id="s50" d="M0 125V375H125V500H250V625H500V750H625V875H250V750H0V875H125V1000H750V875H875V625H750V500H625V375H375V250H875V125Z"/><path id="s48" d="M250 125V250H125V375H0V750H125V875H250V1000H625V875H750V750H875V375H750V250H625V125ZM375 250H625V750H500V875H250V375H375Z"/><path id="m103" d="M561 -59Q561 -137 496.0 -174.5Q431 -212 301 -212Q176 -212 121.5 -179.0Q67 -146 67 -84Q67 -42 89.0 -19.0Q111 4 151 15V27Q129 38 117.0 55.0Q105 72 105 98Q105 138 131.5 158.0Q158 178 198 188V192Q150 213 123.5 254.0Q97 295 97 350Q97 389 111.0 422.0Q125 455 151.5 478.5Q178 502 215.0 515.0Q252 528 297 528Q355 528 399 507V516Q399 546 413.0 566.0Q427 586 461 586H556V516H440V481Q468 457 483.0 424.0Q498 391 498 350Q498 311 483.5 278.0Q469 245 443.0 221.5Q417 198 379.5 185.0Q342 172 297 172Q284 172 272.0 173.0Q260 174 248 176Q236 174 223.0 169.5Q210 165 199.0 157.5Q188 150 181.0 140.0Q174 130 174 117Q174 94 197.0 86.5Q220 79 257 79H371Q471 79 516.0 41.5Q561 4 561 -59ZM486 -63Q486 -32 461.0 -13.5Q436 5 374 5H195Q143 -16 143 -65Q143 -99 170.0 -123.5Q197 -148 260 -148H338Q408 -148 447.0 -126.5Q486 -105 486 -63ZM297 234Q357 234 385.5 262.0Q414 290 414 336V365Q414 411 385.5 438.5Q357 466 297 466Q237 466 209.0 438.5Q181 411 181 365V336Q181 290 209.0 262.0Q237 234 297 234Z"/><path id="m102" d="M83 68H257V448H73V516H257V622Q257 674 284.5 707.0Q312 740 371 740H544V672H337V516H544V448H337V68H521V0H83Z"/><path id="m58" d="M300 -9Q259 -9 242.5 8.0Q226 25 226 51V69Q226 95 242.5 112.0Q259 129 300 129Q341 129 357.5 112.0Q374 95 374 69V51Q374 25 357.5 8.0Q341 -9 300 -9ZM300 387Q259 387 242.5 404.0Q226 421 226 447V465Q226 491 242.5 508.0Q259 525 300 525Q341 525 357.5 508.0Q374 491 374 465V447Q374 421 357.5 404.0Q341 387 300 387Z"/><path id="m108" d="M80 68H260V672H80V740H340V68H520V0H80Z"/><path id="m97" d="M495 0Q448 0 428.0 24.0Q408 48 403 84H398Q381 39 343.5 13.5Q306 -12 243 -12Q162 -12 114.0 30.0Q66 72 66 145Q66 217 118.5 256.0Q171 295 288 295H398V346Q398 403 366.0 431.5Q334 460 275 460Q223 460 190.0 439.5Q157 419 137 384L83 424Q93 444 110.0 463.0Q127 482 152.0 496.5Q177 511 209.0 519.5Q241 528 280 528Q371 528 424.5 482.0Q478 436 478 354V70H550V0ZM257 55Q288 55 313.5 62.5Q339 70 358.0 82.5Q377 95 387.5 112.5Q398 130 398 150V235H288Q216 235 183.0 215.0Q150 195 150 157V136Q150 96 178.5 75.5Q207 55 257 55Z"/><path id="m118" d="M249 0 64 516H145L219 300L299 67H303L383 300L457 516H536L351 0Z"/><path id="m110" d="M98 0V516H178V432H182Q190 451 202.0 468.5Q214 486 231.5 499.0Q249 512 273.0 520.0Q297 528 329 528Q410 528 459.0 476.5Q508 425 508 331V0H428V317Q428 388 397.0 422.5Q366 457 306 457Q282 457 259.0 451.0Q236 445 218.0 433.0Q200 421 189.0 402.0Q178 383 178 358V0Z"/><path id="m120" d="M61 0 253 262 66 516H162L240 407L302 321H306L366 407L443 516H535L346 263L540 0H444L357 121L298 203H294L237 121L153 0Z"/><path id="m116" d="M325 0Q266 0 238.5 33.0Q211 66 211 118V448H39V516H167Q193 516 203.5 526.5Q214 537 214 563V698H291V516H526V448H291V68H526V0Z"/><path id="m88" d="M575 0H480L397 139L305 291H301L206 139L118 0H26L254 356L39 698H134L215 563L302 422H306L392 563L476 698H568L352 357Z"/><path id="m121" d="M467 516H547L291 -113Q282 -135 271.0 -151.5Q260 -168 245.0 -178.5Q230 -189 209.0 -194.5Q188 -200 159 -200H83V-132H203L261 10L53 516H135L222 300L299 104H303L380 300Z"/><path id="m122" d="M85 0V77L418 448H96V516H505V439L172 68H515V0Z"/><path id="m72" d="M436 317H164V0H80V698H164V390H436V698H520V0H436Z"/><path id="m112" d="M95 516H175V432H179Q229 528 338 528Q433 528 486.5 457.0Q540 386 540 258Q540 130 486.5 59.0Q433 -12 338 -12Q229 -12 179 84H175V-200H95ZM307 59Q377 59 415.5 101.5Q454 144 454 214V302Q454 372 415.5 414.5Q377 457 307 457Q280 457 256.0 450.0Q232 443 214.0 429.5Q196 416 185.5 396.5Q175 377 175 351V165Q175 139 185.5 119.5Q196 100 214.0 86.5Q232 73 256.0 66.0Q280 59 307 59Z"/><path id="m119" d="M30 516H101L160 70H169L257 516H345L433 70H442L501 516H570L491 0H387L305 432H297L213 0H109Z"/></defs><rect width="900" height="846" rx="18" fill="#0A090B"/><g fill="#F4F0F6" transform="translate(36.0 86) scale(0.04000 -0.04000)"><use href="#s66" x="0"/><use href="#s97" x="1000"/><use href="#s114" x="2000"/><use href="#s101" x="3000"/><use href="#s108" x="4000"/><use href="#s121" x="5000"/><use href="#s32" x="6000"/><use href="#s116" x="7000"/><use href="#s104" x="8000"/><use href="#s101" x="9000"/><use href="#s114" x="10000"/><use href="#s101" x="11000"/><use href="#s46" x="12000"/></g><g fill="#BC13FE" transform="translate(760.8 66) scale(0.01100 -0.01100)"><use href="#m66" x="0"/><use href="#m85" x="782"/><use href="#m67" x="1564"/><use href="#m79" x="2345"/><use href="#m68" x="3127"/><use href="#m69" x="3909"/><use href="#m32" x="4691"/><use href="#m48" x="5473"/><use href="#m46" x="6255"/><use href="#m50" x="7036"/><use href="#m46" x="7818"/><use href="#m48" x="8600"/></g><g fill="#8F8A94" transform="translate(661.5 86) scale(0.01000 -0.01000)"><use href="#m76" x="0"/><use href="#m79" x="750"/><use href="#m71" x="1500"/><use href="#m32" x="2250"/><use href="#m83" x="3000"/><use href="#m67" x="3750"/><use href="#m65" x="4500"/><use href="#m76" x="5250"/><use href="#m69" x="6000"/><use href="#m32" x="6750"/><use href="#m47" x="7500"/><use href="#m32" x="8250"/><use href="#m76" x="9000"/><use href="#m79" x="9750"/><use href="#m87" x="10500"/><use href="#m69" x="11250"/><use href="#m82" x="12000"/><use href="#m32" x="12750"/><use href="#m73" x="13500"/><use href="#m83" x="14250"/><use href="#m32" x="15000"/><use href="#m66" x="15750"/><use href="#m69" x="16500"/><use href="#m84" x="17250"/><use href="#m84" x="18000"/><use href="#m69" x="18750"/><use href="#m82" x="19500"/></g><path d="M36 142H864" stroke="#242126"/><g fill="#F4F0F6" transform="translate(36.0 202) scale(0.03200 -0.03200)"><use href="#s52" x="0"/><use href="#s46" x="1000"/><use href="#s52" x="2000"/><use href="#s215" x="3000"/></g><g fill="#8F8A94" transform="translate(38.0 228) scale(0.01000 -0.01000)"><use href="#m84" x="0"/><use href="#m73" x="750"/><use href="#m77" x="1500"/><use href="#m69" x="2250"/><use href="#m32" x="3000"/><use href="#m84" x="3750"/><use href="#m79" x="4500"/><use href="#m32" x="5250"/><use href="#m82" x="6000"/><use href="#m69" x="6750"/><use href="#m65" x="7500"/><use href="#m68" x="8250"/><use href="#m89" x="9000"/></g><g fill="#F4F0F6" transform="translate(318.4 164) scale(0.01100 -0.01100)"><use href="#m98" x="0"/><use href="#m117" x="600"/><use href="#m99" x="1200"/><use href="#m111" x="1800"/><use href="#m100" x="2400"/><use href="#m101" x="3000"/></g><path class="t" style="animation-delay:0.00s" d="M372 160L383.0 155.5V164.5Z" fill="url(#bucode)"/><g class="h" style="--d:-16px;animation-delay:0.00s"><circle cx="383.0" cy="160" r="5" fill="#BC13FE"/><circle cx="383.0" cy="160" r="1.8" fill="#fff"/></g><g fill="#F4F0F6" transform="translate(398.0 164) scale(0.01100 -0.01100)"><use href="#m48" x="0"/><use href="#m46" x="600"/><use href="#m50" x="1200"/><use href="#m54" x="1800"/><use href="#m32" x="2400"/><use href="#m115" x="3000"/></g><g fill="#8F8A94" transform="translate(318.4 186) scale(0.01100 -0.01100)"><use href="#m114" x="0"/><use href="#m115" x="600"/><use href="#m99" x="1200"/><use href="#m111" x="1800"/><use href="#m100" x="2400"/><use href="#m101" x="3000"/></g><path class="t" style="animation-delay:0.05s" d="M372 182L514.6 177.5V186.5Z" fill="url(#rscode)"/><g class="h" style="--d:-148px;animation-delay:0.05s"><circle cx="514.6" cy="182" r="5" fill="#8F8A94"/><circle cx="514.6" cy="182" r="1.8" fill="#fff"/></g><g fill="#8F8A94" transform="translate(529.6 186) scale(0.01100 -0.01100)"><use href="#m49" x="0"/><use href="#m46" x="600"/><use href="#m49" x="1200"/><use href="#m52" x="1800"/><use href="#m32" x="2400"/><use href="#m115" x="3000"/></g><g fill="#8F8A94" transform="translate(311.8 208) scale(0.01100 -0.01100)"><use href="#m86" x="0"/><use href="#m83" x="600"/><use href="#m32" x="1200"/><use href="#m67" x="1800"/><use href="#m111" x="2400"/><use href="#m100" x="3000"/><use href="#m101" x="3600"/></g><path class="t" style="animation-delay:0.10s" d="M372 204L644.3 199.5V208.5Z" fill="url(#vscode)"/><g class="h" style="--d:-277px;animation-delay:0.10s"><circle cx="644.3" cy="204" r="5" fill="#6B6670"/><circle cx="644.3" cy="204" r="1.8" fill="#fff"/></g><g fill="#8F8A94" transform="translate(659.3 208) scale(0.01100 -0.01100)"><use href="#m52" x="0"/><use href="#m46" x="600"/><use href="#m53" x="1200"/><use href="#m57" x="1800"/><use href="#m32" x="2400"/><use href="#m115" x="3000"/></g><g fill="#8F8A94" transform="translate(338.2 230) scale(0.01100 -0.01100)"><use href="#m90" x="0"/><use href="#m101" x="600"/><use href="#m100" x="1200"/></g><path class="t" style="animation-delay:0.15s" d="M372 226L565.0 221.5V230.5Z" fill="url(#zed)"/><g class="h" style="--d:-198px;animation-delay:0.15s"><circle cx="565.0" cy="226" r="5" fill="#55515A"/><circle cx="565.0" cy="226" r="1.8" fill="#fff"/></g><g fill="#8F8A94" transform="translate(580.0 230) scale(0.01100 -0.01100)"><use href="#m49" x="0"/><use href="#m46" x="600"/><use href="#m57" x="1200"/><use href="#m54" x="1800"/><use href="#m32" x="2400"/><use href="#m115" x="3000"/></g><path d="M36 250H864" stroke="#242126"/><g fill="#F4F0F6" transform="translate(36.0 310) scale(0.03200 -0.03200)"><use href="#s51" x="0"/><use href="#s46" x="1000"/><use href="#s52" x="2000"/><use href="#s215" x="3000"/></g><g fill="#8F8A94" transform="translate(38.0 336) scale(0.01000 -0.01000)"><use href="#m80" x="0"/><use href="#m69" x="750"/><use href="#m65" x="1500"/><use href="#m75" x="2250"/><use href="#m32" x="3000"/><use href="#m77" x="3750"/><use href="#m69" x="4500"/><use href="#m77" x="5250"/><use href="#m79" x="6000"/><use href="#m82" x="6750"/><use href="#m89" x="7500"/></g><g fill="#F4F0F6" transform="translate(318.4 272) scale(0.01100 -0.01100)"><use href="#m98" x="0"/><use href="#m117" x="600"/><use href="#m99" x="1200"/><use href="#m111" x="1800"/><use href="#m100" x="2400"/><use href="#m101" x="3000"/></g><path class="t" style="animation-delay:0.09s" d="M372 268L383.0 263.5V272.5Z" fill="url(#bucode)"/><g class="h" style="--d:-16px;animation-delay:0.09s"><circle cx="383.0" cy="268" r="5" fill="#BC13FE"/><circle cx="383.0" cy="268" r="1.8" fill="#fff"/></g><g fill="#F4F0F6" transform="translate(398.0 272) scale(0.01100 -0.01100)"><use href="#m56" x="0"/><use href="#m54" x="600"/><use href="#m32" x="1200"/><use href="#m77" x="1800"/><use href="#m105" x="2400"/><use href="#m66" x="3000"/></g><g fill="#8F8A94" transform="translate(318.4 294) scale(0.01100 -0.01100)"><use href="#m114" x="0"/><use href="#m115" x="600"/><use href="#m99" x="1200"/><use href="#m111" x="1800"/><use href="#m100" x="2400"/><use href="#m101" x="3000"/></g><path class="t" style="animation-delay:0.14s" d="M372 290L490.4 285.5V294.5Z" fill="url(#rscode)"/><g class="h" style="--d:-123px;animation-delay:0.14s"><circle cx="490.4" cy="290" r="5" fill="#8F8A94"/><circle cx="490.4" cy="290" r="1.8" fill="#fff"/></g><g fill="#8F8A94" transform="translate(505.4 294) scale(0.01100 -0.01100)"><use href="#m50" x="0"/><use href="#m57" x="600"/><use href="#m52" x="1200"/><use href="#m32" x="1800"/><use href="#m77" x="2400"/><use href="#m105" x="3000"/><use href="#m66" x="3600"/></g><g fill="#8F8A94" transform="translate(311.8 316) scale(0.01100 -0.01100)"><use href="#m86" x="0"/><use href="#m83" x="600"/><use href="#m32" x="1200"/><use href="#m67" x="1800"/><use href="#m111" x="2400"/><use href="#m100" x="3000"/><use href="#m101" x="3600"/></g><path class="t" style="animation-delay:0.19s" d="M372 312L658.7 307.5V316.5Z" fill="url(#vscode)"/><g class="h" style="--d:-292px;animation-delay:0.19s"><circle cx="658.7" cy="312" r="5" fill="#6B6670"/><circle cx="658.7" cy="312" r="1.8" fill="#fff"/></g><g fill="#8F8A94" transform="translate(673.7 316) scale(0.01100 -0.01100)"><use href="#m49" x="0"/><use href="#m44" x="600"/><use href="#m55" x="1200"/><use href="#m57" x="1800"/><use href="#m48" x="2400"/><use href="#m32" x="3000"/><use href="#m77" x="3600"/><use href="#m105" x="4200"/><use href="#m66" x="4800"/></g><g fill="#8F8A94" transform="translate(338.2 338) scale(0.01100 -0.01100)"><use href="#m90" x="0"/><use href="#m101" x="600"/><use href="#m100" x="1200"/></g><path class="t" style="animation-delay:0.24s" d="M372 334L508.2 329.5V338.5Z" fill="url(#zed)"/><g class="h" style="--d:-141px;animation-delay:0.24s"><circle cx="508.2" cy="334" r="5" fill="#55515A"/><circle cx="508.2" cy="334" r="1.8" fill="#fff"/></g><g fill="#8F8A94" transform="translate(523.2 338) scale(0.01100 -0.01100)"><use href="#m51" x="0"/><use href="#m53" x="600"/><use href="#m54" x="1200"/><use href="#m32" x="1800"/><use href="#m77" x="2400"/><use href="#m105" x="3000"/><use href="#m66" x="3600"/></g><path d="M36 358H864" stroke="#242126"/><g fill="#F4F0F6" transform="translate(36.0 418) scale(0.03200 -0.03200)"><use href="#s51" x="0"/><use href="#s46" x="1000"/><use href="#s55" x="2000"/><use href="#s215" x="3000"/></g><g fill="#8F8A94" transform="translate(38.0 444) scale(0.01000 -0.01000)"><use href="#m73" x="0"/><use href="#m68" x="750"/><use href="#m76" x="1500"/><use href="#m69" x="2250"/><use href="#m32" x="3000"/><use href="#m77" x="3750"/><use href="#m69" x="4500"/><use href="#m77" x="5250"/><use href="#m79" x="6000"/><use href="#m82" x="6750"/><use href="#m89" x="7500"/></g><g fill="#F4F0F6" transform="translate(318.4 380) scale(0.01100 -0.01100)"><use href="#m98" x="0"/><use href="#m117" x="600"/><use href="#m99" x="1200"/><use href="#m111" x="1800"/><use href="#m100" x="2400"/><use href="#m101" x="3000"/></g><path class="t" style="animation-delay:0.18s" d="M372 376L383.0 371.5V380.5Z" fill="url(#bucode)"/><g class="h" style="--d:-16px;animation-delay:0.18s"><circle cx="383.0" cy="376" r="5" fill="#BC13FE"/><circle cx="383.0" cy="376" r="1.8" fill="#fff"/></g><g fill="#F4F0F6" transform="translate(398.0 380) scale(0.01100 -0.01100)"><use href="#m54" x="0"/><use href="#m56" x="600"/><use href="#m32" x="1200"/><use href="#m77" x="1800"/><use href="#m105" x="2400"/><use href="#m66" x="3000"/></g><g fill="#8F8A94" transform="translate(318.4 402) scale(0.01100 -0.01100)"><use href="#m114" x="0"/><use href="#m115" x="600"/><use href="#m99" x="1200"/><use href="#m111" x="1800"/><use href="#m100" x="2400"/><use href="#m101" x="3000"/></g><path class="t" style="animation-delay:0.23s" d="M372 398L496.8 393.5V402.5Z" fill="url(#rscode)"/><g class="h" style="--d:-130px;animation-delay:0.23s"><circle cx="496.8" cy="398" r="5" fill="#8F8A94"/><circle cx="496.8" cy="398" r="1.8" fill="#fff"/></g><g fill="#8F8A94" transform="translate(511.8 402) scale(0.01100 -0.01100)"><use href="#m50" x="0"/><use href="#m52" x="600"/><use href="#m57" x="1200"/><use href="#m32" x="1800"/><use href="#m77" x="2400"/><use href="#m105" x="3000"/><use href="#m66" x="3600"/></g><g fill="#8F8A94" transform="translate(311.8 424) scale(0.01100 -0.01100)"><use href="#m86" x="0"/><use href="#m83" x="600"/><use href="#m32" x="1200"/><use href="#m67" x="1800"/><use href="#m111" x="2400"/><use href="#m100" x="3000"/><use href="#m101" x="3600"/></g><path class="t" style="animation-delay:0.28s" d="M372 420L594.4 415.5V424.5Z" fill="url(#vscode)"/><g class="h" style="--d:-227px;animation-delay:0.28s"><circle cx="594.4" cy="420" r="5" fill="#6B6670"/><circle cx="594.4" cy="420" r="1.8" fill="#fff"/></g><g fill="#8F8A94" transform="translate(609.4 424) scale(0.01100 -0.01100)"><use href="#m55" x="0"/><use href="#m49" x="600"/><use href="#m48" x="1200"/><use href="#m32" x="1800"/><use href="#m77" x="2400"/><use href="#m105" x="3000"/><use href="#m66" x="3600"/></g><g fill="#8F8A94" transform="translate(338.2 446) scale(0.01100 -0.01100)"><use href="#m90" x="0"/><use href="#m101" x="600"/><use href="#m100" x="1200"/></g><path class="t" style="animation-delay:0.33s" d="M372 442L520.2 437.5V446.5Z" fill="url(#zed)"/><g class="h" style="--d:-153px;animation-delay:0.33s"><circle cx="520.2" cy="442" r="5" fill="#55515A"/><circle cx="520.2" cy="442" r="1.8" fill="#fff"/></g><g fill="#8F8A94" transform="translate(535.2 446) scale(0.01100 -0.01100)"><use href="#m51" x="0"/><use href="#m50" x="600"/><use href="#m48" x="1200"/><use href="#m32" x="1800"/><use href="#m77" x="2400"/><use href="#m105" x="3000"/><use href="#m66" x="3600"/></g><path d="M36 466H864" stroke="#242126"/><g fill="#F4F0F6" transform="translate(36.0 526) scale(0.03200 -0.03200)"><use href="#s51" x="0"/><use href="#s46" x="1000"/><use href="#s54" x="2000"/><use href="#s215" x="3000"/></g><g fill="#8F8A94" transform="translate(38.0 552) scale(0.01000 -0.01000)"><use href="#m84" x="0"/><use href="#m89" x="750"/><use href="#m80" x="1500"/><use href="#m73" x="2250"/><use href="#m78" x="3000"/><use href="#m71" x="3750"/><use href="#m32" x="4500"/><use href="#m76" x="5250"/><use href="#m65" x="6000"/><use href="#m84" x="6750"/><use href="#m69" x="7500"/><use href="#m78" x="8250"/><use href="#m67" x="9000"/><use href="#m89" x="9750"/><use href="#m42" x="10500"/></g><g fill="#F4F0F6" transform="translate(318.4 488) scale(0.01100 -0.01100)"><use href="#m98" x="0"/><use href="#m117" x="600"/><use href="#m99" x="1200"/><use href="#m111" x="1800"/><use href="#m100" x="2400"/><use href="#m101" x="3000"/></g><path class="t" style="animation-delay:0.27s" d="M372 484L383.0 479.5V488.5Z" fill="url(#bucode)"/><g class="h" style="--d:-16px;animation-delay:0.27s"><circle cx="383.0" cy="484" r="5" fill="#BC13FE"/><circle cx="383.0" cy="484" r="1.8" fill="#fff"/></g><g fill="#F4F0F6" transform="translate(398.0 488) scale(0.01100 -0.01100)"><use href="#m50" x="0"/><use href="#m46" x="600"/><use href="#m52" x="1200"/><use href="#m54" x="1800"/><use href="#m32" x="2400"/><use href="#m109" x="3000"/><use href="#m115" x="3600"/></g><g fill="#8F8A94" transform="translate(318.4 510) scale(0.01100 -0.01100)"><use href="#m114" x="0"/><use href="#m115" x="600"/><use href="#m99" x="1200"/><use href="#m111" x="1800"/><use href="#m100" x="2400"/><use href="#m101" x="3000"/></g><path class="t" style="animation-delay:0.32s" d="M372 506L621.3 501.5V510.5Z" fill="url(#rscode)"/><g class="h" style="--d:-254px;animation-delay:0.32s"><circle cx="621.3" cy="506" r="5" fill="#8F8A94"/><circle cx="621.3" cy="506" r="1.8" fill="#fff"/></g><g fill="#8F8A94" transform="translate(636.3 510) scale(0.01100 -0.01100)"><use href="#m51" x="0"/><use href="#m52" x="600"/><use href="#m46" x="1200"/><use href="#m50" x="1800"/><use href="#m54" x="2400"/><use href="#m32" x="3000"/><use href="#m109" x="3600"/><use href="#m115" x="4200"/></g><g fill="#8F8A94" transform="translate(311.8 532) scale(0.01100 -0.01100)"><use href="#m86" x="0"/><use href="#m83" x="600"/><use href="#m32" x="1200"/><use href="#m67" x="1800"/><use href="#m111" x="2400"/><use href="#m100" x="3000"/><use href="#m101" x="3600"/></g><path class="t" style="animation-delay:0.37s" d="M372 528L494.7 523.5V532.5Z" fill="url(#vscode)"/><g class="h" style="--d:-128px;animation-delay:0.37s"><circle cx="494.7" cy="528" r="5" fill="#6B6670"/><circle cx="494.7" cy="528" r="1.8" fill="#fff"/></g><g fill="#8F8A94" transform="translate(509.7 532) scale(0.01100 -0.01100)"><use href="#m56" x="0"/><use href="#m46" x="600"/><use href="#m56" x="1200"/><use href="#m49" x="1800"/><use href="#m32" x="2400"/><use href="#m109" x="3000"/><use href="#m115" x="3600"/></g><g fill="#8F8A94" transform="translate(338.2 554) scale(0.01100 -0.01100)"><use href="#m90" x="0"/><use href="#m101" x="600"/><use href="#m100" x="1200"/></g><path class="t" style="animation-delay:0.42s" d="M372 550L655.7 545.5V554.5Z" fill="url(#zed)"/><g class="h" style="--d:-289px;animation-delay:0.42s"><circle cx="655.7" cy="550" r="5" fill="#55515A"/><circle cx="655.7" cy="550" r="1.8" fill="#fff"/></g><g fill="#8F8A94" transform="translate(670.7 554) scale(0.01100 -0.01100)"><use href="#m52" x="0"/><use href="#m57" x="600"/><use href="#m46" x="1200"/><use href="#m53" x="1800"/><use href="#m53" x="2400"/><use href="#m32" x="3000"/><use href="#m109" x="3600"/><use href="#m115" x="4200"/></g><path d="M36 574H864" stroke="#242126"/><g fill="#F4F0F6" transform="translate(36.0 634) scale(0.03200 -0.03200)"><use href="#s51" x="0"/><use href="#s52" x="1000"/><use href="#s215" x="2000"/></g><g fill="#8F8A94" transform="translate(38.0 660) scale(0.01000 -0.01000)"><use href="#m79" x="0"/><use href="#m80" x="750"/><use href="#m69" x="1500"/><use href="#m78" x="2250"/><use href="#m32" x="3000"/><use href="#m65" x="3750"/><use href="#m32" x="4500"/><use href="#m53" x="5250"/><use href="#m32" x="6000"/><use href="#m77" x="6750"/><use href="#m73" x="7500"/><use href="#m66" x="8250"/><use href="#m32" x="9000"/><use href="#m70" x="9750"/><use href="#m73" x="10500"/><use href="#m76" x="11250"/><use href="#m69" x="12000"/></g><g fill="#F4F0F6" transform="translate(318.4 596) scale(0.01100 -0.01100)"><use href="#m98" x="0"/><use href="#m117" x="600"/><use href="#m99" x="1200"/><use href="#m111" x="1800"/><use href="#m100" x="2400"/><use href="#m101" x="3000"/></g><path class="t" style="animation-delay:0.36s" d="M372 592L383.0 587.5V596.5Z" fill="url(#bucode)"/><g class="h" style="--d:-16px;animation-delay:0.36s"><circle cx="383.0" cy="592" r="5" fill="#BC13FE"/><circle cx="383.0" cy="592" r="1.8" fill="#fff"/></g><g fill="#F4F0F6" transform="translate(398.0 596) scale(0.01100 -0.01100)"><use href="#m48" x="0"/><use href="#m46" x="600"/><use href="#m48" x="1200"/><use href="#m54" x="1800"/><use href="#m32" x="2400"/><use href="#m115" x="3000"/></g><g fill="#8F8A94" transform="translate(318.4 618) scale(0.01100 -0.01100)"><use href="#m114" x="0"/><use href="#m115" x="600"/><use href="#m99" x="1200"/><use href="#m111" x="1800"/><use href="#m100" x="2400"/><use href="#m101" x="3000"/></g><path class="t" style="animation-delay:0.41s" d="M372 614L705.8 609.5V618.5Z" fill="url(#rscode)"/><g class="h" style="--d:-339px;animation-delay:0.41s"><circle cx="705.8" cy="614" r="5" fill="#8F8A94"/><circle cx="705.8" cy="614" r="1.8" fill="#fff"/></g><g fill="#8F8A94" transform="translate(720.8 618) scale(0.01100 -0.01100)"><use href="#m50" x="0"/><use href="#m46" x="600"/><use href="#m49" x="1200"/><use href="#m55" x="1800"/><use href="#m32" x="2400"/><use href="#m115" x="3000"/></g><g fill="#8F8A94" transform="translate(311.8 640) scale(0.01100 -0.01100)"><use href="#m86" x="0"/><use href="#m83" x="600"/><use href="#m32" x="1200"/><use href="#m67" x="1800"/><use href="#m111" x="2400"/><use href="#m100" x="3000"/><use href="#m101" x="3600"/></g><path class="t" style="animation-delay:0.46s" d="M372 636L796.8 631.5V640.5Z" fill="url(#vscode)"/><g class="h" style="--d:-430px;animation-delay:0.46s"><circle cx="796.8" cy="636" r="5" fill="#6B6670"/><circle cx="796.8" cy="636" r="1.8" fill="#fff"/></g><g fill="#8F8A94" transform="translate(811.8 640) scale(0.01100 -0.01100)"><use href="#m53" x="0"/><use href="#m46" x="600"/><use href="#m55" x="1200"/><use href="#m56" x="1800"/><use href="#m32" x="2400"/><use href="#m115" x="3000"/></g><g fill="#8F8A94" transform="translate(338.2 662) scale(0.01100 -0.01100)"><use href="#m90" x="0"/><use href="#m101" x="600"/><use href="#m100" x="1200"/></g><path class="t" style="animation-delay:0.51s" d="M372 658L732.9 653.5V662.5Z" fill="url(#zed)"/><g class="h" style="--d:-366px;animation-delay:0.51s"><circle cx="732.9" cy="658" r="5" fill="#55515A"/><circle cx="732.9" cy="658" r="1.8" fill="#fff"/></g><g fill="#8F8A94" transform="translate(747.9 662) scale(0.01100 -0.01100)"><use href="#m50" x="0"/><use href="#m46" x="600"/><use href="#m57" x="1200"/><use href="#m49" x="1800"/><use href="#m32" x="2400"/><use href="#m115" x="3000"/></g><path d="M36 682H864" stroke="#242126"/><g fill="#F4F0F6" transform="translate(36.0 742) scale(0.03200 -0.03200)"><use href="#s50" x="0"/><use href="#s48" x="1000"/><use href="#s215" x="2000"/></g><g fill="#8F8A94" transform="translate(38.0 768) scale(0.01000 -0.01000)"><use href="#m73" x="0"/><use href="#m78" x="750"/><use href="#m83" x="1500"/><use href="#m84" x="2250"/><use href="#m65" x="3000"/><use href="#m76" x="3750"/><use href="#m76" x="4500"/><use href="#m32" x="5250"/><use href="#m83" x="6000"/><use href="#m73" x="6750"/><use href="#m90" x="7500"/><use href="#m69" x="8250"/></g><g fill="#F4F0F6" transform="translate(318.4 704) scale(0.01100 -0.01100)"><use href="#m98" x="0"/><use href="#m117" x="600"/><use href="#m99" x="1200"/><use href="#m111" x="1800"/><use href="#m100" x="2400"/><use href="#m101" x="3000"/></g><path class="t" style="animation-delay:0.45s" d="M372 700L383.0 695.5V704.5Z" fill="url(#bucode)"/><g class="h" style="--d:-16px;animation-delay:0.45s"><circle cx="383.0" cy="700" r="5" fill="#BC13FE"/><circle cx="383.0" cy="700" r="1.8" fill="#fff"/></g><g fill="#F4F0F6" transform="translate(398.0 704) scale(0.01100 -0.01100)"><use href="#m49" x="0"/><use href="#m53" x="600"/><use href="#m32" x="1200"/><use href="#m77" x="1800"/><use href="#m105" x="2400"/><use href="#m66" x="3000"/></g><g fill="#8F8A94" transform="translate(318.4 726) scale(0.01100 -0.01100)"><use href="#m114" x="0"/><use href="#m115" x="600"/><use href="#m99" x="1200"/><use href="#m111" x="1800"/><use href="#m100" x="2400"/><use href="#m101" x="3000"/></g><path class="t" style="animation-delay:0.50s" d="M372 722L685.0 717.5V726.5Z" fill="url(#rscode)"/><g class="h" style="--d:-318px;animation-delay:0.50s"><circle cx="685.0" cy="722" r="5" fill="#8F8A94"/><circle cx="685.0" cy="722" r="1.8" fill="#fff"/></g><g fill="#8F8A94" transform="translate(700.0 726) scale(0.01100 -0.01100)"><use href="#m52" x="0"/><use href="#m50" x="600"/><use href="#m50" x="1200"/><use href="#m32" x="1800"/><use href="#m77" x="2400"/><use href="#m105" x="3000"/><use href="#m66" x="3600"/></g><g fill="#8F8A94" transform="translate(311.8 748) scale(0.01100 -0.01100)"><use href="#m86" x="0"/><use href="#m83" x="600"/><use href="#m32" x="1200"/><use href="#m67" x="1800"/><use href="#m111" x="2400"/><use href="#m100" x="3000"/><use href="#m101" x="3600"/></g><path class="t" style="animation-delay:0.55s" d="M372 744L760.7 739.5V748.5Z" fill="url(#vscode)"/><g class="h" style="--d:-394px;animation-delay:0.55s"><circle cx="760.7" cy="744" r="5" fill="#6B6670"/><circle cx="760.7" cy="744" r="1.8" fill="#fff"/></g><g fill="#8F8A94" transform="translate(775.7 748) scale(0.01100 -0.01100)"><use href="#m57" x="0"/><use href="#m53" x="600"/><use href="#m49" x="1200"/><use href="#m32" x="1800"/><use href="#m77" x="2400"/><use href="#m105" x="3000"/><use href="#m66" x="3600"/></g><g fill="#8F8A94" transform="translate(338.2 770) scale(0.01100 -0.01100)"><use href="#m90" x="0"/><use href="#m101" x="600"/><use href="#m100" x="1200"/></g><path class="t" style="animation-delay:0.60s" d="M372 766L655.2 761.5V770.5Z" fill="url(#zed)"/><g class="h" style="--d:-288px;animation-delay:0.60s"><circle cx="655.2" cy="766" r="5" fill="#55515A"/><circle cx="655.2" cy="766" r="1.8" fill="#fff"/></g><g fill="#8F8A94" transform="translate(670.2 770) scale(0.01100 -0.01100)"><use href="#m51" x="0"/><use href="#m48" x="600"/><use href="#m54" x="1200"/><use href="#m32" x="1800"/><use href="#m77" x="2400"/><use href="#m105" x="3000"/><use href="#m66" x="3600"/></g><g fill="#6B6670" transform="translate(36.0 828) scale(0.01000 -0.01000)"><use href="#m66" x="0"/><use href="#m105" x="600"/><use href="#m103" x="1200"/><use href="#m32" x="1800"/><use href="#m102" x="2400"/><use href="#m105" x="3000"/><use href="#m103" x="3600"/><use href="#m117" x="4200"/><use href="#m114" x="4800"/><use href="#m101" x="5400"/><use href="#m115" x="6000"/><use href="#m58" x="6600"/><use href="#m32" x="7200"/><use href="#m108" x="7800"/><use href="#m101" x="8400"/><use href="#m97" x="9000"/><use href="#m100" x="9600"/><use href="#m32" x="10200"/><use href="#m111" x="10800"/><use href="#m118" x="11400"/><use href="#m101" x="12000"/><use href="#m114" x="12600"/><use href="#m32" x="13200"/><use href="#m110" x="13800"/><use href="#m101" x="14400"/><use href="#m120" x="15000"/><use href="#m116" x="15600"/><use href="#m32" x="16200"/><use href="#m98" x="16800"/><use href="#m101" x="17400"/><use href="#m115" x="18000"/><use href="#m116" x="18600"/><use href="#m46" x="19200"/><use href="#m32" x="19800"/><use href="#m77" x="20400"/><use href="#m101" x="21000"/><use href="#m100" x="21600"/><use href="#m105" x="22200"/><use href="#m97" x="22800"/><use href="#m110" x="23400"/><use href="#m115" x="24000"/><use href="#m44" x="24600"/><use href="#m32" x="25200"/><use href="#m76" x="25800"/><use href="#m105" x="26400"/><use href="#m110" x="27000"/><use href="#m117" x="27600"/><use href="#m120" x="28200"/><use href="#m47" x="28800"/><use href="#m88" x="29400"/><use href="#m49" x="30000"/><use href="#m49" x="30600"/><use href="#m44" x="31200"/><use href="#m32" x="31800"/><use href="#m82" x="32400"/><use href="#m121" x="33000"/><use href="#m122" x="33600"/><use href="#m101" x="34200"/><use href="#m110" x="34800"/><use href="#m32" x="35400"/><use href="#m55" x="36000"/><use href="#m32" x="36600"/><use href="#m53" x="37200"/><use href="#m56" x="37800"/><use href="#m48" x="38400"/><use href="#m48" x="39000"/><use href="#m72" x="39600"/><use href="#m83" x="40200"/><use href="#m46" x="40800"/><use href="#m32" x="41400"/><use href="#m42" x="42000"/><use href="#m84" x="42600"/><use href="#m121" x="43200"/><use href="#m112" x="43800"/><use href="#m105" x="44400"/><use href="#m110" x="45000"/><use href="#m103" x="45600"/><use href="#m58" x="46200"/><use href="#m32" x="46800"/><use href="#m115" x="47400"/><use href="#m111" x="48000"/><use href="#m102" x="48600"/><use href="#m116" x="49200"/><use href="#m119" x="49800"/><use href="#m97" x="50400"/><use href="#m114" x="51000"/><use href="#m101" x="51600"/><use href="#m32" x="52200"/><use href="#m114" x="52800"/><use href="#m101" x="53400"/><use href="#m110" x="54000"/><use href="#m100" x="54600"/><use href="#m101" x="55200"/><use href="#m114" x="55800"/><use href="#m105" x="56400"/><use href="#m110" x="57000"/><use href="#m103" x="57600"/><use href="#m46" x="58200"/></g></svg>
+diff --git a/bench/results/2026-12-27-4way-summary.tsv b/bench/results/2026-12-27-4way-summary.tsv
+new file mode 100644
+index 0000000..01a8b99
+--- /dev/null
++++ b/bench/results/2026-12-27-4way-summary.tsv
+@@ -0,0 +1,128 @@
++# medians
++bucode	window_s	0.031
++bucode	ready_s	0.2575
++bucode	extension_s	0.058499999999999996
++bucode	cpu_s	0.33
++bucode	quit_s	0.066
++bucode	idle_pct	0.0
++bucode	peak_anonymous_mib	25.0
++bucode	peak_rss_mib	86.0
++bucode	process_peaks_rss_mib	90.0
++bucode	pss_mib	68.0
++bucode	anonymous_mib	23.0
++bucode	rss_mib	78.0
++bucode	exthost_pss_mib	40.0
++bucode	exthost_processes	1.0
++bucode	agenthost_pss_mib	0.0
++bucode	agenthost_processes	0.0
++bucode	core_pss_mib	68.0
++bucode	processes	2.0
++bucode	threads	20.0
++bucode	fds	24.0
++bucode	main_pss_mib	28.0
++bucode	largest_process_pss_mib	40.0
++bucode	watches	716.0
++bucode	swap_mib	6404.0
++bucode	max_load	2.7
++rscode	window_s	0.6125
++rscode	ready_s	1.1415000000000002
++rscode	extension_s	0.9245000000000001
++rscode	cpu_s	1.295
++rscode	quit_s	0.066
++rscode	idle_pct	0.87
++rscode	peak_anonymous_mib	118.0
++rscode	peak_rss_mib	294.0
++rscode	process_peaks_rss_mib	347.0
++rscode	pss_mib	249.0
++rscode	anonymous_mib	111.0
++rscode	rss_mib	277.0
++rscode	exthost_pss_mib	53.0
++rscode	exthost_processes	1.0
++rscode	agenthost_pss_mib	0.0
++rscode	agenthost_processes	0.0
++rscode	core_pss_mib	249.0
++rscode	processes	2.0
++rscode	threads	63.0
++rscode	fds	133.0
++rscode	main_pss_mib	196.0
++rscode	largest_process_pss_mib	196.0
++rscode	watches	719.0
++rscode	swap_mib	6415.0
++rscode	max_load	2.7
++vscode	window_s	0.4855
++vscode	ready_s	4.593
++vscode	extension_s	1.8849999999999998
++vscode	cpu_s	7.779999999999999
++vscode	quit_s	1.138
++vscode	idle_pct	0.17
++vscode	peak_anonymous_mib	760.0
++vscode	peak_rss_mib	1790.0
++vscode	process_peaks_rss_mib	1959.0
++vscode	pss_mib	710.0
++vscode	anonymous_mib	457.0
++vscode	rss_mib	1472.0
++vscode	exthost_pss_mib	53.0
++vscode	exthost_processes	1.0
++vscode	agenthost_pss_mib	163.0
++vscode	agenthost_processes	2.0
++vscode	core_pss_mib	546.0
++vscode	processes	12.0
++vscode	threads	239.0
++vscode	fds	461.0
++vscode	main_pss_mib	95.0
++vscode	largest_process_pss_mib	183.0
++vscode	watches	752.0
++vscode	swap_mib	6404.0
++vscode	max_load	2.6
++zed	window_s	0.292
++zed	ready_s	1.9605000000000001
++zed	cpu_s	2.24
++zed	quit_s	0.0655
++zed	idle_pct	0.53
++zed	peak_anonymous_mib	75.0
++zed	peak_rss_mib	356.0
++zed	process_peaks_rss_mib	386.0
++zed	pss_mib	320.0
++zed	anonymous_mib	75.0
++zed	rss_mib	345.0
++zed	exthost_pss_mib	0.0
++zed	exthost_processes	0.0
++zed	agenthost_pss_mib	0.0
++zed	agenthost_processes	0.0
++zed	core_pss_mib	320.0
++zed	processes	1.0
++zed	threads	81.0
++zed	fds	110.0
++zed	main_pss_mib	320.0
++zed	largest_process_pss_mib	320.0
++zed	watches	714.0
++zed	swap_mib	6404.0
++zed	max_load	2.4
++bucode	type_plain_ms	2.46
++rscode	type_plain_ms	34.26
++vscode	type_plain_ms	8.81
++zed	type_plain_ms	49.55
++bucode	type_rust_ms	3.71
++rscode	type_rust_ms	34.29
++vscode	type_rust_ms	9.98
++zed	type_rust_ms	50.57
++bucode	type_large_ms	3.87
++rscode	type_large_ms	37.93
++vscode	type_large_ms	11.34
++zed	type_large_ms	53.57
++bucode	scroll_ms	4.48
++rscode	scroll_ms	35.27
++vscode	scroll_ms	9.29
++zed	scroll_ms	50.29
++bucode	open_ready_s	0.063
++rscode	open_ready_s	2.173
++vscode	open_ready_s	5.775
++zed	open_ready_s	2.907
++bucode	open_peak_mib	134.0
++rscode	open_peak_mib	447.0
++vscode	open_peak_mib	1904.0
++zed	open_peak_mib	729.0
++bucode	install_mib	15.28
++rscode	install_mib	421.9
++vscode	install_mib	950.68
++zed	install_mib	306.15
+diff --git a/bench/results/2026-12-27-4way.svg b/bench/results/2026-12-27-4way.svg
+index 7e5f2ff..881bce5 100644
+--- a/bench/results/2026-12-27-4way.svg
++++ b/bench/results/2026-12-27-4way.svg
+@@ -1,111 +1,221 @@
+-<svg xmlns="http://www.w3.org/2000/svg" width="860" height="898" viewBox="0 0 860 898" role="img" aria-label="bucode vs rscode vs VS Code vs Zed — startup &amp; memory">
+-<rect width="860" height="898" fill="#1d1d2b"/><rect x="0.5" y="0.5" width="859" height="897" fill="none" stroke="#303045"/>
+-<text x="22" y="27" fill="#ececf5" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="15" font-weight="600">bucode vs rscode vs VS Code vs Zed — startup &amp; memory</text>
+-<text x="22" y="46" fill="#9a9ab4" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">Median of 6 rounds (memory/idle: 3 long runs), AMD Ryzen 7 5800HS, Xvfb 1600×1000, matched profiles</text>
+-<circle cx="758" cy="65" r="4.2" fill="#e06c75"/>
+-<text x="770" y="69" fill="#d6d6e4" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="11">Zed 1.32.0</text>
+-<circle cx="642" cy="65" r="4.2" fill="#c9a227"/>
+-<text x="654" y="69" fill="#d6d6e4" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="11">VS Code 1.150.0</text>
+-<circle cx="520" cy="65" r="4.2" fill="#2fb392"/>
+-<text x="532" y="69" fill="#d6d6e4" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="11">rscode 1.151.0.5</text>
+-<circle cx="424" cy="65" r="4.2" fill="#8b7cf6"/>
+-<text x="436" y="69" fill="#d6d6e4" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="11">bucode 0.2.0</text>
+-<text x="22" y="101" fill="#c9c9da" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12.5">First window (s)</text>
+-<line x1="168" y1="84" x2="168" y2="148" stroke="#3a3a52" stroke-width="1"/>
+-<rect x="168" y="86" width="12.00" height="12" rx="3.00" fill="#8b7cf6"/>
+-<text x="186.00" y="97" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">0.03</text>
+-<rect x="168" y="101" width="387.64" height="12" rx="3.00" fill="#2fb392"/>
+-<text x="561.64" y="112" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">0.61</text>
+-<rect x="168" y="116" width="358.39" height="12" rx="3.00" fill="#c9a227"/>
+-<text x="532.39" y="127" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">0.49</text>
+-<rect x="168" y="131" width="294.37" height="12" rx="3.00" fill="#e06c75"/>
+-<text x="468.37" y="142" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">0.29</text>
+-<text x="22" y="187" fill="#c9c9da" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12.5">Ready (s)</text>
+-<line x1="22" y1="160" x2="838" y2="160" stroke="#2b2b3d" stroke-width="1"/>
+-<line x1="168" y1="170" x2="168" y2="234" stroke="#3a3a52" stroke-width="1"/>
+-<rect x="168" y="172" width="12.00" height="12" rx="3.00" fill="#8b7cf6"/>
+-<text x="186.00" y="183" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">0.26</text>
+-<rect x="168" y="187" width="199.48" height="12" rx="3.00" fill="#2fb392"/>
+-<text x="373.48" y="198" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">1.14</text>
+-<rect x="168" y="202" width="374.77" height="12" rx="3.00" fill="#c9a227"/>
+-<text x="548.77" y="213" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">4.59</text>
+-<rect x="168" y="217" width="267.58" height="12" rx="3.00" fill="#e06c75"/>
+-<text x="441.58" y="228" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">1.96</text>
+-<text x="22" y="273" fill="#c9c9da" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12.5">CPU to ready (s)</text>
+-<line x1="22" y1="246" x2="838" y2="246" stroke="#2b2b3d" stroke-width="1"/>
+-<line x1="168" y1="256" x2="168" y2="320" stroke="#3a3a52" stroke-width="1"/>
+-<rect x="168" y="258" width="12.00" height="12" rx="3.00" fill="#8b7cf6"/>
+-<text x="186.00" y="269" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">0.33</text>
+-<rect x="168" y="273" width="184.13" height="12" rx="3.00" fill="#2fb392"/>
+-<text x="358.13" y="284" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">1.29</text>
+-<rect x="168" y="288" width="409.89" height="12" rx="3.00" fill="#c9a227"/>
+-<text x="583.89" y="299" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">7.78</text>
+-<rect x="168" y="303" width="253.12" height="12" rx="3.00" fill="#e06c75"/>
+-<text x="427.12" y="314" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">2.24</text>
+-<text x="22" y="359" fill="#c9c9da" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12.5">Quit (s)</text>
+-<line x1="22" y1="332" x2="838" y2="332" stroke="#2b2b3d" stroke-width="1"/>
+-<line x1="168" y1="342" x2="168" y2="406" stroke="#3a3a52" stroke-width="1"/>
+-<rect x="168" y="344" width="12.96" height="12" rx="3.00" fill="#8b7cf6"/>
+-<text x="186.96" y="355" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">0.07</text>
+-<rect x="168" y="359" width="12.96" height="12" rx="3.00" fill="#2fb392"/>
+-<text x="186.96" y="370" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">0.07</text>
+-<rect x="168" y="374" width="371.46" height="12" rx="3.00" fill="#c9a227"/>
+-<text x="545.46" y="385" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">1.14</text>
+-<rect x="168" y="389" width="12.00" height="12" rx="3.00" fill="#e06c75"/>
+-<text x="186.00" y="400" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">0.07</text>
+-<text x="22" y="445" fill="#c9c9da" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12.5">Idle CPU (%)</text>
+-<line x1="22" y1="418" x2="838" y2="418" stroke="#2b2b3d" stroke-width="1"/>
+-<line x1="168" y1="428" x2="168" y2="492" stroke="#3a3a52" stroke-width="1"/>
+-<text x="172.00" y="441" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">0.0</text>
+-<rect x="168" y="445" width="217.56" height="12" rx="3.00" fill="#2fb392"/>
+-<text x="391.56" y="456" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">0.87</text>
+-<rect x="168" y="460" width="12.00" height="12" rx="3.00" fill="#c9a227"/>
+-<text x="186.00" y="471" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">0.17</text>
+-<rect x="168" y="475" width="155.16" height="12" rx="3.00" fill="#e06c75"/>
+-<text x="329.16" y="486" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">0.53</text>
+-<text x="22" y="531" fill="#c9c9da" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12.5">Peak RSS (MiB)</text>
+-<line x1="22" y1="504" x2="838" y2="504" stroke="#2b2b3d" stroke-width="1"/>
+-<line x1="168" y1="514" x2="168" y2="578" stroke="#3a3a52" stroke-width="1"/>
+-<rect x="168" y="516" width="12.00" height="12" rx="3.00" fill="#8b7cf6"/>
+-<text x="186.00" y="527" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">86</text>
+-<rect x="168" y="531" width="166.77" height="12" rx="3.00" fill="#2fb392"/>
+-<text x="340.77" y="542" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">294</text>
+-<rect x="168" y="546" width="394.20" height="12" rx="3.00" fill="#c9a227"/>
+-<text x="568.20" y="557" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">1,790</text>
+-<rect x="168" y="561" width="190.86" height="12" rx="3.00" fill="#e06c75"/>
+-<text x="364.86" y="572" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">356</text>
+-<text x="22" y="617" fill="#c9c9da" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12.5">PSS at idle (MiB)</text>
+-<line x1="22" y1="590" x2="838" y2="590" stroke="#2b2b3d" stroke-width="1"/>
+-<line x1="168" y1="600" x2="168" y2="664" stroke="#3a3a52" stroke-width="1"/>
+-<rect x="168" y="602" width="12.00" height="12" rx="3.00" fill="#8b7cf6"/>
+-<text x="186.00" y="613" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">68</text>
+-<rect x="168" y="617" width="175.42" height="12" rx="3.00" fill="#2fb392"/>
+-<text x="349.42" y="628" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">249</text>
+-<rect x="168" y="632" width="307.34" height="12" rx="3.00" fill="#c9a227"/>
+-<text x="481.34" y="643" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">710</text>
+-<rect x="168" y="647" width="207.00" height="12" rx="3.00" fill="#e06c75"/>
+-<text x="381.00" y="658" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">320</text>
+-<text x="22" y="703" fill="#c9c9da" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12.5">Processes</text>
+-<line x1="22" y1="676" x2="838" y2="676" stroke="#2b2b3d" stroke-width="1"/>
+-<line x1="168" y1="686" x2="168" y2="750" stroke="#3a3a52" stroke-width="1"/>
+-<rect x="168" y="688" width="99.27" height="12" rx="3.00" fill="#8b7cf6"/>
+-<text x="273.27" y="699" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">2</text>
+-<rect x="168" y="703" width="99.27" height="12" rx="3.00" fill="#2fb392"/>
+-<text x="273.27" y="714" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">2</text>
+-<rect x="168" y="718" width="324.86" height="12" rx="3.00" fill="#c9a227"/>
+-<text x="498.86" y="729" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">12</text>
+-<rect x="168" y="733" width="12.00" height="12" rx="3.00" fill="#e06c75"/>
+-<text x="186.00" y="744" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">1</text>
+-<text x="22" y="789" fill="#c9c9da" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12.5">watches</text>
+-<line x1="22" y1="762" x2="838" y2="762" stroke="#2b2b3d" stroke-width="1"/>
+-<line x1="168" y1="772" x2="168" y2="836" stroke="#3a3a52" stroke-width="1"/>
+-<rect x="168" y="774" width="12.35" height="12" rx="3.00" fill="#8b7cf6"/>
+-<text x="186.35" y="785" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">716</text>
+-<rect x="168" y="789" width="12.88" height="12" rx="3.00" fill="#2fb392"/>
+-<text x="186.88" y="800" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">719</text>
+-<rect x="168" y="804" width="18.53" height="12" rx="3.00" fill="#c9a227"/>
+-<text x="192.53" y="815" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">752</text>
+-<rect x="168" y="819" width="12.00" height="12" rx="3.00" fill="#e06c75"/>
+-<text x="186.00" y="830" fill="#bdbdd0" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10.5">714</text>
+-<text x="22" y="882" fill="#81819b" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="10">Apple scale (log ratio): +10% = 2× bar length; bar = 12px · (1 + ln(v/min) / ln 1.1), same 12px baseline grid for every metric.</text>
++<svg xmlns="http://www.w3.org/2000/svg" width="860" height="1758" viewBox="0 0 860 1758" role="img" aria-label="bucode vs rscode vs VS Code vs Zed">
++<defs><linearGradient id="brand" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#E7A8FF"/><stop offset=".5" stop-color="#BC13FE"/><stop offset="1" stop-color="#7409C9"/></linearGradient></defs>
++<rect width="860" height="1758" fill="#0a0a0a"/><rect x="0.5" y="0.5" width="859" height="1757" fill="none" stroke="#262626"/>
++<g transform="translate(9 -12) scale(.11)"><path d="M392 160C328 160 318 356 214 356C154 356 118 314 118 256C118 198 154 156 214 156C318 156 328 352 392 352" fill="none" stroke="url(#brand)" stroke-width="48" stroke-linecap="round"/></g><text x="60" y="27" fill="#F5F5F5" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="15" font-weight="600">bucode vs rscode vs VS Code vs Zed</text>
++<text x="60" y="46" fill="#A3A3A3" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">Medians, Ryzen 7 5800HS, Xvfb software rendering (typing and scrolling are not real-display speeds)</text>
++<circle cx="753" cy="65" r="4.2" fill="#3d3d3d"/>
++<text x="765" y="69" fill="#D4D4D4" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="11">Zed 1.32.0</text>
++<circle cx="620" cy="65" r="4.2" fill="#5c5c5c"/>
++<text x="632" y="69" fill="#D4D4D4" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="11">VS Code 1.150.0</text>
++<circle cx="480" cy="65" r="4.2" fill="#8c8c8c"/>
++<text x="492" y="69" fill="#D4D4D4" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="11">rscode 1.151.0.5</text>
++<circle cx="368" cy="65" r="4.2" fill="url(#brand)"/>
++<text x="380" y="69" fill="#D4D4D4" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="11">bucode 0.2.0</text>
++<text x="22" y="101" fill="#E5E5E5" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="12.5">First window (s)</text>
++<line x1="212" y1="84" x2="212" y2="148" stroke="#2a2a2a" stroke-width="1"/>
++<rect x="212" y="86" width="12.00" height="12" rx="6.00" fill="url(#brand)"/>
++<text x="230.00" y="97" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">0.03</text>
++<rect x="212" y="101" width="387.64" height="12" rx="6.00" fill="#8c8c8c"/>
++<text x="605.64" y="112" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">0.61</text>
++<rect x="212" y="116" width="358.39" height="12" rx="6.00" fill="#5c5c5c"/>
++<text x="576.39" y="127" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">0.49</text>
++<rect x="212" y="131" width="294.37" height="12" rx="6.00" fill="#3d3d3d"/>
++<text x="512.37" y="142" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">0.29</text>
++<text x="22" y="187" fill="#E5E5E5" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="12.5">Ready (s)</text>
++<line x1="22" y1="160" x2="838" y2="160" stroke="#1c1c1c" stroke-width="1"/>
++<line x1="212" y1="170" x2="212" y2="234" stroke="#2a2a2a" stroke-width="1"/>
++<rect x="212" y="172" width="12.00" height="12" rx="6.00" fill="url(#brand)"/>
++<text x="230.00" y="183" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">0.26</text>
++<rect x="212" y="187" width="199.48" height="12" rx="6.00" fill="#8c8c8c"/>
++<text x="417.48" y="198" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">1.14</text>
++<rect x="212" y="202" width="374.77" height="12" rx="6.00" fill="#5c5c5c"/>
++<text x="592.77" y="213" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">4.59</text>
++<rect x="212" y="217" width="267.58" height="12" rx="6.00" fill="#3d3d3d"/>
++<text x="485.58" y="228" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">1.96</text>
++<text x="22" y="273" fill="#E5E5E5" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="12.5">Extension first answer (s)</text>
++<line x1="22" y1="246" x2="838" y2="246" stroke="#1c1c1c" stroke-width="1"/>
++<line x1="212" y1="256" x2="212" y2="320" stroke="#2a2a2a" stroke-width="1"/>
++<rect x="212" y="258" width="12.00" height="12" rx="6.00" fill="url(#brand)"/>
++<text x="230.00" y="269" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">0.06</text>
++<rect x="212" y="273" width="359.53" height="12" rx="6.00" fill="#8c8c8c"/>
++<text x="577.53" y="284" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">0.92</text>
++<rect x="212" y="288" width="449.22" height="12" rx="6.00" fill="#5c5c5c"/>
++<text x="667.22" y="299" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">1.88</text>
++<text x="218" y="314" fill="#737373" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10">n/a</text>
++<text x="22" y="359" fill="#E5E5E5" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="12.5">CPU to ready (s)</text>
++<line x1="22" y1="332" x2="838" y2="332" stroke="#1c1c1c" stroke-width="1"/>
++<line x1="212" y1="342" x2="212" y2="406" stroke="#2a2a2a" stroke-width="1"/>
++<rect x="212" y="344" width="12.00" height="12" rx="6.00" fill="url(#brand)"/>
++<text x="230.00" y="355" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">0.33</text>
++<rect x="212" y="359" width="184.13" height="12" rx="6.00" fill="#8c8c8c"/>
++<text x="402.13" y="370" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">1.29</text>
++<rect x="212" y="374" width="409.89" height="12" rx="6.00" fill="#5c5c5c"/>
++<text x="627.89" y="385" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">7.78</text>
++<rect x="212" y="389" width="253.12" height="12" rx="6.00" fill="#3d3d3d"/>
++<text x="471.12" y="400" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">2.24</text>
++<text x="22" y="445" fill="#E5E5E5" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="12.5">Quit (s)</text>
++<line x1="22" y1="418" x2="838" y2="418" stroke="#1c1c1c" stroke-width="1"/>
++<line x1="212" y1="428" x2="212" y2="492" stroke="#2a2a2a" stroke-width="1"/>
++<rect x="212" y="430" width="12.96" height="12" rx="6.00" fill="url(#brand)"/>
++<text x="230.96" y="441" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">0.07</text>
++<rect x="212" y="445" width="12.96" height="12" rx="6.00" fill="#8c8c8c"/>
++<text x="230.96" y="456" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">0.07</text>
++<rect x="212" y="460" width="371.46" height="12" rx="6.00" fill="#5c5c5c"/>
++<text x="589.46" y="471" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">1.14</text>
++<rect x="212" y="475" width="12.00" height="12" rx="6.00" fill="#3d3d3d"/>
++<text x="230.00" y="486" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">0.07</text>
++<text x="22" y="531" fill="#E5E5E5" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="12.5">Idle CPU (%)</text>
++<line x1="22" y1="504" x2="838" y2="504" stroke="#1c1c1c" stroke-width="1"/>
++<line x1="212" y1="514" x2="212" y2="578" stroke="#2a2a2a" stroke-width="1"/>
++<text x="216.00" y="527" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">0.0</text>
++<rect x="212" y="531" width="217.56" height="12" rx="6.00" fill="#8c8c8c"/>
++<text x="435.56" y="542" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">0.87</text>
++<rect x="212" y="546" width="12.00" height="12" rx="6.00" fill="#5c5c5c"/>
++<text x="230.00" y="557" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">0.17</text>
++<rect x="212" y="561" width="155.16" height="12" rx="6.00" fill="#3d3d3d"/>
++<text x="373.16" y="572" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">0.53</text>
++<text x="22" y="617" fill="#E5E5E5" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="12.5">Peak RSS (MiB)</text>
++<line x1="22" y1="590" x2="838" y2="590" stroke="#1c1c1c" stroke-width="1"/>
++<line x1="212" y1="600" x2="212" y2="664" stroke="#2a2a2a" stroke-width="1"/>
++<rect x="212" y="602" width="12.00" height="12" rx="6.00" fill="url(#brand)"/>
++<text x="230.00" y="613" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">86</text>
++<rect x="212" y="617" width="166.77" height="12" rx="6.00" fill="#8c8c8c"/>
++<text x="384.77" y="628" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">294</text>
++<rect x="212" y="632" width="394.20" height="12" rx="6.00" fill="#5c5c5c"/>
++<text x="612.20" y="643" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">1,790</text>
++<rect x="212" y="647" width="190.86" height="12" rx="6.00" fill="#3d3d3d"/>
++<text x="408.86" y="658" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">356</text>
++<text x="22" y="703" fill="#E5E5E5" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="12.5">PSS at idle (MiB)</text>
++<line x1="22" y1="676" x2="838" y2="676" stroke="#1c1c1c" stroke-width="1"/>
++<line x1="212" y1="686" x2="212" y2="750" stroke="#2a2a2a" stroke-width="1"/>
++<rect x="212" y="688" width="12.00" height="12" rx="6.00" fill="url(#brand)"/>
++<text x="230.00" y="699" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">68</text>
++<rect x="212" y="703" width="175.42" height="12" rx="6.00" fill="#8c8c8c"/>
++<text x="393.42" y="714" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">249</text>
++<rect x="212" y="718" width="307.34" height="12" rx="6.00" fill="#5c5c5c"/>
++<text x="525.34" y="729" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">710</text>
++<rect x="212" y="733" width="207.00" height="12" rx="6.00" fill="#3d3d3d"/>
++<text x="425.00" y="744" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">320</text>
++<text x="22" y="789" fill="#E5E5E5" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="12.5">Processes</text>
++<line x1="22" y1="762" x2="838" y2="762" stroke="#1c1c1c" stroke-width="1"/>
++<line x1="212" y1="772" x2="212" y2="836" stroke="#2a2a2a" stroke-width="1"/>
++<rect x="212" y="774" width="99.27" height="12" rx="6.00" fill="url(#brand)"/>
++<text x="317.27" y="785" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">2</text>
++<rect x="212" y="789" width="99.27" height="12" rx="6.00" fill="#8c8c8c"/>
++<text x="317.27" y="800" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">2</text>
++<rect x="212" y="804" width="324.86" height="12" rx="6.00" fill="#5c5c5c"/>
++<text x="542.86" y="815" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">12</text>
++<rect x="212" y="819" width="12.00" height="12" rx="6.00" fill="#3d3d3d"/>
++<text x="230.00" y="830" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">1</text>
++<text x="22" y="875" fill="#E5E5E5" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="12.5">Threads</text>
++<line x1="22" y1="848" x2="838" y2="848" stroke="#1c1c1c" stroke-width="1"/>
++<line x1="212" y1="858" x2="212" y2="922" stroke="#2a2a2a" stroke-width="1"/>
++<rect x="212" y="860" width="12.00" height="12" rx="6.00" fill="url(#brand)"/>
++<text x="230.00" y="871" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">20</text>
++<rect x="212" y="875" width="156.46" height="12" rx="6.00" fill="#8c8c8c"/>
++<text x="374.46" y="886" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">63</text>
++<rect x="212" y="890" width="324.34" height="12" rx="6.00" fill="#5c5c5c"/>
++<text x="542.34" y="901" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">239</text>
++<rect x="212" y="905" width="188.11" height="12" rx="6.00" fill="#3d3d3d"/>
++<text x="406.11" y="916" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">81</text>
++<text x="22" y="961" fill="#E5E5E5" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="12.5">File descriptors</text>
++<line x1="22" y1="934" x2="838" y2="934" stroke="#1c1c1c" stroke-width="1"/>
++<line x1="212" y1="944" x2="212" y2="1008" stroke="#2a2a2a" stroke-width="1"/>
++<rect x="212" y="946" width="12.00" height="12" rx="6.00" fill="url(#brand)"/>
++<text x="230.00" y="957" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">24</text>
++<rect x="212" y="961" width="227.59" height="12" rx="6.00" fill="#8c8c8c"/>
++<text x="445.59" y="972" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">133</text>
++<rect x="212" y="976" width="384.09" height="12" rx="6.00" fill="#5c5c5c"/>
++<text x="602.09" y="987" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">461</text>
++<rect x="212" y="991" width="203.68" height="12" rx="6.00" fill="#3d3d3d"/>
++<text x="421.68" y="1002" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">110</text>
++<text x="22" y="1047" fill="#E5E5E5" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="12.5">File watches</text>
++<line x1="22" y1="1020" x2="838" y2="1020" stroke="#1c1c1c" stroke-width="1"/>
++<line x1="212" y1="1030" x2="212" y2="1094" stroke="#2a2a2a" stroke-width="1"/>
++<rect x="212" y="1032" width="12.35" height="12" rx="6.00" fill="url(#brand)"/>
++<text x="230.35" y="1043" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">716</text>
++<rect x="212" y="1047" width="12.88" height="12" rx="6.00" fill="#8c8c8c"/>
++<text x="230.88" y="1058" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">719</text>
++<rect x="212" y="1062" width="18.53" height="12" rx="6.00" fill="#5c5c5c"/>
++<text x="236.53" y="1073" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">752</text>
++<rect x="212" y="1077" width="12.00" height="12" rx="6.00" fill="#3d3d3d"/>
++<text x="230.00" y="1088" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">714</text>
++<text x="22" y="1133" fill="#E5E5E5" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="12.5">Typing plain text (ms)</text>
++<line x1="22" y1="1106" x2="838" y2="1106" stroke="#1c1c1c" stroke-width="1"/>
++<line x1="212" y1="1116" x2="212" y2="1180" stroke="#2a2a2a" stroke-width="1"/>
++<rect x="212" y="1118" width="12.00" height="12" rx="6.00" fill="url(#brand)"/>
++<text x="230.00" y="1129" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">2.46</text>
++<rect x="212" y="1133" width="343.61" height="12" rx="6.00" fill="#8c8c8c"/>
++<text x="561.61" y="1144" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">34.3</text>
++<rect x="212" y="1148" width="172.62" height="12" rx="6.00" fill="#5c5c5c"/>
++<text x="390.62" y="1159" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">8.81</text>
++<rect x="212" y="1163" width="390.07" height="12" rx="6.00" fill="#3d3d3d"/>
++<text x="608.07" y="1174" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">49.5</text>
++<text x="22" y="1219" fill="#E5E5E5" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="12.5">Typing 500-line Rust (ms)</text>
++<line x1="22" y1="1192" x2="838" y2="1192" stroke="#1c1c1c" stroke-width="1"/>
++<line x1="212" y1="1202" x2="212" y2="1266" stroke="#2a2a2a" stroke-width="1"/>
++<rect x="212" y="1204" width="12.00" height="12" rx="6.00" fill="url(#brand)"/>
++<text x="230.00" y="1215" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">3.71</text>
++<rect x="212" y="1219" width="291.99" height="12" rx="6.00" fill="#8c8c8c"/>
++<text x="509.99" y="1230" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">34.3</text>
++<rect x="212" y="1234" width="136.59" height="12" rx="6.00" fill="#5c5c5c"/>
++<text x="354.59" y="1245" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">9.98</text>
++<rect x="212" y="1249" width="340.90" height="12" rx="6.00" fill="#3d3d3d"/>
++<text x="558.90" y="1260" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">50.6</text>
++<text x="22" y="1305" fill="#E5E5E5" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="12.5">Typing 1 MiB Rust (ms)</text>
++<line x1="22" y1="1278" x2="838" y2="1278" stroke="#1c1c1c" stroke-width="1"/>
++<line x1="212" y1="1288" x2="212" y2="1352" stroke="#2a2a2a" stroke-width="1"/>
++<rect x="212" y="1290" width="12.00" height="12" rx="6.00" fill="url(#brand)"/>
++<text x="230.00" y="1301" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">3.87</text>
++<rect x="212" y="1305" width="299.38" height="12" rx="6.00" fill="#8c8c8c"/>
++<text x="517.38" y="1316" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">37.9</text>
++<rect x="212" y="1320" width="147.36" height="12" rx="6.00" fill="#5c5c5c"/>
++<text x="365.36" y="1331" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">11.3</text>
++<rect x="212" y="1335" width="342.84" height="12" rx="6.00" fill="#3d3d3d"/>
++<text x="560.84" y="1346" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">53.6</text>
++<text x="22" y="1391" fill="#E5E5E5" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="12.5">Scroll 500-line Rust (ms)</text>
++<line x1="22" y1="1364" x2="838" y2="1364" stroke="#1c1c1c" stroke-width="1"/>
++<line x1="212" y1="1374" x2="212" y2="1438" stroke="#2a2a2a" stroke-width="1"/>
++<rect x="212" y="1376" width="12.00" height="12" rx="6.00" fill="url(#brand)"/>
++<text x="230.00" y="1387" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">4.48</text>
++<rect x="212" y="1391" width="271.79" height="12" rx="6.00" fill="#8c8c8c"/>
++<text x="489.79" y="1402" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">35.3</text>
++<rect x="212" y="1406" width="103.82" height="12" rx="6.00" fill="#5c5c5c"/>
++<text x="321.82" y="1417" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">9.29</text>
++<rect x="212" y="1421" width="316.46" height="12" rx="6.00" fill="#3d3d3d"/>
++<text x="534.46" y="1432" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">50.3</text>
++<text x="22" y="1477" fill="#E5E5E5" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="12.5">Open 5 MiB ready (s)</text>
++<line x1="22" y1="1450" x2="838" y2="1450" stroke="#1c1c1c" stroke-width="1"/>
++<line x1="212" y1="1460" x2="212" y2="1524" stroke="#2a2a2a" stroke-width="1"/>
++<rect x="212" y="1462" width="12.00" height="12" rx="6.00" fill="url(#brand)"/>
++<text x="230.00" y="1473" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">0.06</text>
++<rect x="212" y="1477" width="457.79" height="12" rx="6.00" fill="#8c8c8c"/>
++<text x="675.79" y="1488" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">2.17</text>
++<rect x="212" y="1492" width="580.86" height="12" rx="6.00" fill="#5c5c5c"/>
++<text x="798.86" y="1503" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">5.78</text>
++<rect x="212" y="1507" width="494.43" height="12" rx="6.00" fill="#3d3d3d"/>
++<text x="712.43" y="1518" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">2.91</text>
++<text x="22" y="1563" fill="#E5E5E5" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="12.5">Open 5 MiB peak (MiB)</text>
++<line x1="22" y1="1536" x2="838" y2="1536" stroke="#1c1c1c" stroke-width="1"/>
++<line x1="212" y1="1546" x2="212" y2="1610" stroke="#2a2a2a" stroke-width="1"/>
++<rect x="212" y="1548" width="12.00" height="12" rx="6.00" fill="url(#brand)"/>
++<text x="230.00" y="1559" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">134.0</text>
++<rect x="212" y="1563" width="163.68" height="12" rx="6.00" fill="#8c8c8c"/>
++<text x="381.68" y="1574" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">447.0</text>
++<rect x="212" y="1578" width="346.14" height="12" rx="6.00" fill="#5c5c5c"/>
++<text x="564.14" y="1589" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">1904.0</text>
++<rect x="212" y="1593" width="225.26" height="12" rx="6.00" fill="#3d3d3d"/>
++<text x="443.26" y="1604" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">729.0</text>
++<text x="22" y="1649" fill="#E5E5E5" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="12.5">Install size (MiB)</text>
++<line x1="22" y1="1622" x2="838" y2="1622" stroke="#1c1c1c" stroke-width="1"/>
++<line x1="212" y1="1632" x2="212" y2="1696" stroke="#2a2a2a" stroke-width="1"/>
++<rect x="212" y="1634" width="12.00" height="12" rx="6.00" fill="url(#brand)"/>
++<text x="230.00" y="1645" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">15.3</text>
++<rect x="212" y="1649" width="429.78" height="12" rx="6.00" fill="#8c8c8c"/>
++<text x="647.78" y="1660" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">421.9</text>
++<rect x="212" y="1664" width="532.07" height="12" rx="6.00" fill="#5c5c5c"/>
++<text x="750.07" y="1675" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">950.7</text>
++<rect x="212" y="1679" width="389.40" height="12" rx="6.00" fill="#3d3d3d"/>
++<text x="607.40" y="1690" fill="#BDBDBD" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5">306.1</text>
++<text x="22" y="1742" fill="#737373" font-family="'Comic Mono', 'Fantasque Sans Mono', ui-monospace, 'SF Mono', Menlo, monospace" font-size="10">Apple scale (log ratio): +10% = 2× bar length; bar = 12px · (1 + ln(v/min) / ln 1.1), same 12px baseline grid for every metric.</text>
+ </svg>
+diff --git a/bench/summary.py b/bench/summary.py
+new file mode 100644
+index 0000000..9fad907
+--- /dev/null
++++ b/bench/summary.py
+@@ -0,0 +1,31 @@
++#!/usr/bin/env python3
++"""Merge the 4-way benchmark TSVs into one medians file for graph.py."""
++
++import csv
++import os
++
++from graph import read_tsv
++
++PREFIX = os.path.join(os.path.dirname(os.path.abspath(__file__)), "results", "2026-12-27-4way")
++medians = dict(read_tsv(f"{PREFIX}.tsv"))
++
++for suffix, key, scenario, source in (
++    ("typing-plain", "type_plain_ms", None, "median_ms"),
++    ("typing-rust", "type_rust_ms", None, "median_ms"),
++    ("typing-rust-large", "type_large_ms", None, "median_ms"),
++    ("scroll", "scroll_ms", None, "median_ms"),
++    ("openfile", "open_ready_s", "rust-5m", "ready_s"),
++    ("openfile", "open_peak_mib", "rust-5m", "peak_rss_mib"),
++):
++    for (app, metric), value in read_tsv(f"{PREFIX}-{suffix}.tsv", scenario=scenario).items():
++        if metric == source:
++            medians[(app, key)] = value
++
++with open(f"{PREFIX}-footprint.tsv", encoding="utf-8") as handle:
++    for row in csv.DictReader(handle, delimiter="\t"):
++        medians[(row["app"], "install_mib")] = float(row["install_mib"])
++
++with open(f"{PREFIX}-summary.tsv", "w", encoding="utf-8") as handle:
++    handle.write("# medians\n")
++    for (app, metric), value in medians.items():
++        handle.write(f"{app}\t{metric}\t{value}\n")

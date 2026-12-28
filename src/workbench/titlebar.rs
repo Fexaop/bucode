@@ -134,9 +134,8 @@ impl Workbench {
                     .class("app-icon")
                     .child(
                         img()
-                            .src("assets/icons/logo.svg")
-                            .css("width", "20px")
-                            .css("height", "20px"),
+                            .class("app-logo")
+                            .src("assets/icons/bucode-logo.svg"),
                     ),
             )
             .child(menubar)
