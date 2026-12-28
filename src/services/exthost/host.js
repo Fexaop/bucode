@@ -93,6 +93,9 @@ const state = {
   treeProviders: new Map(), // viewId -> { provider, token, elements, nextHandle }
   webviews: new Map(), // panelId -> { fireMessage, fireDispose }
   languageProviders: new Map(), // providerId -> { id, kind, selector, provider, token, extra }
+  chatParticipants: new Map(), // participantId -> { id, participant, token }
+  chatRequests: new Map(), // requestId -> { cancelled, done, source, contentParts }
+  chatHistory: new Map(), // participantId -> array of ChatRequestTurn | ChatResponseTurn
   themeKind: 'dark',
   envLogLevel: 3,
   sessionId: `bucode-${process.pid}-${Date.now()}`,
@@ -789,9 +792,57 @@ function normalizeCodeAction(action) {
   return out;
 }
 
+function normalizeInlineCompletionItem(item) {
+  if (item === undefined || item === null) return null;
+  if (typeof item === 'string') return { insertText: item };
+  if (typeof item !== 'object') return null;
+  let insertText = item.insertText;
+  let snippet = false;
+  if (insertText && typeof insertText === 'object' && typeof insertText.value === 'string') {
+    insertText = insertText.value;
+    snippet = true;
+  }
+  if (typeof insertText !== 'string') return null;
+  const out = { insertText };
+  if (snippet) out.snippet = true;
+  if (typeof item.filterText === 'string') out.filterText = item.filterText;
+  if (item.range && typeof item.range === 'object') {
+    out.range = lspRange(item.range);
+  }
+  if (item.command) {
+    if (typeof item.command === 'string') {
+      out.command = { command: item.command };
+    } else if (typeof item.command === 'object' && item.command.command) {
+      const command = { command: String(item.command.command) };
+      if (typeof item.command.title === 'string') command.title = item.command.title;
+      if (Array.isArray(item.command.arguments)) command.arguments = item.command.arguments;
+      out.command = command;
+    }
+  }
+  if (typeof item.completeBracketPairs === 'boolean') {
+    out.completeBracketPairs = item.completeBracketPairs;
+  }
+  return out;
+}
+
 function normalizeLanguageResult(kind, results) {
   const flat = flattenResults(results);
   switch (kind) {
+    case 'inlineCompletion': {
+      const items = [];
+      for (const result of results) {
+        if (!result) continue;
+        let rawItems;
+        if (Array.isArray(result)) rawItems = result;
+        else if (result.items && Array.isArray(result.items)) rawItems = result.items;
+        else rawItems = [result];
+        for (const raw of rawItems) {
+          const item = normalizeInlineCompletionItem(raw);
+          if (item) items.push(item);
+        }
+      }
+      return items;
+    }
     case 'completion': {
       const rawItems = [];
       let isIncomplete = false;
@@ -836,6 +887,26 @@ function normalizeLanguageResult(kind, results) {
 function callLanguageProvider(reg, vscode, document, position, range, msg, token) {
   const provider = reg.provider;
   switch (reg.kind) {
+    case 'inlineCompletion': {
+      const rawContext = msg.context && typeof msg.context === 'object' ? msg.context : {};
+      const triggerKind = typeof msg.triggerKind === 'number'
+        ? msg.triggerKind
+        : (typeof rawContext.triggerKind === 'number' ? rawContext.triggerKind : 0);
+      let selectedCompletionInfo;
+      const selected = rawContext.selectedCompletionInfo;
+      if (selected && typeof selected === 'object' && selected.range) {
+        const start = lspPosition(selected.range.start);
+        const end = lspPosition(selected.range.end);
+        selectedCompletionInfo = {
+          range: new vscode.Range(start.line, start.character, end.line, end.character),
+          text: selected.text === undefined || selected.text === null ? '' : String(selected.text),
+        };
+      }
+      return provider.provideInlineCompletionItems(document, position, {
+        triggerKind,
+        selectedCompletionInfo,
+      }, token);
+    }
     case 'completion':
       return provider.provideCompletionItem(document, position, token, {
         triggerKind: typeof msg.triggerKind === 'number' ? msg.triggerKind : 0,
@@ -1418,6 +1489,18 @@ const bridge = {
     if (token && existing.token && existing.token !== token) return;
     state.languageProviders.delete(key);
   },
+  registerChatParticipant(id, participant, token) {
+    const key = String(id === undefined || id === null ? '' : id);
+    if (!key) return;
+    state.chatParticipants.set(key, { id: key, participant, token });
+  },
+  unregisterChatParticipant(id, token) {
+    const key = String(id === undefined || id === null ? '' : id);
+    const existing = state.chatParticipants.get(key);
+    if (!existing) return;
+    if (token && existing.token && existing.token !== token) return;
+    state.chatParticipants.delete(key);
+  },
   dispatch: {
     activeEditorChanged() {},
     configurationChanged() {},
@@ -1837,6 +1920,56 @@ function discoverExtensions() {
           grammars.push(grammar);
         }
       }
+      const chatParticipants = [];
+      if (enabled && manifest.contributes && typeof manifest.contributes === 'object') {
+        const rawParticipants = Array.isArray(manifest.contributes.chatParticipants)
+          ? manifest.contributes.chatParticipants
+          : [];
+        for (const item of rawParticipants) {
+          if (!item || typeof item !== 'object') continue;
+          const pid = typeof item.id === 'string' ? item.id.trim() : '';
+          if (!pid) continue;
+          const name =
+            typeof item.name === 'string' && item.name.trim() ? item.name.trim() : pid;
+          const participant = {
+            id: pid,
+            name,
+            fullName:
+              typeof item.fullName === 'string' && item.fullName.trim()
+                ? item.fullName.trim()
+                : name,
+            description: typeof item.description === 'string' ? item.description : '',
+            isSticky: Boolean(item.isSticky),
+            extension: id,
+          };
+          if (Array.isArray(item.commands)) {
+            const commands = [];
+            for (const rawCommand of item.commands) {
+              if (!rawCommand || typeof rawCommand !== 'object') continue;
+              const cname =
+                typeof rawCommand.name === 'string' ? rawCommand.name.trim() : '';
+              if (!cname) continue;
+              const command = {
+                name: cname,
+                title:
+                  typeof rawCommand.title === 'string' && rawCommand.title.trim()
+                    ? rawCommand.title.trim()
+                    : cname,
+              };
+              if (
+                typeof rawCommand.description === 'string' &&
+                rawCommand.description.trim()
+              ) {
+                command.description = rawCommand.description.trim();
+              }
+              commands.push(command);
+            }
+            if (commands.length) participant.commands = commands;
+          }
+          chatParticipants.push(participant);
+          addActivationEvent(`onChatParticipant:${pid}`);
+        }
+      }
       const menus = [];
       if (enabled && manifest.contributes && typeof manifest.contributes === 'object') {
         const rawMenus = manifest.contributes.menus;
@@ -1887,6 +2020,7 @@ function discoverExtensions() {
         menus,
         languages,
         grammars,
+        chatParticipants,
         enabled,
         disabled: !enabled,
         activated: false,
@@ -2252,6 +2386,528 @@ function activateStartupExtensions() {
   }
 }
 
+function chatHistoryFor(participantId) {
+  let history = state.chatHistory.get(participantId);
+  if (!history) {
+    history = [];
+    state.chatHistory.set(participantId, history);
+  }
+  return history;
+}
+
+function chatResultMetadata(result) {
+  if (!result || typeof result !== 'object') return null;
+  const metadata = result.metadata;
+  if (metadata === undefined || metadata === null) return null;
+  try {
+    return JSON.parse(JSON.stringify(metadata));
+  } catch (_err) {
+    return null;
+  }
+}
+
+function chatUriInfo(value) {
+  if (value === undefined || value === null) {
+    return { uri: undefined, text: '', args: [] };
+  }
+  const uri = value.uri !== undefined ? value.uri : value;
+  let uriText;
+  try {
+    uriText = uri && typeof uri.toString === 'function' ? uri.toString() : String(uri);
+  } catch (_err) {
+    uriText = String(uri);
+  }
+  let text = '';
+  try {
+    text = uri && typeof uri.fsPath === 'string' && uri.fsPath ? uri.fsPath : uriText;
+  } catch (_err) {
+    text = uriText;
+  }
+  const args = [];
+  const range = value && value.range && typeof value.range === 'object' ? value.range : undefined;
+  if (range && range.start && typeof range.start === 'object') {
+    args.push(Number(range.start.line) || 0, Number(range.start.character) || 0);
+  }
+  return { uri: uriText, text, args };
+}
+
+function formatChatFileTree(nodes, indent) {
+  const lines = [];
+  const prefix = indent || '';
+  for (const node of Array.isArray(nodes) ? nodes : []) {
+    if (!node || typeof node !== 'object') continue;
+    lines.push(`${prefix}${node.name === undefined || node.name === null ? '' : String(node.name)}`);
+    if (Array.isArray(node.children) && node.children.length) {
+      lines.push(formatChatFileTree(node.children, `${prefix}  `));
+    }
+  }
+  return lines.join('\n');
+}
+
+function chatMayHaveModel() {
+  try {
+    if (
+      state.settings &&
+      Object.keys(state.settings).some((key) => key === 'bucode.lm' || key.startsWith('bucode.lm.'))
+    ) {
+      return true;
+    }
+  } catch (_err) {
+    // ignore
+  }
+  for (const name of [
+    'BUCODE_LM_PROVIDER',
+    'BUCODE_LM_BASE_URL',
+    'BUCODE_LM_MODEL',
+    'BUCODE_LM_MODELS',
+  ]) {
+    if (process.env[name]) return true;
+  }
+  return state.extensions.some((ext) => {
+    if (!ext || ext.disabled) return false;
+    const contributes = ext.manifest && ext.manifest.contributes;
+    if (!contributes || typeof contributes !== 'object') return false;
+    if (Array.isArray(contributes.languageModelChatProviders) && contributes.languageModelChatProviders.length) {
+      return true;
+    }
+    return Boolean(contributes.languageModelChatProvider);
+  });
+}
+
+async function resolveChatModel() {
+  if (!chatMayHaveModel()) return undefined;
+  try {
+    if (!vscode || !vscode.lm || typeof vscode.lm.selectChatModels !== 'function') return undefined;
+    const models = await Promise.race([
+      vscode.lm.selectChatModels({}),
+      new Promise((resolve) => {
+        const timer = setTimeout(() => resolve(null), 1200);
+        if (timer && typeof timer.unref === 'function') timer.unref();
+      }),
+    ]);
+    return Array.isArray(models) && models.length ? models[0] : undefined;
+  } catch (_err) {
+    return undefined;
+  }
+}
+
+function finishChatRequest(requestId, reqState, payload) {
+  if (!reqState || reqState.done) return;
+  reqState.done = true;
+  state.chatRequests.delete(requestId);
+  try {
+    if (reqState.source && typeof reqState.source.dispose === 'function') reqState.source.dispose();
+  } catch (_err) {
+    // ignore
+  }
+  const event = {
+    type: 'chatDone',
+    requestId,
+    ok: Boolean(payload.ok),
+    cancelled: Boolean(payload.cancelled),
+    metadata: payload.metadata === undefined ? null : payload.metadata,
+  };
+  if (payload.error !== undefined && payload.error !== null) {
+    event.error = String(payload.error);
+  }
+  send(event);
+}
+
+function chatHistoryTurnFromRequest(prompt, command, participantId) {
+  if (vscode && typeof vscode.ChatRequestTurn === 'function') {
+    return new vscode.ChatRequestTurn(prompt, command, [], participantId, []);
+  }
+  return { prompt, command, references: [], participant: participantId, toolReferences: [] };
+}
+
+function chatHistoryTurnFromResponse(reqState, result, participantId, command) {
+  const parts = [];
+  if (vscode && typeof vscode.ChatResponseMarkdownPart === 'function') {
+    if (typeof vscode.ChatResponseAnchorPart === 'function' && !vscode.Uri) {
+      // Fall through to plain shapes below when classes are unavailable.
+    }
+    for (const part of reqState.contentParts) {
+      if (part.kind === 'markdown') {
+        parts.push(new vscode.ChatResponseMarkdownPart(part.text));
+      } else if (part.kind === 'anchor') {
+        const target = part.uri && vscode.Uri ? vscode.Uri.parse(part.uri) : part.uri || part.text;
+        parts.push(new vscode.ChatResponseAnchorPart(target, part.text));
+      } else if (part.kind === 'button') {
+        const commandObj = {
+          title: part.text,
+          command: part.command,
+          arguments: Array.isArray(part.args) ? part.args : [],
+        };
+        parts.push(new vscode.ChatResponseCommandButtonPart(commandObj));
+      } else if (part.kind === 'filetree') {
+        const base = vscode.Uri && part.uri ? vscode.Uri.parse(part.uri) : undefined;
+        parts.push(new vscode.ChatResponseFileTreePart([{ name: part.text }], base));
+      }
+    }
+    return new vscode.ChatResponseTurn(parts, result, participantId, command);
+  }
+  const response = reqState.contentParts.slice();
+  return { response, result, participant: participantId, command };
+}
+
+function makeChatResponseStream(requestId, reqState) {
+  const emitPart = (part, isContent) => {
+    if (!reqState || reqState.done || reqState.cancelled) return;
+    if (isContent) reqState.contentParts.push(part);
+    send({ type: 'chatPart', requestId, part });
+  };
+  const stream = {
+    markdown(value) {
+      const text =
+        value && typeof value === 'object' && value.value !== undefined
+          ? String(value.value)
+          : value === undefined || value === null
+            ? ''
+            : String(value);
+      emitPart({ kind: 'markdown', text }, true);
+    },
+    anchor(value, title) {
+      const info = chatUriInfo(value);
+      const part = {
+        kind: 'anchor',
+        text: title !== undefined && title !== null && String(title) ? String(title) : info.text,
+        args: info.args,
+      };
+      if (info.uri) part.uri = info.uri;
+      emitPart(part, true);
+    },
+    button(command) {
+      if (!command) return;
+      const obj = typeof command === 'string' ? { title: command, command } : command;
+      const id = obj.command !== undefined && obj.command !== null ? String(obj.command) : '';
+      const title = obj.title !== undefined && obj.title !== null ? String(obj.title) : id;
+      emitPart(
+        {
+          kind: 'button',
+          command: id,
+          text: title,
+          args: Array.isArray(obj.arguments) ? obj.arguments : [],
+        },
+        true
+      );
+    },
+    filetree(value, baseUri) {
+      const text = formatChatFileTree(value, '');
+      const part = { kind: 'filetree', text };
+      if (baseUri !== undefined && baseUri !== null) {
+        try {
+          part.uri = typeof baseUri.toString === 'function' ? baseUri.toString() : String(baseUri);
+        } catch (_err) {
+          // ignore
+        }
+      }
+      emitPart(part, true);
+    },
+    progress(value) {
+      emitPart(
+        { kind: 'progress', text: value === undefined || value === null ? '' : String(value) },
+        false
+      );
+    },
+    reference(value, iconPath) {
+      const info = chatUriInfo(value);
+      const part = { kind: 'reference', text: info.text };
+      if (info.uri) part.uri = info.uri;
+      if (info.args.length) part.args = info.args;
+      void iconPath;
+      emitPart(part, false);
+    },
+    push(part) {
+      if (!part || typeof part !== 'object') return;
+      if (vscode && typeof vscode.ChatResponseMarkdownPart === 'function' && part instanceof vscode.ChatResponseMarkdownPart) {
+        stream.markdown(part.value);
+      } else if (
+        vscode &&
+        typeof vscode.ChatResponseAnchorPart === 'function' &&
+        part instanceof vscode.ChatResponseAnchorPart
+      ) {
+        stream.anchor(part.value, part.title);
+      } else if (
+        vscode &&
+        typeof vscode.ChatResponseCommandButtonPart === 'function' &&
+        part instanceof vscode.ChatResponseCommandButtonPart
+      ) {
+        stream.button(part.value);
+      } else if (
+        vscode &&
+        typeof vscode.ChatResponseFileTreePart === 'function' &&
+        part instanceof vscode.ChatResponseFileTreePart
+      ) {
+        stream.filetree(part.value, part.baseUri);
+      } else if (
+        vscode &&
+        typeof vscode.ChatResponseProgressPart === 'function' &&
+        part instanceof vscode.ChatResponseProgressPart
+      ) {
+        stream.progress(part.value);
+      } else if (
+        vscode &&
+        typeof vscode.ChatResponseReferencePart === 'function' &&
+        part instanceof vscode.ChatResponseReferencePart
+      ) {
+        stream.reference(part.value, part.iconPath);
+      } else if (typeof part.kind === 'string') {
+        if (part.kind === 'markdown') stream.markdown(part.value !== undefined ? part.value : part.text);
+        else if (part.kind === 'anchor') stream.anchor(part.value || part.uri, part.title);
+        else if (part.kind === 'button') stream.button(part.value || { command: part.command, title: part.text, arguments: part.args });
+        else if (part.kind === 'filetree') stream.filetree(part.value, part.baseUri);
+        else if (part.kind === 'progress') stream.progress(part.text !== undefined ? part.text : part.value);
+        else if (part.kind === 'reference') stream.reference(part.value || part.uri, part.iconPath);
+      }
+    },
+  };
+  return stream;
+}
+
+async function resolveChatParticipant(participantId) {
+  let entry = state.chatParticipants.get(participantId);
+  if (entry) return entry;
+  const activationEvent = `onChatParticipant:${participantId}`;
+  const candidates = state.extensions.filter(
+    (ext) =>
+      !ext.disabled &&
+      !ext.activated &&
+      !ext.failed &&
+      (ext.activationEvents.includes(activationEvent) ||
+        (Array.isArray(ext.chatParticipants) &&
+          ext.chatParticipants.some((p) => p && p.id === participantId)))
+  );
+  for (const ext of candidates) {
+    await activateExtension(ext);
+    entry = state.chatParticipants.get(participantId);
+    if (entry) break;
+  }
+  return state.chatParticipants.get(participantId);
+}
+
+async function runChatRequest(requestId, participantId, command, prompt) {
+  let source = null;
+  try {
+    if (vscode && typeof vscode.CancellationTokenSource === 'function') {
+      source = new vscode.CancellationTokenSource();
+    }
+  } catch (_err) {
+    source = null;
+  }
+  const reqState = {
+    cancelled: false,
+    done: false,
+    source,
+    contentParts: [],
+  };
+  state.chatRequests.set(requestId, reqState);
+
+  let entry;
+  try {
+    entry = await resolveChatParticipant(participantId);
+  } catch (err) {
+    finishChatRequest(requestId, reqState, {
+      ok: false,
+      error: err && err.message ? err.message : String(err),
+      metadata: null,
+    });
+    return;
+  }
+  if (reqState.done) return;
+  if (!entry) {
+    finishChatRequest(requestId, reqState, {
+      ok: false,
+      error: `chat participant '${participantId}' was not found`,
+      metadata: null,
+    });
+    return;
+  }
+  if (reqState.done) return;
+
+  const participant = entry.participant || {};
+  const handler =
+    typeof participant.requestHandler === 'function'
+      ? participant.requestHandler
+      : typeof entry.handler === 'function'
+        ? entry.handler
+        : undefined;
+  if (!handler) {
+    finishChatRequest(requestId, reqState, {
+      ok: false,
+      error: `chat participant '${participantId}' has no request handler`,
+      metadata: null,
+    });
+    return;
+  }
+
+  const history = chatHistoryFor(participantId).slice();
+  const model = await resolveChatModel();
+  if (reqState.done) return;
+  const request = {
+    prompt,
+    command,
+    references: [],
+    toolReferences: [],
+    toolInvocationToken: undefined,
+    model,
+  };
+  const context = { history };
+  const stream = makeChatResponseStream(requestId, reqState);
+  const token = source ? source.token : { isCancellationRequested: false };
+
+  let result;
+  let failure = null;
+  try {
+    result = await handler.call(participant, request, context, stream, token);
+  } catch (err) {
+    if (reqState.cancelled || reqState.done) return;
+    if (err && err.name === 'Canceled' || (source && source.token && source.token.isCancellationRequested)) {
+      finishChatRequest(requestId, reqState, {
+        ok: false,
+        cancelled: true,
+        metadata: null,
+      });
+      return;
+    }
+    failure = err;
+  }
+  if (reqState.done || reqState.cancelled) return;
+
+  if (failure) {
+    const message = failure && failure.message ? failure.message : String(failure);
+    finishChatRequest(requestId, reqState, { ok: false, error: message, metadata: null });
+    return;
+  }
+
+  if (!result || typeof result !== 'object') result = {};
+  let followups = [];
+  const provider = participant.followupProvider;
+  if (provider && typeof provider.provideFollowups === 'function') {
+    try {
+      const followupSource =
+        vscode && typeof vscode.CancellationTokenSource === 'function'
+          ? new vscode.CancellationTokenSource()
+          : null;
+      const list = await provider.provideFollowups(
+        result,
+        context,
+        followupSource ? followupSource.token : token
+      );
+      if (followupSource) {
+        try {
+          followupSource.dispose();
+        } catch (_err) {
+          // ignore
+        }
+      }
+      if (Array.isArray(list)) {
+        followups = list
+          .filter((item) => item && typeof item === 'object')
+          .map((item) => {
+            const prompt =
+              item.prompt === undefined || item.prompt === null ? '' : String(item.prompt);
+            const followup = {
+              prompt,
+              title:
+                item.label !== undefined && item.label !== null && String(item.label)
+                  ? String(item.label)
+                  : item.title !== undefined && item.title !== null && String(item.title)
+                    ? String(item.title)
+                    : prompt,
+            };
+            if (item.participant !== undefined && item.participant !== null && item.participant !== '') {
+              followup.participant = String(item.participant);
+            }
+            if (item.command !== undefined && item.command !== null && item.command !== '') {
+              followup.command = String(item.command);
+            }
+            return followup;
+          })
+          .filter((item) => item.prompt);
+      }
+    } catch (err) {
+      log(`chat followup provider failed: ${err && err.stack ? err.stack : err}`);
+    }
+  }
+  if (reqState.done || reqState.cancelled) return;
+
+  if (followups.length) {
+    send({ type: 'chatFollowups', requestId, items: followups });
+  }
+  const metadata = chatResultMetadata(result);
+  const errorDetails =
+    result && result.errorDetails && typeof result.errorDetails === 'object'
+      ? result.errorDetails
+      : undefined;
+  const errorMessage =
+    errorDetails && errorDetails.message !== undefined && errorDetails.message !== null
+      ? String(errorDetails.message)
+      : undefined;
+
+  try {
+    const historyList = chatHistoryFor(participantId);
+    historyList.push(chatHistoryTurnFromRequest(prompt, command, participantId));
+    historyList.push(
+      chatHistoryTurnFromResponse(
+        reqState,
+        result && typeof result === 'object' ? result : { metadata },
+        participantId,
+        command
+      )
+    );
+    if (historyList.length > 100) historyList.splice(0, historyList.length - 100);
+  } catch (_err) {
+    // History bookkeeping must never fail the request.
+  }
+
+  if (errorMessage !== undefined) {
+    finishChatRequest(requestId, reqState, {
+      ok: false,
+      error: errorMessage,
+      metadata,
+    });
+    return;
+  }
+  finishChatRequest(requestId, reqState, { ok: true, metadata });
+}
+
+function handleChatRequest(msg) {
+  const requestId = typeof msg.id === 'number' ? msg.id : Number(msg.id) || 0;
+  const participant = String(msg.participant === undefined || msg.participant === null ? '' : msg.participant);
+  const command =
+    msg.command === undefined || msg.command === null || msg.command === ''
+      ? undefined
+      : String(msg.command);
+  const prompt = String(msg.prompt === undefined || msg.prompt === null ? '' : msg.prompt);
+  runChatRequest(requestId, participant, command, prompt).catch((err) => {
+    const reqState = state.chatRequests.get(requestId);
+    if (reqState) {
+      finishChatRequest(requestId, reqState, {
+        ok: false,
+        error: err && err.message ? err.message : String(err),
+        metadata: null,
+      });
+    }
+  });
+}
+
+function handleChatCancel(msg) {
+  const requestId = typeof msg.id === 'number' ? msg.id : Number(msg.id) || 0;
+  const reqState = state.chatRequests.get(requestId);
+  if (!reqState) return;
+  reqState.cancelled = true;
+  try {
+    if (reqState.source && typeof reqState.source.cancel === 'function') reqState.source.cancel();
+  } catch (_err) {
+    // ignore
+  }
+  finishChatRequest(requestId, reqState, {
+    ok: false,
+    cancelled: true,
+    metadata: null,
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Parent -> host messages
 // ---------------------------------------------------------------------------
@@ -2301,6 +2957,7 @@ function handleInit(msg) {
     menus: ext.menus,
     languages: ext.languages,
     grammars: ext.grammars,
+    chatParticipants: ext.chatParticipants,
     enabled: ext.enabled,
   }));
   const commands = [];
@@ -2674,6 +3331,12 @@ function handleLine(line) {
         break;
       case 'languageRequest':
         handleLanguageRequest(msg);
+        break;
+      case 'chatRequest':
+        handleChatRequest(msg);
+        break;
+      case 'chatCancel':
+        handleChatCancel(msg);
         break;
       case 'shutdown':
         shutdown(0);

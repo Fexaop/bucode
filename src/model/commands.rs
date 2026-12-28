@@ -458,6 +458,12 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Ctrl+Shift+Y"),
     },
     Command {
+        id: "view.chat",
+        title: "Show Chat",
+        group: CommandGroup::View,
+        keybinding: Some("Ctrl+Alt+I"),
+    },
+    Command {
         id: "terminal.toggle",
         title: "Toggle Terminal",
         group: CommandGroup::Terminal,

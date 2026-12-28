@@ -1967,6 +1967,209 @@ exports.activate = function () {
 }
 
 #[test]
+fn extension_inline_completion_provider_protocol() {
+    let root = temp_root("inline");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+
+    let source = r#"
+const vscode = require('vscode');
+
+exports.activate = function () {
+  vscode.languages.registerInlineCompletionItemProvider('langtest', {
+    provideInlineCompletionItems(document, position, context, token) {
+      const selected = context.selectedCompletionInfo;
+      const selectedOk = selected ? selected.range instanceof vscode.Range : null;
+      vscode.window.showInformationMessage(
+        'inline-ctx:' + context.triggerKind + ':' +
+        (selected ? selected.text : 'none') + ':' +
+        (selected ? selectedOk + ':' + selected.range.start.line + ',' +
+          selected.range.start.character + '-' + selected.range.end.line + ',' +
+          selected.range.end.character : 'none') + ':' +
+        position.line + ',' + position.character + ':' + token.isCancellationRequested
+      );
+      if (document.getText().startsWith('ERROR')) {
+        throw new Error('boom-inline');
+      }
+      if (context.triggerKind === vscode.InlineCompletionTriggerKind.Automatic) {
+        return [new vscode.InlineCompletionItem(new vscode.SnippetString('auto ${1:x} $0'))];
+      }
+      const first = new vscode.InlineCompletionItem(
+        'hello world',
+        new vscode.Range(0, 1, 0, 3),
+        new vscode.Command('Run Inline', 'sample.inlineCommand', [7, 'x'])
+      );
+      first.filterText = 'hello';
+      first.completeBracketPairs = true;
+      const second = new vscode.InlineCompletionItem(
+        new vscode.SnippetString('fn ${1:name}()'),
+        new vscode.Range(0, 0, 0, 0)
+      );
+      return new vscode.InlineCompletionList([first, second]);
+    }
+  });
+  vscode.languages.registerInlineCompletionItemProvider('other-inline', {
+    provideInlineCompletionItems() {
+      return [new vscode.InlineCompletionItem('wrong')];
+    }
+  });
+  return {};
+};
+"#;
+
+    write_extension(
+        &extensions_dir,
+        "inline-ext",
+        &json!({
+            "name": "inline-ext",
+            "version": "0.1.0",
+            "main": "index.js",
+            "activationEvents": ["onLanguage:langtest"]
+        }),
+        "index.js",
+        source,
+    );
+
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace.clone()),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    h.wait_ready(timeout);
+
+    let doc_path = workspace.join("doc.langtest");
+    assert!(h
+        .host
+        .did_open(&doc_path, "langtest", "hello world\nsecond line\n", 1));
+    let error_path = workspace.join("error.langtest");
+    assert!(h.host.did_open(&error_path, "langtest", "ERROR inline\n", 1));
+    let other_path = workspace.join("other.nomatch");
+    assert!(h.host.did_open(&other_path, "nomatch", "x\n", 1));
+
+    // Invoke: InlineCompletionList with range, command, filterText,
+    // completeBracketPairs and SnippetString normalization.
+    assert!(h.host.request_language(
+        1,
+        "inlineCompletion",
+        &doc_path,
+        "langtest",
+        0,
+        2,
+        None,
+        json!({
+            "triggerKind": 0,
+            "selectedCompletionInfo": {
+                "range": {
+                    "start": { "line": 0, "character": 1 },
+                    "end": { "line": 0, "character": 2 }
+                },
+                "text": "he"
+            }
+        }),
+    ));
+    let (kind, matched, ok, result, error) = wait_language_response(&mut h, 1, timeout);
+    assert_eq!(kind, "inlineCompletion");
+    assert!(matched, "inline provider should match langtest");
+    assert!(ok, "inline completion failed: {error:?}");
+    let items = result.as_array().expect("inline completion items array");
+    assert_eq!(items.len(), 2, "items: {items:?}");
+    assert_eq!(items[0]["insertText"], json!("hello world"));
+    assert_eq!(items[0]["filterText"], json!("hello"));
+    assert_eq!(items[0]["completeBracketPairs"], json!(true));
+    assert_eq!(
+        items[0]["range"],
+        json!({
+            "start": { "line": 0, "character": 1 },
+            "end": { "line": 0, "character": 3 }
+        })
+    );
+    assert_eq!(
+        items[0]["command"],
+        json!({
+            "command": "sample.inlineCommand",
+            "title": "Run Inline",
+            "arguments": [7, "x"]
+        })
+    );
+    assert_eq!(items[1]["insertText"], json!("fn ${1:name}()"));
+    assert_eq!(items[1]["snippet"], json!(true));
+    assert_eq!(
+        items[1]["range"],
+        json!({
+            "start": { "line": 0, "character": 0 },
+            "end": { "line": 0, "character": 0 }
+        })
+    );
+    let context_message = wait_info_message(&mut h, timeout, "inline-ctx:0:he:true:0,1-0,2:0,2:false");
+    assert!(context_message.starts_with("inline-ctx:"));
+
+    // Automatic trigger: array result shape, no range/command, snippet flag.
+    assert!(h.host.request_language(
+        2,
+        "inlineCompletion",
+        &doc_path,
+        "langtest",
+        0,
+        1,
+        None,
+        json!({ "triggerKind": 1 }),
+    ));
+    let (_, matched, ok, result, error) = wait_language_response(&mut h, 2, timeout);
+    assert!(matched);
+    assert!(ok, "automatic inline completion failed: {error:?}");
+    let auto_items = result.as_array().expect("auto items array");
+    assert_eq!(auto_items.len(), 1, "auto items: {auto_items:?}");
+    assert_eq!(auto_items[0]["insertText"], json!("auto ${1:x} $0"));
+    assert_eq!(auto_items[0]["snippet"], json!(true));
+    assert!(auto_items[0].get("range").is_none());
+    assert!(auto_items[0].get("command").is_none());
+    wait_info_message(&mut h, timeout, "inline-ctx:1:none:none:0,1:false");
+
+    // No provider matches the requested language/document.
+    assert!(h.host.request_language(
+        3,
+        "inlineCompletion",
+        &other_path,
+        "nomatch",
+        0,
+        0,
+        None,
+        json!({ "triggerKind": 0 }),
+    ));
+    let (kind, matched, ok, result, _) = wait_language_response(&mut h, 3, timeout);
+    assert_eq!(kind, "inlineCompletion");
+    assert!(!matched, "no inline provider should match nomatch");
+    assert!(ok);
+    assert_eq!(result, Value::Null);
+
+    // A throwing provider reports ok:false with its error message.
+    assert!(h.host.request_language(
+        4,
+        "inlineCompletion",
+        &error_path,
+        "langtest",
+        0,
+        0,
+        None,
+        json!({ "triggerKind": 0 }),
+    ));
+    let (_, matched, ok, result, error) = wait_language_response(&mut h, 4, timeout);
+    assert!(matched);
+    assert!(!ok, "throwing provider should fail");
+    assert_eq!(result, Value::Null);
+    assert!(
+        error.as_deref().unwrap_or("").contains("boom-inline"),
+        "error: {error:?}"
+    );
+
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn extension_storage_and_secrets_persist_across_restarts() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -4088,6 +4291,322 @@ exports.activate = function (context) {
     assert!(follow.contains("\"tool_calls\""), "body: {follow}");
     assert!(follow.contains("\"tool_call_id\":\"call_1\""), "body: {follow}");
     assert!(follow.contains("tool-out"), "body: {follow}");
+    let code = h.shutdown_and_wait(timeout);
+    assert_eq!(code, Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn chat_participants_stream_followups_history_and_errors() {
+    let root = temp_root("chat");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+
+    let source = r#"
+const vscode = require('vscode');
+
+exports.activate = function () {
+  const participant = vscode.chat.createChatParticipant(
+    'acme.chat-ext.assistant',
+    async function (request, context, stream, token) {
+      stream.markdown('A:');
+      stream.progress('working');
+      stream.anchor(vscode.Uri.file('/tmp/sample.txt'), 'Sample File');
+      stream.reference(vscode.Uri.file('/tmp/ref.txt'));
+      stream.button({ title: 'Run Thing', command: 'chat.cmd', arguments: [1, 'two'] });
+      stream.filetree([{ name: 'src', children: [{ name: 'a.ts' }] }], vscode.Uri.file('/tmp'));
+      stream.push(new vscode.ChatResponseMarkdownPart('B'));
+      if (request.prompt === 'errorDetails') {
+        return { errorDetails: { message: 'bad prompt' }, metadata: { code: 7 } };
+      }
+      if (request.prompt === 'throw') {
+        throw new Error('kaboom');
+      }
+      if (request.prompt === 'cancel') {
+        await new Promise(function (resolve) {
+          const timer = setTimeout(resolve, 5000);
+          token.onCancellationRequested(function () {
+            clearTimeout(timer);
+            resolve();
+          });
+        });
+        stream.markdown('late');
+        return { metadata: { late: true } };
+      }
+      stream.markdown(
+        ': ' + context.history.length +
+        ' cmd=' + (request.command || '') +
+        ' prompt=' + request.prompt +
+        ' model=' + request.model
+      );
+      return { metadata: { history: context.history.length, prompt: request.prompt } };
+    }
+  );
+  participant.followupProvider = {
+    provideFollowups(result) {
+      return [{ prompt: 'second', label: 'Do Second', command: 'explain' }];
+    }
+  };
+  return { participant };
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "chat-ext",
+        &json!({
+            "name": "chat-ext",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "extension.js",
+            "activationEvents": [],
+            "contributes": {
+                "chatParticipants": [{
+                    "id": "acme.chat-ext.assistant",
+                    "name": "assistant",
+                    "fullName": "Acme Assistant",
+                    "description": "Chat fixture",
+                    "isSticky": true,
+                    "commands": [{
+                        "name": "explain",
+                        "title": "Explain",
+                        "description": "Explain something"
+                    }]
+                }]
+            }
+        }),
+        "extension.js",
+        source,
+    );
+
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    let (extensions, _) = h.wait_ready(timeout);
+    let participant = &extensions[0].chat_participants[0];
+    assert_eq!(participant.id, "acme.chat-ext.assistant");
+    assert_eq!(participant.name, "assistant");
+    assert_eq!(participant.full_name, "Acme Assistant");
+    assert_eq!(participant.description, "Chat fixture");
+    assert!(participant.is_sticky);
+    assert_eq!(participant.commands.len(), 1);
+    assert_eq!(participant.commands[0].name, "explain");
+    assert_eq!(participant.commands[0].title, "Explain");
+    assert_eq!(
+        participant.commands[0].description.as_deref(),
+        Some("Explain something")
+    );
+
+    let wait_part = |h: &mut HostHarness, request_id: i64, kind: &str| {
+        h.wait_for(timeout, |e| {
+            matches!(
+                e,
+                ExtHostEvent::ChatPart { request_id: rid, part }
+                    if *rid == request_id && part.kind == kind
+            )
+        })
+        .unwrap_or_else(|| panic!("missing chat part {kind} for {request_id}; events: {:?}", h.events))
+    };
+    let wait_done = |h: &mut HostHarness, request_id: i64| {
+        h.wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::ChatDone { request_id: rid, .. } if *rid == request_id)
+        })
+        .unwrap_or_else(|| panic!("missing chat done for {request_id}; events: {:?}", h.events))
+    };
+
+    // First request: lazy activation via chat participant contribution and all
+    // response part shapes, followups, metadata, and empty history.
+    assert!(h
+        .host
+        .send_chat_request(1, "acme.chat-ext.assistant", Some("explain"), "first"));
+    match wait_part(&mut h, 1, "markdown") {
+        ExtHostEvent::ChatPart { part, .. } => {
+            assert_eq!(part.kind, "markdown");
+            assert_eq!(part.text, "A:");
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    match wait_part(&mut h, 1, "progress") {
+        ExtHostEvent::ChatPart { part, .. } => assert_eq!(part.text, "working"),
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    match wait_part(&mut h, 1, "anchor") {
+        ExtHostEvent::ChatPart { part, .. } => {
+            assert_eq!(part.text, "Sample File");
+            assert!(part.uri.as_deref().unwrap_or("").ends_with("/tmp/sample.txt"));
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    match wait_part(&mut h, 1, "reference") {
+        ExtHostEvent::ChatPart { part, .. } => {
+            assert!(part.uri.as_deref().unwrap_or("").ends_with("/tmp/ref.txt"));
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    match wait_part(&mut h, 1, "button") {
+        ExtHostEvent::ChatPart { part, .. } => {
+            assert_eq!(part.command.as_deref(), Some("chat.cmd"));
+            assert_eq!(part.text, "Run Thing");
+            assert_eq!(part.args, vec![json!(1), json!("two")]);
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    match wait_part(&mut h, 1, "filetree") {
+        ExtHostEvent::ChatPart { part, .. } => assert_eq!(part.text, "src\n  a.ts"),
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    // Two remaining markdown parts: pushed "B" and prompt-dependent text.
+    let mut texts = Vec::new();
+    for _ in 0..2 {
+        match wait_part(&mut h, 1, "markdown") {
+            ExtHostEvent::ChatPart { part, .. } => texts.push(part.text),
+            other => unreachable!("unexpected: {other:?}"),
+        }
+    }
+    assert_eq!(texts[0], "B");
+    assert_eq!(
+        texts[1],
+        ": 0 cmd=explain prompt=first model=undefined"
+    );
+    let followups = h
+        .wait_for(timeout, |e| {
+            matches!(e, ExtHostEvent::ChatFollowups { request_id: 1, .. })
+        })
+        .expect("followups");
+    match followups {
+        ExtHostEvent::ChatFollowups { items, .. } => {
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].prompt, "second");
+            assert_eq!(items[0].title, "Do Second");
+            assert_eq!(items[0].command.as_deref(), Some("explain"));
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    match wait_done(&mut h, 1) {
+        ExtHostEvent::ChatDone {
+            ok,
+            error,
+            cancelled,
+            metadata,
+            ..
+        } => {
+            assert!(ok, "error: {error:?}");
+            assert_eq!(error, None);
+            assert!(!cancelled);
+            assert_eq!(metadata, json!({ "history": 0, "prompt": "first" }));
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+
+    // Second request sees the first request/response pair in context.history.
+    assert!(h
+        .host
+        .send_chat_request(2, "acme.chat-ext.assistant", None, "second"));
+    let mut second_text = String::new();
+    loop {
+        let event = h
+            .wait_for(timeout, |e| match e {
+                ExtHostEvent::ChatPart {
+                    request_id: 2,
+                    part,
+                } => part.kind == "markdown",
+                ExtHostEvent::ChatDone { request_id: 2, .. } => true,
+                _ => false,
+            })
+            .expect("second response event");
+        match event {
+            ExtHostEvent::ChatPart { part, .. } if part.text.starts_with(": ") => {
+                second_text = part.text;
+            }
+            ExtHostEvent::ChatDone { ok, metadata, .. } => {
+                assert!(ok);
+                assert_eq!(metadata, json!({ "history": 2, "prompt": "second" }));
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        second_text,
+        ": 2 cmd= prompt=second model=undefined"
+    );
+
+    // errorDetails becomes a failed ChatDone carrying metadata.
+    assert!(h
+        .host
+        .send_chat_request(3, "acme.chat-ext.assistant", None, "errorDetails"));
+    match wait_done(&mut h, 3) {
+        ExtHostEvent::ChatDone {
+            ok,
+            error,
+            metadata,
+            ..
+        } => {
+            assert!(!ok);
+            assert_eq!(error.as_deref(), Some("bad prompt"));
+            assert_eq!(metadata, json!({ "code": 7 }));
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+
+    // Thrown handler errors become a failed ChatDone.
+    assert!(h
+        .host
+        .send_chat_request(4, "acme.chat-ext.assistant", None, "throw"));
+    match wait_done(&mut h, 4) {
+        ExtHostEvent::ChatDone { ok, error, .. } => {
+            assert!(!ok);
+            assert!(error.as_deref().unwrap_or("").contains("kaboom"));
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+
+    // Cancellation resolves immediately with cancelled:true and suppresses
+    // late parts/done from the handler.
+    assert!(h
+        .host
+        .send_chat_request(5, "acme.chat-ext.assistant", None, "cancel"));
+    let _ = wait_part(&mut h, 5, "markdown");
+    assert!(h.host.cancel_chat(5));
+    match wait_done(&mut h, 5) {
+        ExtHostEvent::ChatDone {
+            ok,
+            error,
+            cancelled,
+            ..
+        } => {
+            assert!(!ok);
+            assert_eq!(error, None);
+            assert!(cancelled);
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    let late = h.wait_for(Duration::from_millis(200), |e| match e {
+        ExtHostEvent::ChatPart { request_id, part } => {
+            *request_id == 5 && part.text == "late"
+        }
+        ExtHostEvent::ChatDone { request_id, .. } => *request_id == 5,
+        _ => false,
+    });
+    assert!(late.is_none(), "cancelled request emitted late event: {late:?}");
+
+    // Unknown participant returns a clear error instead of hanging.
+    assert!(h.host.send_chat_request(6, "no.such.participant", None, "hi"));
+    match wait_done(&mut h, 6) {
+        ExtHostEvent::ChatDone { ok, error, .. } => {
+            assert!(!ok);
+            assert!(error
+                .as_deref()
+                .unwrap_or("")
+                .contains("no.such.participant"));
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+
     let code = h.shutdown_and_wait(timeout);
     assert_eq!(code, Some(0));
     let _ = fs::remove_dir_all(&root);

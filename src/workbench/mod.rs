@@ -5,6 +5,7 @@
 //! Views live in submodules as `impl Workbench` blocks. The data models stay
 //! UI-free under `crate::model`.
 
+mod chat;
 mod debug;
 mod editor;
 mod extensions;
@@ -47,6 +48,7 @@ use crate::services::exthost::{
     CommandContribution, ExtTreeItem, ExtensionHost, ExtensionInfo, ViewContainerContribution,
     ViewContribution,
 };
+pub use chat::{ChatFollowup, ChatMessage, ChatPart, ChatParticipantEntry, ChatRole};
 pub use debug::{DapScope, DapStackFrame, DapThread, DapVariable, DebugState, DebugStatus};
 use crate::services::watcher::{FileWatcher, WatchCallback};
 use std::sync::Arc;
@@ -91,6 +93,7 @@ pub enum FocusArea {
     Title,
     Terminal,
     DebugConsole,
+    Chat,
     ScmInput,
     Settings,
     ExtensionsSearch,
@@ -427,6 +430,7 @@ pub enum PanelTab {
     Output,
     DebugConsole,
     Terminal,
+    Chat,
 }
 
 impl PanelTab {
@@ -436,6 +440,7 @@ impl PanelTab {
             PanelTab::Output => "Output",
             PanelTab::DebugConsole => "Debug Console",
             PanelTab::Terminal => "Terminal",
+            PanelTab::Chat => "Chat",
         }
     }
 
@@ -444,6 +449,7 @@ impl PanelTab {
             "Problems" => PanelTab::Problems,
             "Debug Console" => PanelTab::DebugConsole,
             "Terminal" => PanelTab::Terminal,
+            "Chat" => PanelTab::Chat,
             _ => PanelTab::Output,
         }
     }
@@ -704,6 +710,10 @@ pub struct Workbench {
     ext_clipboard: Vec<ExtClipboardOp>,
     ext_terminals: BTreeMap<i64, extensions::ExtTerminalState>,
     ext_terminal_active: Option<i64>,
+    pub chat_messages: Vec<ChatMessage>,
+    pub chat_input: String,
+    pub chat_participant: Option<String>,
+    pub chat_active_request: Option<i64>,
     ext_request_counter: i64,
     ext_tree_request_counter: i64,
     pub(super) ext_lang_pending: HashMap<i64, crate::services::lsp::LspRequestTag>,
@@ -843,6 +853,10 @@ impl Workbench {
             ext_clipboard: Vec::new(),
             ext_terminals: BTreeMap::new(),
             ext_terminal_active: None,
+            chat_messages: Vec::new(),
+            chat_input: String::new(),
+            chat_participant: None,
+            chat_active_request: None,
             ext_request_counter: 0,
             ext_tree_request_counter: 0,
             ext_lang_pending: HashMap::new(),
@@ -1578,7 +1592,7 @@ impl Workbench {
             "view.toggle_panel" => {
                 if self.panel_visible {
                     self.panel_visible = false;
-                    if matches!(self.focus, FocusArea::Terminal | FocusArea::DebugConsole) {
+                    if matches!(self.focus, FocusArea::Terminal | FocusArea::DebugConsole | FocusArea::Chat) {
                         self.focus = FocusArea::Editor;
                     }
                 } else {
@@ -1588,22 +1602,23 @@ impl Workbench {
             "view.problems" => {
                 self.panel_visible = true;
                 self.panel_tab = PanelTab::Problems;
-                if matches!(self.focus, FocusArea::Terminal | FocusArea::DebugConsole) {
+                if matches!(self.focus, FocusArea::Terminal | FocusArea::DebugConsole | FocusArea::Chat) {
                     self.focus = FocusArea::Editor;
                 }
             }
             "view.output" => {
                 self.panel_visible = true;
                 self.panel_tab = PanelTab::Output;
-                if matches!(self.focus, FocusArea::Terminal | FocusArea::DebugConsole) {
+                if matches!(self.focus, FocusArea::Terminal | FocusArea::DebugConsole | FocusArea::Chat) {
                     self.focus = FocusArea::Editor;
                 }
             }
+            "view.chat" => self.chat_open(cx),
             "view.debug_console" => self.debug_open_console(cx),
             "terminal.toggle" => {
                 if self.panel_visible && self.panel_tab == PanelTab::Terminal {
                     self.panel_visible = false;
-                    if self.focus == FocusArea::Terminal {
+                    if matches!(self.focus, FocusArea::Terminal | FocusArea::Chat) {
                         self.focus = FocusArea::Editor;
                     }
                 } else {
@@ -2362,7 +2377,7 @@ impl Workbench {
             ),
             palette_focus: focus == FocusArea::Palette,
             terminal_focus: focus == FocusArea::Terminal,
-            panel_focus: matches!(focus, FocusArea::Terminal | FocusArea::DebugConsole),
+            panel_focus: matches!(focus, FocusArea::Terminal | FocusArea::DebugConsole | FocusArea::Chat),
             input_focus,
             text_input_focus: input_focus
                 || matches!(focus, FocusArea::Editor | FocusArea::Palette),

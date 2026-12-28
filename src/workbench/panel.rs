@@ -536,10 +536,13 @@ impl Workbench {
                             PanelTab::DebugConsole => {
                                 this.focus = FocusArea::DebugConsole;
                             }
+                            PanelTab::Chat => {
+                                this.focus = FocusArea::Chat;
+                            }
                             _ => {
                                 if matches!(
                                     this.focus,
-                                    FocusArea::Terminal | FocusArea::DebugConsole
+                                    FocusArea::Terminal | FocusArea::DebugConsole | FocusArea::Chat
                                 ) {
                                     this.focus = FocusArea::Editor;
                                 }
@@ -563,6 +566,12 @@ impl Workbench {
                 "panel-tab-output",
                 PanelTab::Output,
                 "Output".to_string(),
+                cx,
+            ))
+            .child(tab_btn(
+                "panel-tab-chat",
+                PanelTab::Chat,
+                "Chat".to_string(),
                 cx,
             ));
         if self.debug.has_console() {
@@ -738,7 +747,7 @@ impl Workbench {
                     cx.listener(|this, _, _, cx| {
                         cx.stop_propagation();
                         this.panel_visible = false;
-                        if matches!(this.focus, FocusArea::Terminal | FocusArea::DebugConsole) {
+                        if matches!(this.focus, FocusArea::Terminal | FocusArea::DebugConsole | FocusArea::Chat) {
                             this.focus = FocusArea::Editor;
                         }
                         cx.notify();
@@ -752,6 +761,7 @@ impl Workbench {
             PanelTab::Output => self.render_output_body(cx),
             PanelTab::DebugConsole => self.render_debug_console_body(cx),
             PanelTab::Terminal => self.render_terminal_body(cx),
+            PanelTab::Chat => self.render_chat_body(cx),
         };
         div()
             .class("panel")

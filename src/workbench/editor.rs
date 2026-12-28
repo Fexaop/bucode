@@ -456,6 +456,7 @@ impl Workbench {
             FocusArea::Explorer => self.explorer_key(e, window, cx),
             FocusArea::Terminal => self.terminal_key(e, window, cx),
             FocusArea::DebugConsole => self.debug_console_key(e, window, cx),
+            FocusArea::Chat => self.chat_key(e, window, cx),
             FocusArea::ScmInput => self.scm_key(e, window, cx),
             FocusArea::Settings => self.settings_key(e, cx),
             FocusArea::ExtensionsSearch => self.extensions_search_key(e, window, cx),

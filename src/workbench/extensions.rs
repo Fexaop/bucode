@@ -171,6 +171,7 @@ impl Workbench {
         self.ext_terminals.clear();
         self.ext_terminal_active = None;
         self.ext_lang_pending.clear();
+        self.reset_chat_state();
         self.debug.exthost_session_sent = None;
         self.debug.exthost_breakpoints_sent = None;
         self.extension_color_themes.clear();
@@ -223,6 +224,7 @@ impl Workbench {
         self.ext_terminals.clear();
         self.ext_terminal_active = None;
         self.ext_lang_pending.clear();
+        self.reset_chat_state();
         self.debug.exthost_session_sent = None;
         self.debug.exthost_breakpoints_sent = None;
         self.extension_color_themes.clear();
@@ -369,6 +371,7 @@ impl Workbench {
                 commands,
             } => {
                 self.extensions = extensions;
+                self.sync_chat_participants();
                 self.ext_context_keys.clear();
                 let key_warnings = self.rebuild_keymap();
                 if !key_warnings.is_empty() {
@@ -1139,6 +1142,21 @@ impl Workbench {
                     self.send_debug_ack(request_id, false, Some(error), Some(list));
                 }
             },
+            ExtHostEvent::ChatPart { request_id, part } => {
+                self.on_chat_part(request_id, part);
+            }
+            ExtHostEvent::ChatFollowups { request_id, items } => {
+                self.on_chat_followups(request_id, items);
+            }
+            ExtHostEvent::ChatDone {
+                request_id,
+                ok,
+                error,
+                cancelled,
+                metadata: _,
+            } => {
+                self.on_chat_done(request_id, ok, error, cancelled);
+            }
             ExtHostEvent::Exited { code } => {
                 self.exthost = None;
                 self.exthost_ready = false;
@@ -1165,6 +1183,7 @@ impl Workbench {
                 self.ext_terminals.clear();
                 self.ext_terminal_active = None;
                 self.ext_lang_pending.clear();
+                self.reset_chat_state();
                 self.debug.exthost_session_sent = None;
                 self.debug.exthost_breakpoints_sent = None;
                 self.extension_color_themes.clear();

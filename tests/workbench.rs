@@ -8,8 +8,8 @@ use blenderui::prelude::*;
 use bucode::model::document::Position;
 use bucode::model::settings::Theme;
 use bucode::workbench::{
-    BREADCRUMB_H, InputPurpose, LINE_H, Overlay, PaletteMode, SidebarView, TAB_H, TEXT_PAD,
-    TITLE_H, Workbench,
+    BREADCRUMB_H, InputPurpose, LINE_H, Overlay, PaletteMode, PanelTab, SidebarView, TAB_H,
+    TEXT_PAD, TITLE_H, Workbench,
 };
 
 static CONFIG_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -6283,6 +6283,268 @@ exports.activate = function (context) {
         trigger_palette_command(cx, w, "WB Cleanup");
         let disposed = pump_until(cx, w, &h, timeout, |wb| wb.terminal.is_none());
         assert!(disposed, "terminal.dispose did not close the terminal");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn extension_chat_participants_stream_followups_and_cancel() {
+    let dir = temp_dir("ext-chat");
+    let file = dir.join("sample.txt");
+    std::fs::write(&file, "hello\n").unwrap();
+    let cfg = temp_config("ext-chat");
+    let ext_dir = cfg.join("extensions").join("chat-ui-ext");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("package.json"),
+        r#"{
+            "name": "chat-ui-ext",
+            "publisher": "acme",
+            "version": "1.0.0",
+            "main": "index.js",
+            "contributes": {
+                "chatParticipants": [
+                    {
+                        "id": "acme.chat-ui.helper",
+                        "name": "helper",
+                        "fullName": "Chat UI Helper",
+                        "description": "Helps in tests",
+                        "isSticky": true,
+                        "commands": [
+                            { "name": "explain", "title": "Explain", "description": "Explain a topic" }
+                        ]
+                    },
+                    {
+                        "id": "acme.chat-ui.other",
+                        "name": "other",
+                        "fullName": "Other Participant",
+                        "description": "Second participant"
+                    }
+                ]
+            }
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("index.js"),
+        r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  const helper = vscode.chat.createChatParticipant('acme.chat-ui.helper', async (request, context, stream, token) => {
+    if (request.prompt === 'slow') {
+      stream.markdown('working…');
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, 5000);
+        token.onCancellationRequested(() => { clearTimeout(timer); resolve(); });
+      });
+      stream.markdown('late');
+      return { metadata: { late: true } };
+    }
+    if (request.prompt === 'error') {
+      return { errorDetails: { message: 'boom from participant' } };
+    }
+    stream.markdown('Echo: ');
+    stream.markdown(request.prompt + ' (#' + context.history.length + ')');
+    stream.progress('checking');
+    stream.anchor(vscode.Uri.file(vscode.workspace.rootPath + '/sample.txt'), 'Sample');
+    if (request.command) {
+      stream.markdown(' cmd=' + request.command);
+    }
+    return { metadata: { ok: true } };
+  });
+  helper.followupProvider = {
+    provideFollowups() {
+      return [{ prompt: 'again', label: 'Ask Again', command: 'explain' }];
+    }
+  };
+  const other = vscode.chat.createChatParticipant('acme.chat-ui.other', async (request, context, stream) => {
+    stream.markdown('Other: ' + request.prompt);
+  });
+  other.followupProvider = { provideFollowups() { return []; } };
+};
+"#,
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        let ready = pump_until(cx, w, &h, timeout, |wb| {
+            wb.exthost_ready
+                && wb.extensions.iter().any(|e| {
+                    e.chat_participants
+                        .iter()
+                        .any(|p| p.id == "acme.chat-ui.helper")
+                })
+        });
+        assert!(ready, "extension host or chat participant not ready");
+
+        trigger_palette_command(cx, w, "Show Chat");
+        let chat_open = pump_until(cx, w, &h, timeout, |wb| {
+            wb.panel_visible
+                && wb.panel_tab == PanelTab::Chat
+                && wb.focus == bucode::workbench::FocusArea::Chat
+        });
+        assert!(
+            chat_open,
+            "chat panel did not open; status={:?}",
+            wb(&h, cx).status_message
+        );
+        assert!(cx.element_bounds(w, "panel-tab-chat").is_some());
+        assert!(cx.element_bounds(w, "chat-input-row").is_some());
+        let participants = wb(&h, cx).chat_participants();
+        let helper_idx = participants
+            .iter()
+            .position(|p| p.id == "acme.chat-ui.helper")
+            .expect("helper participant");
+        let other_idx = participants
+            .iter()
+            .position(|p| p.id == "acme.chat-ui.other")
+            .expect("other participant");
+
+        // Switch participants by clicking the chips, then back to the helper.
+        let other_chip = cx
+            .element_bounds(w, &format!("chat-participant-{other_idx}"))
+            .expect("other chip");
+        cx.simulate_click(w, other_chip.origin.x + 10.0, other_chip.origin.y + 8.0);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).chat_selected_participant_id(), "acme.chat-ui.other");
+        let helper_chip = cx
+            .element_bounds(w, &format!("chat-participant-{helper_idx}"))
+            .expect("helper chip");
+        cx.simulate_click(w, helper_chip.origin.x + 10.0, helper_chip.origin.y + 8.0);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).chat_selected_participant_id(), "acme.chat-ui.helper");
+
+        // Send a prompt with Enter; streamed parts and followups appear.
+        type_str(cx, w, "hello");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let replied = pump_until(cx, w, &h, timeout, |wb| {
+            wb.chat_active_request.is_none()
+                && wb.chat_messages.iter().any(|m| {
+                    m.role == bucode::workbench::ChatRole::Assistant
+                        && m.parts
+                            .iter()
+                            .any(|p| p.kind == "markdown" && p.text.contains("Echo: hello (#0)"))
+                        && !m.followups.is_empty()
+                })
+        });
+        assert!(
+            replied,
+            "chat reply missing; messages={:?} status={:?}",
+            wb(&h, cx).chat_messages,
+            wb(&h, cx).status_message
+        );
+        assert!(cx.element_bounds(w, "chat-message-0").is_some());
+        assert!(cx.element_bounds(w, "chat-message-1").is_some());
+        assert!(cx.element_bounds(w, "chat-followup-1-0").is_some());
+
+        // Followup click sends the followup prompt and command; history grows.
+        let followup = cx.element_bounds(w, "chat-followup-1-0").unwrap();
+        cx.simulate_click(w, followup.origin.x + 10.0, followup.origin.y + 8.0);
+        cx.draw(w);
+        let followed = pump_until(cx, w, &h, timeout, |wb| {
+            wb.chat_active_request.is_none()
+                && wb.chat_messages.iter().any(|m| {
+                    m.role == bucode::workbench::ChatRole::Assistant
+                        && m.parts
+                            .iter()
+                            .any(|p| p.kind == "markdown" && p.text.contains("Echo: again (#2)"))
+                })
+        });
+        assert!(
+            followed,
+            "followup reply missing; messages={:?} status={:?}",
+            wb(&h, cx).chat_messages,
+            wb(&h, cx).status_message
+        );
+        assert!(wb(&h, cx).chat_messages.iter().any(|m| {
+            m.role == bucode::workbench::ChatRole::Assistant
+                && m.parts.iter().any(|p| p.text.contains("cmd=explain"))
+        }));
+
+        // Slash command is parsed and forwarded as request.command.
+        type_str(cx, w, "/explain why");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let commanded = pump_until(cx, w, &h, timeout, |wb| {
+            wb.chat_active_request.is_none()
+                && wb.chat_messages.iter().any(|m| {
+                    m.role == bucode::workbench::ChatRole::Assistant
+                        && m.command.as_deref() == Some("explain")
+                        && m.parts
+                            .iter()
+                            .any(|p| p.kind == "markdown" && p.text.contains("Echo: why"))
+                })
+        });
+        assert!(
+            commanded,
+            "slash command reply missing; messages={:?}",
+            wb(&h, cx).chat_messages
+        );
+
+        // errorDetails renders an error line on the assistant message.
+        type_str(cx, w, "error");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let errored = pump_until(cx, w, &h, timeout, |wb| {
+            wb.chat_active_request.is_none()
+                && wb.chat_messages.iter().any(|m| {
+                    m.role == bucode::workbench::ChatRole::Assistant
+                        && m.error.as_deref() == Some("boom from participant")
+                })
+        });
+        assert!(
+            errored,
+            "chat error missing; messages={:?}",
+            wb(&h, cx).chat_messages
+        );
+        cx.draw(w);
+        let idx = wb(&h, cx).chat_messages.len() - 1;
+        assert!(cx.element_bounds(w, &format!("chat-error-{idx}")).is_some());
+
+        // A running request shows a stop button that cancels it.
+        type_str(cx, w, "slow");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let running = pump_until(cx, w, &h, timeout, |wb| {
+            wb.chat_active_request.is_some() && wb.chat_messages.last().is_some_and(|m| m.pending)
+        });
+        assert!(running, "slow request did not start");
+        assert!(cx.element_bounds(w, "chat-stop").is_some());
+        let stop = cx.element_bounds(w, "chat-stop").unwrap();
+        cx.simulate_click(w, stop.origin.x + 8.0, stop.origin.y + 8.0);
+        cx.draw(w);
+        let cancelled = pump_until(cx, w, &h, timeout, |wb| {
+            wb.chat_active_request.is_none()
+                && wb.chat_messages.last().is_some_and(|m| {
+                    !m.pending
+                        && m.parts
+                            .iter()
+                            .any(|p| p.kind == "progress" && p.text == "Cancelled")
+                })
+        });
+        assert!(
+            cancelled,
+            "chat cancel failed; messages={:?} status={:?}",
+            wb(&h, cx).chat_messages,
+            wb(&h, cx).status_message
+        );
+
+        // Escape leaves chat input for the editor while keeping the transcript.
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        assert_eq!(
+            wb(&h, cx).focus,
+            bucode::workbench::FocusArea::Editor
+        );
+        assert!(!wb(&h, cx).chat_messages.is_empty());
     });
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);

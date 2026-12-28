@@ -147,6 +147,8 @@ function standaloneBridge() {
     },
     revealWebview() {},
     disposeWebview() {},
+    registerChatParticipant() {},
+    unregisterChatParticipant() {},
   };
 }
 
@@ -531,6 +533,7 @@ const CompletionItemKind = {
 
 const CompletionItemTag = { Deprecated: 1 };
 const CompletionTriggerKind = { Invoke: 0, TriggerCharacter: 1, TriggerForIncompleteCompletions: 2 };
+const InlineCompletionTriggerKind = { Invoke: 0, Automatic: 1 };
 const InsertTextRules = {
   KeepWhitespace: 1,
   InsertAsSnippet: 4,
@@ -566,6 +569,22 @@ class CompletionList {
   constructor(items, isIncomplete) {
     this.items = Array.isArray(items) ? items : [];
     this.isIncomplete = Boolean(isIncomplete);
+  }
+}
+
+class InlineCompletionItem {
+  constructor(insertText, range, command) {
+    this.insertText = insertText;
+    this.filterText = undefined;
+    this.range = range;
+    this.command = command;
+    this.completeBracketPairs = undefined;
+  }
+}
+
+class InlineCompletionList {
+  constructor(items) {
+    this.items = Array.isArray(items) ? items : [];
   }
 }
 
@@ -3606,6 +3625,120 @@ function lmToolMetadata(name) {
   return metadata;
 }
 
+const ChatLocation = {
+  Panel: 1,
+  Terminal: 2,
+  Notebook: 3,
+  Editor: 4,
+  Unknown: 5,
+};
+
+const ChatResultFeedbackKind = { Unhelpful: 0, Helpful: 1 };
+
+function wrapChatMarkdown(value) {
+  if (value instanceof MarkdownString) return value;
+  return new MarkdownString(value === undefined || value === null ? '' : String(value));
+}
+
+class ChatResponseMarkdownPart {
+  constructor(value) {
+    this.value = wrapChatMarkdown(value);
+  }
+}
+
+class ChatResponseFileTreePart {
+  constructor(value, baseUri) {
+    this.value = Array.isArray(value) ? value : [];
+    this.baseUri = baseUri;
+  }
+}
+
+class ChatResponseAnchorPart {
+  constructor(value, title) {
+    this.value = value;
+    this.title = title;
+  }
+}
+
+class ChatResponseProgressPart {
+  constructor(value) {
+    this.value = value === undefined || value === null ? '' : String(value);
+  }
+}
+
+class ChatResponseReferencePart {
+  constructor(value, iconPath) {
+    this.value = value;
+    this.iconPath = iconPath;
+  }
+}
+
+class ChatResponseCommandButtonPart {
+  constructor(value) {
+    this.value = value;
+  }
+}
+
+class ChatRequestTurn {
+  constructor(prompt, command, references, participant, toolReferences) {
+    this.prompt = String(prompt === undefined || prompt === null ? '' : prompt);
+    this.command = command === null ? undefined : command;
+    this.references = Array.isArray(references) ? references : [];
+    this.participant = String(participant === undefined || participant === null ? '' : participant);
+    this.toolReferences = Array.isArray(toolReferences) ? toolReferences : [];
+  }
+}
+
+class ChatResponseTurn {
+  constructor(response, result, participant, command) {
+    this.response = Array.isArray(response) ? response : [];
+    this.result = result && typeof result === 'object' ? result : {};
+    this.participant = String(participant === undefined || participant === null ? '' : participant);
+    if (command !== undefined && command !== null) this.command = command;
+  }
+}
+
+function createChatParticipant(id, handler) {
+  const participantId = String(id === undefined || id === null ? '' : id).trim();
+  if (!participantId) throw new Error('chat participant id must be a non-empty string');
+  if (typeof handler !== 'function') {
+    throw new Error('createChatParticipant requires a request handler function');
+  }
+  const feedbackEmitter = new EventEmitter();
+  const token = {};
+  let disposed = false;
+  const participant = {
+    id: participantId,
+    requestHandler: handler,
+    followupProvider: undefined,
+    onDidReceiveFeedback: feedbackEmitter.event,
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      try {
+        if (typeof bridge.unregisterChatParticipant === 'function') {
+          bridge.unregisterChatParticipant(participantId, token);
+        }
+      } catch (_err) {
+        // ignore
+      }
+      try {
+        feedbackEmitter.dispose();
+      } catch (_err) {
+        // ignore
+      }
+    },
+  };
+  if (typeof bridge.registerChatParticipant === 'function') {
+    bridge.registerChatParticipant(participantId, participant, token);
+  }
+  return participant;
+}
+
+const chat = {
+  createChatParticipant,
+};
+
 const lmMcpProviders = new Map();
 
 const lm = {
@@ -5186,6 +5319,8 @@ function registerLanguageProvider(kind, selector, provider, extra) {
 const languages = {
   registerCompletionItemProvider: (selector, provider, ...triggerCharacters) =>
     registerLanguageProvider('completion', selector, provider, { triggerCharacters }),
+  registerInlineCompletionItemProvider: (selector, provider) =>
+    registerLanguageProvider('inlineCompletion', selector, provider),
   registerHoverProvider: (selector, provider) => registerLanguageProvider('hover', selector, provider),
   registerDefinitionProvider: (selector, provider) =>
     registerLanguageProvider('definition', selector, provider),
@@ -5481,6 +5616,9 @@ const api = {
   CompletionItemTag,
   CompletionTriggerKind,
   InsertTextRules,
+  InlineCompletionItem,
+  InlineCompletionList,
+  InlineCompletionTriggerKind,
   Hover,
   DocumentSymbol,
   SymbolInformation,
@@ -5542,6 +5680,17 @@ const api = {
   QuickInputButtons,
   l10n,
   lm,
+  chat,
+  ChatLocation,
+  ChatResultFeedbackKind,
+  ChatRequestTurn,
+  ChatResponseTurn,
+  ChatResponseMarkdownPart,
+  ChatResponseFileTreePart,
+  ChatResponseAnchorPart,
+  ChatResponseProgressPart,
+  ChatResponseReferencePart,
+  ChatResponseCommandButtonPart,
   LanguageModelChatMessage,
   LanguageModelChatMessageRole,
   LanguageModelChatToolMode,

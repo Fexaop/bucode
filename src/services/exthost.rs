@@ -193,6 +193,9 @@ pub struct ExtensionInfo {
     /// `contributes.grammars` entries (resolved to absolute paths).
     #[serde(default)]
     pub grammars: Vec<GrammarContribution>,
+    /// `contributes.chatParticipants` entries.
+    #[serde(default)]
+    pub chat_participants: Vec<ChatParticipantContribution>,
     /// Whether the extension is enabled (false when disabled globally or in
     /// this workspace). Disabled extensions are listed but never activated.
     #[serde(default = "default_enabled")]
@@ -362,6 +365,39 @@ pub struct GrammarContribution {
     pub scope_name: String,
     #[serde(default)]
     pub path: PathBuf,
+    #[serde(default)]
+    pub extension: Option<String>,
+}
+
+/// One command declared by a contributed chat participant.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatParticipantCommand {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+/// One chat participant declared in an extension's
+/// `contributes.chatParticipants`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatParticipantContribution {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub full_name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub is_sticky: bool,
+    #[serde(default)]
+    pub commands: Vec<ChatParticipantCommand>,
     #[serde(default)]
     pub extension: Option<String>,
 }
@@ -776,8 +812,54 @@ pub enum ExtHostMessage {
         #[serde(default)]
         context: Value,
     },
+    /// Invoke a chat participant registered through
+    /// `vscode.chat.createChatParticipant`.
+    #[serde(rename = "chatRequest")]
+    ChatRequest {
+        id: i64,
+        participant: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command: Option<String>,
+        prompt: String,
+    },
+    /// Cancel an in-flight chat request.
+    #[serde(rename = "chatCancel")]
+    ChatCancel { id: i64 },
     #[serde(rename = "shutdown")]
     Shutdown,
+}
+
+/// One streaming response part pushed by a chat participant.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtChatPart {
+    /// `markdown`, `progress`, `anchor`, `reference`, `button`, or `filetree`.
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub uri: Option<String>,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Vec<Value>,
+}
+
+/// A followup suggestion returned by a chat participant.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtChatFollowup {
+    #[serde(default)]
+    pub prompt: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub participant: Option<String>,
+    #[serde(default)]
+    pub command: Option<String>,
 }
 
 /// Events emitted by the Bun extension host (plus `Exited`, generated when
@@ -983,6 +1065,24 @@ pub enum ExtHostEvent {
         ok: bool,
         result: Value,
         error: Option<String>,
+    },
+    /// Streaming part emitted by a chat participant.
+    ChatPart {
+        request_id: i64,
+        part: ExtChatPart,
+    },
+    /// Followup suggestions returned by a chat participant.
+    ChatFollowups {
+        request_id: i64,
+        items: Vec<ExtChatFollowup>,
+    },
+    /// A chat request finished.
+    ChatDone {
+        request_id: i64,
+        ok: bool,
+        error: Option<String>,
+        cancelled: bool,
+        metadata: Value,
     },
     /// The Bun process exited (stdout closed and the child was reaped).
     Exited { code: Option<i32> },
@@ -1422,6 +1522,27 @@ impl ExtensionHost {
     /// Cancel an in-flight `window.withProgress` task started by an extension.
     pub fn cancel_progress(&self, id: i64) -> bool {
         self.send(ExtHostMessage::ProgressCancel { id })
+    }
+
+    /// Invoke a registered chat participant.
+    pub fn send_chat_request(
+        &self,
+        id: i64,
+        participant: &str,
+        command: Option<&str>,
+        prompt: &str,
+    ) -> bool {
+        self.send(ExtHostMessage::ChatRequest {
+            id,
+            participant: participant.to_string(),
+            command: command.map(str::to_string),
+            prompt: prompt.to_string(),
+        })
+    }
+
+    /// Request cancellation of an in-flight chat request.
+    pub fn cancel_chat(&self, id: i64) -> bool {
+        self.send(ExtHostMessage::ChatCancel { id })
     }
 
     /// Notify extensions that the workbench color theme kind changed.
@@ -2131,6 +2252,39 @@ struct RawLanguageResponse {
     error: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawChatPart {
+    #[serde(default)]
+    request_id: i64,
+    #[serde(default)]
+    part: ExtChatPart,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawChatFollowups {
+    #[serde(default)]
+    request_id: i64,
+    #[serde(default)]
+    items: Vec<ExtChatFollowup>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawChatDone {
+    #[serde(default)]
+    request_id: i64,
+    #[serde(default)]
+    ok: bool,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    cancelled: bool,
+    #[serde(default)]
+    metadata: Value,
+}
+
 fn default_output_channel() -> String {
     "Extension Host".to_string()
 }
@@ -2502,6 +2656,33 @@ fn parse_event(value: Value) -> Result<Option<ExtHostEvent>, String> {
                 ok: raw.ok,
                 result: raw.result,
                 error: raw.error,
+            }
+        }
+        "chatPart" => {
+            let raw: RawChatPart = serde_json::from_value(value)
+                .map_err(|e| format!("bad chatPart event: {e}"))?;
+            ExtHostEvent::ChatPart {
+                request_id: raw.request_id,
+                part: raw.part,
+            }
+        }
+        "chatFollowups" => {
+            let raw: RawChatFollowups = serde_json::from_value(value)
+                .map_err(|e| format!("bad chatFollowups event: {e}"))?;
+            ExtHostEvent::ChatFollowups {
+                request_id: raw.request_id,
+                items: raw.items,
+            }
+        }
+        "chatDone" => {
+            let raw: RawChatDone = serde_json::from_value(value)
+                .map_err(|e| format!("bad chatDone event: {e}"))?;
+            ExtHostEvent::ChatDone {
+                request_id: raw.request_id,
+                ok: raw.ok,
+                error: raw.error,
+                cancelled: raw.cancelled,
+                metadata: raw.metadata,
             }
         }
         _ => return Ok(None),
