@@ -804,12 +804,10 @@ struct ReverseConnectContinuation {
 
 #[derive(Clone, Debug)]
 struct PendingConnect {
-    id: u64,
     is_primary: bool,
     generation: u64,
     config: LaunchConfig,
     no_debug: bool,
-    display_name: Option<String>,
     deferred: Option<DeferredPrimaryStart>,
     child_reverse: Option<ReverseConnectContinuation>,
 }
@@ -1260,11 +1258,6 @@ pub struct PendingDescriptorLaunch {
     /// Index in `compound_children` before reverse-started children; used to
     /// roll back only children started by this reverse request.
     pub reverse_start_index: Option<usize>,
-}
-
-enum ReverseStartResult {
-    Started,
-    Pending,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4439,44 +4432,53 @@ impl Workbench {
             return;
         };
         let inputs = pending.resolved_inputs.clone();
-        let mut ready = Vec::new();
-        plan.advance(&mut self.ext_request_counter, &mut ready);
         let mut failure: Option<String> = None;
-        let mut running = Vec::new();
-        for (execution_id, task) in ready {
-            let label = task.label.clone();
-            let Some(root) = root.as_deref() else {
-                failure = Some(format!(
-                    "preLaunchTask '{label}' requires a workspace folder"
-                ));
+        let mut running: Vec<String> = Vec::new();
+        'drive: loop {
+            let mut ready = Vec::new();
+            plan.advance(&mut self.ext_request_counter, &mut ready);
+            if ready.is_empty() {
                 break;
-            };
-            let execution =
-                self.debug_resolve_local_task(task, root, active_file.as_deref(), &inputs);
-            let background = execution.is_background;
-            pending.active_task_name = label.clone();
-            match self.start_extension_task(execution_id.clone(), execution, cx) {
-                Ok(()) => {
-                    if background {
-                        plan.mark_exit(&execution_id);
-                    } else {
-                        running.push(label);
+            }
+            for (execution_id, task) in ready {
+                let label = task.label.clone();
+                let Some(root) = root.as_deref() else {
+                    failure = Some(format!(
+                        "preLaunchTask '{label}' requires a workspace folder"
+                    ));
+                    break 'drive;
+                };
+                let execution =
+                    self.debug_resolve_local_task(task, root, active_file.as_deref(), &inputs);
+                let background = execution.is_background;
+                pending.active_task_name = label.clone();
+                match self.start_extension_task(execution_id.clone(), execution, cx) {
+                    Ok(()) => {
+                        if background {
+                            plan.mark_exit(&execution_id);
+                        } else if !running.contains(&label) {
+                            running.push(label);
+                        }
                     }
-                }
-                Err(error) => {
-                    failure = Some(format!("preLaunchTask '{label}' failed to start: {error}"));
-                    break;
+                    Err(error) => {
+                        failure =
+                            Some(format!("preLaunchTask '{label}' failed to start: {error}"));
+                        break 'drive;
+                    }
                 }
             }
         }
         if let Some(message) = failure {
             let mut running_ids = Vec::new();
             plan.collect_running_ids(&mut running_ids);
+            let reverse = pending.reverse.take();
+            drop(plan);
             drop(pending);
+            self.debug.pending_prelaunch_task_request = None;
             for execution_id in running_ids {
                 self.terminate_task_execution(&execution_id, cx);
             }
-            self.debug_prelaunch_task_failed(message, cx);
+            self.debug_prelaunch_fail_with_reverse(message, reverse, cx);
             return;
         }
         if plan.is_done() {
@@ -4566,24 +4568,52 @@ impl Workbench {
         }
     }
 
+    fn debug_prelaunch_fail_with_reverse(
+        &mut self,
+        message: String,
+        reverse: Option<PendingReverseResponse>,
+        cx: &mut Context<Self>,
+    ) {
+        self.debug.pending_prelaunch = None;
+        self.debug.pending_prelaunch_task_request = None;
+        if let Some(reverse) = reverse {
+            self.debug_fail_reverse_launch(reverse, message, cx);
+        } else {
+            self.debug_show_launch_error(message, cx);
+        }
+    }
+
     pub(crate) fn debug_prelaunch_task_succeeded(&mut self, cx: &mut Context<Self>) {
         self.debug.pending_prelaunch_task_request = None;
         let Some(pending) = self.debug.pending_prelaunch.take() else {
             return;
         };
         self.status_message = Some(format!("Pre-launch task '{}' completed", pending.task_name));
-        self.debug_start_launch_now(
-            pending.config,
-            pending.resolved_inputs,
-            pending.no_debug,
-            cx,
-        );
+        if let Some(reverse) = pending.reverse {
+            self.debug_start_reverse_targets(
+                reverse,
+                pending.config,
+                pending.resolved_inputs,
+                pending.no_debug,
+                cx,
+            );
+        } else {
+            self.debug_start_launch_now(
+                pending.config,
+                pending.resolved_inputs,
+                pending.no_debug,
+                cx,
+            );
+        }
     }
 
     pub(crate) fn debug_prelaunch_task_failed(&mut self, message: String, cx: &mut Context<Self>) {
-        self.debug.pending_prelaunch = None;
-        self.debug.pending_prelaunch_task_request = None;
-        self.debug_show_launch_error(message, cx);
+        let reverse = self
+            .debug
+            .pending_prelaunch
+            .take()
+            .and_then(|pending| pending.reverse);
+        self.debug_prelaunch_fail_with_reverse(message, reverse, cx);
     }
 
     pub(crate) fn debug_prelaunch_task_lookup_result(
@@ -4636,12 +4666,16 @@ impl Workbench {
                 let code = exit_code.unwrap_or(-1);
                 let mut running_ids = Vec::new();
                 plan.collect_running_ids(&mut running_ids);
+                let reverse = pending.reverse.take();
+                drop(plan);
                 drop(pending);
+                self.debug.pending_prelaunch_task_request = None;
                 for running_id in running_ids {
                     self.terminate_task_execution(&running_id, cx);
                 }
-                self.debug_prelaunch_task_failed(
+                self.debug_prelaunch_fail_with_reverse(
                     format!("preLaunchTask '{label}' exited with code {code}"),
+                    reverse,
                     cx,
                 );
                 return;
@@ -4966,70 +5000,101 @@ impl Workbench {
             self.debug.pending_descriptor = Some(pending);
             return;
         }
+        let PendingDescriptorLaunch {
+            config,
+            no_debug,
+            display_name,
+            is_primary,
+            remaining,
+            stop_all,
+            ext_start_request,
+            reverse_response,
+            reverse_start_index,
+            ..
+        } = pending;
         let spec = if let Some(error) = error {
             Err(format!("Debug adapter descriptor factory failed: {error}"))
         } else if let Some(descriptor) = descriptor {
-            self.debug_parse_descriptor_spec(&pending.config, &descriptor)
+            self.debug_parse_descriptor_spec(&config, &descriptor)
         } else {
-            self.debug_adapter_spec(&pending.config)
+            self.debug_adapter_spec(&config)
         };
         let spec = match spec {
             Ok(spec) => spec,
             Err(message) => {
-                if pending.is_primary {
+                if is_primary {
                     self.debug_show_launch_error(message.clone(), cx);
-                    if let Some(request_id) = pending.ext_start_request {
+                    if let Some(request_id) = ext_start_request {
                         self.sync_exthost_debug();
                         self.send_debug_ack(request_id, false, Some(message), None);
                     }
+                } else if let Some(response) = reverse_response {
+                    let start_index =
+                        reverse_start_index.unwrap_or(self.debug.compound_children.len());
+                    let continuation = ReverseConnectContinuation {
+                        remaining,
+                        no_debug,
+                        stop_all,
+                        response,
+                        start_index,
+                    };
+                    let message = format!("[{}] {message}", config.name);
+                    self.debug_fail_reverse_continuation(continuation, message, cx);
                 } else {
-                    let message = format!("[{}] {message}", pending.config.name);
+                    let message = format!("[{}] {message}", config.name);
                     self.debug.push_output(&message);
                     self.status_message = Some(message);
-                    if !pending.remaining.is_empty() {
-                        self.debug_start_compound_children(pending.remaining, pending.no_debug, cx);
+                    if !remaining.is_empty() {
+                        self.debug_start_compound_children(remaining, no_debug, cx);
                     }
                     cx.notify();
                 }
                 return;
             }
         };
-        if pending.is_primary {
-            let started = self.start_single_session_with_spec(
-                pending.config,
-                pending.no_debug,
-                pending.display_name,
+        if is_primary {
+            let deferred = DeferredPrimaryStart {
+                ext_start_request,
+                remaining,
+                no_debug,
+                stop_all,
+            };
+            self.start_single_session_with_spec(
+                config,
+                no_debug,
+                display_name,
                 spec,
+                deferred,
                 cx,
             );
-            if let Some(request_id) = pending.ext_start_request {
-                self.sync_exthost_debug();
-                if started {
-                    self.send_debug_ack(request_id, true, None, None);
-                } else {
-                    self.send_debug_ack(request_id, false, self.status_message.clone(), None);
-                }
-            }
-            if started {
-                self.debug.compound_stop_all = pending.stop_all;
-                if !pending.remaining.is_empty() {
-                    self.debug_start_compound_children(pending.remaining, pending.no_debug, cx);
-                }
-            }
-        } else {
-            if let Err(message) = self.start_compound_child_with_spec(
-                pending.config,
-                pending.no_debug,
+            return;
+        }
+        if let Some(response) = reverse_response {
+            let start_index = reverse_start_index.unwrap_or(self.debug.compound_children.len());
+            let continuation = ReverseConnectContinuation {
+                remaining,
+                no_debug,
+                stop_all,
+                response,
+                start_index,
+            };
+            let _ = self.start_compound_child_with_spec(
+                config,
+                no_debug,
                 spec,
-                None,
+                Some(continuation),
                 cx,
-            ) {
-                self.debug.push_output(&message);
-                self.status_message = Some(message);
-            }
-            if !pending.remaining.is_empty() {
-                self.debug_start_compound_children(pending.remaining, pending.no_debug, cx);
-            }
+            );
+            return;
+        }
+        if let Err(message) =
+            self.start_compound_child_with_spec(config, no_debug, spec, None, cx)
+        {
+            self.debug.push_output(&message);
+            self.status_message = Some(message);
+        }
+        if !remaining.is_empty() {
+            self.debug_start_compound_children(remaining, no_debug, cx);
         }
         cx.notify();
     }
@@ -5059,12 +5124,20 @@ impl Workbench {
         }
         match self.debug_adapter_spec(&config) {
             Ok(spec) => {
-                if self.start_single_session_with_spec(config, no_debug, display_name, spec, cx) {
-                    self.debug.compound_stop_all = stop_all;
-                    if !remaining.is_empty() {
-                        self.debug_start_compound_children(remaining, no_debug, cx);
-                    }
-                }
+                let deferred = DeferredPrimaryStart {
+                    ext_start_request: None,
+                    remaining,
+                    no_debug,
+                    stop_all,
+                };
+                self.start_single_session_with_spec(
+                    config,
+                    no_debug,
+                    display_name,
+                    spec,
+                    deferred,
+                    cx,
+                );
             }
             Err(message) => {
                 self.debug.status = DebugStatus::Idle;
@@ -5205,6 +5278,7 @@ impl Workbench {
         no_debug: bool,
         display_name: Option<String>,
         spec: DapSpec,
+        deferred: DeferredPrimaryStart,
         cx: &mut Context<Self>,
     ) -> bool {
         let old_active = self.debug.is_active();
@@ -5257,6 +5331,14 @@ impl Workbench {
                         .clone()
                         .unwrap_or_else(|| config.name.clone())
                 ));
+                if let Some(request_id) = deferred.ext_start_request {
+                    self.sync_exthost_debug();
+                    self.send_debug_ack(request_id, true, None, None);
+                }
+                self.debug.compound_stop_all = deferred.stop_all;
+                if !deferred.remaining.is_empty() {
+                    self.debug_start_compound_children(deferred.remaining, deferred.no_debug, cx);
+                }
                 cx.notify();
                 true
             }
@@ -5267,6 +5349,10 @@ impl Workbench {
                 self.debug.clear_session();
                 self.debug.push_output(&format!("Debug adapter error: {e}"));
                 self.status_message = Some(format!("Debug adapter failed: {e}"));
+                if let Some(request_id) = deferred.ext_start_request {
+                    self.sync_exthost_debug();
+                    self.send_debug_ack(request_id, false, self.status_message.clone(), None);
+                }
                 cx.notify();
                 false
             }
@@ -6627,10 +6713,7 @@ impl Workbench {
                     &request.arguments,
                     cx,
                 ) {
-                    Ok(ReverseStartResult::Started) => {
-                        client.respond(request.seq, &request.command, true, None, None);
-                    }
-                    Ok(ReverseStartResult::Pending) => {}
+                    Ok(()) => {}
                     Err(message) => {
                         self.debug
                             .push_output(&format!("[startDebugging] {message}"));
@@ -6661,7 +6744,7 @@ impl Workbench {
         request_command: &str,
         args: &Value,
         cx: &mut Context<Self>,
-    ) -> Result<ReverseStartResult, String> {
+    ) -> Result<(), String> {
         let config_value = args
             .get("configuration")
             .ok_or_else(|| "startDebugging requires a configuration object".to_string())?;
@@ -6813,9 +6896,33 @@ impl Workbench {
                 }
             }
         }
+        let reverse = PendingReverseResponse {
+            client: response_client.clone(),
+            request_seq,
+            command: request_command.to_string(),
+        };
         if queue.is_empty() {
-            self.debug_execute_reverse_launch(config, BTreeMap::new(), cx)?;
-            return Ok(ReverseStartResult::Started);
+            if !config.is_compound() && self.exthost_ready {
+                let root = self.workspace.root.clone();
+                let stage = ProviderResolveStage::Raw {
+                    config: config.clone(),
+                    no_debug: false,
+                };
+                if self.debug_request_provider_resolution(
+                    config.raw.clone(),
+                    root,
+                    false,
+                    stage,
+                    Some(reverse.clone()),
+                ) {
+                    self.status_message =
+                        Some(format!("Resolving debug configuration '{}'", config.name));
+                    cx.notify();
+                    return Ok(());
+                }
+            }
+            self.debug_reverse_begin_resolved(reverse, config, false, false, cx);
+            return Ok(());
         }
         if self.debug.pending_launch.is_some() {
             return Err("startDebugging: another launch is already waiting for input".into());
@@ -6825,74 +6932,11 @@ impl Workbench {
             no_debug: false,
             queue,
             resolved: BTreeMap::new(),
-            reverse: Some(PendingReverseResponse {
-                client: response_client.clone(),
-                request_seq,
-                command: request_command.to_string(),
-            }),
-            skip_provider_hooks: true,
+            reverse: Some(reverse),
+            skip_provider_hooks: false,
         });
         self.debug_prompt_next_launch_input(cx);
-        Ok(ReverseStartResult::Pending)
-    }
-
-    fn debug_execute_reverse_launch(
-        &mut self,
-        config: LaunchConfig,
-        resolved_inputs: BTreeMap<String, String>,
-        cx: &mut Context<Self>,
-    ) -> Result<(), String> {
-        let root = self.workspace.root.clone();
-        let active_file = self.active_doc().and_then(|o| o.doc.path.clone());
-        if config.is_compound() {
-            let mut members = Vec::new();
-            for name in &config.compound {
-                let member = self
-                    .debug
-                    .configs
-                    .iter()
-                    .find(|cfg| cfg.name == *name && !cfg.is_compound())
-                    .cloned()
-                    .ok_or_else(|| {
-                        format!(
-                            "Compound '{}' references unknown configuration '{}'",
-                            config.name, name
-                        )
-                    })?;
-                members.push(resolve_launch_config(
-                    &member,
-                    root.as_deref(),
-                    active_file.as_deref(),
-                    &resolved_inputs,
-                ));
-            }
-            if members.is_empty() {
-                return Err(format!("Compound '{}' has no configurations", config.name));
-            }
-            let before = self.debug.compound_children.len();
-            for member in members {
-                if let Err(message) = self.start_compound_child(member, false, cx) {
-                    while self.debug.compound_children.len() > before {
-                        if let Some(child) = self.debug.compound_children.pop() {
-                            teardown_dap_client(child.client, true);
-                        }
-                    }
-                    return Err(message);
-                }
-            }
-            if config.stop_all {
-                self.debug.compound_stop_all = true;
-            }
-            Ok(())
-        } else {
-            let resolved = resolve_launch_config(
-                &config,
-                root.as_deref(),
-                active_file.as_deref(),
-                &resolved_inputs,
-            );
-            self.start_compound_child(resolved, false, cx)
-        }
+        Ok(())
     }
 
     fn on_compound_dap_event(&mut self, generation: u64, event: DapEvent, cx: &mut Context<Self>) {
