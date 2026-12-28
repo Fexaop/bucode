@@ -5,6 +5,7 @@ use std::borrow::Cow;
 
 use blenderui::prelude::*;
 
+use super::icons;
 use super::{FocusArea, Workbench};
 
 impl Workbench {
@@ -18,7 +19,7 @@ impl Workbench {
                     this.status_message = Some("Remote: not connected".to_string());
                     cx.notify();
                 }))
-                .child("><"),
+                .child(icons::icon(icons::REMOTE)),
         );
         if self.debug.is_active() {
             let text = match self.debug.status {
@@ -43,7 +44,8 @@ impl Workbench {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.debug_open_console(cx);
                     }))
-                    .child(format!("▶ {text}")),
+                    .child(icons::icon(icons::DEBUG_START))
+                    .child(text),
             );
         }
         let (errors, warnings) = self.workspace_diagnostic_counts();
@@ -56,7 +58,10 @@ impl Workbench {
                     this.panel_tab = super::PanelTab::Problems;
                     cx.notify();
                 }))
-                .child(format!("⊗ {errors}  ⚠ {warnings}")),
+                .child(icons::icon(icons::ERROR))
+                .child(errors.to_string())
+                .child(icons::icon(icons::WARNING))
+                .child(warnings.to_string()),
         );
         let branch = self
             .git_status
@@ -81,7 +86,7 @@ impl Workbench {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.open_scm_panel(cx);
                     }))
-                    .child(img().src("assets/icons/git.svg"))
+                    .child(icons::icon(icons::SOURCE_CONTROL))
                     .child(label),
             );
         }
@@ -94,7 +99,7 @@ impl Workbench {
                         this.refresh_git(cx);
                         cx.notify();
                     }))
-                    .child("↻"),
+                    .child(icons::icon(icons::SYNC)),
             );
         }
         for (&id, progress) in &self.ext_progress {

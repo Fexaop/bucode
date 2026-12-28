@@ -23,6 +23,8 @@ html, body {
   --fg-dim: #9d9d9d;
   --fg-title: #e7e7e7;
   --fg-section: #bbbbbb;
+  --activity-fg: #d7d7d7;
+  --activity-fg-inactive: #868686;
   --hover: #2a2d2e;
   --selected: #37373d;
   --input-bg: #313131;
@@ -291,6 +293,119 @@ html, body {
   flex: 1;
 }
 
+.codicon {
+  font-family: codicon, sans-serif;
+  font-size: 16px;
+  line-height: 1;
+  font-style: normal;
+  font-weight: normal;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+
+.icon {
+  position: relative;
+}
+
+.icon-mask {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  display: block;
+}
+
+.icon-mask-overlay {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 16px;
+  height: 16px;
+}
+
+/* Codicon sizing inside workbench controls (mirrors VS Code's 16px icons). */
+.title-nav-btn .codicon { font-size: 16px; }
+.title-search .codicon { font-size: 14px; }
+.title-layout-btn .codicon { font-size: 16px; }
+.win-btn { color: var(--fg); }
+.win-btn .codicon { font-size: 16px; }
+.win-btn.close:hover { color: #ffffff; }
+.tabs-action .codicon { font-size: 16px; }
+.tab .icon .codicon { font-size: 16px; }
+.tab-close .codicon { font-size: 14px; }
+.find-btn .codicon { font-size: 14px; }
+.fold-chevron .codicon {
+  width: 100%;
+  height: 100%;
+  font-size: 12px;
+}
+.debug-arrow {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.debug-arrow .codicon { font-size: 14px; }
+.panel-tab .codicon {
+  font-size: 14px;
+  margin-right: 4px;
+}
+.panel-action .codicon { font-size: 16px; }
+.problem-icon.codicon { justify-content: flex-start; }
+.section-header .chevron .codicon { font-size: 14px; }
+.tree-row .chevron .codicon { font-size: 14px; }
+.codicon-label {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 4px;
+}
+.scm-header > .codicon { font-size: 14px; }
+.scm-refresh .codicon { font-size: 16px; }
+.scm-btn .codicon { font-size: 14px; }
+.scm-amend .codicon { font-size: 14px; }
+.setting-select {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.setting-select-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.setting-select .codicon {
+  font-size: 14px;
+  color: var(--fg-dim);
+  flex: none;
+}
+.ext-toolbar-btn .codicon { font-size: 14px; }
+.ext-gear .codicon { font-size: 14px; }
+.ext-notification-close .codicon { font-size: 14px; }
+.notification-close .codicon { font-size: 14px; }
+.ext-tree-icon-fallback .codicon { font-size: 11px; }
+.palette-row .plabel {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  min-width: 0;
+}
+.palette-check {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  font-size: 14px;
+  margin-right: 2px;
+}
+.debug-toolbar .codicon { font-size: 16px; }
+.debug-checkbox .codicon { font-size: 11px; }
+.run-config-play .codicon { font-size: 14px; }
+.var-expand.codicon { font-size: 12px; }
+.debug-row-action .codicon { font-size: 14px; }
+.chat-send .codicon { font-size: 14px; }
+
 .activity-item {
   height: 48px;
   flex: none;
@@ -299,6 +414,15 @@ html, body {
   justify-content: center;
   position: relative;
   cursor: pointer;
+  color: var(--activity-fg-inactive);
+}
+
+.activity-item:hover {
+  color: var(--activity-fg);
+}
+
+.activity-item.active {
+  color: var(--activity-fg);
 }
 
 .activity-item img {
@@ -316,6 +440,17 @@ html, body {
 .activity-item.active img {
   opacity: 1;
   filter: brightness(2.3);
+}
+
+.activity-item .codicon {
+  font-size: 24px;
+}
+
+.activity-item .activity-mask {
+  width: 24px;
+  height: 24px;
+  flex: none;
+  display: block;
 }
 
 .activity-item .activity-indicator {
@@ -595,10 +730,19 @@ html, body {
 }
 
 .activity-small {
-  height: 40px;
+  height: 48px;
 }
 
 .activity-small img {
+  width: 20px;
+  height: 20px;
+}
+
+.activity-small .codicon {
+  font-size: 20px;
+}
+
+.activity-small .activity-mask {
   width: 20px;
   height: 20px;
 }
@@ -1421,6 +1565,10 @@ html, body {
   height: 14px;
 }
 
+.status-item .codicon {
+  font-size: 14px;
+}
+
 /* ---- extension notifications ------------------------------------------ */
 
 .ext-notifications {
@@ -1750,6 +1898,8 @@ html, body {
   --fg-dim: #6f6f6f;
   --fg-title: #1d1d1d;
   --fg-section: #424242;
+  --activity-fg: #1f1f1f;
+  --activity-fg-inactive: #616161;
   --hover: #e8e8e8;
   --selected: #dce8f5;
   --input-bg: #ffffff;
@@ -1814,6 +1964,8 @@ html, body {
   --fg-dim: #d4d4d4;
   --fg-title: #ffffff;
   --fg-section: #ffffff;
+  --activity-fg: #ffffff;
+  --activity-fg-inactive: #ffffff;
   --hover: #1f1f1f;
   --selected: #0f4a85;
   --input-bg: #000000;

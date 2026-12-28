@@ -97,6 +97,18 @@ pub fn load_fonts() {
         false,
         include_bytes!("../assets/fonts/JetBrainsMono-Bold.ttf"),
     );
+    let _ = blenderui::add_font(
+        "codicon",
+        false,
+        false,
+        include_bytes!("../assets/fonts/codicon.ttf"),
+    );
+    let _ = blenderui::add_font(
+        "seti",
+        false,
+        false,
+        include_bytes!("../assets/fonts/seti.woff"),
+    );
 }
 
 fn initial_path(cli: &Cli) -> Option<PathBuf> {

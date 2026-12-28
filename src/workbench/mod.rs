@@ -10,6 +10,7 @@ mod debug;
 mod editor;
 mod extensions;
 mod git;
+mod icons;
 mod lsp;
 mod overlay;
 mod panel;

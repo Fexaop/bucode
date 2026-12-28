@@ -8,6 +8,7 @@ use blenderui::prelude::*;
 
 use crate::model::git::{self, GitChange};
 
+use super::icons;
 use super::{
     ConfirmAction, ConfirmState, FocusArea, Overlay, PaletteMode, SidebarView, Workbench,
 };
@@ -378,12 +379,7 @@ impl Workbench {
         body = body.child(
             div()
                 .class("scm-header")
-                .child(
-                    img()
-                        .src("assets/icons/git.svg")
-                        .css("width", "14px")
-                        .css("height", "14px"),
-                )
+                .child(icons::icon(icons::SOURCE_CONTROL))
                 .child(
                     div()
                         .id("scm-branch")
@@ -408,7 +404,7 @@ impl Workbench {
                                 cx.notify();
                             }),
                         )
-                        .child("↻"),
+                        .child(icons::icon(icons::REFRESH)),
                 )
                 .child(
                     div()
@@ -423,7 +419,7 @@ impl Workbench {
                             this.scm_more_open = !this.scm_more_open;
                             cx.notify();
                         }))
-                        .child("⋯"),
+                        .child(icons::icon(icons::ELLIPSIS)),
                 ),
         );
         if self.scm_more_open {
@@ -544,7 +540,14 @@ impl Workbench {
                             }
                             cx.notify();
                         }))
-                        .child(if amend { "✓ Amend" } else { "Commit" }),
+                        .child(if amend {
+                            div()
+                                .class("codicon-label")
+                                .child(icons::icon(icons::CHECK))
+                                .child("Amend")
+                        } else {
+                            div().child("Commit")
+                        }),
                 )
                 .child(
                     div()
@@ -558,7 +561,7 @@ impl Workbench {
                             this.scm_amend = !this.scm_amend;
                             cx.notify();
                         }))
-                        .child("▾"),
+                        .child(icons::icon(icons::CHEVRON_DOWN)),
                 ),
         );
 
@@ -672,7 +675,7 @@ impl Workbench {
                                 cx.notify();
                             }),
                         )
-                        .child("−"),
+                        .child(icons::icon(icons::REMOVE)),
                 );
             } else {
                 let p = change.path.clone();
@@ -699,7 +702,7 @@ impl Workbench {
                                 cx.notify();
                             }),
                         )
-                        .child("+"),
+                        .child(icons::icon(icons::ADD)),
                 );
                 row = row.child(
                     div()
@@ -722,7 +725,7 @@ impl Workbench {
                                 cx.notify();
                             }),
                         )
-                        .child("↺"),
+                        .child(icons::icon(icons::DISCARD)),
                 );
                 // Status letter moves to the far right in VS Code's SCM rows.
                 row = row.child(

@@ -8,6 +8,7 @@ use blenderui::prelude::*;
 
 use crate::model::commands::{COMMANDS, CommandGroup};
 
+use super::icons;
 use super::{PaletteMode, Workbench};
 
 const TITLEBAR_LOGO_SRC: &str = "assets/icons/logo.svg";
@@ -86,16 +87,16 @@ impl Workbench {
                     .id("title-back")
                     .class("title-nav-btn")
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child("←"),
+                    .child(icons::icon(icons::ARROW_LEFT)),
             )
             .child(
                 div()
                     .id("title-forward")
                     .class("title-nav-btn")
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child("→"),
+                    .child(icons::icon(icons::ARROW_RIGHT)),
             )
-            .child(div().class("title-search").child("⌕"))
+            .child(div().class("title-search").child(icons::icon(icons::SEARCH)))
             .child(span().class("title-center-text").child(center_text));
 
         let controls = div()
@@ -114,30 +115,30 @@ impl Workbench {
             .child(
                 div()
                     .class("title-layout-actions")
-                    .child(div().class("title-layout-btn").child("◫"))
-                    .child(div().class("title-layout-btn").child("▯"))
-                    .child(div().class("title-layout-btn").child("▤")),
+                    .child(div().class("title-layout-btn").child(icons::icon(icons::LAYOUT_SIDEBAR_LEFT)))
+                    .child(div().class("title-layout-btn").child(icons::icon(icons::LAYOUT_PANEL)))
+                    .child(div().class("title-layout-btn").child(icons::icon(icons::LAYOUT))),
             )
             .child(
                 div()
                     .id("win-min")
                     .class("win-btn")
                     .window_control_area(WindowControlArea::Min)
-                    .child(img().src("assets/icons/min.svg")),
+                    .child(icons::icon(icons::CHROME_MINIMIZE)),
             )
             .child(
                 div()
                     .id("win-max")
                     .class("win-btn")
                     .window_control_area(WindowControlArea::Max)
-                    .child(img().src("assets/icons/max.svg")),
+                    .child(icons::icon(icons::CHROME_MAXIMIZE)),
             )
             .child(
                 div()
                     .id("win-close")
                     .class("win-btn close")
                     .window_control_area(WindowControlArea::Close)
-                    .child(img().src("assets/icons/close.svg")),
+                    .child(icons::icon(icons::CHROME_CLOSE)),
             );
 
         let logo = match &*TITLEBAR_LOGO {

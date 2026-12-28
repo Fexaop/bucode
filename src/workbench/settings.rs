@@ -8,6 +8,7 @@ use crate::model::settings::{
     user_settings_path, workspace_settings_path, write_user_setting, write_workspace_setting,
 };
 
+use super::icons;
 use super::{FocusArea, InputPurpose, Overlay, PaletteMode, SettingsScope, Workbench};
 
 fn contains_ignore_ascii_case(haystack: &str, needle_lower: &str) -> bool {
@@ -157,7 +158,7 @@ impl Workbench {
                 this.focus = FocusArea::Settings;
                 cx.notify();
             }))
-            .child(span().class("settings-search-icon").child("⌕"))
+            .child(icons::icon_class(icons::SEARCH, "settings-search-icon"))
             .child(search);
 
         let scope_path = match scope {
@@ -248,7 +249,8 @@ impl Workbench {
                             .child(
                                 div()
                                     .class("setting-select")
-                                    .child(format!("{}  ▾", self.active_color_theme.label)),
+                                    .child(span().class("setting-select-label").child(self.active_color_theme.label.clone()))
+                                    .child(icons::icon(icons::CHEVRON_DOWN)),
                             ),
                     ),
             );
@@ -278,7 +280,8 @@ impl Workbench {
                             .child(
                                 div()
                                     .class("setting-select")
-                                    .child(format!("{}  ▾", self.active_icon_theme.label)),
+                                    .child(span().class("setting-select-label").child(self.active_icon_theme.label.clone()))
+                                    .child(icons::icon(icons::CHEVRON_DOWN)),
                             ),
                     ),
             );
@@ -380,7 +383,12 @@ impl Workbench {
                     .child(
                         div()
                             .class("setting-control")
-                            .child(div().class("setting-select").child(format!("{}  ▾", s.auto_save))),
+                            .child(
+                                div()
+                                    .class("setting-select")
+                                    .child(span().class("setting-select-label").child(s.auto_save.clone()))
+                                    .child(icons::icon(icons::CHEVRON_DOWN)),
+                            ),
                     ),
             );
         }
@@ -410,7 +418,12 @@ impl Workbench {
                     .child(
                         div()
                             .class("setting-control")
-                            .child(div().class("setting-select").child(format!("{value} ms  ▾"))),
+                            .child(
+                                div()
+                                    .class("setting-select")
+                                    .child(span().class("setting-select-label").child(format!("{value} ms")))
+                                    .child(icons::icon(icons::CHEVRON_DOWN)),
+                            ),
                     ),
             );
         }

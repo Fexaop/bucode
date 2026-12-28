@@ -9,6 +9,7 @@ use crate::model::commands::COMMANDS;
 use crate::model::fuzzy::{FuzzyMatcher, highlight_runs};
 use crate::model::settings::Theme;
 
+use super::icons;
 use super::{
     ConfirmAction, ConfirmState, ExtInputState, ExtPickState, FocusArea, InputPurpose, InputState,
     Overlay, PaletteItem, PaletteMode, PalettePayload, PaletteState, Workbench,
@@ -1299,15 +1300,16 @@ impl Workbench {
                 } else {
                     "palette-row"
                 };
-                let mut label = String::new();
+                let mut label = span().class("plabel");
                 if state.can_pick_many {
-                    label.push_str(if state.checked.get(item_idx).copied().unwrap_or(false) {
-                        "☑ "
-                    } else {
-                        "☐ "
-                    });
+                    let checked = state.checked.get(item_idx).copied().unwrap_or(false);
+                    label = label.child(
+                        span()
+                            .class("palette-check codicon")
+                            .child(if checked { icons::CHECK } else { "" }),
+                    );
                 }
-                label.push_str(&item.label);
+                label = label.child(item.label.clone());
                 let mut detail_parts: Vec<String> = Vec::new();
                 if !item.description.is_empty() {
                     detail_parts.push(item.description.clone());
@@ -1331,7 +1333,7 @@ impl Workbench {
                             this.click_ext_pick_row(vis, cx);
                         }),
                     )
-                    .child(span().class("plabel").child(label));
+                    .child(label);
                 if !detail_parts.is_empty() {
                     row = row.child(span().class("pdetail").child(detail_parts.join(" · ")));
                 }

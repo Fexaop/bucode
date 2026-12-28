@@ -11,6 +11,7 @@ use crate::model::workspace::{
     SearchOptions, search_text_in_files_with_options,
 };
 
+use super::icons;
 use super::{
     ContextMenuState, ContextMenuTarget, FocusArea, SidebarView, Workbench,
 };
@@ -60,26 +61,14 @@ impl Workbench {
             self.normalize_extension_sidebar_selection();
         }
         let items: [(SidebarView, &str, &str); 5] = [
-            (
-                SidebarView::Explorer,
-                "Explorer",
-                "assets/icons/explorer.svg",
-            ),
-            (SidebarView::Search, "Search", "assets/icons/search.svg"),
-            (
-                SidebarView::SourceControl,
-                "Source Control",
-                "assets/icons/git.svg",
-            ),
-            (SidebarView::Run, "Run", "assets/icons/run.svg"),
-            (
-                SidebarView::Extensions,
-                "Extensions",
-                "assets/icons/extensions.svg",
-            ),
+            (SidebarView::Explorer, "Explorer", icons::FILES),
+            (SidebarView::Search, "Search", icons::SEARCH),
+            (SidebarView::SourceControl, "Source Control", icons::SOURCE_CONTROL),
+            (SidebarView::Run, "Run", icons::DEBUG_ALT),
+            (SidebarView::Extensions, "Extensions", icons::EXTENSIONS),
         ];
         let mut bar = div().class("activity-bar");
-        for (view, title, icon) in items {
+        for (view, title, glyph) in items {
             let active = self.sidebar_visible && self.sidebar == view;
             let class = if active {
                 "activity-item active"
@@ -107,7 +96,7 @@ impl Workbench {
                     cx.notify();
                 }))
                 .child(div().class("activity-indicator"))
-                .child(img().src(icon));
+                .child(icons::icon(glyph));
             if view == SidebarView::SourceControl {
                 let count = self.git_status.change_count();
                 if count > 0 {
@@ -144,16 +133,17 @@ impl Workbench {
                     cx.notify();
                 }))
                 .child(div().class("activity-indicator"));
-            if let Some(icon) = container.icon.as_ref().filter(|p| p.exists()) {
-                item = item.child(img().src(icon.to_string_lossy().into_owned()));
+            let mask_path = container
+                .icon
+                .as_deref()
+                .and_then(icons::readable_mask_path);
+            if let Some(mask) = mask_path
+                .as_deref()
+                .and_then(|path| icons::mask_icon(path, "activity-mask"))
+            {
+                item = item.child(mask);
             } else {
-                let letter = container
-                    .title
-                    .chars()
-                    .find(|c| c.is_alphanumeric())
-                    .map(|c| c.to_ascii_uppercase().to_string())
-                    .unwrap_or_else(|| "E".to_string());
-                item = item.child(div().class("ext-activity-glyph").child(letter));
+                item = item.child(icons::icon(icons::EXTENSIONS));
             }
             bar = bar.child(item);
         }
@@ -169,7 +159,7 @@ impl Workbench {
                         this.status_message = Some("Remote: not connected".to_string());
                         cx.notify();
                     }))
-                    .child(img().src("assets/icons/remote.svg")),
+                    .child(icons::icon(icons::REMOTE)),
             )
             .child(
                 div()
@@ -179,7 +169,7 @@ impl Workbench {
                         this.status_message = Some("Accounts: local profile".to_string());
                         cx.notify();
                     }))
-                    .child(img().src("assets/icons/accounts.svg")),
+                    .child(icons::icon(icons::ACCOUNT)),
             )
             .child(
                 div()
@@ -193,7 +183,7 @@ impl Workbench {
                         this.open_settings_view(cx);
                     }))
                     .child(div().class("activity-indicator"))
-                    .child(img().src("assets/icons/settings.svg")),
+                    .child(icons::icon(icons::SETTINGS_GEAR)),
             );
         bar
     }
@@ -240,7 +230,7 @@ impl Workbench {
                                 this.open_palette(super::PaletteMode::Command);
                                 cx.notify();
                             }))
-                            .child("···"),
+                            .child(icons::icon(icons::ELLIPSIS)),
                     ),
             )
             .child(body)
@@ -298,7 +288,7 @@ impl Workbench {
                 .child(
                     div()
                         .class("chevron")
-                        .child(img().src("assets/icons/chevron-down.svg")),
+                        .child(icons::icon(icons::CHEVRON_DOWN)),
                 )
                 .child("Open Editors"),
         );
@@ -360,7 +350,7 @@ impl Workbench {
                 .child(
                     div()
                         .class("chevron")
-                        .child(img().src("assets/icons/chevron-down.svg")),
+                        .child(icons::icon(icons::CHEVRON_DOWN)),
                 )
                 .child(root_name),
         );
@@ -413,12 +403,12 @@ impl Workbench {
 
             if is_dir {
                 let chev = if row.expanded {
-                    "assets/icons/chevron-down.svg"
+                    icons::CHEVRON_DOWN
                 } else {
-                    "assets/icons/chevron-right.svg"
+                    icons::CHEVRON_RIGHT
                 };
                 row_el = row_el
-                    .child(div().class("chevron").child(img().src(chev)))
+                    .child(div().class("chevron").child(icons::icon(chev)))
                     .child(self.folder_icon_for(&row.name, row.expanded))
                     .child(div().class("tree-label").child(row.name.clone()));
             } else {
@@ -442,7 +432,7 @@ impl Workbench {
                         .child(
                             div()
                                 .class("chevron")
-                                .child(img().src("assets/icons/chevron-right.svg")),
+                                .child(icons::icon(icons::CHEVRON_RIGHT)),
                         )
                         .child("Outline"),
                 )
@@ -453,7 +443,7 @@ impl Workbench {
                         .child(
                             div()
                                 .class("chevron")
-                                .child(img().src("assets/icons/chevron-right.svg")),
+                                .child(icons::icon(icons::CHEVRON_RIGHT)),
                         )
                         .child("Timeline"),
                 ),
@@ -477,7 +467,7 @@ impl Workbench {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.debug_run_start(false, cx);
                     }))
-                    .child(span().class("run-play").child("▶"))
+                    .child(icons::icon_class(icons::PLAY, "run-play"))
                     .child("Run and Debug"),
             );
             empty = empty.child(
@@ -537,7 +527,7 @@ impl Workbench {
                                 this.start_debugging(false, cx);
                             }),
                         )
-                        .child("▶"),
+                        .child(icons::icon(icons::PLAY)),
                 )
                 .child(
                     div()
@@ -648,7 +638,7 @@ impl Workbench {
                 div()
                     .id("run-variables")
                     .class("section-header run-section")
-                    .child(div().class("chevron").child("▾"))
+                    .child(div().class("chevron").child(icons::icon(icons::CHEVRON_DOWN)))
                     .child("Variables"),
             );
             let (selected_paused, selected_scopes) = if let Some(child) =
@@ -675,7 +665,7 @@ impl Workbench {
                         div()
                             .id(format!("run-scope-{si}"))
                             .class("run-scope")
-                            .child("▾")
+                            .child(icons::icon(icons::CHEVRON_DOWN))
                             .child(
                                 span()
                                     .id(format!("debug-scope-{si}"))
@@ -720,7 +710,7 @@ impl Workbench {
                 div()
                     .id("run-watch")
                     .class("section-header run-section")
-                    .child(div().class("chevron").child("▾"))
+                    .child(div().class("chevron").child(icons::icon(icons::CHEVRON_DOWN)))
                     .child("Watch")
                     .child(
                         div()
@@ -757,9 +747,9 @@ impl Workbench {
                         && self.debug.expanded_vars.contains(&watch_ref);
                     let expand_glyph = if has_children {
                         if expanded {
-                            "▾"
+                            icons::CHEVRON_DOWN
                         } else {
-                            "▸"
+                            icons::CHEVRON_RIGHT
                         }
                     } else {
                         ""
@@ -770,7 +760,7 @@ impl Workbench {
                         .child(
                             span()
                                 .id(format!("watch-expand-{i}"))
-                                .class("var-expand")
+                                .class(if has_children { "codicon var-expand" } else { "var-expand" })
                                 .child(expand_glyph),
                         )
                         .child(span().class("debug-watch-expr").child(expression))
@@ -786,7 +776,7 @@ impl Workbench {
                                     this.debug_prompt_edit_watch(i, &edit_expression, cx);
                                     cx.notify();
                                 }))
-                                .child("✎"),
+                                .child(icons::icon(icons::EDIT)),
                         )
                         .child(
                             div()
@@ -798,7 +788,7 @@ impl Workbench {
                                     this.debug_remove_watch(i, cx);
                                     cx.notify();
                                 }))
-                                .child("×"),
+                                .child(icons::icon(icons::CLOSE)),
                         );
                     if has_children {
                         row = row.on_click(cx.listener(move |this, _, _, cx| {
@@ -825,7 +815,7 @@ impl Workbench {
                 div()
                     .id("run-callstack")
                     .class("section-header run-section")
-                    .child(div().class("chevron").child("▾"))
+                    .child(div().class("chevron").child(icons::icon(icons::CHEVRON_DOWN)))
                     .child("Call Stack"),
             );
             let (stack_paused, frames, selected_frame) = if let Some(child) =
@@ -895,7 +885,7 @@ impl Workbench {
                 div()
                     .id("run-breakpoints")
                     .class("section-header run-section")
-                    .child(div().class("chevron").child("▾"))
+                    .child(div().class("chevron").child(icons::icon(icons::CHEVRON_DOWN)))
                     .child(format!("Breakpoints {}", bps.len())),
             );
             if bps.is_empty() {
@@ -953,7 +943,7 @@ impl Workbench {
                 } else {
                     "debug-checkbox"
                 };
-                let check_mark = if bp.enabled { "✓" } else { "" };
+                let check_mark = if bp.enabled { icons::icon(icons::CHECK) } else { div() };
                 let dot_class = if !bp.enabled {
                     "run-bp-dot muted"
                 } else if session_live && !bp.verified {
@@ -1019,7 +1009,7 @@ impl Workbench {
                                             );
                                             cx.notify();
                                         }))
-                                        .child("×"),
+                                        .child(icons::icon(icons::CLOSE)),
                                 ),
                         ),
                 );
@@ -1073,7 +1063,7 @@ impl Workbench {
                 } else {
                     "debug-checkbox"
                 };
-                let check_mark = if bp.enabled { "✓" } else { "" };
+                let check_mark = if bp.enabled { icons::icon(icons::CHECK) } else { div() };
                 let dot_class = if !bp.enabled {
                     "run-bp-dot muted"
                 } else if self.debug.is_active() && !bp.verified {
@@ -1136,7 +1126,7 @@ impl Workbench {
                                             this.debug_prompt_edit_function_condition(fi, cx);
                                             cx.notify();
                                         }))
-                                        .child("✎"),
+                                        .child(icons::icon(icons::EDIT)),
                                 )
                                 .child(
                                     div()
@@ -1148,7 +1138,7 @@ impl Workbench {
                                             this.debug_remove_function_breakpoint(fi, cx);
                                             cx.notify();
                                         }))
-                                        .child("×"),
+                                        .child(icons::icon(icons::CLOSE)),
                                 ),
                         ),
                 );
@@ -1160,7 +1150,7 @@ impl Workbench {
                 } else {
                     "debug-checkbox"
                 };
-                let check_mark = if bp.enabled { "✓" } else { "" };
+                let check_mark = if bp.enabled { icons::icon(icons::CHECK) } else { div() };
                 let dot_class = if !bp.enabled {
                     "run-bp-dot muted"
                 } else if self.debug.is_active() && !bp.verified {
@@ -1213,7 +1203,7 @@ impl Workbench {
                                             this.debug_remove_data_breakpoint(di, cx);
                                             cx.notify();
                                         }))
-                                        .child("×"),
+                                        .child(icons::icon(icons::CLOSE)),
                                 ),
                         ),
                 );
@@ -1225,7 +1215,7 @@ impl Workbench {
                 div()
                     .id("run-exception-filters")
                     .class("section-header run-section")
-                    .child(div().class("chevron").child("▾"))
+                    .child(div().class("chevron").child(icons::icon(icons::CHEVRON_DOWN)))
                     .child("Exception Breakpoints"),
             );
             let filters = self.debug.exception_filters.clone();
@@ -1235,7 +1225,7 @@ impl Workbench {
                 } else {
                     "debug-checkbox"
                 };
-                let check_mark = if filter.selected { "✓" } else { "" };
+                let check_mark = if filter.selected { icons::icon(icons::CHECK) } else { div() };
                 let meta = filter.condition_description.clone().unwrap_or_default();
                 body = body.child(
                     div()
@@ -1289,9 +1279,9 @@ impl Workbench {
             let child_ref = var.variables_reference;
             let expand_glyph = if has_children {
                 if is_expanded {
-                    "▾"
+                    icons::CHEVRON_DOWN
                 } else {
-                    "▸"
+                    icons::CHEVRON_RIGHT
                 }
             } else {
                 ""
@@ -1303,7 +1293,7 @@ impl Workbench {
                 .child(
                     span()
                         .id(format!("var-expand-{item_path}"))
-                        .class("var-expand")
+                        .class(if has_children { "codicon var-expand" } else { "var-expand" })
                         .child(expand_glyph),
                 )
                 .child(span().class("run-var-name").child(var.name.clone()))
@@ -1328,7 +1318,7 @@ impl Workbench {
                             cx,
                         );
                     }))
-                    .child("✎"),
+                    .child(icons::icon(icons::EDIT)),
             );
             let data_name = var.name.clone();
             inner = inner.child(
@@ -1345,7 +1335,7 @@ impl Workbench {
                         );
                         cx.notify();
                     }))
-                    .child("◈"),
+                    .child(icons::icon(icons::DEBUG_BREAKPOINT_DATA)),
             );
             if has_children {
                 inner = inner.on_click(cx.listener(move |this, _, _, cx| {
@@ -1392,7 +1382,7 @@ impl Workbench {
                     .child(
                         div()
                             .class("debug-var-row var-more-row")
-                            .child(span().class("var-expand").child("⋯"))
+                            .child(span().class("codicon var-expand").child(icons::ELLIPSIS))
                             .child(span().class("run-var-name").child(label)),
                     ),
             );
@@ -1421,7 +1411,7 @@ impl Workbench {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.debug_continue(cx);
                     }))
-                    .child("▶"),
+                    .child(icons::icon(icons::DEBUG_CONTINUE)),
             );
         } else {
             bar = bar.child(
@@ -1432,7 +1422,7 @@ impl Workbench {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.debug_pause(cx);
                     }))
-                    .child("⏸"),
+                    .child(icons::icon(icons::DEBUG_PAUSE)),
             );
         }
         let step = |id: &'static str, glyph: &'static str, title: &'static str, action: u8| {
@@ -1444,7 +1434,7 @@ impl Workbench {
                     "debug-btn disabled"
                 })
                 .title(title)
-                .child(glyph);
+                .child(icons::icon(glyph));
             if paused {
                 b = b.on_click(cx.listener(move |this, _, _, cx| match action {
                     0 => this.debug_step_over(cx),
@@ -1455,9 +1445,9 @@ impl Workbench {
             b
         };
         bar = bar
-            .child(step("debug-step-over", "↷", "Step Over (F10)", 0))
-            .child(step("debug-step-into", "↓", "Step Into (F11)", 1))
-            .child(step("debug-step-out", "↑", "Step Out (Shift+F11)", 2))
+            .child(step("debug-step-over", icons::DEBUG_STEP_OVER, "Step Over (F10)", 0))
+            .child(step("debug-step-into", icons::DEBUG_STEP_INTO, "Step Into (F11)", 1))
+            .child(step("debug-step-out", icons::DEBUG_STEP_OUT, "Step Out (Shift+F11)", 2))
             .child(
                 div()
                     .id("debug-restart")
@@ -1466,7 +1456,7 @@ impl Workbench {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.debug_restart(cx);
                     }))
-                    .child("↻"),
+                    .child(icons::icon(icons::DEBUG_RESTART)),
             )
             .child(
                 div()
@@ -1476,7 +1466,7 @@ impl Workbench {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.debug_stop(cx);
                     }))
-                    .child("■"),
+                    .child(icons::icon(icons::DEBUG_STOP)),
             );
         Some(bar)
     }

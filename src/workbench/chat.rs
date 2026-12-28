@@ -5,6 +5,7 @@ use blenderui::prelude::*;
 
 use crate::services::exthost::{ExtChatFollowup, ExtChatPart};
 
+use super::icons;
 use super::{FocusArea, PanelTab, Workbench, delete_word_backward, delete_word_forward};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -737,7 +738,7 @@ impl Workbench {
                     .id("chat-stop")
                     .class("chat-send chat-stop")
                     .title("Stop")
-                    .child("■")
+                    .child(icons::icon(icons::DEBUG_STOP))
                     .on_click(cx.listener(|this, _, _, cx| {
                         cx.stop_propagation();
                         this.cancel_active_chat(cx);
@@ -749,7 +750,7 @@ impl Workbench {
                 .id("chat-send")
                 .class("chat-send")
                 .title("Send")
-                .child("➤")
+                .child(icons::icon(icons::SEND))
                 .on_click(cx.listener(|this, _, _, cx| {
                     cx.stop_propagation();
                     this.submit_chat_input(cx);
