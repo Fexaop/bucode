@@ -7,6 +7,16 @@ license = "GPL-3.0-or-later"
 
 [dependencies]
 blenderui = "0.6"
+dapts = "0.0.6"
+globset = { version = "0.4.22", default-features = false }
+jsonc-parser = { version = "0.35.0", features = ["serde_json"] }
+lsp-server = "0.10.0"
+lsp-types = "0.97.0"
+nucleo-matcher = "0.3.1"
+quick-xml = "0.43.0"
+tl = "0.7.8"
+vte = "0.15.0"
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 memchr = "2"
 png = "0.18"
 notify = "8"
