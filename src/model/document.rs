@@ -1719,22 +1719,6 @@ impl TextDocument {
         true
     }
 
-    fn matching_close(ch: char) -> Option<char> {
-        match ch {
-            '(' => Some(')'),
-            '[' => Some(']'),
-            '{' => Some('}'),
-            '"' => Some('"'),
-            '\'' => Some('\''),
-            '`' => Some('`'),
-            _ => None,
-        }
-    }
-
-    fn is_closing(ch: char) -> bool {
-        matches!(ch, ')' | ']' | '}' | '"' | '\'' | '`')
-    }
-
     /// Typing a character from the keyboard: auto-closes configured pairs and
     /// quotes, overtypes a matching closing character, and otherwise inserts
     /// normally.
