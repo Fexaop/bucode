@@ -1515,6 +1515,9 @@ pub struct TaskTerminal {
 #[derive(Clone, Debug)]
 pub struct CompletionState {
     pub items: Vec<CompletionItem>,
+    /// Lowercased `filter_text` for each item, computed once when the list is
+    /// built/merged so per-keystroke filtering does not allocate.
+    pub filter_text_lower: Vec<String>,
     /// Indices into `items` that match `query`, in server order.
     pub filtered: Vec<usize>,
     pub selected: usize,

@@ -23,7 +23,7 @@ use crate::model::syntax::{Language, TokenKind};
 use crate::model::viewmap::WrapLayout;
 use crate::services::lsp::{
     CompletionItem, Diagnostic, LspCallback, LspClient, LspEvent, LspLocation, LspPosition,
-    LspRange, LspRequestTag, ResourceOperationKind, ServerSpec,
+    LspRange, LspRequestTag, MAX_COMPLETION_ITEMS, ResourceOperationKind, ServerSpec,
     SignatureHelpData, TextEdit, WorkspaceEdit, command_available, parse_code_actions,
     parse_color_informations, parse_color_presentations, parse_completion_list,
     parse_document_highlights, parse_document_links, parse_folding_ranges,
@@ -3022,11 +3022,16 @@ impl Workbench {
                     .map(|it| (it.label.clone(), it.detail.clone(), it.insert_text.clone()))
                     .collect();
                 for item in items {
+                    if state.items.len() >= MAX_COMPLETION_ITEMS {
+                        break;
+                    }
                     if seen.insert((
                         item.label.clone(),
                         item.detail.clone(),
                         item.insert_text.clone(),
                     )) {
+                        state.filter_text_lower
+                            .push(item.filter_text.to_lowercase());
                         state.items.push(item);
                     }
                 }
@@ -3052,8 +3057,11 @@ impl Workbench {
             return;
         }
         let mut seen = std::collections::HashSet::new();
-        let mut deduped = Vec::with_capacity(items.len());
+        let mut deduped = Vec::with_capacity(items.len().min(MAX_COMPLETION_ITEMS));
         for item in items {
+            if deduped.len() >= MAX_COMPLETION_ITEMS {
+                break;
+            }
             if seen.insert((item.label.clone(), item.insert_text.clone())) {
                 deduped.push(item);
             }
@@ -3063,8 +3071,13 @@ impl Workbench {
         } else {
             String::new()
         };
+        let filter_text_lower = deduped
+            .iter()
+            .map(|item| item.filter_text.to_lowercase())
+            .collect();
         let mut state = CompletionState {
             items: deduped,
+            filter_text_lower,
             filtered: Vec::new(),
             selected: 0,
             query,
@@ -3856,15 +3869,19 @@ impl Workbench {
 
     fn refilter_completion(state: &mut CompletionState) {
         let q = state.query.to_lowercase();
-        state.filtered = state
-            .items
+        let items = &state.items;
+        let lowers = &state.filter_text_lower;
+        state.filtered = items
             .iter()
             .enumerate()
-            .filter(|(_, item)| {
+            .filter(|(i, item)| {
                 if q.is_empty() {
                     return true;
                 }
-                let hay = item.filter_text.to_lowercase();
+                let hay = lowers
+                    .get(*i)
+                    .map(String::as_str)
+                    .unwrap_or(item.filter_text.as_str());
                 hay.starts_with(&q) || hay.contains(&q)
             })
             .map(|(i, _)| i)
@@ -5243,6 +5260,47 @@ mod tests {
         assert_eq!(bounded.len(), 1);
         assert!(bounded[0].label.len() <= MAX_INLAY_LABEL_BYTES);
         assert!(bounded[0].tooltip.len() <= MAX_INLAY_TOOLTIP_BYTES);
+    }
+
+    #[test]
+    fn completion_filter_uses_precomputed_lowercase_text() {
+        let item = |label: &str, filter_text: &str| CompletionItem {
+            label: label.to_string(),
+            detail: String::new(),
+            insert_text: label.to_string(),
+            filter_text: filter_text.to_string(),
+            kind: None,
+            documentation: String::new(),
+            text_edit: None,
+            additional_text_edits: Vec::new(),
+            command: None,
+        };
+        let mut state = CompletionState {
+            items: vec![
+                item("Alpha", "Älpha"),
+                item("Beta", "beta"),
+                item("Other", "other"),
+            ],
+            filter_text_lower: vec!["älpha".into(), "beta".into(), "other".into()],
+            filtered: Vec::new(),
+            selected: 1,
+            query: "ÄL".into(),
+            prefix_start: Position::new(0, 0),
+            pos: Position::new(0, 2),
+            path: PathBuf::from("/tmp/a.rs"),
+            auto: false,
+            version: 1,
+            is_incomplete: false,
+        };
+        Workbench::refilter_completion(&mut state);
+        assert_eq!(state.filtered, vec![0]);
+        assert_eq!(state.selected, 0);
+        state.query = "ET".into();
+        Workbench::refilter_completion(&mut state);
+        assert_eq!(state.filtered, vec![1]);
+        state.query.clear();
+        Workbench::refilter_completion(&mut state);
+        assert_eq!(state.filtered, vec![0, 1, 2]);
     }
 
     #[test]
