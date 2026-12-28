@@ -10,7 +10,7 @@
 //! `UiSender`; this module itself has no UI dependency beyond `serde`.
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -18,6 +18,7 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+use lsp_server::{Message, Notification, Request, RequestId, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -33,27 +34,248 @@ pub struct ServerSpec {
     pub root: Option<PathBuf>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextDocumentSyncKind {
+    #[default]
+    Incremental,
+    Full,
+    None,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderCapability {
+    pub enabled: bool,
+    pub trigger_characters: Vec<String>,
+    pub resolve: bool,
+}
+
+impl Default for ProviderCapability {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            trigger_characters: Vec::new(),
+            resolve: false,
+        }
+    }
+}
+
+/// Parsed subset of LSP `ServerCapabilities`.
+///
+/// Capability gating is deliberately permissive: a missing or `null` key
+/// leaves the corresponding feature enabled, and only an explicit `false`
+/// (or an explicit `null`/`false` inside `textDocumentSync`) disables it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerCapabilities {
+    pub sync_kind: TextDocumentSyncKind,
+    pub open_close: bool,
+    pub save: bool,
+    pub save_include_text: bool,
+    pub completion: ProviderCapability,
+    pub signature_help: ProviderCapability,
+    pub on_type_formatting: ProviderCapability,
+    pub hover: bool,
+    pub definition: bool,
+    pub references: bool,
+    pub document_symbol: bool,
+    pub workspace_symbol: bool,
+    pub formatting: bool,
+    pub range_formatting: bool,
+    pub rename: bool,
+    pub code_action: bool,
+    pub execute_command: bool,
+    pub document_highlight: bool,
+    pub document_link: bool,
+    pub document_color: bool,
+    pub selection_range: bool,
+}
+
+impl Default for ServerCapabilities {
+    fn default() -> Self {
+        Self {
+            sync_kind: TextDocumentSyncKind::Incremental,
+            open_close: true,
+            save: true,
+            save_include_text: false,
+            completion: ProviderCapability::default(),
+            signature_help: ProviderCapability::default(),
+            on_type_formatting: ProviderCapability::default(),
+            hover: true,
+            definition: true,
+            references: true,
+            document_symbol: true,
+            workspace_symbol: true,
+            formatting: true,
+            range_formatting: true,
+            rename: true,
+            code_action: true,
+            execute_command: true,
+            document_highlight: true,
+            document_link: true,
+            document_color: true,
+            selection_range: true,
+        }
+    }
+}
+
+fn capability_key_enabled(caps: &serde_json::Map<String, Value>, key: &str) -> bool {
+    match caps.get(key) {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(enabled)) => *enabled,
+        Some(_) => true,
+    }
+}
+
+fn provider_capability(caps: &serde_json::Map<String, Value>, key: &str) -> ProviderCapability {
+    if !capability_key_enabled(caps, key) {
+        return ProviderCapability {
+            enabled: false,
+            ..ProviderCapability::default()
+        };
+    }
+    let Some(Value::Object(obj)) = caps.get(key) else {
+        return ProviderCapability::default();
+    };
+    let mut trigger_characters = Vec::new();
+    if let Some(list) = obj.get("triggerCharacters").and_then(Value::as_array) {
+        for item in list {
+            if let Some(text) = item.as_str() {
+                if !text.is_empty() {
+                    trigger_characters.push(text.to_string());
+                }
+            }
+        }
+    }
+    if let Some(first) = obj.get("firstTriggerCharacter").and_then(Value::as_str) {
+        if !first.is_empty() && !trigger_characters.iter().any(|c| c == first) {
+            trigger_characters.push(first.to_string());
+        }
+    }
+    if let Some(list) = obj.get("moreTriggerCharacter").and_then(Value::as_array) {
+        for item in list {
+            if let Some(text) = item.as_str() {
+                if !text.is_empty() && !trigger_characters.iter().any(|c| c == text) {
+                    trigger_characters.push(text.to_string());
+                }
+            }
+        }
+    }
+    let resolve = obj
+        .get("resolveProvider")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    ProviderCapability {
+        enabled: true,
+        trigger_characters,
+        resolve,
+    }
+}
+
+fn sync_kind_from_value(value: Option<&Value>) -> TextDocumentSyncKind {
+    match value.and_then(Value::as_i64) {
+        Some(0) => TextDocumentSyncKind::None,
+        Some(1) => TextDocumentSyncKind::Full,
+        _ => TextDocumentSyncKind::Incremental,
+    }
+}
+
+impl ServerCapabilities {
+    pub fn parse(caps: Option<&Value>) -> Self {
+        let mut out = Self::default();
+        let Some(Value::Object(caps)) = caps else {
+            return out;
+        };
+        if let Some(sync) = caps.get("textDocumentSync") {
+            match sync {
+                Value::Null => {}
+                Value::Number(_) => {
+                    out.sync_kind = sync_kind_from_value(Some(sync));
+                    out.open_close = true;
+                    out.save = true;
+                }
+                Value::Object(opts) => {
+                    if opts.contains_key("change") {
+                        out.sync_kind = sync_kind_from_value(opts.get("change"));
+                    } else {
+                        out.sync_kind = TextDocumentSyncKind::Incremental;
+                    }
+                    if let Some(open_close) = opts.get("openClose") {
+                        out.open_close = open_close.as_bool().unwrap_or(false);
+                    }
+                    match opts.get("save") {
+                        None => out.save = true,
+                        Some(Value::Bool(enabled)) => out.save = *enabled,
+                        Some(Value::Object(save_opts)) => {
+                            out.save = true;
+                            out.save_include_text = save_opts
+                                .get("includeText")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                        }
+                        Some(Value::Null) => out.save = false,
+                        Some(_) => out.save = true,
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.completion = provider_capability(caps, "completionProvider");
+        out.signature_help = provider_capability(caps, "signatureHelpProvider");
+        out.on_type_formatting = provider_capability(caps, "onTypeFormattingProvider");
+        out.hover = capability_key_enabled(caps, "hoverProvider");
+        out.definition = capability_key_enabled(caps, "definitionProvider");
+        out.references = capability_key_enabled(caps, "referencesProvider");
+        out.document_symbol = capability_key_enabled(caps, "documentSymbolProvider");
+        out.workspace_symbol = capability_key_enabled(caps, "workspaceSymbolProvider");
+        out.formatting = capability_key_enabled(caps, "documentFormattingProvider");
+        out.range_formatting = capability_key_enabled(caps, "documentRangeFormattingProvider");
+        out.rename = capability_key_enabled(caps, "renameProvider");
+        out.code_action = capability_key_enabled(caps, "codeActionProvider");
+        out.execute_command = capability_key_enabled(caps, "executeCommandProvider");
+        out.document_highlight = capability_key_enabled(caps, "documentHighlightProvider");
+        out.document_link = capability_key_enabled(caps, "documentLinkProvider");
+        out.document_color = capability_key_enabled(caps, "colorProvider");
+        out.selection_range = capability_key_enabled(caps, "selectionRangeProvider");
+        out
+    }
+
+    pub fn supports_trigger(&self, provider: &ProviderCapability, trigger: &str) -> bool {
+        if !provider.enabled {
+            return false;
+        }
+        if provider.trigger_characters.is_empty() {
+            return true;
+        }
+        provider
+            .trigger_characters
+            .iter()
+            .any(|candidate| candidate == trigger || candidate.ends_with(trigger))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LspRequestTag {
-    Completion { path: PathBuf, pos: Position },
-    Hover { path: PathBuf, pos: Position },
-    Definition { path: PathBuf, pos: Position },
-    Formatting { path: PathBuf, save_after: bool },
-    RangeFormatting { path: PathBuf },
-    DocumentSymbol { path: PathBuf },
-    SignatureHelp { path: PathBuf, pos: Position },
+    Completion { path: PathBuf, pos: Position, version: u64, auto: bool },
+    Hover { path: PathBuf, pos: Position, version: u64 },
+    Definition { path: PathBuf, pos: Position, version: u64 },
+    Formatting { path: PathBuf, save_after: bool, version: u64 },
+    RangeFormatting { path: PathBuf, version: u64 },
+    DocumentSymbol { path: PathBuf, version: u64 },
+    SignatureHelp { path: PathBuf, pos: Position, version: u64 },
     Rename {
         path: PathBuf,
         pos: LspPosition,
         new_name: String,
+        version: u64,
     },
     References {
         path: PathBuf,
         pos: LspPosition,
+        version: u64,
     },
     CodeAction {
         path: PathBuf,
         pos: LspPosition,
+        version: u64,
     },
     DocumentHighlight {
         path: PathBuf,
@@ -76,6 +298,7 @@ pub enum LspRequestTag {
     },
     WorkspaceSymbol {
         query: String,
+        generation: u64,
     },
     DocumentColor {
         path: PathBuf,
@@ -196,6 +419,13 @@ pub struct TextEdit {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompletionCommand {
+    pub title: String,
+    pub command: String,
+    pub arguments: Vec<Value>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompletionItem {
     pub label: String,
     pub detail: String,
@@ -204,6 +434,8 @@ pub struct CompletionItem {
     pub kind: Option<u32>,
     pub documentation: String,
     pub text_edit: Option<(LspRange, String)>,
+    pub additional_text_edits: Vec<TextEdit>,
+    pub command: Option<CompletionCommand>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -235,10 +467,34 @@ pub struct SignatureHelpData {
     pub active_parameter: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResourceOperationKind {
+    Create,
+    Rename,
+    Delete,
+}
+
+/// One file resource operation from `WorkspaceEdit.documentChanges`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResourceOperation {
+    pub kind: ResourceOperationKind,
+    /// Target file for create/delete, or the old file for rename.
+    pub path: PathBuf,
+    /// Destination path for rename.
+    pub new_path: Option<PathBuf>,
+    pub overwrite: bool,
+    pub ignore_if_exists: bool,
+    pub ignore_if_not_exists: bool,
+    pub recursive: bool,
+}
+
 /// Parsed `WorkspaceEdit`: edits grouped by target file, first-seen order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WorkspaceEdit {
     pub files: Vec<(PathBuf, Vec<TextEdit>)>,
+    /// Versions supplied by `documentChanges` `TextDocumentEdit`s.
+    pub versions: HashMap<PathBuf, u64>,
+    pub resource_operations: Vec<ResourceOperation>,
 }
 
 impl WorkspaceEdit {
@@ -247,12 +503,14 @@ impl WorkspaceEdit {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.edit_count() == 0
+        self.edit_count() == 0 && self.resource_operations.is_empty()
     }
 }
 
-/// Parse a `WorkspaceEdit`, accepting both `changes` (URI map) and
-/// `documentChanges` (`TextDocumentEdit[]`); resource operations are skipped.
+/// Parse a `WorkspaceEdit`, accepting `changes` (URI map) and
+/// `documentChanges` (`TextDocumentEdit[]` plus resource operations). When a
+/// `documentChanges` array is present it is authoritative and `changes` is
+/// ignored, matching the protocol.
 pub fn parse_workspace_edit(result: &Value) -> WorkspaceEdit {
     let mut out = WorkspaceEdit::default();
 
@@ -277,22 +535,88 @@ pub fn parse_workspace_edit(result: &Value) -> WorkspaceEdit {
         }
     }
 
-    if let Some(changes) = result.get("changes").and_then(|v| v.as_object()) {
-        for (uri, raw) in changes {
-            add_edits(&mut out, uri, raw);
+    fn parse_resource_op(change: &Value) -> Option<ResourceOperation> {
+        let kind = match change.get("kind").and_then(Value::as_str)? {
+            "create" => ResourceOperationKind::Create,
+            "rename" => ResourceOperationKind::Rename,
+            "delete" => ResourceOperationKind::Delete,
+            _ => return None,
+        };
+        let options = change.get("options");
+        let flag = |key: &str| {
+            options
+                .and_then(|o| o.get(key))
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        };
+        match kind {
+            ResourceOperationKind::Create => {
+                let path = path_from_uri(change.get("uri")?.as_str()?)?;
+                Some(ResourceOperation {
+                    kind,
+                    path,
+                    new_path: None,
+                    overwrite: flag("overwrite"),
+                    ignore_if_exists: flag("ignoreIfExists"),
+                    ignore_if_not_exists: false,
+                    recursive: false,
+                })
+            }
+            ResourceOperationKind::Rename => {
+                let path = path_from_uri(change.get("oldUri")?.as_str()?)?;
+                let new_path = path_from_uri(change.get("newUri")?.as_str()?)?;
+                Some(ResourceOperation {
+                    kind,
+                    path,
+                    new_path: Some(new_path),
+                    overwrite: flag("overwrite"),
+                    ignore_if_exists: flag("ignoreIfExists"),
+                    ignore_if_not_exists: false,
+                    recursive: false,
+                })
+            }
+            ResourceOperationKind::Delete => {
+                let path = path_from_uri(change.get("uri")?.as_str()?)?;
+                Some(ResourceOperation {
+                    kind,
+                    path,
+                    new_path: None,
+                    overwrite: false,
+                    ignore_if_exists: false,
+                    ignore_if_not_exists: flag("ignoreIfNotExists"),
+                    recursive: flag("recursive"),
+                })
+            }
         }
     }
+
     if let Some(doc_changes) = result.get("documentChanges").and_then(|v| v.as_array()) {
         for change in doc_changes {
+            if let Some(op) = parse_resource_op(change) {
+                out.resource_operations.push(op);
+                continue;
+            }
             let Some(uri) = change
                 .pointer("/textDocument/uri")
                 .and_then(|v| v.as_str())
             else {
                 continue;
             };
+            if let Some(version) = change
+                .pointer("/textDocument/version")
+                .and_then(Value::as_u64)
+            {
+                if let Some(path) = path_from_uri(uri) {
+                    out.versions.insert(path, version);
+                }
+            }
             if let Some(raw) = change.get("edits") {
                 add_edits(&mut out, uri, raw);
             }
+        }
+    } else if let Some(changes) = result.get("changes").and_then(|v| v.as_object()) {
+        for (uri, raw) in changes {
+            add_edits(&mut out, uri, raw);
         }
     }
     out
@@ -437,51 +761,24 @@ fn percent_decode(text: &str) -> String {
 }
 
 pub fn path_from_uri(uri: &str) -> Option<PathBuf> {
-    let rest = uri.strip_prefix("file://")?;
-    let rest = rest.strip_prefix("localhost").unwrap_or(rest);
-    Some(PathBuf::from(percent_decode(rest)))
-}
-
-// ==========================================================================
-// Framing
-
-fn read_frame(reader: &mut impl BufRead) -> std::io::Result<Option<Value>> {
-    let mut content_length: Option<usize> = None;
-    let mut line = String::new();
-    loop {
-        line.clear();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 {
-            return Ok(None);
-        }
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed.is_empty() {
-            break;
-        }
-        if let Some((name, value)) = trimmed.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("content-length") {
-                content_length = value.trim().parse::<usize>().ok();
-            }
-        }
+    let (scheme, after_scheme) = uri.split_once(':')?;
+    if !scheme.eq_ignore_ascii_case("file") {
+        return None;
     }
-    let Some(len) = content_length else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "missing Content-Length",
-        ));
+    let (authority, path) = if let Some(after_slashes) = after_scheme.strip_prefix("//") {
+        let slash = after_slashes.find('/')?;
+        (&after_slashes[..slash], &after_slashes[slash..])
+    } else {
+        ("", after_scheme)
     };
-    let mut body = vec![0u8; len];
-    reader.read_exact(&mut body)?;
-    let value: Value = serde_json::from_slice(&body)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    Ok(Some(value))
-}
-
-fn write_frame(writer: &mut impl Write, msg: &Value) -> std::io::Result<()> {
-    let body = serde_json::to_vec(msg)?;
-    write!(writer, "Content-Length: {}\r\n\r\n", body.len())?;
-    writer.write_all(&body)?;
-    writer.flush()
+    if !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+    let decoded = percent_decode(path);
+    if decoded.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(decoded))
 }
 
 // ==========================================================================
@@ -517,13 +814,26 @@ fn documentation_text(v: &Value) -> String {
 }
 
 pub fn parse_completion(result: &Value) -> Vec<CompletionItem> {
-    let raw_items: Vec<&Value> = if let Some(items) = result.get("items").and_then(|v| v.as_array()) {
-        items.iter().collect()
-    } else if let Some(items) = result.as_array() {
-        items.iter().collect()
-    } else {
-        return Vec::new();
-    };
+    parse_completion_list(result).0
+}
+
+/// Parse a completion response, returning the items and whether the server
+/// marked the list incomplete (the client should re-request as the user types).
+pub fn parse_completion_list(result: &Value) -> (Vec<CompletionItem>, bool) {
+    let (raw_items, incomplete): (Vec<&Value>, bool) =
+        if let Some(items) = result.get("items").and_then(|v| v.as_array()) {
+            (
+                items.iter().collect(),
+                result
+                    .get("isIncomplete")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            )
+        } else if let Some(items) = result.as_array() {
+            (items.iter().collect(), false)
+        } else {
+            return (Vec::new(), false);
+        };
     let mut out = Vec::with_capacity(raw_items.len());
     for raw in raw_items {
         let Some(label) = raw.get("label").and_then(|v| v.as_str()) else {
@@ -558,6 +868,55 @@ pub fn parse_completion(result: &Value) -> Vec<CompletionItem> {
             let range: LspRange = serde_json::from_value(range_val.clone()).ok()?;
             Some((range, new_text))
         });
+        let additional_text_edits = raw
+            .get("additionalTextEdits")
+            .and_then(Value::as_array)
+            .map(|edits| {
+                edits
+                    .iter()
+                    .filter_map(|v| serde_json::from_value::<TextEdit>(v.clone()).ok())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let command = raw.get("command").and_then(|cmd| {
+            if let Some(name) = cmd.as_str() {
+                if name.is_empty() {
+                    return None;
+                }
+                let arguments = raw
+                    .get("arguments")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                Some(CompletionCommand {
+                    title: name.to_string(),
+                    command: name.to_string(),
+                    arguments,
+                })
+            } else {
+                let name = cmd
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())?
+                    .to_string();
+                let title = cmd
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&name)
+                    .to_string();
+                let arguments = cmd
+                    .get("arguments")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                Some(CompletionCommand {
+                    title,
+                    command: name,
+                    arguments,
+                })
+            }
+        });
         out.push(CompletionItem {
             label: label.to_string(),
             detail,
@@ -566,9 +925,11 @@ pub fn parse_completion(result: &Value) -> Vec<CompletionItem> {
             kind,
             documentation,
             text_edit,
+            additional_text_edits,
+            command,
         });
     }
-    out
+    (out, incomplete)
 }
 
 pub fn parse_hover(result: &Value) -> Option<String> {
@@ -1044,61 +1405,96 @@ pub fn parse_folding_ranges(result: &Value, line_count: usize) -> Vec<(usize, us
 // ==========================================================================
 // Client
 
-const INIT_ID: i64 = 1;
+const INIT_ID: i32 = 1;
+const MAX_PENDING_MESSAGES: usize = 1024;
+const MAX_TAGS: usize = 4096;
 
 struct Shared {
-    tx: Mutex<Sender<Value>>,
+    tx: Mutex<Option<Sender<Message>>>,
     initialized: AtomicBool,
-    pending: Mutex<Vec<Value>>,
+    pending: Mutex<Vec<Message>>,
     next_id: AtomicI64,
-    tags: Mutex<HashMap<i64, LspRequestTag>>,
+    tags: Mutex<HashMap<RequestId, LspRequestTag>>,
     child: Mutex<Option<Child>>,
     closed: AtomicBool,
+    capabilities: Mutex<ServerCapabilities>,
+    workspace_folders: Option<Value>,
 }
 
 impl Shared {
-    fn send_raw(&self, msg: Value) -> bool {
+    fn send_raw(&self, msg: Message) -> bool {
         if self.closed.load(Ordering::SeqCst) {
             return false;
         }
-        let tx = self.tx.lock().unwrap_or_else(|e| e.into_inner());
-        tx.send(msg).is_ok()
+        let guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().is_some_and(|tx| tx.send(msg).is_ok())
     }
 
-    fn send_or_queue(&self, msg: Value) {
-        if self.initialized.load(Ordering::SeqCst) {
-            self.send_raw(msg);
-        } else {
-            self.pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(msg);
+    /// Returns false when the transport is closed and the message was neither
+    /// sent nor queued.
+    fn send_or_queue(&self, msg: Message) -> bool {
+        if self.closed.load(Ordering::SeqCst) {
+            return false;
         }
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if self.initialized.load(Ordering::SeqCst) {
+            drop(pending);
+            return self.send_raw(msg);
+        }
+        if self.closed.load(Ordering::SeqCst) {
+            return false;
+        }
+        while pending.len() >= MAX_PENDING_MESSAGES {
+            let evicted = pending.remove(0);
+            if let Message::Request(req) = evicted {
+                self.tags
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&req.id);
+            }
+        }
+        pending.push(msg);
+        true
     }
 
     fn flush_after_initialized(&self) {
+        // Hold the pending lock across the transition so a concurrent
+        // send_or_queue() cannot observe `initialized == false`, then append
+        // after the queue was drained.
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         self.initialized.store(true, Ordering::SeqCst);
-        self.send_raw(json!({
-            "jsonrpc": "2.0",
-            "method": "initialized",
-            "params": {}
-        }));
-        let queued: Vec<Value> = {
-            let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-            std::mem::take(&mut *guard)
-        };
-        for msg in queued {
+        self.send_raw(Message::Notification(Notification::new(
+            "initialized".into(),
+            json!({}),
+        )));
+        for msg in pending.drain(..) {
             self.send_raw(msg);
         }
+        drop(pending);
+    }
+
+    fn clear_pending_and_tags(&self) {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.tags.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     fn stop(&self) {
         self.closed.store(true, Ordering::SeqCst);
+        // Dropping the sender wakes the writer thread so it closes stdin.
+        let tx = self.tx.lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(tx);
+        self.clear_pending_and_tags();
         let child = self.child.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(mut child) = child {
             let _ = child.kill();
             let _ = child.wait();
         }
+    }
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -1136,42 +1532,71 @@ impl LspClient {
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("cannot start {}: {e}", spec.command[0]))?;
-        let stdin = child.stdin.take().ok_or("no stdin")?;
-        let stdout = child.stdout.take().ok_or("no stdout")?;
+        let Some(stdin) = child.stdin.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("no stdin pipe for language server".into());
+        };
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("no stdout pipe for language server".into());
+        };
         let stderr = child.stderr.take();
-        let (tx, rx) = std::sync::mpsc::channel::<Value>();
+        let (tx, rx) = std::sync::mpsc::channel::<Message>();
+        let params = initialize_params(spec);
+        let workspace_folders = params
+            .get("workspaceFolders")
+            .filter(|v| !v.is_null())
+            .cloned();
         let shared = Arc::new(Shared {
-            tx: Mutex::new(tx),
+            tx: Mutex::new(Some(tx)),
             initialized: AtomicBool::new(false),
             pending: Mutex::new(Vec::new()),
             next_id: AtomicI64::new(2),
             tags: Mutex::new(HashMap::new()),
             child: Mutex::new(Some(child)),
             closed: AtomicBool::new(false),
+            capabilities: Mutex::new(ServerCapabilities::default()),
+            workspace_folders,
         });
 
-        // Writer thread: the only owner of stdin.
+        // Writer thread: the only owner of stdin. It holds only a weak
+        // reference to `Shared`, so dropping the last client closes the
+        // channel and ends the thread.
         {
-            let mut stdin = stdin;
-            let shared_writer = shared.clone();
-            let _ = thread::Builder::new()
+            let mut stdin = BufWriter::new(stdin);
+            let weak = Arc::downgrade(&shared);
+            let callback = on_event.clone();
+            if let Err(error) = thread::Builder::new()
                 .name("bucode-lsp-writer".into())
                 .spawn(move || {
                     while let Ok(msg) = rx.recv() {
-                        if write_frame(&mut stdin, &msg).is_err() {
+                        if let Err(error) = msg.write(&mut stdin) {
+                            if let Some(shared) = weak.upgrade() {
+                                if !shared.closed.swap(true, Ordering::SeqCst) {
+                                    callback(LspEvent::Failed {
+                                        error: format!("language server write failed: {error}"),
+                                    });
+                                    shared.stop();
+                                }
+                            }
                             break;
                         }
                     }
                     let _ = stdin.flush();
-                    let _ = &shared_writer;
-                });
+                })
+            {
+                shared.stop();
+                return Err(format!("cannot start LSP writer thread: {error}"));
+            }
         }
 
         // Stderr thread: forward server logs.
         if let Some(stderr) = stderr {
             let callback = on_event.clone();
             let label = spec.language_id.clone();
-            let _ = thread::Builder::new()
+            if let Err(error) = thread::Builder::new()
                 .name("bucode-lsp-stderr".into())
                 .spawn(move || {
                     let reader = BufReader::new(stderr);
@@ -1184,46 +1609,101 @@ impl LspClient {
                             message: format!("[{label}] {line}"),
                         });
                     }
-                });
+                })
+            {
+                shared.stop();
+                return Err(format!("cannot start LSP stderr thread: {error}"));
+            }
         }
 
         // Reader thread: parse frames, dispatch events, answer server requests.
+        // It only holds a Weak reference so the last client drop can run
+        // `Shared::drop` (which kills the child and unblocks stdout).
         {
-            let shared_reader = shared.clone();
-            let callback = on_event;
-            let _ = thread::Builder::new()
+            let weak = Arc::downgrade(&shared);
+            let callback = on_event.clone();
+            if let Err(error) = thread::Builder::new()
                 .name("bucode-lsp-reader".into())
                 .spawn(move || {
                     let mut reader = BufReader::new(stdout);
                     loop {
-                        match read_frame(&mut reader) {
-                            Ok(Some(msg)) => handle_incoming(&shared_reader, &msg, &callback),
+                        match Message::read(&mut reader) {
+                            Ok(Some(msg)) => {
+                                let Some(shared) = weak.upgrade() else {
+                                    return;
+                                };
+                                handle_incoming(&shared, &msg, &callback);
+                            }
                             Ok(None) => break,
-                            Err(_) => break,
+                            Err(error) => {
+                                if weak.upgrade().is_some() {
+                                    callback(LspEvent::Log {
+                                        level: 1,
+                                        message: format!("LSP protocol error: {error}"),
+                                    });
+                                }
+                                break;
+                            }
                         }
                     }
-                    shared_reader.closed.store(true, Ordering::SeqCst);
-                    let code = shared_reader
-                        .child
+                    let Some(shared) = weak.upgrade() else {
+                        return;
+                    };
+                    let was_closed = shared.closed.swap(true, Ordering::SeqCst);
+                    shared
+                        .tx
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .as_mut()
-                        .and_then(|c| c.try_wait().ok().flatten())
-                        .and_then(|s| s.code());
-                    callback(LspEvent::Exited { code });
-                });
+                        .take();
+                    shared.clear_pending_and_tags();
+                    let code = {
+                        let mut guard = shared
+                            .child
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        match guard.as_mut() {
+                            Some(child) => match child.try_wait() {
+                                Ok(Some(status)) => {
+                                    let code = status.code();
+                                    guard.take();
+                                    code
+                                }
+                                _ => {
+                                    let _ = child.kill();
+                                    let status = child.wait().ok();
+                                    guard.take();
+                                    status.and_then(|s| s.code())
+                                }
+                            },
+                            None => None,
+                        }
+                    };
+                    if !was_closed {
+                        callback(LspEvent::Exited { code });
+                    }
+                })
+            {
+                shared.stop();
+                return Err(format!("cannot start LSP reader thread: {error}"));
+            }
         }
 
-        // Kill the child if the UI side drops without shutdown.
         let client = LspClient { shared };
-        let params = initialize_params(spec);
-        let init_msg = json!({
-            "jsonrpc": "2.0",
-            "id": INIT_ID,
-            "method": "initialize",
-            "params": params,
+        // Emit Started synchronously before initialize can possibly produce a
+        // response/Initialized/Failed event, so listeners register the client
+        // first.
+        on_event(LspEvent::Started {
+            client: client.clone(),
         });
-        client.shared.send_raw(init_msg);
+        let init_msg = Message::Request(Request::new(
+            RequestId::from(INIT_ID),
+            "initialize".into(),
+            params,
+        ));
+        if !client.shared.send_raw(init_msg) {
+            client.shared.stop();
+            return Err("language server stdin closed during initialize".into());
+        }
         Ok(client)
     }
 
@@ -1231,29 +1711,59 @@ impl LspClient {
         self.shared.initialized.load(Ordering::SeqCst)
     }
 
-    /// Send a request; `tag` is returned with the matching `Response` event.
-    pub fn request(&self, method: &str, params: Value, tag: LspRequestTag) -> i64 {
-        let id = self.shared.next_id.fetch_add(1, Ordering::SeqCst);
+    pub fn capabilities(&self) -> ServerCapabilities {
         self.shared
-            .tags
+            .capabilities
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(id, tag);
-        self.shared.send_or_queue(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params,
-        }));
+            .clone()
+    }
+
+    /// Send a request; `tag` is returned with the matching `Response` event.
+    pub fn request(&self, method: &str, params: impl Serialize, tag: LspRequestTag) -> i64 {
+        let id = self.shared.next_id.fetch_add(1, Ordering::SeqCst);
+        if self.shared.closed.load(Ordering::SeqCst) {
+            return id;
+        }
+        let req_id = RequestId::from(i32::try_from(id).unwrap_or(i32::MAX));
+        {
+            let mut tags = self
+                .shared
+                .tags
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if tags.len() >= MAX_TAGS {
+                if let Some(oldest) = tags.keys().min().cloned() {
+                    tags.remove(&oldest);
+                }
+            }
+            tags.insert(req_id.clone(), tag);
+        }
+        let params = serde_json::to_value(params).unwrap_or(Value::Null);
+        let sent = self
+            .shared
+            .send_or_queue(Message::Request(Request::new(
+                req_id.clone(),
+                method.to_string(),
+                params,
+            )));
+        if !sent {
+            self.shared
+                .tags
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&req_id);
+        }
         id
     }
 
-    pub fn notify(&self, method: &str, params: Value) {
-        self.shared.send_or_queue(json!({
-            "jsonrpc": "2.0",
-            "method": method,
-            "params": params,
-        }));
+    pub fn notify(&self, method: &str, params: impl Serialize) {
+        let params = serde_json::to_value(params).unwrap_or(Value::Null);
+        self.shared
+            .send_or_queue(Message::Notification(Notification::new(
+                method.to_string(),
+                params,
+            )));
     }
 
     /// Kill the server and stop its threads.
@@ -1339,42 +1849,42 @@ fn initialize_params(spec: &ServerSpec) -> Value {
     })
 }
 
-fn handle_incoming(shared: &Arc<Shared>, msg: &Value, callback: &LspCallback) {
-    let method = msg.get("method").and_then(|m| m.as_str());
-    let id = msg.get("id").cloned();
-    match (method, id) {
-        (Some(method), Some(id)) => {
+fn handle_incoming(shared: &Arc<Shared>, msg: &Message, callback: &LspCallback) {
+    match msg {
+        Message::Request(req) => {
             // Server -> client request: answer with the least surprising default.
-            let result = match method {
+            let result = match req.method.as_str() {
                 "workspace/configuration" => {
-                    let n = msg
-                        .pointer("/params/items")
+                    let n = req
+                        .params
+                        .pointer("/items")
                         .and_then(|v| v.as_array())
                         .map(|a| a.len())
                         .unwrap_or(0);
                     Value::Array(vec![Value::Null; n])
                 }
                 "workspace/applyEdit" => json!({ "applied": false }),
-                "workspace/workspaceFolders" => Value::Null,
+                "workspace/workspaceFolders" => {
+                    shared.workspace_folders.clone().unwrap_or(Value::Null)
+                }
                 _ => Value::Null,
             };
-            shared.send_raw(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
+            shared.send_raw(Message::Response(Response::new_ok(
+                req.id.clone(),
+                result,
+            )));
         }
-        (Some(method), None) => match method {
+        Message::Notification(not) => match not.method.as_str() {
             "textDocument/publishDiagnostics" => {
-                if let Some(params) = msg.get("params") {
-                    if let Some((path, diagnostics)) = parse_diagnostics(params) {
-                        callback(LspEvent::Diagnostics { path, diagnostics });
-                    }
+                if let Some((path, diagnostics)) = parse_diagnostics(&not.params) {
+                    callback(LspEvent::Diagnostics { path, diagnostics });
                 }
             }
             "window/logMessage" | "window/showMessage" => {
-                let level = msg
-                    .pointer("/params/type")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(3);
-                let message = msg
-                    .pointer("/params/message")
+                let level = not.params.pointer("/type").and_then(|v| v.as_i64()).unwrap_or(3);
+                let message = not
+                    .params
+                    .pointer("/message")
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
@@ -1384,23 +1894,25 @@ fn handle_incoming(shared: &Arc<Shared>, msg: &Value, callback: &LspCallback) {
             }
             _ => {}
         },
-        (None, Some(id)) => {
-            let Some(id_num) = id.as_i64() else {
-                return;
-            };
-            if id_num == INIT_ID {
-                if let Some(error) = msg.get("error") {
-                    let text = format!(
-                        "initialize failed: {}",
-                        error
-                            .get("message")
-                            .and_then(|m| m.as_str())
-                            .unwrap_or("unknown error")
-                    );
-                    callback(LspEvent::Failed { error: text });
-                } else {
-                    shared.flush_after_initialized();
-                    callback(LspEvent::Initialized);
+        Message::Response(resp) => {
+            if resp.id == RequestId::from(INIT_ID) {
+                match &resp.response_result {
+                    Err(error) => {
+                        let text = format!("initialize failed: {}", error.message);
+                        shared.clear_pending_and_tags();
+                        callback(LspEvent::Failed { error: text });
+                        shared.stop();
+                    }
+                    Ok(result) => {
+                        let capabilities =
+                            ServerCapabilities::parse(result.pointer("/capabilities"));
+                        *shared
+                            .capabilities
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = capabilities;
+                        shared.flush_after_initialized();
+                        callback(LspEvent::Initialized);
+                    }
                 }
                 return;
             }
@@ -1408,22 +1920,15 @@ fn handle_incoming(shared: &Arc<Shared>, msg: &Value, callback: &LspCallback) {
                 .tags
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .remove(&id_num);
+                .remove(&resp.id);
             if let Some(tag) = tag {
-                let result = if let Some(error) = msg.get("error") {
-                    let text = error
-                        .get("message")
-                        .and_then(|m| m.as_str())
-                        .unwrap_or("request failed")
-                        .to_string();
-                    Err(text)
-                } else {
-                    Ok(msg.get("result").cloned().unwrap_or(Value::Null))
+                let result = match &resp.response_result {
+                    Ok(value) => Ok(value.clone()),
+                    Err(error) => Err(error.message.clone()),
                 };
                 callback(LspEvent::Response { tag, result });
             }
         }
-        (None, None) => {}
     }
 }
 
@@ -1466,15 +1971,27 @@ mod tests {
     #[test]
     fn frames_round_trip() {
         let mut buf: Vec<u8> = Vec::new();
-        let msg = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"x": "é"}});
-        write_frame(&mut buf, &msg).unwrap();
+        let msg = Message::Request(Request::new(
+            RequestId::from(1),
+            "initialize".into(),
+            json!({"x": "é"}),
+        ));
+        msg.write(&mut buf).unwrap();
         let text = String::from_utf8_lossy(&buf);
         assert!(text.starts_with("Content-Length: "));
         assert!(text.contains("\r\n\r\n"));
+        assert!(text.contains("\"jsonrpc\":\"2.0\""));
         let mut cursor = Cursor::new(buf);
-        let back = read_frame(&mut cursor).unwrap().unwrap();
-        assert_eq!(back, msg);
-        assert!(read_frame(&mut cursor).unwrap().is_none());
+        let back = Message::read(&mut cursor).unwrap().unwrap();
+        match back {
+            Message::Request(req) => {
+                assert_eq!(req.id, RequestId::from(1));
+                assert_eq!(req.method, "initialize");
+                assert_eq!(req.params, json!({"x": "é"}));
+            }
+            other => panic!("unexpected message: {other:?}"),
+        }
+        assert!(Message::read(&mut cursor).unwrap().is_none());
     }
 
     #[test]
@@ -1663,6 +2180,7 @@ mod tests {
         let tag = LspRequestTag::Hover {
             path: PathBuf::from("/tmp/mock_test.rs"),
             pos: Position::default(),
+            version: 1,
         };
         client.request(
             "textDocument/hover",
