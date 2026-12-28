@@ -1,6 +1,7 @@
 //! Headless end-to-end tests: real window, real layout, simulated keys and
 //! mouse events, assertions on the workbench model.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -14,6 +15,26 @@ use bucode::workbench::{
 
 static CONFIG_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
+/// Removes temporary test directories when the test thread exits, including
+/// during unwinding from a failed assertion. Call sites keep owning a plain
+/// `PathBuf`; the guard lives in thread-local storage so no API churn is
+/// needed.
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+thread_local! {
+    static TEMP_DIR_GUARDS: RefCell<Vec<TempDirGuard>> = RefCell::new(Vec::new());
+}
+
+fn register_temp_dir(path: &Path) {
+    TEMP_DIR_GUARDS.with(|guards| guards.borrow_mut().push(TempDirGuard(path.to_path_buf())));
+}
+
 fn temp_config(name: &str) -> PathBuf {
     let n = CONFIG_COUNTER.fetch_add(1, Ordering::SeqCst);
     let dir = std::env::temp_dir().join(format!(
@@ -24,6 +45,7 @@ fn temp_config(name: &str) -> PathBuf {
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    register_temp_dir(&dir);
     dir
 }
 
@@ -31,6 +53,7 @@ fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("bucode-it-{}-{}", name, std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    register_temp_dir(&dir);
     dir
 }
 
@@ -695,6 +718,60 @@ fn pump_until(
     }
 }
 
+/// Deadline-based pump for tests whose assertions inspect the whole app rather
+/// than only the workbench model.
+fn pump_app_until(
+    cx: &mut App,
+    w: WindowId,
+    timeout: std::time::Duration,
+    mut cond: impl FnMut(&App) -> bool,
+) -> bool {
+    let start = std::time::Instant::now();
+    loop {
+        cx.run_pending();
+        cx.draw(w);
+        if cond(cx) {
+            return true;
+        }
+        if start.elapsed() > timeout {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+}
+
+fn wait_for_bounds(
+    cx: &mut App,
+    w: WindowId,
+    id: &str,
+    timeout: std::time::Duration,
+) -> bool {
+    let start = std::time::Instant::now();
+    loop {
+        cx.run_pending();
+        cx.draw(w);
+        if cx.element_bounds(w, id).is_some() {
+            return true;
+        }
+        if start.elapsed() > timeout {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+}
+
+fn require_git(test_name: &str) -> bool {
+    let available = std::process::Command::new("git")
+        .arg("--version")
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false);
+    if !available {
+        eprintln!("SKIP {test_name}: git is not available on PATH");
+    }
+    available
+}
+
 fn trigger_palette_command(cx: &mut App, w: WindowId, query: &str) {
     cx.simulate_key_with(w, "", "p", true, true);
     cx.draw(w);
@@ -728,7 +805,29 @@ fn lsp_diagnostics_completion_hover_definition_and_formatting() {
         let w = h.id;
         assert_eq!(wb(&h, cx).docs[0].doc.language, bucode::model::syntax::Language::Python);
 
-        // Server starts on first render, opens the doc, publishes diagnostics.
+        // Lazy LSP: a plain open must not spawn the server on its own.
+        for _ in 0..10 {
+            cx.run_pending();
+            cx.draw(w);
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        {
+            let wb = wb(&h, cx);
+            assert!(
+                wb.lsp_clients.is_empty(),
+                "LSP should not start eagerly on open"
+            );
+            assert!(
+                !wb.lsp_output.iter().any(|line| line.contains("initialized")),
+                "LSP initialized before any demand: {:?}",
+                wb.lsp_output
+            );
+        }
+
+        // Saving the document demands the server; it opens the doc and
+        // publishes diagnostics.
+        cx.simulate_key_with(w, "", "s", true, false);
+        cx.draw(w);
         let got_diags = pump_until(cx, w, &h, timeout, |wb| {
             wb.diagnostics_for(&file).len() == 2
         });
@@ -890,6 +989,10 @@ fn lsp_rename_references_and_code_actions() {
         let h = open_with_config(cx, Some(&file), &cfg);
         let w = h.id;
         let py = bucode::model::syntax::Language::Python;
+        // Lazy LSP: saving the document demands the Python server.
+        assert!(wb(&h, cx).lsp_clients.is_empty(), "LSP started eagerly on open");
+        cx.simulate_key_with(w, "", "s", true, false);
+        cx.draw(w);
         let ready = pump_until(cx, w, &h, timeout, |wb| wb.lsp_clients.contains_key(&py));
         assert!(ready, "lsp client did not start; status: {:?}", wb(&h, cx).status_message);
 
@@ -1472,6 +1575,11 @@ fn panel_problems_output_and_terminal_end_to_end() {
     Application::headless().run(|cx| {
         let h = open_with_config(cx, Some(&file), &cfg);
         let w = h.id;
+        // Lazy LSP: saving the document demands the Python server, which
+        // opens the doc and publishes diagnostics.
+        assert!(wb(&h, cx).lsp_clients.is_empty(), "LSP started eagerly on open");
+        cx.simulate_key_with(w, "", "s", true, false);
+        cx.draw(w);
         assert!(pump_until(cx, w, &h, timeout, |wb| {
             wb.diagnostics_for(&file).len() == 2
         }));
@@ -1559,7 +1667,14 @@ fn panel_problems_output_and_terminal_end_to_end() {
         });
         assert!(exited, "terminal process did not exit");
 
-        // Ctrl+` toggles the panel; a second press brings it back.
+        // Ctrl+` toggles the panel; verify the visible Terminal panel is the
+        // starting state before the first toggle, then that a second press
+        // brings it back with the same selected tab.
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.panel_visible, "panel should start visible before Ctrl+`");
+            assert_eq!(wb.panel_tab, bucode::workbench::PanelTab::Terminal);
+        }
         cx.simulate_key_with(w, "", "`", true, false);
         cx.draw(w);
         assert!(!wb(&h, cx).panel_visible);
@@ -1606,10 +1721,22 @@ fn watcher_reloads_tree_and_external_file() {
         .unwrap();
         std::fs::write(&file, "three\n").unwrap();
         cx.draw(w);
-        pump_until(cx, w, &h, std::time::Duration::from_secs(2), |wb| {
-            wb.status_message.as_deref().unwrap_or("").contains("unsaved")
+        let expected_status = "a.txt changed on disk; keeping unsaved buffer";
+        let kept = pump_until(cx, w, &h, std::time::Duration::from_secs(5), |wb| {
+            wb.status_message.as_deref() == Some(expected_status)
         });
-        assert_eq!(wb(&h, cx).docs[0].doc.text(), "Xtwo\n");
+        assert!(
+            kept,
+            "dirty-buffer warning did not appear; status={:?}, buffer={:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).docs[0].doc.text()
+        );
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.status_message.as_deref(), Some(expected_status));
+            assert!(wb.docs[0].doc.dirty, "unsaved buffer should remain dirty");
+            assert_eq!(wb.docs[0].doc.text(), "Xtwo\n");
+        }
     });
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
@@ -1617,12 +1744,7 @@ fn watcher_reloads_tree_and_external_file() {
 
 #[test]
 fn git_panel_stage_commit_and_discard() {
-    if std::process::Command::new("git")
-        .arg("--version")
-        .output()
-        .map(|o| !o.status.success())
-        .unwrap_or(true)
-    {
+    if !require_git("git_panel_stage_commit_and_discard") {
         return;
     }
     let dir = temp_dir("git");
@@ -8843,54 +8965,124 @@ fn terminal_control_keys_do_not_trigger_global_bindings() {
 #[test]
 fn installed_vscode_theme_and_icon_extension_folders_work_directly() {
     use std::os::unix::fs::symlink;
-    let Some(home) = std::env::var_os("HOME") else {
-        return;
-    };
-    let vscode_exts = PathBuf::from(home).join(".vscode").join("extensions");
-    if !vscode_exts.is_dir() {
-        return;
-    }
-    let mut theme_ext = None;
-    let mut icon_ext = None;
-    if let Ok(entries) = std::fs::read_dir(&vscode_exts) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().to_string();
-            if theme_ext.is_none()
-                && (name.starts_with("akamud.vscode-theme-onedark")
-                    || name.starts_with("zhuangtongfa.material-theme"))
-            {
-                theme_ext = Some(path.clone());
+
+    // Build deterministic VS Code-shaped extension folders instead of
+    // depending on whatever happens to be installed under $HOME/.vscode.
+    let fixtures = temp_dir("vscode-theme-fixtures");
+    let theme_ext = fixtures.join("fixture-color-theme");
+    std::fs::create_dir_all(theme_ext.join("themes")).unwrap();
+    std::fs::write(
+        theme_ext.join("package.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "name": "fixture-color-theme",
+            "publisher": "acme",
+            "version": "1.0.0",
+            "displayName": "Fixture Color Theme",
+            "description": "Deterministic color theme fixture",
+            "main": "./extension.js",
+            "contributes": {
+                "themes": [{
+                    "id": "fixture-dark",
+                    "label": "Fixture Dark",
+                    "uiTheme": "vs-dark",
+                    "path": "./themes/fixture-dark.json"
+                }]
             }
-            if icon_ext.is_none()
-                && (name.starts_with("pkief.material-icon-theme")
-                    || name.starts_with("vscode-icons-team.vscode-icons"))
-            {
-                icon_ext = Some(path);
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(theme_ext.join("extension.js"), "exports.activate = function () {};\n")
+        .unwrap();
+    std::fs::write(
+        theme_ext.join("themes/fixture-dark.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "name": "Fixture Dark",
+            "type": "dark",
+            "colors": {
+                "editor.background": "#112233",
+                "editor.foreground": "#ddeeff",
+                "editorLineNumber.foreground": "#556677",
+                "button.background": "#225577"
+            },
+            "tokenColors": [
+                { "scope": ["keyword", "storage"], "settings": { "foreground": "#ff00aa" } },
+                { "scope": "comment", "settings": { "foreground": "#33bb55" } }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let icon_ext = fixtures.join("fixture-icon-theme");
+    std::fs::create_dir_all(icon_ext.join("icons")).unwrap();
+    std::fs::write(
+        icon_ext.join("package.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "name": "fixture-icon-theme",
+            "publisher": "acme",
+            "version": "1.0.0",
+            "displayName": "Fixture Icon Theme",
+            "description": "Deterministic icon theme fixture",
+            "main": "./extension.js",
+            "contributes": {
+                "iconThemes": [{
+                    "id": "fixture-icons",
+                    "label": "Fixture Icons",
+                    "path": "./icons/fixture-icons.json"
+                }]
             }
-        }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(icon_ext.join("extension.js"), "exports.activate = function () {};\n")
+        .unwrap();
+    let icon_ids = [
+        "typescript",
+        "javascript",
+        "rust",
+        "python",
+        "json",
+        "markdown",
+        "plain",
+        "folder",
+    ];
+    let mut icon_definitions = serde_json::Map::new();
+    for id in icon_ids {
+        let name = format!("{id}.svg");
+        std::fs::write(
+            icon_ext.join("icons").join(&name),
+            format!("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\"><title>{id}</title></svg>"),
+        )
+        .unwrap();
+        icon_definitions.insert(
+            id.to_string(),
+            serde_json::json!({ "iconPath": format!("./{name}") }),
+        );
     }
-    let (Some(theme_ext), Some(icon_ext)) = (theme_ext, icon_ext) else {
-        return;
-    };
-    let theme_label = if theme_ext
-        .file_name()
-        .map(|n| n.to_string_lossy().starts_with("akamud"))
-        .unwrap_or(false)
-    {
-        "Atom One Dark"
-    } else {
-        "One Dark Pro"
-    };
-    let icon_label = if icon_ext
-        .file_name()
-        .map(|n| n.to_string_lossy().starts_with("pkief"))
-        .unwrap_or(false)
-    {
-        "Material Icon Theme"
-    } else {
-        "VSCode Icons"
-    };
+    std::fs::write(
+        icon_ext.join("icons/fixture-icons.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "label": "Fixture Icons",
+            "iconDefinitions": icon_definitions,
+            "file": "plain",
+            "folder": "folder",
+            "fileExtensions": {
+                "ts": "typescript",
+                "js": "javascript",
+                "rs": "rust",
+                "py": "python",
+                "json": "json",
+                "md": "markdown"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let theme_label = "Fixture Dark";
+    let icon_label = "Fixture Icons";
     let dir = temp_dir("vscode-real-ws");
     std::fs::write(dir.join("main.ts"), "export const x = 1;\n").unwrap();
     let cfg = temp_config("vscode-real");
@@ -8920,7 +9112,7 @@ fn installed_vscode_theme_and_icon_extension_folders_work_directly() {
         });
         assert!(
             loaded,
-            "real VS Code extensions did not load; extensions={:?} output={:?}",
+            "fixture extensions did not load; extensions={:?} output={:?}",
             wb(&h, cx).extensions,
             wb(&h, cx).lsp_output
         );
@@ -8928,18 +9120,38 @@ fn installed_vscode_theme_and_icon_extension_folders_work_directly() {
         {
             let wb = wb(&h, cx);
             assert_eq!(wb.active_color_theme.label, theme_label);
-            assert!(wb.active_color_theme.vars.contains_key("bg"));
-            assert!(wb.active_color_theme.vars.contains_key("tk-keyword"));
+            assert_eq!(
+                wb.active_color_theme.vars.get("bg").map(String::as_str),
+                Some("#112233")
+            );
+            assert_eq!(
+                wb.active_color_theme.vars.get("tk-keyword").map(String::as_str),
+                Some("#ff00aa")
+            );
+            assert_eq!(
+                wb.active_color_theme.vars.get("tk-comment").map(String::as_str),
+                Some("#33bb55")
+            );
             assert_eq!(wb.active_icon_theme.label, icon_label);
             assert!(wb.active_icon_theme.definitions.len() > 5);
             let icon = wb
                 .active_icon_theme
-                .file_definition("main.ts", Some("typescript"));
-            // Material Icon Theme uses SVG icon paths; VS Code Icons may use
-            // its own associations too.
-            assert!(icon.is_some(), "no TS icon in {}", icon_label);
+                .file_definition("main.ts", Some("typescript"))
+                .expect("TS icon in fixture icon theme");
+            let path = icon.icon_path.as_deref().expect("SVG icon path");
+            assert!(path.exists(), "icon file missing: {}", path.display());
+            let resolved = std::fs::canonicalize(path).expect("canonical fixture icon path");
+            let fixture_root =
+                std::fs::canonicalize(&icon_ext).expect("canonical fixture extension root");
+            assert!(
+                resolved.starts_with(&fixture_root),
+                "icon should resolve inside fixture extension: {} -> {}",
+                path.display(),
+                resolved.display()
+            );
         }
     });
+    let _ = std::fs::remove_dir_all(&fixtures);
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
 }
@@ -8950,10 +9162,17 @@ fn terminal_ctrl_backtick_default_shell_accepts_typing() {
     let file = dir.join("a.txt");
     std::fs::write(&file, "hello\n").unwrap();
     let cfg = temp_config("term-default-shell");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        r#"{ "bucode.terminalShell": "/bin/sh -i" }"#,
+    )
+    .unwrap();
     let timeout = std::time::Duration::from_secs(20);
     Application::headless().run(|cx| {
         let h = open_with_config(cx, Some(&file), &cfg);
         let w = h.id;
+        assert_eq!(wb(&h, cx).settings.terminal_shell.as_deref(), Some("/bin/sh -i"));
         cx.simulate_key_with(w, "", "`", true, false);
         cx.draw(w);
         {
@@ -8961,20 +9180,15 @@ fn terminal_ctrl_backtick_default_shell_accepts_typing() {
             assert!(wb.panel_visible);
             assert_eq!(wb.panel_tab, bucode::workbench::PanelTab::Terminal);
             assert_eq!(wb.focus, bucode::workbench::FocusArea::Terminal);
-            assert!(wb.terminal.is_some(), "terminal did not start");
         }
-        // Wait for the interactive shell prompt, then type a command.
-        let started = pump_until(cx, w, &h, timeout, |wb| {
-            wb.terminal.as_ref().is_some_and(|t| {
-                let text = t.model.all_text();
-                text.contains('$') || text.contains("❯")
-            })
-        });
+        let started = pump_until(cx, w, &h, timeout, |wb| wb.terminal.is_some());
         assert!(
             started,
-            "terminal produced no prompt; screen: {:?}",
-            wb(&h, cx).terminal.as_ref().map(|t| t.model.all_text())
+            "terminal process did not start; status: {:?}",
+            wb(&h, cx).status_message
         );
+        // The explicit interactive shell buffers early input on its pty, so
+        // the echoed command and its output are the only readiness signal.
         type_str(cx, w, "echo BUCODE_TERMINAL_OK");
         cx.simulate_key(w, "", "Return");
         cx.draw(w);
@@ -9447,10 +9661,8 @@ fn extensions_can_be_disabled_globally_and_per_workspace() {
         assert!(global_state.contains("acme.sample-ext"), "{global_state}");
 
         // Enable globally from the gear menu again.
-        for _ in 0..2 {
-            cx.run_pending();
-            cx.draw(w);
-        }
+        let gear_ready = wait_for_bounds(cx, w, "ext-manage-0", timeout);
+        assert!(gear_ready, "extension gear did not reappear after disable");
         let gear = cx.element_bounds(w, "ext-manage-0").expect("ext gear");
         cx.simulate_click(w, gear.origin.x + 8.0, gear.origin.y + 8.0);
         cx.draw(w);
@@ -9461,12 +9673,10 @@ fn extensions_can_be_disabled_globally_and_per_workspace() {
             wb.exthost_ready && wb.ext_commands.iter().any(|c| c.command == "sample.hello")
         });
         assert!(enabled_again, "global enable failed");
-        for _ in 0..3 {
-            cx.run_pending();
-            cx.draw(w);
-        }
 
         // Disable for this workspace, then enable for workspace.
+        let gear_ready = wait_for_bounds(cx, w, "ext-manage-0", timeout);
+        assert!(gear_ready, "extension gear missing after global enable");
         let gear = cx.element_bounds(w, "ext-manage-0").expect("ext gear");
         cx.simulate_click(w, gear.origin.x + 8.0, gear.origin.y + 8.0);
         cx.draw(w);
@@ -9484,11 +9694,8 @@ fn extensions_can_be_disabled_globally_and_per_workspace() {
         let ws_state =
             std::fs::read_to_string(dir.join(".bucode/extensions.json")).unwrap();
         assert!(ws_state.contains("acme.sample-ext"), "{ws_state}");
-        for _ in 0..3 {
-            cx.run_pending();
-            cx.draw(w);
-        }
-
+        let gear_ready = wait_for_bounds(cx, w, "ext-manage-0", timeout);
+        assert!(gear_ready, "extension gear missing after workspace disable");
         let gear = cx.element_bounds(w, "ext-manage-0").expect("ext gear");
         cx.simulate_click(w, gear.origin.x + 8.0, gear.origin.y + 8.0);
         cx.draw(w);
@@ -9508,12 +9715,7 @@ fn extensions_can_be_disabled_globally_and_per_workspace() {
 
 #[test]
 fn source_control_more_menu_branch_stash_and_amend() {
-    if std::process::Command::new("git")
-        .arg("--version")
-        .output()
-        .map(|o| !o.status.success())
-        .unwrap_or(true)
-    {
+    if !require_git("source_control_more_menu_branch_stash_and_amend") {
         return;
     }
     let dir = temp_dir("scm-vscode");
@@ -10462,18 +10664,8 @@ fn write_mock_launch(dir: &Path) {
     .unwrap();
 }
 
-fn pump_debug(cx: &mut App, w: WindowId, mut done: impl FnMut(&App) -> bool) -> bool {
-    for _ in 0..250 {
-        cx.run_pending();
-        cx.draw(w);
-        if done(cx) {
-            return true;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    cx.run_pending();
-    cx.draw(w);
-    done(cx)
+fn pump_debug(cx: &mut App, w: WindowId, done: impl FnMut(&App) -> bool) -> bool {
+    pump_app_until(cx, w, std::time::Duration::from_secs(15), done)
 }
 
 #[test]
@@ -10697,18 +10889,8 @@ fn debugger_stop_f5_and_run_without_debugging() {
     let _ = std::fs::remove_dir_all(&cfg);
 }
 
-fn pump_ext(cx: &mut App, w: WindowId, mut done: impl FnMut(&App) -> bool) -> bool {
-    for _ in 0..250 {
-        cx.run_pending();
-        cx.draw(w);
-        if done(cx) {
-            return true;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    cx.run_pending();
-    cx.draw(w);
-    done(cx)
+fn pump_ext(cx: &mut App, w: WindowId, done: impl FnMut(&App) -> bool) -> bool {
+    pump_app_until(cx, w, std::time::Duration::from_secs(15), done)
 }
 
 #[test]
@@ -11373,10 +11555,39 @@ impl MockOpenVsx {
             .spawn()
             .expect("start mock Open VSX");
         let stdout = child.stdout.take().expect("mock server stdout");
-        let mut reader = std::io::BufReader::new(stdout);
-        let mut line = String::new();
-        let _ = std::io::BufRead::read_line(&mut reader, &mut line);
-        let port: u16 = line.trim().parse().expect("mock Open VSX port");
+        let (line_tx, line_rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut reader = std::io::BufReader::new(stdout);
+            let mut line = String::new();
+            let result = std::io::BufRead::read_line(&mut reader, &mut line).map(|_| line);
+            let _ = line_tx.send(result);
+        });
+        let received = line_rx.recv_timeout(std::time::Duration::from_secs(10));
+        if received.is_err() {
+            // Unblock the reader thread, then reap the child before panicking.
+            let _ = child.kill();
+        }
+        let _ = reader.join();
+        let line = match received {
+            Ok(Ok(line)) => line,
+            Ok(Err(error)) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("failed to read mock Open VSX port: {error}");
+            }
+            Err(_) => {
+                let _ = child.wait();
+                panic!("timed out after 10s waiting for mock Open VSX port");
+            }
+        };
+        let port: u16 = match line.trim().parse() {
+            Ok(port) => port,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("invalid mock Open VSX port line {line:?}: {error}");
+            }
+        };
         Self {
             child,
             base_url: format!("http://127.0.0.1:{port}"),
@@ -13773,7 +13984,12 @@ fn extension_receives_document_close_events() {
         ext_dir.join("index.js"),
         r#"
 const vscode = require('vscode');
+function reportOpen(doc) {
+  vscode.window.showInformationMessage('opened-ui:' + doc.uri.fsPath);
+}
 exports.activate = function () {
+  vscode.workspace.onDidOpenTextDocument(reportOpen);
+  for (const doc of vscode.workspace.textDocuments) reportOpen(doc);
   vscode.workspace.onDidCloseTextDocument((doc) => {
     vscode.window.showInformationMessage(
       'closed-ui:' + doc.uri.fsPath + ':' + vscode.workspace.textDocuments.length
@@ -13784,35 +14000,47 @@ exports.activate = function () {
     )
     .unwrap();
     let timeout = std::time::Duration::from_secs(15);
+    let open_marker = format!("opened-ui:{}", file.display());
+    let close_marker = format!("closed-ui:{}:0", file.display());
     Application::headless().run(|cx| {
         let h = open_with_config(cx, Some(&file), &cfg);
         let w = h.id;
         let ready = pump_until(cx, w, &h, timeout, |wb| wb.exthost_ready);
         assert!(ready, "extension host did not become ready");
-        // Let didOpen sync before closing.
-        let opened = pump_until(cx, w, &h, timeout, |_wb| {
-            // The extension does not report opens; one sync frame is enough.
-            true
+        // The extension must first observe the opened document (via the
+        // didOpen state exposed by vscode.workspace), then the close event.
+        let opened = pump_until(cx, w, &h, timeout, |wb| {
+            wb.lsp_output.iter().any(|line| line.contains(&open_marker))
         });
-        assert!(opened);
-        for _ in 0..3 {
-            cx.draw(w);
-            cx.run_pending();
-        }
+        assert!(
+            opened,
+            "extension never observed the open document; output={:?}",
+            wb(&h, cx).lsp_output
+        );
         assert_eq!(wb(&h, cx).docs.len(), 1);
         cx.simulate_key_with(w, "", "w", true, false);
         cx.draw(w);
         let closed = pump_until(cx, w, &h, timeout, |wb| {
             wb.docs.is_empty()
-                && wb
-                    .lsp_output
-                    .iter()
-                    .any(|line| line.contains(&format!("closed-ui:{}:0", file.display())))
+                && wb.lsp_output.iter().any(|line| line.contains(&close_marker))
         });
         assert!(
             closed,
             "onDidCloseTextDocument did not fire; output={:?}",
             wb(&h, cx).lsp_output
+        );
+        let output = &wb(&h, cx).lsp_output;
+        let close_index = output
+            .iter()
+            .position(|line| line.contains(&close_marker))
+            .expect("close event marker present");
+        let open_index = output
+            .iter()
+            .position(|line| line.contains(&open_marker))
+            .expect("open event marker present");
+        assert!(
+            open_index < close_index,
+            "open event must precede close event (open={open_index}, close={close_index}): {output:?}"
         );
     });
     let _ = std::fs::remove_dir_all(&dir);

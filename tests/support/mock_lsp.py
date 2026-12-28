@@ -62,9 +62,52 @@ def path_to_uri(path):
     return "file://" + quote(path)
 
 
+class ProtocolError(Exception):
+    pass
+
+
+PROTOCOL_ERRORS = []
+
+
+def protocol_error(message):
+    PROTOCOL_ERRORS.append(message)
+    log("protocol-error: " + message)
+
+
+def line_spans(text):
+    """Return ``(start, content_end)`` for each line.
+
+    ``\\r\\n``, bare ``\\n`` and bare ``\\r`` are all line terminators (LSP
+    positions exclude the terminator), matching the protocol's definition of
+    line endings rather than Python's newline-only ``str.split``.
+    """
+    spans = []
+    start = 0
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\r":
+            spans.append((start, i))
+            i += 2 if i + 1 < n and text[i + 1] == "\n" else 1
+            start = i
+        elif ch == "\n":
+            spans.append((start, i))
+            i += 1
+            start = i
+        else:
+            i += 1
+    spans.append((start, n))
+    return spans
+
+
+def split_lines(text):
+    return [text[start:end] for start, end in line_spans(text)]
+
+
 def occurrences(text, needle):
     out = []
-    for li, line in enumerate(text.split("\n")):
+    for li, line in enumerate(split_lines(text)):
         start = 0
         while True:
             idx = line.find(needle, start)
@@ -107,22 +150,65 @@ def col_utf16(line, idx):
     return sum(2 if ord(c) > 0xFFFF else 1 for c in line[:idx])
 
 
+def utf16_to_index(line, character):
+    """Convert a UTF-16 code-unit offset to a Python string index.
+
+    Returns ``None`` for negative/out-of-range offsets or an offset that lands
+    inside a surrogate pair.
+    """
+    if not isinstance(character, int) or isinstance(character, bool) or character < 0:
+        return None
+    units = 0
+    for i, ch in enumerate(line):
+        if units == character:
+            return i
+        units += 2 if ord(ch) > 0xFFFF else 1
+        if units > character:
+            return None
+    return len(line) if units == character else None
+
+
+def position_offset(text, spans, position, label):
+    if not isinstance(position, dict):
+        raise ProtocolError(f"{label}: missing position")
+    line_no = position.get("line")
+    character = position.get("character")
+    if not isinstance(line_no, int) or isinstance(line_no, bool) or line_no < 0:
+        raise ProtocolError(f"{label}: invalid line {line_no!r}")
+    if line_no >= len(spans):
+        raise ProtocolError(
+            f"{label}: line {line_no} out of range (document has {len(spans)} lines)"
+        )
+    start, end = spans[line_no]
+    line = text[start:end]
+    index = utf16_to_index(line, character)
+    if index is None:
+        raise ProtocolError(
+            f"{label}: invalid UTF-16 character {character!r} on line {line_no} "
+            f"(line length {col_utf16(line, len(line))})"
+        )
+    return start + index
+
+
 def apply_change(text, change):
+    if not isinstance(change, dict):
+        raise ProtocolError("content change is not an object")
+    replacement = change.get("text")
+    if not isinstance(replacement, str):
+        raise ProtocolError("content change missing string text")
     if "range" not in change or change["range"] is None:
-        return change["text"]
+        return replacement
     r = change["range"]
-    lines = text.split("\n")
-    sl, el = r["start"]["line"], r["end"]["line"]
-    sc, ec = r["start"]["character"], r["end"]["character"]
-    # Clamp to current document (tests may edit quickly).
-    sl = min(sl, len(lines) - 1)
-    el = min(el, len(lines) - 1)
-    sci = utf16_col(lines[sl], sc)
-    eci = utf16_col(lines[el], ec)
-    before = lines[:sl] + [lines[sl][:sci]]
-    after = [lines[el][eci:]] + lines[el + 1 :]
-    joined = "\n".join(before) + change["text"] + "\n".join(after)
-    return joined
+    if not isinstance(r, dict):
+        raise ProtocolError("change range is not an object")
+    spans = line_spans(text)
+    start_off = position_offset(text, spans, r.get("start"), "range.start")
+    end_off = position_offset(text, spans, r.get("end"), "range.end")
+    if start_off > end_off:
+        raise ProtocolError(
+            f"range start {r.get('start')} is after end {r.get('end')}"
+        )
+    return text[:start_off] + replacement + text[end_off:]
 
 
 def publish(uri):
@@ -130,7 +216,7 @@ def publish(uri):
     if not doc:
         return
     diags = []
-    for li, line in enumerate(doc["text"].split("\n")):
+    for li, line in enumerate(split_lines(doc["text"])):
         col = line.find("ERROR")
         if col >= 0:
             diags.append(
@@ -203,16 +289,39 @@ def handle(msg):
 
     if method == "textDocument/didOpen":
         td = params["textDocument"]
-        DOCS[td["uri"]] = {"text": td["text"], "version": td.get("version", 0)}
+        DOCS[td["uri"]] = {"text": td.get("text", ""), "version": td.get("version", 0)}
         publish(td["uri"])
         return
 
     if method == "textDocument/didChange":
-        uri = params["textDocument"]["uri"]
-        doc = DOCS.setdefault(uri, {"text": "", "version": 0})
-        for change in params.get("contentChanges", []):
-            doc["text"] = apply_change(doc["text"], change)
-        doc["version"] = params["textDocument"].get("version", doc["version"])
+        td = params.get("textDocument") or {}
+        uri = td.get("uri", "")
+        doc = DOCS.get(uri)
+        if doc is None:
+            protocol_error(f"didChange for unopened document {uri!r}")
+            return
+        version = td.get("version")
+        if not isinstance(version, int) or isinstance(version, bool):
+            protocol_error(f"didChange for {uri!r}: invalid version {version!r}")
+            return
+        if version <= doc.get("version", 0):
+            protocol_error(
+                f"stale didChange for {uri!r}: version {version} <= {doc.get('version', 0)}"
+            )
+            return
+        text = doc["text"]
+        changes = params.get("contentChanges")
+        if not isinstance(changes, list):
+            protocol_error(f"didChange for {uri!r}: contentChanges is not a list")
+            return
+        try:
+            for change in changes:
+                text = apply_change(text, change)
+        except ProtocolError as error:
+            protocol_error(f"invalid didChange for {uri!r}: {error}")
+            return
+        doc["text"] = text
+        doc["version"] = version
         publish(uri)
         return
 
@@ -229,7 +338,7 @@ def handle(msg):
         uri = params["textDocument"]["uri"]
         doc = DOCS.get(uri, {"text": ""})
         line_no = params["position"]["line"]
-        lines = doc["text"].split("\n")
+        lines = split_lines(doc["text"])
         line = lines[line_no] if line_no < len(lines) else ""
         items = [
             {"label": "alpha_fn", "kind": 3, "detail": "fn() -> i32", "insertText": "alpha_fn()", "documentation": "Alpha function"},
@@ -258,7 +367,7 @@ def handle(msg):
         uri = params["textDocument"]["uri"]
         doc = DOCS.get(uri, {"text": ""})
         line_no = params["position"]["line"]
-        lines = doc["text"].split("\n")
+        lines = split_lines(doc["text"])
         line = lines[line_no] if line_no < len(lines) else ""
         value = f"```\n{line}\n```\n\nline {line_no + 1} of `{uri.rsplit('/', 1)[-1]}`"
         send({"jsonrpc": "2.0", "id": mid, "result": {"contents": {"kind": "markdown", "value": value}}})
@@ -267,7 +376,7 @@ def handle(msg):
     if method == "textDocument/documentSymbol":
         uri = params["textDocument"]["uri"]
         doc = DOCS.get(uri, {"text": ""})
-        lines = doc["text"].split("\n")
+        lines = split_lines(doc["text"])
         symbols = []
         for li, line in enumerate(lines):
             stripped = line.lstrip()
@@ -311,7 +420,7 @@ def handle(msg):
     if method == "textDocument/formatting":
         uri = params["textDocument"]["uri"]
         doc = DOCS.get(uri, {"text": ""})
-        lines = doc["text"].split("\n")
+        lines = split_lines(doc["text"])
         new_text = doc["text"].replace("fmt_me", "FORMATTED")
         last_line = len(lines) - 1
         end_char = col_utf16(lines[-1], len(lines[-1]))
@@ -364,7 +473,7 @@ def handle(msg):
     if method == "textDocument/references":
         uri = params["textDocument"]["uri"]
         doc = DOCS.get(uri, {"text": ""})
-        lines = doc["text"].split("\n")
+        lines = split_lines(doc["text"])
         second_line = 1 if len(lines) > 1 else 0
         second_end = col_utf16(lines[second_line], min(3, len(lines[second_line])))
         send(
