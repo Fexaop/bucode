@@ -3335,7 +3335,7 @@ impl Workbench {
             .class("editor-viewport")
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                cx.listener(move |this, e: &MouseDownEvent, _, cx| {
                     if this.split.is_some() {
                         this.focus_editor_group(group);
                     }
@@ -3369,13 +3369,12 @@ impl Workbench {
                             }
                         }
                         this.dragging = true;
-                        window.set_pointer_capture(cx);
                     }
                     this.ensure_cursor_visible();
                     cx.notify();
                 }),
             )
-            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
+            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, window, cx| {
                 if e.pressed_button != Some(MouseButton::Left) {
                     if this.dragging {
                         this.dragging = false;
@@ -3387,6 +3386,10 @@ impl Workbench {
                 if !this.dragging {
                     return;
                 }
+                // Capture only once a drag moves: capturing on mouse-down retargets
+                // the subsequent click to the viewport and breaks child click
+                // handlers such as code lenses and breakpoints.
+                window.set_pointer_capture(cx);
                 if let Some(pos) = this.position_from_point(e.position.x.0, e.position.y.0) {
                     if let Some(open) = this.active_doc_mut() {
                         let anchor = open.doc.selection.anchor;
