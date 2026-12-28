@@ -1538,6 +1538,32 @@ fn reverse_lines_command_updates_buffer() {
 }
 
 #[test]
+fn trim_trailing_whitespace_command_updates_buffer() {
+    let dir = temp_dir("trim-trailing");
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "hello   \nworld\t\n").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 1), false);
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.trim_trailing_whitespace", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "hello\nworld\n");
+        assert_eq!(wb(&h, cx).docs[0].doc.cursor(), Position::new(0, 1));
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.undo", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "hello   \nworld\t\n");
+    });
+}
+
+#[test]
 fn settings_keybindings_and_theme_palette() {
     let dir = temp_dir("config");
     std::fs::write(dir.join("a.txt"), "hello\n").unwrap();

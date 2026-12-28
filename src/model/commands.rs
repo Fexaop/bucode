@@ -406,6 +406,12 @@ pub const COMMANDS: &[Command] = &[
         keybinding: None,
     },
     Command {
+        id: "edit.trim_trailing_whitespace",
+        title: "Trim Trailing Whitespace",
+        group: CommandGroup::Edit,
+        keybinding: Some("Ctrl+K Ctrl+X"),
+    },
+    Command {
         id: "selection.select_all",
         title: "Select All",
         group: CommandGroup::Selection,

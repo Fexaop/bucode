@@ -20,7 +20,9 @@ use regex::Regex;
 
 use super::rope::Rope;
 use super::snippet::{ActiveSnippet, apply_snippet_transform, parse_snippet};
-use super::syntax::{AutoClosingPair, IndentAction, Language, SyntaxHighlighter, Token};
+use super::syntax::{
+    AutoClosingPair, IndentAction, Language, SyntaxHighlighter, Token, TokenKind,
+};
 
 pub const TAB_WIDTH: usize = 4;
 pub const INDENT: &str = "    ";
@@ -2564,6 +2566,89 @@ impl TextDocument {
         self.apply_edits_atomic(&edits, selection_after)
     }
 
+    /// Trim trailing spaces and tabs from every line, matching VS Code's Trim
+    /// Trailing Whitespace action (`editor.action.trimTrailingWhitespace`).
+    /// `protected_cursors` are cursor positions whose lines keep whitespace
+    /// at or after the cursor (VS Code passes these only for `reason:
+    /// 'auto-save'`). When `trim_in_regexes_and_strings` is false, lines whose
+    /// trailing whitespace starts inside a string or regex literal are left
+    /// untouched. Returns true when the buffer changed.
+    pub fn trim_trailing_whitespace(
+        &mut self,
+        protected_cursors: &[Position],
+        trim_in_regexes_and_strings: bool,
+    ) -> bool {
+        let line_count = self.line_count();
+        let mut cursor_cols: Option<std::collections::HashMap<usize, usize>> =
+            if protected_cursors.is_empty() {
+                None
+            } else {
+                let mut map = std::collections::HashMap::new();
+                for pos in protected_cursors {
+                    if pos.line >= line_count {
+                        continue;
+                    }
+                    let entry = map.entry(pos.line).or_insert(pos.col);
+                    *entry = (*entry).max(pos.col);
+                }
+                Some(map)
+            };
+        let mut edits: Vec<(Position, Position, &str)> = Vec::new();
+        for line_idx in 0..line_count {
+            let line = self.line_owned(line_idx);
+            if line.is_empty() {
+                continue;
+            }
+            let line_len = line.chars().count();
+            let trimmed_len = line.trim_end_matches([' ', '\t']).chars().count();
+            if trimmed_len == line_len {
+                continue;
+            }
+            if !trim_in_regexes_and_strings {
+                let byte_col = line
+                    .char_indices()
+                    .nth(trimmed_len)
+                    .map_or(line.len(), |(idx, _)| idx);
+                let in_string = self.highlight_line_ref(line_idx).iter().any(|token| {
+                    token.kind == TokenKind::String
+                        && token.start <= byte_col
+                        && byte_col < token.end
+                });
+                if in_string {
+                    continue;
+                }
+            }
+            let mut from = trimmed_len;
+            if let Some(col) = cursor_cols.as_mut().and_then(|map| map.remove(&line_idx)) {
+                // A cursor at the end of the line disables trimming for it;
+                // otherwise whitespace up to the cursor is preserved.
+                if col >= line_len {
+                    continue;
+                }
+                from = from.max(col);
+            }
+            edits.push((
+                Position::new(line_idx, from),
+                Position::new(line_idx, line_len),
+                "",
+            ));
+        }
+        if edits.is_empty() {
+            return false;
+        }
+        let map_pos = |pos: Position| -> Position {
+            match edits.binary_search_by_key(&pos.line, |(start, _, _)| start.line) {
+                Ok(idx) => Position::new(pos.line, pos.col.min(edits[idx].0.col)),
+                Err(_) => pos,
+            }
+        };
+        let selection_after = Selection::between(
+            map_pos(self.selection.anchor),
+            map_pos(self.selection.cursor),
+        );
+        self.apply_edits_atomic(&edits, selection_after)
+    }
+
     /// Remove duplicate lines in the selected line range. A single-line
     /// selection (including a collapsed cursor) applies to the whole document,
     /// matching VS Code's Delete Duplicate Lines command. Returns true when
@@ -4213,6 +4298,69 @@ mod tests {
         assert_eq!(d.selection, original);
         assert!(d.redo());
         assert_eq!(d.text(), "c\nb\na");
+    }
+
+    #[test]
+    fn trim_trailing_whitespace_matches_vscode() {
+        let mut d = doc("hello   \nworld\t\t\n   \n\t \nkeep\nnot\u{00A0}");
+        d.set_selection(Position::new(0, 8), Position::new(1, 6));
+        assert!(d.trim_trailing_whitespace(&[], true));
+        assert_eq!(d.text(), "hello\nworld\n\n\nkeep\nnot\u{00A0}");
+        assert_eq!(
+            d.selection,
+            Selection::between(Position::new(0, 5), Position::new(1, 5))
+        );
+
+        let mut clean = doc("foo\nbar");
+        assert!(!clean.trim_trailing_whitespace(&[], true));
+        assert!(!clean.dirty);
+        let mut empty = doc("");
+        assert!(!empty.trim_trailing_whitespace(&[], true));
+    }
+
+    #[test]
+    fn trim_trailing_whitespace_protects_cursors_and_strings() {
+        // Protected cursors keep whitespace at or after the cursor, and a
+        // cursor at line end skips the whole line.
+        let mut p = doc("foo   \nbar   \nbaz   ");
+        p.set_cursor(Position::new(2, 3), false);
+        assert!(p.trim_trailing_whitespace(
+            &[Position::new(0, 5), Position::new(1, 3)],
+            true
+        ));
+        assert_eq!(p.text(), "foo  \nbar\nbaz");
+
+        let mut end = doc("foo   \nbar   ");
+        assert!(end.trim_trailing_whitespace(&[Position::new(0, 6)], true));
+        assert_eq!(end.text(), "foo   \nbar");
+
+        // With trimTrailingWhitespaceInRegexAndStrings disabled, trailing
+        // whitespace inside multiline strings is preserved.
+        let source = "s = \"\"\"hello   \n   \n\"\"\"\nx = 1   ";
+        let mut strings = TextDocument::from_text(Some(PathBuf::from("a.py")), source);
+        assert!(strings.trim_trailing_whitespace(&[], false));
+        assert_eq!(
+            strings.text(),
+            "s = \"\"\"hello   \n   \n\"\"\"\nx = 1"
+        );
+
+        let mut all = TextDocument::from_text(Some(PathBuf::from("a.py")), source);
+        assert!(all.trim_trailing_whitespace(&[], true));
+        assert_eq!(all.text(), "s = \"\"\"hello\n\n\"\"\"\nx = 1");
+    }
+
+    #[test]
+    fn trim_trailing_whitespace_is_one_undo_step() {
+        let mut d = doc("foo   \nbar\t");
+        let original = Selection::new(Position::new(0, 2));
+        d.set_cursor(original.cursor, false);
+        assert!(d.trim_trailing_whitespace(&[], true));
+        assert_eq!(d.text(), "foo\nbar");
+        assert_eq!(d.selection, original);
+        assert!(d.undo());
+        assert_eq!(d.text(), "foo   \nbar\t");
+        assert!(d.redo());
+        assert_eq!(d.text(), "foo\nbar");
     }
 
     #[test]

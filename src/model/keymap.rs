@@ -1011,6 +1011,17 @@ mod tests {
     }
 
     #[test]
+    fn trim_trailing_whitespace_chord_is_editor_only() {
+        let km = Keymap::with_defaults();
+        let sequence = parse_sequence("ctrl+k ctrl+x").unwrap();
+        assert_eq!(
+            km.lookup(&sequence, &ctx_editor()),
+            Lookup::Exact("edit.trim_trailing_whitespace".into())
+        );
+        assert_eq!(km.lookup(&sequence, &KeyContext::default()), Lookup::None);
+    }
+
+    #[test]
     fn shift_alt_a_toggles_block_comment_in_editor() {
         let km = Keymap::with_defaults();
         let chord = Chord::parse("shift+alt+a").unwrap();
