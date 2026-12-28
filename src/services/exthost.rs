@@ -773,6 +773,20 @@ pub enum ExtHostMessage {
         #[serde(rename = "panelId")]
         panel_id: String,
     },
+    /// Resolve a contributed `type: "webview"` view through its registered
+    /// `WebviewViewProvider` (lazily activating `onView:<id>` extensions).
+    #[serde(rename = "resolveWebviewView")]
+    ResolveWebviewView {
+        #[serde(rename = "viewId")]
+        view_id: String,
+    },
+    /// Deliver a message from a sidebar webview view to its extension.
+    #[serde(rename = "webviewViewMessage")]
+    WebviewViewMessage {
+        #[serde(rename = "viewId")]
+        view_id: String,
+        message: Value,
+    },
     /// Ask extension language providers (`vscode.languages.register*Provider`)
     /// to answer a request for an open document. `kind` selects the provider
     /// family (completion, hover, definition, documentSymbol, formatting,
@@ -1061,6 +1075,12 @@ pub enum ExtHostEvent {
     WebviewReveal { panel_id: String },
     /// Extension disposed its panel via `panel.dispose()`.
     WebviewDispose { panel_id: String },
+    /// `webview.html = ...` update for a sidebar webview view.
+    WebviewViewUpdate { view_id: String, html: String },
+    /// `webview.postMessage(...)` from a sidebar webview view.
+    WebviewViewPostMessage { view_id: String, message: Value },
+    /// `webviewView.show(...)` asked to reveal a sidebar webview view.
+    WebviewViewShow { view_id: String },
     /// Reply to a `LanguageRequest`. `result` is normalized to the LSP JSON
     /// shape the workbench already parses (so LSP and extension providers
     /// share code). `matched` is false when no registered provider matched the
@@ -1590,6 +1610,23 @@ impl ExtensionHost {
     pub fn dispose_webview(&self, panel_id: &str) -> bool {
         self.send(ExtHostMessage::DisposeWebview {
             panel_id: panel_id.to_string(),
+        })
+    }
+
+    /// Ask the host to resolve a contributed webview view through its
+    /// `WebviewViewProvider`.
+    pub fn resolve_webview_view(&self, view_id: &str) -> bool {
+        self.send(ExtHostMessage::ResolveWebviewView {
+            view_id: view_id.to_string(),
+        })
+    }
+
+    /// Deliver a message from a sidebar webview view to the extension's
+    /// `onDidReceiveMessage` listener.
+    pub fn webview_view_message(&self, view_id: &str, message: Value) -> bool {
+        self.send(ExtHostMessage::WebviewViewMessage {
+            view_id: view_id.to_string(),
+            message,
         })
     }
 
@@ -2258,6 +2295,31 @@ struct RawWebviewPanel {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct RawWebviewViewUpdate {
+    #[serde(default)]
+    view_id: String,
+    #[serde(default)]
+    html: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawWebviewViewPostMessage {
+    #[serde(default)]
+    view_id: String,
+    #[serde(default)]
+    message: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawWebviewViewEvent {
+    #[serde(default)]
+    view_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RawLanguageResponse {
     #[serde(default)]
     request_id: i64,
@@ -2657,6 +2719,29 @@ fn parse_event(value: Value) -> Result<Option<ExtHostEvent>, String> {
                 .map_err(|e| format!("bad webviewDispose event: {e}"))?;
             ExtHostEvent::WebviewDispose {
                 panel_id: raw.panel_id,
+            }
+        }
+        "webviewViewUpdate" => {
+            let raw: RawWebviewViewUpdate = serde_json::from_value(value)
+                .map_err(|e| format!("bad webviewViewUpdate event: {e}"))?;
+            ExtHostEvent::WebviewViewUpdate {
+                view_id: raw.view_id,
+                html: raw.html,
+            }
+        }
+        "webviewViewPostMessage" => {
+            let raw: RawWebviewViewPostMessage = serde_json::from_value(value)
+                .map_err(|e| format!("bad webviewViewPostMessage event: {e}"))?;
+            ExtHostEvent::WebviewViewPostMessage {
+                view_id: raw.view_id,
+                message: raw.message,
+            }
+        }
+        "webviewViewShow" => {
+            let raw: RawWebviewViewEvent = serde_json::from_value(value)
+                .map_err(|e| format!("bad webviewViewShow event: {e}"))?;
+            ExtHostEvent::WebviewViewShow {
+                view_id: raw.view_id,
             }
         }
         "contextKey" => {

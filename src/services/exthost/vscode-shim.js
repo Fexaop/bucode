@@ -151,6 +151,13 @@ function standaloneBridge() {
     },
     revealWebview() {},
     disposeWebview() {},
+    registerWebviewViewProvider() {},
+    unregisterWebviewViewProvider() {},
+    updateWebviewView() {},
+    postWebviewViewMessage() {
+      return true;
+    },
+    showWebviewView() {},
     registerChatParticipant() {},
     unregisterChatParticipant() {},
   };
@@ -1972,6 +1979,9 @@ bridge.dispatch = {
   },
   fileSystemWatcherEvent(watcherId, kind, pathValue) {
     fireFileSystemWatcherEvent(watcherId, kind, pathValue);
+  },
+  webviewViewMessage(viewId, message) {
+    fireWebviewViewMessage(viewId, message);
   },
   activeEditorChanged(snapshot) {
     cachedActiveKey = null;
@@ -4300,6 +4310,113 @@ function createWebviewPanelApi(viewType, title, showOptions, options) {
   return panel;
 }
 
+const webviewViews = new Map();
+
+function createWebviewViewApi(viewId) {
+  const id = String(viewId);
+  const receiveEmitter = new EventEmitter();
+  const disposeEmitter = new EventEmitter();
+  const visibilityEmitter = new EventEmitter();
+  let html = '';
+  let disposed = false;
+  let visible = true;
+  const webview = {
+    options: {},
+    cspSource: 'bucode-webview:',
+    get html() {
+      return html;
+    },
+    set html(value) {
+      html = value === undefined || value === null ? '' : String(value);
+      if (!disposed) bridge.updateWebviewView(id, html);
+    },
+    postMessage(message) {
+      if (disposed) return Promise.resolve(false);
+      return Promise.resolve(bridge.postWebviewViewMessage(id, message));
+    },
+    asWebviewUri(uri) {
+      return uri;
+    },
+    onDidReceiveMessage: receiveEmitter.event,
+  };
+  const view = {
+    viewType: id,
+    webview,
+    title: undefined,
+    description: undefined,
+    badge: undefined,
+    get visible() {
+      return visible && !disposed;
+    },
+    onDidDispose: disposeEmitter.event,
+    onDidChangeVisibility: visibilityEmitter.event,
+    show(_preserveFocus) {
+      if (disposed) return;
+      visible = true;
+      bridge.showWebviewView(id);
+      visibilityEmitter.fire();
+    },
+  };
+  const controller = {
+    view,
+    fireMessage(message) {
+      if (disposed) return;
+      try {
+        receiveEmitter.fire(message);
+      } catch (err) {
+        bridge.log(`webview view message listener failed: ${err && err.stack ? err.stack : err}`);
+      }
+    },
+    fireDispose() {
+      if (disposed) return;
+      disposed = true;
+      try {
+        disposeEmitter.fire();
+      } catch (err) {
+        bridge.log(`webview view dispose listener failed: ${err && err.stack ? err.stack : err}`);
+      }
+    },
+    dispose() {
+      if (disposed) return;
+      this.fireDispose();
+      receiveEmitter.dispose();
+      visibilityEmitter.dispose();
+      disposeEmitter.dispose();
+      if (webviewViews.get(id) === controller) webviewViews.delete(id);
+    },
+  };
+  webviewViews.set(id, controller);
+  return view;
+}
+
+function disposeWebviewViewApi(viewId) {
+  const controller = webviewViews.get(String(viewId));
+  if (controller) controller.dispose();
+}
+
+function fireWebviewViewMessage(viewId, message) {
+  const controller = webviewViews.get(String(viewId));
+  if (controller) controller.fireMessage(message);
+}
+
+function registerWebviewViewProvider(viewId, provider, options) {
+  if (!provider || typeof provider !== 'object') {
+    throw new Error('registerWebviewViewProvider requires a provider object');
+  }
+  const id = String(viewId);
+  const token = {};
+  bridge.registerWebviewViewProvider(
+    id,
+    provider,
+    token,
+    options && typeof options === 'object' ? options : {}
+  );
+  return new Disposable(() => {
+    bridge.unregisterWebviewViewProvider(id, token);
+    disposeWebviewViewApi(id);
+  });
+}
+
 const progressSources = new Map();
 
 function messageActionRequest(level, message, rest) {
@@ -5045,8 +5162,8 @@ const window = {
   createTextEditorDecorationType(_options) {
     return { key: `decoration.${Date.now()}`, dispose() {} };
   },
-  registerWebviewViewProvider(_viewId, _provider, _options) {
-    return noopDisposable();
+  registerWebviewViewProvider(viewId, provider, options) {
+    return registerWebviewViewProvider(viewId, provider, options);
   },
   registerWebviewPanelSerializer(_viewType, _serializer) {
     return noopDisposable();
@@ -6268,6 +6385,16 @@ const api = {
 
 Object.defineProperty(api, '__fireFileSystemWatcherEvent', {
   value: fireFileSystemWatcherEvent,
+  enumerable: false,
+});
+
+Object.defineProperty(api, '__createWebviewView', {
+  value: createWebviewViewApi,
+  enumerable: false,
+});
+
+Object.defineProperty(api, '__disposeWebviewView', {
+  value: disposeWebviewViewApi,
   enumerable: false,
 });
 

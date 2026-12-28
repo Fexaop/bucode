@@ -602,6 +602,16 @@ pub struct ExtWebviewPanel {
     pub sent_messages: Vec<Value>,
 }
 
+/// State for a contributed `type: "webview"` sidebar view.
+#[derive(Clone, Debug, Default)]
+pub struct ExtWebviewViewState {
+    pub view_id: String,
+    pub html: String,
+    pub received_messages: Vec<Value>,
+    pub sent_messages: Vec<Value>,
+    pub requested: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct HoverState {
     pub text: String,
@@ -744,6 +754,7 @@ pub struct Workbench {
     pub ext_notifications: Vec<ExtNotification>,
     pub ext_tree: BTreeMap<String, ExtTreeViewState>,
     pub ext_webviews: BTreeMap<String, ExtWebviewPanel>,
+    pub ext_webview_views: BTreeMap<String, ExtWebviewViewState>,
     pub active_webview: Option<String>,
     ext_open_docs: HashMap<PathBuf, u64>,
     ext_active: Option<PathBuf>,
@@ -892,6 +903,7 @@ impl Workbench {
             ext_notifications: Vec::new(),
             ext_tree: BTreeMap::new(),
             ext_webviews: BTreeMap::new(),
+            ext_webview_views: BTreeMap::new(),
             active_webview: None,
             ext_open_docs: HashMap::new(),
             ext_active: None,

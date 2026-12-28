@@ -225,6 +225,7 @@ impl Workbench {
         self.ext_context_keys.clear();
         self.ext_tree.clear();
         self.ext_webviews.clear();
+        self.ext_webview_views.clear();
         self.ext_progress.clear();
         self.ext_notifications.clear();
         self.context_menu = None;
@@ -283,6 +284,7 @@ impl Workbench {
         self.ext_context_keys.clear();
         self.ext_tree.clear();
         self.ext_webviews.clear();
+        self.ext_webview_views.clear();
         self.ext_progress.clear();
         self.ext_notifications.clear();
         self.context_menu = None;
@@ -394,7 +396,9 @@ impl Workbench {
             .iter()
             .filter(|ext| ext.enabled)
             .flat_map(|ext| ext.views.iter().cloned())
-            .filter(|view| view.kind == "tree" && when_ok(&view.when))
+            .filter(|view| {
+                (view.kind == "tree" || view.kind == "webview") && when_ok(&view.when)
+            })
             .collect();
         self.ext_views = views;
         let containers: Vec<ViewContainerContribution> = self
@@ -413,14 +417,16 @@ impl Workbench {
         self.ext_view_containers = containers;
         if reset_tree {
             self.ext_tree.clear();
+            self.ext_webview_views.clear();
         }
-        let ids: std::collections::HashSet<String> = self
+        let tree_ids: std::collections::HashSet<String> = self
             .ext_views
             .iter()
+            .filter(|view| view.kind == "tree")
             .map(|view| view.id.clone())
             .collect();
-        self.ext_tree.retain(|id, _| ids.contains(id));
-        for view in &self.ext_views {
+        self.ext_tree.retain(|id, _| tree_ids.contains(id));
+        for view in self.ext_views.iter().filter(|view| view.kind == "tree") {
             self.ext_tree
                 .entry(view.id.clone())
                 .or_insert_with(|| super::ExtTreeViewState {
@@ -428,6 +434,14 @@ impl Workbench {
                     ..Default::default()
                 });
         }
+        let webview_ids: std::collections::HashSet<String> = self
+            .ext_views
+            .iter()
+            .filter(|view| view.kind == "webview")
+            .map(|view| view.id.clone())
+            .collect();
+        self.ext_webview_views
+            .retain(|id, _| webview_ids.contains(id));
         if self.ext_sidebar_container.is_empty()
             || !self
                 .ext_view_containers
@@ -891,6 +905,40 @@ impl Workbench {
                     self.focus = FocusArea::Editor;
                 }
             }
+            ExtHostEvent::WebviewViewUpdate { view_id, html } => {
+                let view = self
+                    .ext_webview_views
+                    .entry(view_id.clone())
+                    .or_insert_with(|| super::ExtWebviewViewState {
+                        view_id: view_id.clone(),
+                        ..Default::default()
+                    });
+                view.html = html;
+            }
+            ExtHostEvent::WebviewViewPostMessage { view_id, message } => {
+                if let Some(view) = self.ext_webview_views.get_mut(&view_id) {
+                    view.received_messages.push(message.clone());
+                }
+                self.push_output(format!("[webview view {view_id}] {message}"));
+                self.status_message = Some(format!("Webview view message: {message}"));
+            }
+            ExtHostEvent::WebviewViewShow { view_id } => {
+                if let Some(contribution) = self
+                    .ext_views
+                    .iter()
+                    .find(|view| view.id == view_id)
+                    .cloned()
+                {
+                    if contribution.container == "explorer" {
+                        self.sidebar = SidebarView::Explorer;
+                    } else {
+                        self.sidebar = SidebarView::ExtensionView;
+                        self.ext_sidebar_container = contribution.container.clone();
+                    }
+                    self.sidebar_visible = true;
+                    self.focus = FocusArea::Explorer;
+                }
+            }
             ExtHostEvent::LanguageResponse {
                 request_id,
                 kind,
@@ -1251,6 +1299,7 @@ impl Workbench {
                 self.ext_context_keys.clear();
                 self.ext_tree.clear();
                 self.ext_webviews.clear();
+        self.ext_webview_views.clear();
                 self.ext_progress.clear();
                 self.ext_notifications.clear();
                 self.context_menu = None;
@@ -1475,6 +1524,45 @@ impl Workbench {
         if need_request {
             self.request_ext_tree_children(view_id, Some(handle.to_string()), cx);
         }
+        cx.notify();
+    }
+
+    pub(crate) fn ensure_ext_webview_view(&mut self, view_id: &str) {
+        if self.exthost.is_none() {
+            return;
+        }
+        let entry = self
+            .ext_webview_views
+            .entry(view_id.to_string())
+            .or_insert_with(|| super::ExtWebviewViewState {
+                view_id: view_id.to_string(),
+                ..Default::default()
+            });
+        if entry.requested {
+            return;
+        }
+        entry.requested = true;
+        if let Some(host) = self.exthost.clone() {
+            host.resolve_webview_view(view_id);
+        }
+    }
+
+    pub(crate) fn send_webview_view_message(
+        &mut self,
+        view_id: &str,
+        message: Value,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(host) = self.exthost.clone() else {
+            self.status_message = Some("Extension host is not running".into());
+            cx.notify();
+            return;
+        };
+        if let Some(view) = self.ext_webview_views.get_mut(view_id) {
+            view.sent_messages.push(message.clone());
+        }
+        host.webview_view_message(view_id, message.clone());
+        self.status_message = Some(format!("Webview view sent: {message}"));
         cx.notify();
     }
 
@@ -3018,6 +3106,12 @@ impl Workbench {
         view: &ViewContribution,
         cx: &mut Context<Self>,
     ) -> Div {
+        let body = if view.kind == "webview" {
+            self.ensure_ext_webview_view(&view.id);
+            self.render_webview_view(&view.id, cx)
+        } else {
+            self.render_ext_tree_view(&view.id, cx)
+        };
         div()
             .id(format!("ext-view-{}", view.id))
             .class("ext-view-section")
@@ -3031,14 +3125,16 @@ impl Workbench {
                     )
                     .child(view.name.clone()),
             )
-            .child(self.render_ext_tree_view(&view.id, cx))
+            .child(body)
     }
 
     pub(crate) fn render_ext_explorer_views(&mut self, cx: &mut Context<Self>) -> Div {
         let views: Vec<ViewContribution> = self
             .ext_views
             .iter()
-            .filter(|v| v.container == "explorer" && v.kind == "tree")
+            .filter(|v| {
+                v.container == "explorer" && (v.kind == "tree" || v.kind == "webview")
+            })
             .cloned()
             .collect();
         let mut wrap = div().class("ext-explorer-views");
@@ -3053,7 +3149,9 @@ impl Workbench {
         let views: Vec<ViewContribution> = self
             .ext_views
             .iter()
-            .filter(|v| v.container == container && v.kind == "tree")
+            .filter(|v| {
+                v.container == container && (v.kind == "tree" || v.kind == "webview")
+            })
             .cloned()
             .collect();
         let mut body = div()

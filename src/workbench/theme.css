@@ -3774,6 +3774,28 @@ html, body {
   color: var(--fg);
 }
 
+.webview-view {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  color: var(--fg);
+}
+
+.webview-view .webview-content {
+  flex: none;
+  overflow: visible;
+}
+
+.webview-view .webview-body {
+  padding: 8px 12px 12px 12px;
+  max-width: none;
+  gap: 6px;
+}
+
+.webview-view .webview-empty {
+  padding: 8px 12px;
+}
+
 .webview-content {
   flex: 1;
   min-height: 0;

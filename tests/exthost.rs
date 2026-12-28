@@ -1264,6 +1264,117 @@ exports.activate = function (context) {
 }
 
 #[test]
+fn webview_view_providers_resolve_lazily_and_message_both_ways() {
+    let root = temp_root("webview-view");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    let source = r#"
+const vscode = require('vscode');
+let providerRegistration;
+exports.activate = function () {
+  providerRegistration = vscode.window.registerWebviewViewProvider('demo.webviewView', {
+    async resolveWebviewView(webviewView, context, token) {
+      webviewView.webview.options = { enableScripts: true };
+      webviewView.title = 'Demo Webview View';
+      webviewView.description = 'Resolved provider view';
+      webviewView.webview.onDidReceiveMessage((msg) => {
+        vscode.window.showInformationMessage('view-msg:' + msg.type + ':' + msg.data);
+        webviewView.webview.html = '<h1>View Updated</h1><p>Got ' + msg.data + '</p>';
+        webviewView.webview.postMessage({ type: 'view-pong', data: msg.data });
+      });
+      webviewView.onDidDispose(() => {
+        vscode.window.showInformationMessage('view-disposed');
+      });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      webviewView.webview.html = '<html><body><h1>View Content</h1><button id="view-ping" data-message="ping">Ping View</button></body></html>';
+      vscode.window.showInformationMessage(
+        'view-resolved:' + webviewView.viewType + ':' + webviewView.visible + ':' + webviewView.title
+      );
+      webviewView.show();
+    },
+  });
+  vscode.commands.registerCommand('demo.disposeViewProvider', () => {
+    if (providerRegistration) providerRegistration.dispose();
+  });
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "webview-view",
+        &json!({
+            "name": "webview-view",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "index.js",
+            "activationEvents": ["onView:demo.webviewView"],
+            "contributes": {
+                "commands": [{ "command": "demo.disposeViewProvider", "title": "Dispose View Provider" }],
+                "views": {
+                    "explorer": [
+                        { "id": "demo.webviewView", "name": "Demo Webview View", "type": "webview" }
+                    ]
+                }
+            }
+        }),
+        "index.js",
+        source,
+    );
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    let (extensions, _) = h.wait_ready(timeout);
+    assert_eq!(extensions[0].views[0].kind, "webview");
+    // No provider exists until the view is resolved.
+    assert!(h.host.resolve_webview_view("demo.webviewView"));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::WebviewViewUpdate { view_id, html } if view_id == "demo.webviewView" && html.contains("View Content"))
+    })
+    .expect("webview view html update");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "view-resolved:demo.webviewView:true:Demo Webview View")
+    })
+    .expect("provider should see WebviewView fields");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::WebviewViewShow { view_id } if view_id == "demo.webviewView")
+    })
+    .expect("webviewView.show should emit show event");
+
+    assert!(h
+        .host
+        .webview_view_message("demo.webviewView", json!({"type": "click", "id": "view-ping", "data": "ping"})));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "view-msg:click:ping")
+    })
+    .expect("extension receives webview view message");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::WebviewViewPostMessage { view_id, message }
+            if view_id == "demo.webviewView" && *message == json!({"type": "view-pong", "data": "ping"}))
+    })
+    .expect("webview view postMessage event");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::WebviewViewUpdate { view_id, html } if view_id == "demo.webviewView" && html.contains("View Updated"))
+    })
+    .expect("webview view html update after message");
+
+    assert!(h.host.execute_command("demo.disposeViewProvider", 9));
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::Message { text, .. } if text == "view-disposed")
+    })
+    .expect("provider disposal should dispose the WebviewView");
+    h.wait_for(timeout, |e| {
+        matches!(e, ExtHostEvent::CommandResult { request_id: 9, .. })
+    });
+
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn debug_shim_breakpoints_sessions_and_promises() {
     let root = temp_root("debug-shim");
     let extensions_dir = root.join("extensions");

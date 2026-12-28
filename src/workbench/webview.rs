@@ -289,23 +289,78 @@ fn node_text(node: &HtmlNode) -> String {
     }
 }
 
+#[derive(Clone, Debug)]
+enum WebviewTarget {
+    Panel(String),
+    View(String),
+}
+
+impl WebviewTarget {
+    fn container_id(&self) -> String {
+        match self {
+            WebviewTarget::Panel(id) => format!("webview-panel-{id}"),
+            WebviewTarget::View(id) => format!("webview-view-{id}"),
+        }
+    }
+
+    fn content_id(&self) -> String {
+        match self {
+            WebviewTarget::Panel(id) => format!("webview-content-{id}"),
+            WebviewTarget::View(id) => format!("webview-view-content-{id}"),
+        }
+    }
+
+    fn button_id(&self, index: usize) -> String {
+        match self {
+            WebviewTarget::Panel(id) => format!("webview-button-{id}-{index}"),
+            WebviewTarget::View(id) => format!("webview-view-button-{id}-{index}"),
+        }
+    }
+
+    fn status_id(&self) -> String {
+        match self {
+            WebviewTarget::Panel(id) => format!("webview-status-{id}"),
+            WebviewTarget::View(id) => format!("webview-view-status-{id}"),
+        }
+    }
+
+    fn container_class(&self) -> &'static str {
+        match self {
+            WebviewTarget::Panel(_) => "webview-panel",
+            WebviewTarget::View(_) => "webview-view",
+        }
+    }
+}
+
 impl Workbench {
     fn render_webview_children(
         &mut self,
-        panel_id: &str,
+        target: &WebviewTarget,
         children: &[HtmlNode],
         cx: &mut Context<Self>,
         button_counter: &mut usize,
     ) -> Vec<AnyElement> {
         children
             .iter()
-            .map(|node| self.render_webview_node(panel_id, node, cx, button_counter))
+            .map(|node| self.render_webview_node(target, node, cx, button_counter))
             .collect()
+    }
+
+    fn send_webview_target_message(
+        &mut self,
+        target: &WebviewTarget,
+        message: Value,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            WebviewTarget::Panel(id) => self.send_webview_message(id, message, cx),
+            WebviewTarget::View(id) => self.send_webview_view_message(id, message, cx),
+        }
     }
 
     fn render_webview_node(
         &mut self,
-        panel_id: &str,
+        target: &WebviewTarget,
         node: &HtmlNode,
         cx: &mut Context<Self>,
         button_counter: &mut usize,
@@ -369,13 +424,18 @@ impl Workbench {
                         "text": text,
                     });
                     let children =
-                        self.render_webview_children(panel_id, &el.children, cx, button_counter);
-                    let pid = panel_id.to_string();
+                        self.render_webview_children(target, &el.children, cx, button_counter);
+                    let target_for_click = target.clone();
+                    let button_id = target.button_id(index);
                     let mut button = div()
-                        .id(format!("webview-button-{panel_id}-{index}"))
+                        .id(button_id)
                         .class("webview-button")
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.send_webview_message(&pid, message.clone(), cx);
+                            this.send_webview_target_message(
+                                &target_for_click,
+                                message.clone(),
+                                cx,
+                            );
                         }));
                     if let Some(attr_id) = el.attr("id") {
                         button = button.title(attr_id.to_string());
@@ -383,7 +443,8 @@ impl Workbench {
                     return button.children(children).into_any_element();
                 }
 
-                let children = self.render_webview_children(panel_id, &el.children, cx, button_counter);
+                let children =
+                    self.render_webview_children(target, &el.children, cx, button_counter);
                 let class = match tag {
                     "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                         format!("webview-heading webview-{tag}")
@@ -403,7 +464,8 @@ impl Workbench {
                     _ => "webview-block".to_string(),
                 };
                 if tag == "li" {
-                    let mut item = div().class(class).child(span().class("webview-bullet").child("•"));
+                    let mut item =
+                        div().class(class).child(span().class("webview-bullet").child("•"));
                     for child in children {
                         item = item.child(child);
                     }
@@ -412,7 +474,10 @@ impl Workbench {
                     }
                     return item.into_any_element();
                 }
-                if matches!(tag, "code" | "strong" | "b" | "em" | "i" | "a" | "span" | "label") {
+                if matches!(
+                    tag,
+                    "code" | "strong" | "b" | "em" | "i" | "a" | "span" | "label"
+                ) {
                     let mut span_el = span().class(class);
                     for child in children {
                         span_el = span_el.child(child);
@@ -442,31 +507,30 @@ impl Workbench {
         }
     }
 
-    pub(crate) fn render_webview_panel(
+    fn render_webview_surface(
         &mut self,
-        panel_id: &str,
+        target: &WebviewTarget,
+        html: &str,
+        received: Option<&Value>,
+        empty_text: &str,
         cx: &mut Context<Self>,
     ) -> Div {
-        let Some(panel) = self.ext_webviews.get(panel_id).cloned() else {
-            return div().class("webview-panel");
-        };
         let mut surface = div()
-            .id(format!("webview-panel-{panel_id}"))
-            .class("webview-panel");
+            .id(target.container_id())
+            .class(target.container_class());
         let mut content = div()
-            .id(format!("webview-content-{panel_id}"))
+            .id(target.content_id())
             .class("webview-content");
-        if panel.html.trim().is_empty() {
+        if html.trim().is_empty() {
             content = content.child(
                 div()
                     .class("webview-empty")
-                    .child("Webview content will appear here."),
+                    .child(empty_text.to_string()),
             );
         } else {
-            let root = parse_html(&panel.html);
+            let root = parse_html(html);
             let mut counter = 0usize;
-            let children =
-                self.render_webview_children(panel_id, &root.children, cx, &mut counter);
+            let children = self.render_webview_children(target, &root.children, cx, &mut counter);
             let mut body = div().class("webview-body");
             for child in children {
                 body = body.child(child);
@@ -474,7 +538,7 @@ impl Workbench {
             content = content.child(body);
         }
         surface = surface.child(content);
-        if let Some(msg) = panel.received_messages.last() {
+        if let Some(msg) = received {
             let preview = match msg {
                 Value::String(s) => s.clone(),
                 Value::Object(map) => map
@@ -486,11 +550,47 @@ impl Workbench {
             };
             surface = surface.child(
                 div()
-                    .id(format!("webview-status-{panel_id}"))
+                    .id(target.status_id())
                     .class("webview-status")
                     .child(format!("Message from extension: {preview}")),
             );
         }
         surface
+    }
+
+    pub(crate) fn render_webview_panel(
+        &mut self,
+        panel_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let Some(panel) = self.ext_webviews.get(panel_id).cloned() else {
+            return div().class("webview-panel");
+        };
+        let target = WebviewTarget::Panel(panel_id.to_string());
+        self.render_webview_surface(
+            &target,
+            &panel.html,
+            panel.received_messages.last(),
+            "Webview content will appear here.",
+            cx,
+        )
+    }
+
+    pub(crate) fn render_webview_view(
+        &mut self,
+        view_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let Some(view) = self.ext_webview_views.get(view_id).cloned() else {
+            return div().class("webview-view");
+        };
+        let target = WebviewTarget::View(view_id.to_string());
+        self.render_webview_surface(
+            &target,
+            &view.html,
+            view.received_messages.last(),
+            "Webview view content will appear here.",
+            cx,
+        )
     }
 }

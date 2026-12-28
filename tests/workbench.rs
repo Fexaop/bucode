@@ -4268,6 +4268,192 @@ exports.activate = function (context) {
     let _ = std::fs::remove_dir_all(&cfg);
 }
 
+#[test]
+fn extension_webview_views_render_resolve_and_message() {
+    let dir = temp_dir("ext-webview-views");
+    let file = dir.join("main.py");
+    std::fs::write(&file, "def main():\n    return 1\n").unwrap();
+    let cfg = temp_config("ext-webview-views");
+    let ext_dir = cfg.join("extensions").join("webview-views");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("package.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "name": "webview-views",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "displayName": "Webview Views",
+            "description": "Contributed webview views in explorer and custom containers",
+            "main": "./extension.js",
+            "activationEvents": ["onView:demo.explorerView", "onView:demo.sidebarView"],
+            "contributes": {
+                "viewsContainers": {
+                    "activitybar": [
+                        { "id": "demo", "title": "Demo", "icon": "icon.svg" }
+                    ]
+                },
+                "views": {
+                    "explorer": [
+                        { "id": "demo.explorerView", "name": "Explorer Webview", "type": "webview" }
+                    ],
+                    "demo": [
+                        { "id": "demo.sidebarView", "name": "Sidebar Webview", "type": "webview" }
+                    ]
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("icon.svg"),
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 16 16\"><circle cx=\"8\" cy=\"8\" r=\"6\" fill=\"#4fc1ff\"/></svg>",
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("extension.js"),
+        r#"
+const vscode = require('vscode');
+function register(id, label) {
+  const registration = vscode.window.registerWebviewViewProvider(id, {
+    resolveWebviewView(view) {
+      view.title = label;
+      view.description = 'Resolved ' + label;
+      view.webview.options = { enableScripts: true };
+      view.webview.html = '<h1>' + label + '</h1><button id="' + id + '-btn" data-message="ping">' + label + ' Ping</button>';
+      view.webview.onDidReceiveMessage((msg) => {
+        vscode.window.showInformationMessage('view-click:' + id + ':' + msg.data);
+        view.webview.html = '<h1>' + label + ' Updated</h1><p>Got ' + msg.data + '</p>';
+        view.webview.postMessage({ type: 'pong', view: id, data: msg.data });
+      });
+      view.show();
+    },
+  });
+  return registration;
+}
+exports.activate = function () {
+  register('demo.explorerView', 'Explorer View');
+  register('demo.sidebarView', 'Sidebar View');
+};
+"#,
+    )
+    .unwrap();
+
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        let ready = pump_ext(cx, w, |cx| {
+            let wb = wb(&h, cx);
+            wb.exthost_ready
+                && wb.ext_views.iter().any(|v| v.id == "demo.explorerView" && v.kind == "webview")
+                && wb.ext_views.iter().any(|v| v.id == "demo.sidebarView" && v.kind == "webview")
+                && wb.ext_view_containers.iter().any(|c| c.id == "demo")
+        });
+        assert!(ready, "webview views/container were not discovered");
+
+        // Explorer webview view resolves lazily when the sidebar renders it.
+        let resolved = pump_ext(cx, w, |cx| {
+            wb(&h, cx)
+                .ext_webview_views
+                .get("demo.explorerView")
+                .is_some_and(|v| v.requested && v.html.contains("Explorer View"))
+        });
+        cx.draw(w);
+        assert!(
+            resolved,
+            "explorer webview view did not resolve; state={:?}",
+            wb(&h, cx).ext_webview_views
+        );
+        assert!(cx.element_bounds(w, "ext-view-demo.explorerView").is_some());
+        assert!(cx.element_bounds(w, "webview-view-demo.explorerView").is_some());
+        assert!(cx
+            .element_bounds(w, "webview-view-content-demo.explorerView")
+            .is_some());
+        let button = cx
+            .element_bounds(w, "webview-view-button-demo.explorerView-0")
+            .expect("explorer webview view button");
+        cx.simulate_click(w, button.origin.x + 20.0, button.origin.y + 10.0);
+        let replied = pump_ext(cx, w, |cx| {
+            let wb = wb(&h, cx);
+            wb.ext_webview_views
+                .get("demo.explorerView")
+                .is_some_and(|v| {
+                    v.html.contains("Explorer View Updated")
+                        && v.sent_messages
+                            .iter()
+                            .any(|m| m["type"] == "click" && m["data"] == "ping")
+                        && v.received_messages
+                            .iter()
+                            .any(|m| m["type"] == "pong" && m["data"] == "ping")
+                })
+        });
+        cx.draw(w);
+        assert!(replied, "explorer webview view message round-trip failed");
+        assert!(cx
+            .element_bounds(w, "webview-view-status-demo.explorerView")
+            .is_some());
+        let output = wb(&h, cx).lsp_output.clone();
+        assert!(
+            output
+                .iter()
+                .any(|line| line.contains("view-click:demo.explorerView:ping")),
+            "extension did not receive explorer view message; output={output:?}"
+        );
+
+        // Custom activity-bar container hosts its own webview view.
+        let activity = cx
+            .element_bounds(w, "activity-ext-demo")
+            .expect("demo activity");
+        cx.simulate_click(w, activity.origin.x + 20.0, activity.origin.y + 20.0);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).sidebar, SidebarView::ExtensionView);
+        assert_eq!(wb(&h, cx).ext_sidebar_container, "demo");
+        let sidebar_resolved = pump_ext(cx, w, |cx| {
+            wb(&h, cx)
+                .ext_webview_views
+                .get("demo.sidebarView")
+                .is_some_and(|v| v.requested && v.html.contains("Sidebar View"))
+        });
+        cx.draw(w);
+        assert!(
+            sidebar_resolved,
+            "sidebar webview view did not resolve; state={:?}",
+            wb(&h, cx).ext_webview_views
+        );
+        assert!(cx.element_bounds(w, "ext-view-demo.sidebarView").is_some());
+        assert!(cx.element_bounds(w, "webview-view-demo.sidebarView").is_some());
+        let sidebar_button = cx
+            .element_bounds(w, "webview-view-button-demo.sidebarView-0")
+            .expect("sidebar webview view button");
+        cx.simulate_click(
+            w,
+            sidebar_button.origin.x + 20.0,
+            sidebar_button.origin.y + 10.0,
+        );
+        let sidebar_replied = pump_ext(cx, w, |cx| {
+            let wb = wb(&h, cx);
+            wb.ext_webview_views
+                .get("demo.sidebarView")
+                .is_some_and(|v| {
+                    v.html.contains("Sidebar View Updated")
+                        && v.received_messages
+                            .iter()
+                            .any(|m| m["type"] == "pong" && m["data"] == "ping")
+                })
+        });
+        cx.draw(w);
+        assert!(
+            sidebar_replied,
+            "sidebar webview view message round-trip failed"
+        );
+        assert!(cx
+            .element_bounds(w, "webview-view-status-demo.sidebarView")
+            .is_some());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
 fn make_test_vsix(
     dir: &Path,
     name: &str,

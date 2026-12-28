@@ -92,6 +92,8 @@ const state = {
   pendingUi: new Map(), // requestId -> { resolve }
   treeProviders: new Map(), // viewId -> { provider, token, elements, nextHandle }
   webviews: new Map(), // panelId -> { fireMessage, fireDispose }
+  webviewViewProviders: new Map(), // viewId -> { provider, token, options }
+  webviewViews: new Map(), // viewId -> { view, tokenSource, resolved, resolving }
   languageProviders: new Map(), // providerId -> { id, kind, selector, provider, token, extra }
   chatParticipants: new Map(), // participantId -> { id, participant, token }
   chatRequests: new Map(), // requestId -> { cancelled, done, source, contentParts }
@@ -643,6 +645,75 @@ function handleWebviewMessage(msg) {
 
 function handleDisposeWebview(msg) {
   disposeWebviewInternal(String(msg.panelId === undefined || msg.panelId === null ? '' : msg.panelId), false);
+}
+
+async function handleResolveWebviewView(msg) {
+  const viewId = String(msg.viewId === undefined || msg.viewId === null ? '' : msg.viewId);
+  if (!viewId) return;
+  let providerEntry = state.webviewViewProviders.get(viewId);
+  if (!providerEntry) {
+    const candidates = state.extensions.filter(
+      (ext) =>
+        !ext.disabled &&
+        !ext.activated &&
+        !ext.failed &&
+        (ext.activationEvents.includes(`onView:${viewId}`) ||
+          (Array.isArray(ext.views) && ext.views.some((view) => view.id === viewId)))
+    );
+    for (const ext of candidates) {
+      await activateExtension(ext);
+      providerEntry = state.webviewViewProviders.get(viewId);
+      if (providerEntry) break;
+    }
+  }
+  if (
+    !providerEntry ||
+    !providerEntry.provider ||
+    typeof providerEntry.provider.resolveWebviewView !== 'function'
+  ) {
+    send({ type: 'webviewViewUpdate', viewId, html: '' });
+    return;
+  }
+  let viewEntry = state.webviewViews.get(viewId);
+  if (!viewEntry) {
+    if (!vscode || typeof vscode.__createWebviewView !== 'function') {
+      send({ type: 'webviewViewUpdate', viewId, html: '' });
+      return;
+    }
+    const tokenSource = new vscode.CancellationTokenSource();
+    viewEntry = {
+      view: vscode.__createWebviewView(viewId),
+      tokenSource,
+      resolved: false,
+      resolving: null,
+    };
+    state.webviewViews.set(viewId, viewEntry);
+  }
+  if (viewEntry.resolved || viewEntry.resolving) return viewEntry.resolving;
+  viewEntry.resolving = (async () => {
+    try {
+      const context = { state: undefined };
+      await providerEntry.provider.resolveWebviewView(
+        viewEntry.view,
+        context,
+        viewEntry.tokenSource.token
+      );
+      viewEntry.resolved = true;
+    } catch (err) {
+      log(`webview view '${viewId}' resolve failed: ${err && err.stack ? err.stack : err}`);
+    } finally {
+      viewEntry.resolving = null;
+    }
+  })();
+  return viewEntry.resolving;
+}
+
+function handleWebviewViewMessage(msg) {
+  const viewId = String(msg.viewId === undefined || msg.viewId === null ? '' : msg.viewId);
+  if (!viewId) return;
+  if (bridge.dispatch && typeof bridge.dispatch.webviewViewMessage === 'function') {
+    bridge.dispatch.webviewViewMessage(viewId, msg.message);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -2036,6 +2107,48 @@ const bridge = {
   disposeWebview(panelId) {
     disposeWebviewInternal(String(panelId), true);
   },
+  registerWebviewViewProvider(viewId, provider, token, options) {
+    const id = String(viewId);
+    const existing = state.webviewViewProviders.get(id);
+    if (existing && existing.token && token && existing.token !== token) return;
+    state.webviewViewProviders.set(id, {
+      provider,
+      token,
+      options: options && typeof options === 'object' ? options : {},
+    });
+  },
+  unregisterWebviewViewProvider(viewId, token) {
+    const id = String(viewId);
+    const existing = state.webviewViewProviders.get(id);
+    if (!existing) return;
+    if (token && existing.token && existing.token !== token) return;
+    state.webviewViewProviders.delete(id);
+    const viewEntry = state.webviewViews.get(id);
+    if (viewEntry) {
+      state.webviewViews.delete(id);
+      try {
+        if (viewEntry.tokenSource && typeof viewEntry.tokenSource.dispose === 'function') {
+          viewEntry.tokenSource.dispose();
+        }
+      } catch (_err) {
+        // ignore
+      }
+    }
+  },
+  updateWebviewView(viewId, html) {
+    send({
+      type: 'webviewViewUpdate',
+      viewId: String(viewId),
+      html: html === undefined || html === null ? '' : String(html),
+    });
+  },
+  postWebviewViewMessage(viewId, message) {
+    send({ type: 'webviewViewPostMessage', viewId: String(viewId), message });
+    return true;
+  },
+  showWebviewView(viewId) {
+    send({ type: 'webviewViewShow', viewId: String(viewId) });
+  },
   registerLanguageProvider(kind, selector, provider, token, extra) {
     const id = state.nextLanguageProviderId++;
     state.languageProviders.set(id, {
@@ -2080,6 +2193,7 @@ const bridge = {
         vscode.__fireFileSystemWatcherEvent(watcherId, kind, pathValue);
       }
     },
+    webviewViewMessage() {},
     progressCancel() {},
     themeChanged() {},
     logLevelChanged() {},
@@ -3934,6 +4048,12 @@ function handleLine(line) {
         break;
       case 'disposeWebview':
         handleDisposeWebview(msg);
+        break;
+      case 'resolveWebviewView':
+        handleResolveWebviewView(msg);
+        break;
+      case 'webviewViewMessage':
+        handleWebviewViewMessage(msg);
         break;
       case 'languageRequest':
         handleLanguageRequest(msg);
