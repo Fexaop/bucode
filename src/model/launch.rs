@@ -74,6 +74,14 @@ impl LaunchConfig {
     pub fn is_compound(&self) -> bool {
         self.request == "compound" || !self.compound.is_empty()
     }
+
+    pub fn is_variables_resolved(&self) -> bool {
+        self.variables_resolved
+    }
+
+    pub fn mark_variables_resolved(&mut self) {
+        self.variables_resolved = true;
+    }
 }
 
 fn string_list(value: Option<&Value>) -> Vec<String> {
@@ -589,6 +597,9 @@ pub fn resolve_launch_config(
     active_file: Option<&Path>,
     inputs: &BTreeMap<String, String>,
 ) -> LaunchConfig {
+    if config.variables_resolved {
+        return config.clone();
+    }
     let ctx = VariableContext {
         workspace: workspace_root,
         file: active_file,
@@ -941,5 +952,38 @@ mod tests {
         assert_eq!(args["env"]["DIR"], "${workspaceFolder}/literal");
         // Extra raw fields are not double-expanded either.
         assert_eq!(args["args"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn resolved_launch_config_resolution_is_idempotent() {
+        let mut inputs = BTreeMap::new();
+        inputs.insert(
+            "dir".to_string(),
+            "${workspaceFolder}/literal".to_string(),
+        );
+        let value = serde_json::json!({
+            "name": "App",
+            "type": "mock",
+            "request": "launch",
+            "program": "${input:dir}/bin",
+            "args": ["${input:dir}", "${workspaceFolder}/arg"],
+            "cwd": "${workspaceFolder}",
+            "env": { "DIR": "${input:dir}" }
+        });
+        let mut config = parse_configuration_value(&value, None).unwrap();
+        assert!(!config.is_variables_resolved());
+        config.mark_variables_resolved();
+        assert!(config.is_variables_resolved());
+        let resolved = resolve_launch_config(
+            &config,
+            Some(Path::new("/tmp/other")),
+            Some(Path::new("/tmp/other/main.rs")),
+            &inputs,
+        );
+        assert_eq!(resolved, config);
+        assert_eq!(resolved.program.as_deref(), Some("${input:dir}/bin"));
+        assert_eq!(resolved.args, vec!["${input:dir}", "${workspaceFolder}/arg"]);
+        assert_eq!(resolved.cwd.as_deref(), Some("${workspaceFolder}"));
+        assert_eq!(resolved.env["DIR"], "${input:dir}");
     }
 }

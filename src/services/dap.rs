@@ -172,6 +172,12 @@ fn read_frame(reader: &mut impl BufRead) -> std::io::Result<Option<Value>> {
             ));
         };
         if name.trim().eq_ignore_ascii_case("content-length") {
+            if content_length.is_some() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "duplicate Content-Length header",
+                ));
+            }
             let len = value.trim().parse::<usize>().map_err(|e| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -234,7 +240,7 @@ impl Shared {
         if self.is_closed() {
             return;
         }
-        {
+        let sent = {
             let tx = self.tx.lock().unwrap_or_else(|e| e.into_inner());
             if self.is_closed() {
                 return;
@@ -242,9 +248,9 @@ impl Shared {
             let Some(tx) = tx.as_ref() else {
                 return;
             };
-            let _ = tx.send(msg.clone());
-        }
-        if self.is_closed() {
+            tx.send(msg.clone()).is_ok()
+        };
+        if !sent || self.is_closed() {
             return;
         }
         (self.callback)(DapEvent::Protocol {
@@ -744,6 +750,40 @@ mod tests {
 
         let err = read_frame(&mut Cursor::new(b"X-Only: 1\r\n\r\n".to_vec())).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn read_frame_rejects_duplicate_content_length_headers() {
+        for input in [
+            b"Content-Length: 2\r\nContent-Length: 2\r\n\r\n[]".as_slice(),
+            b"Content-Length: 2\r\ncontent-length: 4\r\n\r\n[]".as_slice(),
+        ] {
+            let err = read_frame(&mut Cursor::new(input.to_vec())).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        }
+    }
+
+    #[test]
+    fn send_skips_protocol_callback_when_writer_channel_is_closed() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        drop(rx);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_callback = seen.clone();
+        let callback: DapCallback = Arc::new(move |event| {
+            seen_callback.lock().unwrap().push(event);
+        });
+        let shared = Shared {
+            tx: Mutex::new(Some(tx)),
+            next_seq: AtomicI64::new(1),
+            child: Mutex::new(None),
+            socket: Mutex::new(None),
+            closed: AtomicBool::new(false),
+            transport_closed: AtomicBool::new(false),
+            explicit_shutdown: AtomicBool::new(false),
+            callback,
+        };
+        shared.send(json!({"seq": 1, "type": "request", "command": "threads"}));
+        assert!(seen.lock().unwrap().is_empty());
     }
 
     #[test]

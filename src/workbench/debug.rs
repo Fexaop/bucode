@@ -848,6 +848,62 @@ fn is_paused_scoped_pending(pending: &DapPending) -> bool {
     )
 }
 
+/// Requests that belong to the previously selected frame's variables / watch
+/// state and may be discarded when the user selects another frame. Active
+/// breakpoint condition/logpoint requests are intentionally kept.
+fn is_frame_selection_scoped_pending(pending: &DapPending) -> bool {
+    matches!(
+        pending,
+        DapPending::Scopes
+            | DapPending::Variables(_)
+            | DapPending::VariablesPage(..)
+            | DapPending::EvaluateWatch(..)
+            | DapPending::SetVariable
+    )
+}
+
+fn resolved_prelaunch_task_name(
+    config: &LaunchConfig,
+    resolved_inputs: &BTreeMap<String, String>,
+    root: Option<&Path>,
+    active_file: Option<&Path>,
+) -> Option<String> {
+    let task = config.pre_launch_task.as_deref()?.trim();
+    if task.is_empty() {
+        return None;
+    }
+    if config.is_variables_resolved() {
+        Some(task.to_string())
+    } else {
+        Some(substitute_launch_vars_with_inputs(
+            task,
+            root,
+            active_file,
+            resolved_inputs,
+        ))
+    }
+}
+
+/// Explicit adapter commands that already carry resolved variables must be
+/// launched verbatim. Setting/inferred adapter commands and unresolved configs
+/// still expand launch variables.
+fn adapter_command_should_substitute(config: &LaunchConfig, from_config: bool) -> bool {
+    !(from_config && config.is_variables_resolved())
+}
+
+fn adapter_command_part(
+    text: &str,
+    substitute: bool,
+    root: Option<&Path>,
+    active_file: Option<&Path>,
+) -> String {
+    if substitute {
+        substitute_launch_vars(text, root, active_file)
+    } else {
+        text.to_string()
+    }
+}
+
 fn respond_reverse_cancelled(reverse: PendingReverseResponse, reason: &str) {
     reverse.client.respond(
         reverse.request_seq,
@@ -1925,6 +1981,18 @@ impl DebugState {
         self.reset_watch_results();
     }
 
+    fn clear_pending_requests(&mut self) {
+        self.pending.clear();
+        self.pending_breakpoints.clear();
+        self.pending_pause_rollbacks.clear();
+        self.pending_set_variables.clear();
+        self.pending_function_breakpoints.clear();
+        self.pending_data_breakpoints.clear();
+        self.pending_data_breakpoint_requests.clear();
+        self.pending_bp_check = None;
+        self.stop_hit_ids.clear();
+    }
+
     fn clear_session(&mut self) {
         self.shutdown_compound_children();
         self.active_config = None;
@@ -1938,13 +2006,7 @@ impl DebugState {
         self.variables.clear();
         self.variable_paging.clear();
         self.threads.clear();
-        self.pending.clear();
-        self.pending_breakpoints.clear();
-        self.pending_pause_rollbacks.clear();
-        self.pending_set_variables.clear();
-        self.pending_function_breakpoints.clear();
-        self.pending_data_breakpoints.clear();
-        self.pending_data_breakpoint_requests.clear();
+        self.clear_pending_requests();
         self.function_condition_target = None;
         self.supports_function_breakpoints = false;
         self.supports_data_breakpoints = false;
@@ -1954,8 +2016,6 @@ impl DebugState {
         self.expanded_vars.clear();
         self.set_variable_target = None;
         self.edit_watch_target = None;
-        self.pending_bp_check = None;
-        self.stop_hit_ids.clear();
         self.active_thread = None;
         self.stop_reason = None;
         self.console_partial = false;
@@ -3476,7 +3536,7 @@ impl Workbench {
                 resolved_inputs,
                 no_debug,
             } => {
-                let Some(resolved) = parse_configuration_value(&value, None) else {
+                let Some(mut resolved) = parse_configuration_value(&value, None) else {
                     let message = "Debug configuration provider returned an invalid configuration";
                     if let Some(reverse) = reverse {
                         self.debug_fail_reverse_launch(reverse, message.into(), cx);
@@ -3485,6 +3545,7 @@ impl Workbench {
                     }
                     return;
                 };
+                resolved.mark_variables_resolved();
                 if let Some(reverse) = reverse {
                     self.debug_reverse_execute_launch_after_substitution(
                         reverse,
@@ -3786,12 +3847,12 @@ impl Workbench {
         no_debug: bool,
         cx: &mut Context<Self>,
     ) {
-        if let Some(task_template) = config
-            .pre_launch_task
-            .clone()
-            .map(|task| task.trim().to_string())
-            .filter(|task| !task.is_empty())
-        {
+        if let Some(task_name) = resolved_prelaunch_task_name(
+            &config,
+            &resolved_inputs,
+            self.workspace.root.as_deref(),
+            self.active_doc().and_then(|o| o.doc.path.as_deref()),
+        ) {
             if self.debug.pending_prelaunch.is_some() {
                 self.debug_fail_reverse_launch(
                     reverse,
@@ -3800,14 +3861,6 @@ impl Workbench {
                 );
                 return;
             }
-            let root = self.workspace.root.clone();
-            let active_file = self.active_doc().and_then(|o| o.doc.path.clone());
-            let task_name = substitute_launch_vars_with_inputs(
-                &task_template,
-                root.as_deref(),
-                active_file.as_deref(),
-                &resolved_inputs,
-            );
             self.debug.pending_prelaunch = Some(PendingPreLaunch {
                 config,
                 resolved_inputs,
@@ -4339,20 +4392,12 @@ impl Workbench {
         no_debug: bool,
         cx: &mut Context<Self>,
     ) {
-        if let Some(task_template) = config
-            .pre_launch_task
-            .clone()
-            .map(|task| task.trim().to_string())
-            .filter(|task| !task.is_empty())
-        {
-            let root = self.workspace.root.clone();
-            let active_file = self.active_doc().and_then(|o| o.doc.path.clone());
-            let task_name = substitute_launch_vars_with_inputs(
-                &task_template,
-                root.as_deref(),
-                active_file.as_deref(),
-                &resolved_inputs,
-            );
+        if let Some(task_name) = resolved_prelaunch_task_name(
+            &config,
+            &resolved_inputs,
+            self.workspace.root.as_deref(),
+            self.active_doc().and_then(|o| o.doc.path.as_deref()),
+        ) {
             self.debug.pending_prelaunch = Some(PendingPreLaunch {
                 config,
                 resolved_inputs,
@@ -4924,8 +4969,15 @@ impl Workbench {
             })?;
         let root = self.workspace.root.clone();
         let active_file = self.active_doc().and_then(|o| o.doc.path.clone());
-        let sub =
-            |text: &str| substitute_launch_vars(text, root.as_deref(), active_file.as_deref());
+        let substitute = !config.is_variables_resolved();
+        let sub = |text: &str| {
+            adapter_command_part(
+                text,
+                substitute,
+                root.as_deref(),
+                active_file.as_deref(),
+            )
+        };
         let mut command = vec![sub(raw_command)];
         if let Some(args) = obj.get("args").and_then(Value::as_array) {
             for arg in args {
@@ -5188,23 +5240,31 @@ impl Workbench {
     }
 
     fn debug_fallback_adapter_spec(&self, config: &LaunchConfig) -> Option<DapSpec> {
-        let command = if !config.adapter_command.is_empty() {
-            config.adapter_command.clone()
+        let (command, from_config) = if !config.adapter_command.is_empty() {
+            (config.adapter_command.clone(), true)
         } else if let Some(cmd) = self
             .settings
             .debug_adapters
             .get(&config.kind)
             .filter(|cmd| !cmd.is_empty())
         {
-            cmd.clone()
+            (cmd.clone(), false)
         } else {
-            infer_adapter_command(&config.kind).ok()?
+            (infer_adapter_command(&config.kind).ok()?, false)
         };
         let root = self.workspace.root.clone();
         let active_file = self.active_doc().and_then(|o| o.doc.path.clone());
+        let substitute = adapter_command_should_substitute(config, from_config);
         let command = command
             .into_iter()
-            .map(|part| substitute_launch_vars(&part, root.as_deref(), active_file.as_deref()))
+            .map(|part| {
+                adapter_command_part(
+                    &part,
+                    substitute,
+                    root.as_deref(),
+                    active_file.as_deref(),
+                )
+            })
             .collect();
         let cwd = config
             .cwd
@@ -5531,6 +5591,12 @@ impl Workbench {
         let frame = self.debug.stack.iter().find(|f| f.id == frame_id).cloned();
         self.debug.scopes.clear();
         self.debug.variables.clear();
+        self.debug.expanded_vars.clear();
+        self.debug.variable_paging.clear();
+        self.debug.pending_set_variables.clear();
+        self.debug
+            .pending
+            .retain(|_, pending| !is_frame_selection_scoped_pending(pending));
         self.debug.reset_watch_results();
         if let Some(frame) = frame {
             self.debug_reveal_frame(&frame);
@@ -5796,6 +5862,10 @@ impl Workbench {
             child.variables.clear();
             child.expanded_vars.clear();
             child.variable_paging.clear();
+            child
+                .pending
+                .retain(|_, pending| !is_frame_selection_scoped_pending(pending));
+            child.pending_set_variables.clear();
         }
         let selected = self.debug.selected_session == Some(index);
         if selected {
@@ -6039,6 +6109,7 @@ impl Workbench {
 
     fn debug_cancel_pending_requests(&mut self, reason: &str) {
         let deferred_acks = self.debug.cancel_pending_reverse(reason);
+        self.debug.clear_pending_requests();
         for request_id in deferred_acks {
             self.send_debug_ack(request_id, false, Some(reason.to_string()), None);
         }
@@ -7945,19 +8016,7 @@ impl Workbench {
             }) else {
                 return;
             };
-            let client = self.debug.compound_children[index].client.clone();
-            let Some(args) = dap_scopes_args(frame_id) else {
-                return;
-            };
-            let seq = client.request_typed::<dapts::request::Scopes>(&args);
-            if let Some(child) = self.debug.compound_children.get_mut(index) {
-                child.selected_frame = Some(frame_id);
-                child.scopes.clear();
-                child.variables.clear();
-                child.expanded_vars.clear();
-                child.pending.insert(seq, DapPending::Scopes);
-            }
-            self.debug_reveal_frame(&frame);
+            self.debug_select_child_frame_state(index, &frame);
             cx.notify();
             return;
         }
@@ -8498,4 +8557,152 @@ fn hit_condition_met(spec: &str, hits: u64) -> bool {
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_selection_purge_keeps_breakpoint_checks_and_unrelated_requests() {
+        for pending in [
+            DapPending::Scopes,
+            DapPending::Variables(4),
+            DapPending::VariablesPage(4, 100, VariableFilter::Named),
+            DapPending::EvaluateWatch(0, "x".into()),
+            DapPending::SetVariable,
+        ] {
+            assert!(is_frame_selection_scoped_pending(&pending), "{pending:?}");
+        }
+        for pending in [
+            DapPending::StackTrace,
+            DapPending::EvaluateBpCondition,
+            DapPending::EvaluateBpLog,
+            DapPending::Evaluate,
+            DapPending::Continue,
+        ] {
+            assert!(!is_frame_selection_scoped_pending(&pending), "{pending:?}");
+        }
+    }
+
+    #[test]
+    fn clear_pending_requests_clears_primary_session_state() {
+        let mut state = DebugState::default();
+        state.pending.insert(7, DapPending::StackTrace);
+        state.pending_breakpoints.insert(
+            1,
+            PendingBreakpointRequest {
+                path: PathBuf::from("/tmp/a.rs"),
+                breakpoints: Vec::new(),
+            },
+        );
+        let snapshot = capture_primary_paused(&state);
+        state.pending_pause_rollbacks.insert(2, snapshot);
+        state.pending_set_variables.insert(3, (4, "x".into()));
+        state.pending_function_breakpoints.insert(5, vec![0]);
+        state.pending_data_breakpoints.insert(6, vec![1]);
+        state
+            .pending_data_breakpoint_requests
+            .insert(8, "data-id".into());
+        state.pending_bp_check = Some(PendingBreakpointCheck {
+            frame_id: 10,
+            thread_id: 11,
+            condition: Some("x > 1".into()),
+            hit_condition: None,
+            log_message: None,
+            log_parts: Vec::new(),
+            log_index: 0,
+            log_output: String::new(),
+            hits: 1,
+        });
+        state.stop_hit_ids.push(12);
+
+        state.clear_pending_requests();
+
+        assert!(state.pending.is_empty());
+        assert!(state.pending_breakpoints.is_empty());
+        assert!(state.pending_pause_rollbacks.is_empty());
+        assert!(state.pending_set_variables.is_empty());
+        assert!(state.pending_function_breakpoints.is_empty());
+        assert!(state.pending_data_breakpoints.is_empty());
+        assert!(state.pending_data_breakpoint_requests.is_empty());
+        assert!(state.pending_bp_check.is_none());
+        assert!(state.stop_hit_ids.is_empty());
+    }
+
+    #[test]
+    fn resolved_prelaunch_task_names_are_not_substituted_twice() {
+        let mut config = parse_configuration_value(
+            &json!({
+                "name": "App",
+                "type": "mock",
+                "request": "launch",
+                "preLaunchTask": " ${workspaceFolder}/build-${input:target} "
+            }),
+            None,
+        )
+        .unwrap();
+        let mut inputs = BTreeMap::new();
+        inputs.insert("target".to_string(), "release".to_string());
+        let root = Path::new("/tmp/workspace");
+        let file = Path::new("/tmp/workspace/src/main.rs");
+        assert_eq!(
+            resolved_prelaunch_task_name(&config, &inputs, Some(root), Some(file)).as_deref(),
+            Some("/tmp/workspace/build-release")
+        );
+
+        config.mark_variables_resolved();
+        assert_eq!(
+            resolved_prelaunch_task_name(&config, &inputs, Some(Path::new("/other")), None)
+                .as_deref(),
+            Some("${workspaceFolder}/build-${input:target}")
+        );
+
+        let mut blank = parse_configuration_value(
+            &json!({
+                "name": "Blank",
+                "type": "mock",
+                "request": "launch",
+                "preLaunchTask": "   "
+            }),
+            None,
+        )
+        .unwrap();
+        blank.mark_variables_resolved();
+        assert_eq!(
+            resolved_prelaunch_task_name(&blank, &inputs, Some(root), None),
+            None
+        );
+    }
+
+    #[test]
+    fn resolved_adapter_commands_preserve_launch_variables_only_from_config() {
+        let mut config = parse_configuration_value(
+            &json!({
+                "name": "App",
+                "type": "mock",
+                "request": "launch"
+            }),
+            None,
+        )
+        .unwrap();
+        assert!(adapter_command_should_substitute(&config, true));
+        assert!(adapter_command_should_substitute(&config, false));
+
+        config.mark_variables_resolved();
+        assert!(!adapter_command_should_substitute(&config, true));
+        assert!(adapter_command_should_substitute(&config, false));
+
+        let root = Path::new("/tmp/workspace");
+        let file = Path::new("/tmp/workspace/src/main.rs");
+        let literal = "${workspaceFolder}/adapter ${input:target}";
+        assert_eq!(
+            adapter_command_part(literal, false, Some(root), Some(file)),
+            literal
+        );
+        assert_eq!(
+            adapter_command_part(literal, true, Some(root), Some(file)),
+            "/tmp/workspace/adapter ${input:target}"
+        );
+    }
 }

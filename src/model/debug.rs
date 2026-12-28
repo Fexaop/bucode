@@ -222,6 +222,9 @@ impl BreakpointStore {
         for &(line, column, verified) in updates {
             if let Some(index) = breakpoint_index(list, line, column) {
                 list[index].verified = verified;
+                if !verified {
+                    list[index].dap_id = None;
+                }
             }
         }
     }
@@ -239,6 +242,9 @@ impl BreakpointStore {
         for &(line, verified) in updates {
             if let Some(index) = breakpoint_index(list, line, None) {
                 list[index].verified = verified;
+                if !verified {
+                    list[index].dap_id = None;
+                }
             }
         }
     }
@@ -1026,10 +1032,7 @@ impl DebugState {
         self.exit_text = None;
         self.console_input.clear();
         self.output.clear();
-        for entry in &mut self.watch {
-            entry.value = None;
-            entry.error = false;
-        }
+        self.reset_watch_results();
     }
 
     /// Return to the non-debugging state after a session ends.
@@ -1278,6 +1281,14 @@ mod tests {
         assert!(inline_bp.verified);
         assert_eq!(inline_bp.dap_id, Some(12));
 
+        // A present entry updated as unverified also drops its stale adapter id.
+        store.apply_verified_entries(&a, &[(4, Some(3), true), (4, Some(3), false)]);
+        let inline_bp = store.at_position(&a, 4, Some(3)).unwrap();
+        assert!(!inline_bp.verified);
+        assert_eq!(inline_bp.dap_id, None);
+        assert!(store.by_dap_id(12).is_none());
+        store.apply_verified_entries(&a, &[(4, Some(3), true)]);
+
         // Line-only reconciliation also clears inline breakpoints.
         store.apply_verified_entries(
             &a,
@@ -1375,6 +1386,15 @@ mod tests {
         assert!(!inline_bp.verified);
         assert_eq!(inline_bp.dap_id, None);
         assert!(store.by_dap_id(66).is_none());
+
+        // Line-only reconciliation clears the adapter id when marked unverified.
+        store.apply_verified_entries(&a, &[(4, None, true)]);
+        assert!(store.set_dap_id_at(&a, 4, None, 70));
+        store.apply_verified(&a, &[(4, false)]);
+        let line_bp = store.at_position(&a, 4, None).unwrap();
+        assert!(!line_bp.verified);
+        assert_eq!(line_bp.dap_id, None);
+        assert!(store.by_dap_id(70).is_none());
 
         // An empty response clears pending verification without dropping breakpoints.
         store.apply_verified_entries(&a, &[]);
@@ -1561,10 +1581,16 @@ mod tests {
         assert!(!state.add_watch("x"));
         assert!(!state.add_watch("  "));
         state.watch[0].value = Some("1".into());
+        state.watch[0].variables_reference = 9;
+        state.watch[0].indexed_variables = Some(2);
+        state.watch[0].named_variables = Some(3);
         state.begin_session(2);
         assert_eq!(state.phase, DebugPhase::Starting);
         assert_eq!(state.active_config, Some(2));
         assert!(state.watch[0].value.is_none());
+        assert_eq!(state.watch[0].variables_reference, 0);
+        assert_eq!(state.watch[0].indexed_variables, None);
+        assert_eq!(state.watch[0].named_variables, None);
         state.push_output("\u{1b}[32mhello\u{1b}[0m\nworld\r\n");
         assert_eq!(state.output, vec!["hello".to_string(), "world".to_string()]);
         state.phase = DebugPhase::Stopped;
