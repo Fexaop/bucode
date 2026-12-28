@@ -329,7 +329,8 @@ pub fn load_task_definitions(root: &Path) -> Result<Vec<TaskDefinition>, String>
     ];
     let mut tasks: Vec<TaskDefinition> = Vec::new();
     for path in candidates {
-        let Ok(text) = std::fs::read_to_string(&path) else {
+        let Ok(text) = super::read_text_file_limited(&path, super::MAX_WORKSPACE_TEXT_BYTES)
+        else {
             continue;
         };
         let parsed = parse_tasks_json(&text)
@@ -535,6 +536,157 @@ fn remove_shared_tasks(plan: TaskPlan, shared: &BTreeSet<String>) -> (Option<Tas
 /// without commands are omitted (only their dependency plan remains), repeated
 /// dependencies run once, and cycles/unknown dependencies are rejected. Returns
 /// `Ok(None)` when the requested root task is absent.
+const MAX_TASK_PLAN_TASKS: usize = 1024;
+
+struct TaskPlanResolver<'a> {
+    tasks: &'a [TaskDefinition],
+    by_label: BTreeMap<&'a str, &'a TaskDefinition>,
+    /// Fully resolved plans independent of the caller's completed-task set.
+    /// Memoizing them avoids re-expanding shared subgraphs once per parallel
+    /// branch (which is exponential for diamond dependency chains).
+    cache: BTreeMap<String, Option<TaskPlan>>,
+    resolving: Vec<String>,
+    visits: usize,
+}
+
+impl<'a> TaskPlanResolver<'a> {
+    fn expand(
+        &mut self,
+        label: &str,
+        done: &mut BTreeSet<String>,
+    ) -> Result<Option<TaskPlan>, String> {
+        if done.contains(label) {
+            return Ok(None);
+        }
+        if let Some(pos) = self.resolving.iter().position(|item| item == label) {
+            let mut chain = self.resolving[pos..].to_vec();
+            chain.push(label.to_string());
+            return Err(format!("task dependency cycle: {}", chain.join(" -> ")));
+        }
+        let plan = if let Some(cached) = self.cache.get(label) {
+            cached.clone()
+        } else {
+            if self.visits >= MAX_TASK_PLAN_TASKS {
+                return Err(format!(
+                    "task dependency graph exceeds {MAX_TASK_PLAN_TASKS} tasks"
+                ));
+            }
+            self.visits += 1;
+            let task = *self
+                .by_label
+                .get(label)
+                .ok_or_else(|| format!("task '{label}' not found"))?;
+            self.resolving.push(label.to_string());
+            let mut full_done = BTreeSet::new();
+            let dependencies = self.resolve_dependencies(task, &mut full_done)?;
+            self.resolving.pop();
+            let plan = if task.is_compound() {
+                dependencies
+            } else {
+                let own = TaskPlan::Task(task.clone());
+                Some(match dependencies {
+                    Some(deps) => TaskPlan::Sequence(vec![deps, own]),
+                    None => own,
+                })
+            };
+            self.cache.insert(label.to_string(), plan.clone());
+            plan
+        };
+        let pruned = plan.and_then(|plan| remove_shared_tasks(plan, done).0);
+        if let Some(plan) = &pruned {
+            collect_task_labels(plan, done);
+        }
+        done.insert(label.to_string());
+        Ok(pruned)
+    }
+
+    fn resolve_dependencies(
+        &mut self,
+        task: &TaskDefinition,
+        done: &mut BTreeSet<String>,
+    ) -> Result<Option<TaskPlan>, String> {
+        if task.depends_on.is_empty() {
+            return Ok(None);
+        }
+        for dep in &task.depends_on {
+            if !self.by_label.contains_key(dep.as_str()) {
+                return Err(format!(
+                    "task '{}' depends on unknown task '{dep}'",
+                    task.label
+                ));
+            }
+        }
+        if task.depends_order == "sequence" {
+            let mut children = Vec::new();
+            for dep in &task.depends_on {
+                if let Some(child) = self.expand(dep, done)? {
+                    children.push(child);
+                }
+            }
+            return Ok(if children.is_empty() {
+                None
+            } else {
+                Some(TaskPlan::Sequence(children))
+            });
+        }
+        // Resolve each parallel branch against the same completed set so
+        // shared prerequisites are not silently missing from later
+        // branches, then hoist shared tasks to run once up front.
+        let mut branch_plans = Vec::new();
+        for dep in &task.depends_on {
+            let mut branch_done = done.clone();
+            if let Some(child) = self.expand(dep, &mut branch_done)? {
+                branch_plans.push(child);
+            }
+        }
+        if branch_plans.is_empty() {
+            return Ok(None);
+        }
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for plan in &branch_plans {
+            count_task_labels(plan, &mut counts);
+        }
+        let shared: BTreeSet<String> = counts
+            .into_iter()
+            .filter_map(|(label, count)| (count > 1).then_some(label))
+            .collect();
+        let dependencies = if shared.is_empty() {
+            TaskPlan::Parallel(branch_plans)
+        } else {
+            let order = shared_task_order(self.tasks, &shared, &branch_plans);
+            let mut hoisted = Vec::new();
+            let mut hoist_done = done.clone();
+            for shared_label in order {
+                if hoist_done.contains(&shared_label) {
+                    continue;
+                }
+                if let Some(plan) = self.expand(&shared_label, &mut hoist_done)? {
+                    hoisted.push(plan);
+                }
+            }
+            let mut remaining = Vec::new();
+            for plan in branch_plans {
+                let (kept, _) = remove_shared_tasks(plan, &shared);
+                if let Some(plan) = kept {
+                    remaining.push(plan);
+                }
+            }
+            let hoisted_plan = if hoisted.len() == 1 {
+                hoisted.pop().unwrap()
+            } else {
+                TaskPlan::Sequence(hoisted)
+            };
+            if remaining.is_empty() {
+                hoisted_plan
+            } else {
+                TaskPlan::Sequence(vec![hoisted_plan, TaskPlan::Parallel(remaining)])
+            }
+        };
+        collect_task_labels(&dependencies, done);
+        Ok(Some(dependencies))
+    }
+}
+
 pub fn resolve_task_plan_tree(
     root: &Path,
     label: &str,
@@ -543,122 +695,23 @@ pub fn resolve_task_plan_tree(
     if !tasks.iter().any(|task| task.label == label) {
         return Ok(None);
     }
-    let mut visiting: Vec<String> = Vec::new();
-    let mut done: BTreeSet<String> = BTreeSet::new();
-    fn visit(
-        label: &str,
-        tasks: &[TaskDefinition],
-        visiting: &mut Vec<String>,
-        done: &mut BTreeSet<String>,
-    ) -> Result<Option<TaskPlan>, String> {
-        if done.contains(label) {
-            return Ok(None);
-        }
-        if let Some(pos) = visiting.iter().position(|item| item == label) {
-            let mut chain = visiting[pos..].to_vec();
-            chain.push(label.to_string());
-            return Err(format!("task dependency cycle: {}", chain.join(" -> ")));
-        }
-        let Some(task) = tasks.iter().find(|task| task.label == label) else {
-            return Err(format!("task '{label}' not found"));
-        };
-        visiting.push(label.to_string());
-        let mut dependencies = None;
-        if !task.depends_on.is_empty() {
-            for dep in &task.depends_on {
-                if !tasks.iter().any(|candidate| candidate.label == *dep) {
-                    return Err(format!(
-                        "task '{label}' depends on unknown task '{dep}'"
-                    ));
-                }
-            }
-            if task.depends_order == "sequence" {
-                let mut children = Vec::new();
-                for dep in &task.depends_on {
-                    if let Some(child) = visit(dep, tasks, visiting, done)? {
-                        children.push(child);
-                    }
-                }
-                if !children.is_empty() {
-                    dependencies = Some(TaskPlan::Sequence(children));
-                }
-            } else {
-                // Resolve each parallel branch against the same completed set so
-                // shared prerequisites are not silently missing from later
-                // branches, then hoist shared tasks to run once up front.
-                let mut branch_plans = Vec::new();
-                for dep in &task.depends_on {
-                    let mut branch_done = done.clone();
-                    if let Some(child) = visit(dep, tasks, visiting, &mut branch_done)? {
-                        branch_plans.push(child);
-                    }
-                }
-                if !branch_plans.is_empty() {
-                    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-                    for plan in &branch_plans {
-                        count_task_labels(plan, &mut counts);
-                    }
-                    let shared: BTreeSet<String> = counts
-                        .into_iter()
-                        .filter_map(|(label, count)| (count > 1).then_some(label))
-                        .collect();
-                    if shared.is_empty() {
-                        dependencies = Some(TaskPlan::Parallel(branch_plans));
-                    } else {
-                        let order = shared_task_order(tasks, &shared, &branch_plans);
-                        let mut hoisted = Vec::new();
-                        let mut hoist_done = done.clone();
-                        for shared_label in order {
-                            if hoist_done.contains(&shared_label) {
-                                continue;
-                            }
-                            if let Some(plan) =
-                                visit(&shared_label, tasks, visiting, &mut hoist_done)?
-                            {
-                                hoisted.push(plan);
-                            }
-                        }
-                        let mut remaining = Vec::new();
-                        for plan in branch_plans {
-                            let (kept, _) = remove_shared_tasks(plan, &shared);
-                            if let Some(plan) = kept {
-                                remaining.push(plan);
-                            }
-                        }
-                        let hoisted_plan = if hoisted.len() == 1 {
-                            hoisted.pop().unwrap()
-                        } else {
-                            TaskPlan::Sequence(hoisted)
-                        };
-                        dependencies = Some(if remaining.is_empty() {
-                            hoisted_plan
-                        } else {
-                            TaskPlan::Sequence(vec![
-                                hoisted_plan,
-                                TaskPlan::Parallel(remaining),
-                            ])
-                        });
-                    }
-                    if let Some(deps) = &dependencies {
-                        collect_task_labels(deps, done);
-                    }
-                }
-            }
-        }
-        visiting.pop();
-        done.insert(label.to_string());
-        if task.is_compound() {
-            return Ok(dependencies);
-        }
-        let own = TaskPlan::Task(task.clone());
-        Ok(Some(match dependencies {
-            Some(deps) => TaskPlan::Sequence(vec![deps, own]),
-            None => own,
-        }))
-    }
-    Ok(Some(visit(label, &tasks, &mut visiting, &mut done)?.unwrap_or(
-        TaskPlan::Sequence(Vec::new()),
-    )))
+    let by_label = tasks
+        .iter()
+        .map(|task| (task.label.as_str(), task))
+        .collect();
+    let mut resolver = TaskPlanResolver {
+        tasks: &tasks,
+        by_label,
+        cache: BTreeMap::new(),
+        resolving: Vec::new(),
+        visits: 0,
+    };
+    let mut done = BTreeSet::new();
+    Ok(Some(
+        resolver
+            .expand(label, &mut done)?
+            .unwrap_or(TaskPlan::Sequence(Vec::new())),
+    ))
 }
 
 /// Resolve a task and its `dependsOn` chain into a flat, runnable sequence.
@@ -1498,5 +1551,58 @@ mod tests {
         let out = overflow.feed_bytes(b"a.rs: after overflow\n");
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].message, "after overflow");
+    }
+
+    #[test]
+    fn diamond_dependency_dag_resolves_once_per_task() {
+        let dir = std::env::temp_dir().join(format!(
+            "bucode-task-diamond-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".vscode")).unwrap();
+        let levels = 30usize;
+        let mut tasks = Vec::new();
+        for level in 0..levels {
+            for suffix in ["a", "b"] {
+                let label = format!("L{level}{suffix}");
+                if level + 1 < levels {
+                    tasks.push(serde_json::json!({
+                        "label": label,
+                        "type": "shell",
+                        "command": "true",
+                        "dependsOn": [
+                            format!("L{}a", level + 1),
+                            format!("L{}b", level + 1)
+                        ],
+                        "dependsOrder": "parallel"
+                    }));
+                } else {
+                    tasks.push(serde_json::json!({
+                        "label": label,
+                        "type": "shell",
+                        "command": "true"
+                    }));
+                }
+            }
+        }
+        tasks.push(serde_json::json!({
+            "label": "Root",
+            "type": "shell",
+            "command": "true",
+            "dependsOn": ["L0a", "L0b"],
+            "dependsOrder": "parallel"
+        }));
+        std::fs::write(
+            dir.join(".vscode/tasks.json"),
+            serde_json::json!({ "tasks": tasks }).to_string(),
+        )
+        .unwrap();
+        let plan = resolve_task_plan(&dir, "Root").unwrap().unwrap();
+        let labels: Vec<&str> = plan.iter().map(|task| task.label.as_str()).collect();
+        assert_eq!(labels.len(), levels * 2 + 1);
+        let unique: BTreeSet<&str> = labels.iter().copied().collect();
+        assert_eq!(unique.len(), labels.len());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
