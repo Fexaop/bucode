@@ -2,7 +2,7 @@
 """Render benchmark medians as a logo-coloured doodle bar chart (SVG).
 
 Reads the raw TSV written by bench.py (including its appended `# medians`
-section) and emits a standalone SVG with grouped wobbly, marker-scribbled bars
+section) and emits a standalone SVG with grouped, gently hand-drawn marker bars
 per metric in the bucode logo purple and its complementary greens.
 
 The bars use an "Apple scale" (log-ratio) instead of a linear axis: the
@@ -44,6 +44,13 @@ APP_COLORS = {
     "rscode": "#43EC01",  # RGB complement of LOGO_PRIMARY
     "vscode": LOGO_LIGHT,
     "zed": "#8BF636",  # RGB complement of LOGO_DARK
+}
+# Soft top-to-bottom marker gradients using those logo and complement hues.
+APP_GRADIENTS = {
+    "bucode": (LOGO_LIGHT, LOGO_PRIMARY, LOGO_DARK),
+    "rscode": ("#D9FFAA", "#43EC01", "#1B9A00"),
+    "vscode": ("#FAF0FF", "#E7A8FF", "#C07CFF"),
+    "zed": ("#EAFFC8", "#8BF636", "#5CB91A"),
 }
 TEXT_COLOR = "#F5F5F5"
 SUBTITLE_COLOR = "#A6A6A6"
@@ -245,88 +252,71 @@ def _rng(seed):
 
 
 def _doodle_bar_path(x, y, w, h, rng):
-    """A wobbly rounded bar outline, like a marker doodle."""
+    """A gently wobbly marker bar: rounded, organic, but still readable."""
     w = max(2.0, w)
-    k = min(4.0, max(1.4, w * 0.2))
-    j = min(1.05, max(0.3, h * 0.08))
+    k = min(5.0, max(1.6, w * 0.22))
+    j = min(0.62, max(0.18, h * 0.05))
 
     def jig(scale=1.0):
         return rng.uniform(-j, j) * scale
 
-    top = y + 0.6
-    bottom = y + h - 0.6
+    top = y + 0.55
+    bottom = y + h - 0.55
     x0 = x
     x1 = x + w
     mid_y = y + h * 0.5
     return (
         f"M{x0 + k:.2f} {top + jig():.2f} "
-        f"C{x0 + w * 0.35:.2f} {top + jig():.2f} "
-        f"{x0 + w * 0.65:.2f} {top + jig():.2f} "
+        f"C{x0 + w * 0.34:.2f} {top + jig():.2f} "
+        f"{x0 + w * 0.66:.2f} {top + jig():.2f} "
         f"{x1 - k:.2f} {top + jig():.2f} "
-        f"Q{x1 + jig(0.45):.2f} {y + h * 0.25:.2f} "
-        f"{x1 + jig(0.4):.2f} {mid_y + jig(0.8):.2f} "
-        f"Q{x1 + jig(0.45):.2f} {y + h * 0.75:.2f} "
+        f"Q{x1 + jig(0.4):.2f} {y + h * 0.28:.2f} "
+        f"{x1 + jig(0.35):.2f} {mid_y + jig(0.7):.2f} "
+        f"Q{x1 + jig(0.4):.2f} {y + h * 0.72:.2f} "
         f"{x1 - k:.2f} {bottom + jig():.2f} "
-        f"C{x0 + w * 0.65:.2f} {bottom + jig():.2f} "
-        f"{x0 + w * 0.35:.2f} {bottom + jig():.2f} "
+        f"C{x0 + w * 0.66:.2f} {bottom + jig():.2f} "
+        f"{x0 + w * 0.34:.2f} {bottom + jig():.2f} "
         f"{x0 + k:.2f} {bottom + jig():.2f} "
-        f"Q{x0 + jig(0.45):.2f} {y + h * 0.75:.2f} "
-        f"{x0 + jig(0.4):.2f} {mid_y + jig(0.8):.2f} "
-        f"Q{x0 + jig(0.45):.2f} {y + h * 0.25:.2f} "
+        f"Q{x0 + jig(0.4):.2f} {y + h * 0.72:.2f} "
+        f"{x0 + jig(0.35):.2f} {mid_y + jig(0.7):.2f} "
+        f"Q{x0 + jig(0.4):.2f} {y + h * 0.28:.2f} "
         f"{x0 + k:.2f} {top + jig():.2f} Z"
     )
 
 
-def _doodle_scribble(x, y, w, h, color, rng):
-    """Broken, wavy marker strokes inside a bar so it reads hand-coloured."""
-    dark = _mix_hex(color, LOGO_BG, 0.5)
-    light = _mix_hex(color, "#FFFFFF", 0.45)
-    segments_dark = []
-    segments_light = []
-    end_x = x + w - 1.5
-    for row, (frac, target) in enumerate(
-        ((0.32, segments_dark), (0.68, segments_light))
-    ):
-        cursor = x + rng.uniform(1.0, 3.0)
-        row_y = y + h * frac
-        while cursor < end_x:
-            length = rng.uniform(8.0, 24.0)
-            seg_end = min(end_x, cursor + length)
-            if seg_end - cursor < 1.5:
-                break
-            y_start = row_y + rng.uniform(-1.2, 1.2)
-            y_end = row_y + rng.uniform(-1.2, 1.2)
-            mid = (cursor + seg_end) / 2
-            ctrl_y = row_y + rng.uniform(-1.7, 1.7)
-            target.append(
-                f"M{cursor:.2f} {y_start:.2f} Q{mid:.2f} {ctrl_y:.2f} {seg_end:.2f} {y_end:.2f}"
-            )
-            cursor = seg_end + rng.uniform(1.5, 4.5)
-    out = []
-    if segments_dark:
-        out.append(
-            f'<path d="{" ".join(segments_dark)}" fill="none" stroke="{dark}" '
-            f'stroke-width="1" stroke-linecap="round" stroke-opacity="0.72"/>'
-        )
-    if segments_light:
-        out.append(
-            f'<path d="{" ".join(segments_light)}" fill="none" stroke="{light}" '
-            f'stroke-width="0.9" stroke-linecap="round" stroke-opacity="0.5"/>'
-        )
-    return "".join(out)
+def _doodle_highlight(x, y, w, h, rng):
+    """Single wavy marker highlight near the top edge, no clutter."""
+    if w < 22:
+        return ""
+    start = x + min(6.0, w * 0.25)
+    end = x + w - min(7.0, w * 0.22)
+    if end <= start + 2:
+        return ""
+    y0 = y + h * 0.27 + rng.uniform(-0.25, 0.25)
+    y1 = y + h * 0.26 + rng.uniform(-0.25, 0.25)
+    cx = (start + end) / 2
+    cy = y + h * 0.25 + rng.uniform(-0.45, 0.45)
+    return (
+        f'<path d="M{start:.2f} {y0:.2f} Q{cx:.2f} {cy:.2f} {end:.2f} {y1:.2f}" '
+        f'fill="none" stroke="#FFFFFF" stroke-width="1.25" '
+        f'stroke-linecap="round" stroke-opacity="0.38"/>'
+    )
 
 
-def _doodle_legend_swatch(cx, cy, color, seed):
+def _doodle_legend_swatch(cx, cy, app, color, seed):
     rng = _rng(seed)
     x = cx - 5.0
     y = cy - 4.5
     fill = _doodle_bar_path(x, y, 10.0, 9.0, rng)
-    outline = _doodle_bar_path(x - 0.35, y - 0.25, 10.7, 9.5, _rng(seed + ":outline"))
-    outline_color = _mix_hex(color, LOGO_BG, 0.3)
+    fill_url = f"url(#grad-{app})" if app in APP_GRADIENTS else color
+    outline_color = _mix_hex(color, "#FFFFFF", 0.35)
+    highlight = (
+        f'<path d="M{x + 2.2:.2f} {y + 2.5:.2f} Q{cx:.2f} {y + 1.8:.2f} {x + 7.8:.2f} {y + 2.4:.2f}" '
+        f'fill="none" stroke="#FFFFFF" stroke-width="1" stroke-linecap="round" stroke-opacity="0.42"/>'
+    )
     return (
-        f'<path d="{fill}" fill="{color}" stroke="{outline_color}" stroke-width="0.8"/>'
-        f'<path d="{outline}" fill="none" stroke="{_mix_hex(color, "#FFFFFF", 0.35)}" '
-        f'stroke-width="0.9" stroke-linecap="round" stroke-opacity="0.85"/>'
+        f'<path d="{fill}" fill="{fill_url}" stroke="{outline_color}" '
+        f'stroke-width="0.9" stroke-opacity="0.8"/>{highlight}'
     )
 
 
@@ -350,11 +340,22 @@ def render_svg(medians, labels, metrics, title, subtitle):
     footer_h = 38
     height = header_h + len(metrics) * row_h + footer_h
 
+    defs = []
+    for app, stops in APP_GRADIENTS.items():
+        stops_xml = "".join(
+            f'<stop offset="{offset}" stop-color="{color}"/>'
+            for offset, color in zip((0, 0.52, 1), stops)
+        )
+        defs.append(
+            f'<linearGradient id="grad-{app}" x1="0" y1="0" x2="0" y2="1">'
+            f'{stops_xml}</linearGradient>'
+        )
     parts = []
     parts.append(
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
         f'viewBox="0 0 {width} {height}" role="img" aria-label="{html.escape(title)}">'
     )
+    parts.append("<defs>" + "".join(defs) + "</defs>")
     parts.append(
         f'<rect width="{width}" height="{height}" fill="{LOGO_BG}"/>'
         f'<rect x="0.5" y="0.5" width="{width - 1}" height="{height - 1}" '
@@ -376,7 +377,7 @@ def render_svg(medians, labels, metrics, title, subtitle):
         text_w = max(60, int(len(name) * 6.4))
         lx -= text_w
         color = APP_COLORS.get(app, "#999999")
-        parts.append(_doodle_legend_swatch(lx - 12, 65, color, f"legend:{app}"))
+        parts.append(_doodle_legend_swatch(lx - 12, 65, app, color, f"legend:{app}"))
         parts.append(
             f'<text x="{lx}" y="69" fill="{LEGEND_COLOR}" font-family="{FONT}" font-size="11">'
             f'{html.escape(name)}</text>'
@@ -421,34 +422,24 @@ def render_svg(medians, labels, metrics, title, subtitle):
             if length > 0:
                 seed = f"bar:{key}:{app}"
                 shape = _doodle_bar_path(left, by, length, bar_h, _rng(seed))
-                outline = _doodle_bar_path(
-                    left - 0.7,
-                    by - 0.55,
-                    length + 1.4,
-                    bar_h + 0.9,
-                    _rng(seed + ":outline"),
-                )
-                parts.append(
-                    f'<path d="{shape}" fill="{color}" stroke="{_mix_hex(color, LOGO_BG, 0.35)}" '
-                    f'stroke-width="0.9"/>'
-                )
-                parts.append(_doodle_scribble(left, by, length, bar_h, color, _rng(seed + ":scribble")))
-                parts.append(
-                    f'<path d="{outline}" fill="none" stroke="{_mix_hex(color, "#0A0A0A", 0.25)}" '
-                    f'stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>'
-                )
                 sketch = _doodle_bar_path(
-                    left + 0.5,
-                    by + 0.7,
-                    max(1.0, length - 1.0),
-                    max(4.0, bar_h - 1.4),
+                    left - 0.55,
+                    by - 0.45,
+                    length + 1.1,
+                    bar_h + 0.75,
                     _rng(seed + ":sketch"),
                 )
+                fill_url = f"url(#grad-{app})" if app in APP_GRADIENTS else color
+                edge_color = _mix_hex(color, "#FFFFFF", 0.35)
                 parts.append(
-                    f'<path d="{sketch}" fill="none" '
-                    f'stroke="{_mix_hex(color, "#FFFFFF", 0.32)}" stroke-width="0.8" '
-                    f'stroke-linecap="round" stroke-linejoin="round" stroke-opacity="0.72"/>'
+                    f'<path d="{shape}" fill="{fill_url}" stroke="{edge_color}" '
+                    f'stroke-width="0.85" stroke-opacity="0.78"/>'
                 )
+                parts.append(
+                    f'<path d="{sketch}" fill="none" stroke="{edge_color}" stroke-width="0.7" '
+                    f'stroke-linecap="round" stroke-linejoin="round" stroke-opacity="0.38"/>'
+                )
+                parts.append(_doodle_highlight(left, by, length, bar_h, _rng(seed + ":hl")))
             value_text = fmt_value(value, kind)
             tx = left + length + (6 if length > 0 else 4)
             parts.append(
