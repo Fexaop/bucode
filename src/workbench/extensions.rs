@@ -6742,8 +6742,13 @@ impl Workbench {
             ContextMenuTarget::Explorer { .. } => (
                 "explorer/context",
                 &[
-                    ("file.new", "1_modification@10"),
-                    ("file.open_folder", "9_cutcopypaste@10"),
+                    ("explorer.new_file", "1_modification@10"),
+                    ("explorer.new_folder", "1_modification@20"),
+                    ("explorer.rename", "2_rename@10"),
+                    ("explorer.delete", "3_delete@10"),
+                    ("explorer.reveal_active_file", "4_reveal@10"),
+                    ("explorer.refresh", "5_refresh@10"),
+                    ("explorer.collapse_folders", "5_refresh@20"),
                 ],
             ),
         };

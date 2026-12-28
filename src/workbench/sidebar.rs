@@ -257,6 +257,7 @@ impl Workbench {
         }
 
         let root_name = self.workspace.root_name.clone();
+        let root_path = self.workspace.root.clone().unwrap_or_default();
         let rows = self.workspace.rows_shared();
         let selected = self.workspace.selected.clone();
         let mut body = div().class("sidebar-body").id("explorer-scroll");
@@ -319,6 +320,7 @@ impl Workbench {
                     move |this, e: &ContextMenuEvent, _, cx| {
                         cx.stop_propagation();
                         this.focus = FocusArea::Explorer;
+                        this.workspace.selected = Some(ctx_path.clone());
                         this.context_menu = Some(ContextMenuState {
                             x: e.position.x.0,
                             y: e.position.y.0,
@@ -349,6 +351,22 @@ impl Workbench {
                         cx.notify();
                     }),
                 )
+                .on_context_menu(cx.listener(
+                    move |this, e: &ContextMenuEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.focus = FocusArea::Explorer;
+                        this.workspace.selected = Some(root_path.clone());
+                        this.context_menu = Some(ContextMenuState {
+                            x: e.position.x.0,
+                            y: e.position.y.0,
+                            target: ContextMenuTarget::Explorer {
+                                path: root_path.clone(),
+                                is_dir: true,
+                            },
+                        });
+                        cx.notify();
+                    },
+                ))
                 .child(
                     div()
                         .class("chevron")
@@ -391,6 +409,7 @@ impl Workbench {
                     move |this, e: &ContextMenuEvent, _, cx| {
                         cx.stop_propagation();
                         this.focus = FocusArea::Explorer;
+                        this.workspace.selected = Some(ctx_path.clone());
                         this.context_menu = Some(ContextMenuState {
                             x: e.position.x.0,
                             y: e.position.y.0,

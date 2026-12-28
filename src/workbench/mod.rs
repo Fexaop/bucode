@@ -1270,6 +1270,9 @@ pub enum InputPurpose {
     NewBranch,
     InstallVsix,
     RenameSymbol,
+    NewFile,
+    NewFolder,
+    RenameExplorerEntry,
     DebugWatch,
     DebugEditWatch,
     DebugSetVariable,
@@ -1278,6 +1281,14 @@ pub enum InputPurpose {
     DebugFunctionCondition,
     DebugDataBreakpoint,
     ExtensionInput,
+}
+
+/// Pending Explorer file operation associated with an input prompt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExplorerPrompt {
+    NewFile { parent: PathBuf },
+    NewFolder { parent: PathBuf },
+    Rename { path: PathBuf },
 }
 
 #[derive(Debug)]
@@ -1363,6 +1374,7 @@ pub enum ConfirmAction {
     CloseTab(usize, usize),
     CloseAll,
     DiscardFile { rel_path: std::path::PathBuf, untracked: bool },
+    DeletePath { path: PathBuf, is_dir: bool },
 }
 
 #[derive(Debug)]
@@ -1787,6 +1799,8 @@ pub struct Workbench {
     pub editor_tab_menu: Option<(usize, f32, f32)>,
     /// Editor/Explorer right-click context menu.
     pub context_menu: Option<ContextMenuState>,
+    /// Target metadata for the active Explorer new/rename input prompt.
+    explorer_prompt: Option<ExplorerPrompt>,
     pub find: FindState,
     pub dragging: bool,
 
@@ -2050,6 +2064,7 @@ impl Workbench {
             menu: None,
             editor_tab_menu: None,
             context_menu: None,
+            explorer_prompt: None,
             find: FindState::default(),
             dragging: false,
             search_query: String::new(),
@@ -3289,6 +3304,232 @@ impl Workbench {
         }
     }
 
+    fn explorer_new_parent(&self) -> Option<PathBuf> {
+        let root = self.workspace.root.clone()?;
+        if let Some(selected) = self.workspace.selected.as_deref() {
+            if selected.is_dir() {
+                return Some(selected.to_path_buf());
+            }
+            if let Some(parent) = selected.parent() {
+                if parent.starts_with(&root) {
+                    return Some(parent.to_path_buf());
+                }
+            }
+        }
+        Some(root)
+    }
+
+    fn prompt_explorer_new(&mut self, is_dir: bool) {
+        let Some(parent) = self.explorer_new_parent() else {
+            self.status_message = Some("Open a folder first".into());
+            return;
+        };
+        let (purpose, title) = if is_dir {
+            (
+                InputPurpose::NewFolder,
+                "New Folder",
+            )
+        } else {
+            (InputPurpose::NewFile, "New File")
+        };
+        self.explorer_prompt = Some(if is_dir {
+            ExplorerPrompt::NewFolder { parent }
+        } else {
+            ExplorerPrompt::NewFile { parent }
+        });
+        self.open_input(purpose, title, "");
+    }
+
+    fn prompt_explorer_rename(&mut self) {
+        let Some(root) = self.workspace.root.clone() else {
+            self.status_message = Some("Open a folder first".into());
+            return;
+        };
+        let Some(path) = self
+            .workspace
+            .selected
+            .clone()
+            .filter(|path| path != &root && path.exists())
+        else {
+            self.status_message = Some("Select a file or folder to rename".into());
+            return;
+        };
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if name.is_empty() {
+            self.status_message = Some("Cannot rename this entry".into());
+            return;
+        }
+        self.explorer_prompt = Some(ExplorerPrompt::Rename { path });
+        self.open_input(InputPurpose::RenameExplorerEntry, "Rename", &name);
+    }
+
+    fn prompt_explorer_delete(&mut self) {
+        let Some(root) = self.workspace.root.clone() else {
+            self.status_message = Some("Open a folder first".into());
+            return;
+        };
+        let Some(path) = self
+            .workspace
+            .selected
+            .clone()
+            .filter(|path| path != &root && path.exists())
+        else {
+            self.status_message = Some("Select a file or folder to delete".into());
+            return;
+        };
+        let is_dir = path.is_dir();
+        self.request_explorer_delete(path, is_dir);
+    }
+
+    pub(super) fn request_explorer_delete(&mut self, path: PathBuf, is_dir: bool) {
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        let message = if is_dir {
+            format!(
+                "Are you sure you want to delete '{name}' and its contents? This action is irreversible."
+            )
+        } else {
+            format!(
+                "Are you sure you want to delete '{name}'? This action is irreversible."
+            )
+        };
+        self.overlay = Overlay::Confirm(ConfirmState {
+            message,
+            action: ConfirmAction::DeletePath { path, is_dir },
+        });
+    }
+
+    fn submit_explorer_new(&mut self, is_dir: bool, value: &str) {
+        let Some(prompt) = self.explorer_prompt.take() else {
+            return;
+        };
+        let parent = match prompt {
+            ExplorerPrompt::NewFile { parent } | ExplorerPrompt::NewFolder { parent } => parent,
+            ExplorerPrompt::Rename { .. } => return,
+        };
+        let result = if is_dir {
+            self.workspace.create_dir(&parent, value)
+        } else {
+            self.workspace.create_file(&parent, value)
+        };
+        match result {
+            Ok(path) => {
+                self.workspace.selected = Some(path.clone());
+                self.workspace.reload();
+                self.workspace.reveal(&path);
+                if is_dir {
+                    self.workspace.expand(&path);
+                    self.focus = FocusArea::Explorer;
+                    self.status_message =
+                        Some(format!("Created folder {}", self.rel_path(&path)));
+                } else {
+                    let rel = self.rel_path(&path);
+                    self.load_file(&path);
+                    self.status_message = Some(format!("Created {rel}"));
+                }
+                self.schedule_session_save();
+            }
+            Err(e) => {
+                self.status_message = Some(format!(
+                    "Cannot create {}: {e}",
+                    if is_dir { "folder" } else { "file" }
+                ));
+                self.focus = FocusArea::Explorer;
+            }
+        }
+    }
+
+    fn submit_explorer_rename(&mut self, value: &str, cx: &mut Context<Self>) {
+        let Some(ExplorerPrompt::Rename { path }) = self.explorer_prompt.take() else {
+            return;
+        };
+        let old_name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        match self.workspace.rename_entry(&path, value) {
+            Ok(new_path) => {
+                if new_path != path {
+                    self.rename_open_docs_under_path(&path, &new_path);
+                    for meta in self.deferred_docs.values_mut() {
+                        if meta.path == path {
+                            meta.path = new_path.clone();
+                        } else if let Ok(rel) = meta.path.strip_prefix(&path) {
+                            meta.path = new_path.join(rel);
+                        }
+                    }
+                    self.workspace.selected = Some(new_path.clone());
+                    self.workspace.reload();
+                    self.workspace.reveal(&new_path);
+                    self.status_message =
+                        Some(format!("Renamed {old_name} to {}", self.rel_path(&new_path)));
+                    self.schedule_session_save();
+                    self.refresh_git(cx);
+                }
+                self.focus = FocusArea::Explorer;
+            }
+            Err(e) => {
+                self.status_message = Some(format!("Cannot rename {old_name}: {e}"));
+                self.focus = FocusArea::Explorer;
+            }
+        }
+    }
+
+    fn delete_explorer_path(&mut self, path: &Path, is_dir: bool, cx: &mut Context<Self>) {
+        let display = self.rel_path(path);
+        match self.workspace.delete_entry(path) {
+            Ok(()) => {
+                self.close_open_docs_under_path(path);
+                let parent = path.parent().map(Path::to_path_buf);
+                if self
+                    .workspace
+                    .selected
+                    .as_deref()
+                    .is_some_and(|selected| selected == path || selected.starts_with(path))
+                {
+                    self.workspace.selected = parent.clone();
+                }
+                self.workspace.reload();
+                if let Some(parent) = parent {
+                    if parent.exists() {
+                        self.workspace.expand(&parent);
+                    }
+                }
+                self.status_message = Some(format!(
+                    "Deleted {} {display}",
+                    if is_dir { "folder" } else { "file" }
+                ));
+                self.focus = FocusArea::Explorer;
+                self.schedule_session_save();
+                self.refresh_git(cx);
+            }
+            Err(e) => {
+                self.status_message = Some(format!("Cannot delete {display}: {e}"));
+                self.focus = FocusArea::Explorer;
+            }
+        }
+    }
+
+    fn reveal_active_file_in_explorer(&mut self) {
+        let path = self
+            .active
+            .and_then(|idx| self.docs.get(idx))
+            .and_then(|open| open.doc.path.clone());
+        let Some(path) = path else {
+            self.status_message = Some("No active file to reveal".into());
+            return;
+        };
+        self.sidebar = SidebarView::Explorer;
+        self.sidebar_visible = true;
+        self.workspace.reveal(&path);
+        self.focus = FocusArea::Explorer;
+    }
+
     fn save_as_prompt(&mut self) {
         let Some(idx) = self.active else { return };
         if !self.ensure_doc_hydrated(idx) {
@@ -3339,6 +3580,18 @@ impl Workbench {
                 }
             }
             "file.close_all" => self.request_close_all(),
+            "explorer.new_file" => self.prompt_explorer_new(false),
+            "explorer.new_folder" => self.prompt_explorer_new(true),
+            "explorer.rename" => self.prompt_explorer_rename(),
+            "explorer.delete" => self.prompt_explorer_delete(),
+            "explorer.refresh" => {
+                self.workspace.reload();
+                self.status_message = Some("Explorer refreshed".into());
+            }
+            "explorer.collapse_folders" => {
+                self.workspace.collapse_all();
+            }
+            "explorer.reveal_active_file" => self.reveal_active_file_in_explorer(),
             "edit.undo" => {
                 if let Some(open) = self.active_doc_mut() {
                     open.doc.undo();
@@ -3580,6 +3833,14 @@ impl Workbench {
 
     fn open_input(&mut self, purpose: InputPurpose, title: &str, value: &str) {
         self.cancel_ext_ui_prompts();
+        if !matches!(
+            purpose,
+            InputPurpose::NewFile
+                | InputPurpose::NewFolder
+                | InputPurpose::RenameExplorerEntry
+        ) {
+            self.explorer_prompt = None;
+        }
         if purpose != InputPurpose::DebugSetVariable {
             self.debug.set_variable_target = None;
         }
@@ -3727,6 +3988,13 @@ impl Workbench {
                     self.exthost_did_save(&path);
                     self.schedule_session_save();
                 }
+            }
+            InputPurpose::NewFile | InputPurpose::NewFolder => {
+                let is_dir = matches!(state.purpose, InputPurpose::NewFolder);
+                self.submit_explorer_new(is_dir, &value);
+            }
+            InputPurpose::RenameExplorerEntry => {
+                self.submit_explorer_rename(&value, cx);
             }
             InputPurpose::TerminalShell => {
                 let value = if value.is_empty() {

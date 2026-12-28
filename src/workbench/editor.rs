@@ -1171,6 +1171,9 @@ impl Workbench {
                     }
                 }
             }
+            "Delete" => {
+                self.prompt_explorer_delete();
+            }
             _ => {}
         }
         cx.notify();

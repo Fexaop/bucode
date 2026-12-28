@@ -1331,6 +1331,11 @@ impl Workbench {
                     );
                 }
             }
+            ConfirmAction::DeletePath { path, is_dir } => {
+                if save {
+                    self.delete_explorer_path(&path, is_dir, cx);
+                }
+            }
         }
         cx.notify();
     }
@@ -1646,6 +1651,16 @@ impl Workbench {
                             this.confirm_choice(true, window, cx)
                         }))
                         .child("Discard"),
+                );
+            }
+            ConfirmAction::DeletePath { .. } => {
+                buttons = buttons.child(
+                    div()
+                        .class("btn danger")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.confirm_choice(true, window, cx)
+                        }))
+                        .child("Delete"),
                 );
             }
         }

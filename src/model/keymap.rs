@@ -710,6 +710,9 @@ fn default_bindings() -> Vec<Keybinding> {
     for (key, command, when) in [
         ("ctrl+shift+z", "edit.redo", Some("editorTextFocus")),
         ("ctrl+shift+p", "view.command_palette", None),
+        // VS Code renames from the Explorer with F2 and deletes with Delete;
+        // both share editor keys but are scoped by the focus context.
+        ("f2", "explorer.rename", Some("explorerFocus")),
     ] {
         if let Some(keys) = parse_sequence(key) {
             // Do not duplicate a command+keys pair already present.
@@ -717,7 +720,10 @@ fn default_bindings() -> Vec<Keybinding> {
                 continue;
             }
             // Later defaults override earlier ones for the same key sequence.
-            out.retain(|b| b.keys != keys);
+            out.retain(|b| {
+                b.keys != keys
+                    || b.when.as_deref() != when.map(str::to_string).as_deref()
+            });
             out.push(Keybinding {
                 keys,
                 command: command.to_string(),

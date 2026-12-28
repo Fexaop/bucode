@@ -499,6 +499,184 @@ fn menus_and_new_file_save_as() {
 }
 
 #[test]
+fn explorer_file_management_creates_renames_and_deletes() {
+    let dir = temp_dir("explorer-ops");
+    let root = dir.canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&root));
+        let w = h.id;
+
+        // Explorer context menu exposes the file-management commands.
+        h.update(cx, |wb, _, cx| {
+            wb.focus = bucode::workbench::FocusArea::Explorer;
+            wb.workspace.selected = Some(root.clone());
+            wb.context_menu = Some(bucode::workbench::ContextMenuState {
+                x: 0.0,
+                y: 0.0,
+                target: bucode::workbench::ContextMenuTarget::Explorer {
+                    path: root.clone(),
+                    is_dir: true,
+                },
+            });
+            cx.notify();
+        });
+        cx.draw(w);
+        let menu_new = cx
+            .element_bounds(w, "context-menu-explorer.new_file")
+            .expect("context menu New File");
+        cx.simulate_click(
+            w,
+            menu_new.origin.x + 10.0,
+            menu_new.origin.y + menu_new.size.height / 2.0,
+        );
+        cx.draw(w);
+        assert!(matches!(
+            &wb(&h, cx).overlay,
+            Overlay::Input(state) if state.purpose == InputPurpose::NewFile
+        ));
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+
+        // New File in the selected folder creates the file, reveals it and
+        // opens it in the editor.
+        h.update(cx, |wb, window, cx| {
+            wb.workspace.selected = Some(root.join("src"));
+            wb.execute_command("explorer.new_file", window, cx);
+        });
+        cx.draw(w);
+        type_str(cx, w, "created.rs");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let created = root.join("src/created.rs");
+        assert_eq!(std::fs::read_to_string(&created).unwrap(), "");
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs.len(), 1);
+            assert_eq!(wb.docs[0].doc.path.as_deref(), Some(created.as_path()));
+            assert_eq!(wb.active, Some(0));
+            assert_eq!(wb.workspace.selected.as_deref(), Some(created.as_path()));
+            assert!(wb.workspace.rows().iter().any(|row| row.path == created));
+        }
+
+        // New Folder creates and expands the folder under the selected folder.
+        h.update(cx, |wb, window, cx| {
+            wb.workspace.selected = Some(root.join("src"));
+            wb.execute_command("explorer.new_folder", window, cx);
+        });
+        cx.draw(w);
+        type_str(cx, w, "nested");
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let nested = root.join("src/nested");
+        assert!(nested.is_dir());
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.workspace.selected.as_deref(), Some(nested.as_path()));
+            assert_eq!(wb.focus, bucode::workbench::FocusArea::Explorer);
+        }
+
+        // Rename the open file with F2; the open document path is rebased.
+        h.update(cx, |wb, _, cx| {
+            wb.focus = bucode::workbench::FocusArea::Explorer;
+            wb.workspace.selected = Some(created.clone());
+            cx.notify();
+        });
+        cx.draw(w);
+        cx.simulate_key(w, "", "F2");
+        cx.draw(w);
+        assert!(matches!(
+            &wb(&h, cx).overlay,
+            Overlay::Input(state) if state.purpose == InputPurpose::RenameExplorerEntry
+                && state.value == "created.rs"
+        ));
+        h.update(cx, |wb, _, _| {
+            if let Overlay::Input(state) = &mut wb.overlay {
+                state.value = "renamed.rs".to_string();
+            }
+        });
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let renamed = root.join("src/renamed.rs");
+        assert!(!created.exists());
+        assert!(renamed.is_file());
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs.len(), 1);
+            assert_eq!(wb.docs[0].doc.path.as_deref(), Some(renamed.as_path()));
+            assert_eq!(
+                wb.workspace.selected.as_deref(),
+                Some(renamed.as_path())
+            );
+        }
+
+        // Renaming a folder rebases open documents beneath it.
+        h.update(cx, |wb, window, cx| {
+            wb.focus = bucode::workbench::FocusArea::Explorer;
+            wb.workspace.selected = Some(root.join("src"));
+            wb.execute_command("explorer.rename", window, cx);
+        });
+        cx.draw(w);
+        h.update(cx, |wb, _, _| {
+            if let Overlay::Input(state) = &mut wb.overlay {
+                state.value = "source".to_string();
+            }
+        });
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let source = root.join("source");
+        let moved = source.join("renamed.rs");
+        assert!(!root.join("src").exists());
+        assert!(moved.is_file());
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.path.as_deref(), Some(moved.as_path()));
+            assert!(wb.workspace.rows().iter().any(|row| row.path == source));
+        }
+
+        // Delete asks for confirmation, Escape cancels, and confirming removes
+        // the directory tree and closes tabs beneath it.
+        h.update(cx, |wb, _, cx| {
+            wb.focus = bucode::workbench::FocusArea::Explorer;
+            wb.workspace.selected = Some(source.clone());
+            cx.notify();
+        });
+        cx.draw(w);
+        cx.simulate_key(w, "", "Delete");
+        cx.draw(w);
+        assert!(matches!(
+            &wb(&h, cx).overlay,
+            Overlay::Confirm(state)
+                if matches!(state.action, bucode::workbench::ConfirmAction::DeletePath { .. })
+        ));
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        assert!(source.is_dir());
+        assert_eq!(wb(&h, cx).docs.len(), 1);
+
+        cx.simulate_key(w, "", "Delete");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        assert!(!source.exists());
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.docs.is_empty());
+            assert_eq!(wb.active, None);
+            assert!(matches!(wb.overlay, Overlay::None));
+            assert!(
+                !wb.workspace
+                    .file_index
+                    .iter()
+                    .any(|path| path.starts_with(&source))
+            );
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn auto_pairs_and_toggle_comment_via_keys() {
     let dir = temp_dir("pairs");
     let file = dir.join("a.rs");
