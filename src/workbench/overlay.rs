@@ -1619,6 +1619,7 @@ impl Workbench {
     fn render_confirm(&self, state: &ConfirmState, cx: &mut Context<Self>) -> Div {
         let mut buttons = div().class("confirm-actions").child(
             div()
+                .id("confirm-cancel")
                 .class("btn secondary")
                 .on_click(cx.listener(|this, _, _, cx| this.cancel_confirm(cx)))
                 .child("Cancel"),
@@ -1628,6 +1629,7 @@ impl Workbench {
                 buttons = buttons
                     .child(
                         div()
+                            .id("confirm-dont-save")
                             .class("btn secondary")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.confirm_choice(false, window, cx)
@@ -1636,6 +1638,7 @@ impl Workbench {
                     )
                     .child(
                         div()
+                            .id("confirm-save")
                             .class("btn")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.confirm_choice(true, window, cx)
@@ -1646,6 +1649,7 @@ impl Workbench {
             ConfirmAction::DiscardFile { .. } => {
                 buttons = buttons.child(
                     div()
+                        .id("confirm-discard")
                         .class("btn danger")
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.confirm_choice(true, window, cx)
@@ -1656,6 +1660,7 @@ impl Workbench {
             ConfirmAction::DeletePath { .. } => {
                 buttons = buttons.child(
                     div()
+                        .id("confirm-delete")
                         .class("btn danger")
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.confirm_choice(true, window, cx)

@@ -499,6 +499,123 @@ fn menus_and_new_file_save_as() {
 }
 
 #[test]
+fn reopen_closed_editor_restores_files_untitled_and_history() {
+    let dir = temp_dir("reopen-closed");
+    let file = dir.join("note.txt");
+    std::fs::write(&file, "hello\nworld\n").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+        assert_eq!(wb(&h, cx).docs.len(), 1);
+
+        // Move the cursor, close with Ctrl+W, and reopen with Ctrl+Shift+T.
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(1, 3), false);
+            wb.docs[0].scroll_y = 12.0;
+        });
+        cx.simulate_key_with(w, "", "w", true, false);
+        cx.draw(w);
+        assert!(wb(&h, cx).docs.is_empty());
+        assert_eq!(wb(&h, cx).active, None);
+
+        cx.simulate_key_with(w, "", "t", true, true);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs.len(), 1);
+            assert_eq!(wb.active, Some(0));
+            assert_eq!(wb.docs[0].doc.path.as_deref(), Some(file.as_path()));
+            assert_eq!(wb.docs[0].doc.text(), "hello\nworld\n");
+            assert_eq!(wb.docs[0].doc.cursor(), Position::new(1, 3));
+            assert_eq!(wb.docs[0].scroll_y, 12.0);
+            assert!(wb.status_message.as_deref().unwrap_or("").contains("Reopened note.txt"));
+        }
+
+        // An untitled buffer keeps its content across close (Don't Save) and
+        // reopen, and a second reopen walks further back in close history.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("file.new", window, cx);
+        });
+        cx.draw(w);
+        type_str(cx, w, "scratch");
+        cx.draw(w);
+        assert!(wb(&h, cx).docs[1].doc.dirty);
+        cx.simulate_key_with(w, "", "w", true, false);
+        cx.draw(w);
+        assert!(matches!(wb(&h, cx).overlay, Overlay::Confirm(_)));
+        let discard = cx
+            .element_bounds(w, "confirm-dont-save")
+            .expect("Don't Save button");
+        cx.simulate_click(
+            w,
+            discard.origin.x + 10.0,
+            discard.origin.y + discard.size.height / 2.0,
+        );
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs.len(), 1);
+            assert!(matches!(wb.overlay, Overlay::None));
+        }
+
+        cx.simulate_key_with(w, "", "t", true, true);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs.len(), 2);
+            assert_eq!(wb.active, Some(1));
+            assert!(wb.docs[1].doc.path.is_none());
+            assert_eq!(wb.doc_display_name(1), "Untitled-1");
+            assert_eq!(wb.docs[1].doc.text(), "scratch");
+            assert!(wb.docs[1].doc.dirty);
+        }
+
+        // Close All records every tab; Ctrl+Shift+T reopens them one by one.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("file.close_all", window, cx);
+        });
+        cx.draw(w);
+        assert!(matches!(wb(&h, cx).overlay, Overlay::Confirm(_)));
+        let discard = cx
+            .element_bounds(w, "confirm-dont-save")
+            .expect("Don't Save button");
+        cx.simulate_click(
+            w,
+            discard.origin.x + 10.0,
+            discard.origin.y + discard.size.height / 2.0,
+        );
+        cx.draw(w);
+        assert!(wb(&h, cx).docs.is_empty());
+        cx.simulate_key_with(w, "", "t", true, true);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs.len(), 1);
+            assert_eq!(wb.doc_display_name(0), "Untitled-1");
+            assert_eq!(wb.docs[0].doc.text(), "scratch");
+        }
+        cx.simulate_key_with(w, "", "t", true, true);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs.len(), 2);
+            assert_eq!(wb.docs[1].doc.path.as_deref(), Some(file.as_path()));
+        }
+
+        // Empty history reports a status message instead of panicking.
+        cx.simulate_key_with(w, "", "t", true, true);
+        cx.draw(w);
+        cx.simulate_key_with(w, "", "t", true, true);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs.len(), 2);
+        assert_eq!(
+            wb(&h, cx).status_message.as_deref(),
+            Some("No closed editors to reopen")
+        );
+    });
+}
+
+#[test]
 fn explorer_file_management_creates_renames_and_deletes() {
     let dir = temp_dir("explorer-ops");
     let root = dir.canonicalize().unwrap();

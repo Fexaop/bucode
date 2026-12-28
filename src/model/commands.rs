@@ -82,6 +82,12 @@ pub const COMMANDS: &[Command] = &[
         keybinding: None,
     },
     Command {
+        id: "file.reopen_closed_editor",
+        title: "Reopen Closed Editor",
+        group: CommandGroup::File,
+        keybinding: Some("Ctrl+Shift+T"),
+    },
+    Command {
         id: "explorer.new_file",
         title: "New File...",
         group: CommandGroup::Explorer,

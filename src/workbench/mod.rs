@@ -310,6 +310,25 @@ struct DeferredDoc {
     scroll_y: f32,
 }
 
+/// Maximum number of recently closed editors available to Reopen Closed Editor.
+const MAX_CLOSED_EDITORS: usize = 20;
+
+/// Snapshot of an editor closed by the user so Reopen Closed Editor can bring
+/// it back. File buffers reopen from disk; untitled buffers keep their text
+/// because it has no other backing store.
+#[derive(Clone, Debug)]
+struct ClosedEditor {
+    path: Option<PathBuf>,
+    untitled: Option<String>,
+    language: Language,
+    anchor: Position,
+    cursor: Position,
+    scroll_x: f32,
+    scroll_y: f32,
+    /// Untitled buffer text, kept only when there is no file on disk.
+    snapshot: Option<String>,
+}
+
 enum AutosaveCommand {
     Schedule {
         path: PathBuf,
@@ -1778,6 +1797,8 @@ pub struct Workbench {
     /// Non-active session files still waiting for their background load.
     deferred_docs: HashMap<u64, DeferredDoc>,
     next_deferred_token: u64,
+    /// Bounded most-recently-closed editor history for Reopen Closed Editor.
+    closed_editors: Vec<ClosedEditor>,
     /// Startup work (LSP/exthost) and background hydration wait for the first
     /// frame so the window paints with the active document immediately.
     first_paint_done: bool,
@@ -2051,6 +2072,7 @@ impl Workbench {
             untitled_counter: 0,
             deferred_docs: HashMap::new(),
             next_deferred_token: 1,
+            closed_editors: Vec::new(),
             first_paint_done: false,
             first_paint_scheduled: false,
             exthost_ready_synced: false,
@@ -2893,6 +2915,7 @@ impl Workbench {
             if keep[i] {
                 continue;
             }
+            self.record_closed_editor(i);
             if let Some(open) = self.docs.get(i) {
                 if let Some(path) = open.doc.path.clone() {
                     let lang = open.doc.language;
@@ -2954,6 +2977,7 @@ impl Workbench {
             if keep.contains(&i) {
                 continue;
             }
+            self.record_closed_editor(i);
             if let Some(open) = self.docs.get(i) {
                 if let Some(path) = open.doc.path.clone() {
                     let lang = open.doc.language;
@@ -2994,10 +3018,136 @@ impl Workbench {
         }
     }
 
+    /// Push a snapshot of the document at `idx` onto the bounded reopen
+    /// history. Deferred placeholders reopen from disk using the session's
+    /// saved cursor state.
+    fn record_closed_editor(&mut self, idx: usize) {
+        let Some(open) = self.docs.get(idx) else {
+            return;
+        };
+        let meta = open
+            .restore_token
+            .and_then(|token| self.deferred_docs.get(&token));
+        let (anchor, cursor, scroll_x, scroll_y) = match meta {
+            Some(meta) => (meta.anchor, meta.cursor, meta.scroll_x, meta.scroll_y),
+            None => (
+                open.doc.selection.anchor,
+                open.doc.selection.cursor,
+                open.scroll_x,
+                open.scroll_y,
+            ),
+        };
+        let snapshot = if open.restore_token.is_none() && open.doc.path.is_none() {
+            Some(open.doc.text())
+        } else {
+            None
+        };
+        self.closed_editors.push(ClosedEditor {
+            path: open.doc.path.clone(),
+            untitled: open.untitled.clone(),
+            language: open.doc.language,
+            anchor,
+            cursor,
+            scroll_x,
+            scroll_y,
+            snapshot,
+        });
+        if self.closed_editors.len() > MAX_CLOSED_EDITORS {
+            let excess = self.closed_editors.len() - MAX_CLOSED_EDITORS;
+            self.closed_editors.drain(..excess);
+        }
+    }
+
+    /// Drop history entries beneath a path that was deleted from disk.
+    pub(super) fn forget_closed_editors_under(&mut self, path: &Path) {
+        let key = extensions::canonical_path_key(path);
+        self.closed_editors.retain(|closed| {
+            closed.path.as_deref().is_none_or(|p| {
+                let p = extensions::canonical_path_key(p);
+                p != key && !p.starts_with(&key)
+            })
+        });
+    }
+
+    /// Rebase history entries after a file or folder rename.
+    pub(super) fn rename_closed_editors_under(&mut self, old: &Path, new: &Path) {
+        let old_key = extensions::canonical_path_key(old);
+        for closed in &mut self.closed_editors {
+            let Some(path) = closed.path.as_ref() else {
+                continue;
+            };
+            let key = extensions::canonical_path_key(path);
+            if key == old_key {
+                closed.path = Some(new.to_path_buf());
+            } else if let Ok(rel) = key.strip_prefix(&old_key) {
+                closed.path = Some(new.join(rel));
+            }
+        }
+    }
+
+    /// Reopen the most recently closed editor, restoring cursor, selection,
+    /// scroll position, and untitled text.
+    pub fn reopen_closed_editor(&mut self) {
+        let Some(closed) = self.closed_editors.pop() else {
+            self.status_message = Some("No closed editors to reopen".into());
+            return;
+        };
+        let open = if let Some(path) = closed.path.as_ref() {
+            match TextDocument::open(path) {
+                Ok(doc) => OpenDoc::restored(
+                    doc,
+                    closed.anchor,
+                    closed.cursor,
+                    closed.scroll_x,
+                    closed.scroll_y,
+                    closed.untitled,
+                ),
+                Err(e) => {
+                    self.status_message = Some(format!("Cannot reopen {}: {e}", path.display()));
+                    return;
+                }
+            }
+        } else {
+            let text = closed.snapshot.as_deref().unwrap_or("");
+            let mut doc = TextDocument::from_text(None, text);
+            doc.language = closed.language;
+            doc.dirty = !text.is_empty();
+            OpenDoc::restored(
+                doc,
+                closed.anchor,
+                closed.cursor,
+                closed.scroll_x,
+                closed.scroll_y,
+                closed.untitled,
+            )
+        };
+        let label = open
+            .untitled
+            .clone()
+            .filter(|_| open.doc.path.is_none())
+            .unwrap_or_else(|| open.doc.name());
+        let path = open.doc.path.clone();
+        let idx = self.docs.len();
+        self.docs.push(open);
+        self.active = Some(idx);
+        self.active_webview = None;
+        self.settings_open = false;
+        self.note_split_active();
+        self.focus = FocusArea::Editor;
+        self.find.index = 0;
+        if let Some(path) = path {
+            self.workspace.reveal(&path);
+            self.lsp_did_open(idx);
+        }
+        self.status_message = Some(format!("Reopened {label}"));
+        self.schedule_session_save();
+    }
+
     fn close_tab_now(&mut self, idx: usize) {
         if idx >= self.docs.len() {
             return;
         }
+        self.record_closed_editor(idx);
         if let Some(open) = self.docs.get(idx) {
             if let Some(path) = open.doc.path.clone() {
                 let lang = open.doc.language;
@@ -3133,6 +3283,7 @@ impl Workbench {
 
         // No group shows the document anymore: close the buffer and remap
         // every group's tab indices around the removed slot.
+        self.record_closed_editor(idx);
         if let Some(open) = self.docs.get(idx) {
             if let Some(path) = open.doc.path.clone() {
                 let lang = open.doc.language;
@@ -3190,6 +3341,9 @@ impl Workbench {
     }
 
     pub(crate) fn close_all_now(&mut self) {
+        for idx in 0..self.docs.len() {
+            self.record_closed_editor(idx);
+        }
         let open_docs: Vec<(PathBuf, Language)> = self
             .docs
             .iter()
@@ -3456,6 +3610,7 @@ impl Workbench {
             Ok(new_path) => {
                 if new_path != path {
                     self.rename_open_docs_under_path(&path, &new_path);
+                    self.rename_closed_editors_under(&path, &new_path);
                     for meta in self.deferred_docs.values_mut() {
                         if meta.path == path {
                             meta.path = new_path.clone();
@@ -3485,6 +3640,7 @@ impl Workbench {
         match self.workspace.delete_entry(path) {
             Ok(()) => {
                 self.close_open_docs_under_path(path);
+                self.forget_closed_editors_under(path);
                 let parent = path.parent().map(Path::to_path_buf);
                 if self
                     .workspace
@@ -3580,6 +3736,7 @@ impl Workbench {
                 }
             }
             "file.close_all" => self.request_close_all(),
+            "file.reopen_closed_editor" => self.reopen_closed_editor(),
             "explorer.new_file" => self.prompt_explorer_new(false),
             "explorer.new_folder" => self.prompt_explorer_new(true),
             "explorer.rename" => self.prompt_explorer_rename(),
@@ -3918,6 +4075,7 @@ impl Workbench {
                         self.active_webview = None;
                         self.settings_open = false;
                         self.reset_exthost_for_workspace();
+                        self.closed_editors.clear();
                         self.reload_config();
                         self.debug_stop(cx);
                         let state = load_session(&self.config_dir, self.workspace.root.as_deref());
