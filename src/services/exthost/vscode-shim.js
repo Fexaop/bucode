@@ -62,6 +62,9 @@ function standaloneBridge() {
     setContext() {
       return false;
     },
+    uiRequest() {
+      return Promise.resolve(undefined);
+    },
     getActiveSnapshot() {
       return null;
     },
@@ -919,6 +922,9 @@ class SemanticTokensBuilder {
   push(lineOrRange, charOrType, length, tokenType, tokenModifiers) {
     if (typeof lineOrRange === 'object' && lineOrRange !== null) {
       const range = asRange(lineOrRange);
+      if (range.start.line !== range.end.line) {
+        throw new Error('`range` cannot span multiple lines');
+      }
       let kind = charOrType;
       let modifiers = length;
       const legend = this.legend || { tokenTypes: [], tokenModifiers: [] };
@@ -943,7 +949,7 @@ class SemanticTokensBuilder {
         type: Number(kind) || 0,
         modifiers: modifierBits,
       });
-      return;
+      return this;
     }
     const legend = this.legend || { tokenTypes: [], tokenModifiers: [] };
     let type = tokenType;
@@ -968,6 +974,7 @@ class SemanticTokensBuilder {
       type: Number(type) || 0,
       modifiers: modifierBits,
     });
+    return this;
   }
   build(resultId) {
     const sorted = this._tokens.slice().sort((a, b) => (a.line - b.line) || (a.char - b.char));
@@ -1126,7 +1133,9 @@ const ShellQuoting = { Escape: 1, Strong: 2, Weak: 3 };
 function normalizeTaskMatchers(value) {
   if (value === undefined || value === null) return [];
   const list = Array.isArray(value) ? value : [value];
-  return list.filter((v) => v !== undefined && v !== null).map(String);
+  return list
+    .filter((v) => v !== undefined && v !== null)
+    .map((v) => (typeof v === 'string' || (typeof v === 'object' && !Array.isArray(v)) ? v : String(v)));
 }
 
 class TaskGroup {
@@ -1243,8 +1252,10 @@ class TextEdit {
   static delete(range) {
     return new TextEdit(range, '');
   }
-  static setEndOfLine() {
-    return new TextEdit(new Range(0, 0, 0, 0), '');
+  static setEndOfLine(eol) {
+    const edit = new TextEdit(new Range(0, 0, 0, 0), '');
+    edit.newEol = eol;
+    return edit;
   }
 }
 
@@ -1263,6 +1274,25 @@ class WorkspaceEdit {
   delete(uri, range) {
     const r = asRange(range);
     this._edits.push({ uri, start: r.start, end: r.end, text: '' });
+  }
+  set(uri, edits) {
+    if (!Array.isArray(edits)) return;
+    for (const edit of edits) {
+      if (!edit || typeof edit !== 'object') continue;
+      let range = edit.range;
+      if (!range && edit.insert !== undefined) range = new Range(edit.insert, edit.insert);
+      if (!range && edit.replace !== undefined) range = edit.replace;
+      if (!range) continue;
+      const r = asRange(range);
+      const entry = {
+        uri,
+        start: r.start,
+        end: r.end,
+        text: String(edit.newText === undefined || edit.newText === null ? '' : edit.newText),
+      };
+      if (edit.newEol !== undefined) entry.newEol = edit.newEol;
+      this._edits.push(entry);
+    }
   }
   createFile(uri, options) {
     const opts = options && typeof options === 'object' ? options : {};
@@ -1310,10 +1340,14 @@ class WorkspaceEdit {
     const path = pathOfUriOrPath(uri);
     return this._edits
       .filter((entry) => pathOfUriOrPath(entry.uri) === path)
-      .map((entry) => ({
-        newText: entry.text,
-        range: new Range(entry.start, entry.end),
-      }));
+      .map((entry) => {
+        const result = {
+          newText: entry.text,
+          range: new Range(entry.start, entry.end),
+        };
+        if (entry.newEol !== undefined) result.newEol = entry.newEol;
+        return result;
+      });
   }
   get size() {
     return this._edits.length + this._fileOps.length;
@@ -1396,6 +1430,60 @@ function computeLines(text) {
   return lines;
 }
 
+function textPositionAtOffset(text, offset) {
+  const source = String(text === undefined || text === null ? '' : text);
+  const lines = computeLines(source);
+  const clamped = Math.max(0, Math.min(Math.trunc(Number(offset) || 0), source.length));
+  let lo = 0;
+  let hi = lines.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (lines[mid].start <= clamped) lo = mid;
+    else hi = mid - 1;
+  }
+  const info = lines[lo];
+  return new Position(lo, Math.min(clamped - info.start, info.text.length));
+}
+
+function textOffsetAtPosition(text, position) {
+  const source = String(text === undefined || text === null ? '' : text);
+  const lines = computeLines(source);
+  const line = Math.max(0, Math.min(Math.trunc(Number(position && position.line) || 0), lines.length - 1));
+  const info = lines[line];
+  const character = Math.max(0, Math.min(Math.trunc(Number(position && position.character) || 0), info.text.length));
+  return info.start + character;
+}
+
+function diffTextContentChanges(previousText, nextText) {
+  const oldText = String(previousText === undefined || previousText === null ? '' : previousText);
+  const newText = String(nextText === undefined || nextText === null ? '' : nextText);
+  if (oldText === newText) return [];
+  let prefix = 0;
+  const maxPrefix = Math.min(oldText.length, newText.length);
+  while (prefix < maxPrefix && oldText.charCodeAt(prefix) === newText.charCodeAt(prefix)) prefix++;
+  let suffix = 0;
+  const maxSuffix = Math.min(oldText.length - prefix, newText.length - prefix);
+  while (
+    suffix < maxSuffix &&
+    oldText.charCodeAt(oldText.length - 1 - suffix) === newText.charCodeAt(newText.length - 1 - suffix)
+  ) {
+    suffix++;
+  }
+  const removedStart = prefix;
+  const removedEnd = oldText.length - suffix;
+  return [
+    {
+      range: new Range(
+        textPositionAtOffset(oldText, removedStart),
+        textPositionAtOffset(oldText, removedEnd)
+      ),
+      rangeOffset: removedStart,
+      rangeLength: Math.max(0, removedEnd - removedStart),
+      text: newText.slice(prefix, newText.length - suffix),
+    },
+  ];
+}
+
 class TextLine {
   constructor(lineNumber, info, isLast) {
     this.lineNumber = lineNumber;
@@ -1410,21 +1498,40 @@ class TextLine {
   }
 }
 
+function looksLikeUriString(value) {
+  const text = String(value === undefined || value === null ? '' : value);
+  if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(text)) return false;
+  // Do not mistake Windows drive paths ("C:\\foo") for a URI scheme.
+  if (/^[a-zA-Z]:[\\/]/.test(text)) return false;
+  return true;
+}
+
+function uriForSnapshotPath(pathValue) {
+  const text = String(pathValue === undefined || pathValue === null ? '' : pathValue);
+  if (looksLikeUriString(text)) return Uri.parse(text);
+  return Uri.file(text);
+}
+
 class TextDocument {
   constructor(snapshot) {
     this._text = snapshot.text === undefined || snapshot.text === null ? '' : String(snapshot.text);
     this.uri =
       snapshot.uri && typeof snapshot.uri === 'object' && typeof snapshot.uri.scheme === 'string'
         ? Uri.from(snapshot.uri)
-        : Uri.file(snapshot.path);
-    this.fileName = String(snapshot.path);
+        : uriForSnapshotPath(snapshot.path);
+    this.fileName = String(
+      snapshot.path === undefined || snapshot.path === null || snapshot.path === ''
+        ? this.uri.path || this.uri.toString()
+        : snapshot.path
+    );
     this.languageId = snapshot.languageId || 'plaintext';
     this.version = typeof snapshot.version === 'number' ? snapshot.version : 1;
-    this.isDirty = false;
-    this.isUntitled = false;
-    this.isClosed = false;
-    this.eol = 2; // EndOfLine.LF
-    this.encoding = 'utf8';
+    this.isDirty = typeof snapshot.isDirty === 'boolean' ? snapshot.isDirty : false;
+    this.isUntitled = this.uri.scheme === 'untitled';
+    this.isClosed = typeof snapshot.isClosed === 'boolean' ? snapshot.isClosed : false;
+    if (typeof snapshot.eol === 'number') this.eol = snapshot.eol;
+    else this.eol = this._text.includes('\r\n') ? 1 : 2; // CRLF when present, otherwise LF.
+    this.encoding = typeof snapshot.encoding === 'string' && snapshot.encoding ? snapshot.encoding : 'utf8';
     this._linesCache = null;
   }
   _lineInfo() {
@@ -1558,7 +1665,10 @@ function documentCacheKey(snapshot) {
 const documentCache = new Map();
 
 function documentFromSnapshot(snapshot) {
-  if (!snapshot || !snapshot.path) return undefined;
+  if (!snapshot) return undefined;
+  const hasPath = snapshot.path !== undefined && snapshot.path !== null && snapshot.path !== '';
+  const hasUri = snapshot.uri && typeof snapshot.uri === 'object' && typeof snapshot.uri.scheme === 'string';
+  if (!hasPath && !hasUri) return undefined;
   const key = documentCacheKey(snapshot);
   const hit = documentCache.get(key);
   if (hit) return hit;
@@ -1713,7 +1823,6 @@ const onDidChangeDiagnosticsEmitter = new EventEmitter();
 
 let activeDebugSession = undefined;
 let activeDebugConsole = undefined;
-const idleDebugConsole = new DebugConsole(undefined);
 const debugBreakpoints = new Map(); // stable id -> Breakpoint
 let localBreakpointCounter = 0;
 
@@ -1791,6 +1900,8 @@ class DebugConsole {
     }
   }
 }
+
+const idleDebugConsole = new DebugConsole(undefined);
 
 class Breakpoint {
   constructor(enabled, condition, hitCondition, logMessage) {
@@ -2926,12 +3037,40 @@ bridge.dispatch = {
     if (doc) onDidOpenTextDocumentEmitter.fire(doc);
   },
   documentChanged(snapshot) {
+    if (!snapshot) return;
+    const base = documentSnapshotBase(snapshot);
+    let previousText;
+    let previousDoc;
+    for (const [cachedKey, cachedDoc] of documentCache) {
+      if (cachedKey.startsWith(`${base}\u0000`)) {
+        previousDoc = cachedDoc;
+        previousText = cachedDoc._text;
+      }
+    }
     const doc = documentFromSnapshot(snapshot);
     if (!doc) return;
+    let contentChanges = [];
+    if (Array.isArray(snapshot.contentChanges)) {
+      contentChanges = snapshot.contentChanges
+        .filter((change) => change && change.range && change.range.start && change.range.end)
+        .map((change) => {
+          const range = new Range(
+            asPosition(change.range.start),
+            asPosition(change.range.end)
+          );
+          const text = change.text === undefined || change.text === null ? '' : String(change.text);
+          const result = { range, text };
+          if (typeof change.rangeOffset === 'number') result.rangeOffset = change.rangeOffset;
+          if (typeof change.rangeLength === 'number') result.rangeLength = change.rangeLength;
+          return result;
+        });
+    } else if (previousText !== undefined && previousText !== doc._text) {
+      contentChanges = diffTextContentChanges(previousText, doc._text);
+    }
     onDidChangeTextDocumentEmitter.fire({
       document: doc,
-      contentChanges: [],
-      reason: undefined,
+      contentChanges,
+      reason: snapshot.reason,
     });
   },
   documentSaved(snapshot) {
@@ -2947,6 +3086,7 @@ bridge.dispatch = {
       cachedActiveKey = null;
       cachedEditor = null;
     }
+    if (doc) doc.isClosed = true;
     try {
       if (doc) onDidCloseTextDocumentEmitter.fire(doc);
     } finally {
@@ -3238,9 +3378,34 @@ async function showMessageRequest(level, message, args) {
 // Configuration lookup
 // ---------------------------------------------------------------------------
 
+const UNSAFE_CONFIG_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function isUnsafeConfigKey(key) {
+  const text = String(key);
+  if (!text) return false;
+  return text.split('.').some((part) => UNSAFE_CONFIG_SEGMENTS.has(part));
+}
+
+function copySafeConfigEntries(target, source) {
+  if (!source || typeof source !== 'object' || Array.isArray(source)) return target;
+  for (const [key, value] of Object.entries(source)) {
+    if (isUnsafeConfigKey(key)) continue;
+    target[key] = value;
+  }
+  return target;
+}
+
+function mergeSafeConfigObjects(base, override) {
+  const out = {};
+  copySafeConfigEntries(out, base);
+  copySafeConfigEntries(out, override);
+  return out;
+}
+
 function lookupPath(settings, parts) {
   if (parts.length === 0) return { found: true, value: settings };
   if (!settings || typeof settings !== 'object') return { found: false, value: undefined };
+  if (parts.some((part) => UNSAFE_CONFIG_SEGMENTS.has(part))) return { found: false, value: undefined };
   // Settings may mix flat dotted keys ("sample.greeting") and nested objects
   // ("sample": { "nested": { "flag": true } }), so try progressively shorter
   // dotted prefixes at each level.
@@ -3256,10 +3421,12 @@ function lookupPath(settings, parts) {
 
 function lookupSetting(settings, fullKey) {
   if (!settings || typeof settings !== 'object') return { found: false, value: undefined };
-  if (Object.prototype.hasOwnProperty.call(settings, fullKey)) {
-    return { found: true, value: settings[fullKey] };
+  const key = String(fullKey);
+  if (isUnsafeConfigKey(key)) return { found: false, value: undefined };
+  if (Object.prototype.hasOwnProperty.call(settings, key)) {
+    return { found: true, value: settings[key] };
   }
-  return lookupPath(settings, String(fullKey).split('.'));
+  return lookupPath(settings, key.split('.'));
 }
 
 function languageScopeId(scope) {
@@ -3279,9 +3446,10 @@ function languageSettingsFor(settings, languageId) {
   const bracket = `[${languageId}]`;
   const merged = {};
   let found = false;
-  const nested = settings[bracket];
+  const nested = Object.prototype.hasOwnProperty.call(settings, bracket) ? settings[bracket] : undefined;
   if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
     for (const [key, value] of Object.entries(nested)) {
+      if (isUnsafeConfigKey(key)) continue;
       merged[key] = value;
       found = true;
     }
@@ -3289,10 +3457,11 @@ function languageSettingsFor(settings, languageId) {
   // Also accept flat bracket-prefixed keys written by simple JSONC merges.
   const flatPrefix = `${bracket}.`;
   for (const [key, value] of Object.entries(settings)) {
-    if (key.startsWith(flatPrefix)) {
-      merged[key.slice(flatPrefix.length)] = value;
-      found = true;
-    }
+    if (!key.startsWith(flatPrefix)) continue;
+    const inner = key.slice(flatPrefix.length);
+    if (!inner || isUnsafeConfigKey(inner)) continue;
+    merged[inner] = value;
+    found = true;
   }
   return found ? merged : null;
 }
@@ -3332,16 +3501,23 @@ function languageConfigDefaultFor(languageId, fullKey) {
 }
 
 function setNestedConfigValue(target, parts, value) {
-  if (!parts.length) return;
+  if (!parts.length) return false;
+  if (parts.some((part) => !part || UNSAFE_CONFIG_SEGMENTS.has(part))) return false;
   let current = target;
   for (let i = 0; i < parts.length - 1; i++) {
     const part = parts[i];
-    if (!current[part] || typeof current[part] !== 'object' || Array.isArray(current[part])) {
+    if (
+      !Object.prototype.hasOwnProperty.call(current, part) ||
+      !current[part] ||
+      typeof current[part] !== 'object' ||
+      Array.isArray(current[part])
+    ) {
       current[part] = {};
     }
     current = current[part];
   }
   current[parts[parts.length - 1]] = value;
+  return true;
 }
 
 function collectConfigSection(settings, prefix) {
@@ -3351,7 +3527,7 @@ function collectConfigSection(settings, prefix) {
   const direct = lookupSetting(settings, prefix);
   if (direct.found) {
     if (direct.value && typeof direct.value === 'object' && !Array.isArray(direct.value)) {
-      Object.assign(out, direct.value);
+      copySafeConfigEntries(out, direct.value);
       found = true;
     } else {
       return direct;
@@ -3359,8 +3535,8 @@ function collectConfigSection(settings, prefix) {
   }
   const flatPrefix = `${prefix}.`;
   for (const [key, value] of Object.entries(settings || {})) {
-    if (key.startsWith(flatPrefix)) {
-      setNestedConfigValue(out, key.slice(flatPrefix.length).split('.'), value);
+    if (!key.startsWith(flatPrefix)) continue;
+    if (setNestedConfigValue(out, key.slice(flatPrefix.length).split('.'), value)) {
       found = true;
     }
   }
@@ -3373,7 +3549,7 @@ function collectDefaultSection(prefix, languageId) {
     if (!source || typeof source !== 'object') return;
     for (const [key, value] of Object.entries(source)) {
       if (!prefix) {
-        out[key] = value;
+        if (!isUnsafeConfigKey(key)) out[key] = value;
         continue;
       }
       if (!key.startsWith(`${prefix}.`)) continue;
@@ -3393,7 +3569,7 @@ function collectDefaultSection(prefix, languageId) {
           if (!allowed || !allowed.found) continue;
         }
         if (!prefix) {
-          out[key] = value;
+          if (!isUnsafeConfigKey(key)) out[key] = value;
           continue;
         }
         if (!key.startsWith(`${prefix}.`)) continue;
@@ -3434,7 +3610,7 @@ function getConfiguration(section, scope) {
         const explicit = collectConfigSection(settings, prefix);
         const defaults = collectDefaultSection(prefix, languageId);
         if (!prefix) {
-          const merged = { ...defaults, ...settings };
+          const merged = mergeSafeConfigObjects(defaults, settings);
           return Object.keys(merged).length > 0 || defaultValue === undefined ? merged : defaultValue;
         }
         if (explicit.found && explicit.value !== undefined) {
@@ -3444,7 +3620,7 @@ function getConfiguration(section, scope) {
             !Array.isArray(explicit.value) &&
             Object.keys(defaults).length > 0
           ) {
-            return { ...defaults, ...explicit.value };
+            return mergeSafeConfigObjects(defaults, explicit.value);
           }
           return explicit.value;
         }
@@ -3488,8 +3664,9 @@ function getConfiguration(section, scope) {
         updateKey = `[${languageId}].${updateKey}`;
       }
       let target = configurationTarget;
-      if (target === true) target = 3;
-      else if (target === false) target = 1;
+      if (target === true) target = 1;
+      else if (target === false || target === undefined || target === null) target = 2;
+      else if (target !== 1 && target !== 2 && target !== 3) target = 2;
       if (typeof bridge.updateSetting === 'function') {
         return Promise.resolve(bridge.updateSetting(updateKey, value, target)).then(() => undefined);
       }
@@ -3571,34 +3748,44 @@ function selectorPatternMatches(pattern, document) {
   return false;
 }
 
-function selectorMatches(selector, document) {
-  if (!selector || !document) return false;
-  if (Array.isArray(selector)) return selector.some((item) => selectorMatches(item, document));
+function selectorScore(selector, document) {
+  if (!selector || !document) return 0;
+  if (Array.isArray(selector)) {
+    let best = 0;
+    for (const item of selector) {
+      const value = selectorScore(item, document);
+      if (value === 10) return 10;
+      if (value > best) best = value;
+    }
+    return best;
+  }
   if (typeof selector === 'string') {
-    return selector === '*' || selector === document.languageId;
+    if (selector === '*') return 5;
+    return selector === document.languageId ? 10 : 0;
   }
-  if (typeof selector === 'object') {
-    if (selector.not && selectorMatches(selector.not, document)) return false;
-    if (
-      selector.language !== undefined &&
-      selector.language !== '*' &&
-      selector.language !== document.languageId
-    ) {
-      return false;
-    }
-    if (
-      selector.scheme !== undefined &&
-      selector.scheme !== '*' &&
-      selector.scheme !== document.uri.scheme
-    ) {
-      return false;
-    }
-    if (selector.pattern !== undefined && !selectorPatternMatches(selector.pattern, document)) {
-      return false;
-    }
-    return true;
+  if (typeof selector !== 'object') return 0;
+  if (selector.not && selectorScore(selector.not, document) > 0) return 0;
+  const scheme = document.uri && document.uri.scheme;
+  let ret = 0;
+  if (selector.scheme) {
+    if (selector.scheme === scheme) ret = 10;
+    else if (selector.scheme === '*') ret = 5;
+    else return 0;
   }
-  return false;
+  if (selector.language) {
+    if (selector.language === document.languageId) ret = 10;
+    else if (selector.language === '*') ret = Math.max(ret, 5);
+    else return 0;
+  }
+  if (selector.pattern) {
+    if (selectorPatternMatches(selector.pattern, document)) ret = 10;
+    else return 0;
+  }
+  return ret;
+}
+
+function selectorMatches(selector, document) {
+  return selectorScore(selector, document) > 0;
 }
 
 function globToRegExp(pattern) {
@@ -5335,14 +5522,20 @@ async function restoreWebviewPanelApi(panelId, viewType, title, state) {
   );
   try {
     await entry.serializer.deserializeWebviewPanel(panel, state);
+    return true;
   } catch (err) {
     try {
       bridge.log(`webview panel serializer '${id}' failed: ${err && err.stack ? err.stack : err}`);
     } catch (_err) {
       // ignore
     }
+    try {
+      panel.dispose();
+    } catch (_err) {
+      // ignore
+    }
+    return false;
   }
-  return true;
 }
 
 const customEditorProviders = new Map(); // viewType -> { provider, options, token }
@@ -5423,7 +5616,7 @@ async function openCustomEditorApi(panelId, viewType, pathValue, title) {
   const tokenSource = new CancellationTokenSource();
   let releaseDocument;
   let cleaned = false;
-  panel.onDidDispose(() => {
+  const cleanup = () => {
     if (cleaned) return;
     cleaned = true;
     try {
@@ -5449,7 +5642,8 @@ async function openCustomEditorApi(panelId, viewType, pathValue, title) {
         }
       }
     }
-  });
+  };
+  panel.onDidDispose(cleanup);
   try {
     if (typeof provider.resolveCustomTextEditor === 'function') {
       const document = customEditorTextDocument(path);
@@ -5510,6 +5704,8 @@ async function openCustomEditorApi(panelId, viewType, pathValue, title) {
     } catch (_err) {
       // ignore
     }
+    cleanup();
+    return false;
   }
   return true;
 }
@@ -5621,22 +5817,19 @@ function registerWebviewViewProvider(viewId, provider, options) {
   });
 }
 
-let uriHandlerProvider;
-const uriHandlers = new Set();
+const uriHandlers = new Map(); // token -> provider
 
 function registerUriHandler(provider) {
   if (!provider || typeof provider.handleUri !== 'function') {
     throw new Error('registerUriHandler requires a provider with handleUri');
   }
   const token = {};
-  uriHandlers.add(token);
-  uriHandlerProvider = provider;
+  uriHandlers.set(token, provider);
   if (typeof bridge.registerUriHandler === 'function') {
     bridge.registerUriHandler(token);
   }
   return new Disposable(() => {
     uriHandlers.delete(token);
-    if (uriHandlerProvider === provider) uriHandlerProvider = undefined;
     if (typeof bridge.unregisterUriHandler === 'function') {
       bridge.unregisterUriHandler(token);
     }
@@ -5644,24 +5837,26 @@ function registerUriHandler(provider) {
 }
 
 function fireUriHandler(uriValue) {
-  if (!uriHandlerProvider) return false;
+  if (uriHandlers.size === 0) return false;
   const uri = uriValue instanceof Uri ? uriValue : Uri.parse(String(uriValue));
-  try {
-    const result = uriHandlerProvider.handleUri(uri);
-    if (result && typeof result.then === 'function') {
-      result.catch((err) => {
-        try {
-          bridge.log(`URI handler failed: ${err && err.stack ? err.stack : err}`);
-        } catch (_err) {
-          // ignore
-        }
-      });
-    }
-  } catch (err) {
+  for (const provider of Array.from(uriHandlers.values())) {
     try {
-      bridge.log(`URI handler failed: ${err && err.stack ? err.stack : err}`);
-    } catch (_err) {
-      // ignore
+      const result = provider.handleUri(uri);
+      if (result && typeof result.then === 'function') {
+        result.catch((err) => {
+          try {
+            bridge.log(`URI handler failed: ${err && err.stack ? err.stack : err}`);
+          } catch (_err) {
+            // ignore
+          }
+        });
+      }
+    } catch (err) {
+      try {
+        bridge.log(`URI handler failed: ${err && err.stack ? err.stack : err}`);
+      } catch (_err) {
+        // ignore
+      }
     }
   }
   return true;
@@ -5669,8 +5864,22 @@ function fireUriHandler(uriValue) {
 
 const progressSources = new Map();
 
+function isCancellationTokenLike(value) {
+  return Boolean(
+    value &&
+      typeof value === 'object' &&
+      typeof value.isCancellationRequested === 'boolean' &&
+      typeof value.onCancellationRequested === 'function'
+  );
+}
+
 function messageActionRequest(level, message, rest) {
-  const args = Array.isArray(rest) ? rest : [];
+  const args = Array.isArray(rest) ? rest.slice() : [];
+  let token;
+  if (args.length > 0 && isCancellationTokenLike(args[args.length - 1])) {
+    token = args.pop();
+  }
+  if (token && token.isCancellationRequested) return Promise.resolve(undefined);
   let options = {};
   let rawItems = args;
   if (
@@ -5710,7 +5919,8 @@ function messageActionRequest(level, message, rest) {
       detail: typeof options.detail === 'string' ? options.detail : '',
     },
   };
-  return bridge.uiRequest('message', payload).then((value) => {
+  return bridge.uiRequest('message', payload, token).then((value) => {
+    if (token && token.isCancellationRequested) return undefined;
     if (value === null || value === undefined) return undefined;
     const index = Number(value);
     if (!Number.isInteger(index) || index < 0 || index >= items.length) return undefined;
@@ -5756,7 +5966,8 @@ function showQuickPickImpl(itemsOrPromise, options, token) {
         ignoreFocusOut: !!opts.ignoreFocusOut,
       },
     };
-    return bridge.uiRequest('quickPick', payload).then((value) => {
+    return bridge.uiRequest('quickPick', payload, token).then((value) => {
+      if (token && token.isCancellationRequested) return undefined;
       if (opts.canPickMany) {
         if (!Array.isArray(value)) return undefined;
         const chosen = [];
@@ -5791,7 +6002,8 @@ function showInputBoxImpl(options, token) {
       validationMessage,
       options: { ignoreFocusOut: !!opts.ignoreFocusOut },
     };
-    return bridge.uiRequest('inputBox', payload).then(async (response) => {
+    return bridge.uiRequest('inputBox', payload, token).then(async (response) => {
+      if (token && token.isCancellationRequested) return undefined;
       if (response === null || response === undefined) return undefined;
       value = String(response);
       if (typeof opts.validateInput === 'function') {
@@ -5801,6 +6013,7 @@ function showInputBoxImpl(options, token) {
         } catch (err) {
           problem = err && err.message ? err.message : String(err);
         }
+        if (token && token.isCancellationRequested) return undefined;
         if (typeof problem === 'string' && problem.length > 0) {
           validationMessage = problem;
           return run();
@@ -5825,7 +6038,8 @@ function dialogDefaultValue(options, root, fallbackName) {
   return '';
 }
 
-function showOpenDialogImpl(options) {
+function showOpenDialogImpl(options, token) {
+  if (token && token.isCancellationRequested) return Promise.resolve(undefined);
   const opts = options && typeof options === 'object' ? options : {};
   const root = bridge.getWorkspaceRoot ? bridge.getWorkspaceRoot() : null;
   const canSelectFolders = opts.canSelectFolders !== undefined ? !!opts.canSelectFolders : false;
@@ -5848,7 +6062,8 @@ function showOpenDialogImpl(options) {
       filters: opts.filters || undefined,
     },
   };
-  return bridge.uiRequest('openDialog', payload).then((result) => {
+  return bridge.uiRequest('openDialog', payload, token).then((result) => {
+    if (token && token.isCancellationRequested) return undefined;
     if (result === null || result === undefined) return undefined;
     let paths = Array.isArray(result) ? result : [result];
     paths = paths.map((p) => String(p).trim()).filter(Boolean);
@@ -5858,7 +6073,8 @@ function showOpenDialogImpl(options) {
   });
 }
 
-function showSaveDialogImpl(options) {
+function showSaveDialogImpl(options, token) {
+  if (token && token.isCancellationRequested) return Promise.resolve(undefined);
   const opts = options && typeof options === 'object' ? options : {};
   const root = bridge.getWorkspaceRoot ? bridge.getWorkspaceRoot() : null;
   const fallback =
@@ -5872,7 +6088,8 @@ function showSaveDialogImpl(options) {
     value: dialogDefaultValue(opts, root, fallback),
     options: { filters: opts.filters || undefined },
   };
-  return bridge.uiRequest('saveDialog', payload).then((result) => {
+  return bridge.uiRequest('saveDialog', payload, token).then((result) => {
+    if (token && token.isCancellationRequested) return undefined;
     if (result === null || result === undefined) return undefined;
     const pathValue = String(result).trim();
     if (!pathValue) return undefined;
@@ -5895,6 +6112,8 @@ function createQuickPickImpl() {
   let matchOnDescription = false;
   let matchOnDetail = false;
   let keepScrollPosition = false;
+  let activeRequest = 0;
+  let showTokenSource = null;
   const buttons = [];
   const onDidChangeValue = new EventEmitter();
   const onDidChangeActive = new EventEmitter();
@@ -5904,9 +6123,27 @@ function createQuickPickImpl() {
   const onDidTriggerButton = new EventEmitter();
   const onDidTriggerItemButton = new EventEmitter();
 
+  const cancelActiveRequest = () => {
+    activeRequest++;
+    const source = showTokenSource;
+    showTokenSource = null;
+    if (!source) return;
+    try {
+      source.cancel();
+    } catch (_err) {
+      // ignore
+    }
+    try {
+      source.dispose();
+    } catch (_err) {
+      // ignore
+    }
+  };
+
   const hide = () => {
     if (!visible) return;
     visible = false;
+    cancelActiveRequest();
     onDidHide.fire();
   };
 
@@ -6000,6 +6237,9 @@ function createQuickPickImpl() {
     show() {
       if (disposed || visible) return;
       visible = true;
+      const requestId = ++activeRequest;
+      const source = new CancellationTokenSource();
+      showTokenSource = source;
       const rawItems = items.slice();
       const payload = {
         title: '',
@@ -6008,41 +6248,73 @@ function createQuickPickImpl() {
         items: rawItems.map(normalizeQuickPickItem),
         options: { matchOnDescription, matchOnDetail },
       };
-      bridge.uiRequest('quickPick', payload).then((response) => {
-        if (disposed || !visible) return;
-        if (response === null || response === undefined) {
-          hide();
-          return;
-        }
-        const chosen = [];
-        const pushIndex = (raw) => {
-          const index = Number(raw);
-          if (Number.isInteger(index) && index >= 0 && index < rawItems.length) {
-            chosen.push(rawItems[index]);
+      let request;
+      try {
+        request = bridge.uiRequest('quickPick', payload, source.token);
+      } catch (err) {
+        request = Promise.reject(err);
+      }
+      Promise.resolve(request)
+        .then((response) => {
+          if (
+            disposed ||
+            !visible ||
+            requestId !== activeRequest ||
+            source.token.isCancellationRequested
+          ) {
+            return;
           }
-        };
-        if (canSelectMany) {
-          if (Array.isArray(response)) response.forEach(pushIndex);
-          else pushIndex(response);
-        } else if (Array.isArray(response)) {
-          response.forEach(pushIndex);
-        } else {
-          pushIndex(response);
-        }
-        if (chosen.length > 0) {
-          selectedItems = chosen.slice();
-          activeItems = chosen.slice(0, 1);
-          onDidChangeSelection.fire(selectedItems.slice());
-          onDidChangeActive.fire(activeItems.slice());
-        }
-        onDidAccept.fire();
-        hide();
-      });
+          if (response === null || response === undefined) {
+            hide();
+            return;
+          }
+          const chosen = [];
+          const pushIndex = (raw) => {
+            const index = Number(raw);
+            if (Number.isInteger(index) && index >= 0 && index < rawItems.length) {
+              chosen.push(rawItems[index]);
+            }
+          };
+          if (canSelectMany) {
+            if (Array.isArray(response)) response.forEach(pushIndex);
+            else pushIndex(response);
+          } else if (Array.isArray(response)) {
+            response.forEach(pushIndex);
+          } else {
+            pushIndex(response);
+          }
+          if (chosen.length > 0) {
+            selectedItems = chosen.slice();
+            activeItems = chosen.slice(0, 1);
+            onDidChangeSelection.fire(selectedItems.slice());
+            onDidChangeActive.fire(activeItems.slice());
+          }
+          onDidAccept.fire();
+          hide();
+        })
+        .catch((err) => {
+          if (requestId !== activeRequest) return;
+          try {
+            bridge.log(`quick pick request failed: ${err && err.stack ? err.stack : err}`);
+          } catch (_err) {
+            // ignore
+          }
+          hide();
+        })
+        .finally(() => {
+          if (showTokenSource === source) showTokenSource = null;
+          try {
+            source.dispose();
+          } catch (_err) {
+            // ignore
+          }
+        });
     },
     hide,
     dispose() {
       if (disposed) return;
       hide();
+      cancelActiveRequest();
       disposed = true;
       for (const emitter of [
         onDidChangeValue,
@@ -6075,15 +6347,35 @@ function createInputBoxImpl() {
   let enabled = true;
   let valueSelection;
   let validationMessage;
+  let activeRequest = 0;
+  let showTokenSource = null;
   const buttons = [];
   const onDidChangeValue = new EventEmitter();
   const onDidAccept = new EventEmitter();
   const onDidHide = new EventEmitter();
   const onDidTriggerButton = new EventEmitter();
 
+  const cancelActiveRequest = () => {
+    activeRequest++;
+    const source = showTokenSource;
+    showTokenSource = null;
+    if (!source) return;
+    try {
+      source.cancel();
+    } catch (_err) {
+      // ignore
+    }
+    try {
+      source.dispose();
+    } catch (_err) {
+      // ignore
+    }
+  };
+
   const hide = () => {
     if (!visible) return;
     visible = false;
+    cancelActiveRequest();
     onDidHide.fire();
   };
 
@@ -6150,6 +6442,9 @@ function createInputBoxImpl() {
     show() {
       if (disposed || visible) return;
       visible = true;
+      const requestId = ++activeRequest;
+      const source = new CancellationTokenSource();
+      showTokenSource = source;
       let message = '';
       if (typeof validationMessage === 'string') message = validationMessage;
       else if (validationMessage && typeof validationMessage.message === 'string') {
@@ -6164,21 +6459,53 @@ function createInputBoxImpl() {
         validationMessage: message,
         options: {},
       };
-      bridge.uiRequest('inputBox', payload).then((response) => {
-        if (disposed || !visible) return;
-        if (response === null || response === undefined) {
+      let request;
+      try {
+        request = bridge.uiRequest('inputBox', payload, source.token);
+      } catch (err) {
+        request = Promise.reject(err);
+      }
+      Promise.resolve(request)
+        .then((response) => {
+          if (
+            disposed ||
+            !visible ||
+            requestId !== activeRequest ||
+            source.token.isCancellationRequested
+          ) {
+            return;
+          }
+          if (response === null || response === undefined) {
+            hide();
+            return;
+          }
+          value = String(response);
+          onDidAccept.fire();
           hide();
-          return;
-        }
-        value = String(response);
-        onDidAccept.fire();
-        hide();
-      });
+        })
+        .catch((err) => {
+          if (requestId !== activeRequest) return;
+          try {
+            bridge.log(`input box request failed: ${err && err.stack ? err.stack : err}`);
+          } catch (_err) {
+            // ignore
+          }
+          hide();
+        })
+        .finally(() => {
+          if (showTokenSource === source) showTokenSource = null;
+          try {
+            source.dispose();
+          } catch (_err) {
+            // ignore
+          }
+        });
     },
     hide,
     dispose() {
       if (disposed) return;
       hide();
+      cancelActiveRequest();
       disposed = true;
       for (const emitter of [onDidChangeValue, onDidAccept, onDidHide, onDidTriggerButton]) {
         try {
@@ -6530,12 +6857,24 @@ function normalizeTaskEnv(env) {
 }
 
 function taskProblemPayload(task, cwd) {
-  const matchers = Array.isArray(task.problemMatchers)
-    ? task.problemMatchers.map((value) => String(value))
-    : [];
+  const rawMatchers = Array.isArray(task.problemMatchers) ? task.problemMatchers : [];
+  const matchers = [];
+  for (const value of rawMatchers) {
+    if (typeof value === 'string') {
+      matchers.push(value);
+    } else if (value && typeof value === 'object') {
+      const name =
+        typeof value.name === 'string' && value.name
+          ? value.name
+          : typeof value.owner === 'string' && value.owner
+            ? value.owner
+            : 'task';
+      matchers.push(name);
+    }
+  }
   const defs =
-    matchers.length > 0 && typeof bridge.resolveProblemMatchers === 'function'
-      ? bridge.resolveProblemMatchers(matchers, cwd)
+    rawMatchers.length > 0 && typeof bridge.resolveProblemMatchers === 'function'
+      ? bridge.resolveProblemMatchers(rawMatchers, cwd)
       : [];
   return {
     isBackground: Boolean(task.isBackground),
@@ -6833,13 +7172,13 @@ const window = {
   showInputBox(options, token) {
     return showInputBoxImpl(options, token);
   },
-  showOpenDialog(options) {
-    return showOpenDialogImpl(options);
+  showOpenDialog(options, token) {
+    return showOpenDialogImpl(options, token);
   },
-  showSaveDialog(options) {
-    return showSaveDialogImpl(options);
+  showSaveDialog(options, token) {
+    return showSaveDialogImpl(options, token);
   },
-  showWorkspaceFolderPick(options) {
+  showWorkspaceFolderPick(options, token) {
     const root = bridge.getWorkspaceRoot ? bridge.getWorkspaceRoot() : null;
     if (!root) return Promise.resolve(undefined);
     const folder = {
@@ -6848,9 +7187,11 @@ const window = {
       index: 0,
     };
     const items = [{ label: folder.name, description: root, detail: '', folder }];
-    return showQuickPickImpl(items, options && typeof options === 'object' ? options : {}, undefined).then(
-      (selected) => (selected && selected.folder ? selected.folder : undefined)
-    );
+    return showQuickPickImpl(
+      items,
+      options && typeof options === 'object' ? options : {},
+      token
+    ).then((selected) => (selected && selected.folder ? selected.folder : undefined));
   },
   showTextDocument(documentOrUri, columnOrOptions, preserveFocusArg) {
     const path = pathOfUriOrPath(documentOrUri);
@@ -6873,13 +7214,19 @@ const window = {
         : Promise.resolve(false);
     return request.then((ok) => {
       if (ok === false) throw new Error(`cannot show document: ${path}`);
+      const normalize = (value) => String(value).replace(/\\/g, '/');
       const editor = activeEditor();
-      if (editor && editor.document && editor.document.fileName === path) return editor;
+      if (
+        editor &&
+        editor.document &&
+        normalize(editor.document.fileName) === normalize(path)
+      ) {
+        return editor;
+      }
       if (documentOrUri instanceof TextDocument) {
         const fallback = new TextEditor(documentOrUri, { selection });
         return fallback;
       }
-      if (editor) return editor;
       const snapshot = bridge.getDocument ? bridge.getDocument(path) : undefined;
       const doc = snapshot ? documentFromSnapshot(snapshot) : undefined;
       if (doc) return new TextEditor(doc, { selection });
@@ -7002,6 +7349,24 @@ const window = {
 const textDocumentContentProviders = new Map(); // scheme -> entry
 const fileSystemProviders = new Map(); // scheme -> entry
 const virtualDocuments = new Map(); // uri string -> snapshot
+let nextUntitledDocumentId = 1;
+
+function openNonFileDocument(uri) {
+  const key = uri.toString();
+  const prev = virtualDocuments.get(key);
+  if (prev) return documentFromSnapshot(prev) || new TextDocument(prev);
+  const path =
+    uri.scheme === 'untitled' ? key : uri.path || uri.toString();
+  const snapshot = {
+    path,
+    uri: uri.toJSON(),
+    languageId: languageIdForPath(uri.path || path),
+    version: 1,
+    text: '',
+  };
+  virtualDocuments.set(key, snapshot);
+  return documentFromSnapshot(snapshot) || new TextDocument(snapshot);
+}
 
 function uriFromUnknown(value) {
   if (value instanceof Uri) return value;
@@ -7093,13 +7458,14 @@ async function refreshVirtualDocument(uri) {
   const text = await fetchVirtualText(entry, uri);
   if (prev.text === text) return;
   const snapshot = virtualDocumentSnapshot(uri);
+  const previousText = snapshot.text;
   snapshot.text = text;
   snapshot.version = prev.version + 1;
   virtualDocuments.set(key, snapshot);
   const doc = documentFromSnapshot(snapshot) || new TextDocument(snapshot);
   onDidChangeTextDocumentEmitter.fire({
     document: doc,
-    contentChanges: [],
+    contentChanges: diffTextContentChanges(previousText, text),
     reason: undefined,
   });
 }
@@ -7642,32 +8008,68 @@ const workspace = {
     let path;
     let languageId = 'plaintext';
     if (typeof uriOrPathOrOptions === 'string') {
-      const parsed = Uri.parse(uriOrPathOrOptions);
-      if (
-        parsed.scheme !== 'file' &&
-        (textDocumentContentProviders.has(parsed.scheme) || fileSystemProviders.has(parsed.scheme))
-      ) {
-        const useFs = !textDocumentContentProviders.has(parsed.scheme);
-        return openVirtualDocument(parsed, useFs);
+      if (looksLikeUriString(uriOrPathOrOptions)) {
+        const parsed = Uri.parse(uriOrPathOrOptions);
+        if (parsed.scheme === 'file') {
+          path = parsed.path || uriOrPathOrOptions;
+        } else if (
+          textDocumentContentProviders.has(parsed.scheme) ||
+          fileSystemProviders.has(parsed.scheme)
+        ) {
+          const useFs = !textDocumentContentProviders.has(parsed.scheme);
+          return openVirtualDocument(parsed, useFs);
+        } else {
+          return Promise.resolve(openNonFileDocument(parsed));
+        }
+      } else {
+        path = uriOrPathOrOptions;
       }
-      path = uriOrPathOrOptions;
     } else if (uriOrPathOrOptions && typeof uriOrPathOrOptions === 'object') {
       if (Object.prototype.hasOwnProperty.call(uriOrPathOrOptions, 'language') && typeof uriOrPathOrOptions.content === 'string') {
-        path = `untitled:${Date.now()}`;
+        path = `untitled:Untitled-${nextUntitledDocumentId++}`;
         languageId = uriOrPathOrOptions.language || 'plaintext';
+        const uri = Uri.parse(path);
+        const snapshot = {
+          path,
+          uri: uri.toJSON(),
+          languageId,
+          text: uriOrPathOrOptions.content,
+          version: 1,
+          isDirty: uriOrPathOrOptions.content.length > 0,
+        };
+        virtualDocuments.set(uri.toString(), snapshot);
         return Promise.resolve(
-          documentFromSnapshot({ path, languageId, text: uriOrPathOrOptions.content, version: 1 }) ||
-            new TextDocument({ path, languageId, text: uriOrPathOrOptions.content, version: 1 })
+          documentFromSnapshot(snapshot) || new TextDocument(snapshot)
         );
       }
       const uri = uriFromUnknown(uriOrPathOrOptions);
       if (uri && uri.scheme !== 'file') {
-        const useFs = !textDocumentContentProviders.has(uri.scheme) && fileSystemProviders.has(uri.scheme);
-        return openVirtualDocument(uri, useFs);
+        if (
+          textDocumentContentProviders.has(uri.scheme) ||
+          fileSystemProviders.has(uri.scheme)
+        ) {
+          const useFs = !textDocumentContentProviders.has(uri.scheme) && fileSystemProviders.has(uri.scheme);
+          return openVirtualDocument(uri, useFs);
+        }
+        return Promise.resolve(openNonFileDocument(uri));
       }
       path = pathOfUriOrPath(uriOrPathOrOptions);
     }
     if (!path) return Promise.reject(new Error('cannot open document: no path'));
+    if (looksLikeUriString(path)) {
+      const parsed = Uri.parse(path);
+      if (parsed.scheme !== 'file') {
+        if (
+          textDocumentContentProviders.has(parsed.scheme) ||
+          fileSystemProviders.has(parsed.scheme)
+        ) {
+          const useFs = !textDocumentContentProviders.has(parsed.scheme) && fileSystemProviders.has(parsed.scheme);
+          return openVirtualDocument(parsed, useFs);
+        }
+        return Promise.resolve(openNonFileDocument(parsed));
+      }
+      path = parsed.path || path;
+    }
     const snapshot = bridge.getDocument ? bridge.getDocument(path) : undefined;
     if (snapshot) return Promise.resolve(documentFromSnapshot(snapshot) || new TextDocument(snapshot));
     languageId = languageIdForPath(path);
@@ -7739,8 +8141,9 @@ const workspace = {
   saveAll(includeUntitled) {
     const docs = this.textDocuments || [];
     const paths = docs
+      .filter((doc) => includeUntitled || (!doc.isUntitled && doc.uri && doc.uri.scheme !== 'untitled'))
       .map((doc) => doc.fileName)
-      .filter((p) => typeof p === 'string' && p && (includeUntitled || !p.startsWith('untitled:')));
+      .filter((p) => typeof p === 'string' && p);
     if (paths.length === 0) return Promise.resolve(true);
     if (typeof bridge.saveAll === 'function') {
       return Promise.resolve(bridge.saveAll(paths)).then((ok) => ok === true);
@@ -7762,48 +8165,161 @@ const workspace = {
     if (p !== root && !p.startsWith(root.endsWith(nodePath.sep) ? root : root + nodePath.sep)) return undefined;
     return { uri: Uri.file(root), name: nodePath.basename(root), index: 0 };
   },
-  findFiles(include, exclude, maxResults, _token) {
-    return new Promise((resolve) => {
+  findFiles(include, exclude, maxResults, token) {
+    const resolveList = async () => {
       const root = bridge.getWorkspaceRoot ? bridge.getWorkspaceRoot() : null;
-      if (!root) return resolve([]);
-      const includes = (Array.isArray(include) ? include : [include || '**/*']).map(globToRegExp);
-      let excludes = [];
-      if (exclude && typeof exclude === 'object' && !Array.isArray(exclude)) {
-        excludes = Object.entries(exclude)
-          .filter(([, enabled]) => Boolean(enabled))
-          .map(([glob]) => globToRegExp(glob));
-      } else if (exclude) {
-        excludes = (Array.isArray(exclude) ? exclude : [exclude]).map(globToRegExp);
+      if (!root) return [];
+      const rootPath = nodePath.resolve(root);
+      const normalizeSlash = (value) => String(value).split(nodePath.sep).join('/');
+      const rootNorm = normalizeSlash(rootPath);
+      const cancelled = () => Boolean(token && token.isCancellationRequested);
+      if (cancelled()) return [];
+
+      const includeValues = Array.isArray(include) ? include : [include === undefined ? '**/*' : include];
+      const includes = [];
+      for (const value of includeValues) {
+        if (value && typeof value === 'object' && typeof value.pattern === 'string') {
+          const rawBase = pathOfUriOrPath(value.base !== undefined ? value.base : value.baseUri);
+          const base = rawBase ? nodePath.resolve(root, rawBase) : rootPath;
+          includes.push({
+            base,
+            baseNorm: normalizeSlash(base),
+            pattern: normalizeGlob(value.pattern),
+            regex: globToRegExp(value.pattern),
+            relativePattern: true,
+          });
+        } else if (typeof value === 'string' && value) {
+          includes.push({
+            base: rootPath,
+            baseNorm: rootNorm,
+            pattern: normalizeGlob(value),
+            regex: globToRegExp(value),
+            relativePattern: false,
+          });
+        }
       }
+      if (includes.length === 0) {
+        includes.push({
+          base: rootPath,
+          baseNorm: rootNorm,
+          pattern: '**/*',
+          regex: globToRegExp('**/*'),
+          relativePattern: false,
+        });
+      }
+
+      const excludeValues = [];
+      const addExclude = (value) => {
+        if (!value) return;
+        if (typeof value === 'string') {
+          excludeValues.push({
+            baseNorm: rootNorm,
+            pattern: normalizeGlob(value),
+            regex: globToRegExp(value),
+            relativePattern: false,
+          });
+        } else if (value && typeof value === 'object') {
+          if (typeof value.pattern === 'string') {
+            const rawBase = pathOfUriOrPath(value.base !== undefined ? value.base : value.baseUri);
+            const base = rawBase ? nodePath.resolve(root, rawBase) : rootPath;
+            excludeValues.push({
+              baseNorm: normalizeSlash(base),
+              pattern: normalizeGlob(value.pattern),
+              regex: globToRegExp(value.pattern),
+              relativePattern: true,
+            });
+          } else if (Array.isArray(value)) {
+            for (const item of value) addExclude(item);
+          } else {
+            for (const [pattern, enabled] of Object.entries(value)) {
+              if (enabled) addExclude(pattern);
+            }
+          }
+        }
+      };
+      if (Array.isArray(exclude)) for (const item of exclude) addExclude(item);
+      else addExclude(exclude);
+
+      const isExcluded = (fullNorm, relRoot, isDir) => {
+        for (const spec of excludeValues) {
+          let relFromBase = relRoot;
+          if (spec.relativePattern) {
+            if (fullNorm.startsWith(`${spec.baseNorm}/`)) {
+              relFromBase = fullNorm.slice(spec.baseNorm.length + 1);
+            } else {
+              continue;
+            }
+          }
+          if (spec.regex.test(relFromBase)) return true;
+          if (isDir && spec.regex.test(`${relFromBase}/`)) return true;
+          if (!spec.relativePattern && spec.pattern && !spec.pattern.includes('/')) {
+            if (spec.regex.test(nodePath.posix.basename(fullNorm))) return true;
+          }
+          if (spec.relativePattern && isDir && spec.pattern && !spec.pattern.includes('/')) {
+            if (spec.regex.test(nodePath.posix.basename(fullNorm))) return true;
+          }
+        }
+        return false;
+      };
+
+      const matchesInclude = (fullNorm, basename) => {
+        for (const spec of includes) {
+          let relFromBase = null;
+          if (fullNorm === spec.baseNorm) relFromBase = '';
+          else if (fullNorm.startsWith(`${spec.baseNorm}/`)) {
+            relFromBase = fullNorm.slice(spec.baseNorm.length + 1);
+          }
+          if (relFromBase === null) continue;
+          if (spec.regex.test(relFromBase)) return true;
+          if (!spec.pattern.includes('/') && spec.regex.test(basename)) return true;
+          if (spec.pattern.startsWith('/') && spec.regex.test(`/${fullNorm}`)) return true;
+        }
+        return false;
+      };
+
       const limit = typeof maxResults === 'number' && maxResults > 0 ? maxResults : 10000;
       const out = [];
-      const walk = (dir) => {
-        if (out.length >= limit) return;
+      const seen = new Set();
+      const walkedBases = new Set();
+      const walk = async (dir) => {
+        if (out.length >= limit || cancelled()) return;
         let entries;
         try {
-          entries = nodeFs.readdirSync(dir, { withFileTypes: true });
+          entries = await nodeFsPromises.readdir(dir, { withFileTypes: true });
         } catch (_err) {
           return;
         }
         entries.sort((a, b) => String(a.name).localeCompare(String(b.name)));
         for (const entry of entries) {
-          if (out.length >= limit) return;
-          if (entry.name === 'node_modules' || entry.name === '.git') continue;
-          const full = nodePath.join(dir, entry.name);
-          const rel = nodePath.relative(root, full).split(nodePath.sep).join('/');
-          if (excludes.some((re) => re.test(rel))) continue;
-          if (entry.isDirectory()) {
-            walk(full);
+          if (out.length >= limit || cancelled()) return;
+          const name = String(entry.name);
+          if (name === 'node_modules' || name === '.git') continue;
+          const full = nodePath.join(dir, name);
+          const fullNorm = normalizeSlash(full);
+          const relRoot = normalizeSlash(nodePath.relative(rootPath, full));
+          const isDir = entry.isDirectory();
+          if (isExcluded(fullNorm, relRoot, isDir)) continue;
+          if (isDir) {
+            await walk(full);
           } else if (entry.isFile() || entry.isSymbolicLink()) {
-            if (includes.some((re) => re.test(rel) || re.test(entry.name))) {
+            if (matchesInclude(fullNorm, name) && !seen.has(fullNorm)) {
+              seen.add(fullNorm);
               out.push(Uri.file(full));
             }
           }
         }
       };
-      walk(root);
-      resolve(out.slice(0, limit));
-    });
+      for (const spec of includes) {
+        if (out.length >= limit || cancelled()) break;
+        const base = spec.base;
+        if (walkedBases.has(base)) continue;
+        walkedBases.add(base);
+        await walk(base);
+      }
+      if (cancelled()) return [];
+      return out.slice(0, limit);
+    };
+    return resolveList().catch(() => []);
   },
   fs: {
     async readFile(uri) {
@@ -8232,11 +8748,11 @@ const languages = {
   registerDefinitionProvider: (selector, provider) =>
     registerLanguageProvider('definition', selector, provider),
   registerDeclarationProvider: (selector, provider) =>
-    registerLanguageProvider('definition', selector, provider),
+    registerLanguageProvider('declaration', selector, provider),
   registerTypeDefinitionProvider: (selector, provider) =>
-    registerLanguageProvider('definition', selector, provider),
+    registerLanguageProvider('typeDefinition', selector, provider),
   registerImplementationProvider: (selector, provider) =>
-    registerLanguageProvider('definition', selector, provider),
+    registerLanguageProvider('implementation', selector, provider),
   registerReferenceProvider: (selector, provider) =>
     registerLanguageProvider('references', selector, provider),
   registerDocumentSymbolProvider: (selector, provider) =>
@@ -8310,8 +8826,7 @@ const languages = {
     return Promise.resolve(document);
   },
   match(selector, document) {
-    if (selectorMatches(selector, document)) return 10;
-    return 0;
+    return selectorScore(selector, document);
   },
   getLanguages() {
     const ids = new Set(Object.values(LANGUAGE_BY_EXT));

@@ -34,12 +34,54 @@ const SHIM_PATH = nodePath.join(HOST_DIR, 'vscode-shim.js');
 const rawStdoutWrite = process.stdout.write.bind(process.stdout);
 const nodeUtil = require('node:util');
 
-function send(event) {
+let hostShuttingDown = false;
+let shutdownStarted = false;
+let exitIssued = false;
+
+function describeError(err) {
   try {
-    rawStdoutWrite(`${JSON.stringify(event)}\n`);
+    if (err && typeof err === 'object' && 'message' in err) return String(err.message);
+    return String(err);
   } catch (_err) {
-    // Never let a serialization problem take the host down.
+    return 'unknown error';
   }
+}
+
+function logShutdownError(message) {
+  try {
+    process.stderr.write(`[bucode exthost] ${String(message)}\n`);
+  } catch (_err) {
+    // stderr may already be closed.
+  }
+}
+
+function writeProtocolLine(line) {
+  try {
+    const result = rawStdoutWrite(line);
+    return result !== false;
+  } catch (err) {
+    logShutdownError(`stdout write failed: ${describeError(err)}`);
+    return false;
+  }
+}
+
+function send(event) {
+  if (hostShuttingDown) return false;
+  let line;
+  try {
+    const json = JSON.stringify(event);
+    if (typeof json !== 'string') return false;
+    line = `${json}\n`;
+  } catch (err) {
+    // Serialization failures must never recurse through log()/send().
+    const fallback = JSON.stringify({
+      type: 'log',
+      message: `failed to serialize host event: ${describeError(err)}`,
+    });
+    writeProtocolLine(`${fallback}\n`);
+    return false;
+  }
+  return writeProtocolLine(line);
 }
 
 function log(message) {
@@ -73,9 +115,12 @@ process.on('unhandledRejection', (err) => {
 
 const state = {
   initialized: false,
+  shuttingDown: false,
   extensionsDirs: [],
   workspaceRoot: null,
   settings: {},
+  confirmedSettings: {},
+  settingsSnapshotCounter: 0,
   configDefaults: {}, // full setting key -> contributed default
   configMeta: {}, // full setting key -> contributed schema/metadata
   languageConfigDefaults: {}, // languageId -> { full key -> default }
@@ -88,10 +133,10 @@ const state = {
   extensions: [],
   commands: new Map(), // id -> { handler, token }
   pendingEdits: new Map(), // requestId -> resolve(ok)
-  pendingRequests: new Map(), // requestId -> { resolve } for ack-based requests
-  pendingSettingUpdates: new Map(), // requestId -> { resolve, timer, previousSettings }
+  pendingRequests: new Map(), // requestId -> { resolve, timer, fallback }
+  pendingSettingUpdates: new Map(), // requestId -> { key, value, isRemove, resolve, reject, timer, ... }
   pendingDebug: new Map(), // requestId -> { kind, resolve, reject, timer }
-  pendingUi: new Map(), // requestId -> { resolve }
+  pendingUi: new Map(), // requestId -> { resolve, cleanup }
   pendingTasks: new Map(), // requestId -> resolve({ok, error})
   treeProviders: new Map(), // viewId -> { provider, token, elements, nextHandle }
   webviews: new Map(), // panelId -> { fireMessage, fireDispose }
@@ -336,21 +381,27 @@ function afterActivation(events, callback) {
 
 function debugRequest(requestId, kind, sendMessage) {
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      const entry = state.pendingDebug.get(requestId);
-      if (!entry) return;
-      state.pendingDebug.delete(requestId);
-      entry.reject(new Error(`debug request '${kind}' timed out`));
-    }, DEBUG_REQUEST_TIMEOUT_MS);
-    if (timer && typeof timer.unref === 'function') timer.unref();
-    state.pendingDebug.set(requestId, { kind, resolve, reject, timer });
-    try {
-      sendMessage();
-    } catch (err) {
+    let settled = false;
+    const finish = (ok, value) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
       state.pendingDebug.delete(requestId);
+      if (ok) resolve(value);
+      else reject(value instanceof Error ? value : new Error(String(value || 'error')));
+    };
+    const timer = setTimeout(() => {
+      finish(false, new Error(`debug request '${kind}' timed out`));
+    }, DEBUG_REQUEST_TIMEOUT_MS);
+    if (timer && typeof timer.unref === 'function') timer.unref();
+    const entry = { kind, timer, resolve: (value) => finish(true, value), reject: (err) => finish(false, err) };
+    state.pendingDebug.set(requestId, entry);
+    try {
+      const sent = sendMessage();
+      if (sent === false) throw new Error(`failed to send debug request '${kind}'`);
+    } catch (err) {
       // A failed write must still settle the promise so extensions never hang.
-      reject(err instanceof Error ? err : new Error(String(err === undefined ? 'error' : err)));
+      finish(false, err instanceof Error ? err : new Error(String(err === undefined ? 'error' : err)));
     }
   });
 }
@@ -381,7 +432,7 @@ function sameSelection(a, b) {
   return samePosition(a.anchor, b.anchor) && samePosition(a.active, b.active);
 }
 
-function snapshotOf(doc) {
+function snapshotOf(doc, contentChanges) {
   if (!doc) return undefined;
   const snapshot = {
     path: doc.path,
@@ -390,6 +441,7 @@ function snapshotOf(doc) {
     text: doc.text,
   };
   if (doc.selection) snapshot.selection = doc.selection;
+  if (Array.isArray(contentChanges)) snapshot.contentChanges = contentChanges;
   return snapshot;
 }
 
@@ -425,18 +477,145 @@ function putDocument(pathValue, languageId, text, version, selection) {
 
 function requestWithAck(requestId, event, fallback, timeoutMs) {
   return new Promise((resolve) => {
+    let settled = false;
+    const fallbackValue = () => (typeof fallback === 'function' ? fallback() : fallback);
+    const finish = (msg) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      state.pendingRequests.delete(requestId);
+      resolve(msg && typeof msg === 'object' ? msg : { ok: false });
+    };
     const timer = setTimeout(() => {
-      if (!state.pendingRequests.delete(requestId)) return;
-      resolve(typeof fallback === 'function' ? fallback() : fallback);
+      if (settled) return;
+      settled = true;
+      state.pendingRequests.delete(requestId);
+      resolve(fallbackValue());
     }, timeoutMs || 2000);
     if (timer && typeof timer.unref === 'function') timer.unref();
-    state.pendingRequests.set(requestId, {
-      resolve(msg) {
+    const entry = {
+      timer,
+      resolve: finish,
+      fallbackValue,
+      abort() {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
-        resolve(msg && typeof msg === 'object' ? msg : { ok: false });
+        state.pendingRequests.delete(requestId);
+        resolve(fallbackValue());
       },
-    });
-    send(event);
+    };
+    state.pendingRequests.set(requestId, entry);
+    if (!send(event)) entry.abort();
+  });
+}
+
+function requestEditWithAck(requestId, event) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      state.pendingEdits.delete(requestId);
+      resolve(Boolean(ok));
+    };
+    const timer = setTimeout(() => {
+      finish(true);
+    }, 500);
+    if (timer && typeof timer.unref === 'function') timer.unref();
+    const entry = {
+      timer,
+      resolve(ok) {
+        finish(ok);
+      },
+    };
+    state.pendingEdits.set(requestId, entry);
+    if (!send(event)) finish(false);
+  });
+}
+
+function createPendingUiEntry(requestId, resolveValue, token, cancelValue, legacy) {
+  let settled = false;
+  let subscription = null;
+  const entry = {
+    legacy: Boolean(legacy),
+    cancelValue,
+    settled: false,
+    cleanup() {
+      if (!subscription) return;
+      const sub = subscription;
+      subscription = null;
+      try {
+        if (typeof sub.dispose === 'function') sub.dispose();
+        else if (typeof sub === 'function') sub();
+      } catch (_err) {
+        // Cancellation subscriptions are best-effort.
+      }
+    },
+    resolve(value) {
+      if (settled) return;
+      settled = true;
+      entry.settled = true;
+      entry.cleanup();
+      const current = state.pendingUi.get(requestId);
+      if (current === entry) state.pendingUi.delete(requestId);
+      resolveValue(value);
+    },
+    cancel() {
+      entry.resolve(cancelValue);
+    },
+  };
+  state.pendingUi.set(requestId, entry);
+  if (token && typeof token === 'object') {
+    let cancelled = false;
+    try {
+      cancelled = token.isCancellationRequested === true;
+    } catch (_err) {
+      cancelled = false;
+    }
+    if (!settled && !cancelled && typeof token.onCancellationRequested === 'function') {
+      try {
+        const disposable = token.onCancellationRequested(() => entry.cancel());
+        const sub =
+          disposable && typeof disposable.dispose === 'function'
+            ? disposable
+            : typeof disposable === 'function'
+              ? { dispose: disposable }
+              : null;
+        if (sub) {
+          if (settled) {
+            // The token may have invoked the callback synchronously during
+            // registration, in which case cleanup already ran before the
+            // subscription was available; dispose it immediately.
+            try {
+              sub.dispose();
+            } catch (_err) {
+              // Cancellation subscriptions are best-effort.
+            }
+          } else {
+            subscription = sub;
+          }
+        }
+        try {
+          cancelled = token.isCancellationRequested === true;
+        } catch (_err) {
+          // ignore
+        }
+      } catch (_err) {
+        // A malformed token should not break the UI request.
+      }
+    }
+    if (cancelled) entry.cancel();
+  }
+  return entry;
+}
+
+function pendingUiRequest(requestId, event, token, cancelValue, legacy) {
+  return new Promise((resolve) => {
+    const entry = createPendingUiEntry(requestId, resolve, token, cancelValue, legacy);
+    if (entry.settled) return;
+    if (!send(event)) entry.cancel();
   });
 }
 
@@ -457,12 +636,198 @@ function treeIconToString(iconPath) {
   return undefined;
 }
 
-function safeJson(value) {
+const UNSAFE_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function isUnsafeKey(key) {
+  const text = String(key === undefined || key === null ? '' : key);
+  if (!text) return false;
+  return text.split('.').some((part) => UNSAFE_OBJECT_KEYS.has(part));
+}
+
+function defineSafeKey(target, key, value) {
+  if (!target || typeof target !== 'object') return false;
+  const name = String(key);
+  if (UNSAFE_OBJECT_KEYS.has(name)) return false;
+  Object.defineProperty(target, name, {
+    value,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+  return true;
+}
+
+function sanitizeJsonValue(value, seen, depth) {
+  if (value === null) return null;
+  const kind = typeof value;
+  if (kind === 'string' || kind === 'boolean') return value;
+  if (kind === 'number') return Number.isFinite(value) ? value : null;
+  if (kind !== 'object') return undefined;
+  const visited = seen || new Set();
+  const level = depth === undefined ? 0 : depth;
+  if (level > 512) return undefined;
+  if (visited.has(value)) return undefined;
+  visited.add(value);
   try {
-    return JSON.parse(JSON.stringify(value));
-  } catch (_err) {
-    return undefined;
+    let toJSON = null;
+    if (!Array.isArray(value)) {
+      try {
+        toJSON = value.toJSON;
+      } catch (_err) {
+        toJSON = null;
+      }
+    }
+    if (typeof toJSON === 'function') {
+      let converted;
+      try {
+        converted = toJSON.call(value);
+      } catch (_err) {
+        return undefined;
+      }
+      if (converted !== value) {
+        return sanitizeJsonValue(converted, visited, level + 1);
+      }
+    }
+    if (Array.isArray(value)) {
+      const out = [];
+      for (let index = 0; index < value.length; index++) {
+        let item;
+        try {
+          item = value[index];
+        } catch (_err) {
+          out.push(null);
+          continue;
+        }
+        const safe = sanitizeJsonValue(item, visited, level + 1);
+        out.push(safe === undefined ? null : safe);
+      }
+      return out;
+    }
+    const out = {};
+    for (const key of Object.keys(value)) {
+      if (isUnsafeKey(key)) continue;
+      let item;
+      try {
+        item = value[key];
+      } catch (_err) {
+        continue;
+      }
+      const safe = sanitizeJsonValue(item, visited, level + 1);
+      if (safe === undefined) continue;
+      defineSafeKey(out, key, safe);
+    }
+    return out;
+  } finally {
+    visited.delete(value);
   }
+}
+
+function safeJson(value) {
+  const safe = sanitizeJsonValue(value, new Set(), 0);
+  return safe === undefined ? undefined : safe;
+}
+
+function sanitizeSettingsObject(settings) {
+  const out = {};
+  if (!settings || typeof settings !== 'object' || Array.isArray(settings)) return out;
+  for (const key of Object.keys(settings)) {
+    if (!key || isUnsafeKey(key)) continue;
+    let value;
+    try {
+      value = settings[key];
+    } catch (_err) {
+      continue;
+    }
+    const safe = sanitizeJsonValue(value, new Set(), 0);
+    if (safe === undefined) continue;
+    defineSafeKey(out, key, safe);
+  }
+  return out;
+}
+
+function cloneSettings(settings) {
+  return sanitizeSettingsObject(settings);
+}
+
+function lookupSettingKey(settings, key) {
+  if (!settings || typeof settings !== 'object') return { found: false, value: undefined };
+  const text = String(key);
+  if (!text || isUnsafeKey(text)) return { found: false, value: undefined };
+  if (Object.prototype.hasOwnProperty.call(settings, text)) {
+    return { found: true, value: settings[text] };
+  }
+  const parts = text.split('.');
+  if (parts.length < 2) return { found: false, value: undefined };
+  let current = settings;
+  for (let index = 0; index < parts.length; index++) {
+    if (!current || typeof current !== 'object' || !Object.prototype.hasOwnProperty.call(current, parts[index])) {
+      return { found: false, value: undefined };
+    }
+    current = current[parts[index]];
+  }
+  return { found: true, value: current };
+}
+
+function jsonValuesEqual(a, b) {
+  if (a === b) return true;
+  if (a === null || b === null) return false;
+  if (typeof a !== typeof b) return false;
+  if (typeof a !== 'object') return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  if (Array.isArray(a)) {
+    if (a.length !== b.length) return false;
+    for (let index = 0; index < a.length; index++) {
+      if (!jsonValuesEqual(a[index], b[index])) return false;
+    }
+    return true;
+  }
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) {
+    if (!Object.prototype.hasOwnProperty.call(b, key)) return false;
+    if (!jsonValuesEqual(a[key], b[key])) return false;
+  }
+  return true;
+}
+
+function applySettingValue(settings, key, value, isRemove) {
+  if (!settings || typeof settings !== 'object') return false;
+  if (!key || isUnsafeKey(key)) return false;
+  deleteSettingKey(settings, key);
+  if (isRemove) return true;
+  const safe = sanitizeJsonValue(value, new Set(), 0);
+  if (safe === undefined) return false;
+  return defineSafeKey(settings, key, safe);
+}
+
+function effectiveSettingsWithPending() {
+  const effective = cloneSettings(state.confirmedSettings);
+  const pending = Array.from(state.pendingSettingUpdates.values()).sort(
+    (a, b) => a.sequence - b.sequence
+  );
+  for (const update of pending) {
+    applySettingValue(effective, update.key, update.value, update.isRemove);
+  }
+  return effective;
+}
+
+function dispatchConfigurationChangedSafe() {
+  try {
+    if (bridge && bridge.dispatch && typeof bridge.dispatch.configurationChanged === 'function') {
+      bridge.dispatch.configurationChanged();
+    }
+  } catch (err) {
+    log(`configuration change dispatch failed: ${describeError(err)}`);
+  }
+}
+
+function reconcileEffectiveSettings(forceNotify) {
+  const next = effectiveSettingsWithPending();
+  const changed = !jsonValuesEqual(state.settings, next);
+  state.settings = next;
+  if (forceNotify || changed) dispatchConfigurationChangedSafe();
+  return changed;
 }
 
 function treeItemLabel(item) {
@@ -736,7 +1101,7 @@ function normalizeTaskProblemPattern(raw) {
     return null;
   }
   const pattern = { regexp: raw.regexp };
-  for (const key of ['file', 'line', 'column', 'severity', 'message']) {
+  for (const key of ['file', 'line', 'column', 'endLine', 'endColumn', 'severity', 'message']) {
     const index = taskCaptureIndex(raw[key]);
     if (index !== undefined) pattern[key] = index;
   }
@@ -971,12 +1336,14 @@ function normalizeWorkspaceEdit(edit) {
     for (const entry of edit.entries()) {
       if (!entry || typeof entry !== 'object') continue;
       const uri = uriString(entry.uri);
-      if (!uri) continue;
+      if (!uri || isUnsafeKey(uri)) continue;
       let range;
       if (entry.range) range = entry.range;
       else if (entry.start && entry.end) range = { start: entry.start, end: entry.end };
       if (!range) continue;
-      if (!changes[uri]) changes[uri] = [];
+      if (!Object.prototype.hasOwnProperty.call(changes, uri)) {
+        if (!defineSafeKey(changes, uri, [])) continue;
+      }
       changes[uri].push({
         range: lspRange(range),
         newText: String(entry.text !== undefined ? entry.text : entry.newText !== undefined ? entry.newText : ''),
@@ -1461,6 +1828,9 @@ function normalizeLanguageResult(kind, results) {
     case 'hover':
       return normalizeHoverResult(results);
     case 'definition':
+    case 'declaration':
+    case 'typeDefinition':
+    case 'implementation':
     case 'references':
       return flat.map(normalizeLocation).filter((item) => item !== null);
     case 'documentSymbol':
@@ -1580,6 +1950,12 @@ async function callLanguageProvider(reg, kind, vscode, document, position, range
       return provider.provideHover ? provider.provideHover(document, position, token) : undefined;
     case 'definition':
       return provider.provideDefinition ? provider.provideDefinition(document, position, token) : undefined;
+    case 'declaration':
+      return provider.provideDeclaration ? provider.provideDeclaration(document, position, token) : undefined;
+    case 'typeDefinition':
+      return provider.provideTypeDefinition ? provider.provideTypeDefinition(document, position, token) : undefined;
+    case 'implementation':
+      return provider.provideImplementation ? provider.provideImplementation(document, position, token) : undefined;
     case 'references':
       return provider.provideReferences
         ? provider.provideReferences(document, position, { includeDeclaration: true }, token)
@@ -1860,7 +2236,9 @@ async function handleLanguageRequest(msg) {
       providerKinds = new Set([kind]);
     }
     const providers = [];
+    let providerIndex = 0;
     for (const reg of state.languageProviders.values()) {
+      const index = providerIndex++;
       if (!providerKinds.has(reg.kind)) continue;
       let score = 0;
       try {
@@ -1879,19 +2257,21 @@ async function handleLanguageRequest(msg) {
       } catch (_err) {
         score = 0;
       }
-      if (score > 0) providers.push(reg);
+      if (score > 0) providers.push({ reg, score, index });
     }
     if (providers.length === 0) {
       sendResponse({ matched: false, ok: true, result: null });
       return;
     }
+    providers.sort((a, b) => b.score - a.score || a.index - b.index);
+    const sortedProviders = providers.map((entry) => entry.reg);
     const position = new vscode.Position(Math.max(0, Number(msg.line) || 0), Math.max(0, Number(msg.character) || 0));
     const endLine = typeof msg.endLine === 'number' ? msg.endLine : position.line;
     const endCharacter = typeof msg.endCharacter === 'number' ? msg.endCharacter : position.character;
     const range = new vscode.Range(position.line, position.character, endLine, endCharacter);
     const results = [];
     const errors = [];
-    for (const reg of providers) {
+    for (const reg of sortedProviders) {
       const source = new vscode.CancellationTokenSource();
       try {
         const value = await withProviderTimeout(
@@ -1910,7 +2290,7 @@ async function handleLanguageRequest(msg) {
         }
       }
     }
-    if (errors.length > 0 && errors.length === providers.length) {
+    if (errors.length > 0 && errors.length === sortedProviders.length) {
       sendResponse({ matched: true, ok: false, error: errors[0] });
       return;
     }
@@ -1918,9 +2298,11 @@ async function handleLanguageRequest(msg) {
     if (
       normalized &&
       typeof normalized === 'object' &&
-      (kind === 'documentSemanticTokens' || kind === 'documentRangeSemanticTokens')
+      (kind === 'semanticTokens' ||
+        kind === 'documentSemanticTokens' ||
+        kind === 'documentRangeSemanticTokens')
     ) {
-      for (const reg of providers) {
+      for (const reg of sortedProviders) {
         if (reg.extra && reg.extra.legend) {
           normalized.legend = reg.extra.legend;
           break;
@@ -2007,16 +2389,19 @@ const bridge = {
   },
   getSettingDefault(key) {
     const k = String(key);
+    if (!k || isUnsafeKey(k)) return { found: false };
     return Object.prototype.hasOwnProperty.call(state.configDefaults, k)
       ? { found: true, value: state.configDefaults[k] }
       : { found: false };
   },
   getSettingSchema(key) {
     const k = String(key);
+    if (!k || isUnsafeKey(k)) return null;
     return Object.prototype.hasOwnProperty.call(state.configMeta, k) ? state.configMeta[k] : null;
   },
   getLanguageSettingDefaults(languageId) {
     const lang = String(languageId);
+    if (!lang || isUnsafeKey(lang)) return {};
     return Object.prototype.hasOwnProperty.call(state.languageConfigDefaults, lang)
       ? state.languageConfigDefaults[lang]
       : {};
@@ -2024,6 +2409,7 @@ const bridge = {
   getLanguageSettingDefault(languageId, key) {
     const lang = String(languageId);
     const k = String(key);
+    if (!lang || !k || isUnsafeKey(lang) || isUnsafeKey(k)) return { found: false };
     const defaults = state.languageConfigDefaults[lang];
     if (!defaults || !Object.prototype.hasOwnProperty.call(defaults, k)) return { found: false };
     const meta = state.configMeta[k];
@@ -2068,9 +2454,11 @@ const bridge = {
   },
   setContext(key, value) {
     const name = String(key === undefined || key === null ? '' : key);
-    if (!name) return false;
-    state.contextKeys[name] = value;
-    send({ type: 'contextKey', key: name, value });
+    if (!name || isUnsafeKey(name)) return false;
+    const safe = sanitizeJsonValue(value, new Set(), 0);
+    const stored = safe === undefined ? null : safe;
+    defineSafeKey(state.contextKeys, name, stored);
+    send({ type: 'contextKey', key: name, value: stored });
     return true;
   },
   getActiveSnapshot,
@@ -2127,55 +2515,93 @@ const bridge = {
       send({ type: 'message', level: String(level), text: String(text) });
       return Promise.resolve(undefined);
     }
-    return new Promise((resolve) => {
-      state.pendingUi.set(requestId, resolve);
-      send({
+    return pendingUiRequest(
+      requestId,
+      {
         type: 'notification',
         requestId,
         level: String(level),
         text: String(text),
         items: items.map((item) => String(item)),
-      });
-    });
+      },
+      undefined,
+      undefined,
+      true
+    );
   },
   requestQuickPick(payload) {
     const requestId = state.nextId++;
-    return new Promise((resolve) => {
-      state.pendingUi.set(requestId, resolve);
-      send({ ...payload, type: 'showQuickPick', requestId });
-    });
+    return pendingUiRequest(
+      requestId,
+      { ...payload, type: 'showQuickPick', requestId },
+      undefined,
+      undefined,
+      true
+    );
   },
   requestInputBox(payload) {
     const requestId = state.nextId++;
-    return new Promise((resolve) => {
-      state.pendingUi.set(requestId, resolve);
-      send({ ...payload, type: 'showInputBox', requestId });
-    });
+    return pendingUiRequest(
+      requestId,
+      { ...payload, type: 'showInputBox', requestId },
+      undefined,
+      undefined,
+      true
+    );
   },
   requestTask(executionId, task) {
     const requestId = state.nextId++;
-    send({ type: 'executeTask', requestId, executionId: String(executionId), task });
     return new Promise((resolve) => {
-      const timer = setTimeout(() => {
-        if (state.pendingTasks.delete(requestId)) {
-          resolve({ ok: false, error: 'task start timed out' });
-        }
-      }, 5000);
-      if (timer && typeof timer.unref === 'function') timer.unref();
-      state.pendingTasks.set(requestId, (result) => {
+      let settled = false;
+      const finish = (result) => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
         state.pendingTasks.delete(requestId);
-        resolve(result);
-      });
+        resolve(result && typeof result === 'object' ? result : { ok: false, error: 'task failed' });
+      };
+      const timer = setTimeout(() => {
+        finish({ ok: false, error: 'task start timed out' });
+      }, 5000);
+      if (timer && typeof timer.unref === 'function') timer.unref();
+      const entry = {
+        timer,
+        resolve: finish,
+        shutdownValue: { ok: false, error: 'extension host shutting down' },
+      };
+      state.pendingTasks.set(requestId, entry);
+      if (!send({ type: 'executeTask', requestId, executionId: String(executionId), task })) {
+        finish({ ok: false, error: 'failed to send task request' });
+      }
     });
   },
   resolveProblemMatchers(names, cwd) {
     if (!Array.isArray(names)) return [];
     const out = [];
-    for (const rawName of names) {
-      if (typeof rawName !== 'string' || !rawName.trim()) continue;
-      const key = rawName.replace(/^\$/, '').trim();
-      const raw = state.problemMatchers.get(key);
+    for (const rawEntry of names) {
+      let raw = null;
+      if (typeof rawEntry === 'string') {
+        const key = rawEntry.replace(/^\$/, '').trim();
+        if (!key || isUnsafeKey(key)) continue;
+        raw = state.problemMatchers.get(key);
+      } else if (rawEntry && typeof rawEntry === 'object' && !Array.isArray(rawEntry)) {
+        raw = rawEntry;
+        if (!raw.pattern) {
+          const lookup =
+            typeof raw.name === 'string' && raw.name
+              ? raw.name
+              : typeof raw.owner === 'string' && raw.owner
+                ? raw.owner
+                : '';
+          if (lookup) {
+            const key = lookup.replace(/^\$/, '').trim();
+            const registered = key && !isUnsafeKey(key) ? state.problemMatchers.get(key) : null;
+            if (registered && typeof registered === 'object') {
+              raw = { ...registered, ...raw, pattern: registered.pattern };
+            }
+          }
+        }
+      }
       if (!raw) continue;
       const normalized = normalizeTaskProblemMatcher(raw, cwd);
       if (normalized) out.push(normalized);
@@ -2207,58 +2633,99 @@ const bridge = {
     send({ ...payload, type: 'createTerminal' });
   },
   updateSetting(key, value, target) {
-    const settingKey = String(key);
-    const isRemove = value === undefined || value === null;
-    let previousSettings;
-    try {
-      previousSettings = JSON.parse(JSON.stringify(state.settings));
-    } catch (_err) {
-      previousSettings = { ...state.settings };
-    }
-    deleteSettingKey(state.settings, settingKey);
-    if (!isRemove) state.settings[settingKey] = value;
-    const requestId = state.nextId++;
     return new Promise((resolve, reject) => {
+      if (hostShuttingDown || state.shuttingDown) {
+        reject(new Error('extension host shutting down'));
+        return;
+      }
+      if (typeof key !== 'string' || key.length === 0) {
+        reject(new Error('setting key must be a non-empty string'));
+        return;
+      }
+      if (isUnsafeKey(key)) {
+        reject(new Error(`unsafe setting key '${key}'`));
+        return;
+      }
+      let normalizedTarget;
+      if (target !== undefined && target !== null) {
+        if (target !== 1 && target !== 2 && target !== 3) {
+          reject(new Error('invalid configuration target'));
+          return;
+        }
+        normalizedTarget = target;
+      }
+      const isRemove = value === undefined || value === null;
+      let safeValue;
+      if (!isRemove) {
+        safeValue = sanitizeJsonValue(value, new Set(), 0);
+        if (safeValue === undefined) {
+          reject(new Error('setting value is not JSON-serializable'));
+          return;
+        }
+      }
+      const requestId = state.nextId++;
       let settled = false;
-      const timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        state.pendingSettingUpdates.delete(requestId);
-        resolve();
-      }, 800);
-      if (timer && typeof timer.unref === 'function') timer.unref();
-      state.pendingSettingUpdates.set(requestId, {
-        timer,
-        previousSettings,
-        resolve(msg) {
+      const entry = {
+        requestId,
+        sequence: requestId,
+        key,
+        value: isRemove ? undefined : safeValue,
+        isRemove,
+        target: normalizedTarget,
+        timer: null,
+        resolve() {
           if (settled) return;
           settled = true;
-          clearTimeout(timer);
-          if (msg && msg.ok === false) {
-            state.settings = previousSettings;
-            bridge.dispatch.configurationChanged();
-            reject(new Error(msg.error || 'setting update failed'));
-            return;
+          clearTimeout(entry.timer);
+          entry.timer = null;
+          if (state.pendingSettingUpdates.get(requestId) === entry) {
+            state.pendingSettingUpdates.delete(requestId);
           }
+          reconcileEffectiveSettings(false);
           resolve();
         },
-      });
-      send({
+        reject(error) {
+          if (settled) return;
+          settled = true;
+          clearTimeout(entry.timer);
+          entry.timer = null;
+          if (state.pendingSettingUpdates.get(requestId) === entry) {
+            state.pendingSettingUpdates.delete(requestId);
+          }
+          reconcileEffectiveSettings(false);
+          reject(error instanceof Error ? error : new Error(String(error)));
+        },
+      };
+      state.pendingSettingUpdates.set(requestId, entry);
+      // Apply optimistically so getConfiguration() observes the value while
+      // the workbench persists it and sends back a refreshed snapshot.
+      reconcileEffectiveSettings(false);
+      entry.timer = setTimeout(() => {
+        entry.reject(new Error(`setting update '${key}' timed out`));
+      }, 800);
+      if (entry.timer && typeof entry.timer.unref === 'function') entry.timer.unref();
+      const event = {
         type: 'settingUpdate',
         requestId,
-        key: settingKey,
-        value: isRemove ? null : value,
-        target,
-      });
+        key,
+        value: isRemove ? null : safeValue,
+      };
+      if (normalizedTarget !== undefined) event.target = normalizedTarget;
+      if (!send(event)) {
+        entry.reject(new Error('failed to send setting update'));
+      }
     });
   },
-  uiRequest(kind, payload) {
-    return new Promise((resolve) => {
-      const requestId = state.nextId++;
-      state.pendingUi.set(requestId, { resolve });
-      const extra = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {};
-      send({ ...extra, type: 'uiRequest', requestId, kind: String(kind) });
-    });
+  uiRequest(kind, payload, token) {
+    const requestId = state.nextId++;
+    const extra = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {};
+    return pendingUiRequest(
+      requestId,
+      { ...extra, type: 'uiRequest', requestId, kind: String(kind) },
+      token,
+      null,
+      false
+    );
   },
   showDocument(pathValue, options) {
     if (pathValue === undefined || pathValue === null || pathValue === '') {
@@ -2386,36 +2853,19 @@ const bridge = {
     return Array.from(state.commands.keys());
   },
   requestEdit(requestId, pathValue, edits) {
-    send({ type: 'applyEdits', requestId, path: String(pathValue), edits });
-    return new Promise((resolve) => {
-      const timer = setTimeout(() => {
-        if (state.pendingEdits.delete(requestId)) resolve(true);
-      }, 500);
-      if (timer && typeof timer.unref === 'function') timer.unref();
-      state.pendingEdits.set(requestId, (ok) => {
-        clearTimeout(timer);
-        state.pendingEdits.delete(requestId);
-        resolve(Boolean(ok));
-      });
+    return requestEditWithAck(requestId, {
+      type: 'applyEdits',
+      requestId,
+      path: String(pathValue),
+      edits,
     });
   },
   requestSnippet(requestId, pathValue, snippet) {
-    send({
+    return requestEditWithAck(requestId, {
       type: 'applySnippet',
       requestId,
       path: String(pathValue),
       snippet: String(snippet),
-    });
-    return new Promise((resolve) => {
-      const timer = setTimeout(() => {
-        if (state.pendingEdits.delete(requestId)) resolve(true);
-      }, 500);
-      if (timer && typeof timer.unref === 'function') timer.unref();
-      state.pendingEdits.set(requestId, (ok) => {
-        clearTimeout(timer);
-        state.pendingEdits.delete(requestId);
-        resolve(Boolean(ok));
-      });
     });
   },
   startDebugging(requestId, target, folder) {
@@ -2424,7 +2874,7 @@ const bridge = {
       if (typeof target === 'string') msg.name = target;
       else if (target && typeof target === 'object') msg.configuration = target;
       if (folder !== undefined && folder !== null && folder !== '') msg.folder = String(folder);
-      send(msg);
+      return send(msg);
     });
   },
   stopDebugging(requestId, sessionId) {
@@ -2433,12 +2883,12 @@ const bridge = {
       if (sessionId !== undefined && sessionId !== null && sessionId !== '') {
         msg.sessionId = String(sessionId);
       }
-      send(msg);
+      return send(msg);
     });
   },
   addBreakpoints(requestId, breakpoints) {
     return debugRequest(requestId, 'addBreakpoints', () => {
-      send({
+      return send({
         type: 'addBreakpoints',
         requestId,
         breakpoints: Array.isArray(breakpoints) ? breakpoints : [],
@@ -2447,7 +2897,7 @@ const bridge = {
   },
   removeBreakpoints(requestId, breakpoints) {
     return debugRequest(requestId, 'removeBreakpoints', () => {
-      send({
+      return send({
         type: 'removeBreakpoints',
         requestId,
         breakpoints: Array.isArray(breakpoints) ? breakpoints : [],
@@ -2531,8 +2981,7 @@ const bridge = {
     });
   },
   postWebviewMessage(panelId, message) {
-    send({ type: 'webviewPostMessage', panelId: String(panelId), message });
-    return true;
+    return send({ type: 'webviewPostMessage', panelId: String(panelId), message });
   },
   revealWebview(panelId) {
     send({ type: 'webviewReveal', panelId: String(panelId) });
@@ -2576,8 +3025,7 @@ const bridge = {
     });
   },
   postWebviewViewMessage(viewId, message) {
-    send({ type: 'webviewViewPostMessage', viewId: String(viewId), message });
-    return true;
+    return send({ type: 'webviewViewPostMessage', viewId: String(viewId), message });
   },
   showWebviewView(viewId) {
     send({ type: 'webviewViewShow', viewId: String(viewId) });
@@ -2776,27 +3224,42 @@ function readManifest(extensionDir) {
 }
 
 function deleteSettingKey(settings, key) {
-  if (!settings || typeof settings !== 'object') return;
-  if (Object.prototype.hasOwnProperty.call(settings, key)) delete settings[key];
-  const parts = String(key).split('.');
-  if (parts.length < 2) return;
+  if (!settings || typeof settings !== 'object' || Array.isArray(settings)) return false;
+  const text = String(key === undefined || key === null ? '' : key);
+  if (!text || isUnsafeKey(text)) return false;
+  let deleted = false;
+  if (Object.prototype.hasOwnProperty.call(settings, text)) {
+    delete settings[text];
+    deleted = true;
+  }
+  const parts = text.split('.');
+  if (parts.length < 2) return deleted;
   let current = settings;
   for (let i = 0; i < parts.length - 1; i++) {
-    if (!current || typeof current !== 'object') return;
+    if (
+      !current ||
+      typeof current !== 'object' ||
+      !Object.prototype.hasOwnProperty.call(current, parts[i])
+    ) {
+      return deleted;
+    }
     current = current[parts[i]];
   }
-  if (current && typeof current === 'object' && Object.prototype.hasOwnProperty.call(current, parts[parts.length - 1])) {
+  if (
+    current &&
+    typeof current === 'object' &&
+    Object.prototype.hasOwnProperty.call(current, parts[parts.length - 1])
+  ) {
     delete current[parts[parts.length - 1]];
+    deleted = true;
   }
+  return deleted;
 }
 
 function cloneJsonValue(value) {
   if (value === undefined) return undefined;
-  try {
-    return JSON.parse(JSON.stringify(value));
-  } catch (_err) {
-    return value;
-  }
+  const safe = sanitizeJsonValue(value, new Set(), 0);
+  return safe === undefined ? undefined : safe;
 }
 
 function recordConfigurationContributions(manifest, extensionId) {
@@ -2811,30 +3274,42 @@ function recordConfigurationContributions(manifest, extensionId) {
     if (!part || typeof part !== 'object') continue;
     const properties = part.properties;
     if (!properties || typeof properties !== 'object' || Array.isArray(properties)) continue;
-    for (const [key, schema] of Object.entries(properties)) {
-      if (!key || !schema || typeof schema !== 'object' || Array.isArray(schema)) continue;
+    for (const key of Object.keys(properties)) {
+      if (!key || isUnsafeKey(key)) continue;
+      const schema = properties[key];
+      if (!schema || typeof schema !== 'object' || Array.isArray(schema)) continue;
+      const safeSchema = sanitizeJsonValue(schema, new Set(), 0);
+      if (!safeSchema || typeof safeSchema !== 'object' || Array.isArray(safeSchema)) continue;
       if (!Object.prototype.hasOwnProperty.call(state.configMeta, key)) {
-        state.configMeta[key] = { ...schema, id: key, extension: extensionId };
+        defineSafeKey(state.configMeta, key, { ...safeSchema, id: key, extension: extensionId });
       }
       if (
         Object.prototype.hasOwnProperty.call(schema, 'default') &&
         !Object.prototype.hasOwnProperty.call(state.configDefaults, key)
       ) {
-        state.configDefaults[key] = cloneJsonValue(schema.default);
+        const defaultValue = cloneJsonValue(schema.default);
+        if (defaultValue !== undefined) defineSafeKey(state.configDefaults, key, defaultValue);
       }
     }
   }
   const rawDefaults = manifest.contributes.configurationDefaults;
   if (rawDefaults && typeof rawDefaults === 'object' && !Array.isArray(rawDefaults)) {
-    for (const [languageId, defaults] of Object.entries(rawDefaults)) {
-      if (!languageId || !defaults || typeof defaults !== 'object' || Array.isArray(defaults)) continue;
-      for (const [key, value] of Object.entries(defaults)) {
-        if (!key) continue;
+    for (const languageId of Object.keys(rawDefaults)) {
+      if (!languageId || isUnsafeKey(languageId)) continue;
+      const defaults = rawDefaults[languageId];
+      if (!defaults || typeof defaults !== 'object' || Array.isArray(defaults)) continue;
+      for (const key of Object.keys(defaults)) {
+        if (!key || isUnsafeKey(key)) continue;
         const meta = state.configMeta[key];
         if (meta && typeof meta.scope === 'string' && meta.scope !== 'language-overridable') continue;
-        if (!state.languageConfigDefaults[languageId]) state.languageConfigDefaults[languageId] = {};
-        if (!Object.prototype.hasOwnProperty.call(state.languageConfigDefaults[languageId], key)) {
-          state.languageConfigDefaults[languageId][key] = cloneJsonValue(value);
+        let languageDefaults = state.languageConfigDefaults[languageId];
+        if (!languageDefaults || typeof languageDefaults !== 'object') {
+          languageDefaults = {};
+          defineSafeKey(state.languageConfigDefaults, languageId, languageDefaults);
+        }
+        if (!Object.prototype.hasOwnProperty.call(languageDefaults, key)) {
+          const safeValue = cloneJsonValue(defaults[key]);
+          if (safeValue !== undefined) defineSafeKey(languageDefaults, key, safeValue);
         }
       }
     }
@@ -3187,7 +3662,11 @@ function discoverExtensions() {
         for (const item of rawPatterns) {
           if (!item || typeof item !== 'object' || typeof item.name !== 'string') continue;
           const key = item.name.replace(/^\$/, '').trim();
-          if (key) patternRegistry.set(key, item);
+          if (!key || isUnsafeKey(key)) continue;
+          const safeItem = sanitizeJsonValue(item, new Set(), 0);
+          if (safeItem && typeof safeItem === 'object' && !Array.isArray(safeItem)) {
+            patternRegistry.set(key, safeItem);
+          }
         }
         const rawMatchers = Array.isArray(manifest.contributes.problemMatchers)
           ? manifest.contributes.problemMatchers
@@ -3195,12 +3674,16 @@ function discoverExtensions() {
         for (const item of rawMatchers) {
           if (typeof item === 'string') {
             const key = item.replace(/^\$/, '').trim();
-            if (key) matcherRegistry.set(key, { name: item });
+            if (key && !isUnsafeKey(key)) matcherRegistry.set(key, { name: item });
             continue;
           }
           if (!item || typeof item !== 'object' || typeof item.name !== 'string') continue;
           const key = item.name.replace(/^\$/, '').trim();
-          if (key) matcherRegistry.set(key, item);
+          if (!key || isUnsafeKey(key)) continue;
+          const safeItem = sanitizeJsonValue(item, new Set(), 0);
+          if (safeItem && typeof safeItem === 'object' && !Array.isArray(safeItem)) {
+            matcherRegistry.set(key, safeItem);
+          }
         }
       }
       state.extensions.push({
@@ -3302,7 +3785,9 @@ function readJsonObject(filePath) {
   try {
     const raw = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
     const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return sanitizeSettingsObject(parsed);
+    }
   } catch (_err) {
     // Missing or corrupt state starts fresh instead of breaking activation.
   }
@@ -3339,20 +3824,19 @@ function makePersistentMemento(filePath) {
     },
     get(key, defaultValue) {
       const k = String(key);
+      if (isUnsafeKey(k)) return defaultValue;
       return Object.prototype.hasOwnProperty.call(data, k) ? data[k] : defaultValue;
     },
     update(key, value) {
       const k = String(key);
+      if (isUnsafeKey(k)) return Promise.resolve();
       if (value === undefined) {
         if (!Object.prototype.hasOwnProperty.call(data, k)) return Promise.resolve();
         delete data[k];
       } else {
-        try {
-          // Keep only values that can round-trip through JSON.
-          data[k] = JSON.parse(JSON.stringify(value));
-        } catch (_err) {
-          data[k] = value;
-        }
+        const safe = sanitizeJsonValue(value, new Set(), 0);
+        if (safe === undefined) return Promise.resolve();
+        defineSafeKey(data, k, safe);
       }
       persist();
       return Promise.resolve();
@@ -3365,14 +3849,22 @@ function makeMemoryMemento() {
   const data = new Map();
   return {
     keys() {
-      return Array.from(data.keys());
+      return Array.from(data.keys()).filter((key) => !isUnsafeKey(key));
     },
     get(key, defaultValue) {
-      return data.has(String(key)) ? data.get(String(key)) : defaultValue;
+      const k = String(key);
+      if (isUnsafeKey(k)) return defaultValue;
+      return data.has(k) ? data.get(k) : defaultValue;
     },
     update(key, value) {
-      if (value === undefined) data.delete(String(key));
-      else data.set(String(key), value);
+      const k = String(key);
+      if (isUnsafeKey(k)) return Promise.resolve();
+      if (value === undefined) data.delete(k);
+      else {
+        const safe = sanitizeJsonValue(value, new Set(), 0);
+        if (safe === undefined) return Promise.resolve();
+        data.set(k, safe);
+      }
       return Promise.resolve();
     },
     setKeysForSync() {},
@@ -3411,22 +3903,25 @@ function makePersistentSecrets(filePath, shim) {
   };
   return {
     get(key) {
-      const data = readJsonObject(filePath);
       const k = String(key);
+      if (isUnsafeKey(k)) return Promise.resolve(undefined);
+      const data = readJsonObject(filePath);
       return Promise.resolve(
         Object.prototype.hasOwnProperty.call(data, k) ? String(data[k]) : undefined
       );
     },
     store(key, value) {
       const k = String(key);
+      if (isUnsafeKey(k)) return Promise.resolve();
       const data = readJsonObject(filePath);
-      data[k] = String(value);
+      defineSafeKey(data, k, String(value));
       persist(data);
       fire(k);
       return Promise.resolve();
     },
     delete(key) {
       const k = String(key);
+      if (isUnsafeKey(k)) return Promise.resolve();
       const data = readJsonObject(filePath);
       const existed = Object.prototype.hasOwnProperty.call(data, k);
       if (existed) {
@@ -3554,16 +4049,27 @@ function activateExtension(ext) {
 }
 
 function deactivateExtension(ext) {
-  if (!ext.activated) return Promise.resolve();
+  if (!ext || !ext.activated) return Promise.resolve();
   const deactivateFn =
     ext.module && typeof ext.module.deactivate === 'function'
       ? ext.module.deactivate
       : undefined;
   ext.activated = false;
   if (!deactivateFn) return Promise.resolve();
-  return Promise.resolve()
-    .then(() => deactivateFn())
-    .catch((err) => log(`[${ext.id}] deactivate failed: ${err && err.stack ? err.stack : err}`));
+  let timer = null;
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(undefined), 900);
+    if (timer && typeof timer.unref === 'function') timer.unref();
+  });
+  return Promise.race([Promise.resolve().then(() => deactivateFn()), timeout])
+    .catch((err) => {
+      const message = `[${ext.id}] deactivate failed: ${err && err.stack ? err.stack : err}`;
+      if (hostShuttingDown) logShutdownError(message);
+      else log(message);
+    })
+    .finally(() => {
+      if (timer) clearTimeout(timer);
+    });
 }
 
 async function resolveCommand(command) {
@@ -3614,11 +4120,8 @@ function chatResultMetadata(result) {
   if (!result || typeof result !== 'object') return null;
   const metadata = result.metadata;
   if (metadata === undefined || metadata === null) return null;
-  try {
-    return JSON.parse(JSON.stringify(metadata));
-  } catch (_err) {
-    return null;
-  }
+  const safe = sanitizeJsonValue(metadata, new Set(), 0);
+  return safe === undefined ? null : safe;
 }
 
 function chatUriInfo(value) {
@@ -3706,15 +4209,29 @@ async function resolveChatModel() {
   }
 }
 
+function disposeCancellationTokenSource(source, cancel) {
+  if (!source || typeof source !== 'object') return;
+  try {
+    if (cancel && typeof source.cancel === 'function') source.cancel();
+  } catch (_err) {
+    // ignore
+  }
+  try {
+    if (typeof source.dispose === 'function') source.dispose();
+  } catch (_err) {
+    // ignore
+  }
+}
+
 function finishChatRequest(requestId, reqState, payload) {
   if (!reqState || reqState.done) return;
   reqState.done = true;
   state.chatRequests.delete(requestId);
-  try {
-    if (reqState.source && typeof reqState.source.dispose === 'function') reqState.source.dispose();
-  } catch (_err) {
-    // ignore
-  }
+  const cancelSources = Boolean(payload && payload.cancelled);
+  disposeCancellationTokenSource(reqState.source, cancelSources);
+  disposeCancellationTokenSource(reqState.followupSource, cancelSources);
+  reqState.source = null;
+  reqState.followupSource = null;
   const event = {
     type: 'chatDone',
     requestId,
@@ -3913,6 +4430,7 @@ async function runChatRequest(requestId, participantId, command, prompt) {
     cancelled: false,
     done: false,
     source,
+    followupSource: null,
     contentParts: [],
   };
   state.chatRequests.set(requestId, reqState);
@@ -3998,23 +4516,19 @@ async function runChatRequest(requestId, participantId, command, prompt) {
   let followups = [];
   const provider = participant.followupProvider;
   if (provider && typeof provider.provideFollowups === 'function') {
+    let followupSource = null;
     try {
-      const followupSource =
+      followupSource =
         vscode && typeof vscode.CancellationTokenSource === 'function'
           ? new vscode.CancellationTokenSource()
           : null;
+      reqState.followupSource = followupSource;
       const list = await provider.provideFollowups(
         result,
         context,
         followupSource ? followupSource.token : token
       );
-      if (followupSource) {
-        try {
-          followupSource.dispose();
-        } catch (_err) {
-          // ignore
-        }
-      }
+      if (reqState.done || reqState.cancelled || hostShuttingDown) return;
       if (Array.isArray(list)) {
         followups = list
           .filter((item) => item && typeof item === 'object')
@@ -4041,10 +4555,15 @@ async function runChatRequest(requestId, participantId, command, prompt) {
           .filter((item) => item.prompt);
       }
     } catch (err) {
-      log(`chat followup provider failed: ${err && err.stack ? err.stack : err}`);
+      if (!reqState.done && !reqState.cancelled && !hostShuttingDown) {
+        log(`chat followup provider failed: ${err && err.stack ? err.stack : err}`);
+      }
+    } finally {
+      if (reqState.followupSource === followupSource) reqState.followupSource = null;
+      disposeCancellationTokenSource(followupSource, Boolean(reqState.cancelled || hostShuttingDown));
     }
   }
-  if (reqState.done || reqState.cancelled) return;
+  if (reqState.done || reqState.cancelled || hostShuttingDown) return;
 
   if (followups.length) {
     send({ type: 'chatFollowups', requestId, items: followups });
@@ -4113,6 +4632,13 @@ function handleChatCancel(msg) {
   reqState.cancelled = true;
   try {
     if (reqState.source && typeof reqState.source.cancel === 'function') reqState.source.cancel();
+  } catch (_err) {
+    // ignore
+  }
+  try {
+    if (reqState.followupSource && typeof reqState.followupSource.cancel === 'function') {
+      reqState.followupSource.cancel();
+    }
   } catch (_err) {
     // ignore
   }
@@ -4245,7 +4771,8 @@ function handleInit(msg) {
       : [];
   state.workspaceRoot = typeof msg.workspaceRoot === 'string' && msg.workspaceRoot ? msg.workspaceRoot : null;
   state.storageDir = typeof msg.storageDir === 'string' && msg.storageDir ? msg.storageDir : null;
-  state.settings = msg.settings && typeof msg.settings === 'object' && !Array.isArray(msg.settings) ? msg.settings : {};
+  state.confirmedSettings = sanitizeSettingsObject(msg.settings);
+  state.settings = cloneSettings(state.confirmedSettings);
   if (typeof msg.themeKind === 'string' && msg.themeKind) state.themeKind = msg.themeKind;
   state.workbench = msg.workbench === true;
   if (typeof msg.logLevel === 'number') state.envLogLevel = msg.logLevel;
@@ -4300,8 +4827,11 @@ function reviveCommandArg(value) {
   if (Array.isArray(value)) return value.map(reviveCommandArg);
   if (!value || typeof value !== 'object') return value;
   if (value.$bucodeUri === true) {
-    const components = { ...value };
-    delete components.$bucodeUri;
+    const components = {};
+    for (const key of Object.keys(value)) {
+      if (key === '$bucodeUri' || isUnsafeKey(key)) continue;
+      defineSafeKey(components, key, value[key]);
+    }
     try {
       const shim = require(SHIM_PATH);
       if (shim && shim.Uri && typeof shim.Uri.from === 'function') {
@@ -4313,7 +4843,10 @@ function reviveCommandArg(value) {
     return components;
   }
   const out = {};
-  for (const [key, entry] of Object.entries(value)) out[key] = reviveCommandArg(entry);
+  for (const key of Object.keys(value)) {
+    if (isUnsafeKey(key)) continue;
+    defineSafeKey(out, key, reviveCommandArg(value[key]));
+  }
   return out;
 }
 
@@ -4327,11 +4860,8 @@ function handleExecuteCommand(msg) {
       const result = await entry.handler(...args);
       const event = { type: 'commandResult', requestId, ok: true };
       if (result !== undefined) {
-        try {
-          event.result = JSON.parse(JSON.stringify(result));
-        } catch (_err) {
-          // Non-serializable results are simply omitted.
-        }
+        const safeResult = sanitizeJsonValue(result, new Set(), 0);
+        if (safeResult !== undefined) event.result = safeResult;
       }
       send(event);
     })
@@ -4345,67 +4875,202 @@ function handleExecuteCommand(msg) {
     });
 }
 
+const documentDispatchQueue = [];
+let documentDispatchRunning = false;
+
+function activationBarrier(events) {
+  return new Promise((resolve) => afterActivation(events, resolve));
+}
+
+async function drainDocumentDispatchQueue() {
+  if (documentDispatchRunning) return;
+  documentDispatchRunning = true;
+  try {
+    while (documentDispatchQueue.length > 0 && !hostShuttingDown) {
+      const item = documentDispatchQueue.shift();
+      try {
+        await item.callback();
+      } catch (err) {
+        log(`document event '${item.label}' dispatch failed: ${err && err.stack ? err.stack : err}`);
+      }
+    }
+  } finally {
+    documentDispatchRunning = false;
+    if (hostShuttingDown) {
+      documentDispatchQueue.length = 0;
+    } else if (documentDispatchQueue.length > 0) {
+      drainDocumentDispatchQueue();
+    }
+  }
+}
+
+function enqueueDocumentDispatch(label, callback) {
+  if (hostShuttingDown) return;
+  documentDispatchQueue.push({ label, callback });
+  if (!documentDispatchRunning) drainDocumentDispatchQueue();
+}
+
 function handleDidOpen(msg) {
   const doc = putDocument(msg.path, msg.languageId, msg.text, msg.version);
   const key = keyFor(msg.path);
-  afterActivation([`onLanguage:${doc.languageId}`], () => {
+  enqueueDocumentDispatch('didOpen', async () => {
+    await activationBarrier([`onLanguage:${doc.languageId}`]);
+    if (hostShuttingDown) return;
     const latest = state.documents.get(key) || doc;
     bridge.dispatch.documentOpened(snapshotOf(latest));
     if (state.activeKey === key) {
-      bridge.dispatch.activeEditorChanged(snapshotOf(latest));
+      bridge.dispatch.activeEditorChanged(getActiveSnapshot());
     }
   });
 }
 
 function handleDidChange(msg) {
   const doc = putDocument(msg.path, undefined, msg.text, msg.version);
-  bridge.dispatch.documentChanged(snapshotOf(doc));
   const key = keyFor(msg.path);
-  if (state.activeKey === key) {
-    bridge.dispatch.activeEditorChanged(snapshotOf(doc));
-  }
+  enqueueDocumentDispatch('didChange', () => {
+    if (hostShuttingDown) return;
+    const latest = state.documents.get(key) || doc;
+    bridge.dispatch.documentChanged(snapshotOf(latest));
+    if (state.activeKey === key) {
+      bridge.dispatch.activeEditorChanged(getActiveSnapshot());
+    }
+  });
 }
 
-function offsetAtTextPosition(text, position) {
-  const line = Math.max(0, Number(position && position.line) || 0);
-  const character = Math.max(0, Number(position && position.character) || 0);
-  let offset = 0;
-  let current = 0;
-  while (current < line) {
-    const nl = text.indexOf('\n', offset);
-    if (nl === -1) return text.length;
-    offset = nl + 1;
-    current++;
+function computeDocumentLineStarts(text) {
+  const starts = [0];
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code === 13) {
+      if (text.charCodeAt(i + 1) === 10) i++;
+      starts.push(i + 1);
+    } else if (code === 10) {
+      starts.push(i + 1);
+    }
   }
-  return Math.min(offset + character, text.length);
+  return starts;
+}
+
+function documentLineContentEnd(text, lineStarts, line) {
+  const start = lineStarts[line];
+  const next = line + 1 < lineStarts.length ? lineStarts[line + 1] : text.length;
+  let end = next;
+  if (end > start && text.charCodeAt(end - 1) === 10) {
+    end -= 1;
+    if (end > start && text.charCodeAt(end - 1) === 13) end -= 1;
+  } else if (end > start && text.charCodeAt(end - 1) === 13) {
+    end -= 1;
+  }
+  return end;
+}
+
+function normalizeDocumentPosition(value) {
+  if (!value || typeof value !== 'object') return null;
+  const line = value.line;
+  const character = value.character;
+  if (typeof line !== 'number' || !Number.isFinite(line) || line < 0) return null;
+  if (typeof character !== 'number' || !Number.isFinite(character) || character < 0) return null;
+  return { line: Math.trunc(line), character: Math.trunc(character) };
+}
+
+function offsetAtTextPosition(text, position, lineStarts) {
+  const starts = lineStarts || computeDocumentLineStarts(text);
+  if (position.line >= starts.length) return text.length;
+  const start = starts[position.line];
+  const end = documentLineContentEnd(text, starts, position.line);
+  return Math.min(start + position.character, end);
+}
+
+function positionAtTextOffset(text, offset, lineStarts) {
+  const starts = lineStarts || computeDocumentLineStarts(text);
+  const clamped = Math.max(0, Math.min(offset, text.length));
+  let low = 0;
+  let high = starts.length - 1;
+  while (low < high) {
+    const mid = (low + high + 1) >> 1;
+    if (starts[mid] <= clamped) low = mid;
+    else high = mid - 1;
+  }
+  const start = starts[low];
+  const end = documentLineContentEnd(text, starts, low);
+  return { line: low, character: Math.max(0, Math.min(clamped - start, end - start)) };
 }
 
 function handleDidChangeIncremental(msg) {
   const key = keyFor(msg.path);
   const existing = state.documents.get(key);
-  if (!existing) return;
+  if (!existing) {
+    log(`ignoring incremental change for unknown document: ${key}`);
+    return;
+  }
   let text = existing.text;
   const changes = Array.isArray(msg.changes) ? msg.changes : [];
-  for (const change of changes) {
-    if (!change || !change.start || !change.end) continue;
-    const start = offsetAtTextPosition(text, change.start);
-    const end = offsetAtTextPosition(text, change.end);
-    const insert = change.text === undefined || change.text === null ? '' : String(change.text);
-    if (end >= start) {
-      text = text.slice(0, start) + insert + text.slice(end);
+  const applied = [];
+  for (let index = 0; index < changes.length; index++) {
+    const change = changes[index];
+    if (!change || typeof change !== 'object') {
+      log(`ignoring invalid incremental change #${index} for ${key}`);
+      continue;
     }
+    const startPosition = normalizeDocumentPosition(change.start);
+    const endPosition = normalizeDocumentPosition(change.end);
+    if (!startPosition || !endPosition) {
+      log(`ignoring incremental change #${index} with invalid positions for ${key}`);
+      continue;
+    }
+    const lineStarts = computeDocumentLineStarts(text);
+    const startOffset = offsetAtTextPosition(text, startPosition, lineStarts);
+    const endOffset = offsetAtTextPosition(text, endPosition, lineStarts);
+    if (startOffset > endOffset) {
+      log(`ignoring incremental change #${index} with inverted range for ${key}`);
+      continue;
+    }
+    const startClamped = positionAtTextOffset(text, startOffset, lineStarts);
+    const endClamped = positionAtTextOffset(text, endOffset, lineStarts);
+    const insert = change.text === undefined || change.text === null ? '' : String(change.text);
+    applied.push({
+      range: {
+        start: { line: startClamped.line, character: startClamped.character },
+        end: { line: endClamped.line, character: endClamped.character },
+      },
+      text: insert,
+      rangeOffset: startOffset,
+      rangeLength: endOffset - startOffset,
+    });
+    text = text.slice(0, startOffset) + insert + text.slice(endOffset);
   }
   const doc = putDocument(msg.path, undefined, text, msg.version);
-  bridge.dispatch.documentChanged(snapshotOf(doc));
-  if (state.activeKey === key) {
-    bridge.dispatch.activeEditorChanged(snapshotOf(doc));
-  }
+  enqueueDocumentDispatch('didChangeIncremental', () => {
+    if (hostShuttingDown) return;
+    const latest = state.documents.get(key);
+    let snapshot;
+    if (!latest) {
+      snapshot = snapshotOf(doc, applied);
+    } else {
+      snapshot = snapshotOf(latest);
+      if (latest.version === doc.version && latest.text === doc.text) {
+        snapshot.contentChanges = applied;
+      }
+    }
+    if (!snapshot) return;
+    bridge.dispatch.documentChanged(snapshot);
+    if (state.activeKey === key) {
+      bridge.dispatch.activeEditorChanged(getActiveSnapshot());
+    }
+  });
 }
 
 function handleDidSave(msg) {
-  const existing = state.documents.get(keyFor(msg.path));
-  const doc = existing ? snapshotOf(existing) : { path: msg.path, languageId: 'plaintext', version: 1, text: '' };
-  bridge.dispatch.documentSaved(doc);
+  const key = keyFor(msg.path);
+  const existing = state.documents.get(key);
+  const fallback = existing
+    ? snapshotOf(existing)
+    : { path: msg.path, languageId: 'plaintext', version: 1, text: '' };
+  enqueueDocumentDispatch('didSave', () => {
+    if (hostShuttingDown) return;
+    const latest = state.documents.get(key);
+    bridge.dispatch.documentSaved(latest ? snapshotOf(latest) : fallback);
+  });
 }
 
 function handleDidClose(msg) {
@@ -4418,14 +5083,20 @@ function handleDidClose(msg) {
   if (state.activeKey === key) {
     state.activeKey = null;
   }
-  bridge.dispatch.documentClosed(snapshot);
+  enqueueDocumentDispatch('didClose', () => {
+    if (hostShuttingDown) return;
+    bridge.dispatch.documentClosed(snapshot);
+  });
 }
 
 function handleSetActiveEditor(msg) {
   const editor = msg.editor;
   if (!editor || !editor.path) {
     state.activeKey = null;
-    bridge.dispatch.activeEditorChanged(null);
+    enqueueDocumentDispatch('setActiveEditor', () => {
+      if (hostShuttingDown) return;
+      bridge.dispatch.activeEditorChanged(getActiveSnapshot());
+    });
     return;
   }
   const key = keyFor(editor.path);
@@ -4457,28 +5128,38 @@ function handleSetActiveEditor(msg) {
   }
   const selectionChanged = wasActive && !sameSelection(priorSelection, incomingSelection ?? priorSelection);
   state.activeKey = key;
-  afterActivation([`onLanguage:${doc.languageId}`], () => {
-    const latest = state.documents.get(key) || doc;
-    const snapshot = snapshotOf(latest);
+  const activationLanguage = (state.documents.get(key) || doc).languageId;
+  enqueueDocumentDispatch('setActiveEditor', async () => {
+    await activationBarrier([`onLanguage:${activationLanguage}`]);
+    if (hostShuttingDown) return;
+    const activeSnapshot = getActiveSnapshot();
+    if (!activeSnapshot) {
+      bridge.dispatch.activeEditorChanged(null);
+      return;
+    }
     if (!wasActive) {
-      bridge.dispatch.activeEditorChanged(snapshot);
-      if (snapshot.selection) bridge.dispatch.selectionChanged(snapshot);
+      bridge.dispatch.activeEditorChanged(activeSnapshot);
+      if (activeSnapshot.selection) bridge.dispatch.selectionChanged(activeSnapshot);
     } else if (selectionChanged) {
-      bridge.dispatch.selectionChanged(snapshot);
+      bridge.dispatch.selectionChanged(activeSnapshot);
     } else {
-      bridge.dispatch.activeEditorChanged(snapshot);
+      bridge.dispatch.activeEditorChanged(activeSnapshot);
     }
   });
 }
 
 function handleUpdateSettings(msg) {
-  state.settings = msg.settings && typeof msg.settings === 'object' && !Array.isArray(msg.settings) ? msg.settings : {};
-  bridge.dispatch.configurationChanged();
+  state.confirmedSettings = sanitizeSettingsObject(msg.settings);
+  state.settingsSnapshotCounter += 1;
+  reconcileEffectiveSettings(true);
 }
 
 function handleAckEdit(msg) {
-  const resolve = state.pendingEdits.get(msg.id);
-  if (resolve) resolve(msg.ok !== false);
+  const id = typeof msg.id === 'number' ? msg.id : Number(msg.id);
+  if (!Number.isFinite(id)) return;
+  const entry = state.pendingEdits.get(id);
+  if (!entry) return;
+  entry.resolve(msg.ok !== false);
 }
 
 function handleAck(msg) {
@@ -4491,10 +5172,18 @@ function handleAck(msg) {
 
 function handleAckSettingUpdate(msg) {
   const id = typeof msg.id === 'number' ? msg.id : Number(msg.id);
+  if (!Number.isFinite(id)) return;
   const entry = state.pendingSettingUpdates.get(id);
   if (!entry) return;
-  state.pendingSettingUpdates.delete(id);
-  entry.resolve(msg);
+  if (msg.ok === false) {
+    const reason =
+      msg.error === undefined || msg.error === null || msg.error === ''
+        ? 'setting update failed'
+        : String(msg.error);
+    entry.reject(new Error(reason));
+    return;
+  }
+  entry.resolve();
 }
 
 function handleUiResponse(msg) {
@@ -4502,20 +5191,20 @@ function handleUiResponse(msg) {
   if (!Number.isFinite(requestId)) return;
   const entry = state.pendingUi.get(requestId);
   if (!entry) return;
-  state.pendingUi.delete(requestId);
-  if (typeof entry === 'function') {
-    entry(msg.value === undefined || msg.value === null ? undefined : msg.value);
-  } else if (typeof entry.resolve === 'function') {
-    entry.resolve(msg.value === undefined ? null : msg.value);
+  const raw = msg.value;
+  if (entry.legacy) {
+    entry.resolve(raw === undefined || raw === null ? undefined : raw);
+  } else {
+    entry.resolve(raw === undefined ? null : raw);
   }
 }
 
 function handleAckTask(msg) {
   const requestId = typeof msg.id === 'number' ? msg.id : Number(msg.id);
-  const resolve = state.pendingTasks.get(requestId);
-  if (!resolve) return;
-  state.pendingTasks.delete(requestId);
-  resolve({
+  if (!Number.isFinite(requestId)) return;
+  const entry = state.pendingTasks.get(requestId);
+  if (!entry) return;
+  entry.resolve({
     ok: msg.ok !== false,
     error: msg.error === undefined || msg.error === null ? undefined : String(msg.error),
   });
@@ -4697,20 +5386,198 @@ function handleAckDebug(msg) {
   entry.resolve(true);
 }
 
-function shutdown(code) {
-  for (const ext of state.extensions) {
-    if (ext.activated) {
+function settlePendingOnShutdown() {
+  for (const entry of Array.from(state.pendingRequests.values())) {
+    try {
+      if (entry && typeof entry.abort === 'function') entry.abort();
+      else if (entry && typeof entry.resolve === 'function') entry.resolve({ ok: false });
+    } catch (_err) {
+      // Pending settlement is best-effort.
+    }
+  }
+  state.pendingRequests.clear();
+  for (const entry of Array.from(state.pendingEdits.values())) {
+    try {
+      if (entry && typeof entry.resolve === 'function') entry.resolve(false);
+    } catch (_err) {
+      // ignore
+    }
+  }
+  state.pendingEdits.clear();
+  for (const entry of Array.from(state.pendingSettingUpdates.values())) {
+    try {
+      if (entry && typeof entry.reject === 'function') {
+        entry.reject(new Error('extension host shutting down'));
+      }
+    } catch (_err) {
+      // ignore
+    }
+  }
+  state.pendingSettingUpdates.clear();
+  for (const entry of Array.from(state.pendingDebug.values())) {
+    try {
+      if (entry && typeof entry.reject === 'function') {
+        entry.reject(new Error('extension host shutting down'));
+      }
+    } catch (_err) {
+      // ignore
+    }
+  }
+  state.pendingDebug.clear();
+  for (const entry of Array.from(state.pendingUi.values())) {
+    try {
+      if (entry && typeof entry.cancel === 'function') entry.cancel();
+      else if (entry && typeof entry.resolve === 'function') entry.resolve(entry.cancelValue);
+    } catch (_err) {
+      // ignore
+    }
+  }
+  state.pendingUi.clear();
+  for (const entry of Array.from(state.pendingTasks.values())) {
+    try {
+      if (entry && typeof entry.resolve === 'function') {
+        entry.resolve(entry.shutdownValue || { ok: false, error: 'extension host shutting down' });
+      }
+    } catch (_err) {
+      // ignore
+    }
+  }
+  state.pendingTasks.clear();
+  for (const reqState of Array.from(state.chatRequests.values())) {
+    if (!reqState) continue;
+    reqState.cancelled = true;
+    disposeCancellationTokenSource(reqState.source, true);
+    disposeCancellationTokenSource(reqState.followupSource, true);
+    reqState.source = null;
+    reqState.followupSource = null;
+  }
+  state.chatRequests.clear();
+}
+
+function disposeHostResources() {
+  for (const ext of Array.from(state.extensions)) {
+    const context = ext && ext.context;
+    if (!context || !Array.isArray(context.subscriptions)) continue;
+    const subscriptions = context.subscriptions.splice(0, context.subscriptions.length);
+    for (let index = subscriptions.length - 1; index >= 0; index--) {
+      const subscription = subscriptions[index];
       try {
-        deactivateExtension(ext);
+        if (subscription && typeof subscription.dispose === 'function') subscription.dispose();
+        else if (typeof subscription === 'function') subscription();
+      } catch (err) {
+        logShutdownError(`extension subscription dispose failed: ${describeError(err)}`);
+      }
+    }
+  }
+  for (const panelId of Array.from(state.webviews.keys())) {
+    try {
+      disposeWebviewInternal(panelId, false);
+    } catch (err) {
+      logShutdownError(`webview dispose failed: ${describeError(err)}`);
+    }
+  }
+  for (const entry of Array.from(state.treeProviders.values())) {
+    try {
+      if (entry && typeof entry.disposeChange === 'function') entry.disposeChange();
+    } catch (err) {
+      logShutdownError(`tree provider dispose failed: ${describeError(err)}`);
+    }
+  }
+  state.treeProviders.clear();
+  for (const viewEntry of Array.from(state.webviewViews.values())) {
+    try {
+      if (viewEntry && viewEntry.tokenSource && typeof viewEntry.tokenSource.cancel === 'function') {
+        viewEntry.tokenSource.cancel();
+      }
+      if (viewEntry && viewEntry.tokenSource && typeof viewEntry.tokenSource.dispose === 'function') {
+        viewEntry.tokenSource.dispose();
+      }
+    } catch (err) {
+      logShutdownError(`webview view dispose failed: ${describeError(err)}`);
+    }
+  }
+  state.webviewViews.clear();
+  state.webviewViewProviders.clear();
+  state.webviewPanelSerializers.clear();
+  state.customEditorProviders.clear();
+  state.terminalProfileProviders.clear();
+  state.languageProviders.clear();
+  state.languageConfigurations.clear();
+  state.chatParticipants.clear();
+  state.uriHandlerTokens.clear();
+  state.fileSystemWatchers.clear();
+  state.commands.clear();
+  for (const set of Array.from(state.secretEmitters.values())) {
+    for (const emitter of Array.from(set || [])) {
+      try {
+        if (emitter && typeof emitter.dispose === 'function') emitter.dispose();
       } catch (_err) {
         // ignore
       }
     }
   }
-  process.exit(code || 0);
+  state.secretEmitters.clear();
+  state.documents.clear();
+  state.activeKey = null;
+}
+
+function finalExit(code) {
+  if (exitIssued) return;
+  exitIssued = true;
+  try {
+    process.exit(code || 0);
+  } catch (_err) {
+    // ignore
+  }
+}
+
+function shutdown(code) {
+  if (shutdownStarted) return;
+  shutdownStarted = true;
+  hostShuttingDown = true;
+  state.shuttingDown = true;
+  documentDispatchQueue.length = 0;
+  settlePendingOnShutdown();
+  (async () => {
+    const deactivating = [];
+    for (const ext of state.extensions) {
+      if (ext && ext.activated) {
+        try {
+          deactivating.push(deactivateExtension(ext));
+        } catch (err) {
+          logShutdownError(`deactivate start failed: ${describeError(err)}`);
+        }
+      }
+    }
+    if (deactivating.length > 0) {
+      let timer = null;
+      try {
+        await Promise.race([
+          Promise.allSettled(deactivating),
+          new Promise((resolve) => {
+            timer = setTimeout(resolve, 1000);
+          }),
+        ]);
+      } catch (err) {
+        logShutdownError(`deactivate failed: ${describeError(err)}`);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
+    try {
+      disposeHostResources();
+    } catch (err) {
+      logShutdownError(`resource dispose failed: ${describeError(err)}`);
+    }
+    finalExit(code);
+  })().catch((err) => {
+    logShutdownError(`shutdown failed: ${describeError(err)}`);
+    finalExit(code);
+  });
 }
 
 function handleLine(line) {
+  if (hostShuttingDown) return;
   const trimmed = line.trim();
   if (!trimmed) return;
   let msg;
