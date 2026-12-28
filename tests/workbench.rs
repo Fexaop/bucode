@@ -9882,6 +9882,54 @@ fn toggle_word_wrap_inverts_enabled_setting_temporarily() {
 }
 
 #[test]
+fn toggle_minimap_persists_and_rerenders() {
+    let dir = temp_dir("toggle-minimap");
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "alpha\nbeta\n").unwrap();
+    let cfg = temp_config("toggle-minimap");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        assert!(wb(&h, cx).settings.minimap);
+        assert!(cx.element_bounds(w, "minimap").is_some());
+
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.toggleMinimap", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(!wb.settings.minimap);
+            assert!(wb.status_message.is_none(), "{:?}", wb.status_message);
+        }
+        assert!(cx.element_bounds(w, "minimap").is_none());
+        let disk = std::fs::read_to_string(cfg.join("User/settings.json")).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&disk).unwrap();
+        assert_eq!(json["editor.minimap.enabled"], false);
+
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.toggleMinimap", window, cx);
+        });
+        cx.draw(w);
+        assert!(wb(&h, cx).settings.minimap);
+        assert!(cx.element_bounds(w, "minimap").is_some());
+        let disk = std::fs::read_to_string(cfg.join("User/settings.json")).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&disk).unwrap();
+        assert_eq!(json["editor.minimap.enabled"], true);
+
+        // A fresh workbench loads the persisted setting.
+        let h2 = open_with_config(cx, Some(&file), &cfg);
+        assert!(wb(&h2, cx).settings.minimap);
+        h2.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.toggleMinimap", window, cx);
+        });
+        let h3 = open_with_config(cx, Some(&file), &cfg);
+        assert!(!wb(&h3, cx).settings.minimap);
+        assert!(cx.element_bounds(h3.id, "minimap").is_none());
+    });
+}
+
+#[test]
 fn word_wrap_renders_segments_and_maps_clicks() {
     let dir = temp_dir("wrap");
     let long: String = (0..220).map(|i| char::from(b'a' + (i % 26) as u8)).collect();

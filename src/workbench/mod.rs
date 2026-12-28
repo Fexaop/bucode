@@ -4429,6 +4429,15 @@ impl Workbench {
                 self.refresh_active_wrap();
                 self.ensure_cursor_visible();
             }
+            "editor.action.toggleMinimap" => {
+                let next = !self.settings.minimap;
+                if self.persist_user_setting("editor.minimap.enabled", Value::Bool(next)) {
+                    self.settings.minimap = next;
+                    self.refresh_active_wrap();
+                    self.ensure_cursor_visible();
+                    self.clamp_scroll();
+                }
+            }
             "view.toggle_panel" => {
                 if self.panel_visible {
                     self.panel_visible = false;
@@ -5797,6 +5806,27 @@ impl Workbench {
         warnings.extend(self.keymap_user_warnings.iter().cloned());
         self.keymap = keymap;
         warnings
+    }
+
+    /// Persist one user setting and refresh the extension host's settings
+    /// snapshot without tearing down language servers. Used by command
+    /// palette toggles that flip a single display or save preference.
+    pub(super) fn persist_user_setting(&mut self, key: &str, value: Value) -> bool {
+        match crate::model::settings::write_user_setting(&self.config_dir, key, value) {
+            Ok(()) => {
+                if let Some(host) = &self.exthost {
+                    host.update_settings(crate::model::settings::raw_settings(
+                        &self.config_dir,
+                        self.workspace.root.as_deref(),
+                    ));
+                }
+                true
+            }
+            Err(err) => {
+                self.status_message = Some(format!("Setting update failed: {err}"));
+                false
+            }
+        }
     }
 
     /// Reload settings and keybindings from disk.

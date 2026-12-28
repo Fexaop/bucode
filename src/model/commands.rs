@@ -544,6 +544,12 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Alt+Z"),
     },
     Command {
+        id: "editor.action.toggleMinimap",
+        title: "Toggle Minimap",
+        group: CommandGroup::View,
+        keybinding: None,
+    },
+    Command {
         id: "view.explorer",
         title: "Show Explorer",
         group: CommandGroup::View,
