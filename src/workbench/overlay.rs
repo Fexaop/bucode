@@ -1241,6 +1241,13 @@ impl Workbench {
         match state.action {
             ConfirmAction::CloseTab(idx, group) => {
                 if save {
+                    if self
+                        .docs
+                        .get(idx)
+                        .is_some_and(|open| open.doc.path.is_some())
+                    {
+                        self.trim_before_save(idx, false);
+                    }
                     let outcome = self.docs.get_mut(idx).map(|open| {
                         if open.doc.path.is_none() {
                             return Ok(None);

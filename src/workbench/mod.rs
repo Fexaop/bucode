@@ -571,7 +571,7 @@ fn send_autosave_due(ui: &UiSender, weak: WeakEntity<Workbench>, target: PathBuf
                 return;
             }
             wb.autosave_seen.remove(&target);
-            wb.save_doc(idx);
+            wb.save_doc_with_reason(idx, true);
             cx.notify();
         });
     });
@@ -3498,6 +3498,7 @@ impl Workbench {
                 }
                 continue;
             }
+            self.trim_before_save(idx, false);
             match self.docs[idx].doc.save() {
                 Ok(()) => {
                     let name = self.docs[idx].doc.name().to_string();
@@ -3717,12 +3718,25 @@ impl Workbench {
     }
 
     fn save_doc(&mut self, idx: usize) {
+        self.save_doc_with_reason(idx, false);
+    }
+
+    /// Run the save participants for `idx` before writing it. Explicit saves
+    /// pass `auto_save = false`; auto-save passes `true` so the active editor's
+    /// cursor lines stay protected, matching VS Code's
+    /// `TrimWhitespaceParticipant`. Trim runs before `formatOnSave`, matching
+    /// upstream participant order, and formatting re-entry skips it because the
+    /// initiating save already trimmed.
+    fn save_doc_with_reason(&mut self, idx: usize, auto_save: bool) {
         if idx >= self.docs.len() || !self.ensure_doc_hydrated(idx) {
             return;
         }
         let Some(path) = self.docs.get(idx).and_then(|o| o.doc.path.clone()) else {
             return;
         };
+        if !self.formatting_before_save {
+            self.trim_before_save(idx, auto_save);
+        }
         if self.settings.format_on_save && !self.formatting_before_save {
             let lang = self.docs[idx].doc.language;
             if self.lsp_can_format(lang) || self.exthost_ready {
@@ -3746,6 +3760,34 @@ impl Workbench {
                 self.status_message = Some(format!("Save failed: {e}"));
             }
         }
+    }
+
+    /// Apply the `files.trimTrailingWhitespace` save participant to `idx`.
+    /// Auto-save protects the active editor's cursors; explicit saves trim
+    /// every line. Cache refresh and document sync happen before the caller
+    /// writes so language servers see the trimmed content ahead of `didSave`.
+    fn trim_before_save(&mut self, idx: usize, auto_save: bool) -> bool {
+        if !self.settings.trim_trailing_whitespace || idx >= self.docs.len() {
+            return false;
+        }
+        let trim_in_strings = self.settings.trim_trailing_whitespace_in_regex_and_strings;
+        let protected: Vec<Position> = if auto_save && self.active == Some(idx) {
+            let open = &self.docs[idx];
+            let mut cursors = vec![open.doc.cursor()];
+            cursors.extend_from_slice(&open.extra_cursors);
+            cursors
+        } else {
+            Vec::new()
+        };
+        let changed = self.docs[idx]
+            .doc
+            .trim_trailing_whitespace(&protected, trim_in_strings);
+        if changed {
+            self.docs[idx].refresh_max_line_cols();
+            self.lsp_sync_changes();
+            self.sync_exthost_documents();
+        }
+        changed
     }
 
     fn explorer_new_parent(&self) -> Option<PathBuf> {
@@ -4578,6 +4620,9 @@ impl Workbench {
                 let old_lang = active_idx
                     .and_then(|i| self.docs.get(i))
                     .map(|o| o.doc.language);
+                if let Some(idx) = active_idx {
+                    self.trim_before_save(idx, false);
+                }
                 let mut saved = false;
                 if let Some(open) = self.active_doc_mut() {
                     match open.doc.save_as(path.clone()) {
@@ -6092,7 +6137,7 @@ impl Workbench {
                             if self.docs[idx].doc.dirty
                                 && self.docs[idx].doc.version == version
                             {
-                                self.save_doc(idx);
+                                self.save_doc_with_reason(idx, true);
                             }
                         }
                     }
@@ -6110,7 +6155,7 @@ impl Workbench {
                         .map(|(i, _)| i)
                         .collect();
                     for idx in indices {
-                        self.save_doc(idx);
+                        self.save_doc_with_reason(idx, true);
                     }
                 }
                 self.focus_was_editor = focus_is_editor;

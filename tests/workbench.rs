@@ -1564,6 +1564,112 @@ fn trim_trailing_whitespace_command_updates_buffer() {
 }
 
 #[test]
+fn save_trims_trailing_whitespace_when_enabled() {
+    let dir = temp_dir("save-trim");
+    let file = dir.join("a.txt");
+    let original = "one   \ntwo   \nthree   \n";
+    std::fs::write(&file, original).unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            wb.settings.trim_trailing_whitespace = true;
+            wb.docs[0].doc.set_cursor(Position::new(1, 4), false);
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("file.save", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\ntwo\nthree\n");
+        assert_eq!(text_of(&h, cx, 0), "one\ntwo\nthree\n");
+        assert_eq!(wb(&h, cx).docs[0].doc.cursor(), Position::new(1, 3));
+        assert!(!wb(&h, cx).docs[0].doc.dirty);
+
+        // Trimming is undoable as one edit.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.undo", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), original);
+
+        // With the setting disabled, saving writes the buffer as-is.
+        h.update(cx, |wb, _, _| {
+            wb.settings.trim_trailing_whitespace = false;
+        });
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("file.save", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+    });
+}
+
+#[test]
+fn auto_save_protects_cursor_lines_when_trimming() {
+    let dir = temp_dir("save-trim-auto");
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "one   \ntwo   \nthree   \nfour").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            wb.settings.trim_trailing_whitespace = true;
+            wb.settings.auto_save = "onFocusChange".to_string();
+            let doc = &mut wb.docs[0].doc;
+            doc.apply_edit(Position::new(3, 4), Position::new(3, 4), " ");
+            doc.set_cursor(Position::new(1, 4), false);
+            wb.docs[0].extra_cursors = vec![Position::new(0, 5)];
+        });
+        cx.draw(w);
+        h.update(cx, |wb, _, cx| {
+            wb.focus = bucode::workbench::FocusArea::Explorer;
+            cx.notify();
+        });
+        cx.draw(w);
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "one  \ntwo \nthree\nfour"
+        );
+        assert_eq!(text_of(&h, cx, 0), "one  \ntwo \nthree\nfour");
+        assert_eq!(wb(&h, cx).docs[0].doc.cursor(), Position::new(1, 4));
+        assert!(!wb(&h, cx).docs[0].doc.dirty);
+    });
+}
+
+#[test]
+fn save_as_trims_trailing_whitespace() {
+    let dir = temp_dir("save-trim-as");
+    let file = dir.join("a.txt");
+    let other = dir.join("b.txt");
+    std::fs::write(&file, "hello   \n").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            wb.settings.trim_trailing_whitespace = true;
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("file.save_as", window, cx);
+        });
+        cx.draw(w);
+        assert!(matches!(wb(&h, cx).overlay, Overlay::Input(_)));
+        h.update(cx, |wb, _, _| {
+            if let Overlay::Input(state) = &mut wb.overlay {
+                state.value = other.display().to_string();
+            }
+        });
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "hello\n");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "hello   \n");
+        assert_eq!(wb(&h, cx).docs[0].doc.path.as_deref(), Some(other.as_path()));
+    });
+}
+
+#[test]
 fn settings_keybindings_and_theme_palette() {
     let dir = temp_dir("config");
     std::fs::write(dir.join("a.txt"), "hello\n").unwrap();
