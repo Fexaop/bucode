@@ -3463,6 +3463,14 @@ function recordConfigurationContributions(manifest, extensionId) {
   }
 }
 
+// The integrated workbench only renders these menu locations; consumers with
+// workbench=false (extension host API or tests) still receive every location.
+const WORKBENCH_MENU_LOCATIONS = new Set([
+  'commandPalette',
+  'editor/context',
+  'explorer/context',
+]);
+
 function discoverExtensions() {
   const seenDirs = new Set();
   const matcherRegistry = new Map();
@@ -3860,6 +3868,7 @@ function discoverExtensions() {
         if (rawMenus && typeof rawMenus === 'object' && !Array.isArray(rawMenus)) {
           for (const [location, list] of Object.entries(rawMenus)) {
             if (!Array.isArray(list)) continue;
+            if (state.workbench && !WORKBENCH_MENU_LOCATIONS.has(location)) continue;
             for (const item of list) {
               if (!item || typeof item !== 'object') continue;
               const menu = { location: String(location), extension: id };
