@@ -64,6 +64,10 @@ pub struct LaunchConfig {
     pub stop_all: bool,
     /// Optional compound preLaunchTask field.
     pub pre_launch_task: Option<String>,
+    /// True once workspace variables and inputs have been substituted, so
+    /// `launch_arguments` does not expand literal `${...}` text that came from
+    /// an input value a second time.
+    variables_resolved: bool,
 }
 
 impl LaunchConfig {
@@ -156,6 +160,7 @@ fn parse_one(value: &Value, source: Option<&Path>) -> Option<LaunchConfig> {
             .get("preLaunchTask")
             .and_then(Value::as_str)
             .map(str::to_string),
+        variables_resolved: false,
     })
 }
 
@@ -264,6 +269,7 @@ fn parse_compound(value: &Value, source: Option<&Path>) -> Option<LaunchConfig> 
             .get("preLaunchTask")
             .and_then(Value::as_str)
             .map(str::to_string),
+        variables_resolved: false,
     })
 }
 
@@ -608,6 +614,7 @@ pub fn resolve_launch_config(
         compound: config.compound.iter().map(|name| sub(name)).collect(),
         stop_all: config.stop_all,
         pre_launch_task: config.pre_launch_task.as_deref().map(sub),
+        variables_resolved: true,
     }
 }
 
@@ -638,13 +645,27 @@ pub fn launch_arguments(
     active_file: Option<&Path>,
     no_debug: bool,
 ) -> Value {
-    let sub = |s: &str| substitute_launch_vars(s, workspace_root, active_file);
+    // `resolve_launch_config` has already substituted every field (including
+    // values supplied by inputs). Re-running substitution here would expand
+    // literal `${...}` text that an input value was meant to pass through.
+    let already_resolved = config.variables_resolved;
+    let sub = |s: &str| {
+        if already_resolved {
+            s.to_string()
+        } else {
+            substitute_launch_vars(s, workspace_root, active_file)
+        }
+    };
     let ctx = VariableContext {
         workspace: workspace_root,
         file: active_file,
         inputs: None,
     };
-    let resolved_raw = resolve_value(&config.raw, &ctx);
+    let resolved_raw = if already_resolved {
+        config.raw.clone()
+    } else {
+        resolve_value(&config.raw, &ctx)
+    };
     let mut map: Map<String, Value> = resolved_raw
         .as_object()
         .cloned()
@@ -879,5 +900,46 @@ mod tests {
             ),
             "hi-safe"
         );
+    }
+
+    #[test]
+    fn resolved_config_is_not_substituted_twice_by_launch_arguments() {
+        let text = r#"{
+            "inputs": [
+                { "id": "dir", "type": "promptString", "default": "${workspaceFolder}/literal" }
+            ],
+            "configurations": [{
+                "name": "App",
+                "type": "mock",
+                "request": "launch",
+                "program": "${input:dir}/bin",
+                "args": ["${input:dir}", "${file}"],
+                "cwd": "${workspaceFolder}",
+                "env": { "DIR": "${input:dir}" }
+            }]
+        }"#;
+        let workspace = parse_launch_file(text, None).unwrap();
+        let app = &workspace.configurations[0];
+        let mut inputs = BTreeMap::new();
+        inputs.insert(
+            "dir".to_string(),
+            "${workspaceFolder}/literal".to_string(),
+        );
+        let root = Path::new("/tmp/project");
+        let file = Path::new("/tmp/project/main.rs");
+        let resolved = resolve_launch_config(app, Some(root), Some(file), &inputs);
+        assert_eq!(
+            resolved.program.as_deref(),
+            Some("${workspaceFolder}/literal/bin")
+        );
+        let args = launch_arguments(&resolved, Some(root), Some(file), false);
+        assert_eq!(args["program"], "${workspaceFolder}/literal/bin");
+        assert_eq!(args["args"][0], "${workspaceFolder}/literal");
+        // Fields resolved before launch_arguments must also stay as resolved.
+        assert_eq!(args["args"][1], "/tmp/project/main.rs");
+        assert_eq!(args["cwd"], "/tmp/project");
+        assert_eq!(args["env"]["DIR"], "${workspaceFolder}/literal");
+        // Extra raw fields are not double-expanded either.
+        assert_eq!(args["args"].as_array().unwrap().len(), 2);
     }
 }
