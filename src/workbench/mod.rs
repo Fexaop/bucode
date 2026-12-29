@@ -16,6 +16,7 @@ mod lsp;
 mod multicursor;
 mod navigation;
 mod os_open;
+mod output;
 mod overlay;
 mod panel;
 mod problems;
@@ -31,6 +32,11 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use blenderui::prelude::*;
+
+pub use output::{
+    DEFAULT_OUTPUT_CHANNEL, OutputChannel, OutputEntry, OutputLevelFilter,
+    format_output_timestamp,
+};
 
 use crate::model::commands::{CommandGroup, canonical_command_id};
 use crate::model::document::{
@@ -1517,6 +1523,7 @@ pub enum InputPurpose {
     DebugFunctionCondition,
     DebugDataBreakpoint,
     ExtensionInput,
+    OutputFilter,
 }
 
 /// Pending Explorer file operation associated with an input prompt.
@@ -2221,6 +2228,13 @@ pub struct Workbench {
     signature_help_pending: bool,
     signature_help_pending_trigger: Option<(u32, Option<char>)>,
     pub lsp_output: Vec<String>,
+    /// Per-channel Output panel buffers (default "Extension Host" first).
+    pub output_channels: Vec<OutputChannel>,
+    pub active_output_channel: String,
+    pub output_filter: String,
+    pub output_level_filter: OutputLevelFilter,
+    pub output_timestamps: bool,
+    pub output_channel_menu_open: bool,
     formatting_before_save: bool,
     highlight_requested: Option<(PathBuf, u64, Position)>,
     link_requested: Option<(PathBuf, u64)>,
@@ -2519,6 +2533,12 @@ impl Workbench {
             signature_help_pending: false,
             signature_help_pending_trigger: None,
             lsp_output: Vec::new(),
+            output_channels: vec![OutputChannel::new(DEFAULT_OUTPUT_CHANNEL)],
+            active_output_channel: DEFAULT_OUTPUT_CHANNEL.to_string(),
+            output_filter: String::new(),
+            output_level_filter: OutputLevelFilter::All,
+            output_timestamps: false,
+            output_channel_menu_open: false,
             formatting_before_save: false,
             highlight_requested: None,
             link_requested: None,
@@ -6807,6 +6827,9 @@ impl Workbench {
                     open.doc.set_cursor(pos, false);
                 }
                 self.ensure_cursor_visible();
+            }
+            InputPurpose::OutputFilter => {
+                self.output_filter = state.value.trim().to_string();
             }
             InputPurpose::ExtensionInput => {}
         }

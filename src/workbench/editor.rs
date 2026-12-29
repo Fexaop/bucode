@@ -708,6 +708,13 @@ impl Workbench {
             }
             self.context_menu = None;
         }
+        if self.output_channel_menu_open {
+            self.output_channel_menu_open = false;
+            if e.keystroke.key == "Escape" {
+                cx.notify();
+                return;
+            }
+        }
         if self.menu.is_some() {
             if e.keystroke.key == "Escape" {
                 self.menu = None;

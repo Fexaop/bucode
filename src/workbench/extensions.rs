@@ -3398,7 +3398,7 @@ impl Workbench {
                 }
             }
             ExtHostEvent::Output { channel, text } => {
-                self.push_output(format!("[{channel}] {}", text.trim_end()));
+                self.write_output_channel(&channel, &text);
             }
             ExtHostEvent::Diagnostics { path, diagnostics } => {
                 let key = Self::diag_key(&path);
@@ -3858,9 +3858,10 @@ impl Workbench {
                 }
             }
             ExtHostEvent::OutputShow {
-                channel: _,
+                channel,
                 preserve_focus,
             } => {
+                self.select_output_channel(&channel);
                 self.panel_visible = true;
                 self.panel_tab = PanelTab::Output;
                 if !preserve_focus

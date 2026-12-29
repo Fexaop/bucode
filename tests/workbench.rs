@@ -3185,6 +3185,171 @@ fn panel_problems_output_and_terminal_end_to_end() {
 }
 
 #[test]
+fn output_channels_select_filter_timestamp_level_and_clear() {
+    let dir = temp_dir("output-channels");
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "hello\n").unwrap();
+    let cfg = temp_config("output-channels");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, _, cx| {
+            wb.write_output_channel("WbOut", "wb one\nwb two\n");
+            wb.write_output_channel("Ext Log", "partial");
+            wb.write_output_channel("Ext Log", " done\n[error] boom\n");
+            wb.write_output_channel("Ext Log", "[info] ready\n");
+            wb.panel_visible = true;
+            wb.panel_tab = bucode::workbench::PanelTab::Output;
+            wb.select_output_channel("Ext Log");
+            cx.notify();
+        });
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "panel-tab-output").is_some());
+        {
+            let wb = wb(&h, cx);
+            let names: Vec<&str> = wb
+                .output_channels
+                .iter()
+                .map(|channel| channel.name.as_str())
+                .collect();
+            assert_eq!(names, vec!["Extension Host", "WbOut", "Ext Log"]);
+            assert_eq!(wb.active_output_channel_name(), "Ext Log");
+            assert_eq!(
+                wb.output_display_lines(),
+                vec!["partial done", "[error] boom", "[info] ready"]
+            );
+            // The legacy flat mirror remains populated for diagnostics/tests.
+            assert!(wb
+                .lsp_output
+                .iter()
+                .any(|line| line == "[Ext Log] partial done"));
+        }
+
+        // Open the channel picker from the panel header and select WbOut.
+        let header_click = |cx: &mut App, id: &str| {
+            let bounds = cx
+                .element_bounds(w, id)
+                .unwrap_or_else(|| panic!("missing {id}"));
+            cx.simulate_click(
+                w,
+                bounds.origin.x + bounds.size.width / 2.0,
+                bounds.origin.y + bounds.size.height / 2.0,
+            );
+        };
+        header_click(cx, "panel-output-channel");
+        cx.draw(w);
+        assert!(wb(&h, cx).output_channel_menu_open);
+        let wb_idx = wb(&h, cx)
+            .output_channels
+            .iter()
+            .position(|channel| channel.name == "WbOut")
+            .unwrap();
+        let item = cx
+            .element_bounds(w, &format!("output-channel-{wb_idx}"))
+            .expect("WbOut channel menu row");
+        cx.simulate_click(
+            w,
+            item.origin.x + item.size.width / 2.0,
+            item.origin.y + item.size.height / 2.0,
+        );
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(!wb.output_channel_menu_open);
+            assert_eq!(wb.active_output_channel, "WbOut");
+            assert_eq!(wb.output_display_lines(), vec!["wb one", "wb two"]);
+        }
+
+        // The filter action opens the input overlay and narrows visible lines.
+        header_click(cx, "panel-output-filter");
+        cx.draw(w);
+        assert!(matches!(
+            &wb(&h, cx).overlay,
+            Overlay::Input(state) if state.purpose == InputPurpose::OutputFilter
+        ));
+        type_str(cx, w, "two");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.output_filter, "two");
+            assert_eq!(wb.output_display_lines(), vec!["wb two"]);
+        }
+        assert!(cx.element_bounds(w, "output-filter-banner").is_some());
+
+        // Timestamp toggle prefixes rendered lines with UTC HH:MM:SS.
+        header_click(cx, "panel-output-timestamps");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.output_timestamps);
+            let lines = wb.output_display_lines();
+            assert_eq!(lines.len(), 1);
+            let (stamp, rest) = lines[0].split_once(' ').expect("timestamp prefix");
+            assert!(rest == "wb two");
+            assert_eq!(stamp.len(), 8);
+            assert_eq!(stamp.chars().filter(|c| *c == ':').count(), 2);
+        }
+
+        // Level filter cycles from All to Errors and hides non-error lines.
+        h.update(cx, |wb, _, cx| {
+            wb.select_output_channel("Ext Log");
+            wb.output_filter.clear();
+            wb.output_timestamps = false;
+            cx.notify();
+        });
+        cx.draw(w);
+        header_click(cx, "panel-output-level");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(
+                wb.output_level_filter,
+                bucode::workbench::OutputLevelFilter::Error
+            );
+            assert_eq!(wb.output_display_lines(), vec!["[error] boom"]);
+        }
+
+        // Clearing the active channel leaves other channel buffers intact.
+        header_click(cx, "panel-output-clear");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.active_output_channel_is_empty());
+            assert_eq!(wb.output_display_lines(), Vec::<String>::new());
+            let wbout = wb
+                .output_channels
+                .iter()
+                .find(|channel| channel.name == "WbOut")
+                .unwrap();
+            assert_eq!(wbout.entries.len(), 2);
+        }
+
+        // Full partial-write batching and bounded buffers are covered by the
+        // output module's unit tests; here verify a reveal/clear round trip.
+        h.update(cx, |wb, _, cx| {
+            wb.write_output_channel("Ext Log", "fresh line\n");
+            cx.notify();
+        });
+        cx.draw(w);
+        assert_eq!(
+            cx.element_bounds(w, "output-line-0").is_some(),
+            false,
+            "level filter should still hide the info line"
+        );
+        h.update(cx, |wb, _, cx| {
+            wb.output_level_filter = bucode::workbench::OutputLevelFilter::All;
+            cx.notify();
+        });
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "output-line-0").is_some());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn watcher_reloads_tree_and_external_file() {
     let dir = temp_dir("watch");
     let file = dir.join("a.txt");

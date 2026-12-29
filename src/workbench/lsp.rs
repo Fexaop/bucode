@@ -527,14 +527,6 @@ impl Workbench {
         a == b || Self::diag_key(a) == Self::diag_key(b)
     }
 
-    pub(super) fn push_output(&mut self, line: String) {
-        self.lsp_output.push(line);
-        if self.lsp_output.len() > 2000 {
-            let drop = self.lsp_output.len() - 2000;
-            self.lsp_output.drain(..drop);
-        }
-    }
-
     fn lsp_demand_key(&self) -> usize {
         workbench_lsp_key(self)
     }
