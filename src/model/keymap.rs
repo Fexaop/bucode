@@ -1436,6 +1436,7 @@ mod tests {
         let km = Keymap::with_defaults();
         let next = Chord::parse("ctrl+d").unwrap();
         let all = Chord::parse("ctrl+shift+l").unwrap();
+        let line_ends = Chord::parse("shift+alt+i").unwrap();
         assert_eq!(
             km.lookup(std::slice::from_ref(&next), &ctx_editor()),
             Lookup::Exact("editor.action.addSelectionToNextFindMatch".into())
@@ -1443,6 +1444,10 @@ mod tests {
         assert_eq!(
             km.lookup(std::slice::from_ref(&all), &ctx_editor()),
             Lookup::Exact("editor.action.selectHighlights".into())
+        );
+        assert_eq!(
+            km.lookup(std::slice::from_ref(&line_ends), &ctx_editor()),
+            Lookup::Exact("editor.action.insertCursorAtEndOfEachLineSelected".into())
         );
         assert_eq!(
             km.lookup(&[next], &KeyContext::default()),

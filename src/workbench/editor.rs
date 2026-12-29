@@ -171,7 +171,7 @@ fn collect_multi_ranges(open: &OpenDoc) -> Vec<MultiRange> {
 /// Deduplicate multi-cursor results, restore the primary cursor, and store
 /// the remaining positions as extra cursors. Selected ranges collapse to
 /// insertion points after an edit.
-fn finish_multi_cursors(
+pub(super) fn finish_multi_cursors(
     open: &mut OpenDoc,
     mut results: Vec<(Position, bool)>,
     fallback_primary: Position,

@@ -17448,3 +17448,110 @@ fn multi_cursor_copy_cut_paste_all_selections() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+#[test]
+fn multi_cursor_insert_cursor_at_end_of_each_selected_line() {
+    use bucode::model::document::Selection;
+
+    let dir = temp_dir("multicursor-line-ends");
+    let file = dir.join("m.txt");
+    std::fs::write(&file, "alpha beta\ngamma delta\nepsilon\nomega\n").unwrap();
+    let cfg = temp_config("multicursor-line-ends");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_selection(Position::new(0, 2), Position::new(1, 4));
+            wb.docs[0].extra_selections = vec![Selection::between(
+                Position::new(2, 0),
+                Position::new(3, 0),
+            )];
+            wb.docs[0].extra_cursors = vec![Position::new(3, 2)];
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command(
+                "editor.action.insertCursorAtEndOfEachLineSelected",
+                window,
+                cx,
+            );
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.cursor(), Position::new(1, 4));
+            let mut extras = wb.docs[0].extra_cursors.clone();
+            extras.sort();
+            assert_eq!(extras, vec![Position::new(0, 10), Position::new(2, 7)]);
+            assert!(wb.docs[0].extra_selections.is_empty());
+            assert_eq!(
+                wb.docs[0].doc.text(),
+                "alpha beta\ngamma delta\nepsilon\nomega\n"
+            );
+        }
+
+        // A multi-line selection ending at column 0 places its last cursor on
+        // the previous line's end, matching VS Code.
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_selection(Position::new(0, 0), Position::new(1, 0));
+            wb.docs[0].extra_selections.clear();
+            wb.docs[0].extra_cursors.clear();
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command(
+                "editor.action.insertCursorAtEndOfEachLineSelected",
+                window,
+                cx,
+            );
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.cursor(), Position::new(0, 10));
+            assert!(wb.docs[0].extra_cursors.is_empty());
+        }
+
+        // Empty selections are left alone.
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(1, 2), false);
+            wb.docs[0].extra_selections.clear();
+            wb.docs[0].extra_cursors.clear();
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command(
+                "editor.action.insertCursorAtEndOfEachLineSelected",
+                window,
+                cx,
+            );
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.cursor(), Position::new(1, 2));
+            assert!(wb.docs[0].extra_cursors.is_empty());
+        }
+
+        // A single-line selection collapses to its end position.
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_selection(Position::new(0, 1), Position::new(0, 4));
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command(
+                "editor.action.insertCursorAtEndOfEachLineSelected",
+                window,
+                cx,
+            );
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.cursor(), Position::new(0, 4));
+            assert!(wb.docs[0].extra_cursors.is_empty());
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}

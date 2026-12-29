@@ -552,6 +552,12 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Ctrl+Shift+L"),
     },
     Command {
+        id: "editor.action.insertCursorAtEndOfEachLineSelected",
+        title: "Add Cursors to Line Ends",
+        group: CommandGroup::Selection,
+        keybinding: Some("Shift+Alt+I"),
+    },
+    Command {
         id: "editor.expand_selection_range",
         title: "Expand Selection",
         group: CommandGroup::Selection,
