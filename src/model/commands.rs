@@ -384,6 +384,18 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Ctrl+/"),
     },
     Command {
+        id: "editor.action.addCommentLine",
+        title: "Add Line Comment",
+        group: CommandGroup::Edit,
+        keybinding: Some("Ctrl+K Ctrl+C"),
+    },
+    Command {
+        id: "editor.action.removeCommentLine",
+        title: "Remove Line Comment",
+        group: CommandGroup::Edit,
+        keybinding: Some("Ctrl+K Ctrl+U"),
+    },
+    Command {
         id: "edit.toggle_block_comment",
         title: "Toggle Block Comment",
         group: CommandGroup::Edit,

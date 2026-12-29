@@ -9,8 +9,8 @@ use blenderui::prelude::*;
 use std::rc::Rc;
 
 use crate::model::document::{
-    FindMatch, Motion, Position, Selection, TAB_WIDTH, TextDocument, byte_of_col,
-    char_col_from_utf16, display_col, expand_tabs_with_width,
+    FindMatch, LineCommentMode, Motion, Position, Selection, TAB_WIDTH, TextDocument,
+    byte_of_col, char_col_from_utf16, display_col, expand_tabs_with_width,
 };
 use crate::model::keymap::{Chord, Lookup, normalize_key};
 use crate::model::settings::Theme;
@@ -1250,6 +1250,27 @@ impl Workbench {
             true,
         );
         if !changed {
+            return false;
+        }
+        Self::store_multi_selection_states(open, states);
+        true
+    }
+
+    /// Apply a line-comment operation to every cursor/selection as one atomic
+    /// edit.
+    pub(super) fn multi_line_comment(&mut self, mode: LineCommentMode) -> bool {
+        let Some(open) = self.active_doc_mut() else {
+            return false;
+        };
+        if !open.has_multi_cursor() {
+            return match mode {
+                LineCommentMode::Toggle => open.doc.toggle_line_comment(),
+                LineCommentMode::Add => open.doc.add_line_comment(),
+                LineCommentMode::Remove => open.doc.remove_line_comment(),
+            };
+        }
+        let mut states = Self::multi_selection_states(open);
+        if !open.doc.line_comment_multi(&mut states, mode) {
             return false;
         }
         Self::store_multi_selection_states(open, states);

@@ -18783,3 +18783,81 @@ fn expand_line_selection_command_and_multi_cursor() {
     });
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn multi_cursor_line_comment_add_remove_and_undo() {
+    let dir = temp_dir("multicursor-comment");
+    let file = dir.join("m.rs");
+    std::fs::write(&file, "alpha\n// beta\ngamma\n").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.doc.set_cursor(Position::new(0, 2), false);
+            open.extra_cursors = vec![Position::new(1, 5)];
+        });
+        cx.draw(w);
+
+        // Ctrl+/ toggles each cursor's line independently: uncommented line
+        // gains a comment, commented line loses it.
+        cx.simulate_key_with(w, "/", "slash", true, false);
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "// alpha\nbeta\ngamma\n");
+        {
+            let open = wb(&h, cx).active_doc().unwrap();
+            assert_eq!(open.doc.cursor(), Position::new(0, 5));
+            assert_eq!(open.extra_cursors, vec![Position::new(1, 2)]);
+        }
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.undo", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "alpha\n// beta\ngamma\n");
+        assert_eq!(wb(&h, cx).active_doc().unwrap().doc.cursor(), Position::new(0, 2));
+
+        // Add Line Comment forces comments on every cursor's line, even when
+        // already commented.
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.doc.set_cursor(Position::new(0, 2), false);
+            open.extra_cursors = vec![Position::new(1, 5)];
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.addCommentLine", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "// alpha\n// // beta\ngamma\n");
+        {
+            let open = wb(&h, cx).active_doc().unwrap();
+            assert_eq!(open.doc.cursor(), Position::new(0, 5));
+            assert_eq!(open.extra_cursors, vec![Position::new(1, 8)]);
+        }
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.undo", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "alpha\n// beta\ngamma\n");
+
+        // Remove Line Comment strips comments where present and leaves other
+        // lines untouched.
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.doc.set_cursor(Position::new(0, 2), false);
+            open.extra_cursors = vec![Position::new(1, 5)];
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.removeCommentLine", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "alpha\nbeta\ngamma\n");
+        {
+            let open = wb(&h, cx).active_doc().unwrap();
+            assert_eq!(open.doc.cursor(), Position::new(0, 2));
+            assert_eq!(open.extra_cursors, vec![Position::new(1, 2)]);
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}

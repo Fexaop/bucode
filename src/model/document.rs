@@ -597,6 +597,14 @@ struct ShiftEdit {
     text: String,
 }
 
+/// Line-comment command mode matching VS Code's LineCommentCommand.Type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LineCommentMode {
+    Toggle,
+    Add,
+    Remove,
+}
+
 fn first_non_whitespace_index(line: &str) -> Option<usize> {
     line.chars().position(|ch| ch != ' ' && ch != '\t')
 }
@@ -2324,34 +2332,76 @@ impl TextDocument {
     /// Comment or uncomment the selected lines (or the current line) using the
     /// language's line-comment prefix. Returns false for languages without one.
     pub fn toggle_line_comment(&mut self) -> bool {
+        self.line_comment_selection(LineCommentMode::Toggle)
+    }
+
+    /// Add a line comment to the selected/current lines even when already
+    /// commented (`editor.action.addCommentLine`).
+    pub fn add_line_comment(&mut self) -> bool {
+        self.line_comment_selection(LineCommentMode::Add)
+    }
+
+    /// Remove a line comment from the selected/current lines when present
+    /// (`editor.action.removeCommentLine`).
+    pub fn remove_line_comment(&mut self) -> bool {
+        self.line_comment_selection(LineCommentMode::Remove)
+    }
+
+    fn line_comment_selection(&mut self, mode: LineCommentMode) -> bool {
+        let mut state = [self.selection];
+        if !self.line_comment_multi(&mut state, mode) {
+            return false;
+        }
+        self.selection = state[0];
+        true
+    }
+
+    /// Apply a line-comment operation across one or more selections as a
+    /// single atomic edit. `states[0]` is the primary selection.
+    pub(crate) fn line_comment_multi(
+        &mut self,
+        states: &mut [Selection],
+        mode: LineCommentMode,
+    ) -> bool {
         let Some(prefix) = self.language.line_comment() else {
             return false;
         };
         let prefix_core = prefix.trim_end();
-        if prefix_core.is_empty() {
+        if prefix_core.is_empty() || states.is_empty() {
             return false;
         }
         let no_indent = self
             .language
             .language_configuration()
             .is_some_and(|config| config.line_comment_no_indent);
-        let (first, last) = match self.selected_range() {
-            Some((s, e)) => {
-                let mut last = e.line;
-                if e.col == 0 && e.line > s.line {
-                    last -= 1;
-                }
-                (s.line, last)
-            }
-            None => (self.cursor().line, self.cursor().line),
-        };
-        let start = Position::new(first, 0);
-        let end = Position::new(last, self.line_len(last));
-        let old = self.slice(start, end);
-        let old_lines: Vec<&str> = old.split('\n').collect();
+        let prefix_chars = prefix.chars().count();
+        let last_doc_line = self.line_count().saturating_sub(1);
 
-        // Character column of `prefix_core` when it follows only leading
-        // whitespace on `line`.
+        #[derive(Clone, Copy)]
+        enum Change {
+            None,
+            Insert { at: usize, count: usize },
+            Remove { at: usize, count: usize },
+        }
+
+        let mut ranges: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(states.len());
+        for (index, state) in states.iter().enumerate() {
+            let (s, e) = state.normalized();
+            let s = self.clamp_pos(s);
+            let e = self.clamp_pos(e);
+            let first = s.line.min(last_doc_line);
+            let mut last = e.line.min(last_doc_line);
+            if e.col == 0 && e.line > s.line {
+                last = last.saturating_sub(1).max(first);
+            }
+            if last < first {
+                last = first;
+            }
+            ranges.push((first, last, s.col, index));
+        }
+        let mut order: Vec<usize> = (0..ranges.len()).collect();
+        order.sort_by_key(|&i| (ranges[i].0, ranges[i].2, ranges[i].3));
+
         let comment_start = |line: &str| -> Option<usize> {
             let trimmed = line.trim_start();
             if !trimmed.starts_with(prefix_core) {
@@ -2360,92 +2410,115 @@ impl TextDocument {
             Some(line[..line.len() - trimmed.len()].chars().count())
         };
 
-        let non_empty: Vec<usize> = old_lines
-            .iter()
-            .enumerate()
-            .filter(|(_, line)| !line.trim().is_empty())
-            .map(|(i, _)| i)
-            .collect();
-        let all_commented = !non_empty.is_empty()
-            && non_empty
-                .iter()
-                .all(|&i| comment_start(old_lines[i]).is_some());
-
-        #[derive(Clone, Copy)]
-        enum Change {
-            None,
-            Insert { at: usize, count: usize },
-            Remove { at: usize, count: usize },
-        }
-        let prefix_chars = prefix.chars().count();
-        let mut changes: Vec<Change> = Vec::with_capacity(old_lines.len());
-        let new_lines: Vec<String> = old_lines
-            .iter()
-            .map(|line| {
-                if all_commented {
-                    let Some(indent_chars) = comment_start(line) else {
-                        changes.push(Change::None);
-                        return (*line).to_string();
-                    };
-                    let byte_at = byte_of_col(line, indent_chars);
-                    let rest = &line[byte_at..];
-                    let mut cut = prefix_core.len();
-                    if rest[cut..].starts_with(' ') {
-                        cut += 1;
+        // Claim overlapping lines once in document order so a shared line
+        // never receives two comment edits.
+        let mut changes: std::collections::BTreeMap<usize, Change> =
+            std::collections::BTreeMap::new();
+        for &i in &order {
+            let (first, last, _, _) = ranges[i];
+            let active_lines: Vec<usize> = (first..=last)
+                .filter(|line| !changes.contains_key(line))
+                .collect();
+            if active_lines.is_empty() {
+                continue;
+            }
+            let mut has_non_empty = false;
+            let mut all_commented = true;
+            for &line_idx in &active_lines {
+                let line = self.line_owned(line_idx);
+                if line.trim().is_empty() {
+                    continue;
+                }
+                has_non_empty = true;
+                if comment_start(&line).is_none() {
+                    all_commented = false;
+                }
+            }
+            let should_remove = match mode {
+                LineCommentMode::Toggle => has_non_empty && all_commented,
+                LineCommentMode::Add => false,
+                LineCommentMode::Remove => true,
+            };
+            for &line_idx in &active_lines {
+                let line = self.line_owned(line_idx);
+                let change = if should_remove {
+                    match comment_start(&line) {
+                        Some(indent_chars) => {
+                            let byte_at = byte_of_col(&line, indent_chars);
+                            let rest = &line[byte_at..];
+                            let mut cut = prefix_core.len();
+                            if rest[cut..].starts_with(' ') {
+                                cut += 1;
+                            }
+                            let removed_chars = rest[..cut].chars().count();
+                            Change::Remove {
+                                at: indent_chars,
+                                count: removed_chars,
+                            }
+                        }
+                        None => Change::None,
                     }
-                    let removed_chars = rest[..cut].chars().count();
-                    changes.push(Change::Remove {
-                        at: indent_chars,
-                        count: removed_chars,
-                    });
-                    format!("{}{}", &line[..byte_at], &line[byte_at + cut..])
                 } else {
                     let indent_chars = line.chars().take_while(|ch| ch.is_whitespace()).count();
                     let insert_col = if no_indent { 0 } else { indent_chars };
-                    let byte = byte_of_col(line, insert_col);
-                    changes.push(Change::Insert {
+                    Change::Insert {
                         at: insert_col,
                         count: prefix_chars,
-                    });
-                    format!("{}{}{}", &line[..byte], prefix, &line[byte..])
-                }
-            })
-            .collect();
-        let new = new_lines.join("\n");
-        let adjust = |p: Position| -> Position {
-            if p.line < first || p.line > last {
-                return p;
+                    }
+                };
+                changes.insert(line_idx, change);
             }
-            match changes
-                .get(p.line - first)
-                .copied()
-                .unwrap_or(Change::None)
-            {
-                Change::None => p,
-                Change::Insert { at, count } => Position::new(
-                    p.line,
-                    if p.col >= at { p.col + count } else { p.col },
-                ),
+        }
+
+        let mut edits: Vec<(Position, Position, &str)> = Vec::new();
+        for (&line_idx, change) in &changes {
+            match change {
+                Change::None => {}
+                Change::Insert { at, .. } => {
+                    let pos = Position::new(line_idx, *at);
+                    edits.push((pos, pos, prefix));
+                }
                 Change::Remove { at, count } => {
+                    edits.push((
+                        Position::new(line_idx, *at),
+                        Position::new(line_idx, at + count),
+                        "",
+                    ));
+                }
+            }
+        }
+        if edits.is_empty() {
+            return false;
+        }
+
+        let adjust = |p: Position| -> Position {
+            match changes.get(&p.line) {
+                Some(Change::Insert { at, count }) => Position::new(
+                    p.line,
+                    if p.col >= *at { p.col + count } else { p.col },
+                ),
+                Some(Change::Remove { at, count }) => {
                     if p.col >= at + count {
                         Position::new(p.line, p.col - count)
-                    } else if p.col > at {
-                        Position::new(p.line, at)
+                    } else if p.col > *at {
+                        Position::new(p.line, *at)
                     } else {
                         p
                     }
                 }
+                _ => p,
             }
         };
-        let anchor = adjust(self.selection.anchor);
-        let cursor = adjust(self.selection.cursor);
-        self.commit(
-            start,
-            end,
-            &new,
-            Selection::between(anchor, cursor),
-            Coalesce::None,
-        );
+        let mapped: Vec<Selection> = states
+            .iter()
+            .map(|state| Selection::between(adjust(state.anchor), adjust(state.cursor)))
+            .collect();
+        if !self.apply_edits_atomic(&edits, mapped[0]) {
+            return false;
+        }
+        for (state, result) in states.iter_mut().zip(mapped) {
+            *state = result;
+        }
         true
     }
 
@@ -5119,6 +5192,49 @@ mod tests {
         // Plain text has no line comment
         let mut t = doc("hello");
         assert!(!t.toggle_line_comment());
+    }
+
+    #[test]
+    fn add_remove_and_multi_line_comments() {
+        let mut d = TextDocument::from_text(
+            Some(PathBuf::from("a.rs")),
+            "// let a = 1;\nlet b = 2;",
+        );
+        assert!(d.remove_line_comment());
+        assert_eq!(d.text(), "let a = 1;\nlet b = 2;");
+        // Removing again is a no-op when no line is commented.
+        assert!(!d.remove_line_comment());
+        let mut added = TextDocument::from_text(Some(PathBuf::from("a.rs")), "// x");
+        assert!(added.add_line_comment());
+        assert_eq!(added.text(), "// // x");
+
+        let mut multi = TextDocument::from_text(
+            Some(PathBuf::from("a.rs")),
+            "let a = 1;\nlet b = 2;\nlet c = 3;",
+        );
+        let mut states = [
+            Selection::new(Position::new(0, 0)),
+            Selection::new(Position::new(2, 0)),
+        ];
+        assert!(multi.line_comment_multi(&mut states, LineCommentMode::Toggle));
+        assert_eq!(
+            multi.text(),
+            "// let a = 1;\nlet b = 2;\n// let c = 3;"
+        );
+        assert_eq!(states[0].anchor, Position::new(0, 3));
+        assert_eq!(states[1].anchor, Position::new(2, 3));
+
+        // Two selections on the same line comment it once.
+        let mut shared = TextDocument::from_text(None, "alpha");
+        shared.set_language(Language::JavaScript);
+        let mut states = [
+            Selection::new(Position::new(0, 1)),
+            Selection::new(Position::new(0, 3)),
+        ];
+        assert!(shared.line_comment_multi(&mut states, LineCommentMode::Toggle));
+        assert_eq!(shared.text(), "// alpha");
+        assert_eq!(states[0].anchor, Position::new(0, 4));
+        assert_eq!(states[1].anchor, Position::new(0, 6));
     }
 
     #[test]
