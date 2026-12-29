@@ -4670,6 +4670,8 @@ impl Workbench {
             "go.to_line" => self.open_input(InputPurpose::GoToLine, "Go to Line/Column", ""),
             "go.line_start" => self.editor_motion(crate::model::document::Motion::Home, false),
             "go.line_end" => self.editor_motion(crate::model::document::Motion::End, false),
+            "editor.action.jumpToBracket" => self.jump_to_bracket(),
+            "editor.action.selectToBracket" => self.select_to_bracket(),
             "preferences.open_settings" => {
                 let path = user_settings_path(&self.config_dir);
                 if !path.exists() {
@@ -5285,6 +5287,26 @@ impl Workbench {
         self.refresh_active_wrap();
         self.ensure_cursor_visible();
         self.clamp_scroll();
+    }
+
+    /// Jump the active editor cursor to the matching bracket.
+    pub fn jump_to_bracket(&mut self) {
+        let moved = self
+            .active_doc_mut()
+            .is_some_and(|open| open.doc.jump_to_bracket());
+        if moved {
+            self.ensure_cursor_visible();
+        }
+    }
+
+    /// Select the active editor's matching bracket pair.
+    pub fn select_to_bracket(&mut self) {
+        let selected = self
+            .active_doc_mut()
+            .is_some_and(|open| open.doc.select_to_bracket());
+        if selected {
+            self.ensure_cursor_visible();
+        }
     }
 
     pub fn toggle_fold_at_cursor(&mut self) {

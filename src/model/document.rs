@@ -1010,6 +1010,13 @@ impl TextDocument {
     /// `(open_position, close_position)`. Scans at most `BRACKET_SCAN_LIMIT`
     /// characters so a huge unbalanced file cannot stall input.
     pub fn matching_bracket(&self) -> Option<(Position, Position)> {
+        self.matching_bracket_origin()
+            .map(|(_, open, close)| (open, close))
+    }
+
+    /// Returns `(origin, open, close)` where `origin` is the bracket at or
+    /// immediately before the cursor that started the match.
+    fn matching_bracket_origin(&self) -> Option<(Position, Position, Position)> {
         const BRACKET_SCAN_LIMIT: usize = 300_000;
         fn pair(ch: char) -> Option<(char, char, bool)> {
             match ch {
@@ -1061,7 +1068,7 @@ impl TextDocument {
                     } else if c == close_ch {
                         depth -= 1;
                         if depth == 0 {
-                            return Some((start_pos, Position::new(li, col)));
+                            return Some((start_pos, start_pos, Position::new(li, col)));
                         }
                     }
                 }
@@ -1093,13 +1100,39 @@ impl TextDocument {
                     } else if c == open_ch {
                         depth -= 1;
                         if depth == 0 {
-                            return Some((Position::new(li, col), start_pos));
+                            return Some((
+                                start_pos,
+                                Position::new(li, col),
+                                start_pos,
+                            ));
                         }
                     }
                 }
             }
             None
         }
+    }
+
+    /// Move the cursor to the matching bracket (VS Code's Go to Bracket).
+    pub fn jump_to_bracket(&mut self) -> bool {
+        let Some((origin, open, close)) = self.matching_bracket_origin() else {
+            return false;
+        };
+        let target = if origin == open { close } else { open };
+        self.set_cursor(target, false);
+        true
+    }
+
+    /// Select the matching bracket pair inclusive (VS Code's Select to Bracket).
+    pub fn select_to_bracket(&mut self) -> bool {
+        let Some((_, open, close)) = self.matching_bracket_origin() else {
+            return false;
+        };
+        self.set_selection(
+            open,
+            Position::new(close.line, close.col + 1),
+        );
+        true
     }
 
     pub fn find_all(&self, query: &str, case_sensitive: bool, limit: usize) -> Vec<FindMatch> {
@@ -6762,6 +6795,34 @@ mod tests {
         let mut u = doc("(abc");
         u.set_cursor(Position::new(0, 0), false);
         assert_eq!(u.matching_bracket(), None);
+    }
+
+    #[test]
+    fn jump_and_select_to_bracket_match_vscode() {
+        let mut d = doc("fn main() {\n    let x = (1 + 2);\n}");
+        d.set_cursor(Position::new(0, 10), false); // on '{'
+        assert!(d.jump_to_bracket());
+        assert_eq!(d.cursor(), Position::new(2, 0));
+        assert!(d.jump_to_bracket());
+        assert_eq!(d.cursor(), Position::new(0, 10));
+
+        // Cursor right after an opening bracket jumps to its matching close.
+        d.set_cursor(Position::new(1, 13), false);
+        assert!(d.jump_to_bracket());
+        assert_eq!(d.cursor(), Position::new(1, 18));
+
+        // Select to Bracket includes both matching brackets.
+        d.set_cursor(Position::new(1, 12), false);
+        assert!(d.select_to_bracket());
+        assert_eq!(d.selected_text(), "(1 + 2)");
+        assert_eq!(d.selection.anchor, Position::new(1, 12));
+        assert_eq!(d.selection.cursor, Position::new(1, 19));
+
+        // Outside brackets is a no-op and does not move the cursor.
+        d.set_cursor(Position::new(0, 0), false);
+        assert!(!d.jump_to_bracket());
+        assert!(!d.select_to_bracket());
+        assert_eq!(d.cursor(), Position::new(0, 0));
     }
 
     #[test]

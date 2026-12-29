@@ -1367,6 +1367,43 @@ fn toggle_block_comment_command_updates_buffer() {
 }
 
 #[test]
+fn bracket_commands_jump_and_select_matching_pairs() {
+    let dir = temp_dir("brackets");
+    let file = dir.join("a.rs");
+    std::fs::write(&file, "fn main() {\n    let x = (1 + 2);\n}\n").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 10), false);
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.jumpToBracket", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.cursor(), Position::new(2, 0));
+
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.selectToBracket", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(
+            wb(&h, cx).docs[0].doc.selected_text(),
+            "{\n    let x = (1 + 2);\n}"
+        );
+
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.jumpToBracket", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.cursor(), Position::new(0, 10));
+        assert!(wb(&h, cx).docs[0].doc.selected_range().is_none());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn move_and_copy_line_commands_update_buffer() {
     let dir = temp_dir("line-ops");
     let file = dir.join("a.txt");

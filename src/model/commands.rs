@@ -660,6 +660,18 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Ctrl+G"),
     },
     Command {
+        id: "editor.action.jumpToBracket",
+        title: "Go to Bracket",
+        group: CommandGroup::Go,
+        keybinding: Some("Ctrl+Shift+\\"),
+    },
+    Command {
+        id: "editor.action.selectToBracket",
+        title: "Select to Bracket",
+        group: CommandGroup::Selection,
+        keybinding: None,
+    },
+    Command {
         id: "go.line_start",
         title: "Go to Beginning of Line",
         group: CommandGroup::Go,

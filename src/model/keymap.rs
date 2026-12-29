@@ -1399,6 +1399,18 @@ mod tests {
     }
 
     #[test]
+    fn bracket_commands_bindings_and_scopes() {
+        let km = Keymap::with_defaults();
+        let chord = Chord::parse("ctrl+shift+\\").unwrap();
+        assert_eq!(
+            km.lookup(&[chord], &ctx_editor()),
+            Lookup::Exact("editor.action.jumpToBracket".into())
+        );
+        assert_eq!(km.display_for("editor.action.jumpToBracket").as_deref(), Some("Ctrl+Shift+\\"));
+        assert!(km.display_for("editor.action.selectToBracket").is_none());
+    }
+
+    #[test]
     fn panel_maximized_context_key() {
         let maximized = KeyContext {
             panel_maximized: true,
