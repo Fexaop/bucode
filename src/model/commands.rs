@@ -1013,6 +1013,171 @@ pub fn find(id: &str) -> Option<&'static Command> {
     COMMANDS.iter().find(|c| c.id == id)
 }
 
+/// Normalize VS Code built-in command ids (used by extension commands,
+/// keybindings, menus, and contributed command references) to bucode's
+/// internal dispatch ids. Non-alias ids pass through unchanged.
+pub fn canonical_command_id(id: &str) -> &str {
+    match id {
+        // File and editor group
+        "workbench.action.files.newUntitledFile" => "file.new",
+        "workbench.action.files.openFile" | "workbench.action.files.openFileFolder" => {
+            "file.open_file"
+        }
+        "workbench.action.files.openFolder"
+        | "workbench.action.files.openFolderViaWorkspace" => "file.open_folder",
+        "workbench.action.files.save" => "file.save",
+        "workbench.action.files.saveAs" => "file.save_as",
+        "workbench.action.files.saveAll" => "file.save_all",
+        "workbench.action.files.revert" | "workbench.action.files.revertFile" => "file.revert",
+        "workbench.action.closeActiveEditor" => "file.close_editor",
+        "workbench.action.closeAllEditors" => "file.close_all",
+        "workbench.action.closeSavedEditors" => "file.close_saved",
+        "workbench.action.closeEditorsInOtherGroups" => "file.close_others",
+        "workbench.action.closeEditorsToTheRight" => "file.close_to_right",
+        "workbench.action.reopenClosedEditor" => "file.reopen_closed_editor",
+
+        // Explorer
+        "explorer.newFile" => "explorer.new_file",
+        "explorer.newFolder" => "explorer.new_folder",
+        "renameFile" => "explorer.rename",
+        "deleteFile" => "explorer.delete",
+        "workbench.files.action.refreshFilesExplorer" => "explorer.refresh",
+        "workbench.files.action.collapseExplorerFolders" => "explorer.collapse_folders",
+        "workbench.files.action.showActiveFileInExplorer" => "explorer.reveal_active_file",
+        "copyFilePath" => "explorer.copy_path",
+        "copyRelativeFilePath" => "explorer.copy_relative_path",
+
+        // Workbench views, panels, preferences
+        "workbench.action.showCommands" => "view.command_palette",
+        "workbench.action.quickOpen" => "view.quick_open",
+        "workbench.action.nextEditor" | "workbench.action.nextEditorInGroup" => "view.next_editor",
+        "workbench.action.previousEditor" | "workbench.action.previousEditorInGroup" => {
+            "view.prev_editor"
+        }
+        "workbench.action.splitEditor" => "view.split_editor",
+        "workbench.action.splitEditorDown" | "workbench.action.splitEditorOrthogonal" => {
+            "view.split_editor_down"
+        }
+        "workbench.action.closeActiveEditorGroup" | "workbench.action.closeAllGroups" => {
+            "view.close_editor_group"
+        }
+        "workbench.action.toggleSidebarVisibility" => "view.toggle_sidebar",
+        "workbench.action.togglePanel" => "view.toggle_panel",
+        "workbench.action.problems.focus" => "view.problems",
+        "workbench.action.output.toggleOutput" => "view.output",
+        "workbench.action.debug.console" | "workbench.debug.action.toggleRepl" => {
+            "view.debug_console"
+        }
+        "workbench.action.chat.open" => "view.chat",
+        "workbench.view.explorer" => "view.explorer",
+        "workbench.view.search" => "view.search",
+        "workbench.view.scm" => "view.source_control",
+        "workbench.view.extensions" => "view.extensions",
+        "workbench.view.debug" | "debug.openView" => "debug.open",
+        "workbench.action.openSettings" => "preferences.open_settings_ui",
+        "workbench.action.openGlobalSettings" => "preferences.open_settings_ui",
+        "workbench.action.openSettingsJson" => "preferences.open_settings",
+        "workbench.action.openWorkspaceSettings" => "preferences.open_workspace_settings",
+        "workbench.action.openGlobalKeybindings" => "preferences.open_keybindings",
+        "workbench.action.selectTheme" => "preferences.color_theme",
+        "workbench.action.selectIconTheme" => "preferences.icon_theme",
+        "workbench.action.showAboutDialog" => "help.about",
+
+        // Terminal
+        "workbench.action.terminal.toggleTerminal" => "terminal.toggle",
+        "workbench.action.terminal.new" => "terminal.new",
+
+        // Debug
+        "workbench.action.debug.start" => "run.start",
+        "workbench.action.debug.run" => "run.run_without_debugging",
+        "workbench.action.debug.stop" => "run.stop",
+        "workbench.action.debug.restart" => "run.restart",
+        "workbench.action.debug.continue" => "debug.continue",
+        "workbench.action.debug.pause" => "debug.pause",
+        "workbench.action.debug.stepOver" => "debug.step_over",
+        "workbench.action.debug.stepInto" => "debug.step_into",
+        "workbench.action.debug.stepOut" => "debug.step_out",
+        "workbench.action.debug.configure" => "debug.open_launch",
+        "workbench.action.debug.selectandstart" => "debug.select_configuration",
+        "debug.toggleBreakpoint" | "editor.debug.action.toggleBreakpoint" => {
+            "debug.toggle_breakpoint"
+        }
+        "debug.removeAllBreakpoints" => "debug.remove_all_breakpoints",
+        "editor.debug.action.conditionalBreakpoint" => "debug.add_inline_breakpoint",
+
+        // Navigation and symbols
+        "workbench.action.navigateBack" => "go.back",
+        "workbench.action.navigateForward" => "go.forward",
+        "editor.action.revealDefinition" | "editor.action.goToDeclaration" => "go.definition",
+        "workbench.action.gotoSymbol" | "editor.action.quickOutline" => "go.symbol",
+        "workbench.action.showAllSymbols" => "go.workspace_symbol",
+        "workbench.action.gotoLine" | "editor.action.gotoLine" => "go.to_line",
+        "editor.action.findReferences"
+        | "editor.action.goToReferences"
+        | "editor.action.referenceSearch.trigger" => "editor.references",
+        "editor.action.quickFix" | "editor.action.codeAction" => "editor.code_action",
+        "editor.action.rename" => "editor.rename",
+        "editor.action.showHover" => "editor.hover",
+        "editor.action.triggerSuggest" => "editor.completion",
+        "editor.action.triggerParameterHints" => "editor.signature_help",
+        "editor.action.inlineSuggest.trigger" => "editor.action.inlineSuggest.trigger",
+        "editor.action.formatDocument" => "editor.format",
+        "editor.action.formatSelection" => "editor.format_selection",
+        "editor.action.marker.next" | "editor.action.marker.nextInFiles" => {
+            "editor.action.marker.nextInFiles"
+        }
+        "editor.action.marker.prev" | "editor.action.marker.prevInFiles" => {
+            "editor.action.marker.prevInFiles"
+        }
+        "editor.action.jumpToBracket" => "editor.action.jumpToBracket",
+        "editor.action.selectToBracket" => "editor.action.selectToBracket",
+        "editor.toggleFold" => "editor.toggle_fold",
+        "editor.fold" => "editor.toggle_fold",
+        "editor.foldAll" => "editor.fold_all",
+        "editor.unfoldAll" => "editor.unfold_all",
+
+        // Selection, comments, lines, clipboard, case
+        "editor.action.smartSelect.expand" | "editor.action.smartSelect.grow" => {
+            "editor.expand_selection_range"
+        }
+        "editor.action.smartSelect.shrink" => "editor.shrink_selection_range",
+        "editor.action.commentLine" => "edit.toggle_comment",
+        "editor.action.blockComment" => "edit.toggle_block_comment",
+        "editor.action.clipboardCopyAction" => "edit.copy",
+        "editor.action.clipboardCutAction" => "edit.cut",
+        "editor.action.clipboardPasteAction" => "edit.paste",
+        "editor.action.selectAll" => "selection.select_all",
+        "editor.action.deleteLines" => "edit.delete_line",
+        "editor.action.insertLineBefore" => "edit.insert_line_above",
+        "editor.action.insertLineAfter" => "edit.insert_line_below",
+        "editor.action.indentLines" => "edit.indent_lines",
+        "editor.action.outdentLines" => "edit.outdent_lines",
+        "editor.action.moveLinesUpAction" => "edit.move_line_up",
+        "editor.action.moveLinesDownAction" => "edit.move_line_down",
+        "editor.action.copyLinesUpAction" => "edit.copy_line_up",
+        "editor.action.copyLinesDownAction" => "edit.copy_line_down",
+        "editor.action.duplicateSelection" => "edit.duplicate_selection",
+        "editor.action.transpose" => "edit.transpose",
+        "deleteAllLeft" => "edit.delete_all_left",
+        "deleteAllRight" => "edit.delete_all_right",
+        "editor.action.removeDuplicateLines" => "edit.delete_duplicate_lines",
+        "editor.action.sortLinesAscending" => "edit.sort_lines_ascending",
+        "editor.action.sortLinesDescending" => "edit.sort_lines_descending",
+        "editor.action.joinLines" => "edit.join_lines",
+        "editor.action.reverseLines" => "edit.reverse_lines",
+        "editor.action.trimTrailingWhitespace" => "edit.trim_trailing_whitespace",
+        "editor.action.transformToUppercase" => "edit.transform_to_uppercase",
+        "editor.action.transformToLowercase" => "edit.transform_to_lowercase",
+        "editor.action.transformToTitlecase" => "edit.transform_to_title_case",
+        "editor.action.transformToSnakecase" => "edit.transform_to_snake_case",
+        "editor.action.transformToKebabcase" => "edit.transform_to_kebab_case",
+        "editor.action.transformToCamelcase" => "edit.transform_to_camel_case",
+        "editor.action.transformToPascalcase" => "edit.transform_to_pascal_case",
+
+        _ => id,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1039,5 +1204,47 @@ mod tests {
         assert_eq!(c.menu_title(), "Close Folder");
         assert_eq!(c.menu_group(), CommandGroup::File);
         assert_eq!(c.keybinding, Some("Ctrl+K F"));
+    }
+
+    #[test]
+    fn canonical_command_id_maps_vs_code_builtins() {
+        let aliases = [
+            ("workbench.action.files.save", "file.save"),
+            ("workbench.action.files.saveAll", "file.save_all"),
+            ("workbench.action.closeActiveEditor", "file.close_editor"),
+            ("explorer.newFile", "explorer.new_file"),
+            ("workbench.action.showCommands", "view.command_palette"),
+            ("workbench.action.openSettings", "preferences.open_settings_ui"),
+            ("workbench.action.openSettingsJson", "preferences.open_settings"),
+            ("workbench.action.toggleSidebarVisibility", "view.toggle_sidebar"),
+            ("workbench.action.terminal.toggleTerminal", "terminal.toggle"),
+            ("workbench.action.debug.start", "run.start"),
+            ("workbench.action.gotoSymbol", "go.symbol"),
+            ("editor.action.smartSelect.expand", "editor.expand_selection_range"),
+            ("editor.action.smartSelect.grow", "editor.expand_selection_range"),
+            ("editor.action.smartSelect.shrink", "editor.shrink_selection_range"),
+            ("editor.action.commentLine", "edit.toggle_comment"),
+            ("editor.action.blockComment", "edit.toggle_block_comment"),
+            ("editor.action.formatDocument", "editor.format"),
+            ("editor.action.quickFix", "editor.code_action"),
+            ("editor.action.rename", "editor.rename"),
+            ("editor.action.deleteLines", "edit.delete_line"),
+            ("editor.action.transformToTitlecase", "edit.transform_to_title_case"),
+            ("editor.action.clipboardCopyAction", "edit.copy"),
+            ("editor.action.addCommentLine", "editor.action.addCommentLine"),
+            ("deleteAllLeft", "edit.delete_all_left"),
+            ("editor.toggleFold", "editor.toggle_fold"),
+        ];
+        for (alias, expected) in aliases {
+            assert_eq!(canonical_command_id(alias), expected, "alias {alias}");
+            // Every target must be an actual bucode command.
+            assert!(
+                find(expected).is_some(),
+                "alias {alias} targets unknown command {expected}"
+            );
+        }
+        // Internal ids and unknown ids pass through unchanged.
+        assert_eq!(canonical_command_id("file.save"), "file.save");
+        assert_eq!(canonical_command_id("sample.extension"), "sample.extension");
     }
 }

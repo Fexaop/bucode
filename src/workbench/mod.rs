@@ -31,7 +31,7 @@ use std::rc::Rc;
 
 use blenderui::prelude::*;
 
-use crate::model::commands::CommandGroup;
+use crate::model::commands::{CommandGroup, canonical_command_id};
 use crate::model::document::{
     CaseTransform, DocumentChange, FindMatch, LineCommentMode, Position, Selection, TextDocument,
     display_col, raw_col_for_display,
@@ -4279,6 +4279,7 @@ impl Workbench {
         self.menu = None;
         self.editor_tab_menu = None;
         self.context_menu = None;
+        let id = canonical_command_id(id);
         match id {
             "file.new" => self.new_untitled(),
             "file.open_file" => {

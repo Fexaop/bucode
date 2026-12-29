@@ -19643,7 +19643,7 @@ fn expand_and_shrink_selection_use_local_smart_select_without_lsp() {
 
         let mut expand = |expected: Selection| {
             h.update(cx, |wb, window, cx| {
-                wb.execute_command("editor.expand_selection_range", window, cx);
+                wb.execute_command("editor.action.smartSelect.expand", window, cx);
             });
             cx.draw(w);
             assert_eq!(wb(&h, cx).docs[0].doc.selection, expected);
@@ -19655,7 +19655,7 @@ fn expand_and_shrink_selection_use_local_smart_select_without_lsp() {
         expand(Selection::between(Position::new(0, 0), Position::new(1, 6)));
         // Expanding past the full document is a no-op.
         h.update(cx, |wb, window, cx| {
-            wb.execute_command("editor.expand_selection_range", window, cx);
+            wb.execute_command("editor.action.smartSelect.expand", window, cx);
         });
         cx.draw(w);
         assert_eq!(
@@ -19665,7 +19665,7 @@ fn expand_and_shrink_selection_use_local_smart_select_without_lsp() {
 
         let mut shrink = |expected: Selection| {
             h.update(cx, |wb, window, cx| {
-                wb.execute_command("editor.shrink_selection_range", window, cx);
+                wb.execute_command("editor.action.smartSelect.shrink", window, cx);
             });
             cx.draw(w);
             assert_eq!(wb(&h, cx).docs[0].doc.selection, expected);
@@ -19675,7 +19675,7 @@ fn expand_and_shrink_selection_use_local_smart_select_without_lsp() {
         shrink(Selection::between(Position::new(0, 3), Position::new(0, 6)));
         // Shrinking past the word restores the starting cursor.
         h.update(cx, |wb, window, cx| {
-            wb.execute_command("editor.shrink_selection_range", window, cx);
+            wb.execute_command("editor.action.smartSelect.shrink", window, cx);
         });
         cx.draw(w);
         {
