@@ -694,6 +694,68 @@ fn string_list(v: &Value) -> Vec<String> {
     }
 }
 
+/// All accepted spellings for `key`, canonical first. Unknown keys map to a
+/// single-element slice containing only `key`.
+pub fn setting_key_group(key: &str) -> Vec<&str> {
+    for &(_, group) in SETTING_KEYS {
+        if group.contains(&key) {
+            return group.to_vec();
+        }
+    }
+    vec![key]
+}
+
+/// Look up a setting in a raw settings object, accepting any known alias
+/// spelling as either a flat or dotted nested key.
+pub fn value_setting<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+    let obj = value.as_object()?;
+    for candidate in setting_key_group(key) {
+        if let Some(found) = obj.get(candidate) {
+            return Some(found);
+        }
+        if candidate.contains('.') {
+            let mut cursor: &Value = value;
+            let mut found = true;
+            for part in candidate.split('.') {
+                match cursor.as_object().and_then(|o| o.get(part)) {
+                    Some(next) => cursor = next,
+                    None => {
+                        found = false;
+                        break;
+                    }
+                }
+            }
+            if found {
+                return Some(cursor);
+            }
+        }
+    }
+    None
+}
+
+/// Whether a raw settings object explicitly defines `key` (or an alias).
+pub fn value_has_setting(value: &Value, key: &str) -> bool {
+    value_setting(value, key).is_some()
+}
+
+/// Parse one settings file for UI inspection. Missing, malformed, or
+/// non-object files yield an empty object rather than an error so the
+/// Settings page can still render.
+pub fn settings_file_values(path: &Path) -> Value {
+    match read_settings_text(path) {
+        Ok(text) => match parse_jsonc(&text) {
+            Ok(value) if value.is_object() => value,
+            _ => Value::Object(Map::new()),
+        },
+        Err(_) => Value::Object(Map::new()),
+    }
+}
+
+/// Whether a settings file explicitly defines `key` or one of its aliases.
+pub fn settings_file_has_key(path: &Path, key: &str) -> bool {
+    value_has_setting(&settings_file_values(path), key)
+}
+
 /// Merge one setting into a settings.json file (creating it only when missing
 /// or empty), keeping all other keys. Malformed or non-object existing JSON is
 /// an error and is left untouched rather than overwritten.
@@ -715,6 +777,17 @@ pub fn write_setting_file(path: &Path, key: &str, value: Value) -> Result<(), St
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
     if let Some(obj) = root.as_object_mut() {
+        // Drop stale alias spellings so the file does not keep two conflicting
+        // values (the first alias in SETTING_KEYS would otherwise win on load).
+        for alias in setting_key_group(key) {
+            if alias != key {
+                obj.remove(alias);
+                if alias.contains('.') {
+                    let parts: Vec<&str> = alias.split('.').collect();
+                    remove_nested_key(obj, &parts);
+                }
+            }
+        }
         obj.insert(key.to_string(), value);
     }
     let pretty = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
@@ -755,12 +828,15 @@ pub fn delete_setting_file(path: &Path, key: &str) -> Result<(), String> {
     }
     let removed = match root.as_object_mut() {
         Some(obj) => {
-            let removed_flat = obj.remove(key).is_some();
-            removed_flat
-                || (key.contains('.') && {
-                    let parts: Vec<&str> = key.split('.').collect();
-                    remove_nested_key(obj, &parts)
-                })
+            let mut removed_any = false;
+            for candidate in setting_key_group(key) {
+                removed_any |= obj.remove(candidate).is_some();
+                if candidate.contains('.') {
+                    let parts: Vec<&str> = candidate.split('.').collect();
+                    removed_any |= remove_nested_key(obj, &parts);
+                }
+            }
+            removed_any
         }
         None => false,
     };
@@ -1081,6 +1157,53 @@ mod tests {
             &mut warnings,
         );
         assert!(!s.activity_bar_visible);
+    }
+
+    #[test]
+    fn scope_presence_and_reset_understand_aliases_and_nested_keys() {
+        let dir = temp_dir("scope-presence");
+        let path = dir.join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{
+                "theme": "Light Modern",
+                "wordWrap": "on",
+                "sample": { "nested": 1, "keep": 2 }
+            }"#,
+        )
+        .unwrap();
+        assert!(settings_file_has_key(&path, "workbench.colorTheme"));
+        assert!(value_has_setting(
+            &settings_file_values(&path),
+            "editor.wordWrap"
+        ));
+        assert!(settings_file_has_key(&path, "sample.nested"));
+        assert!(!settings_file_has_key(&path, "editor.minimap.enabled"));
+
+        // Resetting a canonical key removes every alias spelling.
+        std::fs::write(
+            &path,
+            r#"{ "workbench.colorTheme": "Dark", "theme": "Light" }"#,
+        )
+        .unwrap();
+        delete_setting_file(&path, "workbench.colorTheme").unwrap();
+        let root = parse_jsonc(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(root.get("workbench.colorTheme").is_none());
+        assert!(root.get("theme").is_none());
+
+        // Writing one spelling drops stale alias spellings from the same group.
+        std::fs::write(&path, r#"{ "theme": "Light Modern", "keep": true }"#).unwrap();
+        write_setting_file(
+            &path,
+            "workbench.colorTheme",
+            Value::String("Monokai".into()),
+        )
+        .unwrap();
+        let root = parse_jsonc(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(root.get("theme").is_none());
+        assert_eq!(root["workbench.colorTheme"], "Monokai");
+        assert_eq!(root["keep"], true);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

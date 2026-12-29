@@ -203,7 +203,9 @@ unchanged (for example `editor.action.addCommentLine`,
 
 Settings are parsed from JSONC layers (user, `.vscode/settings.json`,
 `.bucode/settings.json`) with alias normalization before merging. The settings
-UI currently edits a subset (`partial`); aliases are accepted on every layer.
+UI currently edits a subset (`partial`); aliases are accepted on every layer,
+modified rows are marked per selected scope, and resetting a row removes all
+alias spellings from that scope.
 
 | Canonical key | Accepted aliases | Default | Scope | Status |
 | --- | --- | --- | --- | --- |
@@ -232,8 +234,8 @@ UI currently edits a subset (`partial`); aliases are accepted on every layer.
 | `bucode.debugAdapters` | `debugAdapters` | `{}` | user, workspace | implemented |
 
 Known settings gaps (Workstream 2.2): language-specific overrides,
-folder/remote scopes, schema metadata/descriptions in the UI, profile sync,
-and `onDidChangeConfiguration` coverage for every key remain `partial`/`gap`.
+folder/remote scopes, schema metadata/validation, profile sync, and
+`onDidChangeConfiguration` coverage for every key remain `partial`/`gap`.
 
 ## Keybindings, context keys, and menus
 

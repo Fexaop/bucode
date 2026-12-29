@@ -11754,6 +11754,92 @@ fn settings_view_opens_from_bottom_gear_has_scope_search_and_toggles() {
 }
 
 #[test]
+fn settings_view_marks_modified_rows_and_resets_scope_values() {
+    let dir = temp_dir("settings-reset");
+    std::fs::write(dir.join("a.txt"), "hello\n").unwrap();
+    let file = dir.join("a.txt");
+    let cfg = temp_config("settings-reset");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    std::fs::create_dir_all(dir.join(".bucode")).unwrap();
+    // User uses an alias spelling; workspace uses the canonical key.
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        r#"{ "theme": "Light Modern", "editor.wordWrap": "on" }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join(".bucode/settings.json"),
+        r#"{ "editor.minimap.enabled": false }"#,
+    )
+    .unwrap();
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("preferences.open_settings_ui", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.settings.theme, Theme::Light);
+            assert!(wb.settings.word_wrap);
+            // Workspace override is active even while the UI shows User scope.
+            assert!(!wb.settings.minimap);
+        }
+        assert!(
+            cx.element_bounds(w, "settings-reset-workbench.colorTheme")
+                .is_some(),
+            "alias key should mark color theme modified in User scope"
+        );
+        assert!(cx
+            .element_bounds(w, "settings-reset-editor.wordWrap")
+            .is_some());
+        assert!(cx
+            .element_bounds(w, "settings-reset-editor.minimap.enabled")
+            .is_none());
+
+        // Reset removes the alias key without toggling the row itself.
+        let reset = cx
+            .element_bounds(w, "settings-reset-workbench.colorTheme")
+            .unwrap();
+        cx.simulate_click(w, reset.origin.x + 8.0, reset.origin.y + 8.0);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.settings.theme, Theme::Dark);
+            assert!(wb.settings.word_wrap);
+        }
+        let user_text = std::fs::read_to_string(cfg.join("User/settings.json")).unwrap();
+        assert!(!user_text.contains("theme"), "{user_text}");
+        assert!(user_text.contains("editor.wordWrap"), "{user_text}");
+        assert!(cx
+            .element_bounds(w, "settings-reset-workbench.colorTheme")
+            .is_none());
+
+        // Workspace scope shows its own modified indicator and reset.
+        let scope = cx.element_bounds(w, "settings-scope-workspace").unwrap();
+        cx.simulate_click(w, scope.origin.x + 20.0, scope.origin.y + 10.0);
+        cx.draw(w);
+        assert!(cx
+            .element_bounds(w, "settings-reset-workbench.colorTheme")
+            .is_none());
+        assert!(cx
+            .element_bounds(w, "settings-reset-editor.minimap.enabled")
+            .is_some());
+        let reset = cx
+            .element_bounds(w, "settings-reset-editor.minimap.enabled")
+            .unwrap();
+        cx.simulate_click(w, reset.origin.x + 8.0, reset.origin.y + 8.0);
+        cx.draw(w);
+        assert!(wb(&h, cx).settings.minimap);
+        let ws_text = std::fs::read_to_string(dir.join(".bucode/settings.json")).unwrap();
+        assert!(!ws_text.contains("editor.minimap.enabled"), "{ws_text}");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn keybindings_view_records_searches_conflicts_resets_and_closes() {
     let dir = temp_dir("keybindings-ui");
     std::fs::write(dir.join("a.txt"), "hello\n").unwrap();
