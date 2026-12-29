@@ -1556,12 +1556,19 @@ pub(super) enum ExtClipboardOp {
 pub enum ContextMenuTarget {
     Editor,
     EditorTab { group: usize, doc: usize },
+    WebviewTab { panel_id: String },
     Explorer { path: PathBuf, is_dir: bool },
     ExtTreeItem {
         view_id: String,
         handle: String,
         context_value: Option<String>,
         resource_uri: Option<String>,
+    },
+    /// Contributed menu opened from an arbitrary workbench surface.
+    ExtMenu {
+        location: String,
+        ctx: KeyContext,
+        args: Vec<Value>,
     },
 }
 
@@ -1807,6 +1814,8 @@ pub struct ExtWebviewPanel {
     pub html: String,
     pub received_messages: Vec<Value>,
     pub sent_messages: Vec<Value>,
+    /// Backing file for custom editors opened through `CustomEditorProvider`.
+    pub resource_path: Option<PathBuf>,
 }
 
 /// State for a contributed `type: "webview"` sidebar view.
@@ -1935,6 +1944,8 @@ pub struct Workbench {
     pub menu: Option<CommandGroup>,
     /// Editor group tab "..." menu: (group, x, y).
     pub editor_tab_menu: Option<(usize, f32, f32)>,
+    /// Expanded submenus inside the editor tab overflow menu.
+    pub editor_tab_menu_submenus: Vec<String>,
     /// Editor/Explorer right-click context menu.
     pub context_menu: Option<ContextMenuState>,
     /// Target metadata for the active Explorer new/rename input prompt.
@@ -2058,6 +2069,7 @@ pub struct Workbench {
     pub git_branches: Vec<String>,
     pub scm_amend: bool,
     pub scm_more_open: bool,
+    pub scm_more_submenus: Vec<String>,
     pub scm_message: String,
     git_root: Option<PathBuf>,
     git_generation: u64,
@@ -2229,6 +2241,7 @@ impl Workbench {
             overlay: Overlay::None,
             menu: None,
             editor_tab_menu: None,
+            editor_tab_menu_submenus: Vec::new(),
             context_menu: None,
             explorer_prompt: None,
             find: FindState::default(),
@@ -2328,6 +2341,7 @@ impl Workbench {
             git_branches: Vec::new(),
             scm_amend: false,
             scm_more_open: false,
+            scm_more_submenus: Vec::new(),
             scm_message: String::new(),
             git_root: None,
             git_generation: 0,
@@ -2911,6 +2925,7 @@ impl Workbench {
                 self.resize_drag = None;
             }
             self.editor_tab_menu = None;
+            self.editor_tab_menu_submenus.clear();
         }
     }
 
@@ -3180,6 +3195,7 @@ impl Workbench {
 
     fn tab_menu_reset(&mut self) {
         self.editor_tab_menu = None;
+        self.editor_tab_menu_submenus.clear();
         self.context_menu = None;
     }
 
@@ -3829,6 +3845,7 @@ impl Workbench {
         self.active = None;
         self.split = None;
         self.editor_tab_menu = None;
+        self.editor_tab_menu_submenus.clear();
         self.completion = None;
         self.hover = None;
         self.signature_help = None;
@@ -4301,6 +4318,8 @@ impl Workbench {
                 if self.settings_open {
                     self.settings_open = false;
                     self.focus = FocusArea::Editor;
+                } else if let Some(panel_id) = self.active_webview.clone() {
+                    self.close_ext_webview(&panel_id, cx);
                 } else if let Some(idx) = self.active {
                     self.request_close_tab(idx);
                 }
@@ -6086,6 +6105,56 @@ impl Workbench {
             .lsp_id()
             .unwrap_or("plaintext")
             .to_string();
+        ctx
+    }
+
+    /// Context keys for an active webview panel or custom editor surface.
+    /// `activeWebviewPanelId` is set for regular webviews (whose resource
+    /// scheme is `webview-panel`); custom editors keep their backing file and
+    /// set `activeCustomEditorId` instead.
+    pub(crate) fn key_context_for_webview_panel(&self, panel: &ExtWebviewPanel) -> KeyContext {
+        if let Some(path) = panel.resource_path.as_deref() {
+            let mut ctx = self.key_context_for_path(path, false);
+            ctx.explorer_focus = false;
+            ctx.sidebar_focus = false;
+            ctx.editor_focus = true;
+            ctx.editor_text_focus = false;
+            ctx.extra.insert(
+                "activeCustomEditorId".to_string(),
+                serde_json::json!(panel.view_type),
+            );
+            ctx.extra.insert(
+                "resource".to_string(),
+                serde_json::json!(format!("file://{}", path.display())),
+            );
+            return ctx;
+        }
+        let mut ctx = self.key_context();
+        ctx.editor_focus = true;
+        ctx.editor_text_focus = false;
+        ctx.has_selection = false;
+        ctx.resource_scheme = "webview-panel".to_string();
+        ctx.resource_filename.clear();
+        ctx.resource_extname.clear();
+        ctx.resource_dirname.clear();
+        ctx.resource_path.clear();
+        ctx.resource_language.clear();
+        let empty_resource_fields = [
+            ("resourceScheme", serde_json::json!("webview-panel")),
+            ("resourceFilename", serde_json::json!("")),
+            ("resourceExtname", serde_json::json!("")),
+            ("resourceDirname", serde_json::json!("")),
+            ("resourcePath", serde_json::json!("")),
+            ("resourceLangId", serde_json::json!("")),
+            ("resource", serde_json::json!("")),
+            (
+                "activeWebviewPanelId",
+                serde_json::json!(panel.view_type),
+            ),
+        ];
+        for (key, value) in empty_resource_fields {
+            ctx.extra.insert(key.to_string(), value);
+        }
         ctx
     }
 

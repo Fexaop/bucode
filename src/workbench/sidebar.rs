@@ -158,9 +158,15 @@ impl Workbench {
                 div()
                     .id("activity-Remote")
                     .class("activity-item activity-small")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.status_message = Some("Remote: not connected".to_string());
-                        cx.notify();
+                    .on_click(cx.listener(|this, e: &ClickEvent, window, cx| {
+                        let (x, y) = window
+                            .bounds_of("activity-Remote")
+                            .map(|b| (b.origin.x, b.origin.y + b.size.height))
+                            .unwrap_or((e.down.position.x.0, e.down.position.y.0));
+                        if !this.open_remote_indicator_menu(x, y, cx) {
+                            this.status_message = Some("Remote: not connected".to_string());
+                            cx.notify();
+                        }
                     }))
                     .child(icons::icon(icons::REMOTE)),
             )

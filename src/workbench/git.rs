@@ -7,7 +7,9 @@ use std::thread;
 use blenderui::prelude::*;
 
 use crate::model::git::{self, GitChange};
+use crate::model::keymap::KeyContext;
 
+use super::extensions::serialize_path_uri;
 use super::icons;
 use super::{
     ConfirmAction, ConfirmState, FocusArea, Overlay, PaletteMode, SidebarView, Workbench,
@@ -344,6 +346,196 @@ impl Workbench {
         }
     }
 
+    fn scm_provider_context(&self) -> KeyContext {
+        let mut ctx = self.key_context();
+        ctx.sidebar_focus = true;
+        ctx.explorer_focus = false;
+        ctx.extra.insert(
+            "scmProvider".to_string(),
+            serde_json::json!("git"),
+        );
+        let root_uri = self
+            .workspace
+            .root
+            .as_deref()
+            .map(|root| format!("file://{}", root.to_string_lossy()))
+            .unwrap_or_default();
+        ctx.extra.insert(
+            "scmProviderRootUri".to_string(),
+            serde_json::json!(root_uri),
+        );
+        ctx
+    }
+
+    pub(super) fn scm_title_context(&self) -> KeyContext {
+        self.scm_provider_context()
+    }
+
+    fn scm_group_context(&self, group_id: &str) -> KeyContext {
+        let mut ctx = self.scm_provider_context();
+        ctx.extra.insert(
+            "scmResourceGroup".to_string(),
+            serde_json::json!(group_id),
+        );
+        ctx.extra.insert(
+            "git.activeResourceHasMergeConflicts".to_string(),
+            serde_json::json!(group_id == "merge"),
+        );
+        ctx
+    }
+
+    fn scm_resource_context(&self, group_id: &str, change: &GitChange) -> KeyContext {
+        let mut ctx = match self.workspace.root.as_deref() {
+            Some(root) => self.key_context_for_path(&root.join(&change.path), false),
+            None => self.key_context(),
+        };
+        ctx.explorer_focus = false;
+        ctx.sidebar_focus = true;
+        ctx.editor_focus = false;
+        ctx.editor_text_focus = false;
+        ctx.extra.insert(
+            "scmProvider".to_string(),
+            serde_json::json!("git"),
+        );
+        let root_uri = self
+            .workspace
+            .root
+            .as_deref()
+            .map(|root| format!("file://{}", root.to_string_lossy()))
+            .unwrap_or_default();
+        ctx.extra.insert(
+            "scmProviderRootUri".to_string(),
+            serde_json::json!(root_uri),
+        );
+        ctx.extra.insert(
+            "scmResourceGroup".to_string(),
+            serde_json::json!(group_id),
+        );
+        ctx.extra.insert(
+            "git.activeResourceHasMergeConflicts".to_string(),
+            serde_json::json!(group_id == "merge" || change.status == 'U'),
+        );
+        ctx
+    }
+
+    fn scm_group_label(group_id: &str) -> &'static str {
+        match group_id {
+            "index" => "Staged Changes",
+            "merge" => "Merge Changes",
+            _ => "Changes",
+        }
+    }
+
+    pub(super) fn scm_title_args(&self) -> Vec<serde_json::Value> {
+        let root = self.workspace.root.clone().unwrap_or_default();
+        vec![serde_json::json!({
+            "id": "git",
+            "label": "Git",
+            "rootUri": serialize_path_uri(&root),
+            "inputBox": {
+                "visible": true,
+                "value": self.scm_message.clone(),
+                "placeholder": "Message (Ctrl+Enter to commit)",
+                "enabled": true,
+                "readonly": false,
+            },
+            "statusBarCommands": [],
+            "count": self.git_status.change_count(),
+            "contextValue": "repository",
+        })]
+    }
+
+    fn scm_resource_state(
+        root: &Path,
+        change: &GitChange,
+        group_id: &str,
+    ) -> serde_json::Value {
+        let (resource_group_type, type_code) = match group_id {
+            "index" => (
+                1,
+                match change.status {
+                    'A' => 1, // INDEX_ADDED
+                    'D' => 2, // INDEX_DELETED
+                    'R' => 3, // INDEX_RENAMED
+                    'C' => 4, // INDEX_COPIED
+                    _ => 0,   // INDEX_MODIFIED
+                },
+            ),
+            "merge" => (0, 18), // Merge / BOTH_MODIFIED
+            _ => (
+                2,
+                match change.status {
+                    'M' => 5,  // MODIFIED
+                    'D' => 6,  // DELETED
+                    '?' => 7,  // UNTRACKED
+                    '!' => 8,  // IGNORED
+                    'T' => 11, // TYPE_CHANGED
+                    _ => 5,
+                },
+            ),
+        };
+        let context_value = if group_id == "merge" {
+            "conflict"
+        } else {
+            match change.status {
+                '?' => "untracked",
+                'A' => "added",
+                'D' => "deleted",
+                'R' => "renamed",
+                'C' => "copied",
+                _ => "modified",
+            }
+        };
+        let abs = root.join(&change.path);
+        let mut state = serde_json::json!({
+            "resourceUri": serialize_path_uri(&abs),
+            "resourceGroupType": resource_group_type,
+            "type": type_code,
+            "contextValue": context_value,
+        });
+        if matches!(change.status, 'R' | 'C') {
+            if let Some(orig) = change.orig_path.as_deref() {
+                state["original"] = serialize_path_uri(&root.join(orig));
+            }
+        }
+        state
+    }
+
+    fn scm_group_args(&self, group_id: &str) -> Vec<serde_json::Value> {
+        let root = self.workspace.root.clone().unwrap_or_default();
+        let unstaged_sorted;
+        let changes = match group_id {
+            "index" => &self.git_status.staged,
+            "merge" => &self.git_status.conflicts,
+            _ => {
+                unstaged_sorted = {
+                    let mut changes = self.git_status.unstaged.clone();
+                    changes.sort_by(|a, b| a.path.cmp(&b.path));
+                    changes
+                };
+                &unstaged_sorted
+            }
+        };
+        let states: Vec<serde_json::Value> = changes
+            .iter()
+            .map(|change| Self::scm_resource_state(&root, change, group_id))
+            .collect();
+        vec![serde_json::json!({
+            "id": group_id,
+            "label": Self::scm_group_label(group_id),
+            "resourceStates": states,
+        })]
+    }
+
+    fn scm_resource_args(
+        &self,
+        group_id: &str,
+        change: &GitChange,
+    ) -> Vec<serde_json::Value> {
+        let root = self.workspace.root.clone().unwrap_or_default();
+        vec![Self::scm_resource_state(&root, change, group_id)]
+    }
+
     pub(super) fn render_scm_body(&mut self, cx: &mut Context<Self>) -> Div {
         let mut body = div().id("scm-scroll").class("sidebar-body");
         if self.workspace.root.is_none() {
@@ -392,52 +584,67 @@ impl Workbench {
         if self.git_status.behind > 0 {
             branch_text.push_str(&format!(" ↓{}", self.git_status.behind));
         }
-        body = body.child(
-            div()
-                .class("scm-header")
-                .child(icons::icon(icons::SOURCE_CONTROL))
-                .child(
-                    div()
-                        .id("scm-branch")
-                        .class("scm-branch")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.refresh_git(cx);
-                            this.scm_more_open = false;
-                            this.open_palette(PaletteMode::Branches);
-                            cx.notify();
-                        }))
-                        .child(branch_text),
-                )
-                .child(
-                    div()
-                        .id("scm-refresh")
-                        .class("scm-refresh")
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.refresh_git(cx);
-                                cx.notify();
-                            }),
-                        )
-                        .child(icons::icon(icons::REFRESH)),
-                )
-                .child(
-                    div()
-                        .id("scm-more")
-                        .class(if self.scm_more_open {
-                            "scm-refresh active"
-                        } else {
-                            "scm-refresh"
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.scm_more_open = !this.scm_more_open;
-                            cx.notify();
-                        }))
-                        .child(icons::icon(icons::ELLIPSIS)),
-                ),
+        let title_ctx = self.scm_title_context();
+        let title_args = self.scm_title_args();
+        let title_inline = self.render_menu_inline_actions(
+            "scm/title",
+            &title_ctx,
+            &title_args,
+            "scm-title-action",
+            "scm-refresh scm-title-action",
+            cx,
         );
+        let mut scm_header = div()
+            .class("scm-header")
+            .child(icons::icon(icons::SOURCE_CONTROL))
+            .child(
+                div()
+                    .id("scm-branch")
+                    .class("scm-branch")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.refresh_git(cx);
+                        this.scm_more_open = false;
+                        this.scm_more_submenus.clear();
+                        this.open_palette(PaletteMode::Branches);
+                        cx.notify();
+                    }))
+                    .child(branch_text),
+            );
+        for action in title_inline {
+            scm_header = scm_header.child(action);
+        }
+        scm_header = scm_header
+            .child(
+                div()
+                    .id("scm-refresh")
+                    .class("scm-refresh")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.refresh_git(cx);
+                            cx.notify();
+                        }),
+                    )
+                    .child(icons::icon(icons::REFRESH)),
+            )
+            .child(
+                div()
+                    .id("scm-more")
+                    .class(if self.scm_more_open {
+                        "scm-refresh active"
+                    } else {
+                        "scm-refresh"
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.scm_more_open = !this.scm_more_open;
+                        this.scm_more_submenus.clear();
+                        cx.notify();
+                    }))
+                    .child(icons::icon(icons::ELLIPSIS)),
+            );
+        body = body.child(scm_header);
         if self.scm_more_open {
             let item = |id: &'static str, label: &'static str| {
                 div()
@@ -449,16 +656,19 @@ impl Workbench {
             menu = menu
                 .child(item("scm-fetch", "Fetch").on_click(cx.listener(|this, _, _, cx| {
                     this.scm_more_open = false;
+                    this.scm_more_submenus.clear();
                     this.run_git_action(GitAction::Fetch, cx);
                     cx.notify();
                 })))
                 .child(item("scm-pull", "Pull").on_click(cx.listener(|this, _, _, cx| {
                     this.scm_more_open = false;
+                    this.scm_more_submenus.clear();
                     this.run_git_action(GitAction::Pull, cx);
                     cx.notify();
                 })))
                 .child(item("scm-push", "Push").on_click(cx.listener(|this, _, _, cx| {
                     this.scm_more_open = false;
+                    this.scm_more_submenus.clear();
                     this.run_git_action(GitAction::Push, cx);
                     cx.notify();
                 })))
@@ -470,11 +680,13 @@ impl Workbench {
                 })))
                 .child(item("scm-stash-pop", "Pop Stash").on_click(cx.listener(|this, _, _, cx| {
                     this.scm_more_open = false;
+                    this.scm_more_submenus.clear();
                     this.run_git_action(GitAction::StashPop, cx);
                     cx.notify();
                 })))
                 .child(item("scm-new-branch", "Create Branch...").on_click(cx.listener(|this, _, _, cx| {
                     this.scm_more_open = false;
+                    this.scm_more_submenus.clear();
                     this.overlay = Overlay::Input(super::InputState {
                         title: "Create Branch".to_string(),
                         value: String::new(),
@@ -485,6 +697,13 @@ impl Workbench {
                     this.focus = FocusArea::Input;
                     cx.notify();
                 })));
+            let ext_rows = self.render_scm_title_overflow_extensions(cx);
+            if !ext_rows.is_empty() {
+                menu = menu.child(div().class("menu-sep"));
+                for row in ext_rows {
+                    menu = menu.child(row);
+                }
+            }
             body = body.child(menu);
         }
 
@@ -592,14 +811,14 @@ impl Workbench {
             );
         } else {
             if !conflicts.is_empty() {
-                body = body.child(self.render_git_section("Merge Changes", &conflicts, false, cx));
+                body = body.child(self.render_git_section("Merge Changes", "merge", &conflicts, cx));
             }
             if !staged.is_empty() {
-                body = body.child(self.render_git_section("Staged Changes", &staged, true, cx));
+                body = body.child(self.render_git_section("Staged Changes", "index", &staged, cx));
             }
             if !changes.is_empty() {
                 changes.sort_by(|a, b| a.path.cmp(&b.path));
-                body = body.child(self.render_git_section("Changes", &changes, false, cx));
+                body = body.child(self.render_git_section("Changes", "workingTree", &changes, cx));
             }
         }
         let ext_views = self.render_ext_container_views("scm", cx);
@@ -607,12 +826,14 @@ impl Workbench {
     }
 
     fn render_git_section(
-        &self,
+        &mut self,
         title: &str,
+        group_id: &str,
         changes: &[GitChange],
-        staged: bool,
         cx: &mut Context<Self>,
     ) -> Div {
+        let staged = group_id == "index";
+        let is_changes = group_id == "workingTree";
         let mut section = div().class("scm-section");
         let action = if staged {
             div()
@@ -625,7 +846,7 @@ impl Workbench {
                 .child("Unstage All")
         } else {
             div()
-                .id(if title == "Changes" { "scm-stage-all" } else { "scm-stage-merge" })
+                .id(if is_changes { "scm-stage-all" } else { "scm-stage-merge" })
                 .class("scm-section-action")
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.run_git_action(GitAction::StageAll, cx);
@@ -633,18 +854,44 @@ impl Workbench {
                 }))
                 .child("Stage All")
         };
-        section = section.child(
-            div()
-                .class("section-header scm-section-header")
-                .child(format!("{} ({})", title.to_uppercase(), changes.len()))
-                .child(action),
+        let group_ctx = self.scm_group_context(group_id);
+        let group_args = self.scm_group_args(group_id);
+        let group_inline = self.render_menu_inline_actions(
+            "scm/resourceGroup/context",
+            &group_ctx,
+            &group_args,
+            &format!("scm-group-action-{group_id}"),
+            "scm-refresh scm-group-action",
+            cx,
         );
+        let mut header = div()
+            .class("section-header scm-section-header")
+            .child(format!("{} ({})", title.to_uppercase(), changes.len()));
+        for el in group_inline {
+            header = header.child(el);
+        }
+        header = header.child(action);
+        let menu_ctx = group_ctx.clone();
+        let menu_args = group_args.clone();
+        header = header.on_context_menu(cx.listener(
+            move |this, e: &ContextMenuEvent, _, cx| {
+                cx.stop_propagation();
+                this.open_ext_menu_at(
+                    "scm/resourceGroup/context",
+                    &menu_ctx,
+                    menu_args.clone(),
+                    e.position.x.0,
+                    e.position.y.0,
+                    cx,
+                );
+            },
+        ));
+        section = section.child(header);
         for (i, change) in changes.iter().enumerate() {
             let path = change.path.clone();
             let status = change.status;
             let is_untracked = status == '?';
             let (name, dir) = split_change_path(&path);
-            let is_changes = title == "Changes";
             let row_id = if staged {
                 format!("scm-staged-{i}")
             } else if is_changes {
@@ -655,6 +902,16 @@ impl Workbench {
             let status_label = if status == '?' { 'U' } else { status };
             let lang = crate::model::syntax::Language::from_path(&path);
             let icon = self.file_icon_for(lang, Some(&path), &name);
+            let row_ctx = self.scm_resource_context(group_id, change);
+            let row_args = self.scm_resource_args(group_id, change);
+            let row_inline = self.render_menu_inline_actions(
+                "scm/resourceState/context",
+                &row_ctx,
+                &row_args,
+                &format!("scm-row-action-{group_id}-{i}"),
+                "scm-btn scm-row-action",
+                cx,
+            );
             let mut row = div()
                 .id(row_id)
                 .class("scm-row")
@@ -664,13 +921,32 @@ impl Workbench {
                         this.open_git_file(&path);
                         cx.notify();
                     }),
-                )
+                );
+            let menu_ctx = row_ctx.clone();
+            let menu_args = row_args.clone();
+            row = row.on_context_menu(cx.listener(
+                move |this, e: &ContextMenuEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.open_ext_menu_at(
+                        "scm/resourceState/context",
+                        &menu_ctx,
+                        menu_args.clone(),
+                        e.position.x.0,
+                        e.position.y.0,
+                        cx,
+                    );
+                },
+            ));
+            row = row
                 .child(icon)
                 .child(span().class("scm-name").child(name));
             if !dir.is_empty() {
                 row = row.child(span().class("scm-dir").child(dir));
             }
             row = row.child(div().class("scm-row-spacer"));
+            for el in row_inline {
+                row = row.child(el);
+            }
             if staged {
                 let p = change.path.clone();
                 let p_orig = change.orig_path.clone();

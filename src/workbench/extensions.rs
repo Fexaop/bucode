@@ -6741,10 +6741,7 @@ impl Workbench {
         if !inline_nodes.is_empty() || !overflow_nodes.is_empty() {
             let mut action_row = div().class("ext-view-actions");
             for node in inline_nodes {
-                let key = node
-                    .submenu
-                    .clone()
-                    .unwrap_or_else(|| node.command.clone());
+                let key = node.id_key.clone();
                 let tooltip = node.label.clone();
                 let icon_el = node
                     .icon
@@ -7383,6 +7380,7 @@ impl Workbench {
                 id: panel_id.clone(),
                 view_type: view_type.clone(),
                 title,
+                resource_path: Some(path.to_path_buf()),
                 ..Default::default()
             },
         );
@@ -7592,7 +7590,7 @@ fn custom_editor_panel_id(view_type: &str, path: &Path) -> String {
     )
 }
 
-fn serialize_path_uri(path: &Path) -> Value {
+pub(super) fn serialize_path_uri(path: &Path) -> Value {
     serde_json::json!({
         "$bucodeUri": true,
         "scheme": "file",
@@ -7611,9 +7609,21 @@ fn context_group_parts(group: &str) -> (&str, i64) {
 }
 
 #[derive(Clone)]
+enum MenuOwner {
+    Context(super::ContextMenuTarget),
+    ExtView,
+    EditorTab { group: usize },
+    ScmMore,
+}
+
+#[derive(Clone)]
 struct ContextMenuNode {
     command: String,
     submenu: Option<String>,
+    /// Unique DOM id suffix for this row. Repeated command/submenu
+    /// contributions in one menu (e.g. a `navigation` action repeated in an
+    /// overflow group) get a numeric suffix while the first keeps the raw id.
+    id_key: String,
     label: String,
     key: String,
     icon: Option<String>,
@@ -7645,8 +7655,10 @@ impl Workbench {
         order_counter: &mut usize,
     ) -> Vec<ContextMenuNode> {
         let mut nodes = Vec::new();
-        let mut seen_commands: HashSet<String> = HashSet::new();
-        let mut seen_submenus: HashSet<String> = HashSet::new();
+        // VS Code's MenuService preserves repeated contributions of the same
+        // command or submenu in one location (extensions rely on this to list
+        // a navigation command both inline and in the overflow group).
+        let mut occurrences: HashMap<String, usize> = HashMap::new();
         for ext in self
             .extensions
             .iter()
@@ -7662,9 +7674,15 @@ impl Workbench {
                 }
                 let submenu_id = menu.submenu.as_deref().map(str::trim).unwrap_or("");
                 if !submenu_id.is_empty() {
-                    if !seen_submenus.insert(submenu_id.to_string()) {
-                        continue;
-                    }
+                    let occurrence = occurrences
+                        .entry(format!("submenu:{submenu_id}"))
+                        .or_insert(0);
+                    *occurrence += 1;
+                    let id_key = if *occurrence == 1 {
+                        submenu_id.to_string()
+                    } else {
+                        format!("{submenu_id}-{occurrence}")
+                    };
                     let submenu = ext.submenus.iter().find(|s| s.id == submenu_id);
                     let label = submenu
                         .map(|s| s.label.clone())
@@ -7681,6 +7699,7 @@ impl Workbench {
                     nodes.push(ContextMenuNode {
                         command: String::new(),
                         submenu: Some(submenu_id.to_string()),
+                        id_key,
                         label,
                         key: String::new(),
                         icon,
@@ -7692,9 +7711,18 @@ impl Workbench {
                     });
                     continue;
                 }
-                if menu.command.is_empty() || !seen_commands.insert(menu.command.clone()) {
+                if menu.command.is_empty() {
                     continue;
                 }
+                let occurrence = occurrences
+                    .entry(format!("command:{}", menu.command))
+                    .or_insert(0);
+                *occurrence += 1;
+                let id_key = if *occurrence == 1 {
+                    menu.command.clone()
+                } else {
+                    format!("{}-{}", menu.command, occurrence)
+                };
                 let meta = self
                     .ext_commands
                     .iter()
@@ -7717,6 +7745,7 @@ impl Workbench {
                 nodes.push(ContextMenuNode {
                     command: menu.command.clone(),
                     submenu: None,
+                    id_key,
                     label,
                     key,
                     icon,
@@ -7732,10 +7761,57 @@ impl Workbench {
         nodes
     }
 
+    fn menu_submenus_mut(&mut self, owner: &MenuOwner) -> Option<&mut Vec<String>> {
+        match owner {
+            MenuOwner::Context(_) => self.context_menu.as_mut().map(|menu| &mut menu.submenus),
+            MenuOwner::ExtView => self.ext_view_menu.as_mut().map(|menu| &mut menu.submenus),
+            MenuOwner::EditorTab { .. } => Some(&mut self.editor_tab_menu_submenus),
+            MenuOwner::ScmMore => Some(&mut self.scm_more_submenus),
+        }
+    }
+
+    fn menu_click_args(&self, owner: &MenuOwner) -> Vec<Value> {
+        match owner {
+            MenuOwner::Context(target) => match target {
+                super::ContextMenuTarget::Editor => self
+                    .active_doc()
+                    .and_then(|open| open.doc.path.clone())
+                    .map(|path| vec![serialize_path_uri(&path)])
+                    .unwrap_or_default(),
+                super::ContextMenuTarget::EditorTab { doc, .. } => self
+                    .docs
+                    .get(*doc)
+                    .and_then(|open| open.doc.path.clone())
+                    .map(|path| vec![serialize_path_uri(&path)])
+                    .unwrap_or_default(),
+                super::ContextMenuTarget::WebviewTab { panel_id } => self
+                    .ext_webviews
+                    .get(panel_id)
+                    .and_then(|panel| panel.resource_path.as_deref())
+                    .map(|path| vec![serialize_path_uri(path)])
+                    .unwrap_or_default(),
+                super::ContextMenuTarget::Explorer { path, .. } => {
+                    vec![serialize_path_uri(path)]
+                }
+                super::ContextMenuTarget::ExtTreeItem {
+                    view_id, handle, ..
+                } => vec![serde_json::json!({
+                    "$bucodeTreeItem": true,
+                    "viewId": view_id,
+                    "handle": handle,
+                })],
+                super::ContextMenuTarget::ExtMenu { args, .. } => args.clone(),
+            },
+            MenuOwner::EditorTab { group } => self.editor_title_args_for_group(*group),
+            MenuOwner::ScmMore => self.scm_title_args(),
+            MenuOwner::ExtView => Vec::new(),
+        }
+    }
+
     fn render_menu_node(
         &self,
         node: &ContextMenuNode,
-        target: Option<ContextMenuTarget>,
+        owner: MenuOwner,
         open_submenus: &[String],
         cx: &mut Context<Self>,
     ) -> Div {
@@ -7744,18 +7820,27 @@ impl Workbench {
             .submenu
             .as_deref()
             .is_some_and(|id| open_submenus.iter().any(|open| open == id));
-        let row_id = if let Some(id) = node.submenu.as_deref() {
-            format!("menu-submenu-{id}")
-        } else if target.is_some() {
-            if node.is_extension {
-                format!("context-menu-ext-{}", node.command)
-            } else {
-                format!("context-menu-{}", node.command)
-            }
-        } else if node.is_extension {
-            format!("ext-view-menu-ext-{}", node.command)
+        let row_id = if node.submenu.is_some() {
+            format!("menu-submenu-{}", node.id_key)
         } else {
-            format!("ext-view-menu-{}", node.command)
+            match (&owner, node.is_extension) {
+                (MenuOwner::Context(_), true) => {
+                    format!("context-menu-ext-{}", node.id_key)
+                }
+                (MenuOwner::Context(_), false) => format!("context-menu-{}", node.id_key),
+                (MenuOwner::ExtView, true) => {
+                    format!("ext-view-menu-ext-{}", node.id_key)
+                }
+                (MenuOwner::ExtView, false) => format!("ext-view-menu-{}", node.id_key),
+                (MenuOwner::EditorTab { .. }, true) => {
+                    format!("editor-tab-menu-ext-{}", node.id_key)
+                }
+                (MenuOwner::EditorTab { .. }, false) => {
+                    format!("editor-tab-menu-{}", node.id_key)
+                }
+                (MenuOwner::ScmMore, true) => format!("scm-more-ext-{}", node.id_key),
+                (MenuOwner::ScmMore, false) => format!("scm-more-{}", node.id_key),
+            }
         };
         let mut row = div()
             .id(row_id)
@@ -7784,22 +7869,14 @@ impl Workbench {
             row = row.child(span().class("mkey").child(node.key.clone()));
         }
         if let Some(submenu_id) = node.submenu.clone() {
-            let target_kind = target.is_some();
+            let owner_toggle = owner.clone();
             row = row.on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
-                if target_kind {
-                    if let Some(menu) = this.context_menu.as_mut() {
-                        if menu.submenus.last().map(String::as_str) == Some(submenu_id.as_str()) {
-                            menu.submenus.pop();
-                        } else {
-                            menu.submenus.push(submenu_id.clone());
-                        }
-                    }
-                } else if let Some(menu) = this.ext_view_menu.as_mut() {
-                    if menu.submenus.last().map(String::as_str) == Some(submenu_id.as_str()) {
-                        menu.submenus.pop();
+                if let Some(submenus) = this.menu_submenus_mut(&owner_toggle) {
+                    if submenus.last().map(String::as_str) == Some(submenu_id.as_str()) {
+                        submenus.pop();
                     } else {
-                        menu.submenus.push(submenu_id.clone());
+                        submenus.push(submenu_id.clone());
                     }
                 }
                 cx.notify();
@@ -7807,46 +7884,40 @@ impl Workbench {
         } else {
             let click_command = node.command.clone();
             let is_extension = node.is_extension;
-            let click_target = target.clone();
+            let click_owner = owner.clone();
             row = row.on_click(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
-                if click_target.is_none() {
-                    this.ext_view_menu = None;
-                    this.queue_view_command(&click_command, cx);
-                    return;
+                match &click_owner {
+                    MenuOwner::ExtView => {
+                        this.ext_view_menu = None;
+                        this.queue_view_command(&click_command, cx);
+                        return;
+                    }
+                    MenuOwner::Context(_) => {
+                        this.context_menu = None;
+                    }
+                    MenuOwner::EditorTab { group } => {
+                        this.editor_tab_menu = None;
+                        this.editor_tab_menu_submenus.clear();
+                        if this.split.is_some() {
+                            this.focus_editor_group(*group);
+                        }
+                    }
+                    MenuOwner::ScmMore => {
+                        this.scm_more_open = false;
+                        this.scm_more_submenus.clear();
+                    }
                 }
-                this.context_menu = None;
-                if let Some(ContextMenuTarget::EditorTab { group, doc }) =
-                    click_target.as_ref()
+                if let MenuOwner::Context(super::ContextMenuTarget::EditorTab {
+                    group,
+                    doc,
+                }) = &click_owner
                 {
                     this.focus_editor_group(*group);
                     this.activate_doc(*doc);
                 }
                 if is_extension {
-                    let args = match click_target.as_ref() {
-                        Some(ContextMenuTarget::Editor) => this
-                            .active_doc()
-                            .and_then(|open| open.doc.path.clone())
-                            .map(|path| vec![serialize_path_uri(&path)])
-                            .unwrap_or_default(),
-                        Some(ContextMenuTarget::EditorTab { doc, .. }) => this
-                            .docs
-                            .get(*doc)
-                            .and_then(|open| open.doc.path.clone())
-                            .map(|path| vec![serialize_path_uri(&path)])
-                            .unwrap_or_default(),
-                        Some(ContextMenuTarget::Explorer { path, .. }) => {
-                            vec![serialize_path_uri(path)]
-                        }
-                        Some(ContextMenuTarget::ExtTreeItem {
-                            view_id, handle, ..
-                        }) => vec![serde_json::json!({
-                            "$bucodeTreeItem": true,
-                            "viewId": view_id,
-                            "handle": handle,
-                        })],
-                        _ => Vec::new(),
-                    };
+                    let args = this.menu_click_args(&click_owner);
                     this.run_extension_command_with_args(&click_command, args, cx);
                 } else {
                     this.execute_command(&click_command, window, cx);
@@ -7864,7 +7935,7 @@ impl Workbench {
                     for child in &node.children {
                         children = children.child(self.render_menu_node(
                             child,
-                            target.clone(),
+                            owner.clone(),
                             open_submenus,
                             cx,
                         ));
@@ -7904,6 +7975,320 @@ impl Workbench {
         !has_entries
     }
 
+    pub(super) fn open_ext_menu_at(
+        &mut self,
+        location: &str,
+        ctx: &crate::model::keymap::KeyContext,
+        args: Vec<Value>,
+        x: f32,
+        y: f32,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut order_counter = 1000usize;
+        let nodes = self.build_menu_nodes(location, ctx, 0, &mut order_counter);
+        if nodes.is_empty() {
+            return false;
+        }
+        self.context_menu = Some(super::ContextMenuState {
+            x,
+            y,
+            target: super::ContextMenuTarget::ExtMenu {
+                location: location.to_string(),
+                ctx: ctx.clone(),
+                args,
+            },
+            submenus: Vec::new(),
+        });
+        cx.notify();
+        true
+    }
+
+    fn render_ext_inline_button(
+        &self,
+        node: &ContextMenuNode,
+        id: String,
+        class: &'static str,
+        ctx: &crate::model::keymap::KeyContext,
+        args: &[Value],
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut btn = div().id(id.clone()).class(class).title(node.label.clone());
+        if let Some(icon_el) = node.icon.as_deref().and_then(|icon| {
+            self.ext_command_icon_el(node.extension.as_deref(), icon)
+        }) {
+            btn = btn.child(icon_el);
+        } else {
+            let short: String = node.label.chars().take(24).collect();
+            btn = btn.child(span().class("ext-view-action-label").child(short));
+        }
+        if let Some(submenu_id) = node.submenu.clone() {
+            let open_ctx = ctx.clone();
+            let open_args = args.to_vec();
+            let click_id = id;
+            btn = btn.on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    let (x, y) = window
+                        .bounds_of(&click_id)
+                        .map(|b| (b.origin.x, b.origin.y + b.size.height))
+                        .unwrap_or((8.0, 8.0));
+                    this.open_ext_menu_at(
+                        &submenu_id,
+                        &open_ctx,
+                        open_args.clone(),
+                        x,
+                        y,
+                        cx,
+                    );
+                    cx.notify();
+                }),
+            );
+        } else if !node.command.is_empty() {
+            let click_command = node.command.clone();
+            let click_args = args.to_vec();
+            btn = btn.on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.run_extension_command_with_args(
+                        &click_command,
+                        click_args.clone(),
+                        cx,
+                    );
+                }),
+            );
+        }
+        btn
+    }
+
+    /// Render matching inline (`navigation`/`inline`) actions for a
+    /// contributed menu location.
+    pub(super) fn render_menu_inline_actions(
+        &self,
+        location: &str,
+        ctx: &crate::model::keymap::KeyContext,
+        args: &[Value],
+        id_prefix: &str,
+        class: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let mut order_counter = 1000usize;
+        let nodes = self.build_menu_nodes(location, ctx, 0, &mut order_counter);
+        let mut actions = Vec::new();
+        for node in nodes {
+            let base = context_group_parts(&node.group).0;
+            if base != "navigation" && base != "inline" {
+                continue;
+            }
+            let key = node.id_key.clone();
+            if key.is_empty() {
+                continue;
+            }
+            let id = format!("{id_prefix}-{key}");
+            actions.push(
+                self.render_ext_inline_button(&node, id, class, ctx, args, cx)
+                    .into_any_element(),
+            );
+        }
+        actions
+    }
+
+    fn editor_title_context_for_doc(
+        &self,
+        doc: Option<usize>,
+    ) -> crate::model::keymap::KeyContext {
+        if let Some(panel_id) = self.active_webview.as_deref() {
+            if let Some(panel) = self.ext_webviews.get(panel_id) {
+                return self.key_context_for_webview_panel(panel);
+            }
+        }
+        match doc {
+            Some(doc) => self.key_context_for_editor_tab(doc),
+            None => self.key_context(),
+        }
+    }
+
+    fn editor_title_args_for_doc(&self, doc: Option<usize>) -> Vec<Value> {
+        if let Some(panel_id) = self.active_webview.as_deref() {
+            if let Some(panel) = self.ext_webviews.get(panel_id) {
+                return panel
+                    .resource_path
+                    .as_deref()
+                    .map(|path| vec![serialize_path_uri(path)])
+                    .unwrap_or_default();
+            }
+        }
+        doc.and_then(|idx| self.docs.get(idx))
+            .and_then(|open| open.doc.path.clone())
+            .map(|path| vec![serialize_path_uri(&path)])
+            .unwrap_or_default()
+    }
+
+    fn editor_title_group_doc(&self, group: usize) -> Option<usize> {
+        if let Some(split) = self.split.as_ref() {
+            let g = split.groups.get(group)?;
+            if split.active_group == group {
+                return self
+                    .active
+                    .or(g.active)
+                    .or_else(|| g.tabs.first().copied());
+            }
+            g.active
+                .or_else(|| g.tabs.first().copied())
+                .filter(|&idx| idx < self.docs.len())
+        } else if group == 0 {
+            self.active
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn editor_title_args_for_group(&self, group: usize) -> Vec<Value> {
+        self.editor_title_args_for_doc(self.editor_title_group_doc(group))
+    }
+
+    pub(super) fn append_editor_title_inline_actions(
+        &mut self,
+        mut actions: Div,
+        group: usize,
+        doc_idx: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let ctx = self.editor_title_context_for_doc(doc_idx);
+        let args = self.editor_title_args_for_doc(doc_idx);
+        let mut order_counter = 1000usize;
+        let nodes = self.build_menu_nodes("editor/title", &ctx, 0, &mut order_counter);
+        for node in nodes {
+            let base = context_group_parts(&node.group).0;
+            if base != "navigation" && base != "inline" {
+                continue;
+            }
+            let key = node.id_key.clone();
+            if key.is_empty() {
+                continue;
+            }
+            let id = format!("editor-title-action-{group}-{key}");
+            actions = actions.child(self.render_ext_inline_button(
+                &node,
+                id,
+                "tabs-action editor-title-action",
+                &ctx,
+                &args,
+                cx,
+            ));
+        }
+        actions
+    }
+
+    pub(super) fn render_editor_title_overflow_extensions(
+        &mut self,
+        group: usize,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let ctx = self.editor_title_context_for_doc(self.editor_title_group_doc(group));
+        let mut order_counter = 1000usize;
+        let nodes = self.build_menu_nodes("editor/title", &ctx, 0, &mut order_counter);
+        let open_submenus = self.editor_tab_menu_submenus.clone();
+        let mut rows = Vec::new();
+        for node in nodes {
+            let base = context_group_parts(&node.group).0;
+            if base == "navigation" || base == "inline" {
+                continue;
+            }
+            rows.push(
+                self.render_menu_node(
+                    &node,
+                    MenuOwner::EditorTab { group },
+                    &open_submenus,
+                    cx,
+                )
+                .into_any_element(),
+            );
+        }
+        rows
+    }
+
+    pub(super) fn render_scm_title_overflow_extensions(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let ctx = self.scm_title_context();
+        let mut order_counter = 1000usize;
+        let nodes = self.build_menu_nodes("scm/title", &ctx, 0, &mut order_counter);
+        let open_submenus = self.scm_more_submenus.clone();
+        let mut rows = Vec::new();
+        for node in nodes {
+            let base = context_group_parts(&node.group).0;
+            if base == "navigation" || base == "inline" {
+                continue;
+            }
+            rows.push(
+                self.render_menu_node(&node, MenuOwner::ScmMore, &open_submenus, cx)
+                    .into_any_element(),
+            );
+        }
+        rows
+    }
+
+    pub(super) fn open_webview_context_menu(
+        &mut self,
+        webview_id: &str,
+        x: f32,
+        y: f32,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut ctx = self.key_context();
+        for (key, value) in [
+            ("webview", serde_json::json!(webview_id)),
+            ("webviewId", serde_json::json!(webview_id)),
+            ("webviewItem", serde_json::json!("")),
+            ("webviewItemValue", serde_json::json!("")),
+            ("webviewItemGroup", serde_json::json!("")),
+            ("webviewItemsUnion", serde_json::json!("")),
+            ("webviewItems", serde_json::json!([])),
+            ("listMultiSelection", serde_json::json!(false)),
+            ("listContiguousSelection", serde_json::json!(false)),
+        ] {
+            ctx.extra.insert(key.to_string(), value);
+        }
+        self.open_ext_menu_at("webview/context", &ctx, Vec::new(), x, y, cx)
+    }
+
+    pub(super) fn open_remote_indicator_menu(
+        &mut self,
+        x: f32,
+        y: f32,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut ctx = self.key_context();
+        for (key, value) in [
+            ("remoteName", serde_json::json!(false)),
+            ("hideConnectCommands", serde_json::json!(false)),
+            ("hideRebuildCommands", serde_json::json!(false)),
+            ("virtualWorkspace", serde_json::json!(false)),
+            ("canReopenLocally", serde_json::json!(false)),
+            ("canReopenInWSL", serde_json::json!(false)),
+            ("canReopenInSSH", serde_json::json!(false)),
+            ("canReopenInTunnel", serde_json::json!(false)),
+            ("createDevContainer", serde_json::json!(false)),
+            (
+                "gitOpenRepositoryCount",
+                serde_json::json!(if self.git_status.is_repo { 1 } else { 0 }),
+            ),
+        ] {
+            ctx.extra.insert(key.to_string(), value);
+        }
+        self.open_ext_menu_at(
+            "statusBar/remoteIndicator",
+            &ctx,
+            Vec::new(),
+            x,
+            y,
+            cx,
+        )
+    }
+
     pub(crate) fn render_context_menu_layer(&mut self, cx: &mut Context<Self>) -> Option<Div> {
         let state = self.context_menu.clone()?;
         let ctx = match &state.target {
@@ -7919,6 +8304,11 @@ impl Workbench {
             ContextMenuTarget::Explorer { path, is_dir } => {
                 self.key_context_for_path(path, *is_dir)
             }
+            ContextMenuTarget::WebviewTab { panel_id } => self
+                .ext_webviews
+                .get(panel_id)
+                .map(|panel| self.key_context_for_webview_panel(panel))
+                .unwrap_or_else(|| self.key_context()),
             ContextMenuTarget::ExtTreeItem {
                 view_id,
                 context_value,
@@ -7947,6 +8337,7 @@ impl Workbench {
                 }
                 ctx
             }
+            ContextMenuTarget::ExtMenu { ctx, .. } => ctx.clone(),
         };
         let (location, builtin_defs): (&str, &[(&str, &str)]) = match &state.target {
             ContextMenuTarget::Editor => (
@@ -7963,7 +8354,7 @@ impl Workbench {
                     ("selection.select_all", "9_cutcopypaste@40"),
                 ],
             ),
-            ContextMenuTarget::EditorTab { .. } => (
+            ContextMenuTarget::EditorTab { .. } | ContextMenuTarget::WebviewTab { .. } => (
                 "editor/title/context",
                 &[
                     ("file.close_editor", "0_close@10"),
@@ -7994,6 +8385,7 @@ impl Workbench {
                 ],
             ),
             ContextMenuTarget::ExtTreeItem { .. } => ("view/item/context", &[]),
+            ContextMenuTarget::ExtMenu { location, .. } => (location.as_str(), &[]),
         };
 
         let mut nodes: Vec<ContextMenuNode> = Vec::new();
@@ -8002,6 +8394,7 @@ impl Workbench {
                 nodes.push(ContextMenuNode {
                     command: cmd.id.to_string(),
                     submenu: None,
+                    id_key: cmd.id.to_string(),
                     label: cmd.title.to_string(),
                     key: cmd.keybinding.unwrap_or("").to_string(),
                     icon: None,
@@ -8048,7 +8441,7 @@ impl Workbench {
             last_group = Some(base_group);
             dropdown = dropdown.child(self.render_menu_node(
                 node,
-                Some(state.target.clone()),
+                MenuOwner::Context(state.target.clone()),
                 &state.submenus,
                 cx,
             ));
@@ -8104,8 +8497,8 @@ impl Workbench {
                 dropdown = dropdown.child(div().class("menu-sep"));
             }
             last_group = Some(base_group);
-            dropdown =
-                dropdown.child(self.render_menu_node(node, None, &state.submenus, cx));
+            dropdown = dropdown
+                .child(self.render_menu_node(node, MenuOwner::ExtView, &state.submenus, cx));
         }
         if nodes.is_empty() {
             dropdown = dropdown

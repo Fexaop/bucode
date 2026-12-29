@@ -15290,6 +15290,815 @@ exports.activate = async function (context) {
     let _ = std::fs::remove_dir_all(&cfg);
 }
 
+fn write_extension_surface_fixture(cfg: &Path) {
+    let ext_dir = cfg.join("extensions").join("surface-ext");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("package.json"),
+        r#"{
+            "name": "surface-ext",
+            "displayName": "Surface Extension",
+            "publisher": "acme",
+            "version": "1.0.0",
+            "main": "index.js",
+            "activationEvents": ["onStartupFinished"],
+            "contributes": {
+                "submenus": [
+                    { "id": "ext.scmSubmenu", "label": "SCM Submenu" },
+                    { "id": "ext.scmMoreSubmenu", "label": "SCM More Submenu" }
+                ],
+                "commands": [
+                    { "command": "ext.editorTitleInline", "title": "Editor Title Inline" },
+                    { "command": "ext.editorTitlePyInline", "title": "Editor Title Py Inline" },
+                    { "command": "ext.editorTitleMore", "title": "Editor Title More" },
+                    { "command": "ext.editorTitlePyMore", "title": "Editor Title Py More" },
+                    { "command": "ext.webviewTabMatch", "title": "Webview Tab Match" },
+                    { "command": "ext.webviewTabWrong", "title": "Webview Tab Wrong" },
+                    { "command": "ext.webviewTabSchemeWrong", "title": "Webview Tab Scheme Wrong" },
+                    { "command": "ext.webviewContextMatch", "title": "Webview Context Match" },
+                    { "command": "ext.webviewContextWrong", "title": "Webview Context Wrong" },
+                    { "command": "ext.webviewContextWrongViewId", "title": "Webview Context Wrong View Id" },
+                    { "command": "ext.openWebview", "title": "Open Test Webview" },
+                    { "command": "ext.remoteVisible", "title": "Remote Visible" },
+                    { "command": "ext.remoteNoRepo", "title": "Remote No Repo" },
+                    { "command": "ext.remoteRepo", "title": "Remote Repo" },
+                    { "command": "ext.remoteWrongWeb", "title": "Remote Wrong Web" },
+                    { "command": "ext.remoteWrongFolder", "title": "Remote Wrong Folder" },
+                    { "command": "ext.remoteWrongName", "title": "Remote Wrong Name" },
+                    { "command": "ext.remoteWrongHide", "title": "Remote Wrong Hide" },
+                    { "command": "ext.scmTitleInline", "title": "SCM Title Inline" },
+                    { "command": "ext.scmTitleMore", "title": "SCM Title More" },
+                    { "command": "ext.scmSubmenuItem", "title": "SCM Submenu Item" },
+                    { "command": "ext.scmMoreSubmenuItem", "title": "SCM More Submenu Item" },
+                    { "command": "ext.scmGroupInline", "title": "SCM Group Inline" },
+                    { "command": "ext.scmGroupWrong", "title": "SCM Group Wrong" },
+                    { "command": "ext.scmRowInline", "title": "SCM Row Inline" },
+                    { "command": "ext.scmRowMenu", "title": "SCM Row Menu" },
+                    { "command": "ext.scmRowWrongGroup", "title": "SCM Row Wrong Group" },
+                    { "command": "ext.scmMergeOnly", "title": "SCM Merge Only" }
+                ],
+                "menus": {
+                    "editor/title": [
+                        { "command": "ext.editorTitleInline", "when": "resourceExtname == .rs", "group": "navigation@1" },
+                        { "command": "ext.editorTitlePyInline", "when": "resourceExtname == .py", "group": "navigation@2" },
+                        { "command": "ext.editorTitleMore", "when": "resourceExtname == .rs", "group": "9_extra@1" },
+                        { "command": "ext.editorTitlePyMore", "when": "resourceExtname == .py", "group": "9_extra@2" }
+                    ],
+                    "editor/title/context": [
+                        { "command": "ext.webviewTabMatch", "when": "activeWebviewPanelId == test.webview && resourceScheme == webview-panel", "group": "1_modification@1" },
+                        { "command": "ext.webviewTabWrong", "when": "activeWebviewPanelId == other.webview", "group": "1_modification@2" },
+                        { "command": "ext.webviewTabSchemeWrong", "when": "activeWebviewPanelId == test.webview && resourceScheme == file", "group": "1_modification@3" }
+                    ],
+                    "webview/context": [
+                        { "command": "ext.webviewContextMatch", "when": "webview == test.webview && webviewId == test.webview", "group": "1_modification@1" },
+                        { "command": "ext.webviewContextWrong", "when": "webview == other.webview", "group": "1_modification@2" },
+                        { "command": "ext.webviewContextWrongViewId", "when": "webviewId == other.webview", "group": "1_modification@3" }
+                    ],
+                    "statusBar/remoteIndicator": [
+                        { "command": "ext.remoteVisible", "when": "!isWeb && workspaceFolderCount != 0 && !remoteName && !hideConnectCommands", "group": "1_remote@1" },
+                        { "command": "ext.remoteNoRepo", "when": "gitOpenRepositoryCount == 0", "group": "1_remote@2" },
+                        { "command": "ext.remoteRepo", "when": "gitOpenRepositoryCount == 1", "group": "1_remote@3" },
+                        { "command": "ext.remoteWrongWeb", "when": "isWeb", "group": "1_remote@4" },
+                        { "command": "ext.remoteWrongFolder", "when": "workspaceFolderCount == 0", "group": "1_remote@5" },
+                        { "command": "ext.remoteWrongName", "when": "remoteName", "group": "1_remote@6" },
+                        { "command": "ext.remoteWrongHide", "when": "hideConnectCommands", "group": "1_remote@7" }
+                    ],
+                    "scm/title": [
+                        { "command": "ext.scmTitleInline", "when": "scmProvider == git && scmProviderRootUri =~ /^file:/", "group": "navigation@1" },
+                        { "submenu": "ext.scmSubmenu", "when": "scmProvider == git && scmProviderRootUri =~ /^file:/", "group": "navigation@2" },
+                        { "command": "ext.scmTitleMore", "when": "scmProvider == git && scmProviderRootUri =~ /^file:/", "group": "9_extra@1" },
+                        { "submenu": "ext.scmMoreSubmenu", "when": "scmProvider == git && scmProviderRootUri =~ /^file:/", "group": "9_extra@2" }
+                    ],
+                    "ext.scmSubmenu": [
+                        { "command": "ext.scmSubmenuItem", "group": "1_sub@1" }
+                    ],
+                    "ext.scmMoreSubmenu": [
+                        { "command": "ext.scmMoreSubmenuItem", "group": "1_sub@1" }
+                    ],
+                    "scm/resourceGroup/context": [
+                        { "command": "ext.scmGroupInline", "when": "scmResourceGroup == index && scmProvider == git", "group": "inline@1" },
+                        { "command": "ext.scmGroupWrong", "when": "scmResourceGroup == merge && scmProvider == git", "group": "inline@2" }
+                    ],
+                    "scm/resourceState/context": [
+                        { "command": "ext.scmRowInline", "when": "scmResourceGroup == workingTree && scmProvider == git", "group": "inline@1" },
+                        { "command": "ext.scmRowMenu", "when": "scmResourceGroup == workingTree && scmProvider == git", "group": "1_modification@1" },
+                        { "command": "ext.scmRowWrongGroup", "when": "scmResourceGroup == index && scmProvider == git", "group": "1_modification@2" },
+                        { "command": "ext.scmMergeOnly", "when": "scmResourceGroup == merge && git.activeResourceHasMergeConflicts", "group": "1_modification@3" }
+                    ]
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("index.js"),
+        r#"
+const vscode = require('vscode');
+
+function show(text) {
+  vscode.window.showInformationMessage(String(text));
+}
+
+function uriSummary(uri) {
+  if (uri instanceof vscode.Uri) {
+    return 'uri|path=' + uri.path + '|fs=' + uri.fsPath;
+  }
+  return 'noturi|' + String(uri);
+}
+
+function stateSummary(state) {
+  return 'rgt=' + (state ? state.resourceGroupType : 'none') +
+    '|type=' + (state ? state.type : 'none') +
+    '|ctx=' + (state ? state.contextValue : 'none') +
+    '|' + uriSummary(state && state.resourceUri);
+}
+
+function controlSummary(sc) {
+  const root = sc && sc.rootUri;
+  return 'id=' + (sc ? sc.id : 'none') +
+    '|label=' + (sc ? sc.label : 'none') +
+    '|root=' + (root instanceof vscode.Uri ? 'uri' : 'noturi') +
+    '|rootPath=' + (root ? root.path : 'none') +
+    '|inputBox=' + (sc && sc.inputBox ? typeof sc.inputBox : 'none') +
+    '|statusBar=' + Boolean(sc && Array.isArray(sc.statusBarCommands));
+}
+
+exports.activate = function (context) {
+  const register = (command, handler) => {
+    context.subscriptions.push(vscode.commands.registerCommand(command, handler));
+  };
+  register('ext.editorTitleInline', (arg) => show('TITLE_INLINE|' + uriSummary(arg)));
+  register('ext.editorTitlePyInline', () => show('TITLE_PY_INLINE'));
+  register('ext.editorTitleMore', (arg) => show('TITLE_MORE|' + uriSummary(arg)));
+  register('ext.editorTitlePyMore', () => show('TITLE_PY_MORE'));
+  register('ext.openWebview', () => {
+    const panel = vscode.window.createWebviewPanel('test.webview', 'Test Webview', vscode.ViewColumn.One, {});
+    panel.webview.html = '<html><body><h1>Webview Context</h1><p>Panel</p></body></html>';
+  });
+  register('ext.webviewTabMatch', (...args) => show('WEBVIEW_TAB|argc=' + args.length));
+  register('ext.webviewTabWrong', () => show('WEBVIEW_TAB_WRONG'));
+  register('ext.webviewTabSchemeWrong', () => show('WEBVIEW_TAB_SCHEME_WRONG'));
+  register('ext.webviewContextMatch', (...args) => show('WEBVIEW_CTX|argc=' + args.length));
+  register('ext.webviewContextWrong', () => show('WEBVIEW_CTX_WRONG'));
+  register('ext.webviewContextWrongViewId', () => show('WEBVIEW_CTX_WRONG_VIEW'));
+  for (const id of [
+    'ext.remoteVisible',
+    'ext.remoteNoRepo',
+    'ext.remoteRepo',
+    'ext.remoteWrongWeb',
+    'ext.remoteWrongFolder',
+    'ext.remoteWrongName',
+    'ext.remoteWrongHide',
+  ]) {
+    register(id, (...args) => show('REMOTE|' + id + '|argc=' + args.length));
+  }
+  register('ext.scmTitleInline', (sc) => show('SCM_TITLE_INLINE|' + controlSummary(sc)));
+  register('ext.scmTitleMore', (sc) => show('SCM_TITLE_MORE|' + controlSummary(sc)));
+  register('ext.scmSubmenuItem', (sc) => show('SCM_SUB|inline|' + controlSummary(sc)));
+  register('ext.scmMoreSubmenuItem', (sc) => show('SCM_SUB|more|' + controlSummary(sc)));
+  register('ext.scmGroupInline', (group) => {
+    const states = group && Array.isArray(group.resourceStates) ? group.resourceStates : [];
+    show('SCM_GROUP|id=' + (group ? group.id : 'none') +
+      '|label=' + (group ? group.label : 'none') +
+      '|count=' + states.length +
+      '|' + stateSummary(states[0] || {}));
+  });
+  register('ext.scmGroupWrong', () => show('SCM_GROUP_WRONG'));
+  register('ext.scmRowInline', (state) => show('SCM_ROW|inline|' + stateSummary(state)));
+  register('ext.scmRowMenu', (state) => show('SCM_ROW|menu|' + stateSummary(state)));
+  register('ext.scmRowWrongGroup', () => show('SCM_ROW_WRONG_GROUP'));
+  register('ext.scmMergeOnly', () => show('SCM_MERGE_ONLY'));
+};
+"#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn extension_editor_title_webview_and_remote_indicator_menus() {
+    let dir = temp_dir("ext-surfaces");
+    let file = dir.join("sample.rs");
+    std::fs::write(&file, "fn main() {}\n").unwrap();
+    let file_text = file.to_string_lossy().into_owned();
+    let cfg = temp_config("ext-surfaces");
+    write_extension_surface_fixture(&cfg);
+    let timeout = std::time::Duration::from_secs(20);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        let ready = pump_until(cx, w, &h, timeout, |wb| {
+            wb.exthost_ready
+                && wb.ext_commands.iter().any(|c| c.command == "ext.editorTitleInline")
+                && wb.ext_commands.iter().any(|c| c.command == "ext.openWebview")
+                && wb.ext_commands.iter().any(|c| c.command == "ext.webviewContextMatch")
+                && wb.ext_commands.iter().any(|c| c.command == "ext.remoteVisible")
+        });
+        assert!(
+            ready,
+            "surface extension did not become ready; status={:?} output={:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).lsp_output
+        );
+        cx.draw(w);
+
+        // editor/title: inline actions follow resourceExtname and pass the
+        // active file URI revived to a vscode.Uri.
+        let inline_id = "editor-title-action-0-ext.editorTitleInline";
+        assert!(
+            wait_for_bounds(cx, w, inline_id, timeout),
+            "editor title inline action missing"
+        );
+        assert!(
+            cx.element_bounds(w, "editor-title-action-0-ext.editorTitlePyInline")
+                .is_none(),
+            "editor/title condition did not filter navigation action"
+        );
+        let inline = cx.element_bounds(w, inline_id).unwrap();
+        cx.simulate_click(w, inline.origin.x + 5.0, inline.origin.y + 5.0);
+        cx.draw(w);
+        let inline_needle = format!("TITLE_INLINE|uri|path={file_text}|fs={file_text}");
+        let inline_ran = pump_until(cx, w, &h, timeout, |wb| {
+            wb.lsp_output.iter().any(|line| line.contains(&inline_needle))
+        });
+        assert!(
+            inline_ran,
+            "editor title inline command did not receive File Uri: need {inline_needle:?}, output={:?}",
+            wb(&h, cx).lsp_output
+        );
+
+        // Non-inline editor/title actions live in the tab overflow menu.
+        let more = cx.element_bounds(w, "tab-more-0").expect("tab overflow button");
+        cx.simulate_click(w, more.origin.x + 8.0, more.origin.y + 8.0);
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "editor-tab-menu").is_some());
+        assert!(
+            cx.element_bounds(w, "editor-tab-menu-ext-ext.editorTitleMore")
+                .is_some(),
+            "editor/title overflow action missing; menu keys unavailable? output={:?}",
+            wb(&h, cx).lsp_output
+        );
+        assert!(
+            cx.element_bounds(w, "editor-tab-menu-ext-ext.editorTitlePyMore")
+                .is_none(),
+            "editor/title condition did not filter overflow action"
+        );
+        assert!(
+            cx.element_bounds(w, "editor-tab-menu-ext-ext.editorTitleInline")
+                .is_none(),
+            "inline editor/title action should not duplicate in overflow menu"
+        );
+        let more_row = cx
+            .element_bounds(w, "editor-tab-menu-ext-ext.editorTitleMore")
+            .unwrap();
+        cx.simulate_click(w, more_row.origin.x + 20.0, more_row.origin.y + 10.0);
+        cx.draw(w);
+        let more_needle = format!("TITLE_MORE|uri|path={file_text}|fs={file_text}");
+        let more_ran = pump_until(cx, w, &h, timeout, |wb| {
+            wb.context_menu.is_none()
+                && wb.lsp_output.iter().any(|line| line.contains(&more_needle))
+        });
+        assert!(
+            more_ran,
+            "editor/title overflow command did not receive File Uri: need {more_needle:?}, output={:?}",
+            wb(&h, cx).lsp_output
+        );
+
+        // Open a regular webview panel through the extension command.
+        let host = wb(&h, cx).exthost.clone().expect("extension host");
+        assert!(host.execute_command("ext.openWebview", 0));
+        let opened = pump_until(cx, w, &h, timeout, |wb| {
+            wb.ext_webviews.len() == 1 && wb.active_webview.is_some()
+        });
+        assert!(
+            opened,
+            "test webview panel did not open; output={:?}",
+            wb(&h, cx).lsp_output
+        );
+        cx.draw(w);
+        let panel_id = wb(&h, cx).active_webview.clone().unwrap();
+        let tab_id = format!("tab-webview-{panel_id}");
+        assert!(
+            wait_for_bounds(cx, w, &tab_id, timeout),
+            "webview tab missing: {tab_id}"
+        );
+
+        // editor/title/context on a webview tab sees activeWebviewPanelId and
+        // resourceScheme == webview-panel.
+        let tab = cx.element_bounds(w, &tab_id).unwrap();
+        cx.simulate_button(
+            w,
+            tab.origin.x + 20.0,
+            tab.origin.y + 12.0,
+            MouseButton::Right,
+        );
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "context-menu").is_some());
+        assert!(
+            cx.element_bounds(w, "context-menu-ext-ext.webviewTabMatch")
+                .is_some(),
+            "webview tab editor/title/context entry missing; output={:?}",
+            wb(&h, cx).lsp_output
+        );
+        assert!(
+            cx.element_bounds(w, "context-menu-ext-ext.webviewTabWrong")
+                .is_none(),
+            "webview tab context entry with wrong panel id leaked"
+        );
+        assert!(
+            cx.element_bounds(w, "context-menu-ext-ext.webviewTabSchemeWrong")
+                .is_none(),
+            "webview tab context entry with wrong resourceScheme leaked"
+        );
+        let tab_row = cx
+            .element_bounds(w, "context-menu-ext-ext.webviewTabMatch")
+            .unwrap();
+        cx.simulate_click(w, tab_row.origin.x + 20.0, tab_row.origin.y + 10.0);
+        cx.draw(w);
+        let tab_ran = pump_until(cx, w, &h, timeout, |wb| {
+            wb.context_menu.is_none()
+                && wb.lsp_output.iter().any(|line| line.contains("WEBVIEW_TAB|argc=0"))
+        });
+        assert!(
+            tab_ran,
+            "webview tab context command did not run with empty args; output={:?}",
+            wb(&h, cx).lsp_output
+        );
+
+        // webview/context inside the webview panel checks webview/webviewId.
+        let container_id = format!("webview-panel-{panel_id}");
+        assert!(
+            wait_for_bounds(cx, w, &container_id, timeout),
+            "webview container missing: {container_id}"
+        );
+        let container = cx.element_bounds(w, &container_id).unwrap();
+        cx.simulate_button(
+            w,
+            container.origin.x + 40.0,
+            container.origin.y + 40.0,
+            MouseButton::Right,
+        );
+        cx.draw(w);
+        assert!(
+            cx.element_bounds(w, "context-menu-ext-ext.webviewContextMatch")
+                .is_some(),
+            "webview/context matching entry missing; output={:?}",
+            wb(&h, cx).lsp_output
+        );
+        assert!(
+            cx.element_bounds(w, "context-menu-ext-ext.webviewContextWrong")
+                .is_none(),
+            "webview/context wrong webview id entry leaked"
+        );
+        assert!(
+            cx.element_bounds(w, "context-menu-ext-ext.webviewContextWrongViewId")
+                .is_none(),
+            "webview/context wrong webviewId entry leaked"
+        );
+        let context_row = cx
+            .element_bounds(w, "context-menu-ext-ext.webviewContextMatch")
+            .unwrap();
+        cx.simulate_click(w, context_row.origin.x + 20.0, context_row.origin.y + 10.0);
+        cx.draw(w);
+        let context_ran = pump_until(cx, w, &h, timeout, |wb| {
+            wb.context_menu.is_none()
+                && wb.lsp_output.iter().any(|line| line.contains("WEBVIEW_CTX|argc=0"))
+        });
+        assert!(
+            context_ran,
+            "webview/context command did not run with empty args; output={:?}",
+            wb(&h, cx).lsp_output
+        );
+
+        // statusBar/remoteIndicator in a non-git workspace sees the remote
+        // indicator context keys and filters false clauses.
+        let remote = cx.element_bounds(w, "status-remote").expect("status remote");
+        cx.simulate_click(w, remote.origin.x + 8.0, remote.origin.y + 8.0);
+        cx.draw(w);
+        assert!(
+            cx.element_bounds(w, "context-menu-ext-ext.remoteVisible")
+                .is_some(),
+            "remote indicator entry with satisfied when clause missing; output={:?}",
+            wb(&h, cx).lsp_output
+        );
+        assert!(
+            cx.element_bounds(w, "context-menu-ext-ext.remoteNoRepo")
+                .is_some(),
+            "remote indicator gitOpenRepositoryCount == 0 entry missing"
+        );
+        for absent in [
+            "ext.remoteRepo",
+            "ext.remoteWrongWeb",
+            "ext.remoteWrongFolder",
+            "ext.remoteWrongName",
+            "ext.remoteWrongHide",
+        ] {
+            assert!(
+                cx.element_bounds(w, &format!("context-menu-ext-{absent}"))
+                    .is_none(),
+                "remote indicator entry {absent} should be filtered out"
+            );
+        }
+        let remote_row = cx
+            .element_bounds(w, "context-menu-ext-ext.remoteVisible")
+            .unwrap();
+        cx.simulate_click(w, remote_row.origin.x + 20.0, remote_row.origin.y + 10.0);
+        cx.draw(w);
+        let remote_ran = pump_until(cx, w, &h, timeout, |wb| {
+            wb.context_menu.is_none()
+                && wb
+                    .lsp_output
+                    .iter()
+                    .any(|line| line.contains("REMOTE|ext.remoteVisible|argc=0"))
+        });
+        assert!(
+            remote_ran,
+            "remote indicator command did not run; output={:?}",
+            wb(&h, cx).lsp_output
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn extension_scm_and_remote_menus_receive_context_args() {
+    if !require_git("extension_scm_and_remote_menus_receive_context_args") {
+        return;
+    }
+    let dir = temp_dir("ext-scm-surfaces");
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    run(&["init", "-q"]);
+    run(&["config", "user.email", "test@example.com"]);
+    run(&["config", "user.name", "Test"]);
+    std::fs::write(dir.join("staged.txt"), "one\n").unwrap();
+    std::fs::write(dir.join("work.txt"), "one\n").unwrap();
+    run(&["add", "staged.txt", "work.txt"]);
+    run(&["commit", "-q", "-m", "initial"]);
+    std::fs::write(dir.join("staged.txt"), "two\n").unwrap();
+    run(&["add", "staged.txt"]);
+    std::fs::write(dir.join("work.txt"), "two\n").unwrap();
+    let root_text = dir.to_string_lossy().into_owned();
+    let staged_text = dir.join("staged.txt").to_string_lossy().into_owned();
+    let work_text = dir.join("work.txt").to_string_lossy().into_owned();
+    let cfg = temp_config("ext-scm-surfaces");
+    write_extension_surface_fixture(&cfg);
+    let timeout = std::time::Duration::from_secs(20);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&dir), &cfg);
+        let w = h.id;
+        let ready = pump_until(cx, w, &h, timeout, |wb| {
+            wb.exthost_ready
+                && wb.ext_commands.iter().any(|c| c.command == "ext.scmTitleInline")
+                && wb.ext_commands.iter().any(|c| c.command == "ext.scmRowInline")
+                && wb.ext_commands.iter().any(|c| c.command == "ext.scmGroupInline")
+                && wb.git_status.is_repo
+                && wb.git_status.staged.len() == 1
+                && wb.git_status.unstaged.len() == 1
+        });
+        assert!(
+            ready,
+            "SCM surface fixture not ready: git={:?} commands={:?} output={:?}",
+            wb(&h, cx).git_status,
+            wb(&h, cx).ext_commands,
+            wb(&h, cx).lsp_output
+        );
+        cx.draw(w);
+
+        // Open the Source Control sidebar.
+        cx.simulate_key_with(w, "", "g", true, true);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).sidebar, SidebarView::SourceControl);
+
+        // scm/title inline action receives the SourceControl arg.
+        let title_needle = format!(
+            "SCM_TITLE_INLINE|id=git|label=Git|root=uri|rootPath={root_text}|inputBox=object|statusBar=true"
+        );
+        let title_inline_id = "scm-title-action-ext.scmTitleInline";
+        assert!(
+            wait_for_bounds(cx, w, title_inline_id, timeout),
+            "SCM title inline action missing; status={:?}",
+            wb(&h, cx).status_message
+        );
+        let title_inline = cx.element_bounds(w, title_inline_id).unwrap();
+        cx.simulate_click(
+            w,
+            title_inline.origin.x + 5.0,
+            title_inline.origin.y + 5.0,
+        );
+        cx.draw(w);
+        let title_ran = pump_until(cx, w, &h, timeout, |wb| {
+            wb.lsp_output.iter().any(|line| line.contains(&title_needle))
+        });
+        assert!(
+            title_ran,
+            "scm/title inline args mismatch: expected {title_needle:?}, output={:?}",
+            wb(&h, cx).lsp_output
+        );
+
+        // Inline submenu opens at the contributed submenu location and passes
+        // the SCM title args through to the child command.
+        let inline_submenu_id = "scm-title-action-ext.scmSubmenu";
+        let inline_submenu = cx
+            .element_bounds(w, inline_submenu_id)
+            .expect("SCM title inline submenu");
+        cx.simulate_click(
+            w,
+            inline_submenu.origin.x + 5.0,
+            inline_submenu.origin.y + 5.0,
+        );
+        cx.draw(w);
+        let sub_row = cx
+            .element_bounds(w, "context-menu-ext-ext.scmSubmenuItem")
+            .expect("inline submenu child row");
+        cx.simulate_click(w, sub_row.origin.x + 20.0, sub_row.origin.y + 10.0);
+        cx.draw(w);
+        let inline_sub_needle = format!(
+            "SCM_SUB|inline|id=git|label=Git|root=uri|rootPath={root_text}|inputBox=object|statusBar=true"
+        );
+        let inline_sub_ran = pump_until(cx, w, &h, timeout, |wb| {
+            wb.context_menu.is_none()
+                && wb
+                    .lsp_output
+                    .iter()
+                    .any(|line| line.contains(&inline_sub_needle))
+        });
+        assert!(
+            inline_sub_ran,
+            "SCM inline submenu command args mismatch: expected {inline_sub_needle:?}, output={:?}",
+            wb(&h, cx).lsp_output
+        );
+
+        // scm/title overflow action and expansion of an overflow submenu.
+        let more = cx.element_bounds(w, "scm-more").expect("SCM more button");
+        cx.simulate_click(w, more.origin.x + 8.0, more.origin.y + 8.0);
+        cx.draw(w);
+        assert!(
+            cx.element_bounds(w, "scm-more-ext-ext.scmTitleMore")
+                .is_some(),
+            "scm/title overflow action missing; output={:?}",
+            wb(&h, cx).lsp_output
+        );
+        assert!(
+            cx.element_bounds(w, "scm-more-ext-ext.scmTitleInline")
+                .is_none(),
+            "inline scm/title action duplicated in overflow menu"
+        );
+        let more_submenu = cx
+            .element_bounds(w, "menu-submenu-ext.scmMoreSubmenu")
+            .expect("SCM overflow submenu row");
+        cx.simulate_click(
+            w,
+            more_submenu.origin.x + 20.0,
+            more_submenu.origin.y + 10.0,
+        );
+        cx.draw(w);
+        let more_submenu_child = cx
+            .element_bounds(w, "scm-more-ext-ext.scmMoreSubmenuItem")
+            .expect("SCM overflow submenu child row");
+        cx.simulate_click(
+            w,
+            more_submenu_child.origin.x + 20.0,
+            more_submenu_child.origin.y + 10.0,
+        );
+        cx.draw(w);
+        let more_sub_needle = format!(
+            "SCM_SUB|more|id=git|label=Git|root=uri|rootPath={root_text}|inputBox=object|statusBar=true"
+        );
+        let more_sub_ran = pump_until(cx, w, &h, timeout, |wb| {
+            !wb.scm_more_open
+                && wb
+                    .lsp_output
+                    .iter()
+                    .any(|line| line.contains(&more_sub_needle))
+        });
+        assert!(
+            more_sub_ran,
+            "SCM overflow submenu command args mismatch: expected {more_sub_needle:?}, output={:?}",
+            wb(&h, cx).lsp_output
+        );
+
+        let more = cx.element_bounds(w, "scm-more").expect("SCM more button");
+        cx.simulate_click(w, more.origin.x + 8.0, more.origin.y + 8.0);
+        cx.draw(w);
+        let more_row = cx
+            .element_bounds(w, "scm-more-ext-ext.scmTitleMore")
+            .expect("scm/title overflow row");
+        cx.simulate_click(w, more_row.origin.x + 20.0, more_row.origin.y + 10.0);
+        cx.draw(w);
+        let more_needle = format!(
+            "SCM_TITLE_MORE|id=git|label=Git|root=uri|rootPath={root_text}|inputBox=object|statusBar=true"
+        );
+        let more_ran = pump_until(cx, w, &h, timeout, |wb| {
+            !wb.scm_more_open
+                && wb.lsp_output.iter().any(|line| line.contains(&more_needle))
+        });
+        assert!(
+            more_ran,
+            "scm/title overflow args mismatch: expected {more_needle:?}, output={:?}",
+            wb(&h, cx).lsp_output
+        );
+
+        // scm/resourceGroup/context: inline action only on the index group.
+        let group_inline_id = "scm-group-action-index-ext.scmGroupInline";
+        assert!(
+            wait_for_bounds(cx, w, group_inline_id, timeout),
+            "index group inline action missing; status={:?}",
+            wb(&h, cx).status_message
+        );
+        assert!(
+            cx.element_bounds(w, "scm-group-action-workingTree-ext.scmGroupInline")
+                .is_none(),
+            "index-only group inline action leaked onto workingTree section"
+        );
+        assert!(
+            cx.element_bounds(w, "scm-group-action-index-ext.scmGroupWrong")
+                .is_none(),
+            "merge-only group inline action leaked onto index section"
+        );
+        let group_needle = format!(
+            "SCM_GROUP|id=index|label=Staged Changes|count=1|rgt=1|type=0|ctx=modified|uri|path={staged_text}|fs={staged_text}"
+        );
+        let group_inline = cx.element_bounds(w, group_inline_id).unwrap();
+        cx.simulate_click(
+            w,
+            group_inline.origin.x + 5.0,
+            group_inline.origin.y + 5.0,
+        );
+        cx.draw(w);
+        let group_ran = pump_until(cx, w, &h, timeout, |wb| {
+            wb.lsp_output.iter().any(|line| line.contains(&group_needle))
+        });
+        assert!(
+            group_ran,
+            "scm/resourceGroup/context inline args mismatch: expected {group_needle:?}, output={:?}",
+            wb(&h, cx).lsp_output
+        );
+
+        // Right-clicking the index header's Unstage All child bubbles to the
+        // section header and supplies the group arg.
+        let before_group_menu = wb(&h, cx)
+            .lsp_output
+            .iter()
+            .filter(|line| line.contains(&group_needle))
+            .count();
+        let unstage_all = cx.element_bounds(w, "scm-unstage-all").expect("unstage all");
+        cx.simulate_button(
+            w,
+            unstage_all.origin.x + 10.0,
+            unstage_all.origin.y + 8.0,
+            MouseButton::Right,
+        );
+        cx.draw(w);
+        assert!(
+            cx.element_bounds(w, "context-menu-ext-ext.scmGroupInline")
+                .is_some(),
+            "scm/resourceGroup/context entry missing on header right click; context={:?} output={:?}",
+            wb(&h, cx).context_menu,
+            wb(&h, cx).lsp_output
+        );
+        let group_row = cx
+            .element_bounds(w, "context-menu-ext-ext.scmGroupInline")
+            .unwrap();
+        cx.simulate_click(w, group_row.origin.x + 20.0, group_row.origin.y + 10.0);
+        cx.draw(w);
+        let group_menu_ran = pump_until(cx, w, &h, timeout, |wb| {
+            wb.context_menu.is_none()
+                && wb
+                    .lsp_output
+                    .iter()
+                    .filter(|line| line.contains(&group_needle))
+                    .count()
+                    > before_group_menu
+        });
+        assert!(
+            group_menu_ran,
+            "scm/resourceGroup/context menu command args mismatch: output={:?}",
+            wb(&h, cx).lsp_output
+        );
+
+        // scm/resourceState/context: row inline and right-click menu on the
+        // modified working tree file.
+        let row_inline_id = "scm-row-action-workingTree-0-ext.scmRowInline";
+        assert!(
+            wait_for_bounds(cx, w, row_inline_id, timeout),
+            "working tree row inline action missing; status={:?}",
+            wb(&h, cx).status_message
+        );
+        assert!(
+            cx.element_bounds(w, "scm-row-action-workingTree-0-ext.scmRowWrongGroup")
+                .is_none(),
+            "index-only row context action leaked into workingTree inline actions"
+        );
+        let row_inline_needle = format!(
+            "SCM_ROW|inline|rgt=2|type=5|ctx=modified|uri|path={work_text}|fs={work_text}"
+        );
+        let row_inline = cx.element_bounds(w, row_inline_id).unwrap();
+        cx.simulate_click(w, row_inline.origin.x + 5.0, row_inline.origin.y + 5.0);
+        cx.draw(w);
+        let row_inline_ran = pump_until(cx, w, &h, timeout, |wb| {
+            wb.lsp_output.iter().any(|line| line.contains(&row_inline_needle))
+        });
+        assert!(
+            row_inline_ran,
+            "scm/resourceState/context inline args mismatch: expected {row_inline_needle:?}, output={:?}",
+            wb(&h, cx).lsp_output
+        );
+
+        let row_needle = format!(
+            "SCM_ROW|menu|rgt=2|type=5|ctx=modified|uri|path={work_text}|fs={work_text}"
+        );
+        let row = cx.element_bounds(w, "scm-change-0").expect("working tree row");
+        cx.simulate_button(
+            w,
+            row.origin.x + 30.0,
+            row.origin.y + 10.0,
+            MouseButton::Right,
+        );
+        cx.draw(w);
+        assert!(
+            cx.element_bounds(w, "context-menu-ext-ext.scmRowMenu").is_some(),
+            "scm/resourceState/context menu entry missing; output={:?}",
+            wb(&h, cx).lsp_output
+        );
+        assert!(
+            cx.element_bounds(w, "context-menu-ext-ext.scmRowWrongGroup")
+                .is_none(),
+            "index-only row context menu entry leaked onto workingTree row"
+        );
+        assert!(
+            cx.element_bounds(w, "context-menu-ext-ext.scmMergeOnly")
+                .is_none(),
+            "merge-conflict-only row menu entry leaked onto workingTree row"
+        );
+        let row_menu = cx
+            .element_bounds(w, "context-menu-ext-ext.scmRowMenu")
+            .unwrap();
+        cx.simulate_click(w, row_menu.origin.x + 20.0, row_menu.origin.y + 10.0);
+        cx.draw(w);
+        let row_menu_ran = pump_until(cx, w, &h, timeout, |wb| {
+            wb.context_menu.is_none()
+                && wb.lsp_output.iter().any(|line| line.contains(&row_needle))
+        });
+        assert!(
+            row_menu_ran,
+            "scm/resourceState/context menu args mismatch: expected {row_needle:?}, output={:?}",
+            wb(&h, cx).lsp_output
+        );
+
+        // statusBar/remoteIndicator in a git repo reports
+        // gitOpenRepositoryCount == 1.
+        let remote = cx.element_bounds(w, "status-remote").expect("status remote");
+        cx.simulate_click(w, remote.origin.x + 8.0, remote.origin.y + 8.0);
+        cx.draw(w);
+        assert!(
+            cx.element_bounds(w, "context-menu-ext-ext.remoteVisible")
+                .is_some(),
+            "remote indicator common entry missing in repo workspace"
+        );
+        assert!(
+            cx.element_bounds(w, "context-menu-ext-ext.remoteRepo")
+                .is_some(),
+            "remote indicator gitOpenRepositoryCount == 1 entry missing"
+        );
+        assert!(
+            cx.element_bounds(w, "context-menu-ext-ext.remoteNoRepo")
+                .is_none(),
+            "remote indicator gitOpenRepositoryCount == 0 entry leaked in repo"
+        );
+        let remote_row = cx
+            .element_bounds(w, "context-menu-ext-ext.remoteRepo")
+            .unwrap();
+        cx.simulate_click(w, remote_row.origin.x + 20.0, remote_row.origin.y + 10.0);
+        cx.draw(w);
+        let remote_ran = pump_until(cx, w, &h, timeout, |wb| {
+            wb.context_menu.is_none()
+                && wb
+                    .lsp_output
+                    .iter()
+                    .any(|line| line.contains("REMOTE|ext.remoteRepo|argc=0"))
+        });
+        assert!(
+            remote_ran,
+            "remote indicator repo command did not run; output={:?}",
+            wb(&h, cx).lsp_output
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
 #[test]
 fn failed_extension_commands_and_menus_are_filtered_and_errors_report_reason() {
     let dir = temp_dir("ext-failed");

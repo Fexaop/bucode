@@ -3920,6 +3920,8 @@ const WORKBENCH_MENU_LOCATIONS = new Set([
   'scm/resourceState/context',
   'scm/resourceGroup/context',
   'scm/resourceFolder/context',
+  'webview/context',
+  'statusBar/remoteIndicator',
 ]);
 
 function resolveCommandIcon(rawIcon, extensionDir) {

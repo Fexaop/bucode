@@ -2725,6 +2725,31 @@ html, body {
   background: var(--selected);
 }
 
+.scm-more-menu .menu-row {
+  height: 22px;
+  padding: 0 10px;
+  font-size: 12px;
+  gap: 6px;
+}
+
+.scm-section-header {
+  gap: 4px;
+}
+
+.scm-group-action,
+.scm-title-action {
+  flex: none;
+}
+
+.scm-row .scm-row-action {
+  width: 20px;
+  height: 18px;
+}
+
+.scm-row .scm-row-action .ext-view-action-label {
+  display: none;
+}
+
 .scm-section {
   display: flex;
   flex-direction: column;

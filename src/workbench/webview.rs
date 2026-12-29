@@ -879,15 +879,27 @@ impl Workbench {
     }
 
     fn render_webview_surface(
+        &self,
         target: &WebviewTarget,
+        webview_id: &str,
         html: &str,
         received: Option<&Value>,
         empty_text: &str,
         cx: &mut Context<Self>,
     ) -> Div {
+        let menu_webview_id = webview_id.to_string();
         let mut surface = div()
             .id(target.container_id())
-            .class(target.container_class());
+            .class(target.container_class())
+            .on_context_menu(cx.listener(move |this, e: &ContextMenuEvent, _, cx| {
+                cx.stop_propagation();
+                let _ = this.open_webview_context_menu(
+                    &menu_webview_id,
+                    e.position.x.0,
+                    e.position.y.0,
+                    cx,
+                );
+            }));
         let mut content = div()
             .id(target.content_id())
             .class("webview-content");
@@ -929,8 +941,9 @@ impl Workbench {
             return div().class("webview-panel");
         };
         let target = WebviewTarget::Panel(panel_id.to_string());
-        Self::render_webview_surface(
+        self.render_webview_surface(
             &target,
+            &panel.view_type,
             &panel.html,
             panel.received_messages.last(),
             "Webview content will appear here.",
@@ -947,8 +960,9 @@ impl Workbench {
             return div().class("webview-view");
         };
         let target = WebviewTarget::View(view_id.to_string());
-        Self::render_webview_surface(
+        self.render_webview_surface(
             &target,
+            view_id,
             &view.html,
             view.received_messages.last(),
             "Webview view content will appear here.",

@@ -2361,10 +2361,15 @@ impl Workbench {
             bar = bar.child(tab);
         }
         bar = bar.child(div().class("tabs-spacer"));
-        bar.child(self.render_tab_actions(group, cx))
+        bar.child(self.render_tab_actions(group, active_idx, cx))
     }
 
-    fn render_tab_actions(&mut self, group: usize, cx: &mut Context<Self>) -> Div {
+    fn render_tab_actions(
+        &mut self,
+        group: usize,
+        doc_idx: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let split_btn = div()
             .id(format!("tab-split-{group}"))
             .class("tabs-action")
@@ -2393,15 +2398,16 @@ impl Workbench {
                         .bounds_of(&format!("tab-more-{group}"))
                         .map(|b| (b.origin.x, b.origin.y + b.size.height))
                         .unwrap_or((e.position.x.0, e.position.y.0));
+                    this.editor_tab_menu_submenus.clear();
                     this.editor_tab_menu = Some((group, pos.0, pos.1));
                     cx.notify();
                 }),
             )
             .child(icons::icon(icons::ELLIPSIS));
-        div()
-            .class("tabs-actions")
-            .child(split_btn)
-            .child(more_btn)
+        let actions = div().class("tabs-actions");
+        let actions =
+            self.append_editor_title_inline_actions(actions, group, doc_idx, cx);
+        actions.child(split_btn).child(more_btn)
     }
 
     pub(crate) fn render_editor_tab_menu_layer(&mut self, cx: &mut Context<Self>) -> Option<Div> {
@@ -2428,6 +2434,7 @@ impl Workbench {
             MouseButton::Left,
             cx.listener(|this, _, _, cx| {
                 this.editor_tab_menu = None;
+                this.editor_tab_menu_submenus.clear();
                 cx.notify();
             }),
         );
@@ -2442,6 +2449,7 @@ impl Workbench {
                 .class("menu-row")
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.editor_tab_menu = None;
+                    this.editor_tab_menu_submenus.clear();
                     // Menu actions are scoped to the group whose "More"
                     // button opened the menu, even if another group had focus.
                     if this.split.is_some() {
@@ -2454,6 +2462,13 @@ impl Workbench {
                 row = row.child(span().class("mkey").child(key.to_string()));
             }
             dropdown = dropdown.child(row);
+        }
+        let extension_rows = self.render_editor_title_overflow_extensions(group, cx);
+        if !extension_rows.is_empty() {
+            dropdown = dropdown.child(div().class("menu-sep"));
+            for row in extension_rows {
+                dropdown = dropdown.child(row);
+            }
         }
         Some(div().child(scrim).child(dropdown))
     }
@@ -2586,6 +2601,7 @@ impl Workbench {
             let active = !settings_open && self.active_webview.as_deref() == Some(panel_id.as_str());
             let class = if active { "tab active" } else { "tab" };
             let pid_click = panel_id.clone();
+            let pid_menu = panel_id.clone();
             let pid_close = panel_id.clone();
             bar = bar.child(
                 div()
@@ -2598,6 +2614,21 @@ impl Workbench {
                             cx.notify();
                         }),
                     )
+                    .on_context_menu(cx.listener(
+                        move |this, e: &ContextMenuEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.show_global_webview(&pid_menu);
+                            this.context_menu = Some(super::ContextMenuState {
+                                x: e.position.x.0,
+                                y: e.position.y.0,
+                                target: super::ContextMenuTarget::WebviewTab {
+                                    panel_id: pid_menu.clone(),
+                                },
+                                submenus: Vec::new(),
+                            });
+                            cx.notify();
+                        },
+                    ))
                     .child(div().class("tab-top"))
                     .child(
                         div()
@@ -2621,7 +2652,12 @@ impl Workbench {
             );
         }
         bar = bar.child(div().class("tabs-spacer"));
-        bar.child(self.render_tab_actions(0, cx))
+        let tab_doc = if settings_open || self.active_webview.is_some() {
+            None
+        } else {
+            self.active
+        };
+        bar.child(self.render_tab_actions(0, tab_doc, cx))
     }
 
     fn scope_symbol_header(line: &str) -> Option<String> {
