@@ -3985,6 +3985,50 @@ impl TextDocument {
         self.commit(start, c, "", Selection::new(start), Coalesce::None);
     }
 
+    /// End position deleted by `delete_word_forward` from `pos`.
+    pub(crate) fn delete_word_forward_target(&self, pos: Position) -> Position {
+        let pos = self.clamp_pos(pos);
+        let len = self.line_len(pos.line);
+        if pos.col >= len {
+            if pos.line + 1 < self.rope.line_count() {
+                return Position::new(pos.line + 1, 0);
+            }
+            return pos;
+        }
+        let pattern = self
+            .language
+            .language_configuration()
+            .and_then(|c| c.word_pattern.clone());
+        let is_word = |c: char| is_word_char_with(c, pattern.as_ref());
+        let line_start = self.rope.line_start(pos.line);
+        let mut i = pos.col;
+        while i < len && !is_word(self.rope.char_at(line_start + i).unwrap_or('\0')) {
+            i += 1;
+        }
+        while i < len && is_word(self.rope.char_at(line_start + i).unwrap_or('\0')) {
+            i += 1;
+        }
+        if i == pos.col {
+            i = (pos.col + 1).min(len);
+        }
+        Position::new(pos.line, i)
+    }
+
+    /// Delete from the cursor through the end of the next word (Ctrl+Delete),
+    /// or the newline at the end of a line, matching VS Code's Delete Word
+    /// Right action.
+    pub fn delete_word_forward(&mut self) {
+        if let Some((s, e)) = self.selected_range() {
+            self.commit(s, e, "", Selection::new(s), Coalesce::None);
+            return;
+        }
+        let c = self.cursor();
+        let end = self.delete_word_forward_target(c);
+        if end != c {
+            self.commit(c, end, "", Selection::new(c), Coalesce::None);
+        }
+    }
+
     pub fn delete_to_line_start(&mut self) {
         if let Some((s, e)) = self.selected_range() {
             self.commit(s, e, "", Selection::new(s), Coalesce::None);
@@ -4708,6 +4752,23 @@ mod tests {
         assert_eq!(d.text(), "bye world");
         assert_eq!(d.cursor(), Position::new(0, 3));
         assert_eq!(d.selected_range(), None);
+    }
+
+    #[test]
+    fn delete_word_forward_handles_words_newlines_and_selections() {
+        let mut d = doc("foo_bar baz\nqux\n");
+        d.set_cursor(Position::new(0, 0), false);
+        d.delete_word_forward();
+        assert_eq!(d.text(), " baz\nqux\n");
+        assert_eq!(d.cursor(), Position::new(0, 0));
+        d.delete_word_forward();
+        assert_eq!(d.text(), "\nqux\n");
+        d.delete_word_forward();
+        assert_eq!(d.text(), "qux\n");
+        assert_eq!(d.cursor(), Position::new(0, 0));
+        d.set_selection(Position::new(0, 0), Position::new(0, 3));
+        d.delete_word_forward();
+        assert_eq!(d.text(), "\n");
     }
 
     #[test]

@@ -1042,6 +1042,67 @@ impl Workbench {
         open.doc.merge_undo_since(undo_marker, before);
     }
 
+    fn multi_delete_word_backward(&mut self) {
+        let Some(open) = self.active_doc_mut() else { return };
+        if !open.has_multi_cursor() {
+            open.doc.delete_word_backward();
+            return;
+        }
+        let fallback = open.doc.cursor();
+        let before = open.doc.selection;
+        let undo_marker = open.doc.undo_revision_marker();
+        let ranges = collect_multi_ranges(open);
+        let mut results: Vec<(Position, bool)> = Vec::with_capacity(ranges.len());
+        for range in ranges.iter().rev().copied() {
+            let MultiRange { start, end, is_primary } = range;
+            open.doc.set_selection(start, end);
+            open.doc.delete_word_backward();
+            let after = open.doc.cursor();
+            let del_start = after;
+            let del_end = if start != end { end } else { start };
+            if del_start != del_end {
+                for (r, _) in results.iter_mut() {
+                    shift_position_delete(r, del_start, del_end);
+                }
+            }
+            results.push((after, is_primary));
+        }
+        finish_multi_cursors(open, results, fallback);
+        open.doc.merge_undo_since(undo_marker, before);
+    }
+
+    fn multi_delete_word_forward(&mut self) {
+        let Some(open) = self.active_doc_mut() else { return };
+        if !open.has_multi_cursor() {
+            open.doc.delete_word_forward();
+            return;
+        }
+        let fallback = open.doc.cursor();
+        let before = open.doc.selection;
+        let undo_marker = open.doc.undo_revision_marker();
+        let ranges = collect_multi_ranges(open);
+        let mut results: Vec<(Position, bool)> = Vec::with_capacity(ranges.len());
+        for range in ranges.iter().rev().copied() {
+            let MultiRange { start, end, is_primary } = range;
+            let del_end = if start != end {
+                end
+            } else {
+                open.doc.delete_word_forward_target(start)
+            };
+            open.doc.set_selection(start, end);
+            open.doc.delete_word_forward();
+            let after = open.doc.cursor();
+            if start != del_end {
+                for (r, _) in results.iter_mut() {
+                    shift_position_delete(r, start, del_end);
+                }
+            }
+            results.push((after, is_primary));
+        }
+        finish_multi_cursors(open, results, fallback);
+        open.doc.merge_undo_since(undo_marker, before);
+    }
+
     /// Move all cursors for plain arrow/Home/End keys when extra cursors or
     /// selections exist. Returns false when there is no multi-cursor state or
     /// the key is not handled.
@@ -1143,16 +1204,12 @@ impl Workbench {
                 "home" => self.editor_motion(Motion::DocStart, shift),
                 "end" => self.editor_motion(Motion::DocEnd, shift),
                 "backspace" => {
-                    if let Some(open) = self.active_doc_mut() {
-                        open.doc.delete_word_backward();
-                    }
+                    self.multi_delete_word_backward();
                     self.ensure_cursor_visible();
                     self.lsp_after_editor_edit(None, cx);
                 }
                 "delete" => {
-                    if let Some(open) = self.active_doc_mut() {
-                        open.doc.delete_forward();
-                    }
+                    self.multi_delete_word_forward();
                     self.ensure_cursor_visible();
                     self.lsp_after_editor_edit(None, cx);
                 }

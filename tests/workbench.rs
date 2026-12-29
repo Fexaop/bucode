@@ -17630,6 +17630,62 @@ fn multi_cursor_add_cursors_to_bottom_and_top() {
 }
 
 #[test]
+fn multi_cursor_word_delete_backward_and_forward() {
+    let dir = temp_dir("multicursor-word-delete");
+    let file = dir.join("m.txt");
+    std::fs::write(&file, "foo bar baz\n").unwrap();
+    let cfg = temp_config("multicursor-word-delete");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.doc.set_cursor(Position::new(0, 7), false);
+            open.extra_cursors = vec![Position::new(0, 3)];
+        });
+        cx.draw(w);
+
+        // Ctrl+Backspace deletes the previous word at every cursor, shifting
+        // lower-position results after each deletion.
+        cx.simulate_key_with(w, "", "BackSpace", true, false);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.line(0), "  baz");
+            assert_eq!(wb.docs[0].doc.cursor(), Position::new(0, 1));
+            assert_eq!(wb.docs[0].extra_cursors, vec![Position::new(0, 0)]);
+            assert!(wb.docs[0].extra_selections.is_empty());
+        }
+        cx.simulate_key_with(w, "", "z", true, false);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.line(0), "foo bar baz");
+
+        // Ctrl+Delete deletes forward from every cursor in one undoable step.
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.doc.set_cursor(Position::new(0, 8), false);
+            open.extra_cursors = vec![Position::new(0, 0), Position::new(0, 4)];
+        });
+        cx.draw(w);
+        cx.simulate_key_with(w, "", "Delete", true, false);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.line(0), "  ");
+            assert_eq!(wb.docs[0].doc.cursor(), Position::new(0, 2));
+            let mut extras = wb.docs[0].extra_cursors.clone();
+            extras.sort();
+            assert_eq!(extras, vec![Position::new(0, 0), Position::new(0, 1)]);
+        }
+        cx.simulate_key_with(w, "", "z", true, false);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.line(0), "foo bar baz");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn multi_cursor_edits_undo_and_redo_as_one_step() {
     let dir = temp_dir("multicursor-undo");
     let file = dir.join("m.txt");
