@@ -1539,15 +1539,19 @@ html, body {
 
 .statusbar {
   height: 22px;
+  min-height: 22px;
+  max-height: 22px;
   flex: none;
   display: flex;
   flex-direction: row;
   align-items: center;
   justify-content: space-between;
+  gap: 2px;
   background: var(--statusbar-bg);
   color: var(--fg);
   font-size: 12px;
   padding: 0 4px;
+  overflow: hidden;
 }
 
 .status-left, .status-right {
@@ -1555,7 +1559,19 @@ html, body {
   flex-direction: row;
   align-items: center;
   height: 22px;
+  min-width: 0;
   gap: 2px;
+  overflow: hidden;
+}
+
+.status-left {
+  flex: 1 1 auto;
+  justify-content: flex-start;
+}
+
+.status-right {
+  flex: 0 1 auto;
+  justify-content: flex-end;
 }
 
 .status-remote {
@@ -1574,6 +1590,41 @@ html, body {
   gap: 4px;
   white-space: nowrap;
   cursor: pointer;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 320px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.status-item.status-core {
+  flex: 0 0 auto;
+}
+
+.status-item.status-ext-item {
+  max-width: 220px;
+}
+
+.status-item.status-message {
+  max-width: 360px;
+  color: var(--fg-dim);
+}
+
+.status-label {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.status-text {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .status-item:hover {
@@ -1587,6 +1638,50 @@ html, body {
 
 .status-item .codicon {
   font-size: 14px;
+  flex: none;
+}
+
+.codicon-modifier-spin {
+  animation-name: codicon-spin;
+  animation-duration: 1.5s;
+  animation-timing-function: linear;
+  animation-iteration-count: infinite;
+}
+
+@keyframes codicon-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.status-bg-error {
+  background: #c72e0f;
+  color: #ffffff;
+}
+
+.status-bg-warning {
+  background: #8a6d1a;
+  color: #ffffff;
+}
+
+.status-bg-prominent {
+  background: var(--accent);
+  color: #ffffff;
+}
+
+.status-color-error {
+  color: var(--error);
+}
+
+.status-color-warning {
+  color: var(--warning);
+}
+
+.status-color-prominent {
+  color: var(--accent);
 }
 
 /* ---- extension notifications ------------------------------------------ */

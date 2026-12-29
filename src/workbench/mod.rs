@@ -1728,6 +1728,18 @@ pub struct ExtStatusItem {
     pub tooltip: Option<String>,
     pub command: Option<String>,
     pub visible: bool,
+    /// VS Code `StatusBarAlignment`: `1` = left, `2` = right. Any other
+    /// value (including the default `0`) falls back to left.
+    pub alignment: i32,
+    /// VS Code priority: higher values are placed further left within the
+    /// item's alignment group.
+    pub priority: i32,
+    /// Optional foreground color (`ThemeColor` id or safe hex color).
+    pub color: Option<String>,
+    /// Optional background color (`ThemeColor` id or safe hex color).
+    pub background_color: Option<String>,
+    /// Accessible name (`StatusBarItem.name`).
+    pub name: String,
 }
 
 #[derive(Clone, Debug)]

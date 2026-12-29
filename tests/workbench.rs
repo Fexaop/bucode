@@ -20209,3 +20209,176 @@ fn add_cursor_above_and_below_preserve_selections() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+#[test]
+fn status_bar_groups_items_parses_icons_and_bounds_errors() {
+    let dir = temp_dir("statusbar-render");
+    let file = dir.join("sample.txt");
+    std::fs::write(&file, "hello").unwrap();
+    let cfg = temp_config("statusbar");
+    let ext_dir = cfg.join("extensions").join("status-ext");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("package.json"),
+        r#"{
+            "name": "status-ext",
+            "displayName": "Status Extension",
+            "version": "1.0.0",
+            "main": "./extension.js",
+            "activationEvents": ["onCommand:status.fail"],
+            "contributes": {
+                "commands": [
+                    { "command": "status.fail", "title": "Fail", "category": "Status" }
+                ]
+            }
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("extension.js"),
+        r#"
+const vscode = require('vscode');
+exports.activate = function () {
+  vscode.commands.registerCommand('status.fail', function () {
+    const stack = [];
+    for (let i = 0; i < 40; i++) stack.push('    at handler' + i + ' (extension.js:1:1)');
+    throw new Error(
+      "Fn.languages.getDiagnostics is not a function. (In 'Fn.languages.getDiagnostics(le.activeDocument.uri)', 'Fn.languages.getDiagnostics' is undefined)\n" +
+      stack.join('\n')
+    );
+  });
+};
+"#,
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        let ready = pump_until(cx, w, &h, timeout, |wb| {
+            wb.exthost_ready
+                && wb
+                    .ext_commands
+                    .iter()
+                    .any(|c| c.command == "status.fail")
+        });
+        assert!(
+            ready,
+            "extension host did not become ready; status: {:?}",
+            wb(&h, cx).status_message
+        );
+        let host = wb(&h, cx).exthost.clone().expect("extension host");
+        assert!(host.execute_command("status.fail", 1));
+
+        let got_error = pump_until(cx, w, &h, timeout, |wb| {
+            wb.notifications
+                .iter()
+                .any(|note| note.level == "error" && note.text.starts_with("Extension command failed:"))
+        });
+        assert!(got_error, "command failure notification did not arrive");
+        {
+            let wb = wb(&h, cx);
+            assert!(
+                wb.status_message.is_none(),
+                "command failure must not dump into status_message: {:?}",
+                wb.status_message
+            );
+            let note = wb
+                .notifications
+                .iter()
+                .find(|note| note.level == "error")
+                .expect("error notification");
+            assert!(!note.text.contains('\n'));
+            assert!(note.text.chars().count() <= 200, "toast too long: {}", note.text);
+            assert!(note.text.contains("Fn.languages.getDiagnostics is not a function"));
+            let log_lines: Vec<&String> = wb
+                .lsp_output
+                .iter()
+                .filter(|line| line.contains("[extension] command failed:"))
+                .collect();
+            assert!(!log_lines.is_empty(), "command error was not logged");
+            assert!(log_lines.iter().all(|line| line.chars().count() <= 450));
+            assert!(log_lines.len() <= 17, "error stack log was not bounded");
+        }
+
+        // Repeated identical failures are deduped instead of flooding toasts
+        // and the Output panel.
+        let before_notifications = wb(&h, cx).notifications.len();
+        let before_output = wb(&h, cx).lsp_output.len();
+        assert!(host.execute_command("status.fail", 2));
+        for _ in 0..10 {
+            cx.run_pending();
+            cx.draw(w);
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        {
+            let wb = wb(&h, cx);
+            let errors = wb
+                .notifications
+                .iter()
+                .filter(|note| note.level == "error")
+                .count();
+            assert_eq!(errors, 1, "duplicate error toast was not deduped");
+            assert_eq!(
+                wb.notifications.len(),
+                before_notifications,
+                "notification count grew for repeated error"
+            );
+            assert_eq!(
+                wb.lsp_output.len(),
+                before_output,
+                "duplicate command error was re-logged"
+            );
+        }
+
+        // Render mixed extension status items and a huge status message.
+        let item = |text: &str, alignment: i32, priority: i32, visible: bool| {
+            bucode::workbench::ExtStatusItem {
+                text: text.to_string(),
+                visible,
+                alignment,
+                priority,
+                ..Default::default()
+            }
+        };
+        h.update(cx, |wb, _, cx| {
+            wb.ext_status_items.clear();
+            wb.ext_status_items.insert("left-high".into(), item("High", 1, 10, true));
+            wb.ext_status_items.insert("left-icon".into(), item("$(sync~spin) Sync $(check)", 1, 5, true));
+            wb.ext_status_items.insert("left-low".into(), item("Low", 1, 0, true));
+            wb.ext_status_items.insert("right-high".into(), item("RHigh", 2, 10, true));
+            wb.ext_status_items.insert("right-low".into(), item("RLow", 2, 0, true));
+            wb.ext_status_items.insert("hidden".into(), item("Hidden", 1, 99, true));
+            wb.ext_status_items.get_mut("hidden").unwrap().visible = false;
+            wb.ext_status_items.insert("empty".into(), item("   ", 1, 99, true));
+            wb.status_message = Some("x".repeat(2000));
+            cx.notify();
+        });
+        cx.draw(w);
+
+        let left_high = cx.element_bounds(w, "status-ext-left-high").expect("left-high");
+        let left_icon = cx.element_bounds(w, "status-ext-left-icon").expect("left-icon");
+        let left_low = cx.element_bounds(w, "status-ext-left-low").expect("left-low");
+        let right_high = cx.element_bounds(w, "status-ext-right-high").expect("right-high");
+        let right_low = cx.element_bounds(w, "status-ext-right-low").expect("right-low");
+        let message = cx.element_bounds(w, "status-message").expect("status message");
+        assert!(left_high.origin.x < left_icon.origin.x);
+        assert!(left_icon.origin.x < left_low.origin.x);
+        assert!(right_high.origin.x < right_low.origin.x);
+        assert!(left_low.origin.x < right_high.origin.x);
+        assert!(cx.element_bounds(w, "status-ext-hidden").is_none());
+        assert!(cx.element_bounds(w, "status-ext-empty").is_none());
+        assert!(
+            message.size.width <= 380.0,
+            "status message was not bounded: {:?}",
+            message
+        );
+        assert!(
+            right_low.origin.x + right_low.size.width <= 1281.0,
+            "status bar overflowed: {:?}",
+            right_low
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}

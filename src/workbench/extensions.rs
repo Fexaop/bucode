@@ -3159,8 +3159,20 @@ impl Workbench {
                 tooltip,
                 command,
                 visible,
+                alignment,
+                priority,
+                color,
+                background_color,
+                name,
+                accessibility_information,
             } => {
                 if visible {
+                    let text = super::statusbar::bound_status_item_text(&text);
+                    let tooltip = tooltip.or_else(|| {
+                        accessibility_information
+                            .map(|info| info.label)
+                            .filter(|label| !label.is_empty())
+                    });
                     self.ext_status_items.insert(
                         id,
                         super::ExtStatusItem {
@@ -3168,6 +3180,11 @@ impl Workbench {
                             tooltip,
                             command,
                             visible,
+                            alignment,
+                            priority,
+                            color,
+                            background_color,
+                            name,
                         },
                     );
                 } else {
@@ -3365,8 +3382,18 @@ impl Workbench {
                 }
                 if !ok {
                     let msg = error.unwrap_or_else(|| "unknown error".into());
-                    self.status_message = Some(format!("Extension command failed: {msg}"));
-                    self.push_output(format!("[extension] command failed: {msg}"));
+                    let lines = super::statusbar::command_error_log_lines(&msg);
+                    let already_logged = self
+                        .lsp_output
+                        .last()
+                        .is_some_and(|last| lines.last() == Some(last));
+                    if !already_logged {
+                        for line in lines {
+                            self.push_output(line);
+                        }
+                    }
+                    let summary = super::statusbar::command_error_summary(&msg);
+                    self.push_ext_notification(None, "error", &summary, Vec::new());
                 }
             }
             ExtHostEvent::Output { channel, text } => {
