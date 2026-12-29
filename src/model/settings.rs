@@ -159,6 +159,10 @@ pub struct Settings {
     /// whitespace inside multiline strings and regexes on save and by the
     /// Trim Trailing Whitespace command.
     pub trim_trailing_whitespace_in_regex_and_strings: bool,
+    /// `files.trimFinalNewlines`: remove trailing blank lines on save.
+    pub trim_final_newlines: bool,
+    /// `files.insertFinalNewline`: ensure saved files end with a newline.
+    pub insert_final_newline: bool,
     /// Extra names ignored by the file tree and search (`bucode.filesExclude`,
     /// or string keys of VS Code's `files.exclude` map).
     pub files_exclude: Vec<String>,
@@ -194,6 +198,8 @@ impl Default for Settings {
             format_on_save: false,
             trim_trailing_whitespace: false,
             trim_trailing_whitespace_in_regex_and_strings: true,
+            trim_final_newlines: false,
+            insert_final_newline: false,
             files_exclude: Vec::new(),
             search_exclude: Vec::new(),
             terminal_shell: None,
@@ -486,6 +492,22 @@ impl Settings {
                 s.trim_trailing_whitespace_in_regex_and_strings = b;
             }
         }
+        if let Some(val) = Self::lookup(
+            v,
+            &["files.trimFinalNewlines", "trimFinalNewlines"],
+        ) {
+            if let Some(b) = val.as_bool() {
+                s.trim_final_newlines = b;
+            }
+        }
+        if let Some(val) = Self::lookup(
+            v,
+            &["files.insertFinalNewline", "insertFinalNewline"],
+        ) {
+            if let Some(b) = val.as_bool() {
+                s.insert_final_newline = b;
+            }
+        }
         if let Some(val) = Self::lookup(v, &["bucode.filesExclude", "files.exclude"]) {
             s.files_exclude = string_list(val);
         }
@@ -565,6 +587,8 @@ fn normalize_alias_keys(value: &mut Value) {
             "files.trimTrailingWhitespaceInRegexAndStrings",
             "trimTrailingWhitespaceInRegexAndStrings",
         ],
+        &["files.trimFinalNewlines", "trimFinalNewlines"],
+        &["files.insertFinalNewline", "insertFinalNewline"],
         &["bucode.filesExclude", "files.exclude"],
         &["bucode.searchExclude", "search.exclude"],
         &["bucode.terminalShell", "terminal.integrated.shell"],
@@ -761,6 +785,8 @@ mod tests {
                 "files.autoSaveDelay": 250,
                 "files.trimTrailingWhitespace": true,
                 "files.trimTrailingWhitespaceInRegexAndStrings": false,
+                "files.trimFinalNewlines": true,
+                "files.insertFinalNewline": true,
                 "files.exclude": { "*.log": true, "keep": false },
                 "bucode.lspServers": { "rust": ["rust-analyzer"] },
                 "bucode.terminalShell": "/bin/bash",
@@ -783,6 +809,8 @@ mod tests {
         assert_eq!(s.auto_save_delay_ms, 250);
         assert!(s.trim_trailing_whitespace);
         assert!(!s.trim_trailing_whitespace_in_regex_and_strings);
+        assert!(s.trim_final_newlines);
+        assert!(s.insert_final_newline);
         assert_eq!(s.files_exclude, vec!["*.log".to_string()]);
         assert_eq!(s.search_exclude, vec!["*.lock".to_string()]);
         assert_eq!(s.lsp_servers["rust"], vec!["rust-analyzer".to_string()]);

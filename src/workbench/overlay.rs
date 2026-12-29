@@ -1249,7 +1249,7 @@ impl Workbench {
                         .get(idx)
                         .is_some_and(|open| open.doc.path.is_some())
                     {
-                        self.trim_before_save(idx, false);
+                        self.run_save_participants(idx, false);
                     }
                     let outcome = self.docs.get_mut(idx).map(|open| {
                         if open.doc.path.is_none() {

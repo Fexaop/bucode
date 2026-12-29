@@ -1917,6 +1917,55 @@ fn save_trims_trailing_whitespace_when_enabled() {
 }
 
 #[test]
+fn save_applies_final_newline_participants() {
+    let dir = temp_dir("save-final-newline");
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "one\ntwo   ").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            wb.settings.trim_trailing_whitespace = true;
+            wb.settings.insert_final_newline = true;
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("file.save", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\ntwo\n");
+        assert_eq!(text_of(&h, cx, 0), "one\ntwo\n");
+        assert!(!wb(&h, cx).docs[0].doc.dirty);
+
+        // trimFinalNewlines + insertFinalNewline normalize to one newline.
+        h.update(cx, |wb, _, _| {
+            wb.settings.trim_final_newlines = true;
+            let doc = &mut wb.docs[0].doc;
+            doc.apply_edit(Position::new(1, 3), Position::new(1, 3), "\n\n");
+            wb.docs[0].extra_cursors.clear();
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("file.save", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\ntwo\n");
+        assert_eq!(text_of(&h, cx, 0), "one\ntwo\n");
+
+        // Without insertFinalNewline, trimFinalNewlines leaves no newline.
+        h.update(cx, |wb, _, _| {
+            wb.settings.insert_final_newline = false;
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("file.save", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\ntwo");
+    });
+}
+
+#[test]
 fn auto_save_protects_cursor_lines_when_trimming() {
     let dir = temp_dir("save-trim-auto");
     let file = dir.join("a.txt");

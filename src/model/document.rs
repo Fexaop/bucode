@@ -2948,6 +2948,58 @@ impl TextDocument {
     /// 'auto-save'`). When `trim_in_regexes_and_strings` is false, lines whose
     /// trailing whitespace starts inside a string or regex literal are left
     /// untouched. Returns true when the buffer changed.
+    /// Remove all trailing newline characters (VS Code's
+    /// `files.trimFinalNewlines` save participant). Returns true when the
+    /// buffer changed.
+    pub fn trim_final_newlines(&mut self) -> bool {
+        let line_count = self.line_count();
+        if line_count == 0 {
+            return false;
+        }
+        let end = Position::new(line_count - 1, self.line_len(line_count - 1));
+        let mut keep_line = line_count;
+        for li in (0..line_count).rev() {
+            if !self.line(li).is_empty() {
+                keep_line = li;
+                break;
+            }
+        }
+        let keep_end = if keep_line < line_count {
+            Position::new(keep_line, self.line_len(keep_line))
+        } else {
+            Position::default()
+        };
+        if keep_end == end {
+            return false;
+        }
+        let map_pos = |pos: Position| if pos > keep_end { keep_end } else { pos };
+        let selection_after = Selection::between(
+            map_pos(self.selection.anchor),
+            map_pos(self.selection.cursor),
+        );
+        self.apply_edits_atomic(&[(keep_end, end, "")], selection_after)
+    }
+
+    /// Ensure the buffer ends with a newline (VS Code's
+    /// `files.insertFinalNewline` save participant). Empty buffers and buffers
+    /// already ending in a line break are left unchanged.
+    pub fn insert_final_newline(&mut self) -> bool {
+        let char_len = self.char_len();
+        if char_len == 0 {
+            return false;
+        }
+        if matches!(self.rope.char_at(char_len - 1), Some('\n' | '\r')) {
+            return false;
+        }
+        let line_count = self.line_count();
+        let end = Position::new(
+            line_count.saturating_sub(1),
+            self.line_len(line_count.saturating_sub(1)),
+        );
+        let selection_after = Selection::between(self.selection.anchor, self.selection.cursor);
+        self.apply_edits_atomic(&[(end, end, "\n")], selection_after)
+    }
+
     pub fn trim_trailing_whitespace(
         &mut self,
         protected_cursors: &[Position],
@@ -5593,6 +5645,41 @@ mod tests {
         assert!(!clean.dirty);
         let mut empty = doc("");
         assert!(!empty.trim_trailing_whitespace(&[], true));
+    }
+
+    #[test]
+    fn final_newline_participants_match_vscode() {
+        let mut d = doc("abc");
+        d.set_cursor(Position::new(0, 1), false);
+        assert!(!d.trim_final_newlines());
+        assert!(d.insert_final_newline());
+        assert_eq!(d.text(), "abc\n");
+        assert_eq!(d.cursor(), Position::new(0, 1));
+        assert!(!d.insert_final_newline());
+
+        let mut t = doc("abc\n\n\n");
+        t.set_cursor(Position::new(3, 0), false);
+        assert!(t.trim_final_newlines());
+        assert_eq!(t.text(), "abc");
+        assert_eq!(t.cursor(), Position::new(0, 3));
+        assert!(!t.trim_final_newlines());
+        assert!(t.insert_final_newline());
+        assert_eq!(t.text(), "abc\n");
+        // Undo restores the inserted newline, then the trimmed newlines.
+        t.undo();
+        assert_eq!(t.text(), "abc");
+        t.undo();
+        assert_eq!(t.text(), "abc\n\n\n");
+
+        let mut spaced = doc("abc\n  \n");
+        assert!(spaced.trim_final_newlines());
+        assert_eq!(spaced.text(), "abc\n  ");
+        assert!(spaced.insert_final_newline());
+        assert_eq!(spaced.text(), "abc\n  \n");
+
+        let mut empty = doc("");
+        assert!(!empty.trim_final_newlines());
+        assert!(!empty.insert_final_newline());
     }
 
     #[test]

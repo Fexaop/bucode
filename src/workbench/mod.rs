@@ -3539,7 +3539,7 @@ impl Workbench {
                 }
                 continue;
             }
-            self.trim_before_save(idx, false);
+            self.run_save_participants(idx, false);
             match self.docs[idx].doc.save() {
                 Ok(()) => {
                     let name = self.docs[idx].doc.name().to_string();
@@ -3828,9 +3828,9 @@ impl Workbench {
     /// Run the save participants for `idx` before writing it. Explicit saves
     /// pass `auto_save = false`; auto-save passes `true` so the active editor's
     /// cursor lines stay protected, matching VS Code's
-    /// `TrimWhitespaceParticipant`. Trim runs before `formatOnSave`, matching
-    /// upstream participant order, and formatting re-entry skips it because the
-    /// initiating save already trimmed.
+    /// save participants. Participants run before `formatOnSave`, matching
+    /// upstream participant order, and formatting re-entry skips them because
+    /// the initiating save already ran them.
     fn save_doc_with_reason(&mut self, idx: usize, auto_save: bool) {
         if idx >= self.docs.len() || !self.ensure_doc_hydrated(idx) {
             return;
@@ -3839,7 +3839,7 @@ impl Workbench {
             return;
         };
         if !self.formatting_before_save {
-            self.trim_before_save(idx, auto_save);
+            self.run_save_participants(idx, auto_save);
         }
         if self.settings.format_on_save && !self.formatting_before_save {
             let lang = self.docs[idx].doc.language;
@@ -3866,26 +3866,38 @@ impl Workbench {
         }
     }
 
-    /// Apply the `files.trimTrailingWhitespace` save participant to `idx`.
-    /// Auto-save protects the active editor's cursors; explicit saves trim
-    /// every line. Cache refresh and document sync happen before the caller
-    /// writes so language servers see the trimmed content ahead of `didSave`.
-    fn trim_before_save(&mut self, idx: usize, auto_save: bool) -> bool {
-        if !self.settings.trim_trailing_whitespace || idx >= self.docs.len() {
+    /// Apply the file save participants to `idx`, matching VS Code's save
+    /// participant order: `files.trimTrailingWhitespace`, then
+    /// `files.trimFinalNewlines`, then `files.insertFinalNewline`.
+    /// Auto-save protects the active editor's cursors from whitespace trimming;
+    /// explicit saves trim every line. Cache refresh and document sync happen
+    /// before the caller writes so language servers see the final content ahead
+    /// of `didSave`.
+    fn run_save_participants(&mut self, idx: usize, auto_save: bool) -> bool {
+        if idx >= self.docs.len() {
             return false;
         }
-        let trim_in_strings = self.settings.trim_trailing_whitespace_in_regex_and_strings;
-        let protected: Vec<Position> = if auto_save && self.active == Some(idx) {
-            let open = &self.docs[idx];
-            let mut cursors = vec![open.doc.cursor()];
-            cursors.extend_from_slice(&open.extra_cursors);
-            cursors
-        } else {
-            Vec::new()
-        };
-        let changed = self.docs[idx]
-            .doc
-            .trim_trailing_whitespace(&protected, trim_in_strings);
+        let mut changed = false;
+        if self.settings.trim_trailing_whitespace {
+            let trim_in_strings = self.settings.trim_trailing_whitespace_in_regex_and_strings;
+            let protected: Vec<Position> = if auto_save && self.active == Some(idx) {
+                let open = &self.docs[idx];
+                let mut cursors = vec![open.doc.cursor()];
+                cursors.extend_from_slice(&open.extra_cursors);
+                cursors
+            } else {
+                Vec::new()
+            };
+            changed |= self.docs[idx]
+                .doc
+                .trim_trailing_whitespace(&protected, trim_in_strings);
+        }
+        if self.settings.trim_final_newlines {
+            changed |= self.docs[idx].doc.trim_final_newlines();
+        }
+        if self.settings.insert_final_newline {
+            changed |= self.docs[idx].doc.insert_final_newline();
+        }
         if changed {
             self.docs[idx].refresh_max_line_cols();
             self.lsp_sync_changes();
@@ -4896,7 +4908,7 @@ impl Workbench {
                     .and_then(|i| self.docs.get(i))
                     .map(|o| o.doc.language);
                 if let Some(idx) = active_idx {
-                    self.trim_before_save(idx, false);
+                    self.run_save_participants(idx, false);
                 }
                 let mut saved = false;
                 if let Some(open) = self.active_doc_mut() {

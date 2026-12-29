@@ -518,6 +518,30 @@ impl Workbench {
                 cx,
             ));
         }
+        if setting_matches(&query, "Trim Final Newlines", "Trims all new lines after the final content in a file when saving.", "files.trimFinalNewlines") {
+            rows.push(self.bool_setting_row(
+                scope,
+                "settings-row-trim-final-newlines",
+                "Trim Final Newlines",
+                "Trims all new lines after the final content in a file when saving.",
+                "files.trimFinalNewlines",
+                s.trim_final_newlines,
+                false,
+                cx,
+            ));
+        }
+        if setting_matches(&query, "Insert Final Newline", "Ensures a file ends in a newline when saving.", "files.insertFinalNewline") {
+            rows.push(self.bool_setting_row(
+                scope,
+                "settings-row-insert-final-newline",
+                "Insert Final Newline",
+                "Ensures a file ends in a newline when saving.",
+                "files.insertFinalNewline",
+                s.insert_final_newline,
+                false,
+                cx,
+            ));
+        }
         if !rows.is_empty() {
             let mut cat = div().class("settings-category").child(
                 div().class("settings-category-title").child("Files"),
@@ -663,6 +687,8 @@ impl Workbench {
                     "files.trimTrailingWhitespaceInRegexAndStrings" => {
                         this.settings.trim_trailing_whitespace_in_regex_and_strings
                     }
+                    "files.trimFinalNewlines" => this.settings.trim_final_newlines,
+                    "files.insertFinalNewline" => this.settings.insert_final_newline,
                     _ => value,
                 };
                 let next = if key == "window.menuBarVisibility" {
