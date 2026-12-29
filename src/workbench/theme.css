@@ -7040,6 +7040,210 @@ html, body {
   color: var(--fg);
 }
 
+.status-notifications {
+  gap: 4px;
+}
+
+.status-notification-badge {
+  min-width: 14px;
+  padding: 0 4px;
+  border-radius: 8px;
+  background: var(--accent);
+  color: var(--active-fg);
+  font-size: 10px;
+  line-height: 14px;
+  text-align: center;
+}
+
+.notification-center {
+  position: absolute;
+  top: 40px;
+  right: 12px;
+  width: 380px;
+  max-width: 80vw;
+  max-height: 65vh;
+  overflow-y: auto;
+  z-index: 250;
+  display: flex;
+  flex-direction: column;
+  background: var(--popup-bg);
+  border: 1px solid var(--popup-border);
+  border-radius: 6px;
+  box-shadow: 0 4px 16px var(--shadow);
+}
+
+.notification-center-header {
+  flex: none;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+}
+
+.notification-center-title {
+  flex: 1;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fg-title);
+}
+
+.notification-center-action {
+  flex: none;
+  padding: 2px 6px;
+  border-radius: 3px;
+  font-size: 11px;
+  color: var(--fg-dim);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.notification-center-action:hover {
+  background: var(--hover);
+  color: var(--fg);
+}
+
+.notification-center-empty {
+  padding: 16px 12px;
+  font-size: 12px;
+  color: var(--fg-dim);
+}
+
+.notification-center-row {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  border-left: 3px solid var(--info);
+}
+
+.notification-center-row.level-warning {
+  border-left-color: var(--warning);
+}
+
+.notification-center-row.level-error {
+  border-left-color: var(--error);
+}
+
+.notification-center-meta {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--fg-dim);
+}
+
+.notification-center-source {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.notification-center-message {
+  font-size: 12px;
+  color: var(--fg);
+  line-height: 1.4;
+  white-space: normal;
+  word-break: break-word;
+}
+
+.notification-center-detail {
+  font-size: 11px;
+  color: var(--fg-dim);
+  line-height: 1.4;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.notification-center-actions {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.notification-center-action-label {
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  font-size: 11px;
+  color: var(--fg);
+}
+
+.notification-center-row-actions {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.notification-center-mute {
+  border: 1px solid var(--border);
+}
+
+.progress-notifications {
+  position: absolute;
+  right: 14px;
+  bottom: 34px;
+  z-index: 259;
+  width: 360px;
+  max-width: 80vw;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.progress-notification {
+  position: relative;
+  flex-direction: column;
+  pointer-events: auto;
+}
+
+.progress-notification-header {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg);
+  padding-right: 22px;
+}
+
+.progress-notification-message {
+  font-size: 11px;
+  color: var(--fg-dim);
+}
+
+.progress-notification-bar {
+  height: 3px;
+  border-radius: 2px;
+  background: var(--border);
+  overflow: hidden;
+}
+
+.progress-notification-fill {
+  height: 3px;
+  background: var(--accent);
+}
+
+.progress-cancel {
+  align-self: flex-start;
+}
+
+.progress-close {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+}
+
 /* ---- extension container views, welcomes, actions, panel/secondary ---- */
 
 .ext-container-views {

@@ -715,6 +715,13 @@ impl Workbench {
                 return;
             }
         }
+        if self.notification_center.open {
+            self.notification_center.open = false;
+            if e.keystroke.key == "Escape" {
+                cx.notify();
+                return;
+            }
+        }
         if self.menu.is_some() {
             if e.keystroke.key == "Escape" {
                 self.menu = None;

@@ -273,7 +273,7 @@ and `onDidChangeConfiguration` coverage for every key remain `partial`/`gap`.
 | Workspace search and replace | implemented | Filters, include/exclude, regex/whole-word/preserve-case, background replace, atomic writes. |
 | Search editor | gap | Workspace search only; no dedicated search editor. |
 | Quick input / palette / confirm dialogs | partial | Single/multi pick, extension pick/input, confirm flows; full VS Code QuickPick events/buttons and input validation partial. |
-| Notifications | partial | Severity, actions, dedupe; progress/persist/do-not-show-again partial. |
+| Notifications | partial | Severity, actions, dedupe, notification center history with severity filter/clear/read state, persisted do-not-show-again, source labels, notification-location progress toasts with cancellation; per-toast timers/settings and source attribution for extension API messages gaps. |
 | Output channels | partial | Separate bounded per-channel buffers with selector, extension append/clear/show selection, clear, text filter, severity threshold, timestamps; per-channel filter persistence, lock/word-wrap, and channel list management gaps. |
 | Source control | partial | Core git CLI flows: statuses, staging, commit, branches, diff preview; partial staging, stash/rebase, multi-repo gaps. |
 | Debug | partial | Primary session plus compounds, breakpoints, variables, watch, console; remaining reverse requests and settings UI gaps. |

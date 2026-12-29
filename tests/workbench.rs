@@ -3350,6 +3350,188 @@ fn output_channels_select_filter_timestamp_level_and_clear() {
 }
 
 #[test]
+fn notification_center_history_filter_suppression_persistence_and_progress() {
+    let dir = temp_dir("notifications");
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "hello\n").unwrap();
+    let cfg = temp_config("notifications");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        let mut info_id_slot = None;
+        h.update(cx, |wb, _, cx| {
+            let id = wb
+                .show_notification("info", "Saved layout", "Core")
+                .expect("visible notification");
+            info_id_slot = Some(id);
+            assert!(
+                wb.show_notification("warning", "Disk almost full", "Core")
+                    .is_some()
+            );
+            assert!(
+                wb.show_notification("error", "Build failed", "Core")
+                    .is_some()
+            );
+            wb.ext_progress.insert(
+                42,
+                bucode::workbench::ExtProgressState {
+                    title: "Indexing".into(),
+                    message: "scanning".into(),
+                    value: Some(0.5),
+                    cancellable: true,
+                    location: "notification".into(),
+                },
+            );
+            cx.notify();
+        });
+        let info_id = info_id_slot.expect("notification id");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.notification_center.records.len(), 3);
+            assert_eq!(wb.notification_center.unread, 3);
+            assert_eq!(wb.notifications.len(), 3);
+        }
+        assert!(cx.element_bounds(w, "progress-42").is_some());
+        assert!(cx.element_bounds(w, "progress-cancel-42").is_some());
+        assert!(cx.element_bounds(w, "status-progress-42").is_none());
+        assert!(cx.element_bounds(w, "status-notifications").is_some());
+
+        // The status bar bell opens the notification center and marks history
+        // read; every toast is mirrored into the center.
+        let click = |cx: &mut App, id: &str| {
+            let b = cx
+                .element_bounds(w, id)
+                .unwrap_or_else(|| panic!("missing element {id}"));
+            cx.simulate_click(
+                w,
+                b.origin.x + b.size.width / 2.0,
+                b.origin.y + b.size.height / 2.0,
+            );
+        };
+        click(cx, "status-notifications");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.notification_center.open);
+            assert_eq!(wb.notification_center.unread, 0);
+            assert!(wb.notification_center.records.iter().all(|r| r.read));
+        }
+        assert!(cx.element_bounds(w, "notification-center").is_some());
+        assert!(cx
+            .element_bounds(w, &format!("notification-center-{info_id}"))
+            .is_some());
+
+        // Severity filter cycles All -> Errors -> Warnings -> Info -> All.
+        click(cx, "notification-center-filter");
+        cx.draw(w);
+        assert_eq!(
+            wb(&h, cx).notification_center.filter,
+            bucode::workbench::NotificationFilter::Errors
+        );
+        assert_eq!(
+            wb(&h, cx)
+                .notification_center
+                .visible_records()
+                .iter()
+                .map(|r| r.message.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Build failed"]
+        );
+        click(cx, "notification-center-filter");
+        cx.draw(w);
+        assert_eq!(
+            wb(&h, cx)
+                .notification_center
+                .visible_records()
+                .iter()
+                .map(|r| r.message.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Disk almost full"]
+        );
+        click(cx, "notification-center-filter");
+        cx.draw(w);
+        assert_eq!(
+            wb(&h, cx)
+                .notification_center
+                .visible_records()
+                .iter()
+                .map(|r| r.message.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Saved layout"]
+        );
+        click(cx, "notification-center-filter");
+        cx.draw(w);
+        assert_eq!(
+            wb(&h, cx).notification_center.filter,
+            bucode::workbench::NotificationFilter::All
+        );
+
+        // "Don't Show Again" removes the history entry and toast, writes the
+        // persisted mute list, and suppresses future matching notifications.
+        click(cx, &format!("notification-center-{info_id}-mute"));
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.notification_is_suppressed("Core", "info", "Saved layout"));
+            assert!(wb
+                .notification_center
+                .records
+                .iter()
+                .all(|r| r.id != info_id));
+            assert!(wb
+                .notifications
+                .iter()
+                .all(|n| n.text != "Saved layout"));
+        }
+        let state_path = bucode::workbench::notifications_state_path(&cfg);
+        let state = std::fs::read_to_string(&state_path).expect("notification state file");
+        assert!(state.contains("Saved layout"));
+        h.update(cx, |wb, _, cx| {
+            assert!(wb
+                .show_notification("info", "Saved layout", "Core")
+                .is_none());
+            assert!(wb
+                .show_notification("info", "Still shown", "Core")
+                .is_some());
+            cx.notify();
+        });
+        cx.draw(w);
+        assert!(wb(&h, cx)
+            .notification_center
+            .records
+            .iter()
+            .any(|r| r.message == "Still shown"));
+
+        // Clear All empties history and active toasts.
+        click(cx, "notification-center-clear-all");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.notification_center.records.is_empty());
+            assert_eq!(wb.notification_center.unread, 0);
+            assert!(wb.notifications.is_empty());
+        }
+
+        // Progress notification toast hides via its own close control.
+        click(cx, "progress-close-42");
+        cx.draw(w);
+        assert!(wb(&h, cx).ext_progress.is_empty());
+        assert!(cx.element_bounds(w, "progress-42").is_none());
+
+        // Escape closes the center; reloading with the same config restores
+        // persisted suppression choices.
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        assert!(!wb(&h, cx).notification_center.open);
+        let h2 = open_with_config(cx, Some(&file), &cfg);
+        assert!(wb(&h2, cx).notification_is_suppressed("Core", "info", "Saved layout"));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn watcher_reloads_tree_and_external_file() {
     let dir = temp_dir("watch");
     let file = dir.join("a.txt");

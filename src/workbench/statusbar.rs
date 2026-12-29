@@ -486,6 +486,9 @@ impl Workbench {
             );
         }
         for (&id, progress) in &self.ext_progress {
+            if progress.location == "notification" {
+                continue;
+            }
             let mut text = progress.title.clone();
             if !progress.message.is_empty() {
                 if !text.is_empty() {
@@ -546,6 +549,24 @@ impl Workbench {
                 right = right.child(el);
             }
         }
+        let unread = self.notification_center.unread;
+        let mut bell = div()
+            .id("status-notifications")
+            .class("status-item status-core status-notifications")
+            .title("Notifications")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.toggle_notification_center();
+                cx.notify();
+            }))
+            .child(icons::icon(if unread > 0 {
+                icons::BELL_DOT
+            } else {
+                icons::BELL
+            }));
+        if unread > 0 {
+            bell = bell.child(span().class("status-notification-badge").child(unread.to_string()));
+        }
+        right = right.child(bell);
         if let Some(open) = self.active_doc() {
             let cursor = open.doc.cursor();
             right = right.child(

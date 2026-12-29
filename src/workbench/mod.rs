@@ -15,6 +15,7 @@ mod icons;
 mod lsp;
 mod multicursor;
 mod navigation;
+mod notifications;
 mod os_open;
 mod output;
 mod overlay;
@@ -33,6 +34,10 @@ use std::rc::Rc;
 
 use blenderui::prelude::*;
 
+pub use notifications::{
+    EXTENSION_NOTIFICATION_SOURCE, NotificationCenter, NotificationFilter, NotificationRecord,
+    notifications_state_path,
+};
 pub use output::{
     DEFAULT_OUTPUT_CHANNEL, OutputChannel, OutputEntry, OutputLevelFilter,
     format_output_timestamp,
@@ -1699,6 +1704,8 @@ pub struct ExtProgressState {
     pub message: String,
     pub value: Option<f64>,
     pub cancellable: bool,
+    /// `window`, `notification`, or `scm`.
+    pub location: String,
 }
 
 #[derive(Debug)]
@@ -2182,6 +2189,8 @@ pub struct Workbench {
     pub status_message: Option<String>,
     pub notifications: Vec<ExtToastNotification>,
     notification_counter: u64,
+    /// Bounded notification history, filters and persisted mute choices.
+    pub notification_center: NotificationCenter,
     pub ext_quick_pick: Option<ExtQuickPickRequest>,
     pub ext_input_request: Option<i64>,
 
@@ -2434,6 +2443,7 @@ impl Workbench {
         let mut keymap = Keymap::with_defaults();
         let mut keymap_init_warnings = keymap_user_warnings.clone();
         keymap_init_warnings.extend(keymap.load_extension_bindings(&keymap_user_bindings));
+        let notification_center = NotificationCenter::load(&config_dir);
         let mut wb = Workbench {
             workspace: Workspace::new(),
             docs: Vec::new(),
@@ -2498,6 +2508,7 @@ impl Workbench {
             status_message: None,
             notifications: Vec::new(),
             notification_counter: 0,
+            notification_center,
             ext_quick_pick: None,
             ext_input_request: None,
             settings,
@@ -9157,6 +9168,12 @@ impl Render for Workbench {
         }
         if let Some(notes) = self.render_notifications(cx) {
             root = root.child(notes);
+        }
+        if let Some(layer) = self.render_notification_center(cx) {
+            root = root.child(layer);
+        }
+        if let Some(layer) = self.render_progress_notifications(cx) {
+            root = root.child(layer);
         }
         if self.tab_drag.is_some() {
             self.capture_tab_layout(window);

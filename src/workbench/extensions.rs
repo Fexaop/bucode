@@ -2113,6 +2113,12 @@ impl Workbench {
                 return;
             }
         }
+        if self.notification_is_suppressed(super::EXTENSION_NOTIFICATION_SOURCE, level, text) {
+            if let Some(request_id) = request_id {
+                self.respond_ext_ui(request_id, Value::Null);
+            }
+            return;
+        }
         let duplicate = self.notifications.iter().any(|note| {
             note.level == level && note.text == text && note.actions == actions
         });
@@ -2123,8 +2129,18 @@ impl Workbench {
             return;
         }
         self.notification_counter = self.notification_counter.wrapping_add(1);
+        let id = self.notification_counter;
+        self.record_notification(
+            id,
+            request_id,
+            level,
+            text,
+            "",
+            super::EXTENSION_NOTIFICATION_SOURCE,
+            actions.clone(),
+        );
         self.notifications.push(ExtToastNotification {
-            id: self.notification_counter,
+            id,
             request_id,
             level: level.to_string(),
             text: text.to_string(),
@@ -2151,6 +2167,14 @@ impl Workbench {
             self.respond_ext_ui(notification.request_id, Value::Null);
             return;
         }
+        if self.notification_is_suppressed(
+            super::EXTENSION_NOTIFICATION_SOURCE,
+            &notification.level,
+            &notification.message,
+        ) {
+            self.respond_ext_ui(notification.request_id, Value::Null);
+            return;
+        }
         let duplicate = self.ext_notifications.iter().any(|note| {
             note.level == notification.level
                 && note.message == notification.message
@@ -2161,6 +2185,28 @@ impl Workbench {
             self.respond_ext_ui(notification.request_id, Value::Null);
             return;
         }
+        self.notification_counter = self.notification_counter.wrapping_add(1);
+        let id = self.notification_counter;
+        let actions: Vec<String> = notification
+            .items
+            .iter()
+            .map(|item| {
+                if item.label.is_empty() {
+                    "OK".to_string()
+                } else {
+                    item.label.clone()
+                }
+            })
+            .collect();
+        self.record_notification(
+            id,
+            Some(notification.request_id),
+            &notification.level,
+            &notification.message,
+            &notification.detail,
+            super::EXTENSION_NOTIFICATION_SOURCE,
+            actions,
+        );
         self.ext_notifications.push(notification);
         while self.ext_notifications.len() > EXT_NOTIFICATION_LIMIT {
             let dropped = self.ext_notifications.remove(0);
@@ -3099,9 +3145,10 @@ impl Workbench {
             ExtHostEvent::ProgressStart {
                 request_id,
                 title,
-                location: _,
+                location,
                 cancellable,
             } => {
+                let show_status = location != "notification";
                 self.ext_progress.insert(
                     request_id,
                     ExtProgressState {
@@ -3109,13 +3156,16 @@ impl Workbench {
                         message: String::new(),
                         value: None,
                         cancellable,
+                        location,
                     },
                 );
-                self.status_message = Some(if title.is_empty() {
-                    "Working…".to_string()
-                } else {
-                    title
-                });
+                if show_status {
+                    self.status_message = Some(if title.is_empty() {
+                        "Working…".to_string()
+                    } else {
+                        title
+                    });
+                }
             }
             ExtHostEvent::ProgressUpdate {
                 request_id,
@@ -3123,7 +3173,9 @@ impl Workbench {
                 value,
             } => {
                 let mut label = None;
+                let mut show_status = true;
                 if let Some(progress) = self.ext_progress.get_mut(&request_id) {
+                    show_status = progress.location != "notification";
                     if !message.is_empty() {
                         progress.message = message;
                     }
@@ -3144,8 +3196,10 @@ impl Workbench {
                         label = Some(parts.join(" — "));
                     }
                 }
-                if let Some(label) = label {
-                    self.status_message = Some(label);
+                if show_status {
+                    if let Some(label) = label {
+                        self.status_message = Some(label);
+                    }
                 }
             }
             ExtHostEvent::ProgressEnd { request_id } => {
