@@ -20609,3 +20609,137 @@ exports.activate = function () {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+#[test]
+fn key_context_tracks_workbench_visibility_and_editor_state() {
+    let dir = temp_dir("context-keys");
+    let file = dir.join("main.rs");
+    std::fs::write(&file, "let a = 1;\nlet b = 2;\n").unwrap();
+    let file = file.canonicalize().unwrap();
+    let cfg = temp_config("context-keys");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&dir), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, _, cx| {
+            wb.new_untitled();
+            cx.notify();
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let ctx = wb.key_context();
+            assert!(ctx.editor_is_open);
+            assert!(ctx.resource_is_untitled);
+            assert!(ctx.eval("editorIsOpen && resourceIsUntitled"));
+            assert!(ctx.eval("resourceScheme == untitled"));
+            assert!(!ctx.resource_is_dirty);
+            assert!(!ctx.has_multiple_selections);
+            assert!(ctx.explorer_viewlet_visible);
+            assert!(ctx.eval("explorerViewletVisible && sideBarVisible"));
+            assert!(ctx.eval("activityBarVisible && statusBarVisible"));
+            assert!(ctx.terminal_process_supported);
+            assert!(!ctx.terminal_is_open);
+        }
+
+        h.update(cx, |wb, _, cx| {
+            let idx = wb.active.expect("active untitled");
+            wb.docs[idx].doc.apply_edit(
+                Position::new(0, 0),
+                Position::new(0, 0),
+                "draft",
+            );
+            cx.notify();
+        });
+        cx.draw(w);
+        {
+            let ctx = wb(&h, cx).key_context();
+            assert!(ctx.resource_is_dirty);
+            assert!(ctx.eval("resourceIsDirty"));
+        }
+
+        h.update(cx, |wb, _, cx| {
+            wb.load_file(&file);
+            cx.notify();
+        });
+        cx.draw(w);
+        {
+            let ctx = wb(&h, cx).key_context();
+            assert!(ctx.editor_is_open);
+            assert!(!ctx.resource_is_untitled);
+            assert!(ctx.eval("resourceScheme == file && editorLangId == rust"));
+            assert_eq!(ctx.resource_filename, "main.rs");
+        }
+
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.insertCursorBelow", window, cx);
+            cx.notify();
+        });
+        cx.draw(w);
+        assert!(wb(&h, cx).key_context().has_multiple_selections);
+        assert!(wb(&h, cx).key_context().eval("editorHasMultipleSelections"));
+
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("view.search", window, cx);
+            cx.notify();
+        });
+        cx.draw(w);
+        {
+            let ctx = wb(&h, cx).key_context();
+            assert!(ctx.search_viewlet_visible);
+            assert!(!ctx.explorer_viewlet_visible);
+            assert!(ctx.search_input_focus);
+            assert!(ctx.eval("searchViewletVisible && searchInputFocus"));
+        }
+
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("view.replace", window, cx);
+            cx.notify();
+        });
+        cx.draw(w);
+        {
+            let ctx = wb(&h, cx).key_context();
+            assert!(ctx.search_viewlet_visible);
+            assert!(ctx.replace_active);
+            assert!(ctx.replace_input_focus);
+            assert!(!ctx.search_input_focus);
+            assert!(ctx.eval("replaceActive && replaceInputFocus && !searchInputFocus"));
+        }
+
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("view.problems", window, cx);
+            cx.notify();
+        });
+        cx.draw(w);
+        {
+            let ctx = wb(&h, cx).key_context();
+            assert!(ctx.panel_visible);
+            assert!(ctx.eval("panelVisible"));
+            assert!(!ctx.terminal_is_open);
+        }
+
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("go.to_line", window, cx);
+            cx.notify();
+        });
+        cx.draw(w);
+        {
+            let ctx = wb(&h, cx).key_context();
+            assert!(ctx.quick_input_visible);
+            assert!(ctx.input_box_visible);
+            assert!(!ctx.quick_pick_visible);
+            assert!(ctx.rename_input_visible == false);
+            assert!(ctx.eval("inQuickOpen && inputBoxVisible && !quickPickVisible"));
+        }
+
+        // Extension context keys still override built-in values.
+        h.update(cx, |wb, _, cx| {
+            wb.ext_context_keys
+                .insert("customFlag".to_string(), serde_json::json!(true));
+            cx.notify();
+        });
+        cx.draw(w);
+        assert!(wb(&h, cx).key_context().eval("customFlag"));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}

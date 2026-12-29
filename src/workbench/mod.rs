@@ -6035,18 +6035,23 @@ impl Workbench {
     pub fn key_context(&self) -> KeyContext {
         let focus = self.focus;
         let active = self.active_doc();
-        let (has_selection, language, path) = match active {
-            Some(open) => (
-                open.doc.selected_range().is_some(),
-                open.doc
-                    .language
-                    .lsp_id()
-                    .unwrap_or("plaintext")
-                    .to_string(),
-                open.doc.path.clone(),
-            ),
-            None => (false, "plaintext".to_string(), None),
-        };
+        let (has_selection, has_multiple_selections, editor_is_open, resource_is_dirty, language, path) =
+            match active {
+                Some(open) => (
+                    open.doc.selected_range().is_some(),
+                    open.has_multi_cursor(),
+                    true,
+                    open.doc.dirty,
+                    open.doc
+                        .language
+                        .lsp_id()
+                        .unwrap_or("plaintext")
+                        .to_string(),
+                    open.doc.path.clone(),
+                ),
+                None => (false, false, false, false, "plaintext".to_string(), None),
+            };
+        let resource_is_untitled = editor_is_open && path.is_none();
         let (scheme, filename, extname, dirname, path_str) = match path {
             Some(path) => {
                 let filename = path
@@ -6105,13 +6110,70 @@ impl Workbench {
         extra.insert("isMacintosh".to_string(), serde_json::json!(false));
         extra.insert("isMac".to_string(), serde_json::json!(false));
         extra.insert("isRemote".to_string(), serde_json::json!(false));
+        extra.insert(
+            "debugState".to_string(),
+            serde_json::json!(if !self.debug.is_active() {
+                "inactive"
+            } else if self.debug.selected_is_paused() {
+                "stopped"
+            } else {
+                "running"
+            }),
+        );
+        if let Some(session_type) = self.debug.session_type.as_deref() {
+            extra.insert(
+                "debugConfigurationType".to_string(),
+                serde_json::json!(session_type),
+            );
+        }
+        let sidebar_shown = self.sidebar_shown();
+        let explorer_viewlet_visible = sidebar_shown && self.sidebar == SidebarView::Explorer;
+        let search_viewlet_visible = sidebar_shown && self.sidebar == SidebarView::Search;
+        let panel_visible = self.panel_shown();
+        let terminal_is_open = panel_visible
+            && self.panel_tab == PanelTab::Terminal
+            && (self.terminal.is_some()
+                || !self.ext_terminals.is_empty()
+                || self.task_terminals.iter().any(|t| !t.closed));
+        let (quick_input_visible, quick_pick_visible, input_box_visible, confirm_dialog_visible) =
+            match &self.overlay {
+                Overlay::Palette(state) => (
+                    true,
+                    state.mode == PaletteMode::QuickPick,
+                    false,
+                    false,
+                ),
+                Overlay::ExtPick(_) => (true, true, false, false),
+                Overlay::Input(_) | Overlay::ExtInput(_) => (true, false, true, false),
+                Overlay::Confirm(_) => (false, false, false, true),
+                Overlay::None => (false, false, false, false),
+            };
+        let rename_input_visible = matches!(
+            &self.overlay,
+            Overlay::Input(InputState {
+                purpose: InputPurpose::RenameSymbol | InputPurpose::RenameExplorerEntry,
+                ..
+            })
+        );
+        let replace_active = (self.find.open && self.find.replace_open)
+            || (search_viewlet_visible && self.search_replace_open);
+        let search_input_focus =
+            focus == FocusArea::Search && self.search_field == SearchField::Query;
+        let replace_input_focus = (focus == FocusArea::Find && self.find.focus_replace)
+            || (focus == FocusArea::Search && self.search_field == SearchField::Replace);
+        let in_debug_mode = self.debug.is_active();
+        let debug_paused = in_debug_mode && self.debug.selected_is_paused();
         KeyContext {
             editor_text_focus: focus == FocusArea::Editor,
             editor_focus: matches!(focus, FocusArea::Editor | FocusArea::Find),
             find_input_focus: focus == FocusArea::Find,
             find_widget_visible: self.find.open,
             search_focus: focus == FocusArea::Search,
+            search_input_focus,
+            replace_input_focus,
             explorer_focus: focus == FocusArea::Explorer,
+            explorer_viewlet_visible,
+            search_viewlet_visible,
             sidebar_focus: matches!(
                 focus,
                 FocusArea::Explorer
@@ -6119,13 +6181,32 @@ impl Workbench {
                     | FocusArea::ExtensionsSearch
                     | FocusArea::ScmInput
             ),
+            side_bar_visible: sidebar_shown,
+            activity_bar_visible: self.activity_bar_shown(),
+            status_bar_visible: self.status_bar_shown(),
+            panel_visible,
             palette_focus: focus == FocusArea::Palette,
             terminal_focus: focus == FocusArea::Terminal,
+            terminal_is_open,
+            terminal_process_supported: true,
             panel_focus: matches!(focus, FocusArea::Terminal | FocusArea::DebugConsole | FocusArea::Chat),
             input_focus,
             text_input_focus: input_focus
                 || matches!(focus, FocusArea::Editor | FocusArea::Palette),
+            quick_input_visible,
+            quick_pick_visible,
+            input_box_visible,
+            confirm_dialog_visible,
+            suggest_widget_visible: self.completion.is_some(),
+            parameter_hints_visible: self.signature_help.is_some(),
+            rename_input_visible,
+            replace_active,
             has_selection,
+            has_multiple_selections,
+            editor_is_open,
+            resource_is_untitled,
+            resource_is_dirty,
+            active_editor_group_empty: self.active.is_none(),
             readonly: false,
             can_navigate_back: self.navigation.can_go_back(),
             can_navigate_forward: self.navigation.can_go_forward(),
@@ -6138,6 +6219,9 @@ impl Workbench {
                 .is_some_and(|idx| self.doc_word_wrap(idx)),
             panel_maximized: self.panel_maximized,
             in_zen_mode: self.zen_mode,
+            in_debug_mode,
+            debug_paused,
+            debug_console_focus: focus == FocusArea::DebugConsole,
             resource_language: language,
             resource_scheme: scheme,
             resource_filename: filename,
@@ -6164,6 +6248,7 @@ impl Workbench {
             .map(|p| p.display().to_string())
             .unwrap_or_default();
         ctx.explorer_focus = true;
+        ctx.explorer_viewlet_visible = true;
         ctx.sidebar_focus = true;
         ctx.editor_focus = false;
         ctx.editor_text_focus = false;
@@ -6183,6 +6268,15 @@ impl Workbench {
         ctx.extra.insert(
             "explorerResourceIsFolder".to_string(),
             serde_json::Value::Bool(is_dir),
+        );
+        ctx.extra.insert(
+            "explorerResourceIsRoot".to_string(),
+            serde_json::Value::Bool(
+                self.workspace
+                    .root
+                    .as_deref()
+                    .is_some_and(|root| root == path),
+            ),
         );
         ctx
     }

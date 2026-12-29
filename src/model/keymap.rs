@@ -202,14 +202,37 @@ pub struct KeyContext {
     pub find_input_focus: bool,
     pub find_widget_visible: bool,
     pub search_focus: bool,
+    pub search_input_focus: bool,
+    pub replace_input_focus: bool,
     pub explorer_focus: bool,
+    pub explorer_viewlet_visible: bool,
+    pub search_viewlet_visible: bool,
     pub sidebar_focus: bool,
+    pub side_bar_visible: bool,
+    pub activity_bar_visible: bool,
+    pub status_bar_visible: bool,
+    pub panel_visible: bool,
     pub palette_focus: bool,
     pub terminal_focus: bool,
+    pub terminal_is_open: bool,
+    pub terminal_process_supported: bool,
     pub panel_focus: bool,
     pub input_focus: bool,
     pub text_input_focus: bool,
+    pub quick_input_visible: bool,
+    pub quick_pick_visible: bool,
+    pub input_box_visible: bool,
+    pub confirm_dialog_visible: bool,
+    pub suggest_widget_visible: bool,
+    pub parameter_hints_visible: bool,
+    pub rename_input_visible: bool,
+    pub replace_active: bool,
     pub has_selection: bool,
+    pub has_multiple_selections: bool,
+    pub editor_is_open: bool,
+    pub resource_is_untitled: bool,
+    pub resource_is_dirty: bool,
+    pub active_editor_group_empty: bool,
     pub readonly: bool,
     pub can_navigate_back: bool,
     pub can_navigate_forward: bool,
@@ -217,6 +240,9 @@ pub struct KeyContext {
     pub editor_word_wrap: bool,
     pub panel_maximized: bool,
     pub in_zen_mode: bool,
+    pub in_debug_mode: bool,
+    pub debug_paused: bool,
+    pub debug_console_focus: bool,
     pub resource_language: String,
     pub resource_scheme: String,
     pub resource_filename: String,
@@ -802,15 +828,43 @@ impl KeyContext {
             "editorFocus" => boolean(self.editor_focus),
             "findInputFocus" => boolean(self.find_input_focus),
             "findWidgetVisible" => boolean(self.find_widget_visible),
-            "searchInputFocus" | "searchFocus" => boolean(self.search_focus),
-            "explorerFocus" => boolean(self.explorer_focus),
+            "searchInputFocus" => boolean(self.search_input_focus),
+            "searchFocus" => boolean(self.search_focus),
+            "replaceInputFocus" => boolean(self.replace_input_focus),
+            "replaceActive" | "searchReplaceActive" => boolean(self.replace_active),
+            "explorerFocus" | "explorerViewletFocus" | "filesExplorerFocus" => {
+                boolean(self.explorer_focus)
+            }
+            "explorerViewletVisible" => boolean(self.explorer_viewlet_visible),
+            "searchViewletVisible" => boolean(self.search_viewlet_visible),
+            "searchViewletFocus" => boolean(self.search_focus),
             "sideBarFocus" => boolean(self.sidebar_focus),
-            "paletteFocus" | "inQuickOpen" | "quickPickVisible" => boolean(self.palette_focus),
+            "sideBarVisible" => boolean(self.side_bar_visible),
+            "activityBarVisible" => boolean(self.activity_bar_visible),
+            "statusBarVisible" => boolean(self.status_bar_visible),
+            "panelVisible" => boolean(self.panel_visible),
+            "paletteFocus" => boolean(self.palette_focus),
+            "inQuickOpen" | "quickInputVisible" => boolean(self.quick_input_visible),
+            "quickPickVisible" => boolean(self.quick_pick_visible),
+            "inputBoxVisible" => boolean(self.input_box_visible),
+            "confirmDialogVisible" => boolean(self.confirm_dialog_visible),
             "terminalFocus" => boolean(self.terminal_focus),
+            "terminalIsOpen" => boolean(self.terminal_is_open),
+            "terminalProcessSupported" => boolean(self.terminal_process_supported),
             "panelFocus" => boolean(self.panel_focus),
             "inputFocus" => boolean(self.input_focus),
             "textInputFocus" => boolean(self.text_input_focus),
+            "suggestWidgetVisible" | "inSuggestionWidget" => {
+                boolean(self.suggest_widget_visible)
+            }
+            "parameterHintsVisible" => boolean(self.parameter_hints_visible),
+            "renameInputVisible" | "renameInputFocus" => boolean(self.rename_input_visible),
             "editorHasSelection" => boolean(self.has_selection),
+            "editorHasMultipleSelections" => boolean(self.has_multiple_selections),
+            "editorIsOpen" => boolean(self.editor_is_open),
+            "resourceIsUntitled" => boolean(self.resource_is_untitled),
+            "resourceIsDirty" | "activeEditorIsDirty" => boolean(self.resource_is_dirty),
+            "activeEditorGroupEmpty" => boolean(self.active_editor_group_empty),
             "editorReadonly" => boolean(self.readonly),
             "canNavigateBack" => boolean(self.can_navigate_back),
             "canNavigateForward" => boolean(self.can_navigate_forward),
@@ -818,6 +872,9 @@ impl KeyContext {
             "editorWordWrap" => boolean(self.editor_word_wrap),
             "panelMaximized" => boolean(self.panel_maximized),
             "inZenMode" | "zenMode" => boolean(self.in_zen_mode),
+            "inDebugMode" => boolean(self.in_debug_mode),
+            "debugPaused" => boolean(self.debug_paused),
+            "inDebugRepl" | "debugConsoleFocus" => boolean(self.debug_console_focus),
             "resourceLangId" | "editorLangId" => string(&self.resource_language),
             "resourceScheme" => string(&self.resource_scheme),
             "resourceFilename" => string(&self.resource_filename),
@@ -1459,6 +1516,52 @@ mod tests {
         assert!(ctx.eval("file =~ /\\.rs$/"));
         assert!(ctx.eval("file =~ /\\.rs$/"));
         assert!(!ctx.eval(&format!("file =~ /{}x/", "a".repeat(MAX_WHEN_REGEX_BYTES))));
+    }
+
+    #[test]
+    fn key_context_exposes_workbench_state_keys() {
+        let mut ctx = KeyContext {
+            explorer_viewlet_visible: true,
+            side_bar_visible: true,
+            activity_bar_visible: true,
+            status_bar_visible: true,
+            has_multiple_selections: true,
+            editor_is_open: true,
+            resource_is_untitled: true,
+            resource_is_dirty: true,
+            terminal_process_supported: true,
+            terminal_is_open: true,
+            replace_active: true,
+            replace_input_focus: true,
+            quick_input_visible: true,
+            quick_pick_visible: true,
+            confirm_dialog_visible: true,
+            suggest_widget_visible: true,
+            parameter_hints_visible: true,
+            rename_input_visible: true,
+            in_debug_mode: true,
+            debug_paused: true,
+            debug_console_focus: true,
+            search_input_focus: true,
+            active_editor_group_empty: true,
+            ..Default::default()
+        };
+        ctx.extra
+            .insert("replaceInputFocus".into(), serde_json::json!(true));
+        assert!(ctx.eval("explorerViewletVisible && sideBarVisible"));
+        assert!(ctx.eval("activityBarVisible && statusBarVisible"));
+        assert!(ctx.eval("editorHasMultipleSelections && editorIsOpen"));
+        assert!(ctx.eval("resourceIsUntitled && resourceIsDirty"));
+        assert!(ctx.eval("terminalProcessSupported && terminalIsOpen"));
+        assert!(ctx.eval("replaceActive && replaceInputFocus"));
+        assert!(ctx.eval("inQuickOpen && quickPickVisible && confirmDialogVisible"));
+        assert!(ctx.eval("suggestWidgetVisible && parameterHintsVisible"));
+        assert!(ctx.eval("renameInputVisible && activeEditorGroupEmpty"));
+        assert!(ctx.eval("inDebugMode && debugPaused && inDebugRepl"));
+        assert!(ctx.eval("searchInputFocus"));
+        assert!(!KeyContext::default().eval("explorerViewletVisible"));
+        assert!(!KeyContext::default().eval("inDebugMode"));
+        assert!(!KeyContext::default().eval("resourceIsDirty"));
     }
 
     #[test]
