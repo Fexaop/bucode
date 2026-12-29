@@ -17223,6 +17223,194 @@ fn multi_cursor_select_next_skips_selected_and_deletes_together() {
 }
 
 #[test]
+fn multi_cursor_add_previous_find_match_wraps_and_skips_selected() {
+    let dir = temp_dir("multicursor-previous");
+    let file = dir.join("m.txt");
+    std::fs::write(&file, "foo bar foo baz FOO\nfoo end\n").unwrap();
+    let cfg = temp_config("multicursor-previous");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 1), false);
+        });
+        cx.draw(w);
+
+        // First previous-match command seeds the word under the cursor.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.addSelectionToPreviousFindMatch", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.selection.anchor, Position::new(0, 0));
+            assert_eq!(wb.docs[0].doc.selection.cursor, Position::new(0, 3));
+            assert!(wb.docs[0].extra_selections.is_empty());
+        }
+
+        // From the first match, previous wraps to the last document match.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.addSelectionToPreviousFindMatch", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.selection.anchor, Position::new(1, 0));
+            assert_eq!(wb.docs[0].doc.selection.cursor, Position::new(1, 3));
+            assert_eq!(wb.docs[0].extra_selections.len(), 1);
+            assert_eq!(
+                wb.docs[0].extra_selections[0].normalized(),
+                (Position::new(0, 0), Position::new(0, 3))
+            );
+        }
+
+        // Further presses walk backwards case-insensitively through each
+        // occurrence.
+        for (anchor, cursor) in [
+            (Position::new(0, 16), Position::new(0, 19)),
+            (Position::new(0, 8), Position::new(0, 11)),
+        ] {
+            h.update(cx, |wb, window, cx| {
+                wb.execute_command("editor.action.addSelectionToPreviousFindMatch", window, cx);
+            });
+            cx.draw(w);
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.selection.anchor, anchor);
+            assert_eq!(wb.docs[0].doc.selection.cursor, cursor);
+        }
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].extra_selections.len(), 3);
+        }
+
+        // Every remaining match is already selected; another press skips all
+        // duplicates and leaves the state unchanged.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.addSelectionToPreviousFindMatch", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.selection.anchor, Position::new(0, 8));
+            assert_eq!(wb.docs[0].doc.selection.cursor, Position::new(0, 11));
+            assert_eq!(wb.docs[0].extra_selections.len(), 3);
+        }
+
+        // Multi-cursor edits apply to every selected occurrence and undo as a
+        // single step.
+        type_str(cx, w, "Z");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.line(0), "Z bar Z baz Z");
+        assert_eq!(wb(&h, cx).docs[0].doc.line(1), "Z end");
+        cx.simulate_key_with(w, "", "z", true, false);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.line(0), "foo bar foo baz FOO");
+        assert_eq!(wb(&h, cx).docs[0].doc.line(1), "foo end");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn multi_cursor_move_last_selection_next_and_previous_find_match() {
+    let dir = temp_dir("multicursor-move");
+    let file = dir.join("m.txt");
+    std::fs::write(&file, "foo foo foo foo\n").unwrap();
+    let cfg = temp_config("multicursor-move");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 1), false);
+        });
+        cx.draw(w);
+
+        // Empty selection seeds the word under the cursor for move commands.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.moveSelectionToPreviousFindMatch", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.selection.anchor, Position::new(0, 0));
+            assert_eq!(wb.docs[0].doc.selection.cursor, Position::new(0, 3));
+            assert!(wb.docs[0].extra_selections.is_empty());
+        }
+
+        // Build two selections, then move only the last selection with the
+        // Ctrl+K Ctrl+D chord while keeping the earlier extra selection.
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 1), false);
+        });
+        cx.draw(w);
+        for _ in 0..2 {
+            cx.simulate_key_with(w, "", "d", true, false);
+            cx.draw(w);
+        }
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.selection.anchor, Position::new(0, 4));
+            assert_eq!(wb.docs[0].doc.selection.cursor, Position::new(0, 7));
+            assert_eq!(wb.docs[0].extra_selections.len(), 1);
+        }
+        cx.simulate_key_with(w, "", "k", true, false);
+        cx.draw(w);
+        cx.simulate_key_with(w, "", "d", true, false);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.selection.anchor, Position::new(0, 8));
+            assert_eq!(wb.docs[0].doc.selection.cursor, Position::new(0, 11));
+            assert_eq!(wb.docs[0].extra_selections.len(), 1);
+            assert_eq!(
+                wb.docs[0].extra_selections[0].normalized(),
+                (Position::new(0, 0), Position::new(0, 3))
+            );
+        }
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.moveSelectionToNextFindMatch", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.selection.anchor, Position::new(0, 12));
+        assert_eq!(wb(&h, cx).docs[0].doc.selection.cursor, Position::new(0, 15));
+
+        // Wrapping skips the existing extra selection and lands on the first
+        // unselected match.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.moveSelectionToNextFindMatch", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.selection.anchor, Position::new(0, 4));
+        assert_eq!(wb(&h, cx).docs[0].doc.selection.cursor, Position::new(0, 7));
+        assert_eq!(wb(&h, cx).docs[0].extra_selections.len(), 1);
+
+        // Moving previous skips the extra selection too and wraps to the end.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.moveSelectionToPreviousFindMatch", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.selection.anchor, Position::new(0, 12));
+        assert_eq!(wb(&h, cx).docs[0].doc.selection.cursor, Position::new(0, 15));
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.moveSelectionToPreviousFindMatch", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.selection.anchor, Position::new(0, 8));
+        assert_eq!(wb(&h, cx).docs[0].doc.selection.cursor, Position::new(0, 11));
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].extra_selections.len(), 1);
+            assert_eq!(
+                wb.docs[0].extra_selections[0].normalized(),
+                (Position::new(0, 0), Position::new(0, 3))
+            );
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn multi_cursor_edits_undo_and_redo_as_one_step() {
     let dir = temp_dir("multicursor-undo");
     let file = dir.join("m.txt");

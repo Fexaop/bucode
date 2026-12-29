@@ -1,22 +1,38 @@
-//! Multi-cursor selection commands (VS Code's Add Selection to Next Find
-//! Match, Select All Occurrences of Find Match, and Add Cursors to Line Ends).
+//! Multi-cursor selection commands (VS Code's Add/Move Selection Find Match
+//! actions, Select All Occurrences of Find Match, and Add Cursors to Line
+//! Ends).
 //!
 //! Ctrl+D seeds the word under an empty cursor on the first press, then adds
-//! the next case-insensitive occurrence and wraps around the document.
-//! Ctrl+Shift+L selects every case-insensitive occurrence of the current
-//! selection in one step. Shift+Alt+I turns each non-empty selection into a
-//! cursor on every line it spans. All cap the cursor/selection count to avoid
-//! unbounded work.
+//! the next case-insensitive occurrence and wraps around the document. The
+//! previous-find-match and move-last-selection variants use the same search
+//! semantics in the opposite/cyclic direction. Ctrl+Shift+L selects every
+//! case-insensitive occurrence of the current selection in one step.
+//! Shift+Alt+I turns each non-empty selection into a cursor on every line it
+//! spans. All cap the cursor/selection count to avoid unbounded work.
 
-use crate::model::document::{Position, Selection};
+use crate::model::document::{FindMatch, Position, Selection};
 
 use super::editor::finish_multi_cursors;
 use super::{OpenDoc, Workbench};
 
 const MAX_MULTI_SELECTIONS: usize = 2000;
 
+#[derive(Clone, Copy)]
+enum FindDirection {
+    Next,
+    Previous,
+}
+
 fn range_eq(a: (Position, Position), b: (Position, Position)) -> bool {
     a.0 == b.0 && a.1 == b.1
+}
+
+fn is_extra_selected(open: &OpenDoc, range: (Position, Position)) -> bool {
+    open.extra_selections.iter().any(|selection| {
+        selection
+            .range()
+            .is_some_and(|existing| range_eq(existing, range))
+    })
 }
 
 fn is_selected(open: &OpenDoc, range: (Position, Position)) -> bool {
@@ -28,16 +44,41 @@ fn is_selected(open: &OpenDoc, range: (Position, Position)) -> bool {
     {
         return true;
     }
-    open.extra_selections.iter().any(|selection| {
-        selection
-            .range()
-            .is_some_and(|existing| range_eq(existing, range))
-    })
+    is_extra_selected(open, range)
+}
+
+/// Find the first non-blocked match after (or before) the primary range,
+/// wrapping around the document. Returns the match range.
+fn pick_unselected_match<F>(
+    matches: &[FindMatch],
+    primary_range: (Position, Position),
+    direction: FindDirection,
+    mut blocked: F,
+) -> Option<(Position, Position)>
+where
+    F: FnMut((Position, Position)) -> bool,
+{
+    if matches.is_empty() {
+        return None;
+    }
+    let count = matches.len();
+    let next_start = matches.partition_point(|m| (m.start, m.end) <= primary_range);
+    let previous_end = matches.partition_point(|m| (m.start, m.end) < primary_range);
+    for offset in 0..count {
+        let index = match direction {
+            FindDirection::Next => (next_start + offset) % count,
+            FindDirection::Previous => (previous_end + count - 1 - offset) % count,
+        };
+        let range = (matches[index].start, matches[index].end);
+        if !blocked(range) {
+            return Some(range);
+        }
+    }
+    None
 }
 
 impl Workbench {
-    /// VS Code `editor.action.addSelectionToNextFindMatch` (Ctrl+D).
-    pub(crate) fn add_selection_to_next_find_match(&mut self) {
+    fn add_selection_to_find_match(&mut self, direction: FindDirection) {
         let Some(open) = self.active_doc_mut() else {
             return;
         };
@@ -46,14 +87,14 @@ impl Workbench {
             open.doc.select_word_at(cursor);
             open.clear_multi_cursors();
             // First press only selects the word under the cursor; subsequent
-            // presses add the next match.
+            // presses add a match.
             return;
         }
         let Some(primary_range) = open.doc.selection.range() else {
             return;
         };
         let query = open.doc.selected_text();
-        // `find_all` is line-based; multi-line selections have no next match.
+        // `find_all` is line-based; multi-line selections have no match.
         if query.is_empty() || query.contains('\n') {
             return;
         }
@@ -61,21 +102,13 @@ impl Workbench {
             return;
         }
         let matches = open.doc.find_all(&query, false, MAX_MULTI_SELECTIONS);
-        if matches.is_empty() {
-            return;
-        }
-        let start = matches.partition_point(|m| (m.start, m.end) <= primary_range);
-        let count = matches.len();
-        let chosen = (0..count).find_map(|offset| {
-            let index = (start + offset) % count;
-            let range = (matches[index].start, matches[index].end);
-            (!is_selected(open, range)).then_some(index)
-        });
-        let Some(index) = chosen else {
+        let Some((next_start, next_end)) =
+            pick_unselected_match(&matches, primary_range, direction, |range| {
+                is_selected(open, range)
+            })
+        else {
             return;
         };
-        let next_start = matches[index].start;
-        let next_end = matches[index].end;
         let previous = open.doc.selection;
         if previous.range() != Some((next_start, next_end))
             && !open
@@ -86,6 +119,55 @@ impl Workbench {
             open.extra_selections.push(previous);
         }
         open.doc.set_selection(next_start, next_end);
+    }
+
+    fn move_selection_to_find_match(&mut self, direction: FindDirection) {
+        let Some(open) = self.active_doc_mut() else {
+            return;
+        };
+        if open.doc.selection.is_empty() {
+            let cursor = open.doc.cursor();
+            open.doc.select_word_at(cursor);
+            return;
+        }
+        let Some(primary_range) = open.doc.selection.range() else {
+            return;
+        };
+        let query = open.doc.selected_text();
+        if query.is_empty() || query.contains('\n') {
+            return;
+        }
+        let matches = open.doc.find_all(&query, false, MAX_MULTI_SELECTIONS);
+        let Some((start, end)) =
+            pick_unselected_match(&matches, primary_range, direction, |range| {
+                range_eq(range, primary_range) || is_extra_selected(open, range)
+            })
+        else {
+            return;
+        };
+        open.doc.set_selection(start, end);
+    }
+
+    /// VS Code `editor.action.addSelectionToNextFindMatch` (Ctrl+D).
+    pub(crate) fn add_selection_to_next_find_match(&mut self) {
+        self.add_selection_to_find_match(FindDirection::Next);
+    }
+
+    /// VS Code `editor.action.addSelectionToPreviousFindMatch`.
+    pub(crate) fn add_selection_to_previous_find_match(&mut self) {
+        self.add_selection_to_find_match(FindDirection::Previous);
+    }
+
+    /// VS Code `editor.action.moveSelectionToNextFindMatch` (Ctrl+K Ctrl+D):
+    /// move only the last (primary) selection to the next match, keeping the
+    /// earlier selections.
+    pub(crate) fn move_selection_to_next_find_match(&mut self) {
+        self.move_selection_to_find_match(FindDirection::Next);
+    }
+
+    /// VS Code `editor.action.moveSelectionToPreviousFindMatch`.
+    pub(crate) fn move_selection_to_previous_find_match(&mut self) {
+        self.move_selection_to_find_match(FindDirection::Previous);
     }
 
     /// VS Code `editor.action.insertCursorAtEndOfEachLineSelected`

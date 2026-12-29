@@ -546,6 +546,24 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Ctrl+D"),
     },
     Command {
+        id: "editor.action.addSelectionToPreviousFindMatch",
+        title: "Add Selection To Previous Find Match",
+        group: CommandGroup::Selection,
+        keybinding: None,
+    },
+    Command {
+        id: "editor.action.moveSelectionToNextFindMatch",
+        title: "Move Last Selection To Next Find Match",
+        group: CommandGroup::Selection,
+        keybinding: Some("Ctrl+K Ctrl+D"),
+    },
+    Command {
+        id: "editor.action.moveSelectionToPreviousFindMatch",
+        title: "Move Last Selection To Previous Find Match",
+        group: CommandGroup::Selection,
+        keybinding: None,
+    },
+    Command {
         id: "editor.action.selectHighlights",
         title: "Select All Occurrences of Find Match",
         group: CommandGroup::Selection,

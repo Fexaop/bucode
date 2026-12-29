@@ -1438,10 +1438,17 @@ mod tests {
         let all = Chord::parse("ctrl+shift+l").unwrap();
         let line_ends = Chord::parse("shift+alt+i").unwrap();
         let cursor_undo = Chord::parse("ctrl+u").unwrap();
+        let move_next = parse_sequence("ctrl+k ctrl+d").unwrap();
         assert_eq!(
             km.lookup(std::slice::from_ref(&next), &ctx_editor()),
             Lookup::Exact("editor.action.addSelectionToNextFindMatch".into())
         );
+        assert_eq!(
+            km.lookup(&move_next, &ctx_editor()),
+            Lookup::Exact("editor.action.moveSelectionToNextFindMatch".into())
+        );
+        assert!(km.display_for("editor.action.addSelectionToPreviousFindMatch").is_none());
+        assert!(km.display_for("editor.action.moveSelectionToPreviousFindMatch").is_none());
         assert_eq!(
             km.lookup(std::slice::from_ref(&all), &ctx_editor()),
             Lookup::Exact("editor.action.selectHighlights".into())
