@@ -7195,7 +7195,7 @@ exports.activate = function (context) {
 
     let env_line = wait_info_message(&mut h, timeout, "compat:env:");
     let env_json: Value = serde_json::from_str(env_line.trim_start_matches("compat:env:")).unwrap();
-    assert_eq!(env_json["appName"], "bucode");
+    assert_eq!(env_json["appName"], "bucode OSS");
     assert_eq!(env_json["appHost"], "desktop");
     assert_eq!(env_json["uiKind"], 1);
     assert_eq!(env_json["remoteName"], "undef");

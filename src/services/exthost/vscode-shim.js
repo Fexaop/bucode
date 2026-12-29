@@ -1557,9 +1557,15 @@ class TestController {
   }
 }
 
+const onDidChangeTestResultsEmitter = new EventEmitter();
+
 const tests = {
   createTestController(id, label) {
     return new TestController(id, label);
+  },
+  onDidChangeTestResults: onDidChangeTestResultsEmitter.event,
+  get testResults() {
+    return [];
   },
 };
 
@@ -2034,6 +2040,31 @@ class TextEditor {
     this.options = { tabSize: 4, insertSpaces: true };
     this.viewColumn = 1;
     this.visible = true;
+    this._visibleRanges = undefined;
+    this._visibleRangesVersion = undefined;
+    this._visibleRangesLineCount = undefined;
+  }
+  get visibleRanges() {
+    const doc = this.document;
+    if (!doc) return [];
+    const lineCount = doc.lineCount;
+    if (
+      !this._visibleRanges ||
+      this._visibleRangesVersion !== doc.version ||
+      this._visibleRangesLineCount !== lineCount
+    ) {
+      const lastLine = Math.max(0, lineCount - 1);
+      let lastChar = 0;
+      try {
+        lastChar = doc.lineAt(lastLine).text.length;
+      } catch (_err) {
+        lastChar = 0;
+      }
+      this._visibleRanges = [new Range(0, 0, lastLine, lastChar)];
+      this._visibleRangesVersion = doc.version;
+      this._visibleRangesLineCount = lineCount;
+    }
+    return this._visibleRanges;
   }
   _applySnapshotSelection(snapshot) {
     const next = selectionFromSnapshot(snapshot && snapshot.selection);
@@ -2091,6 +2122,7 @@ let cachedActiveLanguageId = null;
 let cachedActiveVersion = null;
 let cachedActiveText = null;
 let cachedEditor = null;
+let lastVisibleRangesBase = null;
 
 function clearActiveEditorCache() {
   cachedActiveBase = null;
@@ -2136,12 +2168,24 @@ function activeEditor() {
 
 const onDidChangeActiveTextEditorEmitter = new EventEmitter();
 const onDidChangeConfigurationEmitter = new EventEmitter();
+const onDidChangeWorkspaceFoldersEmitter = new EventEmitter();
 const onDidOpenTextDocumentEmitter = new EventEmitter();
 const onDidChangeTextDocumentEmitter = new EventEmitter();
 const onDidSaveTextDocumentEmitter = new EventEmitter();
 const onDidCloseTextDocumentEmitter = new EventEmitter();
 const onDidChangeTextEditorSelectionEmitter = new EventEmitter();
+const onDidChangeTextEditorVisibleRangesEmitter = new EventEmitter();
+const onDidChangeTextEditorOptionsEmitter = new EventEmitter();
+const onDidChangeTextEditorViewColumnEmitter = new EventEmitter();
 const onDidChangeVisibleTextEditorsEmitter = new EventEmitter();
+const onDidCreateFilesEmitter = new EventEmitter();
+const onDidDeleteFilesEmitter = new EventEmitter();
+const onDidRenameFilesEmitter = new EventEmitter();
+const onWillCreateFilesEmitter = new EventEmitter();
+const onWillDeleteFilesEmitter = new EventEmitter();
+const onWillRenameFilesEmitter = new EventEmitter();
+const onDidWriteTerminalDataEmitter = new EventEmitter();
+const onDidExecuteTerminalCommandEmitter = new EventEmitter();
 const onDidChangeExtensionsEmitter = new EventEmitter();
 const onDidChangeActiveColorThemeEmitter = new EventEmitter();
 const onDidChangeWindowStateEmitter = new EventEmitter();
@@ -2230,10 +2274,20 @@ bridge.dispatch = {
     return loadDebugShim().dispatch.debugAdapterDescriptor(msg);
   },
   activeEditorChanged(snapshot) {
+    const base = snapshot ? documentSnapshotBase(snapshot) : null;
     clearActiveEditorCache();
     const editor = snapshot ? activeEditor() : undefined;
     onDidChangeActiveTextEditorEmitter.fire(editor);
     onDidChangeVisibleTextEditorsEmitter.fire(editor ? [editor] : []);
+    if (!base) {
+      lastVisibleRangesBase = null;
+    } else if (editor && base !== lastVisibleRangesBase) {
+      lastVisibleRangesBase = base;
+      onDidChangeTextEditorVisibleRangesEmitter.fire({
+        textEditor: editor,
+        visibleRanges: editor.visibleRanges,
+      });
+    }
   },
   selectionChanged(snapshot) {
     clearActiveEditorCache();
@@ -5443,6 +5497,9 @@ const window = {
     return windowTabGroups;
   },
   activeNotebookEditor: undefined,
+  get visibleNotebookEditors() {
+    return [];
+  },
   createQuickPick() {
     return createQuickPickImpl();
   },
@@ -5526,6 +5583,9 @@ const window = {
     });
   },
   createStatusBarItem,
+  createChatStatusItem(id) {
+    return createChatStatusItemImpl(id);
+  },
   setStatusBarMessage(text, timeoutOrThenable) {
     const item = createStatusBarItem(StatusBarAlignment.Left, 0);
     item.text = text;
@@ -5585,6 +5645,9 @@ const window = {
   registerTerminalLinkProvider(_provider) {
     return noopDisposable();
   },
+  registerTerminalQuickFixProvider(_id, _provider) {
+    return noopDisposable();
+  },
   registerExternalUriOpener(_id, _opener, _metadata) {
     return noopDisposable();
   },
@@ -5634,6 +5697,9 @@ const window = {
   },
   onDidChangeActiveTextEditor: onDidChangeActiveTextEditorEmitter.event,
   onDidChangeTextEditorSelection: onDidChangeTextEditorSelectionEmitter.event,
+  onDidChangeTextEditorVisibleRanges: onDidChangeTextEditorVisibleRangesEmitter.event,
+  onDidChangeTextEditorOptions: onDidChangeTextEditorOptionsEmitter.event,
+  onDidChangeTextEditorViewColumn: onDidChangeTextEditorViewColumnEmitter.event,
   onDidChangeVisibleTextEditors: onDidChangeVisibleTextEditorsEmitter.event,
   onDidChangeActiveColorTheme: onDidChangeActiveColorThemeEmitter.event,
   onDidChangeWindowState: onDidChangeWindowStateEmitter.event,
@@ -5644,7 +5710,54 @@ const window = {
   onDidStartTerminalShellExecution: onDidStartTerminalShellExecutionEmitter.event,
   onDidEndTerminalShellExecution: onDidEndTerminalShellExecutionEmitter.event,
   onDidChangeTerminalShellIntegration: onDidChangeTerminalShellIntegrationEmitter.event,
+  onDidWriteTerminalData: onDidWriteTerminalDataEmitter.event,
+  onDidExecuteTerminalCommand: onDidExecuteTerminalCommandEmitter.event,
 };
+
+const chatStatusItems = new Map();
+
+function createChatStatusItemImpl(id) {
+  const key = String(id === undefined || id === null ? '' : id).trim();
+  if (!key) throw new Error('createChatStatusItem requires a non-empty id');
+  if (chatStatusItems.has(key)) throw new Error(`Chat status item '${key}' already exists`);
+  const item = {
+    id: key,
+    _title: undefined,
+    _description: undefined,
+    _detail: undefined,
+    _visible: false,
+    get title() {
+      return this._title;
+    },
+    set title(value) {
+      this._title = value;
+    },
+    get description() {
+      return this._description;
+    },
+    set description(value) {
+      this._description = value;
+    },
+    get detail() {
+      return this._detail;
+    },
+    set detail(value) {
+      this._detail = value;
+    },
+    show() {
+      this._visible = true;
+    },
+    hide() {
+      this._visible = false;
+    },
+    dispose() {
+      this._visible = false;
+      if (chatStatusItems.get(key) === this) chatStatusItems.delete(key);
+    },
+  };
+  chatStatusItems.set(key, item);
+  return item;
+}
 
 // ---------------------------------------------------------------------------
 // Virtual documents and custom file system providers
@@ -6318,6 +6431,20 @@ async function launchTerminalProfileImpl(id) {
   }
 }
 
+const notebookSerializers = new Map();
+const aiTextSearchProviders = new Map();
+const notebookCellStatusBarProviders = new Map();
+let nextNotebookSerializerToken = 1;
+
+function registerNotebookSerializerImpl(notebookType, serializer, options) {
+  const token = nextNotebookSerializerToken++;
+  notebookSerializers.set(notebookType, { serializer, options, token });
+  return new Disposable(() => {
+    const current = notebookSerializers.get(notebookType);
+    if (current && current.token === token) notebookSerializers.delete(notebookType);
+  });
+}
+
 const workspace = {
   isTrusted: true,
   onDidGrantWorkspaceTrust: new EventEmitter().event,
@@ -6679,6 +6806,144 @@ const workspace = {
     };
     return resolveList().catch(() => []);
   },
+  findFiles2(include, options, token) {
+    const opts = options && typeof options === 'object' ? options : {};
+    return this.findFiles(include, opts.exclude, opts.maxResults, token);
+  },
+  findTextInFiles2(query, options, token) {
+    const opts = options && typeof options === 'object' ? options : {};
+    const pattern =
+      query && typeof query === 'object'
+        ? query.pattern === undefined || query.pattern === null
+          ? ''
+          : String(query.pattern)
+        : String(query === undefined || query === null ? '' : query);
+    const isRegExp = Boolean(query && typeof query === 'object' && query.isRegExp);
+    const cancelled = () => Boolean(token && token.isCancellationRequested);
+    const maxResults =
+      typeof opts.maxResults === 'number' && opts.maxResults > 0 ? opts.maxResults : 10000;
+    let limitHit = false;
+    let completeResolve;
+    const complete = new Promise((resolve) => {
+      completeResolve = resolve;
+    });
+    let matcher;
+    try {
+      const source = isRegExp ? pattern : pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      matcher = new RegExp(source, 'g');
+    } catch (_err) {
+      matcher = null;
+    }
+    const include = opts.include === undefined ? '**/*' : opts.include;
+    const results = (async function* () {
+      try {
+        if (!matcher || !pattern) return;
+        const files = await workspace.findFiles(include, opts.exclude, 0, token);
+        let yielded = 0;
+        for (const uri of files || []) {
+          if (cancelled()) break;
+          if (yielded >= maxResults) {
+            limitHit = true;
+            break;
+          }
+          const filePath = pathOfUriOrPath(uri);
+          if (!filePath) continue;
+          let text;
+          try {
+            const stat = await nodeFsPromises.stat(filePath);
+            if (!stat.isFile() || stat.size > 4 * 1024 * 1024) continue;
+            text = await nodeFsPromises.readFile(filePath, 'utf8');
+          } catch (_err) {
+            continue;
+          }
+          if (text.includes('\0')) continue;
+          const lines = text.split(/\r?\n/);
+          for (let lineIndex = 0; lineIndex < lines.length; lineIndex++) {
+            if (cancelled()) break;
+            if (yielded >= maxResults) {
+              limitHit = true;
+              break;
+            }
+            const line = lines[lineIndex];
+            if (!line) continue;
+            matcher.lastIndex = 0;
+            const ranges = [];
+            let match;
+            while ((match = matcher.exec(line)) !== null) {
+              if (match[0].length === 0) {
+                matcher.lastIndex += 1;
+                if (matcher.lastIndex > line.length) break;
+                continue;
+              }
+              const start = match.index;
+              const end = start + match[0].length;
+              ranges.push({
+                sourceRange: new Range(lineIndex, start, lineIndex, end),
+                previewRange: new Range(0, start, 0, end),
+              });
+              if (ranges.length >= 100) break;
+            }
+            if (ranges.length === 0) continue;
+            yielded += 1;
+            yield {
+              uri,
+              ranges,
+              previewText: line,
+            };
+          }
+        }
+      } finally {
+        completeResolve({ limitHit });
+      }
+    })();
+    return { results, complete };
+  },
+  findTextInFiles(query, options, callback, token) {
+    const opts = options && typeof options === 'object' ? options : {};
+    const search = this.findTextInFiles2(query, opts, token);
+    const run = async () => {
+      try {
+        for await (const match of search.results) {
+          if (cancelled) break;
+          if (typeof callback === 'function') {
+            const first = Array.isArray(match.ranges) && match.ranges[0];
+            callback({
+              uri: match.uri,
+              range: first ? first.sourceRange : new Range(0, 0, 0, 0),
+              preview: {
+                text: match.previewText,
+                matches: (match.ranges || []).map((entry) => entry.previewRange),
+              },
+            });
+          }
+        }
+      } finally {
+        await search.complete;
+      }
+    };
+    return run();
+  },
+  registerNotebookSerializer(notebookType, serializer, options) {
+    const id = String(notebookType === undefined || notebookType === null ? '' : notebookType).trim();
+    if (!id) throw new Error('notebook type must be a non-empty string');
+    if (!serializer || typeof serializer !== 'object') {
+      throw new Error('notebook serializer must be an object');
+    }
+    return registerNotebookSerializerImpl(id, serializer, options);
+  },
+  registerAITextSearchProvider(scheme, provider) {
+    const id = String(scheme === undefined || scheme === null ? '' : scheme).trim();
+    if (!id) throw new Error('AI text search provider scheme must be a non-empty string');
+    if (!provider || typeof provider !== 'object') {
+      throw new Error('AI text search provider must be an object');
+    }
+    const token = {};
+    aiTextSearchProviders.set(id, { provider, token });
+    return new Disposable(() => {
+      const current = aiTextSearchProviders.get(id);
+      if (current && current.token === token) aiTextSearchProviders.delete(id);
+    });
+  },
   fs: {
     async readFile(uri) {
       const provider = providerForUri('readFile', uriFromUnknown(uri));
@@ -6864,7 +7129,13 @@ const workspace = {
   onDidChangeTextDocument: onDidChangeTextDocumentEmitter.event,
   onDidSaveTextDocument: onDidSaveTextDocumentEmitter.event,
   onDidCloseTextDocument: onDidCloseTextDocumentEmitter.event,
-  onDidChangeWorkspaceFolders: new EventEmitter().event,
+  onDidChangeWorkspaceFolders: onDidChangeWorkspaceFoldersEmitter.event,
+  onDidCreateFiles: onDidCreateFilesEmitter.event,
+  onDidDeleteFiles: onDidDeleteFilesEmitter.event,
+  onDidRenameFiles: onDidRenameFilesEmitter.event,
+  onWillCreateFiles: onWillCreateFilesEmitter.event,
+  onWillDeleteFiles: onWillDeleteFilesEmitter.event,
+  onWillRenameFiles: onWillRenameFilesEmitter.event,
 };
 
 function emitDiagnostics(uri, diagnostics) {
@@ -7483,8 +7754,83 @@ const authentication = {
   },
 };
 
+const dataChannels = new Map();
+
+function getDataChannel(name) {
+  const key = String(name === undefined || name === null ? '' : name);
+  if (!key) throw new Error('DataChannel name must be a non-empty string');
+  let channel = dataChannels.get(key);
+  if (channel) return channel;
+  const emitter = new EventEmitter();
+  channel = {
+    name: key,
+    onDidReceiveData: emitter.event,
+    send(_data) {},
+    dispose() {
+      emitter.dispose();
+      if (dataChannels.get(key) === channel) dataChannels.delete(key);
+    },
+  };
+  dataChannels.set(key, channel);
+  return channel;
+}
+
+const PowerSystemIdleState = {
+  Active: 'active',
+  Idle: 'idle',
+  Locked: 'locked',
+  Unknown: 'unknown',
+};
+const PowerThermalState = {
+  Nominal: 'nominal',
+  Fair: 'fair',
+  Serious: 'serious',
+  Critical: 'critical',
+  Unknown: 'unknown',
+};
+const PowerSaveBlockerType = {
+  PreventAppSuspension: 'prevent-app-suspension',
+  PreventDisplaySleep: 'prevent-display-sleep',
+};
+let nextPowerSaveBlockerId = 1;
+const envPower = {
+  onDidSuspend: new EventEmitter().event,
+  onDidResume: new EventEmitter().event,
+  onDidChangeOnBatteryPower: new EventEmitter().event,
+  onDidChangeThermalState: new EventEmitter().event,
+  onDidChangeSpeedLimit: new EventEmitter().event,
+  onWillShutdown: new EventEmitter().event,
+  onDidLockScreen: new EventEmitter().event,
+  onDidUnlockScreen: new EventEmitter().event,
+  getSystemIdleState(_idleThreshold) {
+    return Promise.resolve(PowerSystemIdleState.Active);
+  },
+  getSystemIdleTime() {
+    return Promise.resolve(0);
+  },
+  getCurrentThermalState() {
+    return Promise.resolve(PowerThermalState.Nominal);
+  },
+  isOnBatteryPower() {
+    return Promise.resolve(false);
+  },
+  startPowerSaveBlocker(_type) {
+    const id = nextPowerSaveBlockerId++;
+    const blocker = {
+      id,
+      isStarted: true,
+      dispose() {
+        blocker.isStarted = false;
+      },
+    };
+    return Promise.resolve(blocker);
+  },
+};
+
 const env = {
-  appName: 'bucode',
+  appName: 'bucode OSS',
+  getDataChannel,
+  power: envPower,
   get appRoot() {
     return envInfo().appRoot || '';
   },
@@ -7669,6 +8015,243 @@ const CommentMode = { Editing: 0, Preview: 1 };
 const CommentThreadState = { Unresolved: 0, Resolved: 1 };
 const ChatEditingSessionActionOutcome = { Accepted: 1, Rejected: 2, Saved: 3 };
 
+const ExcludeSettingOptions = {
+  None: 1,
+  FilesExclude: 2,
+  SearchAndFilesExclude: 3,
+};
+const RelatedInformationType = {
+  SymbolInformation: 1,
+  CommandInformation: 2,
+  SearchInformation: 3,
+  SettingInformation: 4,
+};
+const SettingsSearchResultKind = {
+  EMBEDDED: 1,
+  LLM_RANKED: 2,
+  CANCELED: 3,
+};
+const ChatSessionStatus = {
+  Failed: 0,
+  Completed: 1,
+  InProgress: 2,
+  NeedsInput: 3,
+};
+
+class NotebookData {
+  constructor(cells) {
+    this.cells = Array.isArray(cells) ? cells : [];
+    this.metadata = {};
+  }
+}
+
+class NotebookCellData {
+  constructor(kind, value, languageId) {
+    this.kind = kind;
+    this.value = value === undefined || value === null ? '' : String(value);
+    this.languageId = languageId === undefined || languageId === null ? 'plaintext' : String(languageId);
+    this.outputs = undefined;
+    this.metadata = undefined;
+    this.executionSummary = undefined;
+  }
+}
+
+class NotebookRange {
+  constructor(start, end) {
+    this.start = Math.max(0, Math.trunc(Number(start) || 0));
+    this.end = Math.max(this.start, Math.trunc(Number(end) || 0));
+  }
+  get isEmpty() {
+    return this.start === this.end;
+  }
+  with(change) {
+    const start = change && change.start !== undefined ? change.start : this.start;
+    const end = change && change.end !== undefined ? change.end : this.end;
+    return new NotebookRange(start, end);
+  }
+}
+
+class NotebookEdit {
+  constructor(range, newCells, newNotebookMetadata) {
+    this.range = range instanceof NotebookRange ? range : new NotebookRange(range && range.start, range && range.end);
+    this.newCells = Array.isArray(newCells) ? newCells : [];
+    if (newNotebookMetadata !== undefined) this.newNotebookMetadata = newNotebookMetadata;
+  }
+  static replaceCells(range, newCells) {
+    return new NotebookEdit(range, newCells);
+  }
+  static insertCells(index, newCells) {
+    return new NotebookEdit(new NotebookRange(index, index), newCells);
+  }
+  static deleteCells(range) {
+    return new NotebookEdit(range, []);
+  }
+  static updateCellMetadata(index, newCellMetadata) {
+    const edit = new NotebookEdit(new NotebookRange(index, index + 1), []);
+    edit.newCellMetadata = newCellMetadata;
+    return edit;
+  }
+  static updateNotebookMetadata(newNotebookMetadata) {
+    const edit = new NotebookEdit(new NotebookRange(0, 0), []);
+    edit.newNotebookMetadata = newNotebookMetadata;
+    return edit;
+  }
+}
+
+class TextSearchMatch2 {
+  constructor(uri, ranges, previewText, previewTextRanges) {
+    this.uri = uri;
+    this.ranges = Array.isArray(ranges) ? ranges : [];
+    this.previewText = typeof previewText === 'string' ? previewText : '';
+    this.previewTextRanges = Array.isArray(previewTextRanges) ? previewTextRanges : undefined;
+  }
+}
+
+class TextSearchContext2 {
+  constructor(uri, text, lineNumber) {
+    this.uri = uri;
+    this.text = typeof text === 'string' ? text : '';
+    this.lineNumber = Number(lineNumber) || 0;
+  }
+}
+
+class AISearchKeyword {
+  constructor(keyword) {
+    this.keyword = keyword && typeof keyword === 'object' ? keyword : {};
+  }
+}
+
+class ChatSessionChangedFile2 {
+  constructor(uri, originalUri, modifiedUri, insertions, deletions) {
+    this.uri = uri;
+    this.originalUri = originalUri;
+    this.modifiedUri = modifiedUri;
+    this.insertions = Number(insertions) || 0;
+    this.deletions = Number(deletions) || 0;
+  }
+}
+
+const notebooks = {
+  registerNotebookCellStatusBarItemProvider(notebookType, provider) {
+    const id = String(notebookType === undefined || notebookType === null ? '' : notebookType).trim();
+    if (!id) throw new Error('notebook type must be a non-empty string');
+    if (!provider || typeof provider !== 'object') {
+      throw new Error('notebook cell status bar item provider must be an object');
+    }
+    const token = {};
+    notebookCellStatusBarProviders.set(id, { provider, token });
+    return new Disposable(() => {
+      const current = notebookCellStatusBarProviders.get(id);
+      if (current && current.token === token) notebookCellStatusBarProviders.delete(id);
+    });
+  },
+  onDidChangeNotebookCellExecutionState: new EventEmitter().event,
+};
+
+const commentControllers = new Map();
+
+function createCommentThread(controller, uri, range, comments) {
+  const owner = uriFromUnknown(uri);
+  const thread = {
+    uri: owner,
+    range,
+    _comments: Array.isArray(comments) ? comments.slice() : [],
+    get comments() {
+      return this._comments;
+    },
+    set comments(value) {
+      this._comments = Array.isArray(value) ? value.slice() : [];
+    },
+    collapsibleState: CommentThreadCollapsibleState.Collapsed,
+    canReply: true,
+    contextValue: undefined,
+    label: undefined,
+    state: undefined,
+    _disposed: false,
+    reveal(_options) {
+      if (controller) controller.activeCommentThread = thread;
+    },
+    hide() {},
+    dispose() {
+      if (thread._disposed) return;
+      thread._disposed = true;
+      if (controller && controller.activeCommentThread === thread) {
+        controller.activeCommentThread = undefined;
+      }
+      if (controller) {
+        const index = controller._threads.indexOf(thread);
+        if (index >= 0) controller._threads.splice(index, 1);
+      }
+    },
+  };
+  if (controller) controller._threads.push(thread);
+  return thread;
+}
+
+const comments = {
+  createCommentController(id, label) {
+    const key = String(id === undefined || id === null ? '' : id).trim();
+    if (!key) throw new Error('comment controller id must be a non-empty string');
+    if (commentControllers.has(key)) {
+      throw new Error(`Comment controller '${key}' already exists`);
+    }
+    const controller = {
+      id: key,
+      label: String(label === undefined || label === null ? '' : label),
+      options: undefined,
+      commentingRangeProvider: undefined,
+      reactionHandler: undefined,
+      activeCommentThread: undefined,
+      _threads: [],
+      createCommentThread(uri, range, threadComments) {
+        return createCommentThread(controller, uri, range, threadComments);
+      },
+      dispose() {
+        for (const thread of controller._threads.slice()) thread.dispose();
+        controller._threads.length = 0;
+        controller.activeCommentThread = undefined;
+        if (commentControllers.get(key) === controller) commentControllers.delete(key);
+      },
+    };
+    commentControllers.set(key, controller);
+    return controller;
+  },
+};
+
+const relatedInformationProviders = new Map();
+const settingsSearchProviders = new Set();
+
+const ai = {
+  registerRelatedInformationProvider(type, provider) {
+    if (!provider || typeof provider !== 'object') {
+      throw new Error('related information provider must be an object');
+    }
+    const token = {};
+    const key = String(type);
+    const list = relatedInformationProviders.get(key) || [];
+    list.push({ provider, token });
+    relatedInformationProviders.set(key, list);
+    return new Disposable(() => {
+      const current = relatedInformationProviders.get(key) || [];
+      const next = current.filter((entry) => entry.token !== token);
+      if (next.length > 0) relatedInformationProviders.set(key, next);
+      else relatedInformationProviders.delete(key);
+    });
+  },
+  registerSettingsSearchProvider(provider) {
+    if (!provider || typeof provider !== 'object') {
+      throw new Error('settings search provider must be an object');
+    }
+    settingsSearchProviders.add(provider);
+    return new Disposable(() => {
+      settingsSearchProviders.delete(provider);
+    });
+  },
+  async getRelatedInformation(_query, _type) {
+    return [];
+  },
+};
+
 // ---------------------------------------------------------------------------
 // Lazily loaded API feature modules
 // ---------------------------------------------------------------------------
@@ -7726,6 +8309,24 @@ const api = {
   tests,
   env,
   authentication,
+  comments,
+  notebooks,
+  ai,
+  NotebookData,
+  NotebookCellData,
+  NotebookRange,
+  NotebookEdit,
+  TextSearchMatch2,
+  TextSearchContext2,
+  AISearchKeyword,
+  ChatSessionChangedFile2,
+  ExcludeSettingOptions,
+  RelatedInformationType,
+  SettingsSearchResultKind,
+  ChatSessionStatus,
+  PowerSystemIdleState,
+  PowerThermalState,
+  PowerSaveBlockerType,
   DebugAdapterExecutable,
   DebugAdapterServer,
   Disposable,
@@ -7910,24 +8511,71 @@ const lazyLmApiExports = [
   'chat',
   'ChatLocation',
   'ChatResultFeedbackKind',
+  'ChatErrorLevel',
+  'ChatQuestion',
+  'ChatQuestionType',
+  'ChatReferenceBinaryData',
+  'ChatReferenceDiagnostic',
+  'ChatRequestEditedFileEventKind',
+  'ChatRequestEditorData',
+  'ChatRequestNotebookData',
   'ChatRequestTurn',
+  'ChatRequestTurn2',
   'ChatResponseTurn',
+  'ChatResponseTurn2',
+  'ChatToolInvocationPart',
+  'ChatResponseClearToPreviousToolInvocationReason',
+  'ChatResponseReferencePartStatusKind',
   'ChatResponseMarkdownPart',
+  'ChatResponseMarkdownWithVulnerabilitiesPart',
   'ChatResponseFileTreePart',
   'ChatResponseAnchorPart',
   'ChatResponseProgressPart',
+  'ChatResponseProgressPart2',
+  'ChatResponseThinkingProgressPart',
   'ChatResponseReferencePart',
+  'ChatResponseReferencePart2',
+  'ChatResponseCodeCitationPart',
+  'ChatResponseCodeblockUriPart',
+  'ChatResponseWarningPart',
+  'ChatResponseInfoPart',
+  'ChatResponseTextEditPart',
+  'ChatResponseNotebookEditPart',
+  'ChatResponseWorkspaceEditPart',
+  'ChatResponseConfirmationPart',
+  'ChatResponseQuestionCarouselPart',
+  'ChatResponseMovePart',
+  'ChatResponseExtensionsPart',
+  'ChatResponseExternalEditPart',
+  'ChatResponsePullRequestPart',
+  'ChatResponseMultiDiffPart',
+  'ChatResponseAutoModeResolutionPart',
+  'ChatResponseVoiceProgressPart',
   'ChatResponseCommandButtonPart',
   'LanguageModelChatMessage',
   'LanguageModelChatMessageRole',
   'LanguageModelChatToolMode',
   'LanguageModelError',
   'LanguageModelTextPart',
+  'LanguageModelTextPart2',
   'LanguageModelToolCallPart',
   'LanguageModelToolResultPart',
+  'LanguageModelToolResultPart2',
   'LanguageModelPromptTsxPart',
   'LanguageModelToolResult',
+  'LanguageModelToolResult2',
+  'ExtendedLanguageModelToolResult',
   'LanguageModelDataPart',
+  'LanguageModelDataPart2',
+  'LanguageModelPartAudience',
+  'LanguageModelThinkingPart',
+  'LanguageModelToolExtensionSource',
+  'LanguageModelToolMCPSource',
+  'McpToolInvocationContentData',
+  'McpToolAvailability',
+  'NewSymbolName',
+  'NewSymbolNameTag',
+  'NewSymbolNameTriggerKind',
   'McpStdioServerDefinition',
   'McpHttpServerDefinition',
 ];

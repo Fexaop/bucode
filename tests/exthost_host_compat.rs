@@ -295,3 +295,116 @@ fn host_exposes_product_json_default_nls_and_context_extension() {
     assert!(failed.is_none(), "unexpected activation failure: {failed:?}");
     h.shutdown_and_wait(timeout);
 }
+
+fn write_auth_extension(extensions_dir: &Path) {
+    let dir = extensions_dir.join("compat-auth");
+    fs::create_dir_all(&dir).unwrap();
+    let manifest = json!({
+        "name": "compat-auth",
+        "publisher": "acme",
+        "version": "1.0.0",
+        "main": "index.js",
+        "activationEvents": ["onStartupFinished"],
+    });
+    fs::write(
+        dir.join("package.json"),
+        format!("{}\n", serde_json::to_string_pretty(&manifest).unwrap()),
+    )
+    .unwrap();
+    let source = r#"
+const vscode = require('vscode');
+
+exports.activate = async function () {
+  const snapshot = {};
+  try {
+    const session = await vscode.authentication.getSession('github', ['read:user'], { silent: true });
+    const accounts = await vscode.authentication.getAccounts('github');
+    snapshot.hasSession = Boolean(session);
+    snapshot.id = session && session.id;
+    snapshot.accountId = session && session.account && session.account.id;
+    snapshot.accountLabel = session && session.account && session.account.label;
+    snapshot.scopes = session ? session.scopes.join(',') : null;
+    snapshot.tokenMatches = session ? session.accessToken === 'compat-oauth-token' : false;
+    snapshot.accounts = accounts.map((account) => account.id + ':' + account.label).join(',');
+    snapshot.providerEvent = typeof vscode.authentication.onDidChangeSessions === 'function';
+  } catch (err) {
+    snapshot.threw = String(err && err.stack ? err.stack : err);
+  }
+  vscode.window.showInformationMessage('compat-auth:' + JSON.stringify(snapshot));
+};
+
+exports.deactivate = function () {};
+"#;
+    fs::write(dir.join("index.js"), source).unwrap();
+}
+
+#[test]
+fn github_auth_provider_reads_cached_copilot_session() {
+    let root = temp_root("github-auth");
+    let extensions_dir = root.0.join("extensions");
+    let config_dir = root.0.join("config");
+    let cache_dir = root.0.join("cache");
+    let workspace = root.0.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(config_dir.join("github-copilot")).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    write_auth_extension(&extensions_dir);
+    fs::write(
+        config_dir.join("github-copilot").join("apps.json"),
+        r#"{
+  "github.com:Iv1.b507a08c87ecfe98": {
+    "oauth_token": "compat-oauth-token",
+    "user": "compat-user",
+    "scopes": ["read:user", "user:email"]
+  }
+}
+"#,
+    )
+    .unwrap();
+
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace),
+        cache_dir: Some(cache_dir),
+        env: vec![(
+            "XDG_CONFIG_HOME".to_string(),
+            config_dir.to_string_lossy().into_owned(),
+        )],
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(15);
+    h.wait_ready(timeout);
+
+    let message = h
+        .wait_for(timeout, |event| {
+            matches!(event, ExtHostEvent::Message { text, .. } if text.starts_with("compat-auth:"))
+        })
+        .unwrap_or_else(|| panic!("missing compat-auth message; events: {:?}", h.events));
+    let snapshot: Value = match message {
+        ExtHostEvent::Message { text, .. } => {
+            serde_json::from_str(text.strip_prefix("compat-auth:").unwrap())
+                .expect("compat-auth snapshot JSON")
+        }
+        other => unreachable!("unexpected event: {other:?}"),
+    };
+    assert_eq!(snapshot["threw"], Value::Null, "snapshot: {snapshot}");
+    assert_eq!(snapshot["hasSession"], json!(true));
+    assert_eq!(snapshot["id"], json!("copilot:compat-user"));
+    assert_eq!(snapshot["accountId"], json!("compat-user"));
+    assert_eq!(snapshot["accountLabel"], json!("compat-user"));
+    assert_eq!(snapshot["scopes"], json!("read:user,user:email"));
+    assert_eq!(snapshot["tokenMatches"], json!(true));
+    assert_eq!(snapshot["accounts"], json!("compat-user:compat-user"));
+    assert_eq!(snapshot["providerEvent"], json!(true));
+    assert!(
+        h.events.iter().all(|event| match event {
+            ExtHostEvent::Log { message } | ExtHostEvent::Message { text: message, .. } => {
+                !message.contains("compat-oauth-token")
+            }
+            _ => true,
+        }),
+        "auth token leaked into host events: {:?}",
+        h.events
+    );
+    h.shutdown_and_wait(timeout);
+}

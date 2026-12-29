@@ -199,9 +199,61 @@ exports.activate = async function () {
       vscode.chat.registerChatSessionItemProvider('compat-chat', {}),
       vscode.chat.registerChatAttachContextProvider('compat-attach', {}),
       vscode.chat.registerChatTabContextProvider({ scheme: 'file' }, 'compat-tab', {}),
+      vscode.chat.registerMappedEditsProvider2({ provideMappedEdits() { return []; } }),
     ];
     snapshot.chat = chatRegs.every((reg) => typeof reg.dispose === 'function');
     chatRegs.forEach((reg) => reg.dispose());
+
+    let testResultsChanged = 0;
+    const testResultsReg = vscode.tests.onDidChangeTestResults(() => { testResultsChanged++; });
+    const ignoredReg = vscode.lm.registerIgnoredFileProvider({
+      provideFileIgnored() { return true; },
+    });
+    const ignored = await vscode.lm.fileIsIgnored(vscode.Uri.file('/tmp/ignored.txt'));
+    ignoredReg.dispose();
+    const notIgnored = await vscode.lm.fileIsIgnored(vscode.Uri.file('/tmp/kept.txt'));
+    testResultsReg.dispose();
+    snapshot.testAndIgnored =
+      typeof vscode.tests.onDidChangeTestResults === 'function' &&
+      Array.isArray(vscode.tests.testResults) &&
+      testResultsChanged === 0 &&
+      ignored === true &&
+      notIgnored === false;
+
+    snapshot.proposedClasses =
+      vscode.ChatResponseReferencePart2 === vscode.ChatResponseReferencePart &&
+      vscode.LanguageModelTextPart2 === vscode.LanguageModelTextPart &&
+      vscode.LanguageModelDataPart2 === vscode.LanguageModelDataPart &&
+      vscode.LanguageModelToolResultPart2 === vscode.LanguageModelToolResultPart &&
+      vscode.ChatResponseProgressPart2.prototype instanceof vscode.ChatResponseProgressPart &&
+      typeof vscode.ChatResponseTextEditPart === 'function' &&
+      typeof vscode.ChatResponseNotebookEditPart === 'function' &&
+      typeof vscode.ChatResponseMarkdownPart === 'function' &&
+      typeof vscode.ChatToolInvocationPart === 'function';
+
+    const part = new vscode.ChatResponseReferencePart(vscode.Uri.file('/tmp/ref.txt'));
+    const progress2 = new vscode.ChatResponseProgressPart2('working');
+    const workspaceEdit = new vscode.WorkspaceEdit();
+    const textEditPart = new vscode.ChatResponseTextEditPart(vscode.Uri.file('/tmp/edit.txt'), workspaceEdit);
+    snapshot.proposedParts =
+      part.value.fsPath === '/tmp/ref.txt' &&
+      progress2.value === 'working' &&
+      Array.isArray(textEditPart.edits) &&
+      new vscode.LanguageModelTextPart2('hello').value === 'hello' &&
+      new vscode.LanguageModelDataPart2(new TextEncoder().encode('data'), 'text/plain').mimeType === 'text/plain' &&
+      new vscode.ChatRequestTurn2('hi', undefined, [], 'agent', undefined, []).prompt === 'hi' &&
+      new vscode.ChatResponseTurn2([], {}, 'agent').participant === 'agent';
+
+    const toolPart = new vscode.LanguageModelToolResultPart('call-1', [
+      new vscode.LanguageModelTextPart('ok'),
+    ]);
+    snapshot.proposedEnums =
+      vscode.LanguageModelPartAudience.Extension === 2 &&
+      vscode.ChatResponseReferencePartStatusKind.Partial === 2 &&
+      typeof vscode.ChatResponseWarningPart === 'function' &&
+      typeof vscode.ChatResponseConfirmationPart === 'function' &&
+      typeof vscode.ChatResponseQuestionCarouselPart === 'function' &&
+      toolPart.callId === 'call-1';
 
     function createErrorType(code, message, Base) {
       function CustomError(n) {
@@ -281,6 +333,10 @@ fn shim_covers_extensions_activation_apis() {
     assert_eq!(snapshot["dropPaste"], json!(true));
     assert_eq!(snapshot["disposables"], json!(true));
     assert_eq!(snapshot["chat"], json!(true));
+    assert_eq!(snapshot["testAndIgnored"], json!(true));
+    assert_eq!(snapshot["proposedClasses"], json!(true));
+    assert_eq!(snapshot["proposedParts"], json!(true));
+    assert_eq!(snapshot["proposedEnums"], json!(true));
     assert_eq!(snapshot["errorStack"], json!(true));
 
     assert!(

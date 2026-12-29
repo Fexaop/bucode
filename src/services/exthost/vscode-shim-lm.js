@@ -23,12 +23,14 @@ module.exports = function createLmShim(core) {
 // Language Model API (`vscode.lm`)
 // ---------------------------------------------------------------------------
 
-const LanguageModelChatMessageRole = { User: 1, Assistant: 2 };
+const LanguageModelChatMessageRole = { User: 1, Assistant: 2, System: 3 };
 const LanguageModelChatToolMode = { Auto: 1, Required: 2 };
+const LanguageModelPartAudience = { Assistant: 0, User: 1, Extension: 2 };
 
 class LanguageModelTextPart {
-  constructor(value) {
+  constructor(value, audience) {
     this.value = value === undefined || value === null ? '' : String(value);
+    this.audience = audience;
   }
 }
 
@@ -41,9 +43,10 @@ class LanguageModelToolCallPart {
 }
 
 class LanguageModelToolResultPart {
-  constructor(callId, content) {
+  constructor(callId, content, isError) {
     this.callId = callId === undefined || callId === null ? '' : String(callId);
     this.content = Array.isArray(content) ? content.slice() : [];
+    this.isError = Boolean(isError);
   }
 }
 
@@ -54,13 +57,14 @@ class LanguageModelPromptTsxPart {
 }
 
 class LanguageModelDataPart {
-  constructor(data, mimeType) {
+  constructor(data, mimeType, audience) {
     if (data instanceof Uint8Array) this.data = data;
     else if (data instanceof ArrayBuffer) this.data = new Uint8Array(data);
     else if (ArrayBuffer.isView(data)) {
       this.data = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
     } else this.data = new Uint8Array(data || []);
     this.mimeType = mimeType === undefined || mimeType === null ? '' : String(mimeType);
+    this.audience = audience;
   }
   static image(data, mime) {
     return new LanguageModelDataPart(data, mime || 'image/png');
@@ -75,6 +79,14 @@ class LanguageModelDataPart {
       new TextEncoder().encode(value === undefined || value === null ? '' : String(value)),
       mime || 'text/plain'
     );
+  }
+}
+
+class LanguageModelThinkingPart {
+  constructor(value, id, metadata) {
+    this.value = value;
+    this.id = id;
+    this.metadata = metadata;
   }
 }
 
@@ -107,6 +119,60 @@ class LanguageModelToolResult {
     this.content = Array.isArray(content) ? content.slice() : [];
   }
 }
+
+class LanguageModelToolResult2 extends LanguageModelToolResult {
+  constructor(content) {
+    super(content);
+  }
+}
+
+class ExtendedLanguageModelToolResult extends LanguageModelToolResult {
+  constructor(content) {
+    super(content);
+    this.toolResultMessage = undefined;
+    this.toolResultDetails = undefined;
+    this.toolMetadata = undefined;
+    this.hasError = undefined;
+  }
+}
+
+class LanguageModelToolExtensionSource {
+  constructor(id, label) {
+    this.id = id === undefined || id === null ? '' : String(id);
+    this.label = label === undefined || label === null ? '' : String(label);
+  }
+}
+
+class LanguageModelToolMCPSource {
+  constructor(label, name, instructions) {
+    this.label = label === undefined || label === null ? '' : String(label);
+    this.name = name === undefined || name === null ? '' : String(name);
+    this.instructions = instructions;
+  }
+}
+
+class McpToolInvocationContentData {
+  constructor(data, mimeType) {
+    if (data instanceof Uint8Array) this.data = data;
+    else if (data instanceof ArrayBuffer) this.data = new Uint8Array(data);
+    else if (ArrayBuffer.isView(data)) {
+      this.data = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    } else this.data = new Uint8Array(data || []);
+    this.mimeType = mimeType === undefined || mimeType === null ? '' : String(mimeType);
+  }
+}
+
+const NewSymbolNameTag = { AIGenerated: 1 };
+const NewSymbolNameTriggerKind = { Invoke: 0, Automatic: 1 };
+
+class NewSymbolName {
+  constructor(newSymbolName, tags) {
+    this.newSymbolName = newSymbolName === undefined || newSymbolName === null ? '' : String(newSymbolName);
+    this.tags = tags;
+  }
+}
+
+const McpToolAvailability = { Initial: 0, Dynamic: 1 };
 
 class LanguageModelError extends Error {
   constructor(message, code) {
@@ -1043,16 +1109,23 @@ async function lmActivateProviderExtensions() {
 async function lmSelectChatModels(selector) {
   const wanted = selector && typeof selector === 'object' ? selector : {};
   const models = [];
-  const mayNeedProviders = !wanted.vendor || !lmChatModelProviders.has(String(wanted.vendor));
+  const wantedVendor =
+    wanted.vendor === undefined || wanted.vendor === null || wanted.vendor === ''
+      ? undefined
+      : String(wanted.vendor);
+  const mayNeedProviders = !wantedVendor || !lmChatModelProviders.has(wantedVendor);
   if (mayNeedProviders) await lmActivateProviderExtensions();
   for (const entry of lmProviderEntries()) {
+    if (wantedVendor && entry.vendor !== wantedVendor) continue;
     const provider = entry && entry.provider;
     const infoFn = lmProviderInfoMethod(provider);
     if (typeof infoFn !== 'function') continue;
     const source = new CancellationTokenSource();
     let infos;
     try {
-      infos = await infoFn.call(provider, { silent: false }, source.token);
+      // Model selection is automatic discovery, matching VS Code's silent
+      // query so providers with unconfigured credentials skip network I/O.
+      infos = await infoFn.call(provider, { silent: true }, source.token);
     } catch (_err) {
       infos = [];
     } finally {
@@ -1142,7 +1215,16 @@ const ChatLocation = {
   Unknown: 5,
 };
 
-const ChatResultFeedbackKind = { Unhelpful: 0, Helpful: 1 };
+const ChatResultFeedbackKind = { Unhelpful: 0, Helpful: 1, Undone: 2, Accepted: 3, Bug: 4 };
+const ChatErrorLevel = { Info: 0, Warning: 1, Error: 2 };
+const ChatQuestionType = { Text: 1, SingleSelect: 2, MultiSelect: 3 };
+const ChatRequestEditedFileEventKind = { Keep: 1, Undo: 2, UserModification: 3 };
+const ChatResponseClearToPreviousToolInvocationReason = {
+  NoReason: 0,
+  FilteredContentRetry: 1,
+  CopyrightContentRetry: 2,
+};
+const ChatResponseReferencePartStatusKind = { Complete: 1, Partial: 2, Omitted: 3 };
 
 function wrapChatMarkdown(value) {
   if (value instanceof MarkdownString) return value;
@@ -1152,6 +1234,13 @@ function wrapChatMarkdown(value) {
 class ChatResponseMarkdownPart {
   constructor(value) {
     this.value = wrapChatMarkdown(value);
+  }
+}
+
+class ChatResponseMarkdownWithVulnerabilitiesPart {
+  constructor(value, vulnerabilities) {
+    this.value = wrapChatMarkdown(value);
+    this.vulnerabilities = Array.isArray(vulnerabilities) ? vulnerabilities : [];
   }
 }
 
@@ -1165,6 +1254,7 @@ class ChatResponseFileTreePart {
 class ChatResponseAnchorPart {
   constructor(value, title) {
     this.value = value;
+    this.value2 = value;
     this.title = title;
   }
 }
@@ -1175,16 +1265,213 @@ class ChatResponseProgressPart {
   }
 }
 
+class ChatResponseProgressPart2 extends ChatResponseProgressPart {
+  constructor(value, task) {
+    super(value);
+    this.task = task;
+  }
+}
+
+class ChatResponseThinkingProgressPart {
+  constructor(value, id, metadata, task) {
+    this.value = value;
+    this.id = id;
+    this.metadata = metadata;
+    this.task = task;
+  }
+}
+
 class ChatResponseReferencePart {
-  constructor(value, iconPath) {
+  constructor(value, iconPath, options) {
     this.value = value;
     this.iconPath = iconPath;
+    this.options = options;
+  }
+}
+
+class ChatResponseCodeCitationPart {
+  constructor(value, license, snippet) {
+    this.value = value;
+    this.license = license;
+    this.snippet = snippet;
+  }
+}
+
+class ChatResponseCodeblockUriPart {
+  constructor(value, isEdit, undoStopId) {
+    this.value = value;
+    this.isEdit = isEdit;
+    this.undoStopId = undoStopId;
+  }
+}
+
+class ChatResponseWarningPart {
+  constructor(value) {
+    this.value = wrapChatMarkdown(value);
+  }
+}
+
+class ChatResponseInfoPart {
+  constructor(value) {
+    this.value = wrapChatMarkdown(value);
+  }
+}
+
+class ChatResponseTextEditPart {
+  constructor(uri, edits) {
+    this.uri = uri;
+    if (edits === true) {
+      this.isDone = true;
+      this.edits = [];
+    } else {
+      this.edits = Array.isArray(edits) ? edits.slice() : edits === undefined || edits === null ? [] : [edits];
+    }
+  }
+}
+
+class ChatResponseNotebookEditPart {
+  constructor(uri, edits) {
+    this.uri = uri;
+    if (edits === true) {
+      this.isDone = true;
+      this.edits = [];
+    } else {
+      this.edits = Array.isArray(edits) ? edits.slice() : edits === undefined || edits === null ? [] : [edits];
+    }
+  }
+}
+
+class ChatResponseWorkspaceEditPart {
+  constructor(edits) {
+    this.edits = Array.isArray(edits) ? edits : [];
+  }
+}
+
+class ChatResponseConfirmationPart {
+  constructor(title, message, data, buttons) {
+    this.title = title;
+    this.message = message;
+    this.data = data;
+    this.buttons = buttons;
+  }
+}
+
+class ChatQuestion {
+  constructor(id, type, title, options) {
+    this.id = id;
+    this.type = type;
+    this.title = title;
+    this.message = options && options.message;
+    this.options = options && options.options;
+    this.defaultValue = options && options.defaultValue;
+    this.allowFreeformInput = options && options.allowFreeformInput;
+  }
+}
+
+class ChatResponseQuestionCarouselPart {
+  constructor(questions, allowSkip) {
+    this.questions = Array.isArray(questions) ? questions : [];
+    this.allowSkip = allowSkip === undefined ? true : Boolean(allowSkip);
+  }
+}
+
+class ChatResponseMovePart {
+  constructor(uri, range) {
+    this.uri = uri;
+    this.range = range;
+  }
+}
+
+class ChatResponseExtensionsPart {
+  constructor(extensions) {
+    this.extensions = Array.isArray(extensions) ? extensions.slice() : [];
+  }
+}
+
+class ChatResponseExternalEditPart {
+  constructor(uris, callback) {
+    this.uris = Array.isArray(uris) ? uris.slice() : [];
+    this.callback = callback;
+    this.applied = new Promise((resolve) => {
+      this.didGetApplied = resolve;
+    });
+  }
+}
+
+class ChatResponsePullRequestPart {
+  constructor(uriOrCommand, title, description, author, linkTag) {
+    this.title = title;
+    this.description = description;
+    this.author = author;
+    this.linkTag = linkTag;
+    if (uriOrCommand instanceof Uri) {
+      this.uri = uriOrCommand;
+      this.command = { title: 'Open Pull Request', command: 'vscode.open', arguments: [uriOrCommand] };
+    } else {
+      this.command = uriOrCommand;
+    }
+  }
+}
+
+class ChatResponseMultiDiffPart {
+  constructor(value, title, readOnly) {
+    this.value = Array.isArray(value) ? value : [];
+    this.title = title;
+    this.readOnly = readOnly;
+  }
+}
+
+class ChatResponseAutoModeResolutionPart {
+  constructor(resolvedModel) {
+    this.resolvedModel = resolvedModel;
+  }
+}
+
+class ChatResponseVoiceProgressPart {
+  constructor(id, value) {
+    this.id = id;
+    this.value = value;
   }
 }
 
 class ChatResponseCommandButtonPart {
   constructor(value) {
     this.value = value;
+  }
+}
+
+class ChatReferenceBinaryData {
+  constructor(mimeType, data, reference) {
+    this.mimeType = mimeType;
+    this.data = typeof data === 'function' ? data : () => Promise.resolve(data);
+    this.reference = reference;
+  }
+}
+
+class ChatReferenceDiagnostic {
+  constructor(diagnostics) {
+    this.diagnostics = Array.isArray(diagnostics) ? diagnostics : [];
+  }
+}
+
+class ChatRequestEditorData {
+  constructor(editor, document, selection, wholeRange) {
+    if (arguments.length <= 3) {
+      this.document = editor;
+      this.selection = document;
+      this.wholeRange = selection;
+    } else {
+      this.editor = editor;
+      this.document = document;
+      this.selection = selection;
+      this.wholeRange = wholeRange;
+    }
+  }
+}
+
+class ChatRequestNotebookData {
+  constructor(cell) {
+    this.cell = cell;
   }
 }
 
@@ -1207,6 +1494,32 @@ class ChatResponseTurn {
   }
 }
 
+class ChatRequestTurn2 extends ChatRequestTurn {
+  constructor(prompt, command, references, participant, toolReferences, editedFileEvents) {
+    super(prompt, command, references, participant, toolReferences);
+    if (Array.isArray(editedFileEvents)) this.editedFileEvents = editedFileEvents;
+  }
+}
+
+class ChatResponseTurn2 extends ChatResponseTurn {
+  constructor(response, result, participant, command) {
+    super(response, result, participant, command);
+  }
+}
+
+class ChatToolInvocationPart {
+  constructor(toolName, toolCallId, isError) {
+    this.toolName = String(toolName === undefined || toolName === null ? '' : toolName);
+    this.toolCallId = String(toolCallId === undefined || toolCallId === null ? '' : toolCallId);
+    this.isError = Boolean(isError);
+    this.isComplete = false;
+    this.isConfirmed = false;
+    this.invocationMessage = undefined;
+    this.originMessage = undefined;
+    this.toolSpecificData = undefined;
+  }
+}
+
 function createChatParticipant(id, handler) {
   const participantId = String(id === undefined || id === null ? '' : id).trim();
   if (!participantId) throw new Error('chat participant id must be a non-empty string');
@@ -1214,13 +1527,22 @@ function createChatParticipant(id, handler) {
     throw new Error('createChatParticipant requires a request handler function');
   }
   const feedbackEmitter = new EventEmitter();
+  const actionEmitter = new EventEmitter();
   const token = {};
   let disposed = false;
   const participant = {
     id: participantId,
+    iconPath: undefined,
     requestHandler: handler,
     followupProvider: undefined,
+    helpTextPrefix: undefined,
+    helpTextPostfix: undefined,
+    additionalWelcomeMessage: undefined,
+    titleProvider: undefined,
+    summarizer: undefined,
+    supportIssueReporting: false,
     onDidReceiveFeedback: feedbackEmitter.event,
+    onDidPerformAction: actionEmitter.event,
     dispose() {
       if (disposed) return;
       disposed = true;
@@ -1233,6 +1555,7 @@ function createChatParticipant(id, handler) {
       }
       try {
         feedbackEmitter.dispose();
+        actionEmitter.dispose();
       } catch (_err) {
         // ignore
       }
@@ -1244,8 +1567,11 @@ function createChatParticipant(id, handler) {
   return participant;
 }
 
+const onDidDisposeChatSessionEmitter = new EventEmitter();
+
 const chat = {
   createChatParticipant,
+  onDidDisposeChatSession: onDidDisposeChatSessionEmitter.event,
   registerChatSessionItemProvider(chatSessionType, provider) {
     const id = String(
       chatSessionType === undefined || chatSessionType === null ? '' : chatSessionType
@@ -1275,14 +1601,99 @@ const chat = {
     }
     return new Disposable(() => {});
   },
+  registerChatSessionContentProvider(chatSessionType, provider, participant, options) {
+    const id = String(
+      chatSessionType === undefined || chatSessionType === null ? '' : chatSessionType
+    ).trim();
+    if (!id) throw new Error('chat session content provider type must be a non-empty string');
+    if (!provider || typeof provider !== 'object') {
+      throw new Error('chat session content provider must be an object');
+    }
+    const token = {};
+    chatSessionContentProviders.set(id, { provider, participant, options, token });
+    return new Disposable(() => {
+      const current = chatSessionContentProviders.get(id);
+      if (current && current.token === token) chatSessionContentProviders.delete(id);
+    });
+  },
+  registerChatParticipantDetectionProvider(provider) {
+    if (!provider || typeof provider !== 'object') {
+      throw new Error('chat participant detection provider must be an object');
+    }
+    const token = {};
+    chatParticipantDetectionProviders.push({ provider, token });
+    return new Disposable(() => {
+      const index = chatParticipantDetectionProviders.findIndex((entry) => entry.token === token);
+      if (index >= 0) chatParticipantDetectionProviders.splice(index, 1);
+    });
+  },
+  registerMappedEditsProvider2(provider) {
+    if (!provider || typeof provider !== 'object') {
+      throw new Error('mapped edits provider must be an object');
+    }
+    return new Disposable(() => {});
+  },
 };
 
+const chatSessionContentProviders = new Map();
+const chatParticipantDetectionProviders = [];
+
 const lmMcpProviders = new Map();
+const lmEmbeddingProviders = new Map();
+const lmIgnoredFileProviders = [];
+const onDidChangeEmbeddingModelsEmitter = new EventEmitter();
 
 const lm = {
   onDidChangeChatModels: onDidChangeChatModelsEmitter.event,
+  onDidChangeEmbeddingModels: onDidChangeEmbeddingModelsEmitter.event,
+  get embeddingModels() {
+    return Array.from(lmEmbeddingProviders.keys()).map((id) => ({
+      id,
+      name: id,
+      vendor: id.split('.')[0] || 'unknown',
+      family: id.split('.')[1] || id,
+      version: '1',
+      maxInputTokens: 8192,
+    }));
+  },
+  registerEmbeddingsProvider(modelId, provider) {
+    const id = String(modelId === undefined || modelId === null ? '' : modelId).trim();
+    if (!id) throw new Error('embeddings provider model id must be a non-empty string');
+    if (!provider || typeof provider !== 'object') {
+      throw new Error('embeddings provider must be an object');
+    }
+    const token = {};
+    lmEmbeddingProviders.set(id, { provider, token });
+    onDidChangeEmbeddingModelsEmitter.fire();
+    return new Disposable(() => {
+      const current = lmEmbeddingProviders.get(id);
+      if (current && current.token === token) {
+        lmEmbeddingProviders.delete(id);
+        onDidChangeEmbeddingModelsEmitter.fire();
+      }
+    });
+  },
   selectChatModels(selector) {
     return lmSelectChatModels(selector);
+  },
+  async fileIsIgnored(uri, token) {
+    for (const entry of lmIgnoredFileProviders.slice()) {
+      if (entry.provider && typeof entry.provider.provideFileIgnored === 'function') {
+        if (await entry.provider.provideFileIgnored(uri, token)) return true;
+      }
+    }
+    return false;
+  },
+  registerIgnoredFileProvider(provider) {
+    if (!provider || typeof provider !== 'object') {
+      throw new Error('ignored file provider must be an object');
+    }
+    const token = {};
+    lmIgnoredFileProviders.push({ provider, token });
+    return new Disposable(() => {
+      const index = lmIgnoredFileProviders.findIndex((entry) => entry.token === token);
+      if (index >= 0) lmIgnoredFileProviders.splice(index, 1);
+    });
   },
   registerLanguageModelChatProvider(vendor, provider) {
     const id = String(vendor === undefined || vendor === null ? '' : vendor).trim();
@@ -1417,24 +1828,71 @@ const lm = {
     chat,
     ChatLocation,
     ChatResultFeedbackKind,
+    ChatErrorLevel,
+    ChatQuestion,
+    ChatQuestionType,
+    ChatReferenceBinaryData,
+    ChatReferenceDiagnostic,
+    ChatRequestEditedFileEventKind,
+    ChatRequestEditorData,
+    ChatRequestNotebookData,
     ChatRequestTurn,
+    ChatRequestTurn2,
     ChatResponseTurn,
+    ChatResponseTurn2,
+    ChatToolInvocationPart,
+    ChatResponseClearToPreviousToolInvocationReason,
+    ChatResponseReferencePartStatusKind,
     ChatResponseMarkdownPart,
+    ChatResponseMarkdownWithVulnerabilitiesPart,
     ChatResponseFileTreePart,
     ChatResponseAnchorPart,
     ChatResponseProgressPart,
+    ChatResponseProgressPart2,
+    ChatResponseThinkingProgressPart,
     ChatResponseReferencePart,
+    ChatResponseReferencePart2: ChatResponseReferencePart,
+    ChatResponseCodeCitationPart,
+    ChatResponseCodeblockUriPart,
+    ChatResponseWarningPart,
+    ChatResponseInfoPart,
+    ChatResponseTextEditPart,
+    ChatResponseNotebookEditPart,
+    ChatResponseWorkspaceEditPart,
+    ChatResponseConfirmationPart,
+    ChatResponseQuestionCarouselPart,
+    ChatResponseMovePart,
+    ChatResponseExtensionsPart,
+    ChatResponseExternalEditPart,
+    ChatResponsePullRequestPart,
+    ChatResponseMultiDiffPart,
+    ChatResponseAutoModeResolutionPart,
+    ChatResponseVoiceProgressPart,
     ChatResponseCommandButtonPart,
     LanguageModelChatMessage,
     LanguageModelChatMessageRole,
     LanguageModelChatToolMode,
     LanguageModelError,
     LanguageModelTextPart,
+    LanguageModelTextPart2: LanguageModelTextPart,
     LanguageModelToolCallPart,
     LanguageModelToolResultPart,
+    LanguageModelToolResultPart2: LanguageModelToolResultPart,
     LanguageModelPromptTsxPart,
     LanguageModelToolResult,
+    LanguageModelToolResult2,
+    ExtendedLanguageModelToolResult,
     LanguageModelDataPart,
+    LanguageModelDataPart2: LanguageModelDataPart,
+    LanguageModelPartAudience,
+    LanguageModelThinkingPart,
+    LanguageModelToolExtensionSource,
+    LanguageModelToolMCPSource,
+    McpToolInvocationContentData,
+    McpToolAvailability,
+    NewSymbolName,
+    NewSymbolNameTag,
+    NewSymbolNameTriggerKind,
     McpStdioServerDefinition,
     McpHttpServerDefinition,
   };

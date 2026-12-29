@@ -3251,6 +3251,98 @@ globalThis.__bucodeBridge = bridge;
 let vscode = null;
 let vscodeLoadFailed = false;
 
+function githubCopilotConfigPath() {
+  const xdgConfigHome = process.env.XDG_CONFIG_HOME;
+  if (xdgConfigHome && xdgConfigHome.trim()) {
+    return nodePath.join(xdgConfigHome, 'github-copilot', 'apps.json');
+  }
+  return nodePath.join(os.homedir(), '.config', 'github-copilot', 'apps.json');
+}
+
+// Register a lazy, read-only GitHub authentication provider backed by the
+// Copilot CLI's cached OAuth sessions. The file is only read on first
+// authentication query so startup stays free of extra disk I/O.
+function ensureGithubAuthProvider() {
+  if (!vscode || !vscode.authentication || typeof vscode.authentication.registerAuthenticationProvider !== 'function') {
+    return;
+  }
+  if (globalThis.__bucodeGithubAuthProviderRegistered) return;
+  globalThis.__bucodeGithubAuthProviderRegistered = true;
+  const emitter = new vscode.EventEmitter();
+  let cachedSession = null;
+  const loadSession = () => {
+    if (cachedSession) return cachedSession;
+    let parsed;
+    try {
+      parsed = JSON.parse(fs.readFileSync(githubCopilotConfigPath(), 'utf8'));
+    } catch (_err) {
+      return null;
+    }
+    if (!parsed || typeof parsed !== 'object') return null;
+    const entries = Object.entries(parsed);
+    let entry = entries.find(([key]) => key === 'github.com:Iv1.b507a08c87ecfe98');
+    if (!entry) entry = entries.find(([key]) => key.startsWith('github.com:Iv1.b507a08c87ecfe98'));
+    if (!entry) return null;
+    const value = entry[1];
+    if (!value || typeof value !== 'object') return null;
+    const token = typeof value.oauth_token === 'string' ? value.oauth_token : '';
+    if (!token) return null;
+    const login = typeof value.user === 'string' && value.user ? value.user : 'github';
+    const scopes = Array.isArray(value.scopes)
+      ? value.scopes.filter((scope) => typeof scope === 'string' && scope)
+      : [];
+    cachedSession = {
+      id: `copilot:${login}`,
+      accessToken: token,
+      account: { id: login, label: login },
+      scopes,
+    };
+    return cachedSession;
+  };
+  const provider = {
+    onDidChangeSessions: emitter.event,
+    getSessions(_scopes, _options) {
+      const session = loadSession();
+      return Promise.resolve(session ? [session] : []);
+    },
+    createSession(_scopes, _options) {
+      const session = loadSession();
+      return Promise.resolve(session || undefined);
+    },
+    removeSession(_sessionId) {
+      const removed = cachedSession;
+      cachedSession = null;
+      if (removed) {
+        try {
+          emitter.fire({ removed: [removed.id] });
+        } catch (_err) {
+          // ignore listener failures
+        }
+      }
+      return Promise.resolve();
+    },
+    dispose() {
+      cachedSession = null;
+      try {
+        emitter.dispose();
+      } catch (_err) {
+        // ignore
+      }
+    },
+  };
+  try {
+    vscode.authentication.registerAuthenticationProvider('github', 'GitHub', provider, {
+      supportsMultipleAccounts: false,
+    });
+  } catch (err) {
+    try {
+      send({ type: 'log', message: `failed to register github authentication provider: ${describeError(err)}` });
+    } catch (_err) {
+      // ignore
+    }
+  }
+}
+
 // Extensions and host-side API bridges need the shim only when something
 // actually activates or dispatches. Load it on demand and replay the latest
 // theme/log level state that init or later messages stored.
@@ -3275,6 +3367,7 @@ function ensureVscode() {
   if (bridge.dispatch && typeof bridge.dispatch.logLevelChanged === 'function') {
     bridge.dispatch.logLevelChanged(state.envLogLevel);
   }
+  ensureGithubAuthProvider();
   return vscode;
 }
 
@@ -4862,11 +4955,39 @@ function makeChatResponseStream(requestId, reqState) {
       }
       emitPart(part, true);
     },
-    progress(value) {
-      emitPart(
-        { kind: 'progress', text: value === undefined || value === null ? '' : String(value) },
-        false
-      );
+    progress(value, task) {
+      const text = value === undefined || value === null ? '' : String(value);
+      emitPart({ kind: 'progress', text }, false);
+      if (typeof task === 'function') {
+        const reporter = {
+          report(item) {
+            if (!item || typeof item !== 'object') return;
+            if (vscode && typeof vscode.ChatResponseWarningPart === 'function' && item instanceof vscode.ChatResponseWarningPart) {
+              stream.warning(item.value);
+            } else if (vscode && typeof vscode.ChatResponseReferencePart === 'function' && item instanceof vscode.ChatResponseReferencePart) {
+              stream.reference(item.value, item.iconPath);
+            }
+          },
+        };
+        return Promise.resolve()
+          .then(() => task(reporter))
+          .then((result) => {
+            if (typeof result === 'string' && result) {
+              emitPart({ kind: 'progress', text: result }, false);
+            }
+            return result;
+          })
+          .catch((err) => {
+            log(`chat progress task failed: ${err && err.stack ? err.stack : err}`);
+          });
+      }
+    },
+    thinkingProgress(delta) {
+      if (!delta || typeof delta !== 'object') return;
+      const value = delta.text !== undefined ? delta.text : delta.value;
+      const text = Array.isArray(value) ? value.join('') : typeof value === 'string' ? value : '';
+      if (!text) return;
+      emitPart({ kind: 'progress', text }, false);
     },
     reference(value, iconPath) {
       const info = chatUriInfo(value);
@@ -4876,40 +4997,155 @@ function makeChatResponseStream(requestId, reqState) {
       void iconPath;
       emitPart(part, false);
     },
+    reference2(value, iconPath, options) {
+      stream.reference(value, iconPath);
+      void options;
+    },
+    codeCitation(value, license, snippet) {
+      stream.reference(value);
+      void license;
+      void snippet;
+    },
+    textEdit(uri, edits) {
+      const target = chatUriInfo(uri);
+      emitPart(
+        {
+          kind: 'progress',
+          text: Array.isArray(edits) && edits.length ? `Editing ${target.text}` : `Editing ${target.text}`,
+        },
+        false
+      );
+      void edits;
+    },
+    notebookEdit(uri, edits) {
+      stream.textEdit(uri, edits === true ? [] : edits);
+    },
+    workspaceEdit(edits) {
+      const count = Array.isArray(edits) ? edits.length : 0;
+      emitPart({ kind: 'progress', text: count ? `Applying ${count} file edit(s)` : 'Applying edits' }, false);
+    },
+    markdownWithVulnerabilities(value, vulnerabilities) {
+      stream.markdown(value);
+      void vulnerabilities;
+    },
+    codeblockUri(uri, isEdit, undoStopId) {
+      void uri;
+      void isEdit;
+      void undoStopId;
+    },
+    confirmation(title, message, data, buttons) {
+      void title;
+      void message;
+      void data;
+      void buttons;
+    },
+    warning(value) {
+      const text =
+        value && typeof value === 'object' && value.value !== undefined
+          ? String(value.value)
+          : value === undefined || value === null
+            ? ''
+            : String(value);
+      if (text) emitPart({ kind: 'progress', text }, false);
+    },
+    info(value) {
+      stream.warning(value);
+    },
+    beginToolInvocation(toolName, toolCallId, streamData) {
+      void toolName;
+      void toolCallId;
+      void streamData;
+    },
+    updateToolInvocation(toolCallId, streamData) {
+      void toolCallId;
+      void streamData;
+    },
+    questionCarousel(questions, allowSkip) {
+      void questions;
+      void allowSkip;
+      return Promise.resolve(undefined);
+    },
+    clearToPreviousToolInvocation(reason) {
+      void reason;
+    },
+    usage(usage) {
+      void usage;
+    },
+    externalEdit(uris, callback) {
+      const part =
+        vscode && typeof vscode.ChatResponseExternalEditPart === 'function'
+          ? new vscode.ChatResponseExternalEditPart(Array.isArray(uris) ? uris : [uris], callback)
+          : { uris: Array.isArray(uris) ? uris : [uris], callback, applied: Promise.resolve(undefined) };
+      emitPart({ kind: 'externalEdit', text: 'External edit requested' }, false);
+      return part.applied;
+    },
     push(part) {
       if (!part || typeof part !== 'object') return;
-      if (vscode && typeof vscode.ChatResponseMarkdownPart === 'function' && part instanceof vscode.ChatResponseMarkdownPart) {
+      const is = (name) => vscode && typeof vscode[name] === 'function' && part instanceof vscode[name];
+      if (is('ChatResponseMarkdownPart')) {
         stream.markdown(part.value);
-      } else if (
-        vscode &&
-        typeof vscode.ChatResponseAnchorPart === 'function' &&
-        part instanceof vscode.ChatResponseAnchorPart
-      ) {
-        stream.anchor(part.value, part.title);
-      } else if (
-        vscode &&
-        typeof vscode.ChatResponseCommandButtonPart === 'function' &&
-        part instanceof vscode.ChatResponseCommandButtonPart
-      ) {
+      } else if (is('ChatResponseMarkdownWithVulnerabilitiesPart')) {
+        stream.markdownWithVulnerabilities(part.value, part.vulnerabilities);
+      } else if (is('ChatResponseAnchorPart')) {
+        stream.anchor(part.value !== undefined ? part.value : part.value2, part.title);
+      } else if (is('ChatResponseCommandButtonPart')) {
         stream.button(part.value);
-      } else if (
-        vscode &&
-        typeof vscode.ChatResponseFileTreePart === 'function' &&
-        part instanceof vscode.ChatResponseFileTreePart
-      ) {
+      } else if (is('ChatResponseFileTreePart')) {
         stream.filetree(part.value, part.baseUri);
-      } else if (
-        vscode &&
-        typeof vscode.ChatResponseProgressPart === 'function' &&
-        part instanceof vscode.ChatResponseProgressPart
-      ) {
+      } else if (is('ChatResponseProgressPart2')) {
+        stream.progress(part.value, part.task);
+      } else if (is('ChatResponseProgressPart')) {
         stream.progress(part.value);
-      } else if (
-        vscode &&
-        typeof vscode.ChatResponseReferencePart === 'function' &&
-        part instanceof vscode.ChatResponseReferencePart
-      ) {
+      } else if (is('ChatResponseThinkingProgressPart')) {
+        stream.thinkingProgress({ text: part.value, id: part.id, metadata: part.metadata });
+        if (typeof part.task === 'function') {
+          Promise.resolve()
+            .then(() =>
+              part.task({
+                report(item) {
+                  if (item && typeof item === 'object') stream.thinkingProgress(item);
+                },
+              })
+            )
+            .catch((err) => log(`chat thinking task failed: ${err && err.stack ? err.stack : err}`));
+        }
+      } else if (is('ChatResponseReferencePart')) {
         stream.reference(part.value, part.iconPath);
+        void part.options;
+      } else if (is('ChatResponseCodeCitationPart')) {
+        stream.codeCitation(part.value, part.license, part.snippet);
+      } else if (is('ChatResponseCodeblockUriPart')) {
+        stream.codeblockUri(part.value, part.isEdit, part.undoStopId);
+      } else if (is('ChatResponseWarningPart')) {
+        stream.warning(part.value);
+      } else if (is('ChatResponseInfoPart')) {
+        stream.info(part.value);
+      } else if (is('ChatResponseTextEditPart')) {
+        stream.textEdit(part.uri, part.edits);
+      } else if (is('ChatResponseNotebookEditPart')) {
+        stream.notebookEdit(part.uri, part.edits);
+      } else if (is('ChatResponseWorkspaceEditPart')) {
+        stream.workspaceEdit(part.edits);
+      } else if (is('ChatResponseConfirmationPart')) {
+        stream.confirmation(part.title, part.message, part.data, part.buttons);
+      } else if (is('ChatResponseQuestionCarouselPart')) {
+        return stream.questionCarousel(part.questions, part.allowSkip);
+      } else if (is('ChatResponseMovePart')) {
+        stream.progress('Moved');
+      } else if (is('ChatResponseExtensionsPart')) {
+        stream.progress('Recommended extensions');
+      } else if (is('ChatResponseExternalEditPart')) {
+        return stream.externalEdit(part.uris, part.callback);
+      } else if (is('ChatResponsePullRequestPart')) {
+        if (part.command) stream.button(part.command);
+      } else if (is('ChatResponseMultiDiffPart')) {
+        stream.progress(part.title || 'Changes');
+      } else if (is('ChatResponseAutoModeResolutionPart')) {
+        if (part.resolvedModel && part.resolvedModel.name) {
+          stream.progress(`Model: ${part.resolvedModel.name}`);
+        }
+      } else if (is('ChatResponseVoiceProgressPart')) {
+        // Voice narration is not rendered in the text chat transcript.
       } else if (typeof part.kind === 'string') {
         if (part.kind === 'markdown') stream.markdown(part.value !== undefined ? part.value : part.text);
         else if (part.kind === 'anchor') stream.anchor(part.value || part.uri, part.title);
@@ -5010,6 +5246,17 @@ async function runChatRequest(requestId, participantId, command, prompt) {
     toolReferences: [],
     toolInvocationToken: undefined,
     model,
+    location: vscode && vscode.ChatLocation ? vscode.ChatLocation.Panel : 1,
+    location2: undefined,
+    attempt: 0,
+    enableCommandDetection: false,
+    isParticipantDetected: false,
+    tools: new Map(),
+    acceptedConfirmationData: [],
+    rejectedConfirmationData: [],
+    editedFileEvents: [],
+    id: String(requestId),
+    sessionId: `bucode-${participantId}`,
   };
   const context = { history };
   const stream = makeChatResponseStream(requestId, reqState);

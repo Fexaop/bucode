@@ -130,6 +130,8 @@ pub struct ExtensionHostOptions {
     /// Whether the host is driven by the integrated workbench (as opposed to
     /// standalone/raw protocol tests). Enables bridge-based task execution.
     pub workbench: bool,
+    /// Extra environment variables applied to the Bun host process.
+    pub env: Vec<(String, String)>,
 }
 
 impl Default for ExtensionHostOptions {
@@ -145,6 +147,7 @@ impl Default for ExtensionHostOptions {
             cache_dir: None,
             theme_kind: None,
             workbench: false,
+            env: Vec::new(),
         }
     }
 }
@@ -192,6 +195,11 @@ impl ExtensionHostOptions {
 
     pub fn with_bun(mut self, bun: impl Into<String>) -> Self {
         self.bun = Some(bun.into());
+        self
+    }
+
+    pub fn with_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.env.push((key.into(), value.into()));
         self
     }
 }
@@ -1771,6 +1779,9 @@ impl ExtensionHost {
         }
         if std::env::var_os("VSCODE_NLS_CONFIG").is_none() {
             cmd.env("VSCODE_NLS_CONFIG", DEFAULT_NLS_CONFIG);
+        }
+        for (key, value) in &options.env {
+            cmd.env(key, value);
         }
 
         let child = cmd.spawn().map_err(|e| {
