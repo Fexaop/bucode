@@ -25,6 +25,7 @@ mod problems;
 mod settings;
 mod sidebar;
 mod statusbar;
+mod text_input;
 mod themes;
 mod titlebar;
 mod webview;
@@ -1527,6 +1528,8 @@ pub struct PaletteItem {
 pub struct PaletteState {
     pub mode: PaletteMode,
     pub query: String,
+    pub cursor: usize,
+    pub anchor: Option<usize>,
     pub selected: usize,
     pub items: Vec<PaletteItem>,
 }
@@ -1594,6 +1597,8 @@ pub struct ActiveFilePrompt {
 pub struct InputState {
     pub title: String,
     pub value: String,
+    pub cursor: usize,
+    pub anchor: Option<usize>,
     pub placeholder: String,
     pub purpose: InputPurpose,
     pub password: bool,
@@ -1700,6 +1705,8 @@ pub struct ExtPickState {
     pub title: String,
     pub placeholder: String,
     pub query: String,
+    pub cursor: usize,
+    pub anchor: Option<usize>,
     pub items: Vec<crate::services::exthost::ExtUiItem>,
     /// Indices into `items` matching `query`.
     pub filtered: Vec<usize>,
@@ -1729,6 +1736,8 @@ pub struct ExtInputState {
     pub prompt: String,
     pub placeholder: String,
     pub value: String,
+    pub cursor: usize,
+    pub anchor: Option<usize>,
     pub password: bool,
     pub validation_message: Option<String>,
     pub can_select_many: bool,
@@ -6873,6 +6882,8 @@ impl Workbench {
         self.overlay = Overlay::Input(InputState {
             title: title.to_string(),
             value: value.to_string(),
+            cursor: value.chars().count(),
+            anchor: None,
             placeholder: "Type a value and press Enter".to_string(),
             purpose,
             password: false,
@@ -6892,6 +6903,8 @@ impl Workbench {
         self.overlay = Overlay::Input(InputState {
             title: title.to_string(),
             value: value.to_string(),
+            cursor: value.chars().count(),
+            anchor: None,
             placeholder: placeholder.to_string(),
             purpose,
             password: false,

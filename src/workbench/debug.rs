@@ -4296,9 +4296,12 @@ impl Workbench {
                     .filter(|text| !text.is_empty())
                     .unwrap_or_else(|| "Type a value and press Enter".to_string());
                 self.cancel_ext_ui_prompts();
+                let cursor = default.chars().count();
                 self.overlay = Overlay::Input(super::InputState {
                     title,
                     value: default,
+                    cursor,
+                    anchor: None,
                     placeholder,
                     purpose: InputPurpose::DebugLaunchInput,
                     password: input.password,

@@ -2278,9 +2278,12 @@ impl Workbench {
         } else {
             place_holder
         };
+        let cursor = value.chars().count();
         self.overlay = Overlay::Input(InputState {
             title,
             value,
+            cursor,
+            anchor: None,
             placeholder,
             purpose: InputPurpose::ExtensionInput,
             password,
@@ -3095,6 +3098,8 @@ impl Workbench {
                             placeholder
                         },
                         query: String::new(),
+                        cursor: 0,
+                        anchor: None,
                         filtered: (0..items.len()).collect(),
                         selected: 0,
                         can_pick_many: if is_message { false } else { can_pick_many },
@@ -3117,6 +3122,7 @@ impl Workbench {
                         .get("canSelectMany")
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
+                    let cursor = value.chars().count();
                     let state = ExtInputState {
                         request_id,
                         kind,
@@ -3129,6 +3135,8 @@ impl Workbench {
                         prompt,
                         placeholder,
                         value,
+                        cursor,
+                        anchor: None,
                         password,
                         validation_message: validation_message.filter(|m| !m.is_empty()),
                         can_select_many,

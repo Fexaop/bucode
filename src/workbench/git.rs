@@ -690,6 +690,8 @@ impl Workbench {
                     this.overlay = Overlay::Input(super::InputState {
                         title: "Create Branch".to_string(),
                         value: String::new(),
+                        cursor: 0,
+                        anchor: None,
                         placeholder: "Type a branch name and press Enter".to_string(),
                         purpose: super::InputPurpose::NewBranch,
                         password: false,

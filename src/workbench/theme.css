@@ -1877,6 +1877,11 @@ html, body {
   color: var(--placeholder-dim);
 }
 
+.palette-input .sel {
+  background: var(--selected);
+  color: var(--fg-title);
+}
+
 .palette-list {
   max-height: 340px;
   overflow: hidden;

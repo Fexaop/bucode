@@ -10,6 +10,7 @@ use crate::model::fuzzy::{FuzzyMatcher, highlight_runs};
 use crate::model::settings::Theme;
 
 use super::icons;
+use super::text_input::{self, CursorMove};
 use super::{
     ConfirmAction, ConfirmState, ExtInputState, ExtPickState, FocusArea, InputPurpose, InputState,
     Overlay, PaletteItem, PaletteMode, PalettePayload, PaletteState, Workbench,
@@ -25,6 +26,75 @@ fn relative_path_cow<'a>(path: &'a Path, root: Option<&Path>) -> Cow<'a, str> {
     rel.to_string_lossy()
 }
 
+
+/// Render a single-line quick-input value with selection highlight, caret and
+/// password masking. The caret is always visible because quick inputs own
+/// keyboard focus.
+fn render_quick_input_value(
+    value: &str,
+    cursor: usize,
+    anchor: Option<usize>,
+    password: bool,
+    placeholder: &str,
+) -> Div {
+    if value.is_empty() {
+        let placeholder = if placeholder.is_empty() {
+            "Type a value and press Enter"
+        } else {
+            placeholder
+        };
+        return span()
+            .class("palette-input placeholder")
+            .child(placeholder.to_string())
+            .child(span().class("caret").child(""));
+    }
+    let chars: Vec<char> = if password {
+        vec!['•'; value.chars().count()]
+    } else {
+        value.chars().collect()
+    };
+    let len = chars.len();
+    let cursor = cursor.min(len);
+    let selected = text_input::selection(len, cursor, anchor);
+    let mut el = span().class("palette-input");
+    let mut i = 0usize;
+    let mut caret_drawn = false;
+    while i < len {
+        if i == cursor && !caret_drawn {
+            el = el.child(span().class("caret").child(""));
+            caret_drawn = true;
+            continue;
+        }
+        let is_selected = selected.is_some_and(|(start, end)| i >= start && i < end);
+        let mut run = String::new();
+        while i < len
+            && selected.is_some_and(|(start, end)| i >= start && i < end) == is_selected
+        {
+            if i == cursor && !caret_drawn {
+                break;
+            }
+            run.push(chars[i]);
+            i += 1;
+        }
+        if run.is_empty() {
+            if !caret_drawn {
+                el = el.child(span().class("caret").child(""));
+                caret_drawn = true;
+            }
+            continue;
+        }
+        el = if is_selected {
+            el.child(span().class("sel").child(run))
+        } else {
+            el.child(run)
+        };
+    }
+    if !caret_drawn {
+        el = el.child(span().class("caret").child(""));
+    }
+    el
+}
+
 impl Workbench {
     pub(crate) fn open_palette(&mut self, mode: PaletteMode) {
         if mode != PaletteMode::QuickPick {
@@ -35,6 +105,8 @@ impl Workbench {
         self.overlay = Overlay::Palette(PaletteState {
             mode,
             query: String::new(),
+            cursor: 0,
+            anchor: None,
             selected: 0,
             items,
         });
@@ -798,6 +870,7 @@ impl Workbench {
             return;
         };
         state.query = query.to_string();
+        text_input::normalize(&state.query, &mut state.cursor, &mut state.anchor);
         state.selected = 0;
         let mode = state.mode;
         let items = self.build_palette_items(mode, query);
@@ -915,6 +988,8 @@ impl Workbench {
     ) {
         let key = e.keystroke.key.as_str();
         let mods = &e.keystroke.modifiers;
+        let shift = mods.shift;
+        let ctrl = mods.control || mods.alt;
         match key {
             "Escape" => {
                 if matches!(
@@ -933,21 +1008,22 @@ impl Workbench {
                 self.clear_theme_preview();
                 self.focus = FocusArea::Editor;
             }
-            "Up" | "Prior" | "Page_Up" => {
+            "Up" | "Down" | "Prior" | "Next" | "Page_Up" | "Page_Down" => {
+                let delta: isize = match key {
+                    "Up" | "Prior" | "Page_Up" => -1,
+                    _ => 1,
+                };
+                let page = matches!(key, "Prior" | "Page_Up" | "Next" | "Page_Down");
                 if let Overlay::Palette(state) = &mut self.overlay {
                     if !state.items.is_empty() {
-                        state.selected = if state.selected == 0 {
-                            state.items.len() - 1
+                        let step: isize = if page { PALETTE_ROWS as isize } else { 1 };
+                        let len = state.items.len() as isize;
+                        let next = if delta < 0 {
+                            (state.selected as isize - step).rem_euclid(len)
                         } else {
-                            state.selected - 1
+                            (state.selected as isize + step) % len
                         };
-                    }
-                }
-            }
-            "Down" | "Next" | "Page_Down" => {
-                if let Overlay::Palette(state) = &mut self.overlay {
-                    if !state.items.is_empty() {
-                        state.selected = (state.selected + 1) % state.items.len();
+                        state.selected = next as usize;
                     }
                 }
             }
@@ -959,54 +1035,104 @@ impl Workbench {
                 self.accept_palette_item(selected, window, cx);
                 return;
             }
-            "BackSpace" => {
-                let q = match &mut self.overlay {
-                    Overlay::Palette(s) => &mut s.query,
-                    _ => {
-                        cx.notify();
-                        return;
-                    }
-                };
-                if mods.control || mods.alt {
-                    super::delete_word_backward(q);
-                } else {
-                    q.pop();
+            "Left" | "Right" | "Home" | "End" => {
+                if let Overlay::Palette(state) = &mut self.overlay {
+                    let motion = match key {
+                        "Left" => CursorMove::Left { word: ctrl },
+                        "Right" => CursorMove::Right { word: ctrl },
+                        "Home" => CursorMove::Home,
+                        _ => CursorMove::End,
+                    };
+                    text_input::move_cursor(
+                        &state.query,
+                        &mut state.cursor,
+                        &mut state.anchor,
+                        motion,
+                        shift,
+                    );
                 }
-                let query = q.clone();
-                self.rebuild_palette(&query);
+            }
+            "a" if mods.control && !mods.alt => {
+                if let Overlay::Palette(state) = &mut self.overlay {
+                    text_input::select_all(&state.query, &mut state.cursor, &mut state.anchor);
+                }
+            }
+            "BackSpace" => {
+                let changed = match &mut self.overlay {
+                    Overlay::Palette(s) => text_input::backspace(
+                        &mut s.query,
+                        &mut s.cursor,
+                        &mut s.anchor,
+                        ctrl,
+                    ),
+                    _ => false,
+                };
+                if changed {
+                    let query = match &self.overlay {
+                        Overlay::Palette(s) => s.query.clone(),
+                        _ => String::new(),
+                    };
+                    self.rebuild_palette(&query);
+                }
             }
             "Delete" => {
-                let q = match &mut self.overlay {
-                    Overlay::Palette(s) => &mut s.query,
-                    _ => {
-                        cx.notify();
-                        return;
-                    }
+                let changed = match &mut self.overlay {
+                    Overlay::Palette(s) => text_input::delete_forward(
+                        &mut s.query,
+                        &mut s.cursor,
+                        &mut s.anchor,
+                        mods.control || mods.alt,
+                    ),
+                    _ => false,
                 };
-                if mods.control {
-                    super::delete_word_forward(q);
-                    let query = q.clone();
+                if changed {
+                    let query = match &self.overlay {
+                        Overlay::Palette(s) => s.query.clone(),
+                        _ => String::new(),
+                    };
                     self.rebuild_palette(&query);
                 }
             }
             "space" => {
-                if !mods.control && !mods.alt {
-                    let q = match &self.overlay {
-                        Overlay::Palette(s) => s.query.clone(),
-                        _ => String::new(),
+                if !ctrl {
+                    let changed = match &mut self.overlay {
+                        Overlay::Palette(s) => text_input::insert_text(
+                            &mut s.query,
+                            &mut s.cursor,
+                            &mut s.anchor,
+                            " ",
+                        ),
+                        _ => false,
                     };
-                    self.rebuild_palette(&format!("{q} "));
+                    if changed {
+                        let query = match &self.overlay {
+                            Overlay::Palette(s) => s.query.clone(),
+                            _ => String::new(),
+                        };
+                        self.rebuild_palette(&query);
+                    }
                 }
             }
             _ => {
-                if !mods.control && !mods.alt {
+                if !ctrl {
                     if let Some(ch) = e.keystroke.key_char.as_deref() {
                         if !ch.is_empty() && ch.chars().all(|c| !c.is_control()) {
-                            let q = match &self.overlay {
-                                Overlay::Palette(s) => s.query.clone(),
-                                _ => String::new(),
+                            let changed = match &mut self.overlay {
+                                Overlay::Palette(s) => text_input::insert_text(
+                                    &mut s.query,
+                                    &mut s.cursor,
+                                    &mut s.anchor,
+                                    ch,
+                                ),
+                                _ => false,
                             };
-                            self.rebuild_palette(&format!("{q}{ch}"));
+                            if changed {
+                                let query = match &self.overlay {
+                                    Overlay::Palette(s) => s.query.clone(),
+                                    _ => String::new(),
+                                };
+                                self.rebuild_palette(&query);
+                            }
                         }
                     }
                 }
@@ -1023,6 +1149,8 @@ impl Workbench {
     ) {
         let key = e.keystroke.key.as_str();
         let mods = &e.keystroke.modifiers;
+        let shift = mods.shift;
+        let ctrl = mods.control || mods.alt;
         match key {
             "Escape" => {
                 if let Some(request_id) = self.ext_input_request.take() {
@@ -1057,37 +1185,79 @@ impl Workbench {
                 self.submit_input(window, cx);
                 return;
             }
+            "Left" | "Right" | "Home" | "End" => {
+                if let Overlay::Input(state) = &mut self.overlay {
+                    let motion = match key {
+                        "Left" => CursorMove::Left { word: ctrl },
+                        "Right" => CursorMove::Right { word: ctrl },
+                        "Home" => CursorMove::Home,
+                        _ => CursorMove::End,
+                    };
+                    text_input::move_cursor(
+                        &state.value,
+                        &mut state.cursor,
+                        &mut state.anchor,
+                        motion,
+                        shift,
+                    );
+                }
+            }
+            "a" if mods.control && !mods.alt => {
+                if let Overlay::Input(state) = &mut self.overlay {
+                    text_input::select_all(&state.value, &mut state.cursor, &mut state.anchor);
+                }
+            }
             "BackSpace" => {
                 if let Overlay::Input(state) = &mut self.overlay {
-                    if mods.control || mods.alt {
-                        super::delete_word_backward(&mut state.value);
-                    } else {
-                        state.value.pop();
+                    if text_input::backspace(
+                        &mut state.value,
+                        &mut state.cursor,
+                        &mut state.anchor,
+                        ctrl,
+                    ) {
+                        state.validation_message = None;
                     }
-                    state.validation_message = None;
                 }
             }
             "Delete" => {
-                if mods.control {
-                    if let Overlay::Input(state) = &mut self.overlay {
-                        super::delete_word_forward(&mut state.value);
+                if let Overlay::Input(state) = &mut self.overlay {
+                    if text_input::delete_forward(
+                        &mut state.value,
+                        &mut state.cursor,
+                        &mut state.anchor,
+                        mods.control || mods.alt,
+                    ) {
                         state.validation_message = None;
                     }
                 }
             }
             "space" => {
-                if let Overlay::Input(state) = &mut self.overlay {
-                    state.value.push(' ');
-                    state.validation_message = None;
+                if !ctrl {
+                    if let Overlay::Input(state) = &mut self.overlay {
+                        if text_input::insert_text(
+                            &mut state.value,
+                            &mut state.cursor,
+                            &mut state.anchor,
+                            " ",
+                        ) {
+                            state.validation_message = None;
+                        }
+                    }
                 }
             }
             _ => {
-                if !mods.control && !mods.alt {
+                if !ctrl {
                     if let Some(ch) = e.keystroke.key_char.as_deref() {
                         if !ch.is_empty() && ch.chars().all(|c| !c.is_control()) {
                             if let Overlay::Input(state) = &mut self.overlay {
-                                state.value.push_str(ch);
-                                state.validation_message = None;
+                                if text_input::insert_text(
+                                    &mut state.value,
+                                    &mut state.cursor,
+                                    &mut state.anchor,
+                                    ch,
+                                ) {
+                                    state.validation_message = None;
+                                }
                             }
                         }
                     }
@@ -1107,26 +1277,28 @@ impl Workbench {
         let mods = &e.keystroke.modifiers;
         let is_message =
             matches!(&self.overlay, Overlay::ExtPick(state) if state.kind == "message");
+        let ctrl = mods.control || mods.alt;
         match key {
             "Escape" => {
                 self.cancel_ext_ui(cx);
                 return;
             }
-            "Up" | "Prior" | "Page_Up" => {
+            "Up" | "Down" | "Prior" | "Next" | "Page_Up" | "Page_Down" => {
+                let delta: isize = match key {
+                    "Up" | "Prior" | "Page_Up" => -1,
+                    _ => 1,
+                };
+                let page = matches!(key, "Prior" | "Page_Up" | "Next" | "Page_Down");
                 if let Overlay::ExtPick(state) = &mut self.overlay {
                     if !state.filtered.is_empty() {
-                        state.selected = if state.selected == 0 {
-                            state.filtered.len() - 1
+                        let step: isize = if page { PALETTE_ROWS as isize } else { 1 };
+                        let len = state.filtered.len() as isize;
+                        let next = if delta < 0 {
+                            (state.selected as isize - step).rem_euclid(len)
                         } else {
-                            state.selected - 1
+                            (state.selected as isize + step) % len
                         };
-                    }
-                }
-            }
-            "Down" | "Next" | "Page_Down" => {
-                if let Overlay::ExtPick(state) = &mut self.overlay {
-                    if !state.filtered.is_empty() {
-                        state.selected = (state.selected + 1) % state.filtered.len();
+                        state.selected = next as usize;
                     }
                 }
             }
@@ -1134,48 +1306,99 @@ impl Workbench {
                 self.accept_ext_pick_selected(window, cx);
                 return;
             }
-            "space" => {
-                let can_pick_many = matches!(
-                    &self.overlay,
-                    Overlay::ExtPick(state) if state.can_pick_many
-                );
-                if can_pick_many {
-                    self.toggle_ext_pick_selected();
-                } else if !is_message {
-                    if let Overlay::ExtPick(state) = &mut self.overlay {
-                        state.query.push(' ');
-                    }
-                    self.ext_pick_rebuild();
+            "space" if matches!(&self.overlay, Overlay::ExtPick(state) if state.can_pick_many) => {
+                self.toggle_ext_pick_selected();
+            }
+            "Left" | "Right" | "Home" | "End" if !is_message => {
+                if let Overlay::ExtPick(state) = &mut self.overlay {
+                    let motion = match key {
+                        "Left" => CursorMove::Left { word: ctrl },
+                        "Right" => CursorMove::Right { word: ctrl },
+                        "Home" => CursorMove::Home,
+                        _ => CursorMove::End,
+                    };
+                    text_input::move_cursor(
+                        &state.query,
+                        &mut state.cursor,
+                        &mut state.anchor,
+                        motion,
+                        mods.shift,
+                    );
+                }
+            }
+            "a" if mods.control && !mods.alt && !is_message => {
+                if let Overlay::ExtPick(state) = &mut self.overlay {
+                    text_input::select_all(&state.query, &mut state.cursor, &mut state.anchor);
                 }
             }
             "BackSpace" => {
                 if !is_message {
-                    if let Overlay::ExtPick(state) = &mut self.overlay {
-                        if mods.control || mods.alt {
-                            super::delete_word_backward(&mut state.query);
-                        } else {
-                            state.query.pop();
-                        }
+                    let changed = if let Overlay::ExtPick(state) = &mut self.overlay {
+                        text_input::backspace(
+                            &mut state.query,
+                            &mut state.cursor,
+                            &mut state.anchor,
+                            ctrl,
+                        )
+                    } else {
+                        false
+                    };
+                    if changed {
+                        self.ext_pick_rebuild();
                     }
-                    self.ext_pick_rebuild();
                 }
             }
             "Delete" => {
-                if !is_message && mods.control {
-                    if let Overlay::ExtPick(state) = &mut self.overlay {
-                        super::delete_word_forward(&mut state.query);
+                if !is_message {
+                    let changed = if let Overlay::ExtPick(state) = &mut self.overlay {
+                        text_input::delete_forward(
+                            &mut state.query,
+                            &mut state.cursor,
+                            &mut state.anchor,
+                            ctrl,
+                        )
+                    } else {
+                        false
+                    };
+                    if changed {
+                        self.ext_pick_rebuild();
                     }
-                    self.ext_pick_rebuild();
+                }
+            }
+            "space" => {
+                if !is_message && !ctrl {
+                    let changed = if let Overlay::ExtPick(state) = &mut self.overlay {
+                        text_input::insert_text(
+                            &mut state.query,
+                            &mut state.cursor,
+                            &mut state.anchor,
+                            " ",
+                        )
+                    } else {
+                        false
+                    };
+                    if changed {
+                        self.ext_pick_rebuild();
+                    }
                 }
             }
             _ => {
-                if !is_message && !mods.control && !mods.alt {
+                if !is_message && !ctrl {
                     if let Some(ch) = e.keystroke.key_char.as_deref() {
                         if !ch.is_empty() && ch.chars().all(|c| !c.is_control()) {
-                            if let Overlay::ExtPick(state) = &mut self.overlay {
-                                state.query.push_str(ch);
+                            let changed = if let Overlay::ExtPick(state) = &mut self.overlay {
+                                text_input::insert_text(
+                                    &mut state.query,
+                                    &mut state.cursor,
+                                    &mut state.anchor,
+                                    ch,
+                                )
+                            } else {
+                                false
+                            };
+                            if changed {
+                                self.ext_pick_rebuild();
                             }
-                            self.ext_pick_rebuild();
                         }
                     }
                 }
@@ -1192,6 +1415,7 @@ impl Workbench {
     ) {
         let key = e.keystroke.key.as_str();
         let mods = &e.keystroke.modifiers;
+        let ctrl = mods.control || mods.alt;
         match key {
             "Escape" => {
                 self.cancel_ext_ui(cx);
@@ -1201,33 +1425,71 @@ impl Workbench {
                 self.accept_ext_input(window, cx);
                 return;
             }
+            "Left" | "Right" | "Home" | "End" => {
+                if let Overlay::ExtInput(state) = &mut self.overlay {
+                    let motion = match key {
+                        "Left" => CursorMove::Left { word: ctrl },
+                        "Right" => CursorMove::Right { word: ctrl },
+                        "Home" => CursorMove::Home,
+                        _ => CursorMove::End,
+                    };
+                    text_input::move_cursor(
+                        &state.value,
+                        &mut state.cursor,
+                        &mut state.anchor,
+                        motion,
+                        mods.shift,
+                    );
+                }
+            }
+            "a" if mods.control && !mods.alt => {
+                if let Overlay::ExtInput(state) = &mut self.overlay {
+                    text_input::select_all(&state.value, &mut state.cursor, &mut state.anchor);
+                }
+            }
             "BackSpace" => {
                 if let Overlay::ExtInput(state) = &mut self.overlay {
-                    if mods.control || mods.alt {
-                        super::delete_word_backward(&mut state.value);
-                    } else {
-                        state.value.pop();
-                    }
+                    text_input::backspace(
+                        &mut state.value,
+                        &mut state.cursor,
+                        &mut state.anchor,
+                        ctrl,
+                    );
                 }
             }
             "Delete" => {
-                if mods.control {
-                    if let Overlay::ExtInput(state) = &mut self.overlay {
-                        super::delete_word_forward(&mut state.value);
-                    }
+                if let Overlay::ExtInput(state) = &mut self.overlay {
+                    text_input::delete_forward(
+                        &mut state.value,
+                        &mut state.cursor,
+                        &mut state.anchor,
+                        ctrl,
+                    );
                 }
             }
             "space" => {
-                if let Overlay::ExtInput(state) = &mut self.overlay {
-                    state.value.push(' ');
+                if !ctrl {
+                    if let Overlay::ExtInput(state) = &mut self.overlay {
+                        text_input::insert_text(
+                            &mut state.value,
+                            &mut state.cursor,
+                            &mut state.anchor,
+                            " ",
+                        );
+                    }
                 }
             }
             _ => {
-                if !mods.control && !mods.alt {
+                if !ctrl {
                     if let Some(ch) = e.keystroke.key_char.as_deref() {
                         if !ch.is_empty() && ch.chars().all(|c| !c.is_control()) {
                             if let Overlay::ExtInput(state) = &mut self.overlay {
-                                state.value.push_str(ch);
+                                text_input::insert_text(
+                                    &mut state.value,
+                                    &mut state.cursor,
+                                    &mut state.anchor,
+                                    ch,
+                                );
                             }
                         }
                     }
@@ -1442,13 +1704,13 @@ impl Workbench {
             panel = panel.child(div().class("palette-title").child(state.title.clone()));
         }
         if state.kind != "message" {
-            let input = if state.query.is_empty() {
-                span()
-                    .class("palette-input placeholder")
-                    .child(state.placeholder.clone())
-            } else {
-                span().class("palette-input").child(state.query.clone())
-            };
+            let input = render_quick_input_value(
+                &state.query,
+                state.cursor,
+                state.anchor,
+                false,
+                &state.placeholder,
+            );
             panel = panel.child(div().class("palette-input-row").child(input));
         }
         let mut list = div().class("palette-list");
@@ -1525,21 +1787,13 @@ impl Workbench {
         if !state.prompt.is_empty() {
             panel = panel.child(div().class("confirm-message").child(state.prompt.clone()));
         }
-        let shown = if state.password {
-            "•".repeat(state.value.chars().count())
-        } else {
-            state.value.clone()
-        };
-        let input = if shown.is_empty() {
-            let placeholder = if state.placeholder.is_empty() {
-                "Type a value and press Enter".to_string()
-            } else {
-                state.placeholder.clone()
-            };
-            span().class("palette-input placeholder").child(placeholder)
-        } else {
-            span().class("palette-input").child(shown)
-        };
+        let input = render_quick_input_value(
+            &state.value,
+            state.cursor,
+            state.anchor,
+            state.password,
+            &state.placeholder,
+        );
         panel = panel.child(div().class("palette-input-row").child(input));
         if let Some(validation) = state
             .validation_message
@@ -1583,11 +1837,13 @@ impl Workbench {
                 })
                 .unwrap_or_else(|| "Select an item".to_string()),
         };
-        let input = if state.query.is_empty() {
-            span().class("palette-input placeholder").child(placeholder)
-        } else {
-            span().class("palette-input").child(state.query.clone())
-        };
+        let input = render_quick_input_value(
+            &state.query,
+            state.cursor,
+            state.anchor,
+            false,
+            &placeholder,
+        );
 
         let mut list = div().class("palette-list");
         if state.items.is_empty() {
@@ -1648,23 +1904,13 @@ impl Workbench {
     }
 
     fn render_input_prompt(&self, state: &InputState, _cx: &mut Context<Self>) -> Div {
-        let mut input = span().class(if state.value.is_empty() {
-            "palette-input placeholder"
-        } else {
-            "palette-input"
-        });
-        if state.value.is_empty() {
-            let placeholder = if state.placeholder.is_empty() {
-                "Type a value and press Enter"
-            } else {
-                state.placeholder.as_str()
-            };
-            input = input.child(placeholder.to_string());
-        } else if state.password {
-            input = input.child("•".repeat(state.value.chars().count()));
-        } else {
-            input = input.child(state.value.clone());
-        }
+        let input = render_quick_input_value(
+            &state.value,
+            state.cursor,
+            state.anchor,
+            state.password,
+            &state.placeholder,
+        );
         let mut panel = div()
             .class("palette-box")
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -1869,6 +2115,8 @@ mod tests {
                 wb.overlay = Overlay::Palette(PaletteState {
                     mode: PaletteMode::References,
                     query: String::new(),
+                    cursor: 0,
+                    anchor: None,
                     selected: 0,
                     items: vec![PaletteItem {
                         label: "missing".to_string(),

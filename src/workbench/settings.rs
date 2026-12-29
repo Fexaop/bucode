@@ -568,9 +568,12 @@ impl Workbench {
                             .terminal_shell
                             .clone()
                             .unwrap_or_else(|| "$SHELL".to_string());
+                        let cursor = value.chars().count();
                         this.overlay = Overlay::Input(super::InputState {
                             title: "Terminal Shell".to_string(),
                             value,
+                            cursor,
+                            anchor: None,
                             placeholder: "Type a shell command and press Enter".to_string(),
                             purpose: InputPurpose::TerminalShell,
                             password: false,
