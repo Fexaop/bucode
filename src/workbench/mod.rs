@@ -4528,6 +4528,10 @@ impl Workbench {
                 self.select_all_find_matches();
                 self.ensure_cursor_visible();
             }
+            "editor.action.insertCursorAtEndOfEachLineSelected" => {
+                self.insert_cursor_at_end_of_each_line_selected();
+                self.ensure_cursor_visible();
+            }
             "view.command_palette" => self.open_palette(PaletteMode::Command),
             "view.quick_open" => self.open_palette(PaletteMode::QuickOpen),
             "view.next_editor" => self.cycle_editor(1),

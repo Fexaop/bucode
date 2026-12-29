@@ -1,13 +1,16 @@
 //! Multi-cursor selection commands (VS Code's Add Selection to Next Find
-//! Match and Select All Occurrences of Find Match).
+//! Match, Select All Occurrences of Find Match, and Add Cursors to Line Ends).
 //!
 //! Ctrl+D seeds the word under an empty cursor on the first press, then adds
 //! the next case-insensitive occurrence and wraps around the document.
 //! Ctrl+Shift+L selects every case-insensitive occurrence of the current
-//! selection in one step. Both cap the selection count to avoid unbounded work.
+//! selection in one step. Shift+Alt+I turns each non-empty selection into a
+//! cursor on every line it spans. All cap the cursor/selection count to avoid
+//! unbounded work.
 
 use crate::model::document::{Position, Selection};
 
+use super::editor::finish_multi_cursors;
 use super::{OpenDoc, Workbench};
 
 const MAX_MULTI_SELECTIONS: usize = 2000;
@@ -83,6 +86,63 @@ impl Workbench {
             open.extra_selections.push(previous);
         }
         open.doc.set_selection(next_start, next_end);
+    }
+
+    /// VS Code `editor.action.insertCursorAtEndOfEachLineSelected`
+    /// (Shift+Alt+I): turn each non-empty selection into cursors at the end of
+    /// every line it spans, plus the selection end on the final line when it
+    /// is not at column 0. Empty selections contribute nothing, matching
+    /// VS Code's `getCursorsForSelection`.
+    pub(crate) fn insert_cursor_at_end_of_each_line_selected(&mut self) {
+        let Some(open) = self.active_doc_mut() else {
+            return;
+        };
+        let fallback = open.doc.cursor();
+        let selections: Vec<(Selection, bool)> = std::iter::once((open.doc.selection, true))
+            .chain(
+                open.extra_selections
+                    .iter()
+                    .copied()
+                    .map(|selection| (selection, false)),
+            )
+            .collect();
+        let mut points: Vec<(Position, bool)> = Vec::with_capacity(selections.len());
+        let mut has_primary = false;
+        for (selection, is_primary) in selections {
+            let (start, end) = selection.normalized();
+            if start == end {
+                continue;
+            }
+            let mut line_points = 0usize;
+            for line in start.line..end.line {
+                if points.len() >= MAX_MULTI_SELECTIONS {
+                    break;
+                }
+                points.push((Position::new(line, open.doc.line_len(line)), false));
+                line_points += 1;
+            }
+            if points.len() >= MAX_MULTI_SELECTIONS {
+                break;
+            }
+            if end.col > 0 {
+                points.push((end, is_primary));
+                has_primary |= is_primary;
+            } else if is_primary && line_points > 0 {
+                if let Some(last) = points.last_mut() {
+                    last.1 = true;
+                    has_primary = true;
+                }
+            }
+        }
+        if points.is_empty() {
+            return;
+        }
+        if !has_primary {
+            if let Some(first) = points.first_mut() {
+                first.1 = true;
+            }
+        }
+        finish_multi_cursors(open, points, fallback);
     }
 
     /// VS Code `editor.action.selectHighlights` (Ctrl+Shift+L): select every
