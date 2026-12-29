@@ -2112,9 +2112,10 @@ pub struct Workbench {
     pub ext_secondary_container: Option<String>,
     /// View-title overflow (`...`) menu when opened.
     pub ext_view_menu: Option<ExtViewMenuState>,
-    /// Builtin or extension command queued by extension UI (welcome links,
-    /// view actions) to run on the next frame where `Window` is available.
-    pub(super) pending_view_command: Option<String>,
+    /// Builtin or extension command (with optional command-URI arguments)
+    /// queued by extension UI (welcome links, view actions) to run on the next
+    /// frame where `Window` is available.
+    pub(super) pending_view_command: Option<(String, Vec<Value>)>,
     /// Dynamic context keys set by extensions through `setContext`.
     pub ext_context_keys: HashMap<String, Value>,
     pub ext_progress: BTreeMap<i64, ExtProgressState>,
@@ -4272,10 +4273,26 @@ impl Workbench {
     // ---- commands ---------------------------------------------------------
 
     pub fn execute_command(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.with_cursor_history(|this| this.execute_command_inner(id, window, cx));
+        self.execute_command_with_args(id, &[], window, cx);
     }
 
-    fn execute_command_inner(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn execute_command_with_args(
+        &mut self,
+        id: &str,
+        args: &[Value],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_cursor_history(|this| this.execute_command_inner(id, args, window, cx));
+    }
+
+    fn execute_command_inner(
+        &mut self,
+        id: &str,
+        args: &[Value],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.menu = None;
         self.editor_tab_menu = None;
         self.context_menu = None;
@@ -4911,6 +4928,19 @@ impl Workbench {
             "preferences.open_settings_ui" | "preferences.settings" => {
                 self.open_settings_view(cx);
             }
+            "workbench.action.openSettings" => {
+                self.settings_query =
+                    settings::open_settings_query_arg(args).unwrap_or_default();
+                self.open_settings_view(cx);
+            }
+            "workbench.action.debug.selectandstart" => {
+                let debug_type = args
+                    .first()
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty());
+                self.debug_select_and_start(debug_type);
+            }
             "preferences.open_workspace_settings" => {
                 if let Some(root) = self.workspace.root.clone() {
                     let path = crate::model::settings::workspace_settings_path(&root);
@@ -4949,7 +4979,7 @@ impl Workbench {
             }
             _ => {
                 if self.exthost_ready && self.exthost.is_some() {
-                    self.run_extension_command(id, cx);
+                    self.run_extension_command_with_args(id, args.to_vec(), cx);
                 } else {
                     self.status_message = Some(format!("Unknown command: {id}"));
                 }
@@ -7279,8 +7309,8 @@ impl Render for Workbench {
             }
         }
         self.flush_ext_clipboard(window);
-        if let Some(command) = self.pending_view_command.take() {
-            self.execute_command(&command, window, cx);
+        if let Some((command, args)) = self.pending_view_command.take() {
+            self.execute_command_with_args(&command, &args, window, cx);
         }
         self.sync_inline_completion_activity();
         self.flush_inline_completion_request();

@@ -31,12 +31,45 @@ fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
     haystack.to_lowercase().contains(needle_lower)
 }
 
+const MAX_SETTINGS_QUERY_CHARS: usize = 256;
+
+/// First argument of `workbench.action.openSettings`: usually a query string,
+/// or an object carrying `query`.
+pub(super) fn open_settings_query_arg(args: &[Value]) -> Option<String> {
+    let raw = match args.first()? {
+        Value::String(query) => query.as_str(),
+        Value::Object(map) => map.get("query").and_then(Value::as_str)?,
+        _ => return None,
+    };
+    let query: String = raw.trim().chars().take(MAX_SETTINGS_QUERY_CHARS).collect();
+    (!query.is_empty()).then_some(query)
+}
+
 /// `query` must already be trimmed and lowercased once per frame.
+///
+/// VS Code search filters (`@lang:go`, `@modified`, ...) are ignored because
+/// bucode does not index language-override metadata yet; `@id:` narrows the
+/// match to the setting key. Every remaining term must match one field.
 fn setting_matches(query: &str, label: &str, desc: &str, key: &str) -> bool {
-    query.is_empty()
-        || contains_ignore_case(label, query)
-        || contains_ignore_case(desc, query)
-        || contains_ignore_case(key, query)
+    for token in query.split_whitespace() {
+        let term = if let Some(id) = token.strip_prefix("@id:") {
+            id
+        } else if token.starts_with('@') {
+            continue;
+        } else {
+            token
+        };
+        if term.is_empty() {
+            continue;
+        }
+        if !(contains_ignore_case(label, term)
+            || contains_ignore_case(desc, term)
+            || contains_ignore_case(key, term))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 impl Workbench {
@@ -761,5 +794,67 @@ mod tests {
         assert!(setting_matches(&unicode, "ÜBERSICHT", "", ""));
         assert!(setting_matches(&unicode, "über", "", ""));
         assert!(!setting_matches(&unicode, "other", "", ""));
+    }
+
+    #[test]
+    fn setting_matches_handles_vscode_filter_tokens_and_terms() {
+        // The Go extension links to `workbench.action.openSettings` with
+        // `@lang:go onSave`; the language filter is dropped and the free term
+        // matches the setting key.
+        assert!(setting_matches(
+            &"@lang:go onSave".to_lowercase(),
+            "Format On Save",
+            "Formats a file on save using the active language server.",
+            "editor.formatOnSave"
+        ));
+        assert!(setting_matches(
+            "@id:editor.formatonsave",
+            "Format On Save",
+            "Formats a file on save using the active language server.",
+            "editor.formatOnSave"
+        ));
+        assert!(!setting_matches(
+            "@id:editor.formatonsave",
+            "Word Wrap",
+            "Controls how the editor wraps long lines.",
+            "editor.wordWrap"
+        ));
+        assert!(setting_matches(
+            "wrap long",
+            "Word Wrap",
+            "Controls how the editor wraps long lines.",
+            "editor.wordWrap"
+        ));
+        assert!(!setting_matches(
+            "wrap minimap",
+            "Word Wrap",
+            "Controls how the editor wraps long lines.",
+            "editor.wordWrap"
+        ));
+        // A query with only filters falls back to showing every setting.
+        assert!(setting_matches("@modified", "Word Wrap", "", "editor.wordWrap"));
+    }
+
+    #[test]
+    fn open_settings_query_arg_accepts_string_and_object_queries() {
+        assert_eq!(
+            open_settings_query_arg(&[json!("@lang:go onSave")]),
+            Some("@lang:go onSave".to_string())
+        );
+        assert_eq!(
+            open_settings_query_arg(&[json!({ "query": "formatOnSave" })]),
+            Some("formatOnSave".to_string())
+        );
+        assert_eq!(open_settings_query_arg(&[json!(42)]), None);
+        assert_eq!(open_settings_query_arg(&[]), None);
+        assert_eq!(open_settings_query_arg(&[json!("   ")]), None);
+        let long = "q".repeat(MAX_SETTINGS_QUERY_CHARS + 50);
+        assert_eq!(
+            open_settings_query_arg(&[json!(long)])
+                .unwrap()
+                .chars()
+                .count(),
+            MAX_SETTINGS_QUERY_CHARS
+        );
     }
 }

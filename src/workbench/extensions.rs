@@ -7312,11 +7312,10 @@ impl Workbench {
     }
 
     fn queue_view_command(&mut self, command: &str, cx: &mut Context<Self>) {
-        let id = command.trim();
-        if id.is_empty() {
+        let Some(parsed) = parse_view_command(command) else {
             return;
-        }
-        self.pending_view_command = Some(id.to_string());
+        };
+        self.pending_view_command = Some(parsed);
         cx.notify();
     }
 
@@ -7416,6 +7415,43 @@ impl Workbench {
     }
 }
 
+const MAX_VIEW_COMMAND_BYTES: usize = 1024;
+const MAX_VIEW_COMMAND_ARGS: usize = 16;
+
+/// Parse a welcome-link command target such as
+/// `workbench.action.openSettings?%5B%22%40lang%3Ago%20onSave%22%5D`.
+/// A JSON array in the percent-decoded query is spread into arguments; any
+/// other JSON value is passed as a single argument; invalid JSON means no args.
+fn parse_view_command(raw: &str) -> Option<(String, Vec<Value>)> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.len() > MAX_VIEW_COMMAND_BYTES {
+        return None;
+    }
+    let (id, query) = match raw.split_once('?') {
+        Some((id, query)) => (id.trim(), Some(query)),
+        None => (raw, None),
+    };
+    if id.is_empty() || id.len() > 256 {
+        return None;
+    }
+    let mut args = Vec::new();
+    if let Some(query) = query {
+        if query.len() <= MAX_VIEW_COMMAND_BYTES {
+            let decoded = crate::services::lsp::percent_decode(query);
+            if decoded.len() <= MAX_VIEW_COMMAND_BYTES {
+                match serde_json::from_str::<Value>(&decoded) {
+                    Ok(Value::Array(items)) => {
+                        args = items.into_iter().take(MAX_VIEW_COMMAND_ARGS).collect();
+                    }
+                    Ok(value) => args.push(value),
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+    Some((id.to_string(), args))
+}
+
 enum WelcomeSegment {
     Text(String),
     Icon(String),
@@ -7458,7 +7494,7 @@ fn parse_welcome_line(line: &str) -> Vec<WelcomeSegment> {
                     if !label.is_empty() && target.len() <= 2048 {
                         if let Some(command) = target.strip_prefix("command:") {
                             let command = command.trim();
-                            if !command.is_empty() && command.len() <= 256 {
+                            if !command.is_empty() && command.len() <= MAX_VIEW_COMMAND_BYTES {
                                 if !buf.is_empty() {
                                     out.push(WelcomeSegment::Text(std::mem::take(&mut buf)));
                                 }
@@ -8538,6 +8574,7 @@ impl Workbench {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     // ---- validate_external_uri --------------------------------------------
 
@@ -9354,5 +9391,77 @@ mod tests {
             rebase_path_through_effects(Path::new("/ws/gone/a.rs"), &effects),
             None
         );
+    }
+
+    #[test]
+    fn parse_view_command_decodes_json_array_args() {
+        let (id, args) =
+            parse_view_command("workbench.action.debug.selectandstart?%5B%22debugpy%22%5D")
+                .expect("valid command");
+        assert_eq!(id, "workbench.action.debug.selectandstart");
+        assert_eq!(args, vec![json!("debugpy")]);
+
+        let (id, args) =
+            parse_view_command("workbench.action.openSettings?%5B%22%40lang%3Ago%20onSave%22%5D")
+                .expect("valid command");
+        assert_eq!(id, "workbench.action.openSettings");
+        assert_eq!(args, vec![json!("@lang:go onSave")]);
+    }
+
+    #[test]
+    fn parse_view_command_non_array_json_is_single_arg() {
+        let (id, args) =
+            parse_view_command("SonarLint.HelpAndFeedbackLinkClicked?%22connectedModeDocs%22")
+                .expect("valid command");
+        assert_eq!(id, "SonarLint.HelpAndFeedbackLinkClicked");
+        assert_eq!(args, vec![json!("connectedModeDocs")]);
+
+        let (id, args) = parse_view_command("ext.cmd?%7B%22key%22%3A1%7D").unwrap();
+        assert_eq!(id, "ext.cmd");
+        assert_eq!(args, vec![json!({ "key": 1 })]);
+    }
+
+    #[test]
+    fn parse_view_command_plain_invalid_and_bounded_queries() {
+        let (id, args) = parse_view_command("  workbench.action.closeFolder  ").unwrap();
+        assert_eq!(id, "workbench.action.closeFolder");
+        assert!(args.is_empty());
+
+        // Invalid JSON keeps the command and simply drops arguments.
+        let (id, args) = parse_view_command("ext.cmd?not-json").unwrap();
+        assert_eq!(id, "ext.cmd");
+        assert!(args.is_empty());
+
+        assert!(parse_view_command("").is_none());
+        assert!(parse_view_command("   ").is_none());
+        assert!(parse_view_command("?%5B%5D").is_none());
+
+        let huge = format!("ext.cmd?{}", "a".repeat(MAX_VIEW_COMMAND_BYTES + 1));
+        assert!(parse_view_command(&huge).is_none());
+
+        let many = serde_json::to_string(&vec![0; MAX_VIEW_COMMAND_ARGS + 5]).unwrap();
+        let (_, args) = parse_view_command(&format!("ext.cmd?{many}")).unwrap();
+        assert_eq!(args.len(), MAX_VIEW_COMMAND_ARGS);
+    }
+
+    #[test]
+    fn welcome_line_command_segment_keeps_query() {
+        let segments = parse_welcome_line(
+            "[Show](command:workbench.action.debug.selectandstart?%5B%22debugpy%22%5D)",
+        );
+        assert_eq!(segments.len(), 1);
+        match &segments[0] {
+            WelcomeSegment::Command(label, command) => {
+                assert_eq!(label, "Show");
+                assert_eq!(
+                    command,
+                    "workbench.action.debug.selectandstart?%5B%22debugpy%22%5D"
+                );
+                let (id, args) = parse_view_command(command).unwrap();
+                assert_eq!(id, "workbench.action.debug.selectandstart");
+                assert_eq!(args, vec![json!("debugpy")]);
+            }
+            _ => panic!("expected command segment"),
+        }
     }
 }

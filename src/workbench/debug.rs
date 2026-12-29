@@ -3009,6 +3009,38 @@ impl Workbench {
         self.open_palette(PaletteMode::DebugConfigs);
     }
 
+    /// `workbench.action.debug.selectandstart` with an optional debug type.
+    /// bucode has no dynamic configuration provider `pick()` yet, so fall back
+    /// to the debug configuration palette, preselecting a matching config.
+    pub(crate) fn debug_select_and_start(&mut self, debug_type: Option<&str>) {
+        self.debug_open_config_palette();
+        let Some(debug_type) = debug_type else {
+            return;
+        };
+        let matching = self
+            .debug
+            .configs
+            .iter()
+            .position(|config| config.kind.eq_ignore_ascii_case(debug_type))
+            .or_else(|| {
+                self.debug
+                    .configs
+                    .iter()
+                    .position(|config| config.name.eq_ignore_ascii_case(debug_type))
+            });
+        let Some(config_idx) = matching else {
+            return;
+        };
+        let Overlay::Palette(state) = &mut self.overlay else {
+            return;
+        };
+        if let Some(pos) = state.items.iter().position(|item| {
+            matches!(&item.payload, PalettePayload::DebugConfig(idx) if *idx == config_idx)
+        }) {
+            state.selected = pos;
+        }
+    }
+
     pub(crate) fn debug_prompt_add_watch(&mut self) {
         self.sidebar = SidebarView::Run;
         self.sidebar_visible = true;
@@ -9190,5 +9222,45 @@ mod tests {
         let acks = state.clear_session();
         assert_eq!(acks, vec![7]);
         assert!(state.pending_descriptor.is_none());
+    }
+
+    #[test]
+    fn select_and_start_preselects_matching_config() {
+        let base = std::env::temp_dir().join(format!(
+            "bucode-debug-select-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root = base.join("ws");
+        let cfg = base.join("cfg");
+        std::fs::create_dir_all(root.join(".vscode")).unwrap();
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(
+            root.join(".vscode").join("launch.json"),
+            r#"{"version":"0.2.0","configurations":[
+                {"name":"Python: Current File","type":"python","request":"launch","program":"${file}"},
+                {"name":"Python: Debugpy","type":"debugpy","request":"launch","program":"${file}"}
+            ]}"#,
+        )
+        .unwrap();
+
+        let mut wb = Workbench::new_with_config(Some(&root), Some(cfg));
+        wb.refresh_launch_configs();
+        assert_eq!(wb.debug.configs.len(), 2);
+        wb.debug_select_and_start(Some("debugpy"));
+        match &wb.overlay {
+            Overlay::Palette(state) => {
+                assert_eq!(state.mode, PaletteMode::DebugConfigs);
+                assert_eq!(state.items.len(), 2);
+                assert_eq!(state.selected, 1);
+            }
+            _ => panic!("expected debug config palette"),
+        }
+        assert_eq!(wb.sidebar, SidebarView::Run);
+        assert!(wb.sidebar_visible);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
