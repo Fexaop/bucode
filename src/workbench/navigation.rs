@@ -514,7 +514,7 @@ impl Workbench {
         };
         if let Some(open) = self.docs.get_mut(idx) {
             open.doc.set_selection(entry.selection.anchor, entry.selection.cursor);
-            open.extra_cursors.clear();
+            open.clear_multi_cursors();
         } else {
             return false;
         }

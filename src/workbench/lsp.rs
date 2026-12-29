@@ -1032,7 +1032,7 @@ impl Workbench {
         let Some(path) = open.doc.path.clone() else {
             return;
         };
-        if !open.extra_cursors.is_empty() {
+        if open.has_multi_cursor() {
             return;
         }
         let lang = open.doc.language;
@@ -1248,7 +1248,7 @@ impl Workbench {
     /// have been synced to language servers and extension hosts.
     pub(super) fn lsp_trigger_on_type_formatting(&mut self, ch: char) {
         let Some(open) = self.active_doc() else { return };
-        if !open.extra_cursors.is_empty() {
+        if open.has_multi_cursor() {
             return;
         }
         let Some(path) = open.doc.path.clone() else {
@@ -1785,7 +1785,7 @@ impl Workbench {
                 open.doc.language,
                 open.doc.cursor(),
                 open.doc.version,
-                open.extra_cursors.is_empty(),
+                !open.has_multi_cursor(),
             ))
         });
         let Some((idx, path, lang, cursor, version, no_extra)) = active else {

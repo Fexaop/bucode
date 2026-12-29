@@ -70,7 +70,7 @@ fn shift_position_insert(pos: &mut Position, at: Position, text: &str) {
         if pos.line == at.line && pos.col >= at.col {
             pos.col += len;
         }
-    } else if pos.line == at.line && pos.col > at.col {
+    } else if pos.line == at.line && pos.col >= at.col {
         let last_len = text.chars().rev().take_while(|c| *c != '\n').count();
         let delta = pos.col - at.col;
         pos.line = at.line + nl_count;
@@ -82,7 +82,11 @@ fn shift_position_insert(pos: &mut Position, at: Position, text: &str) {
 
 /// Shift a recorded cursor position after deleting `[start, end)`.
 fn shift_position_delete(pos: &mut Position, start: Position, end: Position) {
-    if (pos.line, pos.col) < (end.line, end.col) {
+    if start == end || *pos < start {
+        return;
+    }
+    if *pos <= end {
+        *pos = start;
         return;
     }
     if pos.line == end.line {
@@ -93,8 +97,80 @@ fn shift_position_delete(pos: &mut Position, start: Position, end: Position) {
     }
 }
 
+/// Shift a recorded cursor position after replacing `[start, end)` with
+/// `text`.
+fn shift_position_edit(pos: &mut Position, start: Position, end: Position, text: &str) {
+    shift_position_delete(pos, start, end);
+    shift_position_insert(pos, start, text);
+}
+
+#[derive(Clone, Copy)]
+struct MultiRange {
+    start: Position,
+    end: Position,
+    is_primary: bool,
+}
+
+/// Collect the primary selection, extra selections, and point cursors into
+/// sorted, non-overlapping ranges. Overlapping ranges merge so a single edit
+/// can never be applied twice to the same text.
+fn collect_multi_ranges(open: &OpenDoc) -> Vec<MultiRange> {
+    let mut raw: Vec<MultiRange> = Vec::new();
+    let (primary_start, primary_end) = open.doc.selection.normalized();
+    raw.push(MultiRange {
+        start: primary_start,
+        end: primary_end,
+        is_primary: true,
+    });
+    for selection in &open.extra_selections {
+        let (start, end) = selection.normalized();
+        raw.push(MultiRange {
+            start,
+            end,
+            is_primary: false,
+        });
+    }
+    for &pos in &open.extra_cursors {
+        raw.push(MultiRange {
+            start: pos,
+            end: pos,
+            is_primary: false,
+        });
+    }
+    for range in &mut raw {
+        let start = open.doc.clamp_pos(range.start);
+        let end = open.doc.clamp_pos(range.end);
+        if start <= end {
+            range.start = start;
+            range.end = end;
+        } else {
+            range.start = end;
+            range.end = start;
+        }
+    }
+    raw.sort_by_key(|r| (r.start, r.end));
+    let mut merged: Vec<MultiRange> = Vec::with_capacity(raw.len());
+    for range in raw {
+        if let Some(previous) = merged.last_mut() {
+            let overlaps = range.start < previous.end || range.start == previous.start;
+            let touches_point = range.start == previous.end
+                && (previous.start == previous.end || range.start == range.end);
+            if overlaps || touches_point {
+                if range.end > previous.end {
+                    previous.end = range.end;
+                }
+                previous.is_primary |= range.is_primary;
+                continue;
+            }
+        }
+        merged.push(range);
+    }
+    merged
+}
+
 /// Deduplicate multi-cursor results, restore the primary cursor, and store
-/// the remaining positions as extra cursors.
+/// the remaining positions as extra cursors. Selected ranges collapse to
+/// insertion points after an edit.
 fn finish_multi_cursors(
     open: &mut OpenDoc,
     mut results: Vec<(Position, bool)>,
@@ -117,6 +193,7 @@ fn finish_multi_cursors(
     extras.retain(|p| *p != primary_final);
     open.doc.set_cursor(primary_final, false);
     open.extra_cursors = extras;
+    open.extra_selections.clear();
 }
 
 fn token_class(kind: TokenKind) -> &'static str {
@@ -755,7 +832,7 @@ impl Workbench {
 
     fn multi_insert_text(&mut self, text: &str) {
         let Some(open) = self.active_doc_mut() else { return };
-        if open.extra_cursors.is_empty() {
+        if !open.has_multi_cursor() {
             if text.chars().count() == 1 {
                 open.doc.type_char(text.chars().next().unwrap());
             } else {
@@ -763,116 +840,139 @@ impl Workbench {
             }
             return;
         }
-        let primary = open.doc.cursor();
-        open.doc.set_cursor(primary, false);
-        let mut all = vec![primary];
-        for &p in &open.extra_cursors {
-            if p != primary && !all.contains(&p) {
-                all.push(p);
-            }
-        }
-        all.sort_by_key(|p| (p.line, p.col));
-        let mut results: Vec<(Position, bool)> = Vec::with_capacity(all.len());
-        for &pos in all.iter().rev() {
-            open.doc.set_cursor(pos, false);
+        let fallback = open.doc.cursor();
+        let ranges = collect_multi_ranges(open);
+        let mut results: Vec<(Position, bool)> = Vec::with_capacity(ranges.len());
+        for range in ranges.iter().rev().copied() {
+            let MultiRange { start, end, is_primary } = range;
+            open.doc.set_selection(start, end);
             open.doc.insert_text(text);
             let after = open.doc.cursor();
             for (r, _) in results.iter_mut() {
-                shift_position_insert(r, pos, text);
+                shift_position_edit(r, start, end, text);
             }
-            results.push((after, pos == primary));
+            results.push((after, is_primary));
         }
-        finish_multi_cursors(open, results, primary);
+        finish_multi_cursors(open, results, fallback);
     }
 
     fn multi_delete_backward(&mut self) {
         let Some(open) = self.active_doc_mut() else { return };
-        if open.extra_cursors.is_empty() {
+        if !open.has_multi_cursor() {
             open.doc.delete_backward();
             return;
         }
-        let primary = open.doc.cursor();
-        open.doc.set_cursor(primary, false);
-        let mut all = vec![primary];
-        for &p in &open.extra_cursors {
-            if p != primary && !all.contains(&p) {
-                all.push(p);
-            }
-        }
-        all.sort_by_key(|p| (p.line, p.col));
-        let mut results: Vec<(Position, bool)> = Vec::with_capacity(all.len());
-        for &pos in all.iter().rev() {
-            open.doc.set_cursor(pos, false);
+        let fallback = open.doc.cursor();
+        let ranges = collect_multi_ranges(open);
+        let mut results: Vec<(Position, bool)> = Vec::with_capacity(ranges.len());
+        for range in ranges.iter().rev().copied() {
+            let MultiRange { start, end, is_primary } = range;
+            let before_line_len = if start == end && start.col > 0 {
+                Some(open.doc.line_len(start.line))
+            } else {
+                None
+            };
+            open.doc.set_selection(start, end);
             open.doc.delete_backward();
             let after = open.doc.cursor();
-            if after != pos {
+            let (del_start, del_end) = if start != end {
+                (start, end)
+            } else if let Some(before_len) = before_line_len {
+                // Backspace between an empty auto-closing pair deletes both
+                // characters; account for the extra char when shifting lower
+                // results.
+                let mut del_end = start;
+                if after.line == start.line
+                    && after.col + 1 == start.col
+                    && open.doc.line_len(start.line) + 2 == before_len
+                {
+                    del_end = Position::new(start.line, start.col + 1);
+                }
+                (after, del_end)
+            } else {
+                (after, start)
+            };
+            if del_start != del_end {
                 for (r, _) in results.iter_mut() {
-                    shift_position_delete(r, after, pos);
+                    shift_position_delete(r, del_start, del_end);
                 }
             }
-            results.push((after, pos == primary));
+            results.push((after, is_primary));
         }
-        finish_multi_cursors(open, results, primary);
+        finish_multi_cursors(open, results, fallback);
     }
 
     fn multi_delete_forward(&mut self) {
         let Some(open) = self.active_doc_mut() else { return };
-        if open.extra_cursors.is_empty() {
+        if !open.has_multi_cursor() {
             open.doc.delete_forward();
             return;
         }
-        let primary = open.doc.cursor();
-        open.doc.set_cursor(primary, false);
-        let mut all = vec![primary];
-        for &p in &open.extra_cursors {
-            if p != primary && !all.contains(&p) {
-                all.push(p);
-            }
-        }
-        all.sort_by_key(|p| (p.line, p.col));
-        let mut results: Vec<(Position, bool)> = Vec::with_capacity(all.len());
-        for &pos in all.iter().rev() {
-            let line_len = open.doc.line_len(pos.line);
-            let line_count = open.doc.line_count();
-            let end = if pos.col < line_len {
-                Position::new(pos.line, pos.col + 1)
-            } else if pos.line + 1 < line_count {
-                Position::new(pos.line + 1, 0)
+        let fallback = open.doc.cursor();
+        let ranges = collect_multi_ranges(open);
+        let mut results: Vec<(Position, bool)> = Vec::with_capacity(ranges.len());
+        for range in ranges.iter().rev().copied() {
+            let MultiRange { start, end, is_primary } = range;
+            let (del_start, del_end) = if start != end {
+                (start, end)
             } else {
-                pos
+                let line_len = open.doc.line_len(start.line);
+                let line_count = open.doc.line_count();
+                let end = if start.col < line_len {
+                    Position::new(start.line, start.col + 1)
+                } else if start.line + 1 < line_count {
+                    Position::new(start.line + 1, 0)
+                } else {
+                    start
+                };
+                (start, end)
             };
-            open.doc.set_cursor(pos, false);
+            open.doc.set_selection(start, end);
             open.doc.delete_forward();
             let after = open.doc.cursor();
-            if end != pos {
+            if del_start != del_end {
                 for (r, _) in results.iter_mut() {
-                    shift_position_delete(r, pos, end);
+                    shift_position_delete(r, del_start, del_end);
                 }
             }
-            results.push((after, pos == primary));
+            results.push((after, is_primary));
         }
-        finish_multi_cursors(open, results, primary);
+        finish_multi_cursors(open, results, fallback);
     }
 
-    /// Move all cursors for plain arrow/Home/End keys when extra cursors exist.
-    /// Returns false when there are no extra cursors or the key is not handled.
+    /// Move all cursors for plain arrow/Home/End keys when extra cursors or
+    /// selections exist. Returns false when there is no multi-cursor state or
+    /// the key is not handled.
     fn multi_move_key(&mut self, key: &str) -> bool {
-        let Some(open) = self.active_doc_mut() else { return false };
-        if open.extra_cursors.is_empty() {
+        if !matches!(key, "Left" | "Right" | "Up" | "Down" | "Home" | "End") {
             return false;
         }
-        let primary = open.doc.cursor();
-        open.doc.set_cursor(primary, false);
-        let mut all = vec![primary];
-        for &p in &open.extra_cursors {
-            if p != primary && !all.contains(&p) {
-                all.push(p);
-            }
+        let Some(open) = self.active_doc_mut() else { return false };
+        if !open.has_multi_cursor() {
+            return false;
         }
+        let fallback = open.doc.cursor();
+        let ranges = collect_multi_ranges(open);
         let line_count = open.doc.line_count();
-        let mut results: Vec<(Position, bool)> = Vec::with_capacity(all.len());
-        for pos in all {
-            let mut p = pos;
+        let mut results: Vec<(Position, bool)> = Vec::with_capacity(ranges.len());
+        for range in ranges {
+            let mut p = if range.start != range.end {
+                match key {
+                    "Left" | "Up" => {
+                        results.push((range.start, range.is_primary));
+                        continue;
+                    }
+                    "Right" | "Down" => {
+                        results.push((range.end, range.is_primary));
+                        continue;
+                    }
+                    "Home" => range.start,
+                    "End" => range.end,
+                    _ => return false,
+                }
+            } else {
+                range.start
+            };
             match key {
                 "Left" => {
                     if p.col > 0 {
@@ -907,9 +1007,9 @@ impl Workbench {
                 "End" => p.col = open.doc.line_len(p.line),
                 _ => return false,
             }
-            results.push((p, pos == primary));
+            results.push((p, range.is_primary));
         }
-        finish_multi_cursors(open, results, primary);
+        finish_multi_cursors(open, results, fallback);
         true
     }
 
@@ -1017,7 +1117,7 @@ impl Workbench {
                 self.signature_help_pending = false;
                 if self
                     .active_doc()
-                    .map(|o| !o.extra_cursors.is_empty())
+                    .map(|o| o.has_multi_cursor())
                     .unwrap_or(false)
                 {
                     self.multi_insert_text("\n");
@@ -1068,7 +1168,7 @@ impl Workbench {
                     let cursor = open.doc.cursor();
                     open.doc.cancel_snippet();
                     open.doc.set_cursor(cursor, false);
-                    open.extra_cursors.clear();
+                    open.clear_multi_cursors();
                 }
                 self.lsp_after_editor_edit(None, cx);
             }
@@ -2491,6 +2591,7 @@ impl Workbench {
 
         // selection and find highlight rectangles (under the text)
         let mut rects: Vec<Div> = Vec::new();
+        let extra_selection_count = self.docs[idx].extra_selections.len();
         for rv in &rows {
             let y = rv.row as f32 * LINE_H - scroll_y;
             let hints = inlay_by_line
@@ -2530,6 +2631,41 @@ impl Workbench {
                                 .h(px(LINE_H)),
                         );
                     }
+                }
+            }
+            for si in 0..extra_selection_count {
+                let Some((s, e)) = self.docs[idx].extra_selections[si].range() else {
+                    continue;
+                };
+                if rv.line < s.line || rv.line > e.line {
+                    continue;
+                }
+                let sc_raw = if rv.line == s.line { s.col } else { 0 };
+                let ec_raw = if rv.line == e.line {
+                    e.col
+                } else {
+                    rv.line_len
+                };
+                let sc = sc_raw.max(rv.start_col);
+                let ec = ec_raw.min(rv.end_col);
+                let empty_full = rv.line_len == 0 && rv.line < e.line;
+                if ec > sc || empty_full {
+                    let d0 = segment_disp(rv, sc)
+                        + inlay_shift_before(hints, rv.start_col, sc)
+                        + code_lens_shift(lenses, rv);
+                    let d1 = segment_disp(rv, ec)
+                        + inlay_shift_before(hints, rv.start_col, ec)
+                        + code_lens_shift(lenses, rv);
+                    let x = gutter_w + TEXT_PAD + d0 as f32 * char_w - scroll_x;
+                    let w = ((d1.saturating_sub(d0)) as f32 * char_w).max(4.0);
+                    rects.push(
+                        div()
+                            .class("sel sel-extra")
+                            .left(px(x))
+                            .top(px(y))
+                            .w(px(w))
+                            .h(px(LINE_H)),
+                    );
                 }
             }
             if let Some(hits) = find_by_line.get(&rv.line) {
@@ -3241,10 +3377,15 @@ impl Workbench {
             );
         }
 
-        // extra cursors (multi-cursor)
+        // extra cursors (multi-cursor): point cursors plus the active end of
+        // each extra selection.
         let extra_cursor_count = self.docs[idx].extra_cursors.len();
-        for extra_idx in 0..extra_cursor_count {
-            let pos = self.docs[idx].extra_cursors[extra_idx];
+        for extra_idx in 0..(extra_cursor_count + extra_selection_count) {
+            let pos = if extra_idx < extra_cursor_count {
+                self.docs[idx].extra_cursors[extra_idx]
+            } else {
+                self.docs[idx].extra_selections[extra_idx - extra_cursor_count].cursor
+            };
             let row_idx = if let Some(w) = &wrap {
                 match w.row_of_position(pos.line, pos.col) {
                     Some((r, _)) => r,
@@ -3392,7 +3533,7 @@ impl Workbench {
                             return;
                         }
                         if let Some(open) = this.active_doc_mut() {
-                            open.extra_cursors.clear();
+                            open.clear_multi_cursors();
                             if e.click_count >= 2 {
                                 open.doc.select_word_at(pos);
                             } else if e.modifiers.shift {

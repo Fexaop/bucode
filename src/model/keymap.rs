@@ -1432,6 +1432,25 @@ mod tests {
     }
 
     #[test]
+    fn multi_cursor_selection_keys_are_bound_in_editor_scope() {
+        let km = Keymap::with_defaults();
+        let next = Chord::parse("ctrl+d").unwrap();
+        let all = Chord::parse("ctrl+shift+l").unwrap();
+        assert_eq!(
+            km.lookup(std::slice::from_ref(&next), &ctx_editor()),
+            Lookup::Exact("editor.action.addSelectionToNextFindMatch".into())
+        );
+        assert_eq!(
+            km.lookup(std::slice::from_ref(&all), &ctx_editor()),
+            Lookup::Exact("editor.action.selectHighlights".into())
+        );
+        assert_eq!(
+            km.lookup(&[next], &KeyContext::default()),
+            Lookup::None
+        );
+    }
+
+    #[test]
     fn panel_maximized_context_key() {
         let maximized = KeyContext {
             panel_maximized: true,

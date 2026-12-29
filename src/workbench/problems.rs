@@ -134,7 +134,7 @@ impl Workbench {
         self.docs[idx]
             .doc
             .set_cursor(Position::new(line, col), false);
-        self.docs[idx].extra_cursors.clear();
+        self.docs[idx].clear_multi_cursors();
         self.docs[idx].scroll_y =
             (line as f32 * LINE_H - self.geom.vp_h * 0.35).max(0.0);
         self.clamp_scroll();

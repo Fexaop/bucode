@@ -540,6 +540,18 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Ctrl+A"),
     },
     Command {
+        id: "editor.action.addSelectionToNextFindMatch",
+        title: "Add Selection To Next Find Match",
+        group: CommandGroup::Selection,
+        keybinding: Some("Ctrl+D"),
+    },
+    Command {
+        id: "editor.action.selectHighlights",
+        title: "Select All Occurrences of Find Match",
+        group: CommandGroup::Selection,
+        keybinding: Some("Ctrl+Shift+L"),
+    },
+    Command {
         id: "editor.expand_selection_range",
         title: "Expand Selection",
         group: CommandGroup::Selection,

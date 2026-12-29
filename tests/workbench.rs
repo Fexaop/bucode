@@ -17078,3 +17078,146 @@ fn toggle_breadcrumbs_persists_and_resizes_viewport() {
         assert!((wb(&h2, cx).geom.vp_y - (vp_y_shown - BREADCRUMB_H)).abs() < 0.01);
     });
 }
+
+#[test]
+fn multi_cursor_select_next_and_all_occurrences_edit_together() {
+    let dir = temp_dir("multicursor-select");
+    let file = dir.join("m.txt");
+    std::fs::write(&file, "foo Foo bar\nfoo\nFOO foo\n").unwrap();
+    let cfg = temp_config("multicursor-select");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        // Start inside the first "foo".
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 1), false);
+        });
+        cx.draw(w);
+
+        // First Ctrl+D selects the word under the cursor.
+        cx.simulate_key_with(w, "", "d", true, false);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.selected_text(), "foo");
+            assert_eq!(wb.docs[0].doc.selection.anchor, Position::new(0, 0));
+            assert_eq!(wb.docs[0].doc.selection.cursor, Position::new(0, 3));
+            assert!(wb.docs[0].extra_selections.is_empty());
+            assert!(wb.docs[0].extra_cursors.is_empty());
+        }
+
+        // Second Ctrl+D adds the next case-insensitive match.
+        cx.simulate_key_with(w, "", "d", true, false);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.selected_text(), "Foo");
+            assert_eq!(wb.docs[0].doc.selection.anchor, Position::new(0, 4));
+            assert_eq!(wb.docs[0].doc.selection.cursor, Position::new(0, 7));
+            assert_eq!(wb.docs[0].extra_selections.len(), 1);
+            assert_eq!(
+                wb.docs[0].extra_selections[0].normalized(),
+                (Position::new(0, 0), Position::new(0, 3))
+            );
+        }
+
+        // Escape clears extra selections and cursors.
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        assert!(wb(&h, cx).docs[0].extra_selections.is_empty());
+        assert!(wb(&h, cx).docs[0].extra_cursors.is_empty());
+
+        // Select three occurrences and replace all of them with one keystroke.
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 1), false);
+        });
+        cx.draw(w);
+        for _ in 0..3 {
+            cx.simulate_key_with(w, "", "d", true, false);
+            cx.draw(w);
+        }
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.selection.anchor, Position::new(1, 0));
+            assert_eq!(wb.docs[0].doc.selection.cursor, Position::new(1, 3));
+            assert_eq!(wb.docs[0].doc.selected_text(), "foo");
+            assert_eq!(wb.docs[0].extra_selections.len(), 2);
+        }
+        type_str(cx, w, "X");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.line(0), "X X bar");
+            assert_eq!(wb.docs[0].doc.line(1), "X");
+            assert_eq!(wb.docs[0].doc.line(2), "FOO foo");
+            assert!(wb.docs[0].extra_selections.is_empty());
+        }
+
+        // Ctrl+Shift+L selects every case-insensitive occurrence around the
+        // current selection, keeping the original occurrence primary.
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(2, 5), false);
+        });
+        cx.draw(w);
+        cx.simulate_key_with(w, "", "l", true, true);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.selection.anchor, Position::new(2, 4));
+            assert_eq!(wb.docs[0].doc.selection.cursor, Position::new(2, 7));
+            assert_eq!(wb.docs[0].doc.selected_text(), "foo");
+            assert_eq!(wb.docs[0].extra_selections.len(), 1);
+            assert_eq!(
+                wb.docs[0].extra_selections[0].normalized(),
+                (Position::new(2, 0), Position::new(2, 3))
+            );
+        }
+        type_str(cx, w, "Y");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.line(2), "Y Y");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn multi_cursor_select_next_skips_selected_and_deletes_together() {
+    let dir = temp_dir("multicursor-select-delete");
+    let file = dir.join("m.txt");
+    std::fs::write(&file, "aa bb aa\ncc\n").unwrap();
+    let cfg = temp_config("multicursor-select-delete");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 1), false);
+        });
+        cx.draw(w);
+        for _ in 0..3 {
+            cx.simulate_key_with(w, "", "d", true, false);
+            cx.draw(w);
+        }
+        {
+            let wb = wb(&h, cx);
+            // The third press wraps past the already selected occurrences and
+            // leaves the two selections unchanged.
+            assert_eq!(wb.docs[0].doc.selection.anchor, Position::new(0, 6));
+            assert_eq!(wb.docs[0].doc.selection.cursor, Position::new(0, 8));
+            assert_eq!(wb.docs[0].extra_selections.len(), 1);
+        }
+        cx.simulate_key(w, "", "BackSpace");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.line(0), " bb ");
+            assert_eq!(wb.docs[0].doc.line(1), "cc");
+            assert!(wb.docs[0].extra_selections.is_empty());
+            let mut extras = wb.docs[0].extra_cursors.clone();
+            extras.sort_by_key(|p| (p.line, p.col));
+            assert_eq!(extras, vec![Position::new(0, 0)]);
+            assert_eq!(wb.docs[0].doc.cursor(), Position::new(0, 4));
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}

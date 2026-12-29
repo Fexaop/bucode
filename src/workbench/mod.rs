@@ -12,6 +12,7 @@ mod extensions;
 mod git;
 mod icons;
 mod lsp;
+mod multicursor;
 mod navigation;
 mod overlay;
 mod panel;
@@ -31,7 +32,7 @@ use blenderui::prelude::*;
 
 use crate::model::commands::CommandGroup;
 use crate::model::document::{
-    CaseTransform, DocumentChange, FindMatch, Position, TextDocument, display_col,
+    CaseTransform, DocumentChange, FindMatch, Position, Selection, TextDocument, display_col,
     raw_col_for_display,
 };
 use crate::model::extension_state::ExtensionState;
@@ -204,6 +205,7 @@ impl OpenDoc {
             provider_fold_ranges_version: None,
             folds: HashSet::new(),
             extra_cursors: Vec::new(),
+            extra_selections: Vec::new(),
         }
     }
 
@@ -256,7 +258,7 @@ impl OpenDoc {
         self.provider_fold_ranges.clear();
         self.provider_fold_ranges_version = None;
         self.folds.clear();
-        self.extra_cursors.clear();
+        self.clear_multi_cursors();
     }
 
     pub(super) fn set_inlay_hints(&mut self, version: u64, hints: Vec<InlayHintSpan>) {
@@ -708,6 +710,21 @@ pub struct OpenDoc {
     /// Additional cursor positions for multi-cursor editing (the document's
     /// own cursor/selection is the primary cursor).
     pub extra_cursors: Vec<Position>,
+    /// Additional selections for multi-cursor editing (Select Next/All
+    /// Occurrences). The document's own selection is the primary selection.
+    pub extra_selections: Vec<Selection>,
+}
+
+impl OpenDoc {
+    /// True when there is more than the document's primary selection/cursor.
+    pub(super) fn has_multi_cursor(&self) -> bool {
+        !self.extra_cursors.is_empty() || !self.extra_selections.is_empty()
+    }
+
+    pub(super) fn clear_multi_cursors(&mut self) {
+        self.extra_cursors.clear();
+        self.extra_selections.clear();
+    }
 }
 
 /// True when every pending edit is an in-line text change that cannot alter
@@ -3887,6 +3904,10 @@ impl Workbench {
                 let open = &self.docs[idx];
                 let mut cursors = vec![open.doc.cursor()];
                 cursors.extend_from_slice(&open.extra_cursors);
+                for selection in &open.extra_selections {
+                    cursors.push(selection.anchor);
+                    cursors.push(selection.cursor);
+                }
                 cursors
             } else {
                 Vec::new()
@@ -4504,6 +4525,14 @@ impl Workbench {
                 if let Some(open) = self.active_doc_mut() {
                     open.doc.select_all();
                 }
+            }
+            "editor.action.addSelectionToNextFindMatch" => {
+                self.add_selection_to_next_find_match();
+                self.ensure_cursor_visible();
+            }
+            "editor.action.selectHighlights" => {
+                self.select_all_find_matches();
+                self.ensure_cursor_visible();
             }
             "view.command_palette" => self.open_palette(PaletteMode::Command),
             "view.quick_open" => self.open_palette(PaletteMode::QuickOpen),
