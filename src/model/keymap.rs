@@ -216,6 +216,7 @@ pub struct KeyContext {
     pub can_toggle_word_wrap: bool,
     pub editor_word_wrap: bool,
     pub panel_maximized: bool,
+    pub in_zen_mode: bool,
     pub resource_language: String,
     pub resource_scheme: String,
     pub resource_filename: String,
@@ -623,6 +624,7 @@ impl KeyContext {
             "canToggleWordWrap" => boolean(self.can_toggle_word_wrap),
             "editorWordWrap" => boolean(self.editor_word_wrap),
             "panelMaximized" => boolean(self.panel_maximized),
+            "inZenMode" | "zenMode" => boolean(self.in_zen_mode),
             "resourceLangId" | "editorLangId" => {
                 WhenValue::Str(self.resource_language.clone())
             }
@@ -1418,6 +1420,28 @@ mod tests {
         };
         assert!(maximized.eval("panelMaximized"));
         assert!(!KeyContext::default().eval("panelMaximized"));
+    }
+
+    #[test]
+    fn zen_mode_chord_and_context_key() {
+        let km = Keymap::with_defaults();
+        let seq = parse_sequence("ctrl+k z").unwrap();
+        let ctx = KeyContext::default();
+        assert_eq!(km.lookup(&seq[..1], &ctx), Lookup::Prefix);
+        assert_eq!(
+            km.lookup(&seq, &ctx),
+            Lookup::Exact("workbench.action.toggleZenMode".into())
+        );
+        assert_eq!(
+            km.lookup(&seq, &ctx_editor()),
+            Lookup::Exact("workbench.action.toggleZenMode".into())
+        );
+        let zen = KeyContext {
+            in_zen_mode: true,
+            ..Default::default()
+        };
+        assert!(zen.eval("inZenMode && zenMode"));
+        assert!(!KeyContext::default().eval("inZenMode"));
     }
 
     #[test]

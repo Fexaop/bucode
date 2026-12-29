@@ -1857,6 +1857,7 @@ pub struct Workbench {
     /// the Ready handler so the first render after readiness does not repeat it.
     exthost_ready_synced: bool,
 
+    pub zen_mode: bool,
     pub sidebar: SidebarView,
     pub sidebar_visible: bool,
     /// Resizable sidebar width and bottom-panel height in logical pixels.
@@ -2129,6 +2130,7 @@ impl Workbench {
             first_paint_done: false,
             first_paint_scheduled: false,
             exthost_ready_synced: false,
+            zen_mode: false,
             sidebar: SidebarView::Explorer,
             sidebar_visible: true,
             sidebar_w: SIDEBAR_W,
@@ -4564,6 +4566,19 @@ impl Workbench {
                 }
             }
             "workbench.action.toggleMaximizedPanel" => self.toggle_maximized_panel(),
+            "workbench.action.toggleZenMode" => {
+                self.zen_mode = !self.zen_mode;
+                if self.zen_mode
+                    && !matches!(
+                        self.focus,
+                        FocusArea::Editor | FocusArea::Input | FocusArea::Find | FocusArea::Palette
+                    )
+                {
+                    self.focus = FocusArea::Editor;
+                }
+                self.ensure_cursor_visible();
+                self.clamp_scroll();
+            }
             "view.toggle_panel" => {
                 if self.panel_visible {
                     self.hide_panel();
@@ -5050,8 +5065,36 @@ impl Workbench {
         ((available / self.char_w).floor() as usize).max(8)
     }
 
+    pub(crate) fn titlebar_shown(&self) -> bool {
+        !self.zen_mode
+    }
+
+    pub(crate) fn tabs_visible(&self) -> bool {
+        !self.zen_mode
+    }
+
+    pub(crate) fn breadcrumbs_visible(&self) -> bool {
+        self.settings.breadcrumbs && !self.zen_mode
+    }
+
+    pub(crate) fn activity_bar_shown(&self) -> bool {
+        self.settings.activity_bar_visible && !self.zen_mode
+    }
+
+    pub(crate) fn sidebar_shown(&self) -> bool {
+        self.sidebar_visible && !self.zen_mode
+    }
+
+    pub(crate) fn panel_shown(&self) -> bool {
+        self.panel_visible && !self.zen_mode
+    }
+
+    pub(crate) fn status_bar_shown(&self) -> bool {
+        self.settings.status_bar_visible && !self.zen_mode
+    }
+
     fn status_bar_height(&self) -> f32 {
-        if self.settings.status_bar_visible {
+        if self.status_bar_shown() {
             STATUS_H
         } else {
             0.0
@@ -5059,7 +5102,7 @@ impl Workbench {
     }
 
     fn activity_bar_width(&self) -> f32 {
-        if self.settings.activity_bar_visible {
+        if self.activity_bar_shown() {
             ACTIVITY_W
         } else {
             0.0
@@ -5789,6 +5832,7 @@ impl Workbench {
                 .active
                 .is_some_and(|idx| self.doc_word_wrap(idx)),
             panel_maximized: self.panel_maximized,
+            in_zen_mode: self.zen_mode,
             resource_language: language,
             resource_scheme: scheme,
             resource_filename: filename,
@@ -6979,17 +7023,19 @@ impl Render for Workbench {
         self.poll_document_language_features();
         self.flush_pending_on_type_formatting();
         self.autosave_after_render(cx);
-        let sidebar_w = if self.sidebar_visible { self.sidebar_w } else { 0.0 };
-        let resizer_w = if self.sidebar_visible { 4.0 } else { 0.0 };
+        let sidebar_w = if self.sidebar_shown() { self.sidebar_w } else { 0.0 };
+        let resizer_w = if self.sidebar_shown() { 4.0 } else { 0.0 };
         let vp_x = self.activity_bar_width() + sidebar_w + resizer_w;
-        let breadcrumb_h = if self.settings.breadcrumbs {
+        let breadcrumb_h = if self.breadcrumbs_visible() {
             BREADCRUMB_H
         } else {
             0.0
         };
-        let vp_y = TITLE_H + TAB_H + breadcrumb_h;
-        let panel_h = if self.panel_visible { self.panel_h } else { 0.0 };
-        let panel_resizer_h = if self.panel_visible { 4.0 } else { 0.0 };
+        let title_h = if self.titlebar_shown() { TITLE_H } else { 0.0 };
+        let tabs_h = if self.tabs_visible() { TAB_H } else { 0.0 };
+        let vp_y = title_h + tabs_h + breadcrumb_h;
+        let panel_h = if self.panel_shown() { self.panel_h } else { 0.0 };
+        let panel_resizer_h = if self.panel_shown() { 4.0 } else { 0.0 };
         self.geom = Geom {
             vp_x,
             vp_y,
@@ -7044,10 +7090,10 @@ impl Render for Workbench {
         self.refresh_active_wrap();
 
         let mut main = div().class("main");
-        if self.settings.activity_bar_visible {
+        if self.activity_bar_shown() {
             main = main.child(self.render_activity(cx));
         }
-        if self.sidebar_visible {
+        if self.sidebar_shown() {
             main = main
                 .child(self.render_sidebar(cx))
                 .child(self.render_sidebar_resizer(cx));
@@ -7081,11 +7127,13 @@ impl Render for Workbench {
             .child(style().child(CSS))
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
                 this.handle_key(e, window, cx);
-            }))
-            .child(self.render_titlebar(cx))
-            .child(main);
+            }));
+        if self.titlebar_shown() {
+            root = root.child(self.render_titlebar(cx));
+        }
+        root = root.child(main);
 
-        if self.settings.status_bar_visible {
+        if self.status_bar_shown() {
             root = root.child(self.render_statusbar(cx));
         }
 

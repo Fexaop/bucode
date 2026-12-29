@@ -1465,17 +1465,19 @@ impl Workbench {
         if self.split.is_some() && !self.settings_open && self.active_webview.is_none() {
             let mut col = div().class("editor-col");
             col = col.child(self.render_editor_groups(cx));
-            if self.panel_visible {
+            if self.panel_shown() {
                 col = col.child(self.render_panel_resizer(cx));
                 col = col.child(self.render_panel(window, cx));
             }
             return col;
         }
         let mut col = div().class("editor-col");
-        col = col.child(self.render_tabs(cx));
+        if self.tabs_visible() {
+            col = col.child(self.render_tabs(cx));
+        }
         if self.settings_open {
             col = col.child(self.render_settings_view(cx));
-            if self.panel_visible {
+            if self.panel_shown() {
                 col = col.child(self.render_panel_resizer(cx));
                 col = col.child(self.render_panel(window, cx));
             }
@@ -1484,7 +1486,7 @@ impl Workbench {
         if let Some(panel_id) = self.active_webview.clone() {
             if self.ext_webviews.contains_key(&panel_id) {
                 col = col.child(self.render_webview_panel(&panel_id, cx));
-                if self.panel_visible {
+                if self.panel_shown() {
                     col = col.child(self.render_panel_resizer(cx));
                     col = col.child(self.render_panel(window, cx));
                 }
@@ -1492,7 +1494,7 @@ impl Workbench {
             }
             self.active_webview = None;
         }
-        if self.settings.breadcrumbs {
+        if self.breadcrumbs_visible() {
             col = col.child(self.render_breadcrumbs(cx));
         }
         if self.active.is_some() {
@@ -1500,7 +1502,7 @@ impl Workbench {
         } else {
             col = col.child(self.render_welcome(cx));
         }
-        if self.panel_visible {
+        if self.panel_shown() {
             col = col.child(self.render_panel_resizer(cx));
             col = col.child(self.render_panel(window, cx));
         }
@@ -1713,8 +1715,10 @@ impl Workbench {
                     cx.notify();
                 }),
             );
-        pane = pane.child(self.render_group_tabs(group, tabs, idx, cx));
-        if self.settings.breadcrumbs {
+        if self.tabs_visible() {
+            pane = pane.child(self.render_group_tabs(group, tabs, idx, cx));
+        }
+        if self.breadcrumbs_visible() {
             pane = pane.child(self.render_breadcrumbs_for(idx, cx));
         }
         if let Some(i) = idx {

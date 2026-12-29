@@ -16904,3 +16904,50 @@ fn navigation_history_migrates_on_rename_and_delete() {
         }
     });
 }
+
+#[test]
+fn toggle_zen_mode_hides_and_restores_workbench_chrome() {
+    let dir = temp_dir("zen");
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "hello world\n").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "menu-File").is_some());
+        assert!(cx.element_bounds(w, "activity-Explorer").is_some());
+        assert!(cx.element_bounds(w, "tab-0").is_some());
+        assert!(cx.element_bounds(w, "statusbar").is_some());
+        let normal_geom = wb(&h, cx).geom;
+
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("workbench.action.toggleZenMode", window, cx);
+        });
+        cx.draw(w);
+        assert!(wb(&h, cx).zen_mode);
+        assert!(cx.element_bounds(w, "menu-File").is_none());
+        assert!(cx.element_bounds(w, "activity-Explorer").is_none());
+        assert!(cx.element_bounds(w, "tab-0").is_none());
+        assert!(cx.element_bounds(w, "statusbar").is_none());
+        assert_eq!(wb(&h, cx).geom.vp_x, 0.0);
+        assert_eq!(wb(&h, cx).geom.vp_y, 0.0);
+        assert!(wb(&h, cx).geom.vp_w > normal_geom.vp_w);
+        assert!(wb(&h, cx).geom.vp_h > normal_geom.vp_h);
+
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("workbench.action.toggleZenMode", window, cx);
+        });
+        cx.draw(w);
+        assert!(!wb(&h, cx).zen_mode);
+        assert!(cx.element_bounds(w, "menu-File").is_some());
+        assert!(cx.element_bounds(w, "activity-Explorer").is_some());
+        assert!(cx.element_bounds(w, "tab-0").is_some());
+        assert!(cx.element_bounds(w, "statusbar").is_some());
+        let restored = wb(&h, cx).geom.clone();
+        assert_eq!(restored.vp_x, normal_geom.vp_x);
+        assert_eq!(restored.vp_y, normal_geom.vp_y);
+        assert_eq!(restored.vp_w, normal_geom.vp_w);
+        assert_eq!(restored.vp_h, normal_geom.vp_h);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}

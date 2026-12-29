@@ -828,6 +828,12 @@ pub const COMMANDS: &[Command] = &[
         keybinding: None,
     },
     Command {
+        id: "workbench.action.toggleZenMode",
+        title: "Toggle Zen Mode",
+        group: CommandGroup::View,
+        keybinding: Some("Ctrl+K Z"),
+    },
+    Command {
         id: "view.toggle_panel",
         title: "Toggle Panel",
         group: CommandGroup::View,
