@@ -18863,6 +18863,155 @@ fn multi_cursor_line_comment_add_remove_and_undo() {
 }
 
 #[test]
+fn multi_cursor_line_delete_move_copy_edit_atomically() {
+    use bucode::model::document::Selection;
+
+    let dir = temp_dir("multicursor-lines");
+    let file = dir.join("m.txt");
+    std::fs::write(&file, "a\nb\nc\nd\n").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+
+        // Delete Line removes every cursor's line in one edit and keeps one
+        // cursor per merged range.
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.doc.set_cursor(Position::new(1, 1), false);
+            open.extra_cursors = vec![Position::new(3, 1)];
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.delete_line", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "a\nc\n");
+        {
+            let open = wb(&h, cx).active_doc().unwrap();
+            assert_eq!(open.doc.selection, Selection::new(Position::new(1, 1)));
+            assert_eq!(open.extra_cursors, vec![Position::new(2, 0)]);
+            assert!(open.extra_selections.is_empty());
+        }
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.undo", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "a\nb\nc\nd\n");
+        assert_eq!(
+            wb(&h, cx).active_doc().unwrap().doc.selection,
+            Selection::new(Position::new(1, 1))
+        );
+
+        // Move Line Down moves each cursor's line and undo restores the text
+        // and primary selection.
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.doc.set_cursor(Position::new(0, 0), false);
+            open.extra_cursors = vec![Position::new(2, 0)];
+            open.extra_selections.clear();
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.move_line_down", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "b\na\nd\nc\n");
+        {
+            let open = wb(&h, cx).active_doc().unwrap();
+            assert_eq!(open.doc.selection, Selection::new(Position::new(1, 0)));
+            assert_eq!(open.extra_cursors, vec![Position::new(3, 0)]);
+            assert!(open.doc.dirty);
+        }
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.undo", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "a\nb\nc\nd\n");
+        assert_eq!(
+            wb(&h, cx).active_doc().unwrap().doc.selection,
+            Selection::new(Position::new(0, 0))
+        );
+
+        // Move Line Up moves the lower block while a top-line cursor stays
+        // put.
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.doc.set_cursor(Position::new(0, 0), false);
+            open.extra_cursors = vec![Position::new(2, 1)];
+            open.extra_selections.clear();
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.move_line_up", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "a\nc\nb\nd\n");
+        {
+            let open = wb(&h, cx).active_doc().unwrap();
+            assert_eq!(open.doc.selection, Selection::new(Position::new(0, 0)));
+            assert_eq!(open.extra_cursors, vec![Position::new(1, 1)]);
+        }
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.undo", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "a\nb\nc\nd\n");
+
+        // Copy Line Down duplicates each cursor's line as one undoable edit.
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.doc.set_cursor(Position::new(0, 0), false);
+            open.extra_cursors = vec![Position::new(2, 1)];
+            open.extra_selections.clear();
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.copy_line_down", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "a\na\nb\nc\nc\nd\n");
+        {
+            let open = wb(&h, cx).active_doc().unwrap();
+            assert_eq!(open.doc.selection, Selection::new(Position::new(1, 0)));
+            assert_eq!(open.extra_cursors, vec![Position::new(4, 1)]);
+        }
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.undo", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "a\nb\nc\nd\n");
+        assert_eq!(
+            wb(&h, cx).active_doc().unwrap().doc.selection,
+            Selection::new(Position::new(0, 0))
+        );
+
+        // Boundary moves are no-ops on the top and bottom lines.
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.doc.set_cursor(Position::new(0, 0), false);
+            open.extra_cursors.clear();
+            open.extra_selections.clear();
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.move_line_up", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "a\nb\nc\nd\n");
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(4, 0), false);
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.move_line_down", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "a\nb\nc\nd\n");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn add_cursor_above_and_below_preserve_selections() {
     use bucode::model::document::Selection;
 

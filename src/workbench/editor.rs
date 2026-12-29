@@ -1256,6 +1256,65 @@ impl Workbench {
         true
     }
 
+    /// Delete the lines touched by every multi-cursor state as one atomic
+    /// edit, merging adjacent/overlapping ranges like VS Code's Delete Line.
+    pub(super) fn multi_delete_lines(&mut self) -> bool {
+        let Some(open) = self.active_doc_mut() else {
+            return false;
+        };
+        let mut states = Self::multi_selection_states(open);
+        if !open.doc.delete_lines_multi(&mut states) {
+            return false;
+        }
+        Self::store_multi_selection_states(open, states);
+        open.refresh_max_line_cols();
+        true
+    }
+
+    /// Move every multi-cursor state's lines one line up or down as one
+    /// atomic edit. Single-cursor documents use the established path.
+    pub(super) fn multi_move_lines(&mut self, down: bool) -> bool {
+        let Some(open) = self.active_doc_mut() else {
+            return false;
+        };
+        if !open.has_multi_cursor() {
+            let changed = open.doc.move_lines(down);
+            if changed {
+                open.refresh_max_line_cols();
+            }
+            return changed;
+        }
+        let mut states = Self::multi_selection_states(open);
+        if !open.doc.move_lines_multi(&mut states, down) {
+            return false;
+        }
+        Self::store_multi_selection_states(open, states);
+        open.refresh_max_line_cols();
+        true
+    }
+
+    /// Copy every multi-cursor state's lines up or down as one atomic edit.
+    /// Single-cursor documents use the established path.
+    pub(super) fn multi_copy_lines(&mut self, down: bool) -> bool {
+        let Some(open) = self.active_doc_mut() else {
+            return false;
+        };
+        if !open.has_multi_cursor() {
+            let changed = open.doc.copy_lines(down);
+            if changed {
+                open.refresh_max_line_cols();
+            }
+            return changed;
+        }
+        let mut states = Self::multi_selection_states(open);
+        if !open.doc.copy_lines_multi(&mut states, down) {
+            return false;
+        }
+        Self::store_multi_selection_states(open, states);
+        open.refresh_max_line_cols();
+        true
+    }
+
     /// Apply a line-comment operation to every cursor/selection as one atomic
     /// edit.
     pub(super) fn multi_line_comment(&mut self, mode: LineCommentMode) -> bool {

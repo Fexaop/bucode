@@ -3644,6 +3644,44 @@ impl TextDocument {
         result
     }
 
+    /// Map a selection through a batch of disjoint edits using VS Code's
+    /// tracked-range stickiness. `edits` are `(start_offset, end_offset,
+    /// inserted_char_len)` in the document before the edits, sorted
+    /// left-to-right. Returns normalized `(start, end)` char offsets in the
+    /// document after the edits.
+    fn track_selection_offsets(
+        &self,
+        selection: Selection,
+        edits: &[(usize, usize, usize)],
+    ) -> (usize, usize) {
+        let (start, end) = selection.normalized();
+        let start = self.clamp_pos(start);
+        let end = self.clamp_pos(end);
+        let mut node_start = self.offset_of(start);
+        let mut node_end = self.offset_of(end);
+        let (start_stick, end_stick) = if selection.is_empty() {
+            if start.col == self.line_len(start.line) {
+                (true, true)
+            } else {
+                (false, false)
+            }
+        } else {
+            (false, true)
+        };
+        for &(edit_start, edit_end, text_len) in edits.iter().rev() {
+            accept_tracked_edit(
+                &mut node_start,
+                &mut node_end,
+                edit_start,
+                edit_end,
+                text_len,
+                start_stick,
+                end_stick,
+            );
+        }
+        (node_start, node_end)
+    }
+
     fn shift_refs(edits: &[ShiftEdit]) -> Vec<(Position, Position, &str)> {
         edits
             .iter()
@@ -3889,6 +3927,473 @@ impl TextDocument {
         self.selection = after;
         self.refresh_dirty();
         self.goal_col = None;
+        true
+    }
+
+    /// Apply disjoint edits as one undo entry, then compute one or more
+    /// selections from the post-edit document. The first mapped selection
+    /// becomes the document selection and the undo entry's redo selection.
+    fn apply_edits_atomic_mapped<F>(
+        &mut self,
+        edits: &[(Position, Position, &str)],
+        map: F,
+    ) -> Option<Vec<Selection>>
+    where
+        F: FnOnce(&TextDocument) -> Vec<Selection>,
+    {
+        if !self.apply_edits_atomic(edits, Selection::default()) {
+            return None;
+        }
+        let selections = map(&*self);
+        if let Some(primary) = selections.first().copied() {
+            self.selection = primary;
+            if let Some(entry) = self.undo.last_mut() {
+                entry.after = primary;
+            }
+        }
+        Some(selections)
+    }
+
+    /// Delete the lines touched by every selection as one atomic edit,
+    /// matching VS Code's Delete Line action: adjacent/overlapping ranges
+    /// merge, a multi-line selection ending at column 0 excludes its last
+    /// line, deleting the last line removes the preceding newline, and one
+    /// point cursor remains per merged range.
+    pub(crate) fn delete_lines_multi(&mut self, states: &mut Vec<Selection>) -> bool {
+        if states.is_empty() {
+            return false;
+        }
+        let line_count = self.line_count();
+        if line_count == 1 && self.line_len(0) == 0 {
+            return false;
+        }
+        let last_line = line_count.saturating_sub(1);
+
+        struct Op {
+            start: usize,
+            end: usize,
+            col: usize,
+            order: usize,
+            primary: bool,
+        }
+        let mut ops: Vec<Op> = Vec::with_capacity(states.len());
+        for (index, state) in states.iter().enumerate() {
+            let (start, end) = state.normalized();
+            let start = self.clamp_pos(start);
+            let end = self.clamp_pos(end);
+            let start_line = start.line.min(last_line);
+            let mut end_line = end.line.min(last_line);
+            if start_line < end_line && end.col == 0 {
+                end_line = end_line.saturating_sub(1).max(start_line);
+            }
+            ops.push(Op {
+                start: start_line,
+                end: end_line.max(start_line),
+                col: state.cursor.col,
+                order: index,
+                primary: index == 0,
+            });
+        }
+        ops.sort_by_key(|op| (op.start, op.end, op.order));
+        let mut merged: Vec<Op> = Vec::with_capacity(ops.len());
+        for op in ops {
+            if let Some(prev) = merged.last_mut() {
+                if prev.end + 1 >= op.start {
+                    prev.end = prev.end.max(op.end);
+                    prev.primary |= op.primary;
+                    continue;
+                }
+            }
+            merged.push(op);
+        }
+
+        let mut edits: Vec<(Position, Position, String)> = Vec::with_capacity(merged.len());
+        let mut targets: Vec<(usize, usize, bool)> = Vec::with_capacity(merged.len());
+        let mut lines_deleted = 0usize;
+        for op in &merged {
+            let mut edit_start_line = op.start;
+            let mut edit_end_line = op.end;
+            let edit_start_col;
+            let edit_end_col;
+            if edit_end_line < last_line {
+                edit_end_line += 1;
+                edit_start_col = 0;
+                edit_end_col = 0;
+            } else if edit_start_line > 0 {
+                edit_start_line -= 1;
+                edit_start_col = self.line_len(edit_start_line);
+                edit_end_col = self.line_len(edit_end_line);
+            } else {
+                edit_start_col = 0;
+                edit_end_col = self.line_len(edit_end_line);
+            }
+            edits.push((
+                Position::new(edit_start_line, edit_start_col),
+                Position::new(edit_end_line, edit_end_col),
+                String::new(),
+            ));
+            let cursor_line = edit_start_line.saturating_sub(lines_deleted);
+            targets.push((cursor_line, op.col, op.primary));
+            lines_deleted += op.end - op.start + 1;
+        }
+        let primary_index = targets.iter().position(|t| t.2).unwrap_or(0);
+        let refs: Vec<(Position, Position, &str)> = edits
+            .iter()
+            .map(|(start, end, text)| (*start, *end, text.as_str()))
+            .collect();
+        let mapped = self.apply_edits_atomic_mapped(&refs, |doc| {
+            let mut results: Vec<Selection> = targets
+                .iter()
+                .map(|&(line, col, _)| {
+                    let line = line.min(doc.line_count().saturating_sub(1));
+                    let col = col.min(doc.line_len(line));
+                    Selection::new(Position::new(line, col))
+                })
+                .collect();
+            if primary_index > 0 && primary_index < results.len() {
+                let primary = results.remove(primary_index);
+                results.insert(0, primary);
+            }
+            results
+        });
+        let Some(mapped) = mapped else {
+            return false;
+        };
+        *states = mapped;
+        true
+    }
+
+    /// Move the lines touched by every selection one line up or down as one
+    /// atomic edit, mirroring VS Code's per-selection MoveLinesCommand
+    /// combined into a single command execution.
+    pub(crate) fn move_lines_multi(&mut self, states: &mut [Selection], down: bool) -> bool {
+        if states.is_empty() {
+            return false;
+        }
+        let line_count = self.line_count();
+        if line_count == 0 {
+            return false;
+        }
+        let last_line = line_count - 1;
+
+        struct Tracked {
+            selection: Selection,
+            reversed: bool,
+            move_end_down: bool,
+        }
+        let mut edits: Vec<(Position, Position, String)> = Vec::new();
+        let mut tracked: Vec<Tracked> = Vec::with_capacity(states.len());
+
+        for state in states.iter() {
+            let original =
+                Selection::between(self.clamp_pos(state.anchor), self.clamp_pos(state.cursor));
+            let (orig_start, orig_end) = original.normalized();
+            let reversed = original.anchor > original.cursor;
+            if (down && orig_end.line >= last_line) || (!down && orig_start.line == 0) {
+                tracked.push(Tracked {
+                    selection: original,
+                    reversed,
+                    move_end_down: false,
+                });
+                continue;
+            }
+            let start = orig_start;
+            let mut end = orig_end;
+            let mut move_end_down = false;
+            if start.line < end.line && end.col == 0 {
+                move_end_down = true;
+                end = Position::new(end.line - 1, self.line_len(end.line - 1));
+            }
+            if start.line == end.line && self.line_len(start.line) == 0 {
+                let line = start.line;
+                let other = if down { line + 1 } else { line - 1 };
+                if self.line_len(other) == 0 {
+                    tracked.push(Tracked {
+                        selection: original,
+                        reversed,
+                        move_end_down: false,
+                    });
+                    continue;
+                }
+                let other_text = self.line_owned(other);
+                let other_len = other_text.chars().count();
+                if down {
+                    edits.push((
+                        Position::new(line, 0),
+                        Position::new(line, 0),
+                        other_text,
+                    ));
+                    edits.push((
+                        Position::new(other, 0),
+                        Position::new(other, other_len),
+                        String::new(),
+                    ));
+                } else {
+                    edits.push((
+                        Position::new(other, 0),
+                        Position::new(other, other_len),
+                        String::new(),
+                    ));
+                    edits.push((
+                        Position::new(line, 0),
+                        Position::new(line, 0),
+                        other_text,
+                    ));
+                }
+                tracked.push(Tracked {
+                    selection: Selection::new(Position::new(other, 0)),
+                    reversed: false,
+                    move_end_down,
+                });
+                continue;
+            }
+            if down {
+                let moving_line = end.line + 1;
+                let mut insert_text = self.line_owned(moving_line);
+                insert_text.push('\n');
+                edits.push((
+                    Position::new(start.line, 0),
+                    Position::new(start.line, 0),
+                    insert_text,
+                ));
+                edits.push((
+                    Position::new(end.line, self.line_len(end.line)),
+                    Position::new(moving_line, self.line_len(moving_line)),
+                    String::new(),
+                ));
+            } else {
+                let moving_line = start.line - 1;
+                let mut insert_text = String::with_capacity(self.line_len(moving_line) + 1);
+                insert_text.push('\n');
+                insert_text.push_str(&self.line(moving_line));
+                edits.push((
+                    Position::new(moving_line, 0),
+                    Position::new(moving_line + 1, 0),
+                    String::new(),
+                ));
+                edits.push((
+                    Position::new(end.line, self.line_len(end.line)),
+                    Position::new(end.line, self.line_len(end.line)),
+                    insert_text,
+                ));
+            }
+            let effective = if reversed {
+                Selection::between(end, start)
+            } else {
+                Selection::between(start, end)
+            };
+            tracked.push(Tracked {
+                selection: effective,
+                reversed,
+                move_end_down,
+            });
+        }
+
+        if edits.is_empty() {
+            return false;
+        }
+        edits.sort_by_key(|(start, end, _)| (*start, *end));
+        let edit_offsets: Vec<(usize, usize, usize)> = edits
+            .iter()
+            .map(|(start, end, text)| {
+                (
+                    self.offset_of(*start),
+                    self.offset_of(*end),
+                    text.chars().count(),
+                )
+            })
+            .collect();
+        let mapped_offsets: Vec<(usize, usize)> = tracked
+            .iter()
+            .map(|t| self.track_selection_offsets(t.selection, &edit_offsets))
+            .collect();
+        let refs: Vec<(Position, Position, &str)> = edits
+            .iter()
+            .map(|(start, end, text)| (*start, *end, text.as_str()))
+            .collect();
+        let mapped = self.apply_edits_atomic_mapped(&refs, |doc| {
+            tracked
+                .iter()
+                .zip(mapped_offsets.iter())
+                .map(|(t, &(start_off, end_off))| {
+                    let mut start_pos = doc.clamp_pos(doc.position_of_offset(start_off));
+                    let mut end_pos = doc.clamp_pos(doc.position_of_offset(end_off));
+                    if t.move_end_down {
+                        let line = (end_pos.line + 1).min(doc.line_count().saturating_sub(1));
+                        end_pos = Position::new(line, 0);
+                    }
+                    if start_pos > end_pos {
+                        std::mem::swap(&mut start_pos, &mut end_pos);
+                    }
+                    if t.reversed {
+                        Selection::between(end_pos, start_pos)
+                    } else {
+                        Selection::between(start_pos, end_pos)
+                    }
+                })
+                .collect()
+        });
+        let Some(mapped) = mapped else {
+            return false;
+        };
+        for (state, result) in states.iter_mut().zip(mapped) {
+            *state = result;
+        }
+        true
+    }
+
+    /// Duplicate the selected lines above or below every selection as one
+    /// atomic edit, matching VS Code's multi-selection Copy Lines action.
+    pub(crate) fn copy_lines_multi(&mut self, states: &mut [Selection], down: bool) -> bool {
+        if states.is_empty() {
+            return false;
+        }
+        let clamped: Vec<Selection> = states
+            .iter()
+            .map(|s| Selection::between(self.clamp_pos(s.anchor), self.clamp_pos(s.cursor)))
+            .collect();
+        let mut order: Vec<usize> = (0..clamped.len()).collect();
+        order.sort_by_key(|&i| {
+            let (start, end) = clamped[i].normalized();
+            (start, end, i)
+        });
+        let mut ignore = vec![false; clamped.len()];
+        if order.len() > 1 {
+            let mut prev = order[0];
+            for &curr in &order[1..] {
+                let prev_end = clamped[prev].normalized().1.line;
+                let curr_start = clamped[curr].normalized().0.line;
+                if prev_end == curr_start {
+                    if prev < curr {
+                        ignore[curr] = true;
+                    } else {
+                        ignore[prev] = true;
+                        prev = curr;
+                    }
+                }
+            }
+        }
+
+        struct Meta {
+            track: Selection,
+            reversed: bool,
+            start_delta: usize,
+            end_delta: usize,
+        }
+        let mut metas: Vec<Meta> = Vec::with_capacity(clamped.len());
+        let mut edits: Vec<(Position, Position, String)> = Vec::new();
+        for (index, &state) in clamped.iter().enumerate() {
+            let (start, end) = state.normalized();
+            let reversed = state.anchor > state.cursor;
+            let mut effective_end = end;
+            let mut end_delta = 0usize;
+            let mut start_delta = 0usize;
+            if start.line < end.line && end.col == 0 {
+                end_delta = 1;
+                effective_end = Position::new(end.line - 1, self.line_len(end.line - 1));
+            }
+            let mut source_text = String::new();
+            for line in start.line..=effective_end.line {
+                if line > start.line {
+                    source_text.push('\n');
+                }
+                source_text.push_str(&self.line(line));
+            }
+            if source_text.is_empty() && down {
+                start_delta = 1;
+                end_delta = 1;
+            }
+            if !ignore[index] {
+                if down {
+                    let mut insert = String::with_capacity(source_text.len() + 1);
+                    insert.push_str(&source_text);
+                    insert.push('\n');
+                    edits.push((
+                        Position::new(start.line, 0),
+                        Position::new(start.line, 0),
+                        insert,
+                    ));
+                } else {
+                    let mut insert = String::with_capacity(source_text.len() + 1);
+                    insert.push('\n');
+                    insert.push_str(&source_text);
+                    edits.push((
+                        Position::new(effective_end.line, self.line_len(effective_end.line)),
+                        Position::new(effective_end.line, self.line_len(effective_end.line)),
+                        insert,
+                    ));
+                }
+            }
+            let track = if reversed {
+                Selection::between(effective_end, start)
+            } else {
+                Selection::between(start, effective_end)
+            };
+            metas.push(Meta {
+                track,
+                reversed,
+                start_delta,
+                end_delta,
+            });
+        }
+        if edits.is_empty() {
+            return false;
+        }
+        edits.sort_by_key(|(start, end, _)| (*start, *end));
+        let edit_offsets: Vec<(usize, usize, usize)> = edits
+            .iter()
+            .map(|(start, end, text)| {
+                (
+                    self.offset_of(*start),
+                    self.offset_of(*end),
+                    text.chars().count(),
+                )
+            })
+            .collect();
+        let mapped_offsets: Vec<(usize, usize)> = metas
+            .iter()
+            .map(|m| self.track_selection_offsets(m.track, &edit_offsets))
+            .collect();
+        let refs: Vec<(Position, Position, &str)> = edits
+            .iter()
+            .map(|(start, end, text)| (*start, *end, text.as_str()))
+            .collect();
+        let mapped = self.apply_edits_atomic_mapped(&refs, |doc| {
+            metas
+                .iter()
+                .zip(mapped_offsets.iter())
+                .map(|(meta, &(start_off, end_off))| {
+                    let mut start_pos = doc.clamp_pos(doc.position_of_offset(start_off));
+                    let mut end_pos = doc.clamp_pos(doc.position_of_offset(end_off));
+                    if start_pos > end_pos {
+                        std::mem::swap(&mut start_pos, &mut end_pos);
+                    }
+                    if meta.start_delta != 0 || meta.end_delta != 0 {
+                        if meta.start_delta != 0 {
+                            let line = (start_pos.line + meta.start_delta)
+                                .min(doc.line_count().saturating_sub(1));
+                            start_pos = Position::new(line, 0);
+                        }
+                        if meta.end_delta != 0 {
+                            let line = (end_pos.line + meta.end_delta)
+                                .min(doc.line_count().saturating_sub(1));
+                            end_pos = Position::new(line, 0);
+                        }
+                    }
+                    if meta.reversed {
+                        Selection::between(end_pos, start_pos)
+                    } else {
+                        Selection::between(start_pos, end_pos)
+                    }
+                })
+                .collect()
+        });
+        let Some(mapped) = mapped else {
+            return false;
+        };
+        for (state, result) in states.iter_mut().zip(mapped) {
+            *state = result;
+        }
         true
     }
 
@@ -5379,6 +5884,182 @@ mod tests {
         assert!(up.copy_lines(false));
         assert_eq!(up.text(), "a\n\n\nb");
         assert_eq!(up.cursor(), Position::new(1, 0));
+    }
+
+    #[test]
+    fn delete_lines_multi_merges_ranges_and_tracks_cursors() {
+        let mut d = doc("a\nb\nc\nd\ne\nf\n");
+        let mut states = vec![
+            Selection::new(Position::new(1, 1)),
+            Selection::new(Position::new(2, 2)),
+            Selection::new(Position::new(4, 0)),
+        ];
+        assert!(d.delete_lines_multi(&mut states));
+        assert_eq!(d.text(), "a\nd\nf\n");
+        assert_eq!(
+            states,
+            vec![
+                Selection::new(Position::new(1, 1)),
+                Selection::new(Position::new(2, 0)),
+            ]
+        );
+        assert_eq!(d.selection, states[0]);
+        assert!(d.undo());
+        assert_eq!(d.text(), "a\nb\nc\nd\ne\nf\n");
+
+        // A multi-line selection ending at column 0 excludes its last line,
+        // and deleting the last content line removes the preceding newline.
+        let mut d = doc("a\nb\nc\nd");
+        let mut states = vec![Selection::between(
+            Position::new(0, 0),
+            Position::new(2, 0),
+        )];
+        assert!(d.delete_lines_multi(&mut states));
+        assert_eq!(d.text(), "c\nd");
+        assert_eq!(states, vec![Selection::new(Position::new(0, 0))]);
+
+        let mut last = doc("a\nb\nc");
+        let mut states = vec![Selection::new(Position::new(2, 1))];
+        assert!(last.delete_lines_multi(&mut states));
+        assert_eq!(last.text(), "a\nb");
+        // The deleted line's cursor column is preserved and clamped to the
+        // previous line's end, matching VS Code's positionColumn handling.
+        assert_eq!(states, vec![Selection::new(Position::new(1, 1))]);
+
+        // Overlapping and adjacent ranges merge, keeping the first sorted
+        // operation's cursor column, and the primary selection keeps its
+        // role when it appears later in the output order.
+        let mut overlap = doc("one\ntwo\nthree\nfour");
+        let mut states = vec![
+            Selection::new(Position::new(2, 1)),
+            Selection::new(Position::new(0, 2)),
+            Selection::new(Position::new(1, 1)),
+        ];
+        assert!(overlap.delete_lines_multi(&mut states));
+        assert_eq!(overlap.text(), "four");
+        assert_eq!(states, vec![Selection::new(Position::new(0, 2))]);
+
+        // An empty document cannot delete any lines.
+        let mut empty = doc("");
+        let mut states = vec![Selection::new(Position::new(0, 0))];
+        assert!(!empty.delete_lines_multi(&mut states));
+        assert_eq!(empty.text(), "");
+    }
+
+    #[test]
+    fn move_lines_multi_moves_each_cursor_block_atomically() {
+        let mut d = doc("a\nb\nc\nd\ne\n");
+        let mut states = vec![
+            Selection::new(Position::new(0, 0)),
+            Selection::new(Position::new(2, 0)),
+        ];
+        assert!(d.move_lines_multi(&mut states, true));
+        assert_eq!(d.text(), "b\na\nd\nc\ne\n");
+        assert_eq!(
+            states,
+            vec![
+                Selection::new(Position::new(1, 0)),
+                Selection::new(Position::new(3, 0)),
+            ]
+        );
+        assert_eq!(d.selection, states[0]);
+        assert!(d.undo());
+        assert_eq!(d.text(), "a\nb\nc\nd\ne\n");
+        assert_eq!(d.selection, Selection::new(Position::new(0, 0)));
+
+        // Upward moves skip a top-boundary selection while moving the rest.
+        let mut up = doc("a\nb\nc\nd");
+        let mut states = vec![
+            Selection::new(Position::new(0, 0)),
+            Selection::new(Position::new(2, 1)),
+        ];
+        assert!(up.move_lines_multi(&mut states, false));
+        assert_eq!(up.text(), "a\nc\nb\nd");
+        assert_eq!(
+            states,
+            vec![
+                Selection::new(Position::new(0, 0)),
+                Selection::new(Position::new(1, 1)),
+            ]
+        );
+
+        // A multi-line selection ending at column 0 carries its extra end
+        // line through the move.
+        let mut trailing = doc("foo;\n\nfoo: {\n}");
+        let mut states = vec![Selection::between(
+            Position::new(0, 0),
+            Position::new(2, 0),
+        )];
+        assert!(trailing.move_lines_multi(&mut states, true));
+        assert_eq!(trailing.text(), "foo: {\nfoo;\n\n}");
+        assert_eq!(
+            states,
+            vec![Selection::between(
+                Position::new(1, 0),
+                Position::new(3, 0)
+            )]
+        );
+
+        // Empty lines swap their content with the adjacent line while the
+        // cursor follows the empty slot.
+        let mut empty = doc("a\n\nb");
+        let mut states = vec![Selection::new(Position::new(1, 0))];
+        assert!(empty.move_lines_multi(&mut states, true));
+        assert_eq!(empty.text(), "a\nb\n");
+        assert_eq!(states, vec![Selection::new(Position::new(2, 0))]);
+    }
+
+    #[test]
+    fn copy_lines_multi_copies_and_dedupes_adjacent_boundaries() {
+        let mut d = doc("a\nb\nc\nd\n");
+        let mut states = vec![
+            Selection::new(Position::new(0, 0)),
+            Selection::new(Position::new(2, 1)),
+        ];
+        assert!(d.copy_lines_multi(&mut states, true));
+        assert_eq!(d.text(), "a\na\nb\nc\nc\nd\n");
+        assert_eq!(
+            states,
+            vec![
+                Selection::new(Position::new(1, 0)),
+                Selection::new(Position::new(4, 1)),
+            ]
+        );
+        assert!(d.undo());
+        assert_eq!(d.text(), "a\nb\nc\nd\n");
+        assert_eq!(d.selection, Selection::new(Position::new(0, 0)));
+
+        // Copying up keeps a cursor on the duplicated block's coordinates.
+        let mut up = doc("a\nb\nc");
+        let mut states = vec![Selection::new(Position::new(1, 1))];
+        assert!(up.copy_lines_multi(&mut states, false));
+        assert_eq!(up.text(), "a\nb\nb\nc");
+        assert_eq!(states, vec![Selection::new(Position::new(1, 1))]);
+
+        // A selection ending at column 0 copies the previous line only, and
+        // the end column-0 offset grows to include the following line after
+        // copying down.
+        let mut trailing = doc("first\nsecond\nthird");
+        let mut states = vec![Selection::new(Position::new(1, 2))];
+        assert!(trailing.copy_lines_multi(&mut states, true));
+        assert_eq!(trailing.text(), "first\nsecond\nsecond\nthird");
+        assert_eq!(states, vec![Selection::new(Position::new(2, 2))]);
+
+        // Adjacent selections that share a boundary line only copy it once.
+        let mut adjacent = doc("a\nb\nc");
+        let mut states = vec![
+            Selection::between(Position::new(0, 0), Position::new(1, 0)),
+            Selection::new(Position::new(1, 0)),
+        ];
+        assert!(adjacent.copy_lines_multi(&mut states, true));
+        assert_eq!(adjacent.text(), "a\na\nb\nc");
+        assert_eq!(
+            states,
+            vec![
+                Selection::between(Position::new(1, 0), Position::new(2, 0)),
+                Selection::new(Position::new(2, 0)),
+            ]
+        );
     }
 
     #[test]

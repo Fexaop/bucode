@@ -3772,37 +3772,6 @@ impl Workbench {
         self.request_close_tab_in_group(idx, group);
     }
 
-    fn delete_selected_lines(&mut self) {
-        let Some(open) = self.active_doc_mut() else {
-            return;
-        };
-        let (a, b) = open
-            .doc
-            .selected_range()
-            .unwrap_or((open.doc.cursor(), open.doc.cursor()));
-        let first = a.line.min(b.line);
-        let last = a.line.max(b.line).min(open.doc.line_count().saturating_sub(1));
-        let line_count = open.doc.line_count();
-        if first == 0 && last + 1 >= line_count {
-            let end = Position::new(last, open.doc.line_len(last));
-            open.doc.apply_edit(Position::new(0, 0), end, "");
-            open.doc.set_cursor(Position::new(0, 0), false);
-        } else if last + 1 < line_count {
-            let start = Position::new(first, 0);
-            let end = Position::new(last + 1, 0);
-            open.doc.apply_edit(start, end, "");
-            open.doc.set_cursor(Position::new(first.min(open.doc.line_count().saturating_sub(1)), 0), false);
-        } else {
-            let start = Position::new(first.saturating_sub(1), open.doc.line_len(first.saturating_sub(1)));
-            let end = Position::new(last, open.doc.line_len(last));
-            open.doc.apply_edit(start, end, "");
-            open.doc.set_cursor(start, false);
-        }
-        open.refresh_max_line_cols();
-        self.ensure_cursor_visible();
-    }
-
-
     /// Save every dirty buffer. Untitled buffers prompt Save As one at a time.
     fn save_all(&mut self) {
         self.pending_save_all = true;
@@ -4284,7 +4253,10 @@ impl Workbench {
                 }
                 self.ensure_cursor_visible();
             }
-            "edit.delete_line" => self.delete_selected_lines(),
+            "edit.delete_line" => {
+                self.multi_delete_lines();
+                self.ensure_cursor_visible();
+            }
             "edit.insert_line_above" => {
                 if let Some(open) = self.active_doc_mut() {
                     open.doc.insert_line_above();
@@ -4320,47 +4292,19 @@ impl Workbench {
                 self.lsp_after_editor_edit(None, cx);
             }
             "edit.move_line_up" => {
-                let changed = self
-                    .active_doc_mut()
-                    .is_some_and(|open| open.doc.move_lines(false));
-                if changed {
-                    if let Some(open) = self.active_doc_mut() {
-                        open.refresh_max_line_cols();
-                    }
-                }
+                self.multi_move_lines(false);
                 self.ensure_cursor_visible();
             }
             "edit.move_line_down" => {
-                let changed = self
-                    .active_doc_mut()
-                    .is_some_and(|open| open.doc.move_lines(true));
-                if changed {
-                    if let Some(open) = self.active_doc_mut() {
-                        open.refresh_max_line_cols();
-                    }
-                }
+                self.multi_move_lines(true);
                 self.ensure_cursor_visible();
             }
             "edit.copy_line_up" => {
-                let changed = self
-                    .active_doc_mut()
-                    .is_some_and(|open| open.doc.copy_lines(false));
-                if changed {
-                    if let Some(open) = self.active_doc_mut() {
-                        open.refresh_max_line_cols();
-                    }
-                }
+                self.multi_copy_lines(false);
                 self.ensure_cursor_visible();
             }
             "edit.copy_line_down" => {
-                let changed = self
-                    .active_doc_mut()
-                    .is_some_and(|open| open.doc.copy_lines(true));
-                if changed {
-                    if let Some(open) = self.active_doc_mut() {
-                        open.refresh_max_line_cols();
-                    }
-                }
+                self.multi_copy_lines(true);
                 self.ensure_cursor_visible();
             }
             "edit.duplicate_selection" => {
