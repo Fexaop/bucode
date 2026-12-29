@@ -11672,6 +11672,56 @@ fn workspace_bucode_settings_override_vscode_and_user_settings() {
 }
 
 #[test]
+fn language_specific_settings_apply_to_matching_editors() {
+    let dir = temp_dir("lang-settings");
+    let rust_file = dir.join("a.rs");
+    let js_file = dir.join("b.js");
+    std::fs::write(&rust_file, "fn main() {}\n").unwrap();
+    std::fs::write(&js_file, "const x = 1;\n").unwrap();
+    let cfg = temp_config("lang-settings");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        r#"{
+            "editor.wordWrap": "off",
+            "[rust]": {
+                "editor.wordWrap": "on",
+                "editor.lineNumbers": "off",
+                "editor.minimap.enabled": false
+            }
+        }"#,
+    )
+    .unwrap();
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&rust_file), &cfg);
+        let w = h.id;
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.doc_word_wrap(0), "Rust should wrap via [rust] override");
+            assert!(!wb.doc_bool_setting(0, "editor.lineNumbers", true));
+            assert!(!wb.doc_bool_setting(0, "editor.minimap.enabled", true));
+            assert!(wb.docs[0].wrap.is_some());
+        }
+        // Switching to a JavaScript editor uses the base settings.
+        let js = js_file.clone();
+        h.update(cx, |wb, _, _| {
+            wb.load_file(&js);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let idx = wb.active.expect("js active");
+            assert!(!wb.doc_word_wrap(idx));
+            assert!(wb.doc_bool_setting(idx, "editor.lineNumbers", true));
+            assert!(wb.doc_bool_setting(idx, "editor.minimap.enabled", true));
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn settings_view_opens_from_bottom_gear_has_scope_search_and_toggles() {
     let dir = temp_dir("settings-ui");
     std::fs::write(dir.join("a.txt"), "hello\n").unwrap();

@@ -2502,7 +2502,7 @@ impl Workbench {
         if self.tabs_visible() {
             pane = pane.child(self.render_group_tabs(group, tabs, idx, window, cx));
         }
-        if self.breadcrumbs_visible() {
+        if self.breadcrumbs_visible_for(idx) {
             pane = pane.child(self.render_breadcrumbs_for(idx, cx));
         }
         if let Some(i) = idx {
@@ -3223,7 +3223,8 @@ impl Workbench {
         let vp_w = self.geom.vp_w;
         let vp_h = self.geom.vp_h;
         let show_cursor = focused && matches!(self.focus, FocusArea::Editor | FocusArea::Find);
-        let line_numbers = self.settings.line_numbers;
+        let line_numbers =
+            self.doc_bool_setting(idx, "editor.lineNumbers", self.settings.line_numbers);
 
         let find_open = self.find.open;
         let find_focus = self.focus == FocusArea::Find;
@@ -4524,7 +4525,7 @@ impl Workbench {
         self.docs[idx].doc_highlights = doc_highlights;
         self.docs[idx].doc_links = doc_links;
         self.docs[idx].color_infos = color_infos;
-        if self.settings.minimap {
+        if self.doc_bool_setting(idx, "editor.minimap.enabled", self.settings.minimap) {
             let minimap = self.render_minimap(idx, group, cx);
             viewport = viewport.child(minimap);
         }

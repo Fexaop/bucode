@@ -183,6 +183,9 @@ pub struct Settings {
     /// `{"lldb": ["lldb-dap"]}`. Empty uses `debugAdapterCommand` in
     /// launch.json, then PATH auto-detection.
     pub debug_adapters: BTreeMap<String, Vec<String>>,
+    /// Language-id -> canonical setting key -> raw override value from
+    /// `"[rust]": { ... }` and combined `"[javascript][typescript]"` blocks.
+    pub language_overrides: BTreeMap<String, BTreeMap<String, Value>>,
 }
 
 impl Default for Settings {
@@ -211,6 +214,7 @@ impl Default for Settings {
             terminal_shell: None,
             lsp_servers: BTreeMap::new(),
             debug_adapters: BTreeMap::new(),
+            language_overrides: BTreeMap::new(),
         }
     }
 }
@@ -377,14 +381,108 @@ impl Settings {
 
     pub fn from_value(v: &Value, warnings: &mut Vec<String>) -> Settings {
         let mut s = Settings::default();
+        s.apply_value(v, warnings);
+        s.collect_language_overrides(v);
+        s
+    }
+
+    /// Extract VS Code language-specific override blocks (`"[rust]": {...}`,
+    /// `"[javascript][typescript]": {...}`) from a raw settings object.
+    fn collect_language_overrides(&mut self, v: &Value) {
+        let Some(obj) = v.as_object() else {
+            return;
+        };
+        for (selector, raw) in obj {
+            let Some(languages) = parse_language_selector(selector) else {
+                continue;
+            };
+            let Some(overrides) = raw.as_object() else {
+                continue;
+            };
+            // Iterate the declared key groups in precedence order so an
+            // explicit canonical spelling always wins over a stale alias,
+            // regardless of JSON object iteration order.
+            for &(canonical, group) in SETTING_KEYS {
+                let Some(value) = group.iter().find_map(|key| overrides.get(*key)) else {
+                    continue;
+                };
+                for lang in &languages {
+                    self.language_overrides
+                        .entry(lang.clone())
+                        .or_default()
+                        .insert(canonical.to_string(), value.clone());
+                }
+            }
+        }
+    }
+
+    /// Raw language-specific override bucket for `language_id` (case
+    /// insensitive), if any.
+    pub fn language_override_bucket(
+        &self,
+        language_id: &str,
+    ) -> Option<&BTreeMap<String, Value>> {
+        let language_id = language_id.trim();
+        if language_id.is_empty() {
+            return None;
+        }
+        self.language_overrides
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(language_id))
+            .map(|(_, value)| value)
+    }
+
+    /// Effective settings for one language id: base values with every
+    /// `"[lang]"` override applied on top.
+    pub fn effective_for_language(&self, language_id: &str) -> Settings {
+        let mut out = self.clone();
+        out.language_overrides.clear();
+        let Some(bucket) = self.language_override_bucket(language_id) else {
+            return out;
+        };
+        let value = Value::Object(
+            bucket
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+        );
+        let mut warnings = Vec::new();
+        out.apply_value(&value, &mut warnings);
+        out
+    }
+
+    /// Look up a raw language-specific value for `key` (accepting aliases).
+    pub fn language_value(&self, language_id: &str, key: &str) -> Option<&Value> {
+        let bucket = self.language_override_bucket(language_id)?;
+        bucket.get(canonical_setting_key(key)?)
+    }
+
+    /// Resolve a boolean-like setting override for a language, returning
+    /// `None` when the language does not override it. Accepts booleans and
+    /// `on`/`off`-style strings (used by `editor.wordWrap`, line numbers).
+    pub fn language_bool(&self, language_id: &str, key: &str) -> Option<bool> {
+        let value = self.language_value(language_id, key)?;
+        match value {
+            Value::Bool(b) => Some(*b),
+            Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+                "on" | "true" | "yes" => Some(true),
+                "off" | "false" | "no" => Some(false),
+                _ => None,
+            },
+            Value::Number(n) => n.as_u64().map(|n| n > 0),
+            _ => None,
+        }
+    }
+
+    fn apply_value(&mut self, v: &Value, warnings: &mut Vec<String>) {
         if let Some(val) = Self::lookup(v, &["workbench.colorTheme", "theme"]) {
             match val.as_str() {
                 Some(name) => {
                     let name = name.trim();
-                    s.theme = crate::model::theme::builtin_theme_kind(name)
+                    self.theme = crate::model::theme::builtin_theme_kind(name)
                         .unwrap_or_else(|| Theme::from_name(name));
-                    s.color_theme = if name.is_empty() {
-                        s.theme.name().to_string()
+                    self.color_theme = if name.is_empty() {
+                        self.theme.name().to_string()
                     } else {
                         name.to_string()
                     };
@@ -397,14 +495,14 @@ impl Settings {
                 Some(name) => {
                     let name = name.trim();
                     if !name.is_empty() {
-                        s.icon_theme = name.to_string();
+                        self.icon_theme = name.to_string();
                     }
                 }
                 None => warnings.push("workbench.iconTheme: expected a string".into()),
             }
         }
         if let Some(val) = Self::lookup(v, &["editor.wordWrap", "wordWrap", "word_wrap"]) {
-            s.word_wrap = match val {
+            self.word_wrap = match val {
                 Value::Bool(b) => *b,
                 Value::String(t) => {
                     let t = t.trim();
@@ -414,30 +512,30 @@ impl Settings {
                 }
                 _ => {
                     warnings.push("editor.wordWrap: expected \"on\"/\"off\" or bool".into());
-                    s.word_wrap
+                    self.word_wrap
                 }
             };
         }
         if let Some(val) = Self::lookup(v, &["editor.minimap.enabled", "minimap"]) {
             if let Some(b) = val.as_bool() {
-                s.minimap = b;
+                self.minimap = b;
             }
         }
         if let Some(val) = Self::lookup(v, &["editor.lineNumbers", "lineNumbers", "line_numbers"]) {
-            s.line_numbers = match val {
+            self.line_numbers = match val {
                 Value::Bool(b) => *b,
                 Value::String(t) => !t.trim().eq_ignore_ascii_case("off"),
-                _ => s.line_numbers,
+                _ => self.line_numbers,
             };
         }
         if let Some(val) = Self::lookup(v, &["breadcrumbs.enabled", "breadcrumbs"]) {
             if let Some(b) = val.as_bool() {
-                s.breadcrumbs = b;
+                self.breadcrumbs = b;
             }
         }
         if let Some(val) = Self::lookup(v, &["workbench.statusBar.visible"]) {
             if let Some(b) = val.as_bool() {
-                s.status_bar_visible = b;
+                self.status_bar_visible = b;
             }
         }
         // VS Code migrated from the legacy boolean to
@@ -447,36 +545,36 @@ impl Settings {
             Self::lookup(v, &["workbench.activityBar.visible", "activityBar.visible"])
         {
             if let Some(b) = val.as_bool() {
-                s.activity_bar_visible = b;
+                self.activity_bar_visible = b;
             }
         } else if let Some(val) = Self::lookup(v, &["workbench.activityBar.location"]) {
             if let Some(location) = val.as_str() {
-                s.activity_bar_visible = !location.trim().eq_ignore_ascii_case("hidden");
+                self.activity_bar_visible = !location.trim().eq_ignore_ascii_case("hidden");
             }
         }
         if let Some(val) = Self::lookup(v, &["window.menuBarVisibility"]) {
             if let Some(raw) = val.as_str() {
                 let visibility = raw.trim().to_ascii_lowercase();
-                s.menu_bar_visibility = match visibility.as_str() {
+                self.menu_bar_visibility = match visibility.as_str() {
                     "default" | "classic" => "classic".to_string(),
                     "visible" | "toggle" | "hidden" | "compact" => visibility,
-                    _ => s.menu_bar_visibility,
+                    _ => self.menu_bar_visibility.clone(),
                 };
             }
         }
         if let Some(val) = Self::lookup(v, &["files.autoSave", "autoSave", "auto_save"]) {
             if let Some(t) = val.as_str() {
-                s.auto_save = t.to_string();
+                self.auto_save = t.to_string();
             }
         }
         if let Some(val) = Self::lookup(v, &["files.autoSaveDelay", "autoSaveDelay"]) {
             if let Some(n) = val.as_u64() {
-                s.auto_save_delay_ms = n.clamp(100, MAX_AUTO_SAVE_DELAY_MS);
+                self.auto_save_delay_ms = n.clamp(100, MAX_AUTO_SAVE_DELAY_MS);
             }
         }
         if let Some(val) = Self::lookup(v, &["editor.formatOnSave", "formatOnSave"]) {
             if let Some(b) = val.as_bool() {
-                s.format_on_save = b;
+                self.format_on_save = b;
             }
         }
         if let Some(val) = Self::lookup(
@@ -484,7 +582,7 @@ impl Settings {
             &["files.trimTrailingWhitespace", "trimTrailingWhitespace"],
         ) {
             if let Some(b) = val.as_bool() {
-                s.trim_trailing_whitespace = b;
+                self.trim_trailing_whitespace = b;
             }
         }
         if let Some(val) = Self::lookup(
@@ -495,7 +593,7 @@ impl Settings {
             ],
         ) {
             if let Some(b) = val.as_bool() {
-                s.trim_trailing_whitespace_in_regex_and_strings = b;
+                self.trim_trailing_whitespace_in_regex_and_strings = b;
             }
         }
         if let Some(val) = Self::lookup(
@@ -503,7 +601,7 @@ impl Settings {
             &["files.trimFinalNewlines", "trimFinalNewlines"],
         ) {
             if let Some(b) = val.as_bool() {
-                s.trim_final_newlines = b;
+                self.trim_final_newlines = b;
             }
         }
         if let Some(val) = Self::lookup(
@@ -511,18 +609,18 @@ impl Settings {
             &["files.insertFinalNewline", "insertFinalNewline"],
         ) {
             if let Some(b) = val.as_bool() {
-                s.insert_final_newline = b;
+                self.insert_final_newline = b;
             }
         }
         if let Some(val) = Self::lookup(v, &["bucode.filesExclude", "files.exclude"]) {
-            s.files_exclude = string_list(val);
+            self.files_exclude = string_list(val);
         }
         if let Some(val) = Self::lookup(v, &["bucode.searchExclude", "search.exclude"]) {
-            s.search_exclude = string_list(val);
+            self.search_exclude = string_list(val);
         }
         if let Some(val) = Self::lookup(v, &["explorer.incrementalNaming"]) {
             match val.as_str().and_then(IncrementalNaming::parse) {
-                Some(mode) => s.explorer_incremental_naming = mode,
+                Some(mode) => self.explorer_incremental_naming = mode,
                 None => warnings.push(
                     "explorer.incrementalNaming: expected \"simple\", \"smart\", or \"disabled\""
                         .into(),
@@ -532,7 +630,7 @@ impl Settings {
         if let Some(val) = Self::lookup(v, &["bucode.terminalShell", "terminal.integrated.shell"]) {
             if let Some(t) = val.as_str() {
                 if !t.trim().is_empty() {
-                    s.terminal_shell = Some(t.trim().to_string());
+                    self.terminal_shell = Some(t.trim().to_string());
                 }
             }
         }
@@ -548,7 +646,7 @@ impl Settings {
                         _ => Vec::new(),
                     };
                     if !parts.is_empty() {
-                        s.lsp_servers.insert(lang.clone(), parts);
+                        self.lsp_servers.insert(lang.clone(), parts);
                     }
                 }
             }
@@ -565,12 +663,11 @@ impl Settings {
                         _ => Vec::new(),
                     };
                     if !parts.is_empty() {
-                        s.debug_adapters.insert(debug_type.clone(), parts);
+                        self.debug_adapters.insert(debug_type.clone(), parts);
                     }
                 }
             }
         }
-        s
     }
 
     /// Whether the titlebar menu bar is shown. VS Code hides it in compact,
@@ -664,6 +761,13 @@ fn normalize_alias_keys(value: &mut Value) {
     let Some(obj) = value.as_object_mut() else {
         return;
     };
+    // Language override blocks are nested objects with the same setting
+    // aliases; normalize them per layer before higher layers merge in.
+    for (selector, child) in obj.iter_mut() {
+        if parse_language_selector(selector).is_some() {
+            normalize_alias_keys(child);
+        }
+    }
     for &(canonical, group) in SETTING_KEYS {
         if group.len() <= 1 {
             continue;
@@ -692,6 +796,43 @@ fn string_list(v: &Value) -> Vec<String> {
             .collect(),
         _ => Vec::new(),
     }
+}
+
+/// Parse a VS Code language-override selector such as `[rust]` or
+/// `[javascript][typescript]` into lowercase language ids.
+fn parse_language_selector(selector: &str) -> Option<Vec<String>> {
+    let mut rest = selector.trim();
+    if !rest.starts_with('[') {
+        return None;
+    }
+    let mut languages = Vec::new();
+    while !rest.is_empty() {
+        if !rest.starts_with('[') {
+            return None;
+        }
+        let close = rest[1..].find(']')? + 1;
+        let lang = rest[1..close].trim().to_ascii_lowercase();
+        if lang.is_empty() {
+            return None;
+        }
+        languages.push(lang);
+        rest = &rest[close + 1..];
+    }
+    if languages.is_empty() {
+        None
+    } else {
+        Some(languages)
+    }
+}
+
+/// Canonical key for any known alias spelling, if the key is recognized.
+fn canonical_setting_key(key: &str) -> Option<&'static str> {
+    for &(canonical, group) in SETTING_KEYS {
+        if group.contains(&key) {
+            return Some(canonical);
+        }
+    }
+    None
 }
 
 /// All accepted spellings for `key`, canonical first. Unknown keys map to a
@@ -1157,6 +1298,66 @@ mod tests {
             &mut warnings,
         );
         assert!(!s.activity_bar_visible);
+    }
+
+    #[test]
+    fn language_specific_overrides_merge_across_layers_and_apply_by_language() {
+        let cfg = temp_dir("lang-cfg");
+        let root = temp_dir("lang-ws");
+        std::fs::create_dir_all(cfg.join("User")).unwrap();
+        std::fs::create_dir_all(root.join(".vscode")).unwrap();
+        std::fs::write(
+            cfg.join("User/settings.json"),
+            r#"{
+                "editor.wordWrap": "off",
+                "[rust]": {
+                    "editor.wordWrap": "on",
+                    "editor.minimap.enabled": false,
+                    "wordWrap": "on"
+                },
+                "[javascript][typescript]": {
+                    "editor.lineNumbers": "off",
+                    "editor.formatOnSave": true
+                }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(".vscode/settings.json"),
+            r#"{
+                "[rust]": {
+                    "editor.wordWrap": "off",
+                    "files.insertFinalNewline": true
+                }
+            }"#,
+        )
+        .unwrap();
+        let (s, warnings) = Settings::load(&cfg, Some(&root));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(!s.word_wrap);
+        assert_eq!(s.language_bool("rust", "editor.wordWrap"), Some(false));
+        assert_eq!(s.language_bool("rust", "editor.minimap.enabled"), Some(false));
+        assert_eq!(s.language_bool("javascript", "editor.lineNumbers"), Some(false));
+        assert_eq!(s.language_bool("typescript", "editor.lineNumbers"), Some(false));
+        assert!(s.language_bool("python", "editor.lineNumbers").is_none());
+
+        let rust = s.effective_for_language("rust");
+        assert!(!rust.word_wrap, "workspace language override must win");
+        assert!(!rust.minimap);
+        assert!(rust.insert_final_newline);
+        assert!(rust.language_overrides.is_empty());
+
+        let js = s.effective_for_language("JavaScript");
+        assert!(!js.line_numbers);
+        assert!(js.format_on_save);
+        assert!(!js.word_wrap);
+
+        // Combined selectors expand into each language id.
+        let mut ids: Vec<&str> = s.language_overrides.keys().map(String::as_str).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec!["javascript", "rust", "typescript"]);
+        let _ = std::fs::remove_dir_all(&cfg);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

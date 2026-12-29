@@ -202,10 +202,13 @@ unchanged (for example `editor.action.addCommentLine`,
 ## Settings
 
 Settings are parsed from JSONC layers (user, `.vscode/settings.json`,
-`.bucode/settings.json`) with alias normalization before merging. The settings
-UI currently edits a subset (`partial`); aliases are accepted on every layer,
-modified rows are marked per selected scope, and resetting a row removes all
-alias spellings from that scope.
+`.bucode/settings.json`) with alias normalization before merging. Language
+override blocks (`"[rust]": { ... }` and combined selectors such as
+`"[javascript][typescript]"`) merge across layers and apply to matching
+editors for wrap, line numbers, minimap, breadcrumbs, formatting on save, and
+save-participant settings. The settings UI currently edits a subset (`partial`);
+aliases are accepted on every layer, modified rows are marked per selected
+scope, and resetting a row removes all alias spellings from that scope.
 
 | Canonical key | Accepted aliases | Default | Scope | Status |
 | --- | --- | --- | --- | --- |
@@ -233,8 +236,8 @@ alias spellings from that scope.
 | `bucode.lspServers` | `lspServers` | `{}` | user, workspace | implemented |
 | `bucode.debugAdapters` | `debugAdapters` | `{}` | user, workspace | implemented |
 
-Known settings gaps (Workstream 2.2): language-specific overrides,
-folder/remote scopes, schema metadata/validation, profile sync, and
+Known settings gaps (Workstream 2.2): language-override editing in the Settings
+UI, folder/remote scopes, schema metadata/validation, profile sync, and
 `onDidChangeConfiguration` coverage for every key remain `partial`/`gap`.
 
 ## Keybindings, context keys, and menus

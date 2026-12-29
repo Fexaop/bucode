@@ -4675,7 +4675,9 @@ impl Workbench {
         if !self.formatting_before_save {
             self.run_save_participants(idx, auto_save);
         }
-        if self.settings.format_on_save && !self.formatting_before_save {
+        let format_on_save =
+            self.doc_bool_setting(idx, "editor.formatOnSave", self.settings.format_on_save);
+        if format_on_save && !self.formatting_before_save {
             let lang = self.docs[idx].doc.language;
             if self.lsp_can_format(lang) || self.exthost_ready {
                 self.formatting_before_save = true;
@@ -4712,8 +4714,17 @@ impl Workbench {
             return false;
         }
         let mut changed = false;
-        if self.settings.trim_trailing_whitespace {
-            let trim_in_strings = self.settings.trim_trailing_whitespace_in_regex_and_strings;
+        let trim_trailing = self.doc_bool_setting(
+            idx,
+            "files.trimTrailingWhitespace",
+            self.settings.trim_trailing_whitespace,
+        );
+        if trim_trailing {
+            let trim_in_strings = self.doc_bool_setting(
+                idx,
+                "files.trimTrailingWhitespaceInRegexAndStrings",
+                self.settings.trim_trailing_whitespace_in_regex_and_strings,
+            );
             let protected: Vec<Position> = if auto_save && self.active == Some(idx) {
                 let open = &self.docs[idx];
                 let mut cursors = vec![open.doc.cursor()];
@@ -4730,10 +4741,18 @@ impl Workbench {
                 .doc
                 .trim_trailing_whitespace(&protected, trim_in_strings);
         }
-        if self.settings.trim_final_newlines {
+        if self.doc_bool_setting(
+            idx,
+            "files.trimFinalNewlines",
+            self.settings.trim_final_newlines,
+        ) {
             changed |= self.docs[idx].doc.trim_final_newlines();
         }
-        if self.settings.insert_final_newline {
+        if self.doc_bool_setting(
+            idx,
+            "files.insertFinalNewline",
+            self.settings.insert_final_newline,
+        ) {
             changed |= self.docs[idx].doc.insert_final_newline();
         }
         if changed {
@@ -6388,7 +6407,16 @@ impl Workbench {
                 self.lsp_after_editor_edit(None, cx);
             }
             "edit.trim_trailing_whitespace" => {
-                let trim_in_strings = self.settings.trim_trailing_whitespace_in_regex_and_strings;
+                let trim_in_strings = self
+                    .active
+                    .map(|idx| {
+                        self.doc_bool_setting(
+                            idx,
+                            "files.trimTrailingWhitespaceInRegexAndStrings",
+                            self.settings.trim_trailing_whitespace_in_regex_and_strings,
+                        )
+                    })
+                    .unwrap_or(self.settings.trim_trailing_whitespace_in_regex_and_strings);
                 let changed = self
                     .active_doc_mut()
                     .is_some_and(|open| open.doc.trim_trailing_whitespace(&[], trim_in_strings));
@@ -7178,8 +7206,9 @@ impl Workbench {
         )
     }
 
-    fn wrap_cols_for_viewport(&self) -> usize {
-        let minimap_w = if self.settings.minimap { 70.0 } else { 0.0 };
+    fn wrap_cols_for_viewport(&self, idx: usize) -> usize {
+        let minimap = self.doc_bool_setting(idx, "editor.minimap.enabled", self.settings.minimap);
+        let minimap_w = if minimap { 70.0 } else { 0.0 };
         let available = (self.geom.vp_w - self.gutter_w - TEXT_PAD - 14.0 - minimap_w).max(40.0);
         ((available / self.char_w).floor() as usize).max(8)
     }
@@ -7192,8 +7221,15 @@ impl Workbench {
         !self.zen_mode
     }
 
+    pub(crate) fn breadcrumbs_visible_for(&self, idx: Option<usize>) -> bool {
+        let enabled = idx
+            .map(|idx| self.doc_bool_setting(idx, "breadcrumbs.enabled", self.settings.breadcrumbs))
+            .unwrap_or(self.settings.breadcrumbs);
+        enabled && !self.zen_mode
+    }
+
     pub(crate) fn breadcrumbs_visible(&self) -> bool {
-        self.settings.breadcrumbs && !self.zen_mode
+        self.breadcrumbs_visible_for(self.active)
     }
 
     pub(crate) fn activity_bar_shown(&self) -> bool {
@@ -7232,13 +7268,28 @@ impl Workbench {
         }
     }
 
+    /// VS Code language id for a document, used for `"[lang]"` settings.
+    fn doc_language_id(&self, idx: usize) -> Option<&'static str> {
+        self.docs.get(idx).and_then(|open| open.doc.language.lsp_id())
+    }
+
+    /// Resolve a boolean-like setting, honoring language-specific overrides
+    /// from `"[rust]": { ... }` for the given document.
+    pub fn doc_bool_setting(&self, idx: usize, key: &str, base: bool) -> bool {
+        self.doc_language_id(idx)
+            .and_then(|lang| self.settings.language_bool(lang, key))
+            .unwrap_or(base)
+    }
+
     /// Whether the given document currently wraps, including a transient
-    /// per-model override from Toggle Word Wrap.
+    /// per-model override from Toggle Word Wrap and language overrides.
     pub fn doc_word_wrap(&self, idx: usize) -> bool {
         self.docs
             .get(idx)
             .and_then(|open| open.word_wrap_override)
-            .unwrap_or(self.settings.word_wrap)
+            .unwrap_or_else(|| {
+                self.doc_bool_setting(idx, "editor.wordWrap", self.settings.word_wrap)
+            })
     }
 
     /// Rebuild the active document's wrap/fold layout when the document
@@ -7365,9 +7416,7 @@ impl Workbench {
                 open.folds.remove(&s);
             }
         }
-        let word_wrap = self.docs[idx]
-            .word_wrap_override
-            .unwrap_or(self.settings.word_wrap);
+        let word_wrap = self.doc_word_wrap(idx);
         let enabled = !too_large
             && (word_wrap || !self.docs[idx].folds.is_empty());
         if !enabled {
@@ -7378,7 +7427,7 @@ impl Workbench {
             return;
         }
         let cols = if word_wrap {
-            self.wrap_cols_for_viewport()
+            self.wrap_cols_for_viewport(idx)
         } else {
             usize::MAX
         };

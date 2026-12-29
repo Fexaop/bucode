@@ -1671,7 +1671,7 @@ impl Workbench {
             scroll_x: open.scroll_x,
             scroll_y: open.scroll_y,
             char_w: self.char_w,
-            minimap: self.settings.minimap,
+            minimap: self.doc_bool_setting(idx, "editor.minimap.enabled", self.settings.minimap),
         };
         let pos = hitbox.hit_test(&open.doc, wrap, x, y)?;
         Some((idx, path, pos, open.doc.language, open.doc.version))
