@@ -1351,9 +1351,14 @@ impl Workbench {
                     );
                 }
             }
-            ConfirmAction::DeletePath { path, is_dir } => {
+            ConfirmAction::DeletePath { path, .. } => {
                 if save {
-                    self.delete_explorer_path(&path, is_dir, cx);
+                    self.delete_explorer_paths(&[path], cx);
+                }
+            }
+            ConfirmAction::DeletePaths { paths } => {
+                if save {
+                    self.delete_explorer_paths(&paths, cx);
                 }
             }
             ConfirmAction::RevertFile(idx) => {
@@ -1719,7 +1724,7 @@ impl Workbench {
                         .child("Discard"),
                 );
             }
-            ConfirmAction::DeletePath { .. } => {
+            ConfirmAction::DeletePath { .. } | ConfirmAction::DeletePaths { .. } => {
                 buttons = buttons.child(
                     div()
                         .id("confirm-delete")

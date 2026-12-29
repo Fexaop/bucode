@@ -1570,6 +1570,7 @@ impl Workbench {
 
     fn explorer_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = e.keystroke.key.as_str();
+        let mods = e.keystroke.modifiers;
         let rows = self.workspace.rows();
         if rows.is_empty() {
             return;
@@ -1585,14 +1586,22 @@ impl Workbench {
                     Some(i) => i.saturating_sub(1),
                     None => 0,
                 };
-                self.workspace.selected = Some(rows[idx].path.clone());
+                if mods.shift {
+                    self.extend_explorer_selection(&rows[idx].path);
+                } else {
+                    self.select_explorer_single(&rows[idx].path);
+                }
             }
             "Down" => {
                 let idx = match cur {
                     Some(i) => (i + 1).min(rows.len() - 1),
                     None => 0,
                 };
-                self.workspace.selected = Some(rows[idx].path.clone());
+                if mods.shift {
+                    self.extend_explorer_selection(&rows[idx].path);
+                } else {
+                    self.select_explorer_single(&rows[idx].path);
+                }
             }
             "Right" => {
                 if let Some(i) = cur {
@@ -1607,8 +1616,9 @@ impl Workbench {
                     if rows[i].is_dir && rows[i].expanded {
                         let p = rows[i].path.clone();
                         self.workspace.toggle_dir(&p);
+                        self.prune_explorer_selection_to_visible();
                     } else if let Some(parent) = rows[i].path.parent() {
-                        self.workspace.selected = Some(parent.to_path_buf());
+                        self.select_explorer_single(parent);
                     }
                 }
             }

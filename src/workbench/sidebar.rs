@@ -274,7 +274,6 @@ impl Workbench {
         let root_name = self.workspace.root_name.clone();
         let root_path = self.workspace.root.clone().unwrap_or_default();
         let rows = self.workspace.rows_shared();
-        let selected = self.workspace.selected.clone();
         let mut body = div().class("sidebar-body").id("explorer-scroll");
 
         // Open Editors (like VS Code's Explorer top section).
@@ -334,8 +333,7 @@ impl Workbench {
                 row_el = row_el.on_context_menu(cx.listener(
                     move |this, e: &ContextMenuEvent, _, cx| {
                         cx.stop_propagation();
-                        this.focus = FocusArea::Explorer;
-                        this.workspace.selected = Some(ctx_path.clone());
+                        this.select_explorer_single(&ctx_path);
                         this.context_menu = Some(ContextMenuState {
                             x: e.position.x.0,
                             y: e.position.y.0,
@@ -370,8 +368,7 @@ impl Workbench {
                 .on_context_menu(cx.listener(
                     move |this, e: &ContextMenuEvent, _, cx| {
                         cx.stop_propagation();
-                        this.focus = FocusArea::Explorer;
-                        this.workspace.selected = Some(root_path.clone());
+                        this.select_explorer_single(&root_path);
                         this.context_menu = Some(ContextMenuState {
                             x: e.position.x.0,
                             y: e.position.y.0,
@@ -395,7 +392,7 @@ impl Workbench {
         for row in rows.iter() {
             let path = row.path.clone();
             let is_dir = row.is_dir;
-            let is_selected = selected.as_deref() == Some(row.path.as_path());
+            let is_selected = self.explorer_is_selected(row.path.as_path());
             let class = if is_selected {
                 "tree-row selected"
             } else {
@@ -412,30 +409,20 @@ impl Workbench {
                 .pl(px(pad))
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.focus = FocusArea::Explorer;
-                        if is_dir {
-                            this.workspace.toggle_dir(&path);
-                        } else {
-                            this.load_file(&path);
-                        }
+                    cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                        this.click_explorer_row(path.clone(), is_dir, e.modifiers);
                         cx.notify();
                     }),
                 )
                 .on_context_menu(cx.listener(
                     move |this, e: &ContextMenuEvent, _, cx| {
                         cx.stop_propagation();
-                        this.focus = FocusArea::Explorer;
-                        this.workspace.selected = Some(ctx_path.clone());
-                        this.context_menu = Some(ContextMenuState {
-                            x: e.position.x.0,
-                            y: e.position.y.0,
-                            target: ContextMenuTarget::Explorer {
-                                path: ctx_path.clone(),
-                                is_dir,
-                            },
-                            submenus: Vec::new(),
-                        });
+                        this.open_explorer_context(
+                            ctx_path.clone(),
+                            is_dir,
+                            e.position.x.0,
+                            e.position.y.0,
+                        );
                         cx.notify();
                     },
                 ));

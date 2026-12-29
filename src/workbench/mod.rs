@@ -1632,6 +1632,8 @@ pub enum ConfirmAction {
     CloseEditors { docs: Vec<usize>, group: Option<usize> },
     DiscardFile { rel_path: std::path::PathBuf, untracked: bool },
     DeletePath { path: PathBuf, is_dir: bool },
+    /// Delete a multi-selected batch of Explorer entries after confirmation.
+    DeletePaths { paths: Vec<PathBuf> },
     RevertFile(usize),
     DuplicateActiveFile { source: PathBuf, destination: PathBuf },
 }
@@ -2137,6 +2139,11 @@ pub struct Workbench {
     explorer_prompt: Option<ExplorerPrompt>,
     /// Target metadata for File: Duplicate/Rename active file prompts.
     active_file_prompt: Option<ActiveFilePrompt>,
+    /// Explorer tree multi-selection. `workspace.selected` stays the primary
+    /// focused row; ordering is resolved against visible rows on use.
+    pub explorer_selection: Vec<PathBuf>,
+    /// Anchor row for Shift-click range selection in the Explorer tree.
+    pub explorer_selection_anchor: Option<PathBuf>,
     /// Cut/copied Explorer entries waiting for Paste (or cancel-cut).
     pub explorer_clipboard: Option<ExplorerClipboard>,
     pub find: FindState,
@@ -2447,6 +2454,8 @@ impl Workbench {
             context_menu: None,
             explorer_prompt: None,
             active_file_prompt: None,
+            explorer_selection: Vec::new(),
+            explorer_selection_anchor: None,
             explorer_clipboard: None,
             find: FindState::default(),
             dragging: false,
@@ -4630,6 +4639,201 @@ impl Workbench {
         changed
     }
 
+    // ---- Explorer selection -------------------------------------------------
+
+    /// Select a single Explorer entry and move the range anchor to it.
+    pub(crate) fn select_explorer_single(&mut self, path: &Path) {
+        self.workspace.selected = Some(path.to_path_buf());
+        self.explorer_selection = vec![path.to_path_buf()];
+        self.explorer_selection_anchor = Some(path.to_path_buf());
+    }
+
+    /// Whether `path` is part of the effective Explorer selection. A direct
+    /// write to `workspace.selected` wins over a stale extended selection.
+    pub fn explorer_is_selected(&self, path: &Path) -> bool {
+        let Some(primary) = self.workspace.selected.as_deref() else {
+            return self.explorer_selection.iter().any(|p| p == path);
+        };
+        if self.explorer_selection.iter().any(|p| p == primary) {
+            self.explorer_selection.iter().any(|p| p == path)
+        } else {
+            primary == path
+        }
+    }
+
+    /// Effective Explorer selection in visible tree-row order. Falls back to
+    /// the single `workspace.selected` entry when no extended selection exists
+    /// or when code selected a row directly.
+    pub fn explorer_selected_paths(&self) -> Vec<PathBuf> {
+        let source: Vec<PathBuf> = match self.workspace.selected.as_deref() {
+            Some(primary) if self.explorer_selection.iter().any(|p| p == primary) => {
+                self.explorer_selection.clone()
+            }
+            Some(primary) => vec![primary.to_path_buf()],
+            None => self.explorer_selection.clone(),
+        };
+        if source.is_empty() {
+            return source;
+        }
+        let rows = self.workspace.rows_shared();
+        let mut ordered = Vec::with_capacity(source.len());
+        for row in rows.iter() {
+            if source.iter().any(|path| path == &row.path) && !ordered.contains(&row.path) {
+                ordered.push(row.path.clone());
+            }
+        }
+        for path in source {
+            if !ordered.contains(&path) && path.exists() {
+                ordered.push(path);
+            }
+        }
+        ordered
+    }
+
+    fn extend_explorer_selection(&mut self, path: &Path) {
+        let rows = self.workspace.rows_shared();
+        let Some(to_idx) = rows.iter().position(|row| row.path == path) else {
+            self.select_explorer_single(path);
+            return;
+        };
+        let anchor = self
+            .explorer_selection_anchor
+            .clone()
+            .or_else(|| self.workspace.selected.clone())
+            .unwrap_or_else(|| path.to_path_buf());
+        let from_idx = rows
+            .iter()
+            .position(|row| row.path == anchor)
+            .unwrap_or(to_idx);
+        let (start, end) = if from_idx <= to_idx {
+            (from_idx, to_idx)
+        } else {
+            (to_idx, from_idx)
+        };
+        self.explorer_selection = rows[start..=end]
+            .iter()
+            .map(|row| row.path.clone())
+            .collect();
+        self.workspace.selected = Some(path.to_path_buf());
+        self.explorer_selection_anchor = Some(anchor);
+    }
+
+    /// Handle a left click on an Explorer tree row: plain clicks select and
+    /// open/toggle, Ctrl toggles membership without opening, Shift selects the
+    /// range from the anchor.
+    pub(crate) fn click_explorer_row(&mut self, path: PathBuf, is_dir: bool, mods: Modifiers) {
+        self.focus = FocusArea::Explorer;
+        if mods.shift {
+            self.extend_explorer_selection(&path);
+            return;
+        }
+        if mods.control {
+            let was_selected = self.explorer_is_selected(&path);
+            let mut selection = self.explorer_selected_paths();
+            if was_selected {
+                selection.retain(|selected| selected != &path);
+                self.explorer_selection = selection;
+                if self.workspace.selected.as_deref() == Some(path.as_path()) {
+                    self.workspace.selected = self.explorer_selection.last().cloned();
+                }
+            } else {
+                if !selection.contains(&path) {
+                    selection.push(path.clone());
+                }
+                self.explorer_selection = selection;
+                self.workspace.selected = Some(path.clone());
+            }
+            self.explorer_selection_anchor = Some(path);
+            return;
+        }
+        self.select_explorer_single(&path);
+        if is_dir {
+            self.workspace.toggle_dir(&path);
+            self.prune_explorer_selection_to_visible();
+        } else {
+            self.load_file(&path);
+        }
+    }
+
+    /// Open the Explorer context menu for `path`. Right-clicking a row that is
+    /// already selected preserves the multi-selection; otherwise the row
+    /// becomes the single selection.
+    pub(crate) fn open_explorer_context(
+        &mut self,
+        path: PathBuf,
+        is_dir: bool,
+        x: f32,
+        y: f32,
+    ) {
+        self.focus = FocusArea::Explorer;
+        let extended_primary = match self.workspace.selected.as_deref() {
+            Some(primary) => self.explorer_selection.iter().any(|p| p == primary),
+            None => !self.explorer_selection.is_empty(),
+        };
+        if extended_primary
+            && self.explorer_selection.iter().any(|p| p == &path)
+            && self.explorer_is_selected(&path)
+        {
+            self.workspace.selected = Some(path.clone());
+            if self.explorer_selection_anchor.is_none() {
+                self.explorer_selection_anchor = Some(path.clone());
+            }
+        } else {
+            self.select_explorer_single(&path);
+        }
+        self.context_menu = Some(ContextMenuState {
+            x,
+            y,
+            target: ContextMenuTarget::Explorer { path, is_dir },
+            submenus: Vec::new(),
+        });
+    }
+
+    /// Drop selected paths that are hidden by collapsed folders or no longer
+    /// exist.
+    pub(crate) fn prune_explorer_selection_to_visible(&mut self) {
+        if self.explorer_selection.is_empty() {
+            return;
+        }
+        let rows = self.workspace.rows_shared();
+        let root = self.workspace.root.clone();
+        let visible = |path: &PathBuf| {
+            path.exists()
+                && (Some(path.as_path()) == root.as_deref()
+                    || rows.iter().any(|row| &row.path == path))
+        };
+        self.explorer_selection.retain(visible);
+        if self.explorer_selection.is_empty() {
+            self.explorer_selection_anchor = None;
+        } else if self
+            .explorer_selection_anchor
+            .as_ref()
+            .is_some_and(|anchor| !self.explorer_selection.contains(anchor))
+        {
+            self.explorer_selection_anchor = self.explorer_selection.first().cloned();
+        }
+    }
+
+    /// Rebase Explorer selection paths beneath a moved/renamed entry.
+    fn rebase_explorer_selection(&mut self, old: &Path, new: &Path) {
+        let rebase = |path: &PathBuf| {
+            if path == old {
+                new.to_path_buf()
+            } else if let Ok(rel) = path.strip_prefix(old) {
+                new.join(rel)
+            } else {
+                path.clone()
+            }
+        };
+        if !self.explorer_selection.is_empty() {
+            let next: Vec<PathBuf> = self.explorer_selection.iter().map(rebase).collect();
+            self.explorer_selection = next;
+        }
+        if let Some(anchor) = self.explorer_selection_anchor.as_mut() {
+            *anchor = rebase(anchor);
+        }
+    }
+
     fn explorer_new_parent(&self) -> Option<PathBuf> {
         let root = self.workspace.root.clone()?;
         if let Some(selected) = self.workspace.selected.as_deref() {
@@ -4893,7 +5097,7 @@ impl Workbench {
                     }
                 }
                 self.workspace.reveal(&path);
-                self.workspace.selected = Some(path.clone());
+                self.select_explorer_single(&path);
                 self.load_file(&path);
                 self.status_message = Some(format!("Duplicated {source_name} to {display}"));
                 self.focus = FocusArea::Editor;
@@ -4971,7 +5175,7 @@ impl Workbench {
                     }
                 }
                 self.workspace.reveal(&new_path);
-                self.workspace.selected = Some(new_path.clone());
+                self.select_explorer_single(&new_path);
                 self.status_message =
                     Some(format!("Renamed {old_display} to {new_display}"));
                 self.focus = FocusArea::Editor;
@@ -4986,22 +5190,81 @@ impl Workbench {
         }
     }
 
+    fn explorer_delete_targets(&self) -> Vec<PathBuf> {
+        let root = self.workspace.root.as_deref();
+        let selected: Vec<PathBuf> = self
+            .explorer_selected_paths()
+            .into_iter()
+            .filter(|path| Some(path.as_path()) != root && path.exists())
+            .collect();
+        // A selected folder already covers selected descendants; filter in
+        // both orders so the confirmation count matches the actual operations.
+        let mut targets: Vec<PathBuf> = Vec::with_capacity(selected.len());
+        for path in selected {
+            if targets
+                .iter()
+                .any(|kept| kept != &path && path.starts_with(kept))
+            {
+                continue;
+            }
+            targets.retain(|kept| kept == &path || !kept.starts_with(&path));
+            if !targets.contains(&path) {
+                targets.push(path);
+            }
+        }
+        targets
+    }
+
     fn prompt_explorer_delete(&mut self) {
         let Some(root) = self.workspace.root.clone() else {
             self.status_message = Some("Open a folder first".into());
             return;
         };
-        let Some(path) = self
-            .workspace
-            .selected
-            .clone()
-            .filter(|path| path != &root && path.exists())
-        else {
+        let selected = self.explorer_selected_paths();
+        if !selected.is_empty() && selected.iter().all(|path| path == &root) {
+            self.status_message = Some("Cannot delete the workspace root".into());
+            return;
+        }
+        let targets = self.explorer_delete_targets();
+        if targets.is_empty() {
             self.status_message = Some("Select a file or folder to delete".into());
             return;
+        }
+        if targets.len() == 1 {
+            let path = targets.into_iter().next().unwrap();
+            let is_dir = path.is_dir();
+            self.request_explorer_delete(path, is_dir);
+            return;
+        }
+        let mut has_dir = false;
+        let mut has_file = false;
+        for path in &targets {
+            if path.is_dir() {
+                has_dir = true;
+            } else {
+                has_file = true;
+            }
+        }
+        let message = if has_dir && has_file {
+            format!(
+                "Are you sure you want to permanently delete the following {} files/directories and their contents?",
+                targets.len()
+            )
+        } else if has_dir {
+            format!(
+                "Are you sure you want to permanently delete the following {} directories and their contents?",
+                targets.len()
+            )
+        } else {
+            format!(
+                "Are you sure you want to permanently delete the following {} files?",
+                targets.len()
+            )
         };
-        let is_dir = path.is_dir();
-        self.request_explorer_delete(path, is_dir);
+        self.overlay = Overlay::Confirm(ConfirmState {
+            message,
+            action: ConfirmAction::DeletePaths { paths: targets },
+        });
     }
 
     pub(super) fn request_explorer_delete(&mut self, path: PathBuf, is_dir: bool) {
@@ -5039,16 +5302,17 @@ impl Workbench {
         };
         match result {
             Ok(path) => {
-                self.workspace.selected = Some(path.clone());
                 self.workspace.reload();
                 self.workspace.reveal(&path);
                 if is_dir {
                     self.workspace.expand(&path);
+                    self.select_explorer_single(&path);
                     self.focus = FocusArea::Explorer;
                     self.status_message =
                         Some(format!("Created folder {}", self.rel_path(&path)));
                 } else {
                     let rel = self.rel_path(&path);
+                    self.select_explorer_single(&path);
                     self.load_file(&path);
                     self.status_message = Some(format!("Created {rel}"));
                 }
@@ -5084,7 +5348,8 @@ impl Workbench {
                             meta.path = new_path.join(rel);
                         }
                     }
-                    self.workspace.selected = Some(new_path.clone());
+                    self.rebase_explorer_selection(&path, &new_path);
+                    self.select_explorer_single(&new_path);
                     self.workspace.reload();
                     self.workspace.reveal(&new_path);
                     self.status_message =
@@ -5101,40 +5366,95 @@ impl Workbench {
         }
     }
 
-    fn delete_explorer_path(&mut self, path: &Path, is_dir: bool, cx: &mut Context<Self>) {
-        let display = self.rel_path(path);
-        match self.workspace.delete_entry(path) {
-            Ok(()) => {
-                self.close_open_docs_under_path(path);
-                self.forget_closed_editors_under(path);
-                let parent = path.parent().map(Path::to_path_buf);
-                if self
-                    .workspace
-                    .selected
-                    .as_deref()
-                    .is_some_and(|selected| selected == path || selected.starts_with(path))
-                {
-                    self.workspace.selected = parent.clone();
-                }
-                self.workspace.reload();
-                if let Some(parent) = parent {
-                    if parent.exists() {
-                        self.workspace.expand(&parent);
+    fn delete_explorer_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        let mut deleted: Vec<PathBuf> = Vec::new();
+        let mut deleted_dirs = 0usize;
+        let mut deleted_files = 0usize;
+        let mut error: Option<String> = None;
+        for path in paths {
+            let display = self.rel_path(path);
+            let is_dir = std::fs::symlink_metadata(path)
+                .map(|meta| meta.file_type().is_dir())
+                .unwrap_or_else(|_| path.is_dir());
+            match self.workspace.delete_entry(path) {
+                Ok(()) => {
+                    self.close_open_docs_under_path(path);
+                    self.forget_closed_editors_under(path);
+                    deleted.push(path.clone());
+                    if is_dir {
+                        deleted_dirs += 1;
+                    } else {
+                        deleted_files += 1;
                     }
                 }
-                self.status_message = Some(format!(
-                    "Deleted {} {display}",
-                    if is_dir { "folder" } else { "file" }
-                ));
-                self.focus = FocusArea::Explorer;
-                self.schedule_session_save();
-                self.refresh_git(cx);
-            }
-            Err(e) => {
-                self.status_message = Some(format!("Cannot delete {display}: {e}"));
-                self.focus = FocusArea::Explorer;
+                Err(err) => {
+                    if error.is_none() {
+                        error = Some(format!("Cannot delete {display}: {err}"));
+                    }
+                }
             }
         }
+        if deleted.is_empty() {
+            if let Some(error) = error {
+                self.status_message = Some(error);
+                self.focus = FocusArea::Explorer;
+            }
+            return;
+        }
+        let was_deleted = |path: &PathBuf| {
+            deleted
+                .iter()
+                .any(|target| path == target || path.starts_with(target))
+        };
+        self.explorer_selection.retain(|path| !was_deleted(path));
+        if self
+            .explorer_selection_anchor
+            .as_ref()
+            .is_some_and(was_deleted)
+        {
+            self.explorer_selection_anchor = self.explorer_selection.first().cloned();
+        }
+        if let Some(clipboard) = self.explorer_clipboard.as_mut() {
+            clipboard.paths.retain(|path| !was_deleted(path));
+            if clipboard.paths.is_empty() {
+                self.explorer_clipboard = None;
+            }
+        }
+        let parent = deleted
+            .first()
+            .and_then(|path| path.parent())
+            .map(Path::to_path_buf);
+        if self.workspace.selected.as_ref().is_some_and(was_deleted) {
+            self.workspace.selected = parent.clone();
+        }
+        self.workspace.reload();
+        if let Some(parent) = &parent {
+            if parent.exists() {
+                self.workspace.expand(parent);
+            }
+        }
+        self.prune_explorer_selection_to_visible();
+        self.status_message = Some(if let Some(error) = error {
+            format!("Deleted {} items; {error}", deleted.len())
+        } else if deleted.len() == 1 {
+            format!(
+                "Deleted {} {}",
+                if deleted_dirs == 1 { "folder" } else { "file" },
+                self.rel_path(&deleted[0])
+            )
+        } else if deleted_dirs > 0 && deleted_files > 0 {
+            format!(
+                "Deleted {} files and {} folders",
+                deleted_files, deleted_dirs
+            )
+        } else if deleted_dirs > 0 {
+            format!("Deleted {} folders", deleted_dirs)
+        } else {
+            format!("Deleted {} files", deleted_files)
+        });
+        self.focus = FocusArea::Explorer;
+        self.schedule_session_save();
+        self.refresh_git(cx);
     }
 
     fn reveal_active_file_in_explorer(&mut self) {
@@ -5149,6 +5469,7 @@ impl Workbench {
         self.sidebar = SidebarView::Explorer;
         self.sidebar_visible = true;
         self.workspace.reveal(&path);
+        self.select_explorer_single(&path);
         self.focus = FocusArea::Explorer;
     }
 
@@ -5217,36 +5538,53 @@ impl Workbench {
 
     /// Resolve the Explorer resource used by cut/copy/paste. Only entries
     /// inside the open workspace folder are accepted.
-    fn explorer_clipboard_target(&self) -> Option<PathBuf> {
-        let path = self.explorer_target_path()?;
-        let root = self.workspace.root.as_deref()?;
-        let path = path.canonicalize().unwrap_or(path);
-        (path.starts_with(root) && path.exists()).then_some(path)
+    fn explorer_clipboard_targets(&self) -> Vec<PathBuf> {
+        let Some(root) = self.workspace.root.as_deref() else {
+            return Vec::new();
+        };
+        let candidates = if self.focus == FocusArea::Explorer {
+            self.explorer_selected_paths()
+        } else {
+            self.explorer_target_path().into_iter().collect()
+        };
+        let mut targets = Vec::with_capacity(candidates.len());
+        for path in candidates {
+            let path = path.canonicalize().unwrap_or(path);
+            if path.starts_with(root) && path.exists() && !targets.contains(&path) {
+                targets.push(path);
+            }
+        }
+        targets
     }
 
-    /// Cut or copy the selected Explorer entry into the workbench clipboard.
+    /// Cut or copy the selected Explorer entries into the workbench clipboard.
     fn copy_explorer_selection(&mut self, cut: bool) {
         let Some(root) = self.workspace.root.clone() else {
             self.status_message = Some("Open a folder first".into());
             return;
         };
-        let Some(path) = self.explorer_clipboard_target() else {
-            self.status_message = Some("Select a file or folder first".into());
-            return;
-        };
-        if path == root {
-            self.status_message = Some("Cannot copy the workspace root".into());
+        let targets: Vec<PathBuf> = self
+            .explorer_clipboard_targets()
+            .into_iter()
+            .filter(|path| path != &root)
+            .collect();
+        if targets.is_empty() {
+            let selected = self.explorer_selected_paths();
+            if selected.iter().any(|path| path == &root) {
+                self.status_message = Some("Cannot copy the workspace root".into());
+            } else {
+                self.status_message = Some("Select a file or folder first".into());
+            }
             return;
         }
-        let name = self.rel_path(&path);
-        self.explorer_clipboard = Some(ExplorerClipboard {
-            paths: vec![path],
-            cut,
-        });
-        self.status_message = Some(format!(
-            "{} {name}",
-            if cut { "Cut" } else { "Copied" }
-        ));
+        let label = if cut { "Cut" } else { "Copied" };
+        let status = if targets.len() == 1 {
+            format!("{label} {}", self.rel_path(&targets[0]))
+        } else {
+            format!("{label} {} items", targets.len())
+        };
+        self.explorer_clipboard = Some(ExplorerClipboard { paths: targets, cut });
+        self.status_message = Some(status);
     }
 
     fn cancel_explorer_cut(&mut self) {
@@ -5271,6 +5609,7 @@ impl Workbench {
                 meta.path = new.join(rel);
             }
         }
+        self.rebase_explorer_selection(old, new);
     }
 
     /// Paste the Explorer clipboard into the selected folder (or the parent
@@ -5289,14 +5628,27 @@ impl Workbench {
         let mode = self.settings.explorer_incremental_naming;
         let mut pasted: Vec<PathBuf> = Vec::new();
         let mut moved_sources: Vec<PathBuf> = Vec::new();
+        let mut dropped_sources: Vec<PathBuf> = Vec::new();
         let mut error: Option<String> = None;
         for source in &clipboard.paths {
             let source_name = source
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_else(|| source.display().to_string());
-            if clipboard.cut && source.parent() == Some(target_dir.as_path()) {
-                continue;
+            if clipboard.cut {
+                // A cut folder already moved in this batch covers its
+                // descendants; stale paths were removed or moved externally.
+                if !source.exists()
+                    || moved_sources
+                        .iter()
+                        .any(|moved| source != moved && source.starts_with(moved))
+                {
+                    dropped_sources.push(source.clone());
+                    continue;
+                }
+                if source.parent() == Some(target_dir.as_path()) {
+                    continue;
+                }
             }
             let destination = match self.workspace.paste_destination(source, &target_dir, mode) {
                 Ok(destination) => destination,
@@ -5324,11 +5676,18 @@ impl Workbench {
                 }
             }
         }
-        if clipboard.cut && !moved_sources.is_empty() {
+        if clipboard.cut && (!moved_sources.is_empty() || !dropped_sources.is_empty()) {
+            let covered = |path: &PathBuf| {
+                moved_sources.contains(path)
+                    || dropped_sources.contains(path)
+                    || moved_sources
+                        .iter()
+                        .any(|moved| path != moved && path.starts_with(moved))
+            };
             let remaining: Vec<PathBuf> = clipboard
                 .paths
                 .iter()
-                .filter(|path| !moved_sources.contains(path))
+                .filter(|path| !covered(path))
                 .cloned()
                 .collect();
             self.explorer_clipboard = if remaining.is_empty() {
@@ -5349,6 +5708,9 @@ impl Workbench {
                 self.workspace.reveal(&last);
                 self.workspace.selected = Some(last);
             }
+            self.explorer_selection = pasted.clone();
+            self.explorer_selection_anchor = pasted.last().cloned();
+            self.prune_explorer_selection_to_visible();
             self.focus = FocusArea::Explorer;
             self.schedule_session_save();
             self.refresh_git(cx);
@@ -5356,12 +5718,12 @@ impl Workbench {
         if let Some(error) = error {
             self.status_message = Some(error);
             self.focus = FocusArea::Explorer;
-        } else if let Some(last) = pasted.last() {
-            self.status_message = Some(format!(
-                "{} {}",
-                if clipboard.cut { "Moved" } else { "Pasted" },
-                self.rel_path(last)
-            ));
+        } else if pasted.len() == 1 {
+            let label = if clipboard.cut { "Moved" } else { "Pasted" };
+            self.status_message = Some(format!("{label} {}", self.rel_path(&pasted[0])));
+        } else if pasted.len() > 1 {
+            let label = if clipboard.cut { "Moved" } else { "Pasted" };
+            self.status_message = Some(format!("{label} {} items", pasted.len()));
         } else if pasted.is_empty() {
             self.status_message = Some(if clipboard.cut {
                 "Nothing to move".into()
@@ -5505,6 +5867,7 @@ impl Workbench {
             }
             "explorer.collapse_folders" => {
                 self.workspace.collapse_all();
+                self.prune_explorer_selection_to_visible();
             }
             "explorer.reveal_active_file" => self.reveal_active_file_in_explorer(),
             "explorer.open_to_side" => self.open_explorer_resource_to_side(),

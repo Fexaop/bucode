@@ -21272,6 +21272,12 @@ fn explorer_cut_copy_paste_and_incremental_naming() {
             .element_bounds(w, "context-menu-explorer.copy")
             .is_none());
         assert!(cx
+            .element_bounds(w, "context-menu-explorer.rename")
+            .is_none());
+        assert!(cx
+            .element_bounds(w, "context-menu-explorer.delete")
+            .is_none());
+        assert!(cx
             .element_bounds(w, "context-menu-explorer.paste")
             .is_none());
 
@@ -21508,6 +21514,345 @@ fn explorer_cut_copy_paste_and_incremental_naming() {
         assert_eq!(std::fs::read_to_string(&collision).unwrap(), "a\n");
         assert_eq!(std::fs::read_to_string(&a).unwrap(), "new\n");
         assert!(wb(&h, cx).explorer_clipboard.is_none());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn explorer_multi_select_actions_follow_vscode_flows() {
+    let dir = temp_dir("explorer-multiselect");
+    let root = dir.canonicalize().unwrap();
+    let a = root.join("a.txt");
+    let b = root.join("b.txt");
+    let c = root.join("c.txt");
+    let sub = root.join("sub");
+    let d = sub.join("d.txt");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(&a, "a\n").unwrap();
+    std::fs::write(&b, "b\n").unwrap();
+    std::fs::write(&c, "c\n").unwrap();
+    std::fs::write(&d, "d\n").unwrap();
+    let cfg = temp_config("explorer-multiselect");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&root), &cfg);
+        let w = h.id;
+        cx.draw(w);
+
+        let tree_point = |cx: &mut App, id: &str| {
+            let bounds = cx
+                .element_bounds(w, id)
+                .unwrap_or_else(|| panic!("missing explorer row {id}"));
+            (
+                bounds.origin.x + 40.0,
+                bounds.origin.y + 10.0,
+            )
+        };
+
+        // Plain click selects one row and opens the file. Opening a file adds
+        // an Open Editors row, so recompute row bounds after each layout change.
+        let (bx, by) = tree_point(cx, "tree-b.txt");
+        cx.simulate_click(w, bx, by);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.workspace.selected.as_deref(), Some(b.as_path()));
+            assert_eq!(wb.explorer_selected_paths(), vec![b.clone()]);
+            assert_eq!(wb.explorer_selection_anchor.as_deref(), Some(b.as_path()));
+            assert!(wb.explorer_is_selected(&b));
+            assert!(!wb.explorer_is_selected(&a));
+            assert_eq!(
+                wb.active_doc().and_then(|open| open.doc.path.as_deref()),
+                Some(b.as_path())
+            );
+        }
+
+        // Ctrl-click toggles membership without opening; the clicked row
+        // becomes primary and anchor.
+        let (ax, ay) = tree_point(cx, "tree-a.txt");
+        let (bx, by) = tree_point(cx, "tree-b.txt");
+        cx.simulate_click_with(w, ax, ay, true, false);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.explorer_selected_paths(), vec![a.clone(), b.clone()]);
+            assert_eq!(wb.workspace.selected.as_deref(), Some(a.as_path()));
+            assert_eq!(wb.explorer_selection_anchor.as_deref(), Some(a.as_path()));
+            assert_eq!(
+                wb.active_doc().and_then(|open| open.doc.path.as_deref()),
+                Some(b.as_path())
+            );
+        }
+        cx.simulate_click_with(w, bx, by, true, false);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.explorer_selected_paths(), vec![a.clone()]);
+            assert_eq!(wb.workspace.selected.as_deref(), Some(a.as_path()));
+            assert_eq!(wb.explorer_selection_anchor.as_deref(), Some(b.as_path()));
+            assert_eq!(
+                wb.active_doc().and_then(|open| open.doc.path.as_deref()),
+                Some(b.as_path())
+            );
+        }
+        cx.simulate_click_with(w, bx, by, true, false);
+        cx.draw(w);
+        cx.simulate_click_with(w, ax, ay, true, false);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.explorer_selected_paths(), vec![b.clone()]);
+            assert_eq!(wb.workspace.selected.as_deref(), Some(b.as_path()));
+            assert_eq!(wb.explorer_selection_anchor.as_deref(), Some(a.as_path()));
+        }
+
+        // Plain click resets the anchor; Shift+Down extends from it without
+        // opening the file under the new primary selection.
+        cx.simulate_click(w, ax, ay);
+        cx.draw(w);
+        h.update(cx, |wb, _, _| wb.focus = bucode::workbench::FocusArea::Explorer);
+        cx.simulate_key_with(w, "", "Down", false, true);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.explorer_selected_paths(), vec![a.clone(), b.clone()]);
+            assert_eq!(wb.workspace.selected.as_deref(), Some(b.as_path()));
+            assert_eq!(wb.explorer_selection_anchor.as_deref(), Some(a.as_path()));
+            assert_eq!(
+                wb.active_doc().and_then(|open| open.doc.path.as_deref()),
+                Some(a.as_path())
+            );
+        }
+
+        // Build a three-file selection, then right-click a non-primary
+        // selected row: selection survives and focus moves to the clicked row.
+        let (ax, ay) = tree_point(cx, "tree-a.txt");
+        let (bx, by) = tree_point(cx, "tree-b.txt");
+        let (cx_pos, cy) = tree_point(cx, "tree-c.txt");
+        cx.simulate_click(w, ax, ay);
+        cx.draw(w);
+        cx.simulate_click_with(w, bx, by, true, false);
+        cx.draw(w);
+        cx.simulate_click_with(w, cx_pos, cy, true, false);
+        cx.draw(w);
+        cx.simulate_button(w, bx, by, MouseButton::Right);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.workspace.selected.as_deref(), Some(b.as_path()));
+            assert_eq!(
+                wb.explorer_selected_paths(),
+                vec![a.clone(), b.clone(), c.clone()]
+            );
+            assert!(matches!(
+                wb.context_menu.as_ref().map(|menu| &menu.target),
+                Some(bucode::workbench::ContextMenuTarget::Explorer {
+                    path,
+                    is_dir: false
+                }) if path == &b
+            ));
+            assert_eq!(
+                wb.active_doc().and_then(|open| open.doc.path.as_deref()),
+                Some(a.as_path())
+            );
+        }
+
+        // Copy acts on all selected rows in visible-tree order.
+        let copy_item = cx
+            .element_bounds(w, "context-menu-explorer.copy")
+            .expect("multi-selection context Copy");
+        cx.simulate_click(
+            w,
+            copy_item.origin.x + 10.0,
+            copy_item.origin.y + copy_item.size.height / 2.0,
+        );
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.context_menu.is_none());
+            let clipboard = wb.explorer_clipboard.as_ref().expect("clipboard");
+            assert!(!clipboard.cut);
+            assert_eq!(clipboard.paths, vec![a.clone(), b.clone(), c.clone()]);
+            assert!(wb
+                .status_message
+                .as_deref()
+                .is_some_and(|message| message.contains("Copied 3 items")));
+        }
+
+        // With fileCopied set, Paste is still hidden on files and shown on
+        // folders.
+        let (bx, by) = tree_point(cx, "tree-b.txt");
+        cx.simulate_button(w, bx, by, MouseButton::Right);
+        cx.draw(w);
+        assert!(cx
+            .element_bounds(w, "context-menu-explorer.paste")
+            .is_none());
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        let (sx, sy) = tree_point(cx, "tree-sub");
+        cx.simulate_button(w, sx, sy, MouseButton::Right);
+        cx.draw(w);
+        for id in [
+            "context-menu-explorer.cut",
+            "context-menu-explorer.copy",
+            "context-menu-explorer.rename",
+            "context-menu-explorer.delete",
+            "context-menu-explorer.paste",
+        ] {
+            assert!(
+                cx.element_bounds(w, id).is_some(),
+                "expected {id} on folder context menu"
+            );
+        }
+        let paste_item = cx
+            .element_bounds(w, "context-menu-explorer.paste")
+            .expect("folder context Paste");
+        cx.simulate_click(
+            w,
+            paste_item.origin.x + 10.0,
+            paste_item.origin.y + paste_item.size.height / 2.0,
+        );
+        cx.draw(w);
+        let sub_a = sub.join("a.txt");
+        let sub_b = sub.join("b.txt");
+        let sub_c = sub.join("c.txt");
+        assert_eq!(std::fs::read_to_string(&sub_a).unwrap(), "a\n");
+        assert_eq!(std::fs::read_to_string(&sub_b).unwrap(), "b\n");
+        assert_eq!(std::fs::read_to_string(&sub_c).unwrap(), "c\n");
+        assert!(a.exists() && b.exists() && c.exists());
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.workspace.selected.as_deref(), Some(sub_c.as_path()));
+            assert_eq!(
+                wb.explorer_selected_paths(),
+                vec![sub_a.clone(), sub_b.clone(), sub_c.clone()]
+            );
+            assert_eq!(
+                wb.explorer_selection_anchor.as_deref(),
+                Some(sub_c.as_path())
+            );
+            assert!(wb
+                .status_message
+                .as_deref()
+                .is_some_and(|message| message.contains("Pasted 3 items")));
+        }
+
+        // Multi-delete lists the selected files in VS Code's confirmation copy;
+        // Escape cancels and Return deletes them and closes affected editors.
+        h.update(cx, |wb, _, _| wb.load_file(&sub_a));
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("explorer.delete", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            match &wb.overlay {
+                Overlay::Confirm(state) => {
+                    assert_eq!(
+                        state.message,
+                        "Are you sure you want to permanently delete the following 3 files?"
+                    );
+                    assert!(matches!(
+                        &state.action,
+                        bucode::workbench::ConfirmAction::DeletePaths { paths }
+                            if paths == &vec![sub_a.clone(), sub_b.clone(), sub_c.clone()]
+                    ));
+                }
+                other => panic!("expected multi-delete confirmation, got {other:?}"),
+            }
+        }
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        assert!(matches!(wb(&h, cx).overlay, Overlay::None));
+        assert!(sub_a.exists() && sub_b.exists() && sub_c.exists());
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("explorer.delete", window, cx);
+        });
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        assert!(!sub_a.exists() && !sub_b.exists() && !sub_c.exists());
+        {
+            let wb = wb(&h, cx);
+            assert!(matches!(wb.overlay, Overlay::None));
+            assert!(!wb
+                .docs
+                .iter()
+                .any(|open| open
+                    .doc
+                    .path
+                    .as_deref()
+                    .is_some_and(|path| path.starts_with(&sub))));
+            assert!(wb
+                .status_message
+                .as_deref()
+                .is_some_and(|message| message.contains("Deleted 3 files")));
+        }
+
+        // Multi-cut moves both files in one command, rebases their open
+        // documents and selects the moved entries.
+        let (ax, ay) = tree_point(cx, "tree-a.txt");
+        cx.simulate_click(w, ax, ay);
+        cx.draw(w);
+        let (bx, by) = tree_point(cx, "tree-b.txt");
+        cx.simulate_click_with(w, bx, by, true, false);
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("explorer.cut", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let clipboard = wb.explorer_clipboard.as_ref().expect("cut clipboard");
+            assert!(clipboard.cut);
+            assert_eq!(clipboard.paths, vec![a.clone(), b.clone()]);
+            assert!(wb
+                .status_message
+                .as_deref()
+                .is_some_and(|message| message.contains("Cut 2 items")));
+        }
+        let (sx, sy) = tree_point(cx, "tree-sub");
+        cx.simulate_button(w, sx, sy, MouseButton::Right);
+        cx.draw(w);
+        let paste_item = cx
+            .element_bounds(w, "context-menu-explorer.paste")
+            .expect("cut paste menu item");
+        cx.simulate_click(
+            w,
+            paste_item.origin.x + 10.0,
+            paste_item.origin.y + paste_item.size.height / 2.0,
+        );
+        cx.draw(w);
+        assert!(!a.exists() && !b.exists());
+        assert_eq!(std::fs::read_to_string(&sub_a).unwrap(), "a\n");
+        assert_eq!(std::fs::read_to_string(&sub_b).unwrap(), "b\n");
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.explorer_clipboard.is_none());
+            assert!(wb
+                .docs
+                .iter()
+                .any(|open| open.doc.path.as_deref() == Some(sub_a.as_path())));
+            assert!(wb
+                .docs
+                .iter()
+                .any(|open| open.doc.path.as_deref() == Some(sub_b.as_path())));
+            assert!(!wb
+                .docs
+                .iter()
+                .any(|open| open.doc.path.as_deref() == Some(a.as_path())));
+            assert_eq!(wb.workspace.selected.as_deref(), Some(sub_b.as_path()));
+            assert_eq!(
+                wb.explorer_selected_paths(),
+                vec![sub_a.clone(), sub_b.clone()]
+            );
+            assert!(wb
+                .status_message
+                .as_deref()
+                .is_some_and(|message| message.contains("Moved 2 items")));
+        }
+        assert!(d.exists());
     });
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);

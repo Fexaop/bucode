@@ -269,7 +269,7 @@ and `onDidChangeConfiguration` coverage for every key remain `partial`/`gap`.
 | Editor groups, split/move/close | implemented | Horizontal/vertical splits, group focus, close group, move tab commands. |
 | Tab drag/reorder | implemented | Pointer drag reorders single-group tabs and moves tabs between split groups with a drop marker; empty source groups collapse. |
 | Tab overflow scrolling | implemented | Tab strip scrolls horizontally with the wheel and reveals the active tab on activation; bar actions stay pinned. |
-| Explorer file operations | partial | Create/rename/delete/copy path/reveal active/open to side/reveal in OS/cut/copy/paste with incremental naming/cut-move rebasing and File: Duplicate/Rename active file; multi-select/drag-drop/undo gaps. |
+| Explorer file operations | partial | Create/rename/delete/copy path/reveal active/open to side/reveal in OS/cut/copy/paste with incremental naming/cut-move rebasing, File: Duplicate/Rename active file, multi-select (click/Ctrl/Shift/keyboard), batch copy/cut/paste/delete, VS Code root/folder/paste menu gating; drag-drop/undo gaps. |
 | Workspace search and replace | implemented | Filters, include/exclude, regex/whole-word/preserve-case, background replace, atomic writes. |
 | Search editor | gap | Workspace search only; no dedicated search editor. |
 | Quick input / palette / confirm dialogs | partial | Single/multi pick, extension pick/input, confirm flows; full VS Code QuickPick events/buttons and input validation partial. |

@@ -8425,11 +8425,15 @@ impl Workbench {
         let mut nodes: Vec<ContextMenuNode> = Vec::new();
         for (order, (command, group)) in builtin_defs.iter().enumerate() {
             // Explorer cut/copy/paste mirror VS Code's context-key guards:
-            // the root cannot be cut/copied and Paste only appears once a
-            // resource is on the Explorer clipboard.
+            // the root cannot be cut/copied/renamed/deleted, and Paste only
+            // appears on folders once a resource is on the Explorer clipboard.
             let suppressed = match *command {
-                "explorer.cut" | "explorer.copy" => ctx.eval("explorerResourceIsRoot"),
-                "explorer.paste" => !ctx.eval("fileCopied"),
+                "explorer.cut" | "explorer.copy" | "explorer.rename" | "explorer.delete" => {
+                    ctx.eval("explorerResourceIsRoot")
+                }
+                "explorer.paste" => {
+                    !ctx.eval("fileCopied") || !ctx.eval("explorerResourceIsFolder")
+                }
                 _ => false,
             };
             if suppressed {
