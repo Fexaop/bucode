@@ -18,6 +18,9 @@ Speaks LSP over stdin/stdout (Content-Length framing) and implements:
   command-only "Run Mock Command" action with command "mock.run", and an
   unresolved "Resolve Replacement" action carrying data for codeAction/resolve)
 - codeAction/resolve (returns an edit replacing "resolve_me" with "RESOLVED")
+- textDocument/inlayHint (inferred types for "let" lines plus textEdits and
+  resolve data for "hint_fix"/"hint_resolve" markers)
+- inlayHint/resolve (returns an edit replacing "hint_resolve" with "HINT_RESOLVED")
 - workspace/executeCommand (logs "command:<command>:<arguments-json>" and succeeds)
 - workspace/configuration server->client request right after initialized
 """
@@ -668,7 +671,41 @@ def handle(msg):
                     "paddingRight": True,
                     "tooltip": {"kind": "markdown", "value": "Inferred type"},
                 })
+            if "hint_fix" in line:
+                hints.append({
+                    "position": {"line": li, "character": col_utf16(line, len(line))},
+                    "label": ": fix",
+                    "kind": 1,
+                    "paddingLeft": True,
+                    "textEdits": replace_edits(doc["text"], "hint_fix", "HINT_FIXED"),
+                })
+            if "hint_resolve" in line:
+                hints.append({
+                    "position": {"line": li, "character": col_utf16(line, len(line))},
+                    "label": ": resolve",
+                    "kind": 2,
+                    "paddingRight": True,
+                    "data": {"id": "resolve-hint"},
+                })
         send({"jsonrpc": "2.0", "id": mid, "result": hints})
+        return
+
+    if method == "inlayHint/resolve":
+        log("inlay-hint-resolve:" + json.dumps(params.get("data"), sort_keys=True))
+        uri = None
+        for doc_uri in DOCS:
+            if "hint_resolve" in DOCS[doc_uri].get("text", ""):
+                uri = doc_uri
+                break
+        result = {
+            "position": params.get("position"),
+            "label": params.get("label", ": resolve"),
+        }
+        if params.get("kind") is not None:
+            result["kind"] = params.get("kind")
+        if uri is not None:
+            result["textEdits"] = replace_edits(DOCS[uri]["text"], "hint_resolve", "HINT_RESOLVED")
+        send({"jsonrpc": "2.0", "id": mid, "result": result})
         return
 
     if method == "textDocument/codeLens":

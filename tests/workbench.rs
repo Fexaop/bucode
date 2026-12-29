@@ -5420,6 +5420,9 @@ exports.activate = function () {
                     padding_left: true,
                     padding_right: true,
                     tooltip: "Parameter hint".into(),
+                    text_edits: Vec::new(),
+                    command: None,
+                    data: None,
                 }
             );
             assert_eq!(
@@ -5432,6 +5435,9 @@ exports.activate = function () {
                     padding_left: true,
                     padding_right: false,
                     tooltip: "Inferred type".into(),
+                    text_edits: Vec::new(),
+                    command: None,
+                    data: None,
                 }
             );
         }
@@ -23607,6 +23613,107 @@ fn lsp_server_refresh_requests_repoll_document_features() {
             .inlay_hints
             .as_ref()
             .is_some_and(|(hv, hints)| *hv == v && hints.len() == 2));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn lsp_inlay_hint_actions_apply_edits_and_resolve() {
+    let dir = temp_dir("lsp-inlay-actions");
+    let file = dir.join("sample.py");
+    std::fs::write(&file, "hint_resolve = 2\nhint_fix = 1\n").unwrap();
+    let cfg = temp_config("lsp-inlay-actions");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_lsp.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.lspServers": {{ "python": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.simulate_key_with(w, "", "s", true, false);
+        cx.draw(w);
+        let got = pump_until(cx, w, &h, timeout, |wb| {
+            let v = wb.docs[0].doc.version;
+            wb.docs[0]
+                .inlay_hints
+                .as_ref()
+                .is_some_and(|(hv, hints)| *hv == v && hints.len() == 2)
+        });
+        assert!(
+            got,
+            "direct LSP inlay hints did not arrive; status={:?} hints={:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).docs[0].inlay_hints
+        );
+        {
+            let wb = wb(&h, cx);
+            let (_, hints) = wb.docs[0].inlay_hints.as_ref().unwrap();
+            assert!(hints[0].text_edits.is_empty());
+            assert_eq!(hints[0].data, Some(serde_json::json!({"id": "resolve-hint"})));
+            assert_eq!(hints[1].text_edits.len(), 1);
+            assert_eq!(hints[1].text_edits[0].new_text, "HINT_FIXED");
+        }
+        cx.draw(w);
+        let hint = cx.element_bounds(w, "inlay-hint-0-0").unwrap();
+        cx.simulate_click(w, hint.origin.x + 8.0, hint.origin.y + 8.0);
+        cx.draw(w);
+        let resolved = pump_until(cx, w, &h, timeout, |wb| {
+            wb.docs[0].doc.text() == "HINT_RESOLVED = 2\nhint_fix = 1\n"
+                && wb.lsp_output
+                    .iter()
+                    .any(|line| line.contains("inlay-hint-resolve:{\"id\": \"resolve-hint\"}"))
+        });
+        assert!(
+            resolved,
+            "inlayHint/resolve did not apply; status={:?} text={:?} output={:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).docs[0].doc.text(),
+            wb(&h, cx).lsp_output
+        );
+        let refreshed = pump_until(cx, w, &h, timeout, |wb| {
+            let v = wb.docs[0].doc.version;
+            wb.docs[0]
+                .inlay_hints
+                .as_ref()
+                .is_some_and(|(hv, hints)| *hv == v && hints.len() == 1 && hints[0].line == 1)
+        });
+        assert!(
+            refreshed,
+            "inlay hints did not refresh after resolve; status={:?} hints={:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).docs[0].inlay_hints
+        );
+        cx.draw(w);
+        let hint = cx.element_bounds(w, "inlay-hint-1-0").unwrap();
+        cx.simulate_click(w, hint.origin.x + 8.0, hint.origin.y + 8.0);
+        cx.draw(w);
+        let edited = pump_until(cx, w, &h, timeout, |wb| {
+            wb.docs[0].doc.text() == "HINT_RESOLVED = 2\nHINT_FIXED = 1\n"
+        });
+        assert!(
+            edited,
+            "inlay hint text edit did not apply; status={:?} text={:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).docs[0].doc.text()
+        );
+        assert!(
+            wb(&h, cx)
+                .status_message
+                .as_deref()
+                .unwrap_or("")
+                .contains("Applied inlay hint: : fix"),
+            "status={:?}",
+            wb(&h, cx).status_message
+        );
     });
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);

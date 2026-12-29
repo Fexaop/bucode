@@ -1641,7 +1641,7 @@ pub enum ExtLanguagePending {
 }
 
 /// One decoded inline inlay hint.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct InlayHintSpan {
     pub line: usize,
     pub col: usize,
@@ -1651,6 +1651,12 @@ pub struct InlayHintSpan {
     pub padding_left: bool,
     pub padding_right: bool,
     pub tooltip: String,
+    /// Edits applied when the hint is clicked.
+    pub text_edits: Vec<crate::services::lsp::TextEdit>,
+    /// Optional command attached to the hint.
+    pub command: Option<(String, Vec<serde_json::Value>)>,
+    /// Opaque resolve payload for servers supporting inlayHint/resolve.
+    pub data: Option<serde_json::Value>,
 }
 
 /// One decodable code lens with its command target.

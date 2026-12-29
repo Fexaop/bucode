@@ -2037,6 +2037,7 @@ impl Workbench {
             | Tag::FoldingRange { path, .. }
             | Tag::SemanticTokens { path, .. }
             | Tag::InlayHints { path, .. }
+            | Tag::InlayHintResolve { path, .. }
             | Tag::CodeLenses { path, .. }
             | Tag::ColorPresentation { path, .. } => path,
             Tag::WorkspaceSymbol { .. } | Tag::ExecuteCommand { .. } => return None,

@@ -322,8 +322,10 @@ fn emit_inlay_hint(
     spans: &mut Vec<AnyElement>,
     disp: &mut usize,
     row: usize,
+    line: usize,
     idx: usize,
     hint: &InlayHintSpan,
+    cx: &mut Context<Workbench>,
 ) {
     let mut class = String::from("inlay-hint");
     match hint.kind {
@@ -337,12 +339,25 @@ fn emit_inlay_hint(
     if hint.padding_right {
         class.push_str(" inlay-pad-right");
     }
+    let actionable = !hint.text_edits.is_empty()
+        || hint.command.is_some()
+        || hint.data.is_some();
+    if actionable {
+        class.push_str(" inlay-actionable");
+    }
     let mut hint_el = span()
         .id(format!("inlay-hint-{}-{}", row, idx))
         .class(class)
         .child(hint.label.clone());
     if !hint.tooltip.is_empty() {
         hint_el = hint_el.title(hint.tooltip.clone());
+    }
+    if actionable {
+        hint_el = hint_el.on_click(cx.listener(move |this, _, window, cx| {
+            cx.stop_propagation();
+            this.focus = FocusArea::Editor;
+            this.activate_inlay_hint(line, idx, window, cx);
+        }));
     }
     spans.push(hint_el.into_any_element());
     *disp += inlay_width(hint);
@@ -3979,7 +3994,7 @@ impl Workbench {
                     let e = interval[1];
                     while hint_ptr < row_hints.len() && row_hints[hint_ptr].0 <= s {
                         let (_, idx, hint) = row_hints[hint_ptr];
-                        emit_inlay_hint(&mut spans, &mut disp, rv.row, idx, hint);
+                        emit_inlay_hint(&mut spans, &mut disp, rv.row, rv.line, idx, hint, cx);
                         hint_ptr += 1;
                     }
                     if e <= s {
@@ -4019,7 +4034,7 @@ impl Workbench {
                 }
                 while hint_ptr < row_hints.len() && row_hints[hint_ptr].0 <= end_byte {
                     let (_, idx, hint) = row_hints[hint_ptr];
-                    emit_inlay_hint(&mut spans, &mut disp, rv.row, idx, hint);
+                    emit_inlay_hint(&mut spans, &mut disp, rv.row, rv.line, idx, hint, cx);
                     hint_ptr += 1;
                 }
             }
@@ -4929,6 +4944,9 @@ mod tests {
             padding_left: true,
             padding_right: false,
             tooltip: String::new(),
+            text_edits: Vec::new(),
+            command: None,
+            data: None,
         };
         let hints = vec![hint];
         assert_eq!(inlay_shift_before(&hints, 0, 2), 0);

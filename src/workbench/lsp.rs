@@ -52,6 +52,8 @@ const MAX_CODE_LENS_ARGS_BYTES: usize = 16 * 1024;
 const MAX_INLAY_HINTS: usize = 10_000;
 const MAX_INLAY_LABEL_BYTES: usize = 4096;
 const MAX_INLAY_TOOLTIP_BYTES: usize = 16 * 1024;
+const MAX_INLAY_TEXT_EDITS: usize = 64;
+const MAX_INLAY_EDIT_BYTES: usize = 16 * 1024;
 const HOVER_DEBOUNCE_MS: u64 = 300;
 const SCROLLBAR_W: f32 = 14.0;
 const MINIMAP_W: f32 = 70.0;
@@ -3714,6 +3716,111 @@ impl Workbench {
         }
     }
 
+    pub(super) fn activate_inlay_hint(
+        &mut self,
+        line: usize,
+        line_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(idx) = self.active else {
+            return;
+        };
+        let version = self.docs[idx].doc.version;
+        let Some((cached_version, hints)) = self.docs[idx].inlay_hints.as_ref() else {
+            return;
+        };
+        if *cached_version != version {
+            return;
+        }
+        let hint = hints
+            .iter()
+            .filter(|hint| hint.line == line)
+            .nth(line_idx)
+            .cloned();
+        let Some(hint) = hint else {
+            return;
+        };
+        if !hint.text_edits.is_empty() {
+            self.apply_inlay_hint_edits(idx, version, &hint.text_edits, &hint.label);
+        }
+        if let Some((command, arguments)) = hint.command.clone() {
+            self.execute_code_lens_command(&command, arguments, window, cx);
+        } else if hint.text_edits.is_empty() && hint.data.is_some() {
+            self.request_inlay_hint_resolve(idx, hint, cx);
+        }
+    }
+
+    fn apply_inlay_hint_edits(
+        &mut self,
+        idx: usize,
+        version: u64,
+        edits: &[TextEdit],
+        label: &str,
+    ) {
+        if self.docs.get(idx).is_none_or(|open| open.doc.version != version) {
+            return;
+        }
+        apply_edits_to_doc(&mut self.docs[idx].doc, edits);
+        self.docs[idx].clear_cursor_history();
+        self.docs[idx].refresh_max_line_cols();
+        let clamped = self.docs[idx].doc.clamp_pos(self.docs[idx].doc.cursor());
+        self.docs[idx].doc.set_cursor(clamped, false);
+        self.ensure_cursor_visible();
+        self.status_message = Some(format!("Applied inlay hint: {label}"));
+    }
+
+    fn request_inlay_hint_resolve(
+        &mut self,
+        idx: usize,
+        hint: InlayHintSpan,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(data) = hint.data.clone() else {
+            return;
+        };
+        let Some(path) = self.docs[idx].doc.path.clone() else {
+            return;
+        };
+        let lang = self.docs[idx].doc.language;
+        let version = self.docs[idx].doc.version;
+        let Some(client) = self.lsp_clients.get(&lang).cloned() else {
+            self.status_message = Some("No language server for inlay hint resolution".into());
+            cx.notify();
+            return;
+        };
+        if !client.capabilities().inlay_hint_resolve {
+            self.status_message = Some("Language server cannot resolve inlay hints".into());
+            cx.notify();
+            return;
+        }
+        let line_text = self.docs[idx].doc.line(hint.line);
+        let character = utf16_col(&line_text, hint.col);
+        let mut payload = serde_json::Map::new();
+        payload.insert(
+            "position".into(),
+            json!({ "line": hint.line, "character": character }),
+        );
+        payload.insert("label".into(), json!(hint.label));
+        if let Some(kind) = hint.kind {
+            payload.insert("kind".into(), json!(kind));
+        }
+        if hint.padding_left {
+            payload.insert("paddingLeft".into(), json!(true));
+        }
+        if hint.padding_right {
+            payload.insert("paddingRight".into(), json!(true));
+        }
+        payload.insert("data".into(), data);
+        client.request(
+            "inlayHint/resolve",
+            serde_json::Value::Object(payload),
+            LspRequestTag::InlayHintResolve { path, version },
+        );
+        self.status_message = Some(format!("Resolving inlay hint: {}", hint.label));
+        cx.notify();
+    }
+
     pub(super) fn execute_code_lens_command(
         &mut self,
         command: &str,
@@ -4245,6 +4352,32 @@ impl Workbench {
                 }
                 let hints = parse_inlay_hints(&value, &self.docs[idx].doc);
                 self.docs[idx].set_inlay_hints(version, hints);
+            }
+            LspRequestTag::InlayHintResolve { path, version } => {
+                let value = match result {
+                    Ok(value) => value,
+                    Err(error) => {
+                        if self.active_doc_version_matches(&path, version) {
+                            self.status_message = Some(format!("Inlay hint resolve failed: {error}"));
+                        }
+                        return;
+                    }
+                };
+                let Some(idx) = self.doc_idx_current_version(&path, version) else {
+                    return;
+                };
+                let Some(hint) = parse_inlay_hint(&value, &self.docs[idx].doc) else {
+                    self.status_message = Some("Resolved inlay hint is empty".into());
+                    return;
+                };
+                if !hint.text_edits.is_empty() {
+                    self.apply_inlay_hint_edits(idx, version, &hint.text_edits, &hint.label);
+                }
+                if let Some((command, arguments)) = hint.command {
+                    self.dispatch_code_action_command(command, arguments, cx);
+                } else if hint.text_edits.is_empty() {
+                    self.status_message = Some("Resolved inlay hint has no edit or command".into());
+                }
             }
             LspRequestTag::CodeLenses { path, version } => {
                 let Ok(value) = result else {
@@ -5050,8 +5183,125 @@ pub(super) fn parse_code_lenses(
     lenses
 }
 
-/// Decode normalized inlay hints (`position` in UTF-16 columns) into
-/// character-column spans clipped to the document.
+fn parse_inlay_command(item: &serde_json::Value) -> Option<(String, Vec<serde_json::Value>)> {
+    let command = item.get("command")?;
+    let name = match command {
+        serde_json::Value::String(name) => name.as_str(),
+        serde_json::Value::Object(_) => command.get("command")?.as_str()?,
+        _ => return None,
+    };
+    if name.is_empty() {
+        return None;
+    }
+    let arguments_source = match command {
+        serde_json::Value::Object(_) => command.get("arguments"),
+        _ => item.get("arguments"),
+    };
+    let arguments = arguments_source
+        .and_then(serde_json::Value::as_array)
+        .map(|args| {
+            let mut kept = Vec::new();
+            let mut bytes = 0usize;
+            for arg in args.iter().take(MAX_CODE_LENS_ARGS) {
+                let len = serde_json::to_string(arg)
+                    .map(|text| text.len())
+                    .unwrap_or(usize::MAX);
+                if bytes.saturating_add(len) > MAX_CODE_LENS_ARGS_BYTES {
+                    break;
+                }
+                bytes = bytes.saturating_add(len);
+                kept.push(arg.clone());
+            }
+            kept
+        })
+        .unwrap_or_default();
+    Some((
+        truncate_feature_string(name, MAX_CODE_LENS_COMMAND_BYTES),
+        arguments,
+    ))
+}
+
+/// Decode one normalized inlay hint (`position` in UTF-16 columns) into a
+/// character-column span clipped to the document.
+pub(super) fn parse_inlay_hint(
+    item: &serde_json::Value,
+    doc: &TextDocument,
+) -> Option<InlayHintSpan> {
+    let position = item.get("position")?;
+    let line = position.get("line").and_then(serde_json::Value::as_u64)? as usize;
+    let character = position
+        .get("character")
+        .and_then(serde_json::Value::as_u64)?;
+    let label = match item.get("label") {
+        Some(serde_json::Value::String(label)) => label.clone(),
+        Some(serde_json::Value::Array(parts)) => {
+            let mut joined = String::new();
+            for part in parts {
+                if let Some(value) = part.get("value").and_then(serde_json::Value::as_str) {
+                    joined.push_str(value);
+                }
+            }
+            joined
+        }
+        _ => return None,
+    };
+    if label.is_empty() || line >= doc.line_count() {
+        return None;
+    }
+    let text = doc.line(line);
+    let col = char_col_from_utf16(&text, character.min(u32::MAX as u64) as u32);
+    let kind = item
+        .get("kind")
+        .and_then(serde_json::Value::as_u64)
+        .map(|v| v as u32);
+    let padding_left = item
+        .get("paddingLeft")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let padding_right = item
+        .get("paddingRight")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let tooltip = match item.get("tooltip") {
+        Some(serde_json::Value::String(text)) => text.clone(),
+        Some(serde_json::Value::Object(obj)) => obj
+            .get("value")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        _ => String::new(),
+    };
+    let mut text_edits = item
+        .get("textEdits")
+        .map(parse_text_edits)
+        .unwrap_or_default();
+    text_edits.truncate(MAX_INLAY_TEXT_EDITS);
+    for edit in &mut text_edits {
+        if edit.new_text.len() > MAX_INLAY_EDIT_BYTES {
+            edit.new_text = truncate_feature_string(&edit.new_text, MAX_INLAY_EDIT_BYTES);
+        }
+    }
+    let command = parse_inlay_command(item);
+    let data = item
+        .get("data")
+        .filter(|value| !value.is_null())
+        .cloned();
+    Some(InlayHintSpan {
+        line,
+        col,
+        label: truncate_feature_string(&label, MAX_INLAY_LABEL_BYTES),
+        kind,
+        padding_left,
+        padding_right,
+        tooltip: truncate_feature_string(&tooltip, MAX_INLAY_TOOLTIP_BYTES),
+        text_edits,
+        command,
+        data,
+    })
+}
+
+/// Decode normalized inlay hints into character-column spans clipped to the
+/// document.
 pub(super) fn parse_inlay_hints(
     result: &serde_json::Value,
     doc: &TextDocument,
@@ -5063,76 +5313,15 @@ pub(super) fn parse_inlay_hints(
     else {
         return Vec::new();
     };
-    let line_count = doc.line_count();
     let mut hints = Vec::with_capacity(items.len().min(4096));
     for item in items {
         if hints.len() >= MAX_INLAY_HINTS {
             break;
         }
-        let Some(position) = item.get("position") else {
+        let Some(hint) = parse_inlay_hint(item, doc) else {
             continue;
         };
-        let Some(line) = position.get("line").and_then(serde_json::Value::as_u64) else {
-            continue;
-        };
-        let Some(character) = position
-            .get("character")
-            .and_then(serde_json::Value::as_u64)
-        else {
-            continue;
-        };
-        let label = match item.get("label") {
-            Some(serde_json::Value::String(label)) => label.clone(),
-            Some(serde_json::Value::Array(parts)) => {
-                let mut joined = String::new();
-                for part in parts {
-                    if let Some(value) = part.get("value").and_then(serde_json::Value::as_str) {
-                        joined.push_str(value);
-                    }
-                }
-                joined
-            }
-            _ => continue,
-        };
-        if label.is_empty() {
-            continue;
-        }
-        let line = line as usize;
-        if line >= line_count {
-            continue;
-        }
-        let text = doc.line(line);
-        let col = char_col_from_utf16(&text, character.min(u32::MAX as u64) as u32);
-        let kind = item
-            .get("kind")
-            .and_then(serde_json::Value::as_u64)
-            .map(|v| v as u32);
-        let padding_left = item
-            .get("paddingLeft")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
-        let padding_right = item
-            .get("paddingRight")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
-        let tooltip = match item.get("tooltip") {
-            Some(serde_json::Value::String(text)) => text.clone(),
-            Some(serde_json::Value::Object(obj)) => obj
-                .get("value")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("")
-                .to_string(),
-            _ => String::new(),
-        };
-        hints.push(InlayHintSpan {
-            line,
-            col,
-            label: truncate_feature_string(&label, MAX_INLAY_LABEL_BYTES),
-            kind,
-            padding_left,
-            padding_right,
-            tooltip: truncate_feature_string(&tooltip, MAX_INLAY_TOOLTIP_BYTES),
-        });
+        hints.push(hint);
     }
     hints.sort_by_key(|hint| (hint.line, hint.col));
     hints
@@ -5729,7 +5918,18 @@ mod tests {
         let doc = TextDocument::from_text(None, "a😀bc\nsecond\n");
         let result = json!({
             "hints": [
-                {"position": {"line": 0, "character": 3}, "label": ": i32", "kind": 1, "paddingLeft": true, "tooltip": "Type"},
+                {
+                    "position": {"line": 0, "character": 3},
+                    "label": ": i32",
+                    "kind": 1,
+                    "paddingLeft": true,
+                    "tooltip": "Type",
+                    "textEdits": [
+                        {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}, "newText": "x"}
+                    ],
+                    "command": {"title": "Fix", "command": "hint.fix", "arguments": [1, "a"]},
+                    "data": {"id": 9}
+                },
                 {"position": {"line": 1, "character": 2}, "label": [{"value": "name"}, {"value": ": &str"}], "kind": 2, "paddingRight": true},
                 {"position": {"line": 9, "character": 0}, "label": ": ignored"},
                 {"position": {"line": 0, "character": 0}, "label": ""},
@@ -5748,6 +5948,15 @@ mod tests {
                 padding_left: true,
                 padding_right: false,
                 tooltip: "Type".into(),
+                text_edits: vec![TextEdit {
+                    range: LspRange {
+                        start: LspPosition { line: 0, character: 0 },
+                        end: LspPosition { line: 0, character: 1 },
+                    },
+                    new_text: "x".into(),
+                }],
+                command: Some(("hint.fix".into(), vec![json!(1), json!("a")])),
+                data: Some(json!({"id": 9})),
             }
         );
         assert_eq!(hints[1].line, 1);
@@ -5755,6 +5964,9 @@ mod tests {
         assert_eq!(hints[1].label, "name: &str");
         assert_eq!(hints[1].kind, Some(2));
         assert!(hints[1].padding_right);
+        assert!(hints[1].text_edits.is_empty());
+        assert!(hints[1].command.is_none());
+        assert!(hints[1].data.is_none());
         assert!(parse_inlay_hints(&json!(null), &doc).is_empty());
     }
 

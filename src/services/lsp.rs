@@ -780,6 +780,10 @@ pub enum LspRequestTag {
         path: PathBuf,
         version: u64,
     },
+    InlayHintResolve {
+        path: PathBuf,
+        version: u64,
+    },
     CodeLenses {
         path: PathBuf,
         version: u64,
