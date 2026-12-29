@@ -985,14 +985,16 @@ impl Workbench {
                         .id(format!("run-breakpoint-{bi}"))
                         .class("run-breakpoint")
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.load_file(&path_row);
-                            if let Some(open) = this.active_doc_mut() {
-                                let line = line.min(open.doc.line_count().saturating_sub(1));
-                                let col = column.unwrap_or(0).min(open.doc.line_len(line));
-                                open.doc.set_cursor(Position::new(line, col), false);
-                            }
-                            this.ensure_cursor_visible();
-                            this.focus = FocusArea::Editor;
+                            this.with_cursor_history(|this| {
+                                this.load_file(&path_row);
+                                if let Some(open) = this.active_doc_mut() {
+                                    let line = line.min(open.doc.line_count().saturating_sub(1));
+                                    let col = column.unwrap_or(0).min(open.doc.line_len(line));
+                                    open.doc.set_cursor(Position::new(line, col), false);
+                                }
+                                this.ensure_cursor_visible();
+                                this.focus = FocusArea::Editor;
+                            });
                             cx.notify();
                         }))
                         .child(
@@ -1745,35 +1747,37 @@ impl Workbench {
                         .id(hit_id)
                         .class("search-hit")
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            let target = p.canonicalize().unwrap_or_else(|_| p.clone());
-                            this.load_file(&target);
-                            let opened = this
-                                .active_doc()
-                                .and_then(|open| open.doc.path.as_deref())
-                                .is_some_and(|active| active == target.as_path());
-                            if opened {
-                                this.refresh_active_wrap();
-                                if let Some(open) = this.active_doc_mut() {
-                                    let line_count = open.doc.line_count();
-                                    let l = line.min(line_count.saturating_sub(1));
-                                    let c = col.min(open.doc.line_len(l));
-                                    open.doc.set_cursor(
-                                        crate::model::document::Position::new(l, c),
-                                        false,
-                                    );
-                                    let row = open
-                                        .wrap
-                                        .as_ref()
-                                        .and_then(|w| w.row_of_position(l, c))
-                                        .map(|(r, _)| r)
-                                        .unwrap_or(l);
-                                    open.scroll_y =
-                                        (row as f32 * super::LINE_H - 80.0).max(0.0);
+                            this.with_cursor_history(|this| {
+                                let target = p.canonicalize().unwrap_or_else(|_| p.clone());
+                                this.load_file(&target);
+                                let opened = this
+                                    .active_doc()
+                                    .and_then(|open| open.doc.path.as_deref())
+                                    .is_some_and(|active| active == target.as_path());
+                                if opened {
+                                    this.refresh_active_wrap();
+                                    if let Some(open) = this.active_doc_mut() {
+                                        let line_count = open.doc.line_count();
+                                        let l = line.min(line_count.saturating_sub(1));
+                                        let c = col.min(open.doc.line_len(l));
+                                        open.doc.set_cursor(
+                                            crate::model::document::Position::new(l, c),
+                                            false,
+                                        );
+                                        let row = open
+                                            .wrap
+                                            .as_ref()
+                                            .and_then(|w| w.row_of_position(l, c))
+                                            .map(|(r, _)| r)
+                                            .unwrap_or(l);
+                                        open.scroll_y =
+                                            (row as f32 * super::LINE_H - 80.0).max(0.0);
+                                    }
+                                    this.ensure_cursor_visible();
+                                    this.clamp_scroll();
                                 }
-                                this.ensure_cursor_visible();
-                                this.clamp_scroll();
-                            }
-                            this.focus = FocusArea::Editor;
+                                this.focus = FocusArea::Editor;
+                            });
                             cx.notify();
                         }))
                         .child(span().class("hit-line").child(format!("{}", line + 1)))

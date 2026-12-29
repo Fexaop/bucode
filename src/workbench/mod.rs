@@ -6,6 +6,7 @@
 //! UI-free under `crate::model`.
 
 mod chat;
+mod cursor_undo;
 mod debug;
 mod editor;
 mod extensions;
@@ -32,8 +33,8 @@ use blenderui::prelude::*;
 
 use crate::model::commands::CommandGroup;
 use crate::model::document::{
-    CaseTransform, DocumentChange, FindMatch, Position, Selection, TextDocument, display_col,
-    raw_col_for_display,
+    CaseTransform, DocumentChange, FindMatch, LineCommentMode, Position, Selection, TextDocument,
+    display_col, raw_col_for_display,
 };
 use crate::model::extension_state::ExtensionState;
 use crate::model::git::GitStatus;
@@ -164,6 +165,8 @@ pub struct FindCache {
     pub version: u64,
     pub query: String,
     pub case_sensitive: bool,
+    pub whole_word: bool,
+    pub regex: bool,
     pub matches: Rc<Vec<FindMatch>>,
 }
 
@@ -176,6 +179,7 @@ impl OpenDoc {
         restore_token: Option<u64>,
     ) -> Self {
         let max_line_cols = compute_max_line_cols(&doc);
+        let history_version = doc.version;
         Self {
             doc,
             scroll_x,
@@ -211,6 +215,9 @@ impl OpenDoc {
             folds: HashSet::new(),
             extra_cursors: Vec::new(),
             extra_selections: Vec::new(),
+            cursor_undo: Vec::new(),
+            cursor_redo: Vec::new(),
+            cursor_history_version: history_version,
         }
     }
 
@@ -264,6 +271,7 @@ impl OpenDoc {
         self.provider_fold_ranges_version = None;
         self.folds.clear();
         self.clear_multi_cursors();
+        self.clear_cursor_history();
     }
 
     pub(super) fn set_inlay_hints(&mut self, version: u64, hints: Vec<InlayHintSpan>) {
@@ -718,6 +726,11 @@ pub struct OpenDoc {
     /// Additional selections for multi-cursor editing (Select Next/All
     /// Occurrences). The document's own selection is the primary selection.
     pub extra_selections: Vec<Selection>,
+    /// Bounded Cursor Undo / Cursor Redo stacks for this document.
+    cursor_undo: Vec<cursor_undo::CursorStackElement>,
+    cursor_redo: Vec<cursor_undo::CursorStackElement>,
+    /// Document content version the cursor history belongs to.
+    cursor_history_version: u64,
 }
 
 impl OpenDoc {
@@ -1830,6 +1843,8 @@ pub struct FindState {
     pub open: bool,
     pub query: String,
     pub case_sensitive: bool,
+    pub whole_word: bool,
+    pub regex: bool,
     pub index: usize,
     pub replace_open: bool,
     pub replace: String,
@@ -1871,6 +1886,9 @@ pub struct Workbench {
     closed_editors: Vec<ClosedEditor>,
     /// Bounded Go Back / Go Forward navigation stack.
     navigation: navigation::NavigationHistory,
+    /// Bumped whenever Cursor Undo/Redo applies a state so enclosing input
+    /// wrappers do not record the restored state as a new transition.
+    cursor_history_epoch: u64,
     /// True while Save All is prompting Save As for dirty untitled buffers.
     pending_save_all: bool,
     /// Startup work (LSP/exthost) and background hydration wait for the first
@@ -2163,6 +2181,7 @@ impl Workbench {
             next_deferred_token: 1,
             closed_editors: Vec::new(),
             navigation: navigation::NavigationHistory::default(),
+            cursor_history_epoch: 0,
             pending_save_all: false,
             first_paint_done: false,
             first_paint_scheduled: false,
@@ -3789,37 +3808,6 @@ impl Workbench {
         self.request_close_tab_in_group(idx, group);
     }
 
-    fn delete_selected_lines(&mut self) {
-        let Some(open) = self.active_doc_mut() else {
-            return;
-        };
-        let (a, b) = open
-            .doc
-            .selected_range()
-            .unwrap_or((open.doc.cursor(), open.doc.cursor()));
-        let first = a.line.min(b.line);
-        let last = a.line.max(b.line).min(open.doc.line_count().saturating_sub(1));
-        let line_count = open.doc.line_count();
-        if first == 0 && last + 1 >= line_count {
-            let end = Position::new(last, open.doc.line_len(last));
-            open.doc.apply_edit(Position::new(0, 0), end, "");
-            open.doc.set_cursor(Position::new(0, 0), false);
-        } else if last + 1 < line_count {
-            let start = Position::new(first, 0);
-            let end = Position::new(last + 1, 0);
-            open.doc.apply_edit(start, end, "");
-            open.doc.set_cursor(Position::new(first.min(open.doc.line_count().saturating_sub(1)), 0), false);
-        } else {
-            let start = Position::new(first.saturating_sub(1), open.doc.line_len(first.saturating_sub(1)));
-            let end = Position::new(last, open.doc.line_len(last));
-            open.doc.apply_edit(start, end, "");
-            open.doc.set_cursor(start, false);
-        }
-        open.refresh_max_line_cols();
-        self.ensure_cursor_visible();
-    }
-
-
     /// Save every dirty buffer. Untitled buffers prompt Save As one at a time.
     fn save_all(&mut self) {
         self.pending_save_all = true;
@@ -4214,6 +4202,10 @@ impl Workbench {
     // ---- commands ---------------------------------------------------------
 
     pub fn execute_command(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_cursor_history(|this| this.execute_command_inner(id, window, cx));
+    }
+
+    fn execute_command_inner(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
         self.editor_tab_menu = None;
         self.context_menu = None;
@@ -4297,7 +4289,10 @@ impl Workbench {
                 }
                 self.ensure_cursor_visible();
             }
-            "edit.delete_line" => self.delete_selected_lines(),
+            "edit.delete_line" => {
+                self.multi_delete_lines();
+                self.ensure_cursor_visible();
+            }
             "edit.insert_line_above" => {
                 if let Some(open) = self.active_doc_mut() {
                     open.doc.insert_line_above();
@@ -4313,9 +4308,7 @@ impl Workbench {
                 self.lsp_after_editor_edit(None, cx);
             }
             "edit.indent_lines" => {
-                let changed = self
-                    .active_doc_mut()
-                    .is_some_and(|open| open.doc.indent_lines());
+                let changed = self.multi_shift_lines(false);
                 if changed {
                     if let Some(open) = self.active_doc_mut() {
                         open.refresh_max_line_cols();
@@ -4325,9 +4318,7 @@ impl Workbench {
                 self.lsp_after_editor_edit(None, cx);
             }
             "edit.outdent_lines" => {
-                let changed = self
-                    .active_doc_mut()
-                    .is_some_and(|open| open.doc.outdent_lines());
+                let changed = self.multi_shift_lines(true);
                 if changed {
                     if let Some(open) = self.active_doc_mut() {
                         open.refresh_max_line_cols();
@@ -4337,47 +4328,19 @@ impl Workbench {
                 self.lsp_after_editor_edit(None, cx);
             }
             "edit.move_line_up" => {
-                let changed = self
-                    .active_doc_mut()
-                    .is_some_and(|open| open.doc.move_lines(false));
-                if changed {
-                    if let Some(open) = self.active_doc_mut() {
-                        open.refresh_max_line_cols();
-                    }
-                }
+                self.multi_move_lines(false);
                 self.ensure_cursor_visible();
             }
             "edit.move_line_down" => {
-                let changed = self
-                    .active_doc_mut()
-                    .is_some_and(|open| open.doc.move_lines(true));
-                if changed {
-                    if let Some(open) = self.active_doc_mut() {
-                        open.refresh_max_line_cols();
-                    }
-                }
+                self.multi_move_lines(true);
                 self.ensure_cursor_visible();
             }
             "edit.copy_line_up" => {
-                let changed = self
-                    .active_doc_mut()
-                    .is_some_and(|open| open.doc.copy_lines(false));
-                if changed {
-                    if let Some(open) = self.active_doc_mut() {
-                        open.refresh_max_line_cols();
-                    }
-                }
+                self.multi_copy_lines(false);
                 self.ensure_cursor_visible();
             }
             "edit.copy_line_down" => {
-                let changed = self
-                    .active_doc_mut()
-                    .is_some_and(|open| open.doc.copy_lines(true));
-                if changed {
-                    if let Some(open) = self.active_doc_mut() {
-                        open.refresh_max_line_cols();
-                    }
-                }
+                self.multi_copy_lines(true);
                 self.ensure_cursor_visible();
             }
             "edit.duplicate_selection" => {
@@ -4535,25 +4498,113 @@ impl Workbench {
             }
             "edit.find" => self.open_find(),
             "edit.replace" => self.open_find_replace(),
+            "editor.action.nextMatchFindAction" => self.find_next_previous(1),
+            "editor.action.previousMatchFindAction" => self.find_next_previous(-1),
             "edit.toggle_comment" => {
-                if let Some(open) = self.active_doc_mut() {
-                    open.doc.toggle_line_comment();
+                let changed = self.multi_line_comment(LineCommentMode::Toggle);
+                if changed {
+                    if let Some(open) = self.active_doc_mut() {
+                        open.refresh_max_line_cols();
+                    }
+                } else {
+                    self.status_message =
+                        Some("Line comments are not supported for this language".into());
                 }
                 self.ensure_cursor_visible();
+                self.lsp_after_editor_edit(None, cx);
+            }
+            "editor.action.addCommentLine" => {
+                let changed = self.multi_line_comment(LineCommentMode::Add);
+                if changed {
+                    if let Some(open) = self.active_doc_mut() {
+                        open.refresh_max_line_cols();
+                    }
+                } else {
+                    self.status_message =
+                        Some("Line comments are not supported for this language".into());
+                }
+                self.ensure_cursor_visible();
+                self.lsp_after_editor_edit(None, cx);
+            }
+            "editor.action.removeCommentLine" => {
+                let changed = self.multi_line_comment(LineCommentMode::Remove);
+                if changed {
+                    if let Some(open) = self.active_doc_mut() {
+                        open.refresh_max_line_cols();
+                    }
+                }
+                self.ensure_cursor_visible();
+                self.lsp_after_editor_edit(None, cx);
             }
             "edit.toggle_block_comment" => {
-                if let Some(open) = self.active_doc_mut() {
-                    open.doc.toggle_block_comment();
+                let changed = self
+                    .active_doc()
+                    .is_some_and(|open| open.doc.language.block_comment().is_some());
+                let applied = self
+                    .active_doc_mut()
+                    .is_some_and(|open| open.doc.toggle_block_comment());
+                if applied {
+                    if let Some(open) = self.active_doc_mut() {
+                        open.refresh_max_line_cols();
+                    }
+                } else if !changed {
+                    self.status_message =
+                        Some("Block comments are not supported for this language".into());
                 }
                 self.ensure_cursor_visible();
+                self.lsp_after_editor_edit(None, cx);
             }
             "selection.select_all" => {
                 if let Some(open) = self.active_doc_mut() {
                     open.doc.select_all();
                 }
             }
+            "cursorUndo" | "cursorRedo" => {
+                let applied = if let Some(open) = self.active_doc_mut() {
+                    if id == "cursorUndo" {
+                        open.cursor_undo()
+                    } else {
+                        open.cursor_redo()
+                    }
+                } else {
+                    false
+                };
+                if applied {
+                    self.cursor_history_epoch = self.cursor_history_epoch.wrapping_add(1);
+                    self.clamp_scroll();
+                    self.schedule_session_save();
+                }
+            }
             "editor.action.addSelectionToNextFindMatch" => {
                 self.add_selection_to_next_find_match();
+                self.ensure_cursor_visible();
+            }
+            "editor.action.addSelectionToPreviousFindMatch" => {
+                self.add_selection_to_previous_find_match();
+                self.ensure_cursor_visible();
+            }
+            "editor.action.moveSelectionToNextFindMatch" => {
+                self.move_selection_to_next_find_match();
+                self.ensure_cursor_visible();
+            }
+            "editor.action.moveSelectionToPreviousFindMatch" => {
+                self.move_selection_to_previous_find_match();
+                self.ensure_cursor_visible();
+            }
+            "editor.action.focusNextCursor" => {
+                self.focus_next_cursor();
+                self.ensure_cursor_visible();
+            }
+            "editor.action.focusPreviousCursor" => {
+                self.focus_previous_cursor();
+                self.ensure_cursor_visible();
+            }
+            "editor.action.addCursorsToBottom" => {
+                self.add_cursors_to_bottom();
+                self.ensure_cursor_visible();
+            }
+            "editor.action.addCursorsToTop" => {
+                self.add_cursors_to_top();
                 self.ensure_cursor_visible();
             }
             "editor.action.selectHighlights" => {
@@ -4761,10 +4812,15 @@ impl Workbench {
             "editor.toggle_fold" => self.toggle_fold_at_cursor(),
             "editor.fold_all" => self.fold_all(),
             "editor.unfold_all" => self.unfold_all(),
+            "expandLineSelection" => self.expand_line_selection(),
             "editor.expand_selection_range" => self.expand_selection_range(cx),
             "editor.shrink_selection_range" => self.shrink_selection_range(cx),
-            "editor.add_cursor_above" => self.add_cursor_vertical(-1),
-            "editor.add_cursor_below" => self.add_cursor_vertical(1),
+            "editor.action.insertCursorAbove" | "editor.add_cursor_above" => {
+                self.add_cursor_vertical(-1)
+            }
+            "editor.action.insertCursorBelow" | "editor.add_cursor_below" => {
+                self.add_cursor_vertical(1)
+            }
             "go.to_line" => self.open_input(InputPurpose::GoToLine, "Go to Line/Column", ""),
             "go.line_start" => self.editor_motion(crate::model::document::Motion::Home, false),
             "go.line_end" => self.editor_motion(crate::model::document::Motion::End, false),
@@ -4878,6 +4934,10 @@ impl Workbench {
     }
 
     fn submit_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_cursor_history(|this| this.submit_input_inner(window, cx));
+    }
+
+    fn submit_input_inner(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Overlay::Input(state) = std::mem::replace(&mut self.overlay, Overlay::None) else {
             return;
         };
@@ -5486,42 +5546,6 @@ impl Workbench {
         let Some(open) = self.active_doc_mut() else { return };
         let primary = open.doc.cursor();
         open.doc.set_cursor(primary, false);
-        if pos != primary && !open.extra_cursors.contains(&pos) {
-            open.extra_cursors.push(pos);
-        }
-        self.ensure_cursor_visible();
-    }
-
-    /// Add a cursor one line above (`delta < 0`) or below (`delta > 0`) the
-    /// outermost existing cursor, matching its column where possible.
-    pub fn add_cursor_vertical(&mut self, delta: isize) {
-        let Some(open) = self.active_doc_mut() else { return };
-        let primary = open.doc.cursor();
-        open.doc.set_cursor(primary, false);
-        let line_count = open.doc.line_count();
-        let mut cursors: Vec<Position> = vec![primary];
-        for &p in &open.extra_cursors {
-            if p != primary && !cursors.contains(&p) {
-                cursors.push(p);
-            }
-        }
-        let (from_line, new_line) = if delta > 0 {
-            let low = cursors.iter().map(|p| p.line).max().unwrap_or(0);
-            (low, low + 1)
-        } else {
-            let high = cursors.iter().map(|p| p.line).min().unwrap_or(0);
-            (high, high.saturating_sub(1))
-        };
-        if new_line == from_line || new_line >= line_count {
-            return;
-        }
-        let from_pos = cursors
-            .iter()
-            .find(|p| p.line == from_line)
-            .copied()
-            .unwrap_or(primary);
-        let new_line_len = open.doc.line_len(new_line);
-        let pos = Position::new(new_line, from_pos.col.min(new_line_len));
         if pos != primary && !open.extra_cursors.contains(&pos) {
             open.extra_cursors.push(pos);
         }

@@ -124,6 +124,30 @@ pub struct FindMatch {
     pub end: Position,
 }
 
+/// Options for document find matching, mirroring the find widget's toggles.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FindOptions {
+    pub case_sensitive: bool,
+    pub whole_word: bool,
+    pub regex: bool,
+}
+
+#[inline]
+pub(crate) fn is_word_boundary(text: &str, start: usize, end: usize) -> bool {
+    let before = text[..start].chars().next_back();
+    let after = text[end..].chars().next();
+    let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    !word(before) && !word(after)
+}
+
+#[inline]
+pub(crate) fn is_word_boundary_bytes(text: &[u8], start: usize, end: usize) -> bool {
+    let word = |b: Option<&u8>| {
+        b.is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'_')
+    };
+    !word(start.checked_sub(1).and_then(|i| text.get(i))) && !word(text.get(end))
+}
+
 /// Target case for `TextDocument::transform_case`, matching VS Code's
 /// `editor.action.transformTo*` actions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -595,6 +619,14 @@ struct ShiftEdit {
     line: usize,
     end_col: usize,
     text: String,
+}
+
+/// Line-comment command mode matching VS Code's LineCommentCommand.Type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LineCommentMode {
+    Toggle,
+    Add,
+    Remove,
 }
 
 fn first_non_whitespace_index(line: &str) -> Option<usize> {
@@ -1136,8 +1168,64 @@ impl TextDocument {
     }
 
     pub fn find_all(&self, query: &str, case_sensitive: bool, limit: usize) -> Vec<FindMatch> {
+        self.find_all_with_options(
+            query,
+            FindOptions {
+                case_sensitive,
+                ..Default::default()
+            },
+            limit,
+        )
+    }
+
+    /// Find matches honoring the find widget's case, whole-word, and regular
+    /// expression options. The default literal path remains unchanged so the
+    /// large-file search benchmark keeps its fast scanner.
+    pub fn find_all_with_options(
+        &self,
+        query: &str,
+        options: FindOptions,
+        limit: usize,
+    ) -> Vec<FindMatch> {
         let mut out = Vec::new();
         if query.is_empty() || limit == 0 {
+            return out;
+        }
+        let FindOptions {
+            case_sensitive,
+            whole_word,
+            regex,
+        } = options;
+        if regex {
+            let pattern: Cow<'_, str> = if case_sensitive {
+                Cow::Borrowed(query)
+            } else {
+                Cow::Owned(format!("(?i){query}"))
+            };
+            let Ok(regex) = fancy_regex::Regex::new(&pattern) else {
+                return out;
+            };
+            self.rope.for_each_line_while(|li, line| {
+                for found in regex.find_iter(line).flatten() {
+                    let (bstart, bend) = (found.start(), found.end());
+                    if bend <= bstart {
+                        continue;
+                    }
+                    if whole_word && !is_word_boundary(line, bstart, bend) {
+                        continue;
+                    }
+                    let start_col = line[..bstart].chars().count();
+                    let end_col = line[..bend].chars().count();
+                    out.push(FindMatch {
+                        start: Position::new(li, start_col),
+                        end: Position::new(li, end_col),
+                    });
+                    if out.len() >= limit {
+                        return false;
+                    }
+                }
+                true
+            });
             return out;
         }
         let ascii_ci = !case_sensitive && query.is_ascii();
@@ -1174,6 +1262,10 @@ impl TextDocument {
                         from = bstart + 1;
                         continue;
                     }
+                    if whole_word && !is_word_boundary_bytes(hay, bstart, bend) {
+                        from = bend.max(bstart + 1);
+                        continue;
+                    }
                     out.push(FindMatch {
                         start: Position::new(li, bstart),
                         end: Position::new(li, bend),
@@ -1199,6 +1291,12 @@ impl TextDocument {
                     cursor_col += line[cursor_byte..bstart].chars().count();
                     let start_col = cursor_col;
                     let end_col = start_col + needle_chars;
+                    from = bend.max(bstart + 1);
+                    cursor_byte = from;
+                    cursor_col = end_col;
+                    if whole_word && !is_word_boundary(line, bstart, bend) {
+                        continue;
+                    }
                     out.push(FindMatch {
                         start: Position::new(li, start_col),
                         end: Position::new(li, end_col),
@@ -1206,9 +1304,6 @@ impl TextDocument {
                     if out.len() >= limit {
                         return false;
                     }
-                    from = bend.max(bstart + 1);
-                    cursor_byte = from;
-                    cursor_col = end_col;
                 }
                 return true;
             }
@@ -1224,6 +1319,14 @@ impl TextDocument {
                 }
             }
             let line_chars = folded_orig.len();
+            let orig_char_bytes: Vec<usize> = if whole_word {
+                line.char_indices()
+                    .map(|(byte, _)| byte)
+                    .chain(std::iter::once(line.len()))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let hay = folded.as_bytes();
             let mut from = 0usize;
             let mut cursor_byte = 0usize;
@@ -1245,6 +1348,22 @@ impl TextDocument {
                     .get(folded_end.saturating_sub(1))
                     .map(|orig| orig + 1)
                     .unwrap_or(start_col);
+                from = bend.max(bstart + 1);
+                cursor_byte = from;
+                folded_cursor = folded_end;
+                if whole_word {
+                    let orig_start = orig_char_bytes
+                        .get(start_col)
+                        .copied()
+                        .unwrap_or(line.len());
+                    let orig_end = orig_char_bytes
+                        .get(end_col)
+                        .copied()
+                        .unwrap_or(line.len());
+                    if !is_word_boundary(line, orig_start, orig_end) {
+                        continue;
+                    }
+                }
                 out.push(FindMatch {
                     start: Position::new(li, start_col),
                     end: Position::new(li, end_col),
@@ -1252,9 +1371,6 @@ impl TextDocument {
                 if out.len() >= limit {
                     return false;
                 }
-                from = bend.max(bstart + 1);
-                cursor_byte = from;
-                folded_cursor = folded_end;
             }
             true
         });
@@ -1332,9 +1448,15 @@ impl TextDocument {
         self.break_coalesce();
     }
 
-    pub fn move_cursor(&mut self, motion: Motion, extend: bool) {
-        self.break_coalesce();
-        let old = self.selection.cursor;
+    /// Compute the cursor destination for `motion` from `old`, preserving a
+    /// vertical goal column across short lines. Returns the clamped position
+    /// and the goal column to remember for the next vertical motion.
+    pub(crate) fn motion_target(
+        &self,
+        old: Position,
+        motion: Motion,
+        goal_col: Option<usize>,
+    ) -> (Position, Option<usize>) {
         let line_count = self.rope.line_count();
         let mut goal: Option<usize> = None;
         let new = match motion {
@@ -1357,7 +1479,7 @@ impl TextDocument {
                 }
             }
             Motion::Up => {
-                let g = self.goal_col.unwrap_or(old.col);
+                let g = goal_col.unwrap_or(old.col);
                 goal = Some(g);
                 if old.line > 0 {
                     Position::new(old.line - 1, g.min(self.line_len(old.line - 1)))
@@ -1366,7 +1488,7 @@ impl TextDocument {
                 }
             }
             Motion::Down => {
-                let g = self.goal_col.unwrap_or(old.col);
+                let g = goal_col.unwrap_or(old.col);
                 goal = Some(g);
                 if old.line + 1 < line_count {
                     Position::new(old.line + 1, g.min(self.line_len(old.line + 1)))
@@ -1400,7 +1522,13 @@ impl TextDocument {
                 Position::new(target, old.col.min(self.line_len(target)))
             }
         };
-        let new = self.clamp_pos(new);
+        (self.clamp_pos(new), goal)
+    }
+
+    pub fn move_cursor(&mut self, motion: Motion, extend: bool) {
+        self.break_coalesce();
+        let old = self.selection.cursor;
+        let (new, goal) = self.motion_target(old, motion, self.goal_col);
         if extend {
             if self.selection.is_empty() {
                 self.selection.anchor = old;
@@ -1493,6 +1621,325 @@ impl TextDocument {
         self.break_coalesce();
     }
 
+    /// Word range under a cursor for smart selection, honoring the language
+    /// word pattern. Unlike `select_word_at` this does not fall back to
+    /// punctuation or whitespace runs.
+    fn smart_select_word_at(&self, pos: Position) -> Option<(Position, Position)> {
+        let pos = self.clamp_pos(pos);
+        let pattern = self
+            .language
+            .language_configuration()
+            .and_then(|c| c.word_pattern.clone());
+        let is_word = |c: char| is_word_char_with(c, pattern.as_ref());
+        let len = self.line_len(pos.line);
+        if len == 0 {
+            return None;
+        }
+        let line_start = self.rope.line_start(pos.line);
+        let at = |i: usize| self.rope.char_at(line_start + i).unwrap_or('\0');
+        let idx = if pos.col < len && is_word(at(pos.col)) {
+            pos.col
+        } else if pos.col > 0 && is_word(at(pos.col - 1)) {
+            pos.col - 1
+        } else {
+            return None;
+        };
+        let mut s = idx;
+        let mut e = idx + 1;
+        while s > 0 && is_word(at(s - 1)) {
+            s -= 1;
+        }
+        while e < len && is_word(at(e)) {
+            e += 1;
+        }
+        Some((Position::new(pos.line, s), Position::new(pos.line, e)))
+    }
+
+    /// VS Code's `WordSelectionRangeProvider` subword split: camelCase
+    /// humps plus `_`/`-` boundaries.
+    fn smart_select_subword_range(
+        &self,
+        word: (Position, Position),
+        pos: Position,
+    ) -> Option<(Position, Position)> {
+        let (start_pos, end_pos) = word;
+        if start_pos.line != end_pos.line {
+            return None;
+        }
+        let line = self.line(start_pos.line);
+        let chars: Vec<char> = line
+            .chars()
+            .skip(start_pos.col)
+            .take(end_pos.col.saturating_sub(start_pos.col))
+            .collect();
+        if chars.is_empty() {
+            return None;
+        }
+        let offset = pos.col.saturating_sub(start_pos.col).min(chars.len());
+        let mut start = offset as isize;
+        let mut last: Option<char> = None;
+        while start >= 0 {
+            let ch = chars.get(start as usize).copied();
+            if start as usize != offset {
+                if matches!(ch, Some('_') | Some('-')) {
+                    break;
+                }
+            }
+            if let (Some(c), Some(l)) = (ch, last) {
+                if c.is_ascii_lowercase() && l.is_ascii_uppercase() {
+                    break;
+                }
+            }
+            last = ch;
+            start -= 1;
+        }
+        let sub_start = (start + 1) as usize;
+        let mut end = offset;
+        while end < chars.len() {
+            let ch = chars[end];
+            if ch.is_ascii_uppercase() && last.is_some_and(|l| l.is_ascii_lowercase()) {
+                break;
+            }
+            if ch == '_' || ch == '-' {
+                break;
+            }
+            last = Some(ch);
+            end += 1;
+        }
+        if sub_start < end {
+            Some((
+                Position::new(start_pos.line, start_pos.col + sub_start),
+                Position::new(start_pos.line, start_pos.col + end),
+            ))
+        } else {
+            None
+        }
+    }
+
+    fn first_non_whitespace_col(&self, line: usize) -> Option<usize> {
+        self.line(line)
+            .chars()
+            .position(|c| c != ' ' && c != '\t')
+    }
+
+    /// 0-based exclusive end column of the last non-whitespace character,
+    /// matching VS Code's `getLineLastNonWhitespaceColumn` (1-based).
+    fn last_non_whitespace_end_col(&self, line: usize) -> Option<usize> {
+        let text = self.line(line);
+        let total = text.chars().count();
+        text.chars()
+            .rev()
+            .enumerate()
+            .find(|(_, c)| *c != ' ' && *c != '\t')
+            .map(|(rev, _)| total - rev)
+    }
+
+    fn push_bracket_selection_ranges(
+        &self,
+        pos: Position,
+        pairs: &[(char, char)],
+        out: &mut Vec<(Position, Position)>,
+    ) {
+        const BRACKET_SCAN_LIMIT: usize = 300_000;
+        let char_len = self.char_len();
+        let origin = self.offset_of(pos).min(char_len);
+        let mut pending: std::collections::HashMap<char, std::collections::VecDeque<(Position, Position)>> =
+            std::collections::HashMap::new();
+        let mut counts: std::collections::HashMap<char, i32> =
+            std::collections::HashMap::new();
+
+        // Scan right: collect closing brackets that have no matching opener to
+        // their right. These are candidates for enclosing pairs.
+        let right_end = origin.saturating_add(BRACKET_SCAN_LIMIT).min(char_len);
+        let mut off = origin;
+        while off < right_end {
+            let Some(ch) = self.rope.char_at(off) else {
+                break;
+            };
+            if let Some((open, _)) = pairs.iter().find(|(open, _)| *open == ch) {
+                *counts.entry(*open).or_insert(0) += 1;
+            } else if let Some((open, _)) = pairs.iter().find(|(_, close)| *close == ch) {
+                let count = counts.entry(*open).or_insert(0);
+                *count -= 1;
+                if *count < 0 {
+                    *count = 0;
+                    let start = self.position_of_offset(off);
+                    let end = self.position_of_offset(off + 1);
+                    pending.entry(*open).or_default().push_back((start, end));
+                }
+            }
+            off += 1;
+        }
+
+        // Scan left from the cursor: match opening brackets against the
+        // closing brackets collected on the right.
+        counts.clear();
+        let left_start = origin.saturating_sub(BRACKET_SCAN_LIMIT);
+        let mut off = origin;
+        while off > left_start {
+            off -= 1;
+            let Some(ch) = self.rope.char_at(off) else {
+                continue;
+            };
+            if let Some((open, _)) = pairs.iter().find(|(_, close)| *close == ch) {
+                *counts.entry(*open).or_insert(0) += 1;
+            } else if let Some((open, _)) = pairs.iter().find(|(open, _)| *open == ch) {
+                let count = counts.entry(*open).or_insert(0);
+                *count -= 1;
+                if *count < 0 {
+                    *count = 0;
+                    if let Some(closing) = pending
+                        .get_mut(open)
+                        .and_then(|queue| queue.pop_front())
+                    {
+                        let open_start = self.position_of_offset(off);
+                        let open_end = self.position_of_offset(off + 1);
+                        let inner = (open_end, closing.0);
+                        let outer = (open_start, closing.1);
+                        out.push(inner);
+                        out.push(outer);
+                        self.push_bracket_leading(outer, out);
+                    }
+                }
+            }
+        }
+    }
+
+    fn push_bracket_leading(&self, bracket: (Position, Position), out: &mut Vec<(Position, Position)>) {
+        if bracket.0.line == bracket.1.line {
+            return;
+        }
+        let start_line = bracket.0.line;
+        if let Some(col) = self.first_non_whitespace_col(start_line) {
+            if col != bracket.0.col {
+                out.push((Position::new(start_line, col), bracket.1));
+                out.push((Position::new(start_line, 0), bracket.1));
+            }
+        }
+        if start_line > 0 {
+            let above = start_line - 1;
+            if let Some(col) = self.first_non_whitespace_col(above) {
+                let last_col = self.last_non_whitespace_end_col(above);
+                if col == bracket.0.col && last_col.is_some_and(|end| end != col) {
+                    out.push((Position::new(above, col), bracket.1));
+                    out.push((Position::new(above, 0), bracket.1));
+                }
+            }
+        }
+    }
+
+    /// Local fallback matching VS Code smart-select (`expandSelection` /
+    /// `shrinkSelection`) when no language server or extension provider is
+    /// available. Returns nested ranges from innermost to outermost.
+    pub(crate) fn local_selection_ranges(&self, pos: Position) -> Vec<(Position, Position)> {
+        let pos = self.clamp_pos(pos);
+        let mut raw: Vec<(Position, Position)> = Vec::new();
+        let config = self.language.language_configuration();
+        let pairs: Vec<(char, char)> = match config.as_ref().and_then(|c| c.brackets.as_deref()) {
+            Some(list) => list
+                .iter()
+                .filter_map(|(open, close)| {
+                    let mut o = open.chars();
+                    let mut c = close.chars();
+                    let open_ch = o.next()?;
+                    let close_ch = c.next()?;
+                    (o.next().is_none() && c.next().is_none())
+                        .then_some((open_ch, close_ch))
+                })
+                .collect(),
+            None => builtin_bracket_pairs()
+                .iter()
+                .filter_map(|(open, close)| {
+                    Some((open.chars().next()?, close.chars().next()?))
+                })
+                .collect(),
+        };
+        if !pairs.is_empty() {
+            self.push_bracket_selection_ranges(pos, &pairs, &mut raw);
+        }
+        if let Some(word) = self.smart_select_word_at(pos) {
+            if let Some(sub) = self.smart_select_subword_range(word, pos) {
+                raw.push(sub);
+            }
+            raw.push(word);
+        }
+        let line_len = self.line_len(pos.line);
+        if line_len > 0
+            && self.line(pos.line).chars().all(|c| c == ' ' || c == '\t')
+        {
+            raw.push((
+                Position::new(pos.line, 0),
+                Position::new(pos.line, line_len),
+            ));
+        }
+        let last_line = self.line_count().saturating_sub(1);
+        raw.push((
+            Position::new(0, 0),
+            Position::new(last_line, self.line_len(last_line)),
+        ));
+
+        raw.retain(|&(start, end)| start <= pos && pos <= end);
+        raw.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let mut chain: Vec<(Position, Position)> = Vec::with_capacity(raw.len());
+        for range in raw {
+            let Some(&last) = chain.last() else {
+                chain.push(range);
+                continue;
+            };
+            if range != last && range.0 <= last.0 && last.1 <= range.1 {
+                chain.push(range);
+            }
+        }
+        let Some(&first) = chain.first() else {
+            return chain;
+        };
+        let mut out = Vec::with_capacity(chain.len() + 2);
+        out.push(first);
+        for pair in chain.windows(2) {
+            let prev = pair[0];
+            let cur = pair[1];
+            if cur.0.line != prev.0.line || cur.1.line != prev.1.line {
+                let no_ws = match (
+                    self.first_non_whitespace_col(prev.0.line),
+                    self.last_non_whitespace_end_col(prev.1.line),
+                ) {
+                    (Some(s), Some(e)) => Some((
+                        Position::new(prev.0.line, s),
+                        Position::new(prev.1.line, e),
+                    )),
+                    _ => None,
+                };
+                if let Some(no_ws) = no_ws {
+                    if no_ws != prev
+                        && no_ws.0 <= prev.0
+                        && prev.1 <= no_ws.1
+                        && cur.0 <= no_ws.0
+                        && no_ws.1 <= cur.1
+                        && cur != no_ws
+                    {
+                        out.push(no_ws);
+                    }
+                }
+                let full = (
+                    Position::new(prev.0.line, 0),
+                    Position::new(prev.1.line, self.line_len(prev.1.line)),
+                );
+                if full != prev
+                    && full.0 <= prev.0
+                    && prev.1 <= full.1
+                    && no_ws != Some(full)
+                    && cur.0 <= full.0
+                    && full.1 <= cur.1
+                    && cur != full
+                {
+                    out.push(full);
+                }
+            }
+            out.push(cur);
+        }
+        out
+    }
+
     pub fn select_word_at(&mut self, pos: Position) {
         let pos = self.clamp_pos(pos);
         let pattern = self
@@ -1557,9 +2004,37 @@ impl TextDocument {
         self.break_coalesce();
     }
 
+    /// Expand the primary selection to the next line (VS Code's
+    /// `expandLineSelection` / Ctrl+L). The anchor moves to the start of the
+    /// first selected line and the end grows one line down, stopping at the
+    /// end of the last line.
+    pub fn expand_line_selection(&mut self) {
+        let next = self.expand_line_selection_state(self.selection);
+        self.selection = next;
+        self.goal_col = None;
+        self.break_coalesce();
+    }
+
+    pub(crate) fn expand_line_selection_state(&self, selection: Selection) -> Selection {
+        let line_count = self.line_count();
+        if line_count == 0 {
+            return selection;
+        }
+        let (start, end) = selection.normalized();
+        let start_line = start.line.min(line_count - 1);
+        let end_line = end.line.min(line_count - 1);
+        let anchor = Position::new(start_line, 0);
+        let cursor = if end_line + 1 >= line_count {
+            Position::new(end_line, self.line_len(end_line))
+        } else {
+            Position::new(end_line + 1, 0)
+        };
+        Selection::between(anchor, cursor)
+    }
+
     // ---- editing ----------------------------------------------------------
 
-    fn end_of_text(start: Position, text: &str) -> Position {
+    pub(crate) fn end_of_text(start: Position, text: &str) -> Position {
         let newlines = memchr::memchr_iter(b'\n', text.as_bytes()).count();
         if newlines == 0 {
             Position::new(start.line, start.col + text.chars().count())
@@ -2284,34 +2759,76 @@ impl TextDocument {
     /// Comment or uncomment the selected lines (or the current line) using the
     /// language's line-comment prefix. Returns false for languages without one.
     pub fn toggle_line_comment(&mut self) -> bool {
+        self.line_comment_selection(LineCommentMode::Toggle)
+    }
+
+    /// Add a line comment to the selected/current lines even when already
+    /// commented (`editor.action.addCommentLine`).
+    pub fn add_line_comment(&mut self) -> bool {
+        self.line_comment_selection(LineCommentMode::Add)
+    }
+
+    /// Remove a line comment from the selected/current lines when present
+    /// (`editor.action.removeCommentLine`).
+    pub fn remove_line_comment(&mut self) -> bool {
+        self.line_comment_selection(LineCommentMode::Remove)
+    }
+
+    fn line_comment_selection(&mut self, mode: LineCommentMode) -> bool {
+        let mut state = [self.selection];
+        if !self.line_comment_multi(&mut state, mode) {
+            return false;
+        }
+        self.selection = state[0];
+        true
+    }
+
+    /// Apply a line-comment operation across one or more selections as a
+    /// single atomic edit. `states[0]` is the primary selection.
+    pub(crate) fn line_comment_multi(
+        &mut self,
+        states: &mut [Selection],
+        mode: LineCommentMode,
+    ) -> bool {
         let Some(prefix) = self.language.line_comment() else {
             return false;
         };
         let prefix_core = prefix.trim_end();
-        if prefix_core.is_empty() {
+        if prefix_core.is_empty() || states.is_empty() {
             return false;
         }
         let no_indent = self
             .language
             .language_configuration()
             .is_some_and(|config| config.line_comment_no_indent);
-        let (first, last) = match self.selected_range() {
-            Some((s, e)) => {
-                let mut last = e.line;
-                if e.col == 0 && e.line > s.line {
-                    last -= 1;
-                }
-                (s.line, last)
-            }
-            None => (self.cursor().line, self.cursor().line),
-        };
-        let start = Position::new(first, 0);
-        let end = Position::new(last, self.line_len(last));
-        let old = self.slice(start, end);
-        let old_lines: Vec<&str> = old.split('\n').collect();
+        let prefix_chars = prefix.chars().count();
+        let last_doc_line = self.line_count().saturating_sub(1);
 
-        // Character column of `prefix_core` when it follows only leading
-        // whitespace on `line`.
+        #[derive(Clone, Copy)]
+        enum Change {
+            None,
+            Insert { at: usize, count: usize },
+            Remove { at: usize, count: usize },
+        }
+
+        let mut ranges: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(states.len());
+        for (index, state) in states.iter().enumerate() {
+            let (s, e) = state.normalized();
+            let s = self.clamp_pos(s);
+            let e = self.clamp_pos(e);
+            let first = s.line.min(last_doc_line);
+            let mut last = e.line.min(last_doc_line);
+            if e.col == 0 && e.line > s.line {
+                last = last.saturating_sub(1).max(first);
+            }
+            if last < first {
+                last = first;
+            }
+            ranges.push((first, last, s.col, index));
+        }
+        let mut order: Vec<usize> = (0..ranges.len()).collect();
+        order.sort_by_key(|&i| (ranges[i].0, ranges[i].2, ranges[i].3));
+
         let comment_start = |line: &str| -> Option<usize> {
             let trimmed = line.trim_start();
             if !trimmed.starts_with(prefix_core) {
@@ -2320,92 +2837,115 @@ impl TextDocument {
             Some(line[..line.len() - trimmed.len()].chars().count())
         };
 
-        let non_empty: Vec<usize> = old_lines
-            .iter()
-            .enumerate()
-            .filter(|(_, line)| !line.trim().is_empty())
-            .map(|(i, _)| i)
-            .collect();
-        let all_commented = !non_empty.is_empty()
-            && non_empty
-                .iter()
-                .all(|&i| comment_start(old_lines[i]).is_some());
-
-        #[derive(Clone, Copy)]
-        enum Change {
-            None,
-            Insert { at: usize, count: usize },
-            Remove { at: usize, count: usize },
-        }
-        let prefix_chars = prefix.chars().count();
-        let mut changes: Vec<Change> = Vec::with_capacity(old_lines.len());
-        let new_lines: Vec<String> = old_lines
-            .iter()
-            .map(|line| {
-                if all_commented {
-                    let Some(indent_chars) = comment_start(line) else {
-                        changes.push(Change::None);
-                        return (*line).to_string();
-                    };
-                    let byte_at = byte_of_col(line, indent_chars);
-                    let rest = &line[byte_at..];
-                    let mut cut = prefix_core.len();
-                    if rest[cut..].starts_with(' ') {
-                        cut += 1;
+        // Claim overlapping lines once in document order so a shared line
+        // never receives two comment edits.
+        let mut changes: std::collections::BTreeMap<usize, Change> =
+            std::collections::BTreeMap::new();
+        for &i in &order {
+            let (first, last, _, _) = ranges[i];
+            let active_lines: Vec<usize> = (first..=last)
+                .filter(|line| !changes.contains_key(line))
+                .collect();
+            if active_lines.is_empty() {
+                continue;
+            }
+            let mut has_non_empty = false;
+            let mut all_commented = true;
+            for &line_idx in &active_lines {
+                let line = self.line_owned(line_idx);
+                if line.trim().is_empty() {
+                    continue;
+                }
+                has_non_empty = true;
+                if comment_start(&line).is_none() {
+                    all_commented = false;
+                }
+            }
+            let should_remove = match mode {
+                LineCommentMode::Toggle => has_non_empty && all_commented,
+                LineCommentMode::Add => false,
+                LineCommentMode::Remove => true,
+            };
+            for &line_idx in &active_lines {
+                let line = self.line_owned(line_idx);
+                let change = if should_remove {
+                    match comment_start(&line) {
+                        Some(indent_chars) => {
+                            let byte_at = byte_of_col(&line, indent_chars);
+                            let rest = &line[byte_at..];
+                            let mut cut = prefix_core.len();
+                            if rest[cut..].starts_with(' ') {
+                                cut += 1;
+                            }
+                            let removed_chars = rest[..cut].chars().count();
+                            Change::Remove {
+                                at: indent_chars,
+                                count: removed_chars,
+                            }
+                        }
+                        None => Change::None,
                     }
-                    let removed_chars = rest[..cut].chars().count();
-                    changes.push(Change::Remove {
-                        at: indent_chars,
-                        count: removed_chars,
-                    });
-                    format!("{}{}", &line[..byte_at], &line[byte_at + cut..])
                 } else {
                     let indent_chars = line.chars().take_while(|ch| ch.is_whitespace()).count();
                     let insert_col = if no_indent { 0 } else { indent_chars };
-                    let byte = byte_of_col(line, insert_col);
-                    changes.push(Change::Insert {
+                    Change::Insert {
                         at: insert_col,
                         count: prefix_chars,
-                    });
-                    format!("{}{}{}", &line[..byte], prefix, &line[byte..])
-                }
-            })
-            .collect();
-        let new = new_lines.join("\n");
-        let adjust = |p: Position| -> Position {
-            if p.line < first || p.line > last {
-                return p;
+                    }
+                };
+                changes.insert(line_idx, change);
             }
-            match changes
-                .get(p.line - first)
-                .copied()
-                .unwrap_or(Change::None)
-            {
-                Change::None => p,
-                Change::Insert { at, count } => Position::new(
-                    p.line,
-                    if p.col >= at { p.col + count } else { p.col },
-                ),
+        }
+
+        let mut edits: Vec<(Position, Position, &str)> = Vec::new();
+        for (&line_idx, change) in &changes {
+            match change {
+                Change::None => {}
+                Change::Insert { at, .. } => {
+                    let pos = Position::new(line_idx, *at);
+                    edits.push((pos, pos, prefix));
+                }
                 Change::Remove { at, count } => {
+                    edits.push((
+                        Position::new(line_idx, *at),
+                        Position::new(line_idx, at + count),
+                        "",
+                    ));
+                }
+            }
+        }
+        if edits.is_empty() {
+            return false;
+        }
+
+        let adjust = |p: Position| -> Position {
+            match changes.get(&p.line) {
+                Some(Change::Insert { at, count }) => Position::new(
+                    p.line,
+                    if p.col >= *at { p.col + count } else { p.col },
+                ),
+                Some(Change::Remove { at, count }) => {
                     if p.col >= at + count {
                         Position::new(p.line, p.col - count)
-                    } else if p.col > at {
-                        Position::new(p.line, at)
+                    } else if p.col > *at {
+                        Position::new(p.line, *at)
                     } else {
                         p
                     }
                 }
+                _ => p,
             }
         };
-        let anchor = adjust(self.selection.anchor);
-        let cursor = adjust(self.selection.cursor);
-        self.commit(
-            start,
-            end,
-            &new,
-            Selection::between(anchor, cursor),
-            Coalesce::None,
-        );
+        let mapped: Vec<Selection> = states
+            .iter()
+            .map(|state| Selection::between(adjust(state.anchor), adjust(state.cursor)))
+            .collect();
+        if !self.apply_edits_atomic(&edits, mapped[0]) {
+            return false;
+        }
+        for (state, result) in states.iter_mut().zip(mapped) {
+            *state = result;
+        }
         true
     }
 
@@ -3236,46 +3776,31 @@ impl TextDocument {
         None
     }
 
-    fn shift_lines(
-        &mut self,
+    fn compute_shift_edits(
+        &self,
+        lines: &[usize],
+        should_indent_empty: &[bool],
         is_unshift: bool,
         tab_size: usize,
         indent_size: usize,
         insert_spaces: bool,
         use_tab_stops: bool,
-    ) -> bool {
+    ) -> Vec<ShiftEdit> {
         let tab_size = tab_size.max(1);
         let indent_size = indent_size.max(1);
-        let original = self.selection;
-        let (selection_start, selection_end) = original.normalized();
-        let selection_start = self.clamp_pos(selection_start);
-        let selection_end = self.clamp_pos(selection_end);
-        let last_line = self.line_count().saturating_sub(1);
-        let start_line = selection_start.line.min(last_line);
-        let mut end_line = selection_end.line.min(last_line);
-        if selection_end.col == 0 && start_line != end_line {
-            end_line -= 1;
-        }
-        let should_indent_empty_lines = start_line == end_line;
-        let mut use_last_edit_range = false;
-        let mut selection_start_stays_put = false;
         let mut edits: Vec<ShiftEdit> = Vec::new();
         let config = self.language.language_configuration();
 
         if use_tab_stops {
-            // Indenting or outdenting on a whitespace-only line places the
-            // cursor at the end of the resulting indentation.
-            if original.is_empty()
-                && self
-                    .line(start_line)
-                    .chars()
-                    .all(|ch| ch.is_whitespace())
-            {
-                use_last_edit_range = true;
-            }
-
             let mut previous_line_extra_spaces = 0usize;
-            for line_idx in start_line..=end_line {
+            let mut previous_line: Option<usize> = None;
+            for (index, &line_idx) in lines.iter().enumerate() {
+                if previous_line.is_some_and(|prev| prev + 1 != line_idx) {
+                    previous_line_extra_spaces = 0;
+                }
+                previous_line = Some(line_idx);
+                let should_indent_empty_lines =
+                    should_indent_empty.get(index).copied().unwrap_or(false);
                 let mut extra_spaces = 0usize;
                 let line_text = self.line_owned(line_idx);
                 let line_len = line_text.chars().count();
@@ -3351,24 +3876,17 @@ impl TextDocument {
                     end_col: indentation_end,
                     text: desired,
                 });
-                if line_idx == start_line && !original.is_empty() {
-                    // Keep the selection start column put when the edit
-                    // happens at or after it.
-                    selection_start_stays_put =
-                        selection_start.col <= indentation_end;
-                }
                 previous_line_extra_spaces = extra_spaces;
             }
         } else {
-            if !is_unshift && original.is_empty() && self.line_len(start_line) == 0 {
-                use_last_edit_range = true;
-            }
             let one_indent = if insert_spaces {
                 " ".repeat(indent_size)
             } else {
                 "\t".to_string()
             };
-            for line_idx in start_line..=end_line {
+            for (index, &line_idx) in lines.iter().enumerate() {
+                let should_indent_empty_lines =
+                    should_indent_empty.get(index).copied().unwrap_or(false);
                 let line_text = self.line_owned(line_idx);
                 let line_len = line_text.chars().count();
                 let first_non_ws = first_non_whitespace_index(&line_text);
@@ -3403,16 +3921,59 @@ impl TextDocument {
                         end_col: 0,
                         text: one_indent.clone(),
                     });
-                    if line_idx == start_line && !original.is_empty() {
-                        selection_start_stays_put = selection_start.col == 0;
-                    }
                 }
             }
         }
+        edits
+    }
 
-        if edits.is_empty() {
-            return false;
+    fn shift_prefix(edits: &[ShiftEdit]) -> Vec<isize> {
+        let mut prefix = Vec::with_capacity(edits.len() + 1);
+        prefix.push(0isize);
+        for edit in edits {
+            let delta = edit.text.chars().count() as isize - edit.end_col as isize;
+            prefix.push(prefix.last().copied().unwrap_or(0) + delta);
         }
+        prefix
+    }
+
+    /// Map one selection through a set of line-shift edits using the same
+    /// marker tracking and start-stays-put rules as the single-selection
+    /// command.
+    fn map_shift_selection(
+        &self,
+        original: Selection,
+        edits: &[ShiftEdit],
+        prefix: &[isize],
+        is_unshift: bool,
+        use_tab_stops: bool,
+    ) -> Selection {
+        let (selection_start, selection_end) = original.normalized();
+        let selection_start = self.clamp_pos(selection_start);
+        let selection_end = self.clamp_pos(selection_end);
+        let last_line = self.line_count().saturating_sub(1);
+        let start_line = selection_start.line.min(last_line);
+        let use_last_edit_range = if original.is_empty() {
+            if use_tab_stops {
+                self.line(start_line).chars().all(|ch| ch.is_whitespace())
+            } else {
+                !is_unshift && self.line_len(start_line) == 0
+            }
+        } else {
+            false
+        };
+        let selection_start_stays_put = if original.is_empty() {
+            false
+        } else if let Ok(idx) = edits.binary_search_by_key(&start_line, |edit| edit.line) {
+            let edit = &edits[idx];
+            if use_tab_stops {
+                selection_start.col <= edit.end_col
+            } else {
+                !is_unshift && selection_start.col == 0
+            }
+        } else {
+            false
+        };
 
         let original_is_empty = original.is_empty();
         let mut node_start =
@@ -3444,12 +4005,6 @@ impl TextDocument {
             );
         }
 
-        let mut prefix = Vec::with_capacity(edits.len() + 1);
-        prefix.push(0isize);
-        for edit in &edits {
-            let delta = edit.text.chars().count() as isize - edit.end_col as isize;
-            prefix.push(prefix.last().copied().unwrap_or(0) + delta);
-        }
         let delta_before_line = |line: usize| -> isize {
             let idx = edits.partition_point(|edit| edit.line < line);
             prefix[idx]
@@ -3504,13 +4059,58 @@ impl TextDocument {
                 };
             }
         }
-        let selection_after = if use_last_edit_range {
-            let first = &edits[0];
-            Selection::new(Position::new(first.line, first.text.chars().count()))
+        if use_last_edit_range {
+            if let Ok(idx) = edits.binary_search_by_key(&start_line, |edit| edit.line) {
+                let edit = &edits[idx];
+                return Selection::new(Position::new(
+                    edit.line,
+                    edit.text.chars().count(),
+                ));
+            }
+        }
+        result
+    }
+
+    /// Map a selection through a batch of disjoint edits using VS Code's
+    /// tracked-range stickiness. `edits` are `(start_offset, end_offset,
+    /// inserted_char_len)` in the document before the edits, sorted
+    /// left-to-right. Returns normalized `(start, end)` char offsets in the
+    /// document after the edits.
+    fn track_selection_offsets(
+        &self,
+        selection: Selection,
+        edits: &[(usize, usize, usize)],
+    ) -> (usize, usize) {
+        let (start, end) = selection.normalized();
+        let start = self.clamp_pos(start);
+        let end = self.clamp_pos(end);
+        let mut node_start = self.offset_of(start);
+        let mut node_end = self.offset_of(end);
+        let (start_stick, end_stick) = if selection.is_empty() {
+            if start.col == self.line_len(start.line) {
+                (true, true)
+            } else {
+                (false, false)
+            }
         } else {
-            result
+            (false, true)
         };
-        let refs: Vec<(Position, Position, &str)> = edits
+        for &(edit_start, edit_end, text_len) in edits.iter().rev() {
+            accept_tracked_edit(
+                &mut node_start,
+                &mut node_end,
+                edit_start,
+                edit_end,
+                text_len,
+                start_stick,
+                end_stick,
+            );
+        }
+        (node_start, node_end)
+    }
+
+    fn shift_refs(edits: &[ShiftEdit]) -> Vec<(Position, Position, &str)> {
+        edits
             .iter()
             .map(|edit| {
                 (
@@ -3519,8 +4119,133 @@ impl TextDocument {
                     edit.text.as_str(),
                 )
             })
-            .collect();
+            .collect()
+    }
+
+    fn shift_lines(
+        &mut self,
+        is_unshift: bool,
+        tab_size: usize,
+        indent_size: usize,
+        insert_spaces: bool,
+        use_tab_stops: bool,
+    ) -> bool {
+        let tab_size = tab_size.max(1);
+        let indent_size = indent_size.max(1);
+        let original = self.selection;
+        let (selection_start, selection_end) = original.normalized();
+        let selection_start = self.clamp_pos(selection_start);
+        let selection_end = self.clamp_pos(selection_end);
+        let last_line = self.line_count().saturating_sub(1);
+        let start_line = selection_start.line.min(last_line);
+        let mut end_line = selection_end.line.min(last_line);
+        if selection_end.col == 0 && start_line != end_line {
+            end_line -= 1;
+        }
+        let lines: Vec<usize> = (start_line..=end_line).collect();
+        let should_indent_empty = vec![start_line == end_line; lines.len()];
+        let edits = self.compute_shift_edits(
+            &lines,
+            &should_indent_empty,
+            is_unshift,
+            tab_size,
+            indent_size,
+            insert_spaces,
+            use_tab_stops,
+        );
+        if edits.is_empty() {
+            return false;
+        }
+        let prefix = Self::shift_prefix(&edits);
+        let selection_after = self.map_shift_selection(
+            original,
+            &edits,
+            &prefix,
+            is_unshift,
+            use_tab_stops,
+        );
+        let refs = Self::shift_refs(&edits);
         self.apply_edits_atomic(&refs, selection_after)
+    }
+
+    /// Shift the lines covered by every selection/cursor as one atomic edit.
+    /// `states[0]` is the primary selection; all states are updated in place.
+    pub(crate) fn shift_lines_multi(
+        &mut self,
+        states: &mut [Selection],
+        is_unshift: bool,
+        tab_size: usize,
+        indent_size: usize,
+        insert_spaces: bool,
+        use_tab_stops: bool,
+    ) -> bool {
+        if states.is_empty() {
+            return false;
+        }
+        let tab_size = tab_size.max(1);
+        let indent_size = indent_size.max(1);
+        let last_line = self.line_count().saturating_sub(1);
+        let mut line_flags: Vec<(usize, bool)> = Vec::new();
+        for state in states.iter() {
+            let (start, end) = state.normalized();
+            let start = self.clamp_pos(start);
+            let end = self.clamp_pos(end);
+            let start_line = start.line.min(last_line);
+            let mut end_line = end.line.min(last_line);
+            if end.col == 0 && start_line != end_line {
+                end_line -= 1;
+            }
+            let indent_empty = start_line == end_line;
+            for line in start_line..=end_line {
+                line_flags.push((line, indent_empty));
+            }
+        }
+        line_flags.sort_by_key(|(line, _)| *line);
+        let mut lines: Vec<usize> = Vec::with_capacity(line_flags.len());
+        let mut should_indent_empty: Vec<bool> = Vec::with_capacity(line_flags.len());
+        for (line, flag) in line_flags {
+            if lines.last() == Some(&line) {
+                if let Some(last) = should_indent_empty.last_mut() {
+                    *last |= flag;
+                }
+            } else {
+                lines.push(line);
+                should_indent_empty.push(flag);
+            }
+        }
+        let edits = self.compute_shift_edits(
+            &lines,
+            &should_indent_empty,
+            is_unshift,
+            tab_size,
+            indent_size,
+            insert_spaces,
+            use_tab_stops,
+        );
+        if edits.is_empty() {
+            return false;
+        }
+        let prefix = Self::shift_prefix(&edits);
+        let mapped: Vec<Selection> = states
+            .iter()
+            .map(|state| {
+                self.map_shift_selection(
+                    *state,
+                    &edits,
+                    &prefix,
+                    is_unshift,
+                    use_tab_stops,
+                )
+            })
+            .collect();
+        let refs = Self::shift_refs(&edits);
+        if !self.apply_edits_atomic(&refs, mapped[0]) {
+            return false;
+        }
+        for (state, result) in states.iter_mut().zip(mapped) {
+            *state = result;
+        }
+        true
     }
 
     /// Remove duplicate lines in the selected line range. A single-line
@@ -3576,7 +4301,7 @@ impl TextDocument {
 
     /// Apply disjoint edits as a single undo entry. `edits` must be ordered
     /// left-to-right by start position and non-overlapping.
-    fn apply_edits_atomic(
+    pub(crate) fn apply_edits_atomic(
         &mut self,
         edits: &[(Position, Position, &str)],
         selection_after: Selection,
@@ -3629,6 +4354,473 @@ impl TextDocument {
         self.selection = after;
         self.refresh_dirty();
         self.goal_col = None;
+        true
+    }
+
+    /// Apply disjoint edits as one undo entry, then compute one or more
+    /// selections from the post-edit document. The first mapped selection
+    /// becomes the document selection and the undo entry's redo selection.
+    fn apply_edits_atomic_mapped<F>(
+        &mut self,
+        edits: &[(Position, Position, &str)],
+        map: F,
+    ) -> Option<Vec<Selection>>
+    where
+        F: FnOnce(&TextDocument) -> Vec<Selection>,
+    {
+        if !self.apply_edits_atomic(edits, Selection::default()) {
+            return None;
+        }
+        let selections = map(&*self);
+        if let Some(primary) = selections.first().copied() {
+            self.selection = primary;
+            if let Some(entry) = self.undo.last_mut() {
+                entry.after = primary;
+            }
+        }
+        Some(selections)
+    }
+
+    /// Delete the lines touched by every selection as one atomic edit,
+    /// matching VS Code's Delete Line action: adjacent/overlapping ranges
+    /// merge, a multi-line selection ending at column 0 excludes its last
+    /// line, deleting the last line removes the preceding newline, and one
+    /// point cursor remains per merged range.
+    pub(crate) fn delete_lines_multi(&mut self, states: &mut Vec<Selection>) -> bool {
+        if states.is_empty() {
+            return false;
+        }
+        let line_count = self.line_count();
+        if line_count == 1 && self.line_len(0) == 0 {
+            return false;
+        }
+        let last_line = line_count.saturating_sub(1);
+
+        struct Op {
+            start: usize,
+            end: usize,
+            col: usize,
+            order: usize,
+            primary: bool,
+        }
+        let mut ops: Vec<Op> = Vec::with_capacity(states.len());
+        for (index, state) in states.iter().enumerate() {
+            let (start, end) = state.normalized();
+            let start = self.clamp_pos(start);
+            let end = self.clamp_pos(end);
+            let start_line = start.line.min(last_line);
+            let mut end_line = end.line.min(last_line);
+            if start_line < end_line && end.col == 0 {
+                end_line = end_line.saturating_sub(1).max(start_line);
+            }
+            ops.push(Op {
+                start: start_line,
+                end: end_line.max(start_line),
+                col: state.cursor.col,
+                order: index,
+                primary: index == 0,
+            });
+        }
+        ops.sort_by_key(|op| (op.start, op.end, op.order));
+        let mut merged: Vec<Op> = Vec::with_capacity(ops.len());
+        for op in ops {
+            if let Some(prev) = merged.last_mut() {
+                if prev.end + 1 >= op.start {
+                    prev.end = prev.end.max(op.end);
+                    prev.primary |= op.primary;
+                    continue;
+                }
+            }
+            merged.push(op);
+        }
+
+        let mut edits: Vec<(Position, Position, String)> = Vec::with_capacity(merged.len());
+        let mut targets: Vec<(usize, usize, bool)> = Vec::with_capacity(merged.len());
+        let mut lines_deleted = 0usize;
+        for op in &merged {
+            let mut edit_start_line = op.start;
+            let mut edit_end_line = op.end;
+            let edit_start_col;
+            let edit_end_col;
+            if edit_end_line < last_line {
+                edit_end_line += 1;
+                edit_start_col = 0;
+                edit_end_col = 0;
+            } else if edit_start_line > 0 {
+                edit_start_line -= 1;
+                edit_start_col = self.line_len(edit_start_line);
+                edit_end_col = self.line_len(edit_end_line);
+            } else {
+                edit_start_col = 0;
+                edit_end_col = self.line_len(edit_end_line);
+            }
+            edits.push((
+                Position::new(edit_start_line, edit_start_col),
+                Position::new(edit_end_line, edit_end_col),
+                String::new(),
+            ));
+            let cursor_line = edit_start_line.saturating_sub(lines_deleted);
+            targets.push((cursor_line, op.col, op.primary));
+            lines_deleted += op.end - op.start + 1;
+        }
+        let primary_index = targets.iter().position(|t| t.2).unwrap_or(0);
+        let refs: Vec<(Position, Position, &str)> = edits
+            .iter()
+            .map(|(start, end, text)| (*start, *end, text.as_str()))
+            .collect();
+        let mapped = self.apply_edits_atomic_mapped(&refs, |doc| {
+            let mut results: Vec<Selection> = targets
+                .iter()
+                .map(|&(line, col, _)| {
+                    let line = line.min(doc.line_count().saturating_sub(1));
+                    let col = col.min(doc.line_len(line));
+                    Selection::new(Position::new(line, col))
+                })
+                .collect();
+            if primary_index > 0 && primary_index < results.len() {
+                let primary = results.remove(primary_index);
+                results.insert(0, primary);
+            }
+            results
+        });
+        let Some(mapped) = mapped else {
+            return false;
+        };
+        *states = mapped;
+        true
+    }
+
+    /// Move the lines touched by every selection one line up or down as one
+    /// atomic edit, mirroring VS Code's per-selection MoveLinesCommand
+    /// combined into a single command execution.
+    pub(crate) fn move_lines_multi(&mut self, states: &mut [Selection], down: bool) -> bool {
+        if states.is_empty() {
+            return false;
+        }
+        let line_count = self.line_count();
+        if line_count == 0 {
+            return false;
+        }
+        let last_line = line_count - 1;
+
+        struct Tracked {
+            selection: Selection,
+            reversed: bool,
+            move_end_down: bool,
+        }
+        let mut edits: Vec<(Position, Position, String)> = Vec::new();
+        let mut tracked: Vec<Tracked> = Vec::with_capacity(states.len());
+
+        for state in states.iter() {
+            let original =
+                Selection::between(self.clamp_pos(state.anchor), self.clamp_pos(state.cursor));
+            let (orig_start, orig_end) = original.normalized();
+            let reversed = original.anchor > original.cursor;
+            if (down && orig_end.line >= last_line) || (!down && orig_start.line == 0) {
+                tracked.push(Tracked {
+                    selection: original,
+                    reversed,
+                    move_end_down: false,
+                });
+                continue;
+            }
+            let start = orig_start;
+            let mut end = orig_end;
+            let mut move_end_down = false;
+            if start.line < end.line && end.col == 0 {
+                move_end_down = true;
+                end = Position::new(end.line - 1, self.line_len(end.line - 1));
+            }
+            if start.line == end.line && self.line_len(start.line) == 0 {
+                let line = start.line;
+                let other = if down { line + 1 } else { line - 1 };
+                if self.line_len(other) == 0 {
+                    tracked.push(Tracked {
+                        selection: original,
+                        reversed,
+                        move_end_down: false,
+                    });
+                    continue;
+                }
+                let other_text = self.line_owned(other);
+                let other_len = other_text.chars().count();
+                if down {
+                    edits.push((
+                        Position::new(line, 0),
+                        Position::new(line, 0),
+                        other_text,
+                    ));
+                    edits.push((
+                        Position::new(other, 0),
+                        Position::new(other, other_len),
+                        String::new(),
+                    ));
+                } else {
+                    edits.push((
+                        Position::new(other, 0),
+                        Position::new(other, other_len),
+                        String::new(),
+                    ));
+                    edits.push((
+                        Position::new(line, 0),
+                        Position::new(line, 0),
+                        other_text,
+                    ));
+                }
+                tracked.push(Tracked {
+                    selection: Selection::new(Position::new(other, 0)),
+                    reversed: false,
+                    move_end_down,
+                });
+                continue;
+            }
+            if down {
+                let moving_line = end.line + 1;
+                let mut insert_text = self.line_owned(moving_line);
+                insert_text.push('\n');
+                edits.push((
+                    Position::new(start.line, 0),
+                    Position::new(start.line, 0),
+                    insert_text,
+                ));
+                edits.push((
+                    Position::new(end.line, self.line_len(end.line)),
+                    Position::new(moving_line, self.line_len(moving_line)),
+                    String::new(),
+                ));
+            } else {
+                let moving_line = start.line - 1;
+                let mut insert_text = String::with_capacity(self.line_len(moving_line) + 1);
+                insert_text.push('\n');
+                insert_text.push_str(&self.line(moving_line));
+                edits.push((
+                    Position::new(moving_line, 0),
+                    Position::new(moving_line + 1, 0),
+                    String::new(),
+                ));
+                edits.push((
+                    Position::new(end.line, self.line_len(end.line)),
+                    Position::new(end.line, self.line_len(end.line)),
+                    insert_text,
+                ));
+            }
+            let effective = if reversed {
+                Selection::between(end, start)
+            } else {
+                Selection::between(start, end)
+            };
+            tracked.push(Tracked {
+                selection: effective,
+                reversed,
+                move_end_down,
+            });
+        }
+
+        if edits.is_empty() {
+            return false;
+        }
+        edits.sort_by_key(|(start, end, _)| (*start, *end));
+        let edit_offsets: Vec<(usize, usize, usize)> = edits
+            .iter()
+            .map(|(start, end, text)| {
+                (
+                    self.offset_of(*start),
+                    self.offset_of(*end),
+                    text.chars().count(),
+                )
+            })
+            .collect();
+        let mapped_offsets: Vec<(usize, usize)> = tracked
+            .iter()
+            .map(|t| self.track_selection_offsets(t.selection, &edit_offsets))
+            .collect();
+        let refs: Vec<(Position, Position, &str)> = edits
+            .iter()
+            .map(|(start, end, text)| (*start, *end, text.as_str()))
+            .collect();
+        let mapped = self.apply_edits_atomic_mapped(&refs, |doc| {
+            tracked
+                .iter()
+                .zip(mapped_offsets.iter())
+                .map(|(t, &(start_off, end_off))| {
+                    let mut start_pos = doc.clamp_pos(doc.position_of_offset(start_off));
+                    let mut end_pos = doc.clamp_pos(doc.position_of_offset(end_off));
+                    if t.move_end_down {
+                        let line = (end_pos.line + 1).min(doc.line_count().saturating_sub(1));
+                        end_pos = Position::new(line, 0);
+                    }
+                    if start_pos > end_pos {
+                        std::mem::swap(&mut start_pos, &mut end_pos);
+                    }
+                    if t.reversed {
+                        Selection::between(end_pos, start_pos)
+                    } else {
+                        Selection::between(start_pos, end_pos)
+                    }
+                })
+                .collect()
+        });
+        let Some(mapped) = mapped else {
+            return false;
+        };
+        for (state, result) in states.iter_mut().zip(mapped) {
+            *state = result;
+        }
+        true
+    }
+
+    /// Duplicate the selected lines above or below every selection as one
+    /// atomic edit, matching VS Code's multi-selection Copy Lines action.
+    pub(crate) fn copy_lines_multi(&mut self, states: &mut [Selection], down: bool) -> bool {
+        if states.is_empty() {
+            return false;
+        }
+        let clamped: Vec<Selection> = states
+            .iter()
+            .map(|s| Selection::between(self.clamp_pos(s.anchor), self.clamp_pos(s.cursor)))
+            .collect();
+        let mut order: Vec<usize> = (0..clamped.len()).collect();
+        order.sort_by_key(|&i| {
+            let (start, end) = clamped[i].normalized();
+            (start, end, i)
+        });
+        let mut ignore = vec![false; clamped.len()];
+        if order.len() > 1 {
+            let mut prev = order[0];
+            for &curr in &order[1..] {
+                let prev_end = clamped[prev].normalized().1.line;
+                let curr_start = clamped[curr].normalized().0.line;
+                if prev_end == curr_start {
+                    if prev < curr {
+                        ignore[curr] = true;
+                    } else {
+                        ignore[prev] = true;
+                        prev = curr;
+                    }
+                }
+            }
+        }
+
+        struct Meta {
+            track: Selection,
+            reversed: bool,
+            start_delta: usize,
+            end_delta: usize,
+        }
+        let mut metas: Vec<Meta> = Vec::with_capacity(clamped.len());
+        let mut edits: Vec<(Position, Position, String)> = Vec::new();
+        for (index, &state) in clamped.iter().enumerate() {
+            let (start, end) = state.normalized();
+            let reversed = state.anchor > state.cursor;
+            let mut effective_end = end;
+            let mut end_delta = 0usize;
+            let mut start_delta = 0usize;
+            if start.line < end.line && end.col == 0 {
+                end_delta = 1;
+                effective_end = Position::new(end.line - 1, self.line_len(end.line - 1));
+            }
+            let mut source_text = String::new();
+            for line in start.line..=effective_end.line {
+                if line > start.line {
+                    source_text.push('\n');
+                }
+                source_text.push_str(&self.line(line));
+            }
+            if source_text.is_empty() && down {
+                start_delta = 1;
+                end_delta = 1;
+            }
+            if !ignore[index] {
+                if down {
+                    let mut insert = String::with_capacity(source_text.len() + 1);
+                    insert.push_str(&source_text);
+                    insert.push('\n');
+                    edits.push((
+                        Position::new(start.line, 0),
+                        Position::new(start.line, 0),
+                        insert,
+                    ));
+                } else {
+                    let mut insert = String::with_capacity(source_text.len() + 1);
+                    insert.push('\n');
+                    insert.push_str(&source_text);
+                    edits.push((
+                        Position::new(effective_end.line, self.line_len(effective_end.line)),
+                        Position::new(effective_end.line, self.line_len(effective_end.line)),
+                        insert,
+                    ));
+                }
+            }
+            let track = if reversed {
+                Selection::between(effective_end, start)
+            } else {
+                Selection::between(start, effective_end)
+            };
+            metas.push(Meta {
+                track,
+                reversed,
+                start_delta,
+                end_delta,
+            });
+        }
+        if edits.is_empty() {
+            return false;
+        }
+        edits.sort_by_key(|(start, end, _)| (*start, *end));
+        let edit_offsets: Vec<(usize, usize, usize)> = edits
+            .iter()
+            .map(|(start, end, text)| {
+                (
+                    self.offset_of(*start),
+                    self.offset_of(*end),
+                    text.chars().count(),
+                )
+            })
+            .collect();
+        let mapped_offsets: Vec<(usize, usize)> = metas
+            .iter()
+            .map(|m| self.track_selection_offsets(m.track, &edit_offsets))
+            .collect();
+        let refs: Vec<(Position, Position, &str)> = edits
+            .iter()
+            .map(|(start, end, text)| (*start, *end, text.as_str()))
+            .collect();
+        let mapped = self.apply_edits_atomic_mapped(&refs, |doc| {
+            metas
+                .iter()
+                .zip(mapped_offsets.iter())
+                .map(|(meta, &(start_off, end_off))| {
+                    let mut start_pos = doc.clamp_pos(doc.position_of_offset(start_off));
+                    let mut end_pos = doc.clamp_pos(doc.position_of_offset(end_off));
+                    if start_pos > end_pos {
+                        std::mem::swap(&mut start_pos, &mut end_pos);
+                    }
+                    if meta.start_delta != 0 || meta.end_delta != 0 {
+                        if meta.start_delta != 0 {
+                            let line = (start_pos.line + meta.start_delta)
+                                .min(doc.line_count().saturating_sub(1));
+                            start_pos = Position::new(line, 0);
+                        }
+                        if meta.end_delta != 0 {
+                            let line = (end_pos.line + meta.end_delta)
+                                .min(doc.line_count().saturating_sub(1));
+                            end_pos = Position::new(line, 0);
+                        }
+                    }
+                    if meta.reversed {
+                        Selection::between(end_pos, start_pos)
+                    } else {
+                        Selection::between(start_pos, end_pos)
+                    }
+                })
+                .collect()
+        });
+        let Some(mapped) = mapped else {
+            return false;
+        };
+        for (state, result) in states.iter_mut().zip(mapped) {
+            *state = result;
+        }
         true
     }
 
@@ -3983,6 +5175,50 @@ impl TextDocument {
         }
         let start = Position::new(c.line, i);
         self.commit(start, c, "", Selection::new(start), Coalesce::None);
+    }
+
+    /// End position deleted by `delete_word_forward` from `pos`.
+    pub(crate) fn delete_word_forward_target(&self, pos: Position) -> Position {
+        let pos = self.clamp_pos(pos);
+        let len = self.line_len(pos.line);
+        if pos.col >= len {
+            if pos.line + 1 < self.rope.line_count() {
+                return Position::new(pos.line + 1, 0);
+            }
+            return pos;
+        }
+        let pattern = self
+            .language
+            .language_configuration()
+            .and_then(|c| c.word_pattern.clone());
+        let is_word = |c: char| is_word_char_with(c, pattern.as_ref());
+        let line_start = self.rope.line_start(pos.line);
+        let mut i = pos.col;
+        while i < len && !is_word(self.rope.char_at(line_start + i).unwrap_or('\0')) {
+            i += 1;
+        }
+        while i < len && is_word(self.rope.char_at(line_start + i).unwrap_or('\0')) {
+            i += 1;
+        }
+        if i == pos.col {
+            i = (pos.col + 1).min(len);
+        }
+        Position::new(pos.line, i)
+    }
+
+    /// Delete from the cursor through the end of the next word (Ctrl+Delete),
+    /// or the newline at the end of a line, matching VS Code's Delete Word
+    /// Right action.
+    pub fn delete_word_forward(&mut self) {
+        if let Some((s, e)) = self.selected_range() {
+            self.commit(s, e, "", Selection::new(s), Coalesce::None);
+            return;
+        }
+        let c = self.cursor();
+        let end = self.delete_word_forward_target(c);
+        if end != c {
+            self.commit(c, end, "", Selection::new(c), Coalesce::None);
+        }
     }
 
     pub fn delete_to_line_start(&mut self) {
@@ -4711,6 +5947,23 @@ mod tests {
     }
 
     #[test]
+    fn delete_word_forward_handles_words_newlines_and_selections() {
+        let mut d = doc("foo_bar baz\nqux\n");
+        d.set_cursor(Position::new(0, 0), false);
+        d.delete_word_forward();
+        assert_eq!(d.text(), " baz\nqux\n");
+        assert_eq!(d.cursor(), Position::new(0, 0));
+        d.delete_word_forward();
+        assert_eq!(d.text(), "\nqux\n");
+        d.delete_word_forward();
+        assert_eq!(d.text(), "qux\n");
+        assert_eq!(d.cursor(), Position::new(0, 0));
+        d.set_selection(Position::new(0, 0), Position::new(0, 3));
+        d.delete_word_forward();
+        assert_eq!(d.text(), "\n");
+    }
+
+    #[test]
     fn vertical_movement_clamps_and_remembers_goal() {
         let mut d = doc("12345\n1\n12345");
         d.set_cursor(Position::new(0, 4), false);
@@ -4754,6 +6007,41 @@ mod tests {
     }
 
     #[test]
+    fn expand_line_selection_grows_to_last_line_end() {
+        let mut d = doc("alpha\nbeta\ngamma");
+        d.set_cursor(Position::new(0, 2), false);
+        d.expand_line_selection();
+        assert_eq!(
+            d.selection,
+            Selection::between(Position::new(0, 0), Position::new(1, 0))
+        );
+        d.expand_line_selection();
+        assert_eq!(
+            d.selection,
+            Selection::between(Position::new(0, 0), Position::new(2, 0))
+        );
+        d.expand_line_selection();
+        assert_eq!(
+            d.selection,
+            Selection::between(Position::new(0, 0), Position::new(2, 5))
+        );
+        // Further expansions keep the whole document selected.
+        d.expand_line_selection();
+        assert_eq!(
+            d.selection,
+            Selection::between(Position::new(0, 0), Position::new(2, 5))
+        );
+
+        // Reversed selections anchor at the start of the first selected line.
+        d.set_selection(Position::new(2, 2), Position::new(1, 1));
+        d.expand_line_selection();
+        assert_eq!(
+            d.selection,
+            Selection::between(Position::new(1, 0), Position::new(2, 5))
+        );
+    }
+
+    #[test]
     fn indent_and_outdent_lines() {
         let mut d = doc("a\nb\nc");
         d.set_selection(Position::new(0, 0), Position::new(1, 1));
@@ -4772,6 +6060,129 @@ mod tests {
         assert_eq!(m[0].end, Position::new(0, 3));
         let m2 = d.find_all("Foo", true, 100);
         assert_eq!(m2.len(), 1);
+    }
+
+    #[test]
+    fn find_all_with_options_supports_whole_word_and_regex() {
+        let d = doc("foo foobar foo_bar foo\nFoo foo");
+        let spans = |matches: Vec<FindMatch>| -> Vec<(Position, Position)> {
+            matches.into_iter().map(|m| (m.start, m.end)).collect()
+        };
+
+        let whole = d.find_all_with_options(
+            "foo",
+            FindOptions {
+                case_sensitive: true,
+                whole_word: true,
+                regex: false,
+            },
+            100,
+        );
+        assert_eq!(
+            spans(whole),
+            vec![
+                (Position::new(0, 0), Position::new(0, 3)),
+                (Position::new(0, 19), Position::new(0, 22)),
+                (Position::new(1, 4), Position::new(1, 7)),
+            ]
+        );
+        let whole_ci = d.find_all_with_options(
+            "FOO",
+            FindOptions {
+                whole_word: true,
+                ..Default::default()
+            },
+            100,
+        );
+        assert_eq!(
+            spans(whole_ci),
+            vec![
+                (Position::new(0, 0), Position::new(0, 3)),
+                (Position::new(0, 19), Position::new(0, 22)),
+                (Position::new(1, 0), Position::new(1, 3)),
+                (Position::new(1, 4), Position::new(1, 7)),
+            ]
+        );
+
+        let regex_doc = doc("alpha1 alpha22\nBETA beta");
+        let alpha = regex_doc.find_all_with_options(
+            r"alpha\d+",
+            FindOptions {
+                regex: true,
+                ..Default::default()
+            },
+            100,
+        );
+        assert_eq!(
+            spans(alpha),
+            vec![
+                (Position::new(0, 0), Position::new(0, 6)),
+                (Position::new(0, 7), Position::new(0, 14)),
+            ]
+        );
+        let beta = regex_doc.find_all_with_options(
+            "beta",
+            FindOptions {
+                regex: true,
+                ..Default::default()
+            },
+            100,
+        );
+        assert_eq!(
+            spans(beta),
+            vec![
+                (Position::new(1, 0), Position::new(1, 4)),
+                (Position::new(1, 5), Position::new(1, 9)),
+            ]
+        );
+        let regex_whole = d.find_all_with_options(
+            "foo",
+            FindOptions {
+                regex: true,
+                whole_word: true,
+                ..Default::default()
+            },
+            100,
+        );
+        assert_eq!(
+            spans(regex_whole),
+            vec![
+                (Position::new(0, 0), Position::new(0, 3)),
+                (Position::new(0, 19), Position::new(0, 22)),
+                (Position::new(1, 0), Position::new(1, 3)),
+                (Position::new(1, 4), Position::new(1, 7)),
+            ]
+        );
+        assert!(
+            d.find_all_with_options(
+                "(",
+                FindOptions {
+                    regex: true,
+                    ..Default::default()
+                },
+                10
+            )
+            .is_empty()
+        );
+
+        // Whole-word filtering also applies to the non-ASCII case-insensitive
+        // folding path.
+        let unicode = doc("Äpfel Xäpfel äpfel");
+        let hits = unicode.find_all_with_options(
+            "äpfel",
+            FindOptions {
+                whole_word: true,
+                ..Default::default()
+            },
+            10,
+        );
+        assert_eq!(
+            spans(hits),
+            vec![
+                (Position::new(0, 0), Position::new(0, 5)),
+                (Position::new(0, 13), Position::new(0, 18)),
+            ]
+        );
     }
 
     #[test]
@@ -4836,6 +6247,49 @@ mod tests {
         // Plain text has no line comment
         let mut t = doc("hello");
         assert!(!t.toggle_line_comment());
+    }
+
+    #[test]
+    fn add_remove_and_multi_line_comments() {
+        let mut d = TextDocument::from_text(
+            Some(PathBuf::from("a.rs")),
+            "// let a = 1;\nlet b = 2;",
+        );
+        assert!(d.remove_line_comment());
+        assert_eq!(d.text(), "let a = 1;\nlet b = 2;");
+        // Removing again is a no-op when no line is commented.
+        assert!(!d.remove_line_comment());
+        let mut added = TextDocument::from_text(Some(PathBuf::from("a.rs")), "// x");
+        assert!(added.add_line_comment());
+        assert_eq!(added.text(), "// // x");
+
+        let mut multi = TextDocument::from_text(
+            Some(PathBuf::from("a.rs")),
+            "let a = 1;\nlet b = 2;\nlet c = 3;",
+        );
+        let mut states = [
+            Selection::new(Position::new(0, 0)),
+            Selection::new(Position::new(2, 0)),
+        ];
+        assert!(multi.line_comment_multi(&mut states, LineCommentMode::Toggle));
+        assert_eq!(
+            multi.text(),
+            "// let a = 1;\nlet b = 2;\n// let c = 3;"
+        );
+        assert_eq!(states[0].anchor, Position::new(0, 3));
+        assert_eq!(states[1].anchor, Position::new(2, 3));
+
+        // Two selections on the same line comment it once.
+        let mut shared = TextDocument::from_text(None, "alpha");
+        shared.set_language(Language::JavaScript);
+        let mut states = [
+            Selection::new(Position::new(0, 1)),
+            Selection::new(Position::new(0, 3)),
+        ];
+        assert!(shared.line_comment_multi(&mut states, LineCommentMode::Toggle));
+        assert_eq!(shared.text(), "// alpha");
+        assert_eq!(states[0].anchor, Position::new(0, 4));
+        assert_eq!(states[1].anchor, Position::new(0, 6));
     }
 
     #[test]
@@ -4980,6 +6434,182 @@ mod tests {
         assert!(up.copy_lines(false));
         assert_eq!(up.text(), "a\n\n\nb");
         assert_eq!(up.cursor(), Position::new(1, 0));
+    }
+
+    #[test]
+    fn delete_lines_multi_merges_ranges_and_tracks_cursors() {
+        let mut d = doc("a\nb\nc\nd\ne\nf\n");
+        let mut states = vec![
+            Selection::new(Position::new(1, 1)),
+            Selection::new(Position::new(2, 2)),
+            Selection::new(Position::new(4, 0)),
+        ];
+        assert!(d.delete_lines_multi(&mut states));
+        assert_eq!(d.text(), "a\nd\nf\n");
+        assert_eq!(
+            states,
+            vec![
+                Selection::new(Position::new(1, 1)),
+                Selection::new(Position::new(2, 0)),
+            ]
+        );
+        assert_eq!(d.selection, states[0]);
+        assert!(d.undo());
+        assert_eq!(d.text(), "a\nb\nc\nd\ne\nf\n");
+
+        // A multi-line selection ending at column 0 excludes its last line,
+        // and deleting the last content line removes the preceding newline.
+        let mut d = doc("a\nb\nc\nd");
+        let mut states = vec![Selection::between(
+            Position::new(0, 0),
+            Position::new(2, 0),
+        )];
+        assert!(d.delete_lines_multi(&mut states));
+        assert_eq!(d.text(), "c\nd");
+        assert_eq!(states, vec![Selection::new(Position::new(0, 0))]);
+
+        let mut last = doc("a\nb\nc");
+        let mut states = vec![Selection::new(Position::new(2, 1))];
+        assert!(last.delete_lines_multi(&mut states));
+        assert_eq!(last.text(), "a\nb");
+        // The deleted line's cursor column is preserved and clamped to the
+        // previous line's end, matching VS Code's positionColumn handling.
+        assert_eq!(states, vec![Selection::new(Position::new(1, 1))]);
+
+        // Overlapping and adjacent ranges merge, keeping the first sorted
+        // operation's cursor column, and the primary selection keeps its
+        // role when it appears later in the output order.
+        let mut overlap = doc("one\ntwo\nthree\nfour");
+        let mut states = vec![
+            Selection::new(Position::new(2, 1)),
+            Selection::new(Position::new(0, 2)),
+            Selection::new(Position::new(1, 1)),
+        ];
+        assert!(overlap.delete_lines_multi(&mut states));
+        assert_eq!(overlap.text(), "four");
+        assert_eq!(states, vec![Selection::new(Position::new(0, 2))]);
+
+        // An empty document cannot delete any lines.
+        let mut empty = doc("");
+        let mut states = vec![Selection::new(Position::new(0, 0))];
+        assert!(!empty.delete_lines_multi(&mut states));
+        assert_eq!(empty.text(), "");
+    }
+
+    #[test]
+    fn move_lines_multi_moves_each_cursor_block_atomically() {
+        let mut d = doc("a\nb\nc\nd\ne\n");
+        let mut states = vec![
+            Selection::new(Position::new(0, 0)),
+            Selection::new(Position::new(2, 0)),
+        ];
+        assert!(d.move_lines_multi(&mut states, true));
+        assert_eq!(d.text(), "b\na\nd\nc\ne\n");
+        assert_eq!(
+            states,
+            vec![
+                Selection::new(Position::new(1, 0)),
+                Selection::new(Position::new(3, 0)),
+            ]
+        );
+        assert_eq!(d.selection, states[0]);
+        assert!(d.undo());
+        assert_eq!(d.text(), "a\nb\nc\nd\ne\n");
+        assert_eq!(d.selection, Selection::new(Position::new(0, 0)));
+
+        // Upward moves skip a top-boundary selection while moving the rest.
+        let mut up = doc("a\nb\nc\nd");
+        let mut states = vec![
+            Selection::new(Position::new(0, 0)),
+            Selection::new(Position::new(2, 1)),
+        ];
+        assert!(up.move_lines_multi(&mut states, false));
+        assert_eq!(up.text(), "a\nc\nb\nd");
+        assert_eq!(
+            states,
+            vec![
+                Selection::new(Position::new(0, 0)),
+                Selection::new(Position::new(1, 1)),
+            ]
+        );
+
+        // A multi-line selection ending at column 0 carries its extra end
+        // line through the move.
+        let mut trailing = doc("foo;\n\nfoo: {\n}");
+        let mut states = vec![Selection::between(
+            Position::new(0, 0),
+            Position::new(2, 0),
+        )];
+        assert!(trailing.move_lines_multi(&mut states, true));
+        assert_eq!(trailing.text(), "foo: {\nfoo;\n\n}");
+        assert_eq!(
+            states,
+            vec![Selection::between(
+                Position::new(1, 0),
+                Position::new(3, 0)
+            )]
+        );
+
+        // Empty lines swap their content with the adjacent line while the
+        // cursor follows the empty slot.
+        let mut empty = doc("a\n\nb");
+        let mut states = vec![Selection::new(Position::new(1, 0))];
+        assert!(empty.move_lines_multi(&mut states, true));
+        assert_eq!(empty.text(), "a\nb\n");
+        assert_eq!(states, vec![Selection::new(Position::new(2, 0))]);
+    }
+
+    #[test]
+    fn copy_lines_multi_copies_and_dedupes_adjacent_boundaries() {
+        let mut d = doc("a\nb\nc\nd\n");
+        let mut states = vec![
+            Selection::new(Position::new(0, 0)),
+            Selection::new(Position::new(2, 1)),
+        ];
+        assert!(d.copy_lines_multi(&mut states, true));
+        assert_eq!(d.text(), "a\na\nb\nc\nc\nd\n");
+        assert_eq!(
+            states,
+            vec![
+                Selection::new(Position::new(1, 0)),
+                Selection::new(Position::new(4, 1)),
+            ]
+        );
+        assert!(d.undo());
+        assert_eq!(d.text(), "a\nb\nc\nd\n");
+        assert_eq!(d.selection, Selection::new(Position::new(0, 0)));
+
+        // Copying up keeps a cursor on the duplicated block's coordinates.
+        let mut up = doc("a\nb\nc");
+        let mut states = vec![Selection::new(Position::new(1, 1))];
+        assert!(up.copy_lines_multi(&mut states, false));
+        assert_eq!(up.text(), "a\nb\nb\nc");
+        assert_eq!(states, vec![Selection::new(Position::new(1, 1))]);
+
+        // A selection ending at column 0 copies the previous line only, and
+        // the end column-0 offset grows to include the following line after
+        // copying down.
+        let mut trailing = doc("first\nsecond\nthird");
+        let mut states = vec![Selection::new(Position::new(1, 2))];
+        assert!(trailing.copy_lines_multi(&mut states, true));
+        assert_eq!(trailing.text(), "first\nsecond\nsecond\nthird");
+        assert_eq!(states, vec![Selection::new(Position::new(2, 2))]);
+
+        // Adjacent selections that share a boundary line only copy it once.
+        let mut adjacent = doc("a\nb\nc");
+        let mut states = vec![
+            Selection::between(Position::new(0, 0), Position::new(1, 0)),
+            Selection::new(Position::new(1, 0)),
+        ];
+        assert!(adjacent.copy_lines_multi(&mut states, true));
+        assert_eq!(adjacent.text(), "a\na\nb\nc");
+        assert_eq!(
+            states,
+            vec![
+                Selection::between(Position::new(1, 0), Position::new(2, 0)),
+                Selection::new(Position::new(2, 0)),
+            ]
+        );
     }
 
     #[test]
@@ -6871,6 +8501,42 @@ mod tests {
         assert_eq!(ch[0].start_utf16, 3);
         assert_eq!(ch[0].end_utf16, 3);
         assert!(d.text() == "a😀Xb");
+    }
+
+    #[test]
+    fn local_selection_ranges_follow_vscode_smart_select() {
+        // camelCase subword -> word -> line -> full document.
+        let d = doc("fooBar baz\nsecond");
+        assert_eq!(
+            d.local_selection_ranges(Position::new(0, 4)),
+            vec![
+                (Position::new(0, 3), Position::new(0, 6)),
+                (Position::new(0, 0), Position::new(0, 6)),
+                (Position::new(0, 0), Position::new(0, 10)),
+                (Position::new(0, 0), Position::new(1, 6)),
+            ]
+        );
+
+        // Bracket pairs wrap the word on a single line.
+        let d = doc("let x = foo(bar);");
+        assert_eq!(
+            d.local_selection_ranges(Position::new(0, 14)),
+            vec![
+                (Position::new(0, 12), Position::new(0, 15)),
+                (Position::new(0, 11), Position::new(0, 16)),
+                (Position::new(0, 0), Position::new(0, 17)),
+            ]
+        );
+
+        // A whitespace-only line is selectable as a range of its own.
+        let d = doc("a\n    \nb");
+        assert_eq!(
+            d.local_selection_ranges(Position::new(1, 2)),
+            vec![
+                (Position::new(1, 0), Position::new(1, 4)),
+                (Position::new(0, 0), Position::new(2, 1)),
+            ]
+        );
     }
 
     #[test]

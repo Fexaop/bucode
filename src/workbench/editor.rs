@@ -9,8 +9,8 @@ use blenderui::prelude::*;
 use std::rc::Rc;
 
 use crate::model::document::{
-    FindMatch, Motion, Position, TAB_WIDTH, byte_of_col, char_col_from_utf16, display_col,
-    expand_tabs_with_width,
+    FindMatch, LineCommentMode, Motion, Position, Selection, TAB_WIDTH, TextDocument,
+    byte_of_col, char_col_from_utf16, display_col, expand_tabs_with_width,
 };
 use crate::model::keymap::{Chord, Lookup, normalize_key};
 use crate::model::settings::Theme;
@@ -194,6 +194,41 @@ pub(super) fn finish_multi_cursors(
     open.doc.set_cursor(primary_final, false);
     open.extra_cursors = extras;
     open.extra_selections.clear();
+}
+
+/// Apply a cursor motion to one selection/cursor state, matching the editor's
+/// single-cursor collapse and selection-extension semantics.
+fn move_multi_selection(
+    doc: &TextDocument,
+    selection: Selection,
+    motion: Motion,
+    extend: bool,
+) -> Selection {
+    if !extend {
+        if !selection.is_empty()
+            && matches!(
+                motion,
+                Motion::Left | Motion::Right | Motion::Up | Motion::Down
+            )
+        {
+            let (start, end) = selection.normalized();
+            let target = match motion {
+                Motion::Left | Motion::Up => start,
+                Motion::Right | Motion::Down => end,
+                _ => unreachable!(),
+            };
+            return Selection::new(target);
+        }
+        let (target, _) = doc.motion_target(selection.cursor, motion, None);
+        return Selection::new(target);
+    }
+    let anchor = if selection.is_empty() {
+        selection.cursor
+    } else {
+        selection.anchor
+    };
+    let (target, _) = doc.motion_target(selection.cursor, motion, None);
+    Selection::between(anchor, target)
 }
 
 fn token_class(kind: TokenKind) -> &'static str {
@@ -633,6 +668,15 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.with_cursor_history(|this| this.handle_key_inner(e, window, cx));
+    }
+
+    fn handle_key_inner(
+        &mut self,
+        e: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match &self.overlay {
             Overlay::Palette(_) => {
                 self.palette_key(e, window, cx);
@@ -823,7 +867,54 @@ impl Workbench {
 
     pub(crate) fn editor_motion(&mut self, motion: Motion, extend: bool) {
         if let Some(open) = self.active_doc_mut() {
-            open.doc.move_cursor(motion, extend);
+            if !open.has_multi_cursor() {
+                open.doc.move_cursor(motion, extend);
+            } else {
+                let primary =
+                    move_multi_selection(&open.doc, open.doc.selection, motion, extend);
+                let mut extra_selections: Vec<Selection> =
+                    Vec::with_capacity(open.extra_selections.len());
+                let mut extra_cursors: Vec<Position> =
+                    Vec::with_capacity(open.extra_cursors.len());
+                let mut emit_extra = |moved: Selection| {
+                    if moved == primary {
+                        return;
+                    }
+                    if moved.is_empty() {
+                        if !extra_cursors.contains(&moved.cursor) {
+                            extra_cursors.push(moved.cursor);
+                        }
+                    } else if !extra_selections.contains(&moved) {
+                        extra_selections.push(moved);
+                    }
+                };
+                let extras = std::mem::take(&mut open.extra_selections);
+                for selection in extras {
+                    emit_extra(move_multi_selection(
+                        &open.doc, selection, motion, extend,
+                    ));
+                }
+                let cursors = std::mem::take(&mut open.extra_cursors);
+                for cursor in cursors {
+                    emit_extra(move_multi_selection(
+                        &open.doc,
+                        Selection::new(cursor),
+                        motion,
+                        extend,
+                    ));
+                }
+                if primary.is_empty() {
+                    if let Some(index) = extra_cursors
+                        .iter()
+                        .position(|cursor| *cursor == primary.cursor)
+                    {
+                        extra_cursors.remove(index);
+                    }
+                }
+                open.doc.set_selection(primary.anchor, primary.cursor);
+                open.extra_selections = extra_selections;
+                open.extra_cursors = extra_cursors;
+            }
         }
         self.signature_help = None;
         self.signature_help_pending = false;
@@ -1033,77 +1124,235 @@ impl Workbench {
         open.doc.merge_undo_since(undo_marker, before);
     }
 
-    /// Move all cursors for plain arrow/Home/End keys when extra cursors or
-    /// selections exist. Returns false when there is no multi-cursor state or
-    /// the key is not handled.
-    fn multi_move_key(&mut self, key: &str) -> bool {
-        if !matches!(key, "Left" | "Right" | "Up" | "Down" | "Home" | "End") {
-            return false;
-        }
-        let Some(open) = self.active_doc_mut() else { return false };
+    fn multi_delete_word_backward(&mut self) {
+        let Some(open) = self.active_doc_mut() else { return };
         if !open.has_multi_cursor() {
-            return false;
+            open.doc.delete_word_backward();
+            return;
         }
         let fallback = open.doc.cursor();
+        let before = open.doc.selection;
+        let undo_marker = open.doc.undo_revision_marker();
         let ranges = collect_multi_ranges(open);
-        let line_count = open.doc.line_count();
         let mut results: Vec<(Position, bool)> = Vec::with_capacity(ranges.len());
-        for range in ranges {
-            let mut p = if range.start != range.end {
-                match key {
-                    "Left" | "Up" => {
-                        results.push((range.start, range.is_primary));
-                        continue;
-                    }
-                    "Right" | "Down" => {
-                        results.push((range.end, range.is_primary));
-                        continue;
-                    }
-                    "Home" => range.start,
-                    "End" => range.end,
-                    _ => return false,
+        for range in ranges.iter().rev().copied() {
+            let MultiRange { start, end, is_primary } = range;
+            open.doc.set_selection(start, end);
+            open.doc.delete_word_backward();
+            let after = open.doc.cursor();
+            let del_start = after;
+            let del_end = if start != end { end } else { start };
+            if del_start != del_end {
+                for (r, _) in results.iter_mut() {
+                    shift_position_delete(r, del_start, del_end);
                 }
-            } else {
-                range.start
-            };
-            match key {
-                "Left" => {
-                    if p.col > 0 {
-                        p.col -= 1;
-                    } else if p.line > 0 {
-                        p.line -= 1;
-                        p.col = open.doc.line_len(p.line);
-                    }
-                }
-                "Right" => {
-                    let len = open.doc.line_len(p.line);
-                    if p.col < len {
-                        p.col += 1;
-                    } else if p.line + 1 < line_count {
-                        p.line += 1;
-                        p.col = 0;
-                    }
-                }
-                "Up" => {
-                    if p.line > 0 {
-                        p.line -= 1;
-                        p.col = p.col.min(open.doc.line_len(p.line));
-                    }
-                }
-                "Down" => {
-                    if p.line + 1 < line_count {
-                        p.line += 1;
-                        p.col = p.col.min(open.doc.line_len(p.line));
-                    }
-                }
-                "Home" => p.col = 0,
-                "End" => p.col = open.doc.line_len(p.line),
-                _ => return false,
             }
-            results.push((p, range.is_primary));
+            results.push((after, is_primary));
         }
         finish_multi_cursors(open, results, fallback);
+        open.doc.merge_undo_since(undo_marker, before);
+    }
+
+    fn multi_delete_word_forward(&mut self) {
+        let Some(open) = self.active_doc_mut() else { return };
+        if !open.has_multi_cursor() {
+            open.doc.delete_word_forward();
+            return;
+        }
+        let fallback = open.doc.cursor();
+        let before = open.doc.selection;
+        let undo_marker = open.doc.undo_revision_marker();
+        let ranges = collect_multi_ranges(open);
+        let mut results: Vec<(Position, bool)> = Vec::with_capacity(ranges.len());
+        for range in ranges.iter().rev().copied() {
+            let MultiRange { start, end, is_primary } = range;
+            let del_end = if start != end {
+                end
+            } else {
+                open.doc.delete_word_forward_target(start)
+            };
+            open.doc.set_selection(start, end);
+            open.doc.delete_word_forward();
+            let after = open.doc.cursor();
+            if start != del_end {
+                for (r, _) in results.iter_mut() {
+                    shift_position_delete(r, start, del_end);
+                }
+            }
+            results.push((after, is_primary));
+        }
+        finish_multi_cursors(open, results, fallback);
+        open.doc.merge_undo_since(undo_marker, before);
+    }
+
+    /// Indent or outdent the lines touched by every multi-cursor state as one
+    /// atomic edit. For single-cursor documents this falls back to the
+    /// existing line commands.
+    fn multi_selection_states(open: &OpenDoc) -> Vec<Selection> {
+        let mut states = Vec::with_capacity(
+            1 + open.extra_selections.len() + open.extra_cursors.len(),
+        );
+        states.push(open.doc.selection);
+        states.extend(open.extra_selections.iter().copied());
+        states.extend(open.extra_cursors.iter().map(|&p| Selection::new(p)));
+        states
+    }
+
+    fn store_multi_selection_states(open: &mut OpenDoc, states: Vec<Selection>) {
+        let Some(&primary) = states.first() else {
+            return;
+        };
+        open.doc.set_selection(primary.anchor, primary.cursor);
+        open.extra_selections.clear();
+        open.extra_cursors.clear();
+        for state in states.into_iter().skip(1) {
+            if state == primary {
+                continue;
+            }
+            if state.is_empty() {
+                if !open.extra_cursors.contains(&state.cursor) {
+                    open.extra_cursors.push(state.cursor);
+                }
+            } else if !open.extra_selections.contains(&state) {
+                open.extra_selections.push(state);
+            }
+        }
+        if primary.is_empty() {
+            open.extra_cursors.retain(|p| *p != primary.cursor);
+        } else {
+            open.extra_selections.retain(|s| *s != primary);
+        }
+        open.extra_selections.sort_by_key(|s| {
+            let (start, end) = s.normalized();
+            (start, end, s.anchor, s.cursor)
+        });
+        open.extra_cursors.sort();
+    }
+
+    pub(super) fn multi_shift_lines(&mut self, is_unshift: bool) -> bool {
+        let Some(open) = self.active_doc_mut() else {
+            return false;
+        };
+        if !open.has_multi_cursor() {
+            return if is_unshift {
+                open.doc.outdent_lines()
+            } else {
+                open.doc.indent_lines()
+            };
+        }
+        let mut states = Self::multi_selection_states(open);
+        let changed = open.doc.shift_lines_multi(
+            &mut states,
+            is_unshift,
+            TAB_WIDTH,
+            TAB_WIDTH,
+            true,
+            true,
+        );
+        if !changed {
+            return false;
+        }
+        Self::store_multi_selection_states(open, states);
         true
+    }
+
+    /// Delete the lines touched by every multi-cursor state as one atomic
+    /// edit, merging adjacent/overlapping ranges like VS Code's Delete Line.
+    pub(super) fn multi_delete_lines(&mut self) -> bool {
+        let Some(open) = self.active_doc_mut() else {
+            return false;
+        };
+        let mut states = Self::multi_selection_states(open);
+        if !open.doc.delete_lines_multi(&mut states) {
+            return false;
+        }
+        Self::store_multi_selection_states(open, states);
+        open.refresh_max_line_cols();
+        true
+    }
+
+    /// Move every multi-cursor state's lines one line up or down as one
+    /// atomic edit. Single-cursor documents use the established path.
+    pub(super) fn multi_move_lines(&mut self, down: bool) -> bool {
+        let Some(open) = self.active_doc_mut() else {
+            return false;
+        };
+        if !open.has_multi_cursor() {
+            let changed = open.doc.move_lines(down);
+            if changed {
+                open.refresh_max_line_cols();
+            }
+            return changed;
+        }
+        let mut states = Self::multi_selection_states(open);
+        if !open.doc.move_lines_multi(&mut states, down) {
+            return false;
+        }
+        Self::store_multi_selection_states(open, states);
+        open.refresh_max_line_cols();
+        true
+    }
+
+    /// Copy every multi-cursor state's lines up or down as one atomic edit.
+    /// Single-cursor documents use the established path.
+    pub(super) fn multi_copy_lines(&mut self, down: bool) -> bool {
+        let Some(open) = self.active_doc_mut() else {
+            return false;
+        };
+        if !open.has_multi_cursor() {
+            let changed = open.doc.copy_lines(down);
+            if changed {
+                open.refresh_max_line_cols();
+            }
+            return changed;
+        }
+        let mut states = Self::multi_selection_states(open);
+        if !open.doc.copy_lines_multi(&mut states, down) {
+            return false;
+        }
+        Self::store_multi_selection_states(open, states);
+        open.refresh_max_line_cols();
+        true
+    }
+
+    /// Apply a line-comment operation to every cursor/selection as one atomic
+    /// edit.
+    pub(super) fn multi_line_comment(&mut self, mode: LineCommentMode) -> bool {
+        let Some(open) = self.active_doc_mut() else {
+            return false;
+        };
+        if !open.has_multi_cursor() {
+            return match mode {
+                LineCommentMode::Toggle => open.doc.toggle_line_comment(),
+                LineCommentMode::Add => open.doc.add_line_comment(),
+                LineCommentMode::Remove => open.doc.remove_line_comment(),
+            };
+        }
+        let mut states = Self::multi_selection_states(open);
+        if !open.doc.line_comment_multi(&mut states, mode) {
+            return false;
+        }
+        Self::store_multi_selection_states(open, states);
+        true
+    }
+
+    /// VS Code `expandLineSelection` (Ctrl+L): grow every selection one line
+    /// downward from its starting line without modifying the buffer.
+    pub(crate) fn expand_line_selection(&mut self) {
+        let Some(open) = self.active_doc_mut() else {
+            return;
+        };
+        if !open.has_multi_cursor() {
+            open.doc.expand_line_selection();
+        } else {
+            let states = Self::multi_selection_states(open);
+            let mapped: Vec<Selection> = states
+                .iter()
+                .map(|state| open.doc.expand_line_selection_state(*state))
+                .collect();
+            Self::store_multi_selection_states(open, mapped);
+        }
+        self.ensure_cursor_visible();
     }
 
     fn editor_key(&mut self, e: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
@@ -1116,14 +1365,6 @@ impl Workbench {
         let shift = mods.shift;
         let alt = mods.alt;
 
-        if !ctrl && !alt && !shift && self.multi_move_key(key) {
-            self.signature_help = None;
-            self.signature_help_pending = false;
-            self.ensure_cursor_visible();
-            cx.notify();
-            return;
-        }
-
         if ctrl {
             let lower = key.to_ascii_lowercase();
             match lower.as_str() {
@@ -1134,16 +1375,12 @@ impl Workbench {
                 "home" => self.editor_motion(Motion::DocStart, shift),
                 "end" => self.editor_motion(Motion::DocEnd, shift),
                 "backspace" => {
-                    if let Some(open) = self.active_doc_mut() {
-                        open.doc.delete_word_backward();
-                    }
+                    self.multi_delete_word_backward();
                     self.ensure_cursor_visible();
                     self.lsp_after_editor_edit(None, cx);
                 }
                 "delete" => {
-                    if let Some(open) = self.active_doc_mut() {
-                        open.doc.delete_forward();
-                    }
+                    self.multi_delete_word_forward();
                     self.ensure_cursor_visible();
                     self.lsp_after_editor_edit(None, cx);
                 }
@@ -1237,7 +1474,24 @@ impl Workbench {
             "Tab" => {
                 self.signature_help = None;
                 self.signature_help_pending = false;
-                if let Some(open) = self.active_doc_mut() {
+                if self
+                    .active_doc()
+                    .is_some_and(|open| open.has_multi_cursor())
+                {
+                    if shift {
+                        self.multi_shift_lines(true);
+                    } else {
+                        let point_only = self.active_doc().is_some_and(|open| {
+                            open.doc.selection.is_empty()
+                                && open.extra_selections.is_empty()
+                        });
+                        if point_only {
+                            self.multi_insert_text(crate::model::document::INDENT);
+                        } else {
+                            self.multi_shift_lines(false);
+                        }
+                    }
+                } else if let Some(open) = self.active_doc_mut() {
                     if shift {
                         open.doc.outdent();
                     } else {
@@ -1250,7 +1504,12 @@ impl Workbench {
             "ISO_Left_Tab" | "BackTab" => {
                 self.signature_help = None;
                 self.signature_help_pending = false;
-                if let Some(open) = self.active_doc_mut() {
+                if self
+                    .active_doc()
+                    .is_some_and(|open| open.has_multi_cursor())
+                {
+                    self.multi_shift_lines(true);
+                } else if let Some(open) = self.active_doc_mut() {
                     open.doc.outdent();
                 }
                 self.ensure_cursor_visible();
@@ -1468,6 +1727,8 @@ impl Workbench {
     fn find_matches_for(&mut self, idx: usize) -> Rc<Vec<FindMatch>> {
         let query = self.find.query.clone();
         let case = self.find.case_sensitive;
+        let whole_word = self.find.whole_word;
+        let regex = self.find.regex;
         if query.is_empty() {
             return Rc::new(Vec::new());
         }
@@ -1476,18 +1737,114 @@ impl Workbench {
         };
         let version = open.doc.version;
         if let Some(cache) = &open.find_cache {
-            if cache.version == version && cache.case_sensitive == case && cache.query == query {
+            if cache.version == version
+                && cache.case_sensitive == case
+                && cache.whole_word == whole_word
+                && cache.regex == regex
+                && cache.query == query
+            {
                 return cache.matches.clone();
             }
         }
-        let matches = Rc::new(open.doc.find_all(&query, case, 2000));
+        let options = crate::model::document::FindOptions {
+            case_sensitive: case,
+            whole_word,
+            regex,
+        };
+        let matches = Rc::new(open.doc.find_all_with_options(&query, options, 2000));
         open.find_cache = Some(FindCache {
             version,
             query,
             case_sensitive: case,
+            whole_word,
+            regex,
             matches: matches.clone(),
         });
         matches
+    }
+
+    fn toggle_find_case(&mut self) {
+        self.with_cursor_history(|this| {
+            this.find.case_sensitive = !this.find.case_sensitive;
+            this.find.index = 0;
+            this.jump_to_find(0);
+        });
+    }
+
+    fn toggle_find_whole_word(&mut self) {
+        self.with_cursor_history(|this| {
+            this.find.whole_word = !this.find.whole_word;
+            this.find.index = 0;
+            this.jump_to_find(0);
+        });
+    }
+
+    fn toggle_find_regex(&mut self) {
+        self.with_cursor_history(|this| {
+            this.find.regex = !this.find.regex;
+            this.find.index = 0;
+            this.jump_to_find(0);
+        });
+    }
+
+    /// F3 / Shift+F3. Opens the find widget and seeds it from a single-line
+    /// selection when the query is empty, otherwise steps from the current
+    /// match relative to the active selection.
+    pub(crate) fn find_next_previous(&mut self, delta: isize) {
+        if self.active_doc().is_none() {
+            return;
+        }
+        if self.find.open && !self.find.query.is_empty() {
+            self.find_step(delta);
+            self.ensure_cursor_visible();
+            return;
+        }
+        self.find.open = true;
+        self.find.focus_replace = false;
+        self.focus = FocusArea::Find;
+        if self.find.query.is_empty() {
+            if let Some(open) = self.active_doc() {
+                if let Some((a, b)) = open.doc.selected_range() {
+                    if a.line == b.line {
+                        let text = open.doc.slice(a, b);
+                        if !text.is_empty() && !text.contains('\n') {
+                            self.find.query = text;
+                            self.find.index = 0;
+                        }
+                    }
+                }
+            }
+        }
+        if self.find.query.is_empty() {
+            return;
+        }
+        let matches = self.find_matches();
+        if matches.is_empty() {
+            self.find.index = 0;
+            return;
+        }
+        let Some(open) = self.active_doc() else {
+            return;
+        };
+        let (start, end) = open.doc.selection.normalized();
+        let next = if let Some(idx) = matches
+            .iter()
+            .position(|m| m.start == start && m.end == end)
+        {
+            (idx as isize + delta).rem_euclid(matches.len() as isize) as usize
+        } else if delta >= 0 {
+            matches
+                .iter()
+                .position(|m| m.start >= end)
+                .unwrap_or(0)
+        } else {
+            matches
+                .iter()
+                .rposition(|m| m.end <= start)
+                .unwrap_or(matches.len() - 1)
+        };
+        self.jump_to_find(next);
+        self.ensure_cursor_visible();
     }
 
     fn find_matches(&mut self) -> Rc<Vec<FindMatch>> {
@@ -1551,19 +1908,24 @@ impl Workbench {
         self.ensure_cursor_visible();
     }
 
-    /// Replace every match (each replacement is an undoable edit).
+    /// Replace every match as a single undoable edit.
     pub(crate) fn replace_all(&mut self) {
         let matches = self.find_matches();
         if matches.is_empty() {
             self.status_message = Some("No results to replace".to_string());
             return;
         }
-        let replacement = self.find.replace.clone();
+        let replacement =
+            crate::model::document::normalize_newlines(&self.find.replace);
         let count = matches.len();
+        let selection_after =
+            Selection::new(TextDocument::end_of_text(matches[0].start, &replacement));
+        let edits: Vec<(Position, Position, &str)> = matches
+            .iter()
+            .map(|m| (m.start, m.end, replacement.as_str()))
+            .collect();
         if let Some(open) = self.active_doc_mut() {
-            for m in matches.iter().rev() {
-                open.doc.apply_edit(m.start, m.end, &replacement);
-            }
+            open.doc.apply_edits_atomic(&edits, selection_after);
             open.refresh_max_line_cols();
         }
         let after = self.find_matches();
@@ -1582,6 +1944,16 @@ impl Workbench {
     fn find_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = e.keystroke.key.as_str();
         let mods = &e.keystroke.modifiers;
+        if mods.alt && !mods.control {
+            match key.to_ascii_lowercase().as_str() {
+                "c" => self.toggle_find_case(),
+                "w" => self.toggle_find_whole_word(),
+                "r" => self.toggle_find_regex(),
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
         match key {
             "Escape" => {
                 self.find.open = false;
@@ -2461,6 +2833,8 @@ impl Workbench {
         let find_focus = self.focus == FocusArea::Find;
         let find_query = self.find.query.clone();
         let find_case = self.find.case_sensitive;
+        let find_whole_word = self.find.whole_word;
+        let find_regex = self.find.regex;
         let find_index = self.find.index;
         let find_replace_open = self.find.replace_open;
         let find_replace = self.find.replace.clone();
@@ -3526,35 +3900,42 @@ impl Workbench {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                    this.refresh_active_wrap();
-                    let rel_y = e.position.y.0 - this.geom.vp_y;
-                    let scroll_y = this.docs.get(idx).map(|o| o.scroll_y).unwrap_or(0.0);
-                    let row_count = this.docs[idx].wrap.as_ref().map(|w| w.row_count()).unwrap_or_else(|| this.docs[idx].doc.line_count()).max(1);
-                    let row = ((rel_y + scroll_y) / LINE_H).floor().max(0.0) as usize;
-                    let row = row.min(row_count.saturating_sub(1));
-                    let line = if let Some(w) = &this.docs[idx].wrap {
-                        w.row(row).map(|r| r.line).unwrap_or(row)
-                    } else {
-                        row
-                    };
-                    let rel_x = e.position.x.0 - this.geom.vp_x;
-                    if rel_x < 18.0 {
-                        let is_active = idx == this.active.unwrap_or(idx);
-                        if is_active && this.foldable_at_line(line) {
-                            this.toggle_fold_at(line);
+                    this.with_cursor_history(|this| {
+                        this.refresh_active_wrap();
+                        let rel_y = e.position.y.0 - this.geom.vp_y;
+                        let scroll_y = this.docs.get(idx).map(|o| o.scroll_y).unwrap_or(0.0);
+                        let row_count = this.docs[idx]
+                            .wrap
+                            .as_ref()
+                            .map(|w| w.row_count())
+                            .unwrap_or_else(|| this.docs[idx].doc.line_count())
+                            .max(1);
+                        let row = ((rel_y + scroll_y) / LINE_H).floor().max(0.0) as usize;
+                        let row = row.min(row_count.saturating_sub(1));
+                        let line = if let Some(w) = &this.docs[idx].wrap {
+                            w.row(row).map(|r| r.line).unwrap_or(row)
                         } else {
-                            this.debug_toggle_breakpoint_for_line(idx, line, cx);
+                            row
+                        };
+                        let rel_x = e.position.x.0 - this.geom.vp_x;
+                        if rel_x < 18.0 {
+                            let is_active = idx == this.active.unwrap_or(idx);
+                            if is_active && this.foldable_at_line(line) {
+                                this.toggle_fold_at(line);
+                            } else {
+                                this.debug_toggle_breakpoint_for_line(idx, line, cx);
+                            }
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
                         }
+                        if let Some(open) = this.docs.get_mut(idx) {
+                            open.doc.select_line_at(line);
+                        }
+                        this.focus = FocusArea::Editor;
                         cx.stop_propagation();
                         cx.notify();
-                        return;
-                    }
-                    if let Some(open) = this.docs.get_mut(idx) {
-                        open.doc.select_line_at(line);
-                    }
-                    this.focus = FocusArea::Editor;
-                    cx.stop_propagation();
-                    cx.notify();
+                    });
                 }),
             );
         for n in numbers {
@@ -3603,42 +3984,48 @@ impl Workbench {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                    if this.split.is_some() {
-                        this.focus_editor_group(group);
-                    }
-                    this.focus = FocusArea::Editor;
-                    this.lsp_pointer_activity();
-                    this.completion = None;
-                    this.hover = None;
-                    this.signature_help = None;
-                    this.signature_help_pending = false;
-                    if let Some(pos) = this.position_from_point(e.position.x.0, e.position.y.0) {
-                        if e.modifiers.control && this.open_document_link_at(pos) {
-                            this.dragging = false;
-                            cx.stop_propagation();
-                            cx.notify();
-                            return;
+                    this.with_cursor_history(|this| {
+                        if this.split.is_some() {
+                            this.focus_editor_group(group);
                         }
-                        if e.modifiers.alt {
-                            this.add_extra_cursor_at(pos);
-                            this.dragging = false;
-                            cx.notify();
-                            return;
-                        }
-                        if let Some(open) = this.active_doc_mut() {
-                            open.clear_multi_cursors();
-                            if e.click_count >= 2 {
-                                open.doc.select_word_at(pos);
-                            } else if e.modifiers.shift {
-                                open.doc.set_cursor(pos, true);
-                            } else {
-                                open.doc.set_cursor(pos, false);
+                        this.focus = FocusArea::Editor;
+                        this.lsp_pointer_activity();
+                        this.completion = None;
+                        this.hover = None;
+                        this.signature_help = None;
+                        this.signature_help_pending = false;
+                        if let Some(pos) =
+                            this.position_from_point(e.position.x.0, e.position.y.0)
+                        {
+                            if e.modifiers.control && this.open_document_link_at(pos) {
+                                this.dragging = false;
+                                cx.stop_propagation();
+                                cx.notify();
+                                return;
                             }
+                            if e.modifiers.alt {
+                                this.add_extra_cursor_at(pos);
+                                this.dragging = false;
+                                cx.notify();
+                                return;
+                            }
+                            if let Some(open) = this.active_doc_mut() {
+                                open.clear_multi_cursors();
+                                if e.click_count >= 3 {
+                                    open.doc.select_line_at(pos.line);
+                                } else if e.click_count == 2 {
+                                    open.doc.select_word_at(pos);
+                                } else if e.modifiers.shift {
+                                    open.doc.set_cursor(pos, true);
+                                } else {
+                                    open.doc.set_cursor(pos, false);
+                                }
+                            }
+                            this.dragging = true;
                         }
-                        this.dragging = true;
-                    }
-                    this.ensure_cursor_visible();
-                    cx.notify();
+                        this.ensure_cursor_visible();
+                        cx.notify();
+                    });
                 }),
             )
             .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, window, cx| {
@@ -3658,11 +4045,13 @@ impl Workbench {
                 // handlers such as code lenses and breakpoints.
                 window.set_pointer_capture(cx);
                 if let Some(pos) = this.position_from_point(e.position.x.0, e.position.y.0) {
-                    if let Some(open) = this.active_doc_mut() {
-                        let anchor = open.doc.selection.anchor;
-                        open.doc.set_selection(anchor, pos);
-                    }
-                    this.ensure_cursor_visible();
+                    this.with_cursor_history(|this| {
+                        if let Some(open) = this.active_doc_mut() {
+                            let anchor = open.doc.selection.anchor;
+                            open.doc.set_selection(anchor, pos);
+                        }
+                        this.ensure_cursor_visible();
+                    });
                     cx.notify();
                 }
             }))
@@ -3762,6 +4151,16 @@ impl Workbench {
             } else {
                 "find-toggle"
             };
+            let word_class = if find_whole_word {
+                "find-toggle on"
+            } else {
+                "find-toggle"
+            };
+            let regex_class = if find_regex {
+                "find-toggle on"
+            } else {
+                "find-toggle"
+            };
             let replace_toggle_class = if find_replace_open {
                 "find-toggle text-toggle on"
             } else {
@@ -3803,18 +4202,48 @@ impl Workbench {
                         )
                         .child(
                             div()
+                                .id("find-toggle-case")
                                 .class(case_class)
+                                .title("Match Case")
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, _, _, cx| {
                                         cx.stop_propagation();
-                                        this.find.case_sensitive = !this.find.case_sensitive;
-                                        this.find.index = 0;
-                                        this.jump_to_find(0);
+                                        this.toggle_find_case();
                                         cx.notify();
                                     }),
                                 )
                                 .child("Aa"),
+                        )
+                        .child(
+                            div()
+                                .id("find-toggle-word")
+                                .class(word_class)
+                                .title("Match Whole Word")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_find_whole_word();
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("ab"),
+                        )
+                        .child(
+                            div()
+                                .id("find-toggle-regex")
+                                .class(regex_class)
+                                .title("Use Regular Expression")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_find_regex();
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(".*"),
                         )
                         .child(
                             div()
@@ -3823,7 +4252,7 @@ impl Workbench {
                                     MouseButton::Left,
                                     cx.listener(|this, _, _, cx| {
                                         cx.stop_propagation();
-                                        this.find_step(-1);
+                                        this.with_cursor_history(|this| this.find_step(-1));
                                         cx.notify();
                                     }),
                                 )
@@ -3836,7 +4265,7 @@ impl Workbench {
                                     MouseButton::Left,
                                     cx.listener(|this, _, _, cx| {
                                         cx.stop_propagation();
-                                        this.find_step(1);
+                                        this.with_cursor_history(|this| this.find_step(1));
                                         cx.notify();
                                     }),
                                 )
@@ -3893,7 +4322,7 @@ impl Workbench {
                                     MouseButton::Left,
                                     cx.listener(|this, _, _, cx| {
                                         cx.stop_propagation();
-                                        this.replace_current();
+                                        this.with_cursor_history(|this| this.replace_current());
                                         cx.notify();
                                     }),
                                 )
@@ -3907,7 +4336,7 @@ impl Workbench {
                                     MouseButton::Left,
                                     cx.listener(|this, _, _, cx| {
                                         cx.stop_propagation();
-                                        this.replace_all();
+                                        this.with_cursor_history(|this| this.replace_all());
                                         cx.notify();
                                     }),
                                 )

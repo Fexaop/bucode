@@ -2163,20 +2163,23 @@ impl Workbench {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
-                            this.load_file(&target);
-                            if let Some(idx) = this.active {
-                                let line = line.min(this.docs[idx].doc.line_count().saturating_sub(1));
-                                let line_text = this.docs[idx].doc.line(line).into_owned();
-                                let col = char_col_from_utf16(&line_text, utf16);
-                                this.docs[idx]
-                                    .doc
-                                    .set_cursor(Position::new(line, col), false);
-                                this.docs[idx].scroll_y =
-                                    (line as f32 * super::LINE_H - 80.0).max(0.0);
-                                this.clamp_scroll();
-                                this.ensure_cursor_visible();
-                                this.focus = FocusArea::Editor;
-                            }
+                            this.with_cursor_history(|this| {
+                                this.load_file(&target);
+                                if let Some(idx) = this.active {
+                                    let line = line
+                                        .min(this.docs[idx].doc.line_count().saturating_sub(1));
+                                    let line_text = this.docs[idx].doc.line(line).into_owned();
+                                    let col = char_col_from_utf16(&line_text, utf16);
+                                    this.docs[idx]
+                                        .doc
+                                        .set_cursor(Position::new(line, col), false);
+                                    this.docs[idx].scroll_y =
+                                        (line as f32 * super::LINE_H - 80.0).max(0.0);
+                                    this.clamp_scroll();
+                                    this.ensure_cursor_visible();
+                                    this.focus = FocusArea::Editor;
+                                }
+                            });
                             cx.notify();
                         }),
                     )

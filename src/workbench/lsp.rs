@@ -462,6 +462,28 @@ fn range_strictly_contains(outer: (Position, Position), inner: (Position, Positi
     outer != inner && outer.0 <= inner.0 && inner.1 <= outer.1
 }
 
+fn lsp_range_from_positions(doc: &TextDocument, start: Position, end: Position) -> LspRange {
+    let start_line = doc.line(start.line);
+    let end_line = doc.line(end.line);
+    LspRange {
+        start: LspPosition {
+            line: start.line as u32,
+            character: utf16_col(&start_line, start.col),
+        },
+        end: LspPosition {
+            line: end.line as u32,
+            character: utf16_col(&end_line, end.col),
+        },
+    }
+}
+
+fn local_selection_chain(doc: &TextDocument, pos: Position) -> Vec<LspRange> {
+    doc.local_selection_ranges(pos)
+        .into_iter()
+        .map(|(start, end)| lsp_range_from_positions(doc, start, end))
+        .collect()
+}
+
 fn sort_selection_chain(chain: &mut Vec<LspRange>) {
     chain.sort_by(|a, b| {
         b.start
@@ -2277,12 +2299,93 @@ impl Workbench {
     }
 
     fn apply_selection_range(&mut self, idx: usize, range: LspRange) {
-        {
-            let open = &mut self.docs[idx];
+        self.with_cursor_history(|this| {
+            let open = &mut this.docs[idx];
             let (start, end) = selection_range_positions(&open.doc, range);
             open.doc.set_selection(start, end);
-        }
+        });
         self.ensure_cursor_visible();
+    }
+
+    fn apply_selection_chain_result(
+        &mut self,
+        idx: usize,
+        key: PathBuf,
+        version: u64,
+        mut chain: Vec<LspRange>,
+        base: (Position, Position),
+        cursor: Position,
+        direction: SelectionDirection,
+    ) {
+        sort_selection_chain(&mut chain);
+        if chain.is_empty() {
+            self.status_message = Some("No selection range available".into());
+            return;
+        }
+        match direction {
+            SelectionDirection::Expand => {
+                let candidate = chain.iter().position(|range| {
+                    let r = selection_range_positions(&self.docs[idx].doc, *range);
+                    range_strictly_contains(r, base)
+                });
+                if let Some(index) = candidate {
+                    self.apply_selection_range(idx, chain[index]);
+                    self.selection_chain = Some(SelectionChainState {
+                        path_key: key,
+                        version,
+                        chain,
+                        index,
+                        cursor,
+                    });
+                    self.status_message = Some("Expanded selection".into());
+                } else {
+                    self.status_message = Some("No larger selection".into());
+                }
+            }
+            SelectionDirection::Shrink => {
+                let mut candidate = None;
+                for (index, range) in chain.iter().enumerate() {
+                    let r = selection_range_positions(&self.docs[idx].doc, *range);
+                    if r != base && range_strictly_contains(base, r) {
+                        candidate = Some(index);
+                    }
+                }
+                if let Some(index) = candidate {
+                    self.apply_selection_range(idx, chain[index]);
+                    self.selection_chain = Some(SelectionChainState {
+                        path_key: key,
+                        version,
+                        chain,
+                        index,
+                        cursor,
+                    });
+                    self.status_message = Some("Shrank selection".into());
+                } else if base.0 != base.1 {
+                    let cursor = self.docs[idx].doc.clamp_pos(cursor);
+                    self.with_cursor_history(|this| {
+                        this.docs[idx].doc.set_cursor(cursor, false);
+                    });
+                    self.selection_chain = None;
+                    self.ensure_cursor_visible();
+                    self.status_message = Some("Shrank selection".into());
+                } else {
+                    self.status_message = Some("No smaller selection".into());
+                }
+            }
+        }
+    }
+
+    fn apply_local_selection_fallback(
+        &mut self,
+        idx: usize,
+        key: PathBuf,
+        version: u64,
+        base: (Position, Position),
+        cursor: Position,
+        direction: SelectionDirection,
+    ) {
+        let chain = local_selection_chain(&self.docs[idx].doc, cursor);
+        self.apply_selection_chain_result(idx, key, version, chain, base, cursor, direction);
     }
 
     pub(super) fn expand_selection_range(&mut self, cx: &mut Context<Self>) {
@@ -2296,13 +2399,12 @@ impl Workbench {
     fn step_selection_range(&mut self, direction: SelectionDirection, cx: &mut Context<Self>) {
         self.ensure_lsp_for_active(cx);
         let Some(idx) = self.active else { return };
-        let Some(path) = self.docs[idx].doc.path.clone() else {
-            self.status_message = Some("No language server for untitled document".into());
-            cx.notify();
-            return;
-        };
+        let path = self.docs[idx].doc.path.clone();
         let version = self.docs[idx].doc.version;
-        let key = Self::diag_key(&path);
+        let key = path
+            .as_deref()
+            .map(Self::diag_key)
+            .unwrap_or_default();
         let selection = self.docs[idx].doc.selection;
         let base = selection.normalized();
         if let Some(state) = self.selection_chain.clone() {
@@ -2369,57 +2471,65 @@ impl Workbench {
                 }
             }
         }
-        // No usable chain: ask the provider at the current cursor.
+        // No usable chain: ask the provider at the current cursor when one is
+        // available, otherwise fall back to VS Code's local word/bracket
+        // smart-select ranges.
         let cursor = self.docs[idx].doc.cursor();
-        let line_text = self.docs[idx].doc.line(cursor.line).into_owned();
-        let character = utf16_col(&line_text, cursor.col);
-        let lsp_pos = LspPosition {
-            line: cursor.line as u32,
-            character,
-        };
-        let tag = LspRequestTag::SelectionRange {
-            path: path.clone(),
-            pos: lsp_pos,
-            version,
-        };
-        self.selection_chain = None;
-        self.selection_pending = Some(SelectionPendingState {
-            path_key: key,
-            version,
-            pos: lsp_pos,
-            direction,
-            base,
-            cursor,
-        });
         let lang = self.docs[idx].doc.language;
-        if let Some(client) = self.lsp_clients.get(&lang).cloned() {
-            client.request(
-                "textDocument/selectionRange",
-                json!({
-                    "textDocument": { "uri": uri_from_path(&path) },
-                    "positions": [{ "line": lsp_pos.line, "character": lsp_pos.character }],
-                }),
+        self.selection_chain = None;
+        if let Some(path) = path.as_ref() {
+            let line_text = self.docs[idx].doc.line(cursor.line).into_owned();
+            let character = utf16_col(&line_text, cursor.col);
+            let lsp_pos = LspPosition {
+                line: cursor.line as u32,
+                character,
+            };
+            let tag = LspRequestTag::SelectionRange {
+                path: path.clone(),
+                pos: lsp_pos,
+                version,
+            };
+            let pending = SelectionPendingState {
+                path_key: key.clone(),
+                version,
+                pos: lsp_pos,
+                direction,
+                base,
+                cursor,
+            };
+            if let Some(client) = self.lsp_clients.get(&lang).cloned() {
+                self.selection_pending = Some(pending);
+                client.request(
+                    "textDocument/selectionRange",
+                    json!({
+                        "textDocument": { "uri": uri_from_path(path) },
+                        "positions": [{ "line": lsp_pos.line, "character": lsp_pos.character }],
+                    }),
+                    tag,
+                );
+                return;
+            }
+            self.selection_pending = Some(pending);
+            let context = json!({
+                "positions": [{ "line": lsp_pos.line, "character": lsp_pos.character }],
+            });
+            if self.send_ext_language_request(
+                "selectionRange",
+                path,
+                lang.lsp_id().unwrap_or("plaintext"),
+                lsp_pos.line,
+                lsp_pos.character,
+                None,
+                context,
                 tag,
-            );
-            return;
-        }
-        let context = json!({
-            "positions": [{ "line": lsp_pos.line, "character": lsp_pos.character }],
-        });
-        if !self.send_ext_language_request(
-            "selectionRange",
-            &path,
-            lang.lsp_id().unwrap_or("plaintext"),
-            lsp_pos.line,
-            lsp_pos.character,
-            None,
-            context,
-            tag,
-        ) {
+            ) {
+                return;
+            }
             self.selection_pending = None;
-            self.status_message = Some(format!("No language server for {}", lang.name()));
-            cx.notify();
         }
+        self.apply_local_selection_fallback(idx, key, version, base, cursor, direction);
+        self.ensure_cursor_visible();
+        cx.notify();
     }
 
     fn active_path_matches(&self, path: &Path) -> bool {
@@ -2933,6 +3043,7 @@ impl Workbench {
                     for (start, end, replacement) in plan.edits {
                         self.docs[idx].doc.apply_edit(start, end, &replacement);
                     }
+                    self.docs[idx].clear_cursor_history();
                     self.docs[idx].refresh_max_line_cols();
                     stats.files += 1;
                     stats.edits += edit_count;
@@ -3145,6 +3256,10 @@ impl Workbench {
     }
 
     fn apply_definition_locations(&mut self, locations: Vec<LspLocation>) {
+        self.with_cursor_history(|this| this.apply_definition_locations_inner(locations));
+    }
+
+    fn apply_definition_locations_inner(&mut self, locations: Vec<LspLocation>) {
         let Some(loc) = locations.first() else {
             self.status_message = Some("No definition found".into());
             return;
@@ -3688,6 +3803,7 @@ impl Workbench {
                     return;
                 }
                 apply_edits_to_doc(&mut self.docs[idx].doc, &edits);
+                self.docs[idx].clear_cursor_history();
                 self.docs[idx].refresh_max_line_cols();
                 let clamped = self.docs[idx].doc.clamp_pos(self.docs[idx].doc.cursor());
                 self.docs[idx].doc.set_cursor(clamped, false);
@@ -3705,8 +3821,30 @@ impl Workbench {
                             && pending.version == version
                             && pending.pos == pos
                     }) {
-                        self.selection_pending = None;
-                        self.status_message = Some("Selection range request failed".into());
+                        let pending = self.selection_pending.take().unwrap();
+                        if self.active_path_matches(&path) {
+                            if let Some(idx) = self
+                                .docs
+                                .iter()
+                                .position(|o| {
+                                    o.doc
+                                        .path
+                                        .as_ref()
+                                        .is_some_and(|p| Self::diag_key(p) == key)
+                                })
+                            {
+                                if self.docs[idx].doc.version == version {
+                                    self.apply_local_selection_fallback(
+                                        idx,
+                                        key,
+                                        version,
+                                        pending.base,
+                                        pending.cursor,
+                                        pending.direction,
+                                    );
+                                }
+                            }
+                        }
                     }
                     return;
                 };
@@ -3731,64 +3869,26 @@ impl Workbench {
                     return;
                 }
                 let mut chains = parse_selection_ranges(&value);
-                let Some(mut chain) = chains.drain(..).next() else {
-                    self.status_message = Some("No selection range available".into());
-                    return;
-                };
-                sort_selection_chain(&mut chain);
+                let chain = chains.drain(..).next().unwrap_or_default();
                 if chain.is_empty() {
-                    self.status_message = Some("No selection range available".into());
-                    return;
-                }
-                let base = pending.base;
-                match pending.direction {
-                    SelectionDirection::Expand => {
-                        let candidate = chain.iter().position(|range| {
-                            let r = selection_range_positions(&self.docs[idx].doc, *range);
-                            range_strictly_contains(r, base)
-                        });
-                        if let Some(index) = candidate {
-                            self.apply_selection_range(idx, chain[index]);
-                            self.selection_chain = Some(SelectionChainState {
-                                path_key: key,
-                                version,
-                                chain,
-                                index,
-                                cursor: pending.cursor,
-                            });
-                            self.status_message = Some("Expanded selection".into());
-                        } else {
-                            self.status_message = Some("No larger selection".into());
-                        }
-                    }
-                    SelectionDirection::Shrink => {
-                        let mut candidate = None;
-                        for (index, range) in chain.iter().enumerate() {
-                            let r = selection_range_positions(&self.docs[idx].doc, *range);
-                            if r != base && range_strictly_contains(base, r) {
-                                candidate = Some(index);
-                            }
-                        }
-                        if let Some(index) = candidate {
-                            self.apply_selection_range(idx, chain[index]);
-                            self.selection_chain = Some(SelectionChainState {
-                                path_key: key,
-                                version,
-                                chain,
-                                index,
-                                cursor: pending.cursor,
-                            });
-                            self.status_message = Some("Shrank selection".into());
-                        } else if base.0 != base.1 {
-                            let cursor = self.docs[idx].doc.clamp_pos(pending.cursor);
-                            self.docs[idx].doc.set_cursor(cursor, false);
-                            self.selection_chain = None;
-                            self.ensure_cursor_visible();
-                            self.status_message = Some("Shrank selection".into());
-                        } else {
-                            self.status_message = Some("No smaller selection".into());
-                        }
-                    }
+                    self.apply_local_selection_fallback(
+                        idx,
+                        key,
+                        version,
+                        pending.base,
+                        pending.cursor,
+                        pending.direction,
+                    );
+                } else {
+                    self.apply_selection_chain_result(
+                        idx,
+                        key,
+                        version,
+                        chain,
+                        pending.base,
+                        pending.cursor,
+                        pending.direction,
+                    );
                 }
             }
             LspRequestTag::WorkspaceSymbol { generation, .. } => {
@@ -3861,6 +3961,7 @@ impl Workbench {
                     return;
                 }
                 apply_edits_to_doc(&mut self.docs[idx].doc, &edits);
+                self.docs[idx].clear_cursor_history();
                 self.docs[idx].refresh_max_line_cols();
                 self.ensure_cursor_visible();
                 self.status_message = Some(format!("Color applied: {}", first.label));
@@ -3883,6 +3984,7 @@ impl Workbench {
             return;
         };
         apply_edits_to_doc(&mut self.docs[idx].doc, edits);
+        self.docs[idx].clear_cursor_history();
         self.docs[idx].refresh_max_line_cols();
         self.ensure_cursor_visible();
         self.status_message = Some(status.to_string());
@@ -3955,6 +4057,7 @@ impl Workbench {
             )
         };
         self.docs[active].doc.apply_edit(start, end, &text);
+        self.docs[active].clear_cursor_history();
         self.docs[active].refresh_max_line_cols();
         self.completion = None;
         self.auto_completion_pending = false;

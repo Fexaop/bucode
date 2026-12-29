@@ -276,6 +276,18 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Ctrl+F"),
     },
     Command {
+        id: "editor.action.nextMatchFindAction",
+        title: "Find Next",
+        group: CommandGroup::Edit,
+        keybinding: Some("F3"),
+    },
+    Command {
+        id: "editor.action.previousMatchFindAction",
+        title: "Find Previous",
+        group: CommandGroup::Edit,
+        keybinding: Some("Shift+F3"),
+    },
+    Command {
         id: "editor.completion",
         title: "Trigger Suggest",
         group: CommandGroup::Edit,
@@ -348,16 +360,16 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Ctrl+K Ctrl+J"),
     },
     Command {
-        id: "editor.add_cursor_above",
+        id: "editor.action.insertCursorAbove",
         title: "Add Cursor Above",
         group: CommandGroup::Selection,
-        keybinding: Some("Ctrl+Alt+Up"),
+        keybinding: Some("Shift+Alt+Up"),
     },
     Command {
-        id: "editor.add_cursor_below",
+        id: "editor.action.insertCursorBelow",
         title: "Add Cursor Below",
         group: CommandGroup::Selection,
-        keybinding: Some("Ctrl+Alt+Down"),
+        keybinding: Some("Shift+Alt+Down"),
     },
     Command {
         id: "edit.replace",
@@ -370,6 +382,18 @@ pub const COMMANDS: &[Command] = &[
         title: "Toggle Line Comment",
         group: CommandGroup::Edit,
         keybinding: Some("Ctrl+/"),
+    },
+    Command {
+        id: "editor.action.addCommentLine",
+        title: "Add Line Comment",
+        group: CommandGroup::Edit,
+        keybinding: Some("Ctrl+K Ctrl+C"),
+    },
+    Command {
+        id: "editor.action.removeCommentLine",
+        title: "Remove Line Comment",
+        group: CommandGroup::Edit,
+        keybinding: Some("Ctrl+K Ctrl+U"),
     },
     Command {
         id: "edit.toggle_block_comment",
@@ -423,13 +447,13 @@ pub const COMMANDS: &[Command] = &[
         id: "edit.copy_line_up",
         title: "Copy Line Up",
         group: CommandGroup::Edit,
-        keybinding: Some("Shift+Alt+Up"),
+        keybinding: Some("Ctrl+Shift+Alt+Up"),
     },
     Command {
         id: "edit.copy_line_down",
         title: "Copy Line Down",
         group: CommandGroup::Edit,
-        keybinding: Some("Shift+Alt+Down"),
+        keybinding: Some("Ctrl+Shift+Alt+Down"),
     },
     Command {
         id: "edit.duplicate_selection",
@@ -546,6 +570,48 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Ctrl+D"),
     },
     Command {
+        id: "editor.action.addSelectionToPreviousFindMatch",
+        title: "Add Selection To Previous Find Match",
+        group: CommandGroup::Selection,
+        keybinding: None,
+    },
+    Command {
+        id: "editor.action.moveSelectionToNextFindMatch",
+        title: "Move Last Selection To Next Find Match",
+        group: CommandGroup::Selection,
+        keybinding: Some("Ctrl+K Ctrl+D"),
+    },
+    Command {
+        id: "editor.action.moveSelectionToPreviousFindMatch",
+        title: "Move Last Selection To Previous Find Match",
+        group: CommandGroup::Selection,
+        keybinding: None,
+    },
+    Command {
+        id: "editor.action.focusNextCursor",
+        title: "Focus Next Cursor",
+        group: CommandGroup::Selection,
+        keybinding: None,
+    },
+    Command {
+        id: "editor.action.focusPreviousCursor",
+        title: "Focus Previous Cursor",
+        group: CommandGroup::Selection,
+        keybinding: None,
+    },
+    Command {
+        id: "editor.action.addCursorsToBottom",
+        title: "Add Cursors to Bottom",
+        group: CommandGroup::Selection,
+        keybinding: None,
+    },
+    Command {
+        id: "editor.action.addCursorsToTop",
+        title: "Add Cursors to Top",
+        group: CommandGroup::Selection,
+        keybinding: None,
+    },
+    Command {
         id: "editor.action.selectHighlights",
         title: "Select All Occurrences of Find Match",
         group: CommandGroup::Selection,
@@ -556,6 +622,24 @@ pub const COMMANDS: &[Command] = &[
         title: "Add Cursors to Line Ends",
         group: CommandGroup::Selection,
         keybinding: Some("Shift+Alt+I"),
+    },
+    Command {
+        id: "cursorUndo",
+        title: "Cursor Undo",
+        group: CommandGroup::Selection,
+        keybinding: Some("Ctrl+U"),
+    },
+    Command {
+        id: "cursorRedo",
+        title: "Cursor Redo",
+        group: CommandGroup::Selection,
+        keybinding: None,
+    },
+    Command {
+        id: "expandLineSelection",
+        title: "Expand Line Selection",
+        group: CommandGroup::Selection,
+        keybinding: Some("Ctrl+L"),
     },
     Command {
         id: "editor.expand_selection_range",

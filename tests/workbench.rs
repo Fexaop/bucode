@@ -17260,6 +17260,618 @@ fn multi_cursor_select_next_skips_selected_and_deletes_together() {
 }
 
 #[test]
+fn multi_cursor_add_previous_find_match_wraps_and_skips_selected() {
+    let dir = temp_dir("multicursor-previous");
+    let file = dir.join("m.txt");
+    std::fs::write(&file, "foo bar foo baz FOO\nfoo end\n").unwrap();
+    let cfg = temp_config("multicursor-previous");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 1), false);
+        });
+        cx.draw(w);
+
+        // First previous-match command seeds the word under the cursor.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.addSelectionToPreviousFindMatch", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.selection.anchor, Position::new(0, 0));
+            assert_eq!(wb.docs[0].doc.selection.cursor, Position::new(0, 3));
+            assert!(wb.docs[0].extra_selections.is_empty());
+        }
+
+        // From the first match, previous wraps to the last document match.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.addSelectionToPreviousFindMatch", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.selection.anchor, Position::new(1, 0));
+            assert_eq!(wb.docs[0].doc.selection.cursor, Position::new(1, 3));
+            assert_eq!(wb.docs[0].extra_selections.len(), 1);
+            assert_eq!(
+                wb.docs[0].extra_selections[0].normalized(),
+                (Position::new(0, 0), Position::new(0, 3))
+            );
+        }
+
+        // Further presses walk backwards case-insensitively through each
+        // occurrence.
+        for (anchor, cursor) in [
+            (Position::new(0, 16), Position::new(0, 19)),
+            (Position::new(0, 8), Position::new(0, 11)),
+        ] {
+            h.update(cx, |wb, window, cx| {
+                wb.execute_command("editor.action.addSelectionToPreviousFindMatch", window, cx);
+            });
+            cx.draw(w);
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.selection.anchor, anchor);
+            assert_eq!(wb.docs[0].doc.selection.cursor, cursor);
+        }
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].extra_selections.len(), 3);
+        }
+
+        // Every remaining match is already selected; another press skips all
+        // duplicates and leaves the state unchanged.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.addSelectionToPreviousFindMatch", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.selection.anchor, Position::new(0, 8));
+            assert_eq!(wb.docs[0].doc.selection.cursor, Position::new(0, 11));
+            assert_eq!(wb.docs[0].extra_selections.len(), 3);
+        }
+
+        // Multi-cursor edits apply to every selected occurrence and undo as a
+        // single step.
+        type_str(cx, w, "Z");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.line(0), "Z bar Z baz Z");
+        assert_eq!(wb(&h, cx).docs[0].doc.line(1), "Z end");
+        cx.simulate_key_with(w, "", "z", true, false);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.line(0), "foo bar foo baz FOO");
+        assert_eq!(wb(&h, cx).docs[0].doc.line(1), "foo end");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn multi_cursor_move_last_selection_next_and_previous_find_match() {
+    let dir = temp_dir("multicursor-move");
+    let file = dir.join("m.txt");
+    std::fs::write(&file, "foo foo foo foo\n").unwrap();
+    let cfg = temp_config("multicursor-move");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 1), false);
+        });
+        cx.draw(w);
+
+        // Empty selection seeds the word under the cursor for move commands.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.moveSelectionToPreviousFindMatch", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.selection.anchor, Position::new(0, 0));
+            assert_eq!(wb.docs[0].doc.selection.cursor, Position::new(0, 3));
+            assert!(wb.docs[0].extra_selections.is_empty());
+        }
+
+        // Build two selections, then move only the last selection with the
+        // Ctrl+K Ctrl+D chord while keeping the earlier extra selection.
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 1), false);
+        });
+        cx.draw(w);
+        for _ in 0..2 {
+            cx.simulate_key_with(w, "", "d", true, false);
+            cx.draw(w);
+        }
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.selection.anchor, Position::new(0, 4));
+            assert_eq!(wb.docs[0].doc.selection.cursor, Position::new(0, 7));
+            assert_eq!(wb.docs[0].extra_selections.len(), 1);
+        }
+        cx.simulate_key_with(w, "", "k", true, false);
+        cx.draw(w);
+        cx.simulate_key_with(w, "", "d", true, false);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.selection.anchor, Position::new(0, 8));
+            assert_eq!(wb.docs[0].doc.selection.cursor, Position::new(0, 11));
+            assert_eq!(wb.docs[0].extra_selections.len(), 1);
+            assert_eq!(
+                wb.docs[0].extra_selections[0].normalized(),
+                (Position::new(0, 0), Position::new(0, 3))
+            );
+        }
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.moveSelectionToNextFindMatch", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.selection.anchor, Position::new(0, 12));
+        assert_eq!(wb(&h, cx).docs[0].doc.selection.cursor, Position::new(0, 15));
+
+        // Wrapping skips the existing extra selection and lands on the first
+        // unselected match.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.moveSelectionToNextFindMatch", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.selection.anchor, Position::new(0, 4));
+        assert_eq!(wb(&h, cx).docs[0].doc.selection.cursor, Position::new(0, 7));
+        assert_eq!(wb(&h, cx).docs[0].extra_selections.len(), 1);
+
+        // Moving previous skips the extra selection too and wraps to the end.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.moveSelectionToPreviousFindMatch", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.selection.anchor, Position::new(0, 12));
+        assert_eq!(wb(&h, cx).docs[0].doc.selection.cursor, Position::new(0, 15));
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.moveSelectionToPreviousFindMatch", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.selection.anchor, Position::new(0, 8));
+        assert_eq!(wb(&h, cx).docs[0].doc.selection.cursor, Position::new(0, 11));
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].extra_selections.len(), 1);
+            assert_eq!(
+                wb.docs[0].extra_selections[0].normalized(),
+                (Position::new(0, 0), Position::new(0, 3))
+            );
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn multi_cursor_focus_next_and_previous_cursor() {
+    use bucode::model::document::Selection;
+
+    let dir = temp_dir("multicursor-focus");
+    let file = dir.join("m.txt");
+    std::fs::write(&file, "foo bar baz\n").unwrap();
+    let cfg = temp_config("multicursor-focus");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.doc.set_selection(Position::new(0, 0), Position::new(0, 3));
+            open.extra_selections = vec![Selection::between(
+                Position::new(0, 4),
+                Position::new(0, 7),
+            )];
+            open.extra_cursors = vec![Position::new(0, 8)];
+        });
+        cx.draw(w);
+
+        // Focus Next walks forward in document order and keeps every other
+        // selection/cursor intact.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.focusNextCursor", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.selection.anchor, Position::new(0, 4));
+            assert_eq!(wb.docs[0].doc.selection.cursor, Position::new(0, 7));
+            assert_eq!(wb.docs[0].extra_selections.len(), 1);
+            assert_eq!(
+                wb.docs[0].extra_selections[0].normalized(),
+                (Position::new(0, 0), Position::new(0, 3))
+            );
+            assert_eq!(wb.docs[0].extra_cursors, vec![Position::new(0, 8)]);
+        }
+
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.focusNextCursor", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.docs[0].doc.selection.is_empty());
+            assert_eq!(wb.docs[0].doc.selection.cursor, Position::new(0, 8));
+            assert_eq!(wb.docs[0].extra_selections.len(), 2);
+            assert!(wb.docs[0].extra_cursors.is_empty());
+        }
+
+        // Wraps back to the topmost selection.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.focusNextCursor", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.selection.anchor, Position::new(0, 0));
+            assert_eq!(wb.docs[0].doc.selection.cursor, Position::new(0, 3));
+            assert_eq!(wb.docs[0].extra_selections.len(), 1);
+            assert_eq!(wb.docs[0].extra_cursors, vec![Position::new(0, 8)]);
+        }
+
+        // Focus Previous wraps from the first selection to the last cursor.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.focusPreviousCursor", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.docs[0].doc.selection.is_empty());
+            assert_eq!(wb.docs[0].doc.selection.cursor, Position::new(0, 8));
+            assert_eq!(wb.docs[0].extra_selections.len(), 2);
+            assert!(wb.docs[0].extra_cursors.is_empty());
+        }
+
+        // Moving backwards preserves selection direction on the new primary.
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.doc.set_selection(Position::new(0, 3), Position::new(0, 0));
+            open.extra_selections = vec![Selection::between(
+                Position::new(0, 4),
+                Position::new(0, 7),
+            )];
+            open.extra_cursors.clear();
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.focusNextCursor", window, cx);
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.focusPreviousCursor", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.selection.anchor, Position::new(0, 3));
+            assert_eq!(wb.docs[0].doc.selection.cursor, Position::new(0, 0));
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn multi_cursor_add_cursors_to_bottom_and_top() {
+    let dir = temp_dir("multicursor-top-bottom");
+    let file = dir.join("m.txt");
+    std::fs::write(&file, "alpha\nbe\ncharlie\ndelta\n").unwrap();
+    let cfg = temp_config("multicursor-top-bottom");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.doc.set_selection(Position::new(1, 1), Position::new(1, 2));
+            open.extra_cursors = vec![Position::new(3, 0)];
+        });
+        cx.draw(w);
+
+        // Repeat the primary selection's normalized columns from its start
+        // line down through the last line; prior extras are replaced.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.addCursorsToBottom", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.selection.anchor, Position::new(1, 1));
+            assert_eq!(wb.docs[0].doc.selection.cursor, Position::new(1, 2));
+            assert_eq!(wb.docs[0].extra_selections.len(), 2);
+            assert_eq!(
+                wb.docs[0].extra_selections[0].normalized(),
+                (Position::new(2, 1), Position::new(2, 2))
+            );
+            assert_eq!(
+                wb.docs[0].extra_selections[1].normalized(),
+                (Position::new(3, 1), Position::new(3, 2))
+            );
+            // The trailing empty line clamps to a point cursor.
+            assert_eq!(wb.docs[0].extra_cursors, vec![Position::new(4, 0)]);
+        }
+
+        // Adding to top normalizes a reversed selection and clamps columns on
+        // shorter lines while keeping the original line primary.
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.doc.set_selection(Position::new(2, 5), Position::new(2, 0));
+            open.extra_selections.clear();
+            open.extra_cursors.clear();
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.addCursorsToTop", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.selection.anchor, Position::new(2, 0));
+            assert_eq!(wb.docs[0].doc.selection.cursor, Position::new(2, 5));
+            assert_eq!(wb.docs[0].extra_selections.len(), 2);
+            assert_eq!(
+                wb.docs[0].extra_selections[0].normalized(),
+                (Position::new(1, 0), Position::new(1, 2))
+            );
+            assert_eq!(
+                wb.docs[0].extra_selections[1].normalized(),
+                (Position::new(0, 0), Position::new(0, 5))
+            );
+            assert!(wb.docs[0].extra_cursors.is_empty());
+        }
+
+        // Empty selection repeats point cursors rather than selections.
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.doc.set_cursor(Position::new(1, 1), false);
+            open.extra_selections.clear();
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.addCursorsToBottom", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.docs[0].doc.selection.is_empty());
+            assert_eq!(wb.docs[0].doc.selection.cursor, Position::new(1, 1));
+            assert!(wb.docs[0].extra_selections.is_empty());
+            assert_eq!(
+                wb.docs[0].extra_cursors,
+                vec![Position::new(2, 1), Position::new(3, 1), Position::new(4, 0)]
+            );
+        }
+
+        // Still bounded by the multi-cursor cap on large files.
+        let huge = "x\n".repeat(2500);
+        std::fs::write(&file, huge).unwrap();
+        let h2 = open_with_config(cx, Some(&file), &cfg);
+        let w2 = h2.id;
+        h2.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 0), false);
+        });
+        cx.draw(w2);
+        h2.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.addCursorsToBottom", window, cx);
+        });
+        cx.draw(w2);
+        let wb = wb(&h2, cx);
+        let total = 1 + wb.docs[0].extra_cursors.len() + wb.docs[0].extra_selections.len();
+        assert_eq!(total, 2000);
+        assert_eq!(wb.docs[0].extra_cursors.last(), Some(&Position::new(1999, 0)));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn multi_cursor_word_delete_backward_and_forward() {
+    let dir = temp_dir("multicursor-word-delete");
+    let file = dir.join("m.txt");
+    std::fs::write(&file, "foo bar baz\n").unwrap();
+    let cfg = temp_config("multicursor-word-delete");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.doc.set_cursor(Position::new(0, 7), false);
+            open.extra_cursors = vec![Position::new(0, 3)];
+        });
+        cx.draw(w);
+
+        // Ctrl+Backspace deletes the previous word at every cursor, shifting
+        // lower-position results after each deletion.
+        cx.simulate_key_with(w, "", "BackSpace", true, false);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.line(0), "  baz");
+            assert_eq!(wb.docs[0].doc.cursor(), Position::new(0, 1));
+            assert_eq!(wb.docs[0].extra_cursors, vec![Position::new(0, 0)]);
+            assert!(wb.docs[0].extra_selections.is_empty());
+        }
+        cx.simulate_key_with(w, "", "z", true, false);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.line(0), "foo bar baz");
+
+        // Ctrl+Delete deletes forward from every cursor in one undoable step.
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.doc.set_cursor(Position::new(0, 8), false);
+            open.extra_cursors = vec![Position::new(0, 0), Position::new(0, 4)];
+        });
+        cx.draw(w);
+        cx.simulate_key_with(w, "", "Delete", true, false);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.line(0), "  ");
+            assert_eq!(wb.docs[0].doc.cursor(), Position::new(0, 2));
+            let mut extras = wb.docs[0].extra_cursors.clone();
+            extras.sort();
+            assert_eq!(extras, vec![Position::new(0, 0), Position::new(0, 1)]);
+        }
+        cx.simulate_key_with(w, "", "z", true, false);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.line(0), "foo bar baz");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn multi_cursor_move_word_document_and_extend_selections() {
+    use bucode::model::document::Selection;
+
+    let dir = temp_dir("multicursor-motion");
+    let file = dir.join("m.txt");
+    std::fs::write(&file, "alpha beta\ngamma delta\nomega").unwrap();
+    let cfg = temp_config("multicursor-motion");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.doc.set_cursor(Position::new(0, 0), false);
+            open.extra_cursors = vec![Position::new(1, 0), Position::new(2, 0)];
+        });
+        cx.draw(w);
+
+        // Ctrl+Right/Left move every cursor by whole words.
+        cx.simulate_key_with(w, "", "Right", true, false);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.cursor(), Position::new(0, 5));
+            let mut extras = wb.docs[0].extra_cursors.clone();
+            extras.sort();
+            assert_eq!(extras, vec![Position::new(1, 5), Position::new(2, 5)]);
+        }
+        cx.simulate_key_with(w, "", "Right", true, false);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.cursor(), Position::new(0, 10));
+            let mut extras = wb.docs[0].extra_cursors.clone();
+            extras.sort();
+            assert_eq!(extras, vec![Position::new(1, 11), Position::new(2, 5)]);
+        }
+        cx.simulate_key_with(w, "", "Left", true, false);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.cursor(), Position::new(0, 6));
+            let mut extras = wb.docs[0].extra_cursors.clone();
+            extras.sort();
+            assert_eq!(extras, vec![Position::new(1, 6), Position::new(2, 0)]);
+        }
+
+        // Ctrl+Home collapses every cursor onto the document start and
+        // deduplicates them; Ctrl+End does the same at the document end.
+        cx.simulate_key_with(w, "", "Home", true, false);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.cursor(), Position::new(0, 0));
+            assert!(wb.docs[0].extra_cursors.is_empty());
+            assert!(wb.docs[0].extra_selections.is_empty());
+        }
+        cx.simulate_key_with(w, "", "End", true, false);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.cursor(), Position::new(2, 5));
+            assert!(wb.docs[0].extra_cursors.is_empty());
+        }
+
+        // Shift extension preserves each anchor, turns point cursors into
+        // selections, and keeps selection direction.
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.doc.set_selection(Position::new(0, 0), Position::new(0, 2));
+            open.extra_selections = vec![Selection::between(
+                Position::new(1, 0),
+                Position::new(1, 2),
+            )];
+            open.extra_cursors = vec![Position::new(2, 0)];
+        });
+        cx.draw(w);
+        cx.simulate_key_with(w, "", "Right", false, true);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(
+                wb.docs[0].doc.selection,
+                Selection::between(Position::new(0, 0), Position::new(0, 3))
+            );
+            assert_eq!(wb.docs[0].extra_selections.len(), 2);
+            assert_eq!(
+                wb.docs[0].extra_selections[0],
+                Selection::between(Position::new(1, 0), Position::new(1, 3))
+            );
+            assert_eq!(
+                wb.docs[0].extra_selections[1],
+                Selection::between(Position::new(2, 0), Position::new(2, 1))
+            );
+            assert!(wb.docs[0].extra_cursors.is_empty());
+        }
+
+        // Plain arrows collapse each selection to its directional edge.
+        cx.simulate_key(w, "", "Left");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.docs[0].doc.selection.is_empty());
+            assert_eq!(wb.docs[0].doc.cursor(), Position::new(0, 0));
+            assert!(wb.docs[0].extra_selections.is_empty());
+            let mut extras = wb.docs[0].extra_cursors.clone();
+            extras.sort();
+            assert_eq!(extras, vec![Position::new(1, 0), Position::new(2, 0)]);
+        }
+
+        // Ctrl+Shift+Right extends every point cursor by a word.
+        cx.simulate_key_with(w, "", "Right", true, true);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(
+                wb.docs[0].doc.selection,
+                Selection::between(Position::new(0, 0), Position::new(0, 5))
+            );
+            assert_eq!(wb.docs[0].extra_selections.len(), 2);
+            assert_eq!(
+                wb.docs[0].extra_selections[0],
+                Selection::between(Position::new(1, 0), Position::new(1, 5))
+            );
+            assert_eq!(
+                wb.docs[0].extra_selections[1],
+                Selection::between(Position::new(2, 0), Position::new(2, 5))
+            );
+        }
+
+        // Typing replaces all extended word selections in one undoable edit.
+        type_str(cx, w, "X");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.line(0), "X beta");
+            assert_eq!(wb.docs[0].doc.line(1), "X delta");
+            assert_eq!(wb.docs[0].doc.line(2), "X");
+        }
+        cx.simulate_key_with(w, "", "z", true, false);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.line(0), "alpha beta");
+        assert_eq!(wb(&h, cx).docs[0].doc.line(1), "gamma delta");
+        assert_eq!(wb(&h, cx).docs[0].doc.line(2), "omega");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn multi_cursor_edits_undo_and_redo_as_one_step() {
     let dir = temp_dir("multicursor-undo");
     let file = dir.join("m.txt");
@@ -17587,6 +18199,1199 @@ fn multi_cursor_insert_cursor_at_end_of_each_selected_line() {
             let wb = wb(&h, cx);
             assert_eq!(wb.docs[0].doc.cursor(), Position::new(0, 4));
             assert!(wb.docs[0].extra_cursors.is_empty());
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn cursor_undo_redo_walks_selection_history() {
+    let dir = temp_dir("cursor-undo-nav");
+    let file = dir.join("m.txt");
+    std::fs::write(&file, "alpha beta\ngamma delta\n").unwrap();
+    let cfg = temp_config("cursor-undo-nav");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+
+        // Pure cursor movements create history.
+        for _ in 0..3 {
+            cx.simulate_key(w, "", "Right");
+            cx.draw(w);
+        }
+        assert_eq!(wb(&h, cx).docs[0].doc.cursor(), Position::new(0, 3));
+
+        // Ctrl+U walks back one selection state at a time and stops at the
+        // oldest recorded position.
+        for expected in [2, 1, 0, 0] {
+            cx.simulate_key_with(w, "", "u", true, false);
+            cx.draw(w);
+            assert_eq!(wb(&h, cx).docs[0].doc.cursor(), Position::new(0, expected));
+        }
+
+        // Cursor Redo replays the transitions and no-ops at the top.
+        for expected in [1, 2, 3, 3] {
+            h.update(cx, |wb, window, cx| {
+                wb.execute_command("cursorRedo", window, cx);
+            });
+            cx.draw(w);
+            assert_eq!(wb(&h, cx).docs[0].doc.cursor(), Position::new(0, expected));
+        }
+
+        // A new movement clears the redo stack.
+        cx.simulate_key_with(w, "", "u", true, false);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.cursor(), Position::new(0, 2));
+        cx.simulate_key(w, "", "Right");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.cursor(), Position::new(0, 3));
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("cursorRedo", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.cursor(), Position::new(0, 3));
+
+        // Selection changes restore both anchor and cursor direction.
+        cx.simulate_key_with(w, "", "Right", false, true);
+        cx.simulate_key_with(w, "", "Right", false, true);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.selection.anchor, Position::new(0, 3));
+            assert_eq!(wb.docs[0].doc.selection.cursor, Position::new(0, 5));
+        }
+        cx.simulate_key_with(w, "", "u", true, false);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.selection.anchor, Position::new(0, 3));
+            assert_eq!(wb.docs[0].doc.selection.cursor, Position::new(0, 4));
+        }
+        cx.simulate_key_with(w, "", "u", true, false);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.selection.anchor, Position::new(0, 3));
+            assert_eq!(wb.docs[0].doc.selection.cursor, Position::new(0, 3));
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn cursor_undo_restores_multi_cursor_state() {
+    let dir = temp_dir("cursor-undo-multi");
+    let file = dir.join("m.txt");
+    std::fs::write(&file, "foo foo bar\nfoo baz\n").unwrap();
+    let cfg = temp_config("cursor-undo-multi");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 1), false);
+        });
+        cx.draw(w);
+        for _ in 0..3 {
+            cx.simulate_key_with(w, "", "d", true, false);
+            cx.draw(w);
+        }
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.selection.anchor, Position::new(1, 0));
+            assert_eq!(wb.docs[0].doc.selection.cursor, Position::new(1, 3));
+            assert_eq!(wb.docs[0].extra_selections.len(), 2);
+        }
+
+        // Escape collapses the multi-cursor state; Cursor Undo restores all
+        // selections exactly.
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.selection.cursor, Position::new(1, 3));
+            assert!(wb.docs[0].doc.selection.is_empty());
+            assert!(wb.docs[0].extra_selections.is_empty());
+            assert!(wb.docs[0].extra_cursors.is_empty());
+        }
+        cx.simulate_key_with(w, "", "u", true, false);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.selection.anchor, Position::new(1, 0));
+            assert_eq!(wb.docs[0].doc.selection.cursor, Position::new(1, 3));
+            assert_eq!(wb.docs[0].extra_selections.len(), 2);
+        }
+
+        // Another undo steps back to the two-selection state; Redo returns
+        // to the three-selection state.
+        cx.simulate_key_with(w, "", "u", true, false);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.selection.anchor, Position::new(0, 4));
+            assert_eq!(wb.docs[0].doc.selection.cursor, Position::new(0, 7));
+            assert_eq!(wb.docs[0].extra_selections.len(), 1);
+        }
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("cursorRedo", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.selection.anchor, Position::new(1, 0));
+            assert_eq!(wb.docs[0].doc.selection.cursor, Position::new(1, 3));
+            assert_eq!(wb.docs[0].extra_selections.len(), 2);
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn cursor_undo_clears_on_edit_and_restores_scroll() {
+    let dir = temp_dir("cursor-undo-edit");
+    let file = dir.join("m.txt");
+    let lines: String = (0..80).map(|i| format!("line {i}\n")).collect();
+    std::fs::write(&file, lines).unwrap();
+    let cfg = temp_config("cursor-undo-edit");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+
+        // Scroll down before moving; Cursor Undo restores the scroll offset
+        // captured when the transition started.
+        let (vp_x, vp_y, _, _) = wb(&h, cx).editor_viewport();
+        cx.simulate_scroll(w, vp_x, vp_y, -12);
+        cx.draw(w);
+        let scrolled = wb(&h, cx).docs[0].scroll_y;
+        assert!(scrolled > 0.0);
+        cx.simulate_key(w, "", "Right");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Right");
+        cx.draw(w);
+        cx.simulate_key_with(w, "", "u", true, false);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.cursor(), Position::new(0, 1));
+        cx.simulate_key_with(w, "", "u", true, false);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.cursor(), Position::new(0, 0));
+        assert!((wb(&h, cx).docs[0].scroll_y - scrolled).abs() < 0.01);
+
+        // A content edit clears the cursor history, including redo.
+        type_str(cx, w, "X");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.line(0), "Xline 0");
+        let after_edit = wb(&h, cx).docs[0].doc.cursor();
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("cursorUndo", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.line(0), "Xline 0");
+            assert_eq!(wb.docs[0].doc.cursor(), after_edit);
+        }
+
+        // Movement after the edit starts a fresh cursor history.
+        cx.simulate_key(w, "", "Right");
+        cx.draw(w);
+        let moved = wb(&h, cx).docs[0].doc.cursor();
+        assert_ne!(after_edit, moved);
+        cx.simulate_key_with(w, "", "u", true, false);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.cursor(), after_edit);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn multi_cursor_indent_and_outdent_lines() {
+    let dir = temp_dir("multicursor-indent");
+    let file = dir.join("m.txt");
+    std::fs::write(&file, "alpha\nbeta\ngamma\ndelta\n").unwrap();
+    let cfg = temp_config("multicursor-indent");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 1), false);
+            wb.docs[0].extra_cursors = vec![Position::new(2, 2)];
+        });
+        cx.draw(w);
+
+        // Indent Line shifts every cursor's line and moves each cursor with
+        // the inserted indentation.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.indent_lines", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(
+            text_of(&h, cx, 0),
+            "    alpha\nbeta\n    gamma\ndelta\n"
+        );
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.cursor(), Position::new(0, 5));
+            assert_eq!(wb.docs[0].extra_cursors, vec![Position::new(2, 6)]);
+        }
+
+        // Outdent Line is the inverse and restores cursor columns.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.outdent_lines", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "alpha\nbeta\ngamma\ndelta\n");
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.cursor(), Position::new(0, 1));
+            assert_eq!(wb.docs[0].extra_cursors, vec![Position::new(2, 2)]);
+        }
+
+        // Each multi-cursor shift is a single undo/redo step.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.undo", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(
+            text_of(&h, cx, 0),
+            "    alpha\nbeta\n    gamma\ndelta\n"
+        );
+        assert_eq!(wb(&h, cx).docs[0].doc.cursor(), Position::new(0, 5));
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.undo", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "alpha\nbeta\ngamma\ndelta\n");
+        assert_eq!(wb(&h, cx).docs[0].doc.cursor(), Position::new(0, 1));
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.redo", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(
+            text_of(&h, cx, 0),
+            "    alpha\nbeta\n    gamma\ndelta\n"
+        );
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.redo", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "alpha\nbeta\ngamma\ndelta\n");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn multi_cursor_indent_selections_empty_lines_and_tab() {
+    use bucode::model::document::Selection;
+
+    let dir = temp_dir("multicursor-indent-sel");
+    let file = dir.join("m.txt");
+    std::fs::write(&file, "alpha\n\nbeta\ngamma\n").unwrap();
+    let cfg = temp_config("multicursor-indent-sel");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            // A multi-line selection spanning an empty middle line keeps that
+            // line empty, matching VS Code's indent behavior.
+            open.doc
+                .set_selection(Position::new(0, 2), Position::new(1, 2));
+            open.extra_cursors = vec![Position::new(2, 1), Position::new(3, 0)];
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.indent_lines", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(
+            text_of(&h, cx, 0),
+            "    alpha\n\n    beta\n    gamma\n"
+        );
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(
+                wb.docs[0].doc.selection,
+                Selection::between(Position::new(0, 6), Position::new(1, 0))
+            );
+            assert_eq!(
+                wb.docs[0].extra_cursors,
+                vec![Position::new(2, 5), Position::new(3, 4)]
+            );
+        }
+
+        // Shift+Tab outdents all lines and restores selection/cursor columns.
+        cx.simulate_key_with(w, "", "Tab", false, true);
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "alpha\n\nbeta\ngamma\n");
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(
+                wb.docs[0].doc.selection,
+                Selection::between(Position::new(0, 2), Position::new(1, 0))
+            );
+            assert_eq!(
+                wb.docs[0].extra_cursors,
+                vec![Position::new(2, 1), Position::new(3, 0)]
+            );
+        }
+
+        // An empty cursor on an empty line indents that line and places the
+        // cursor at the end of the new indentation.
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.doc.set_cursor(Position::new(1, 0), false);
+            open.extra_selections.clear();
+            open.extra_cursors = vec![Position::new(0, 1)];
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.indent_lines", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(
+            text_of(&h, cx, 0),
+            "    alpha\n    \nbeta\ngamma\n"
+        );
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.cursor(), Position::new(1, 4));
+            assert_eq!(wb.docs[0].extra_cursors, vec![Position::new(0, 5)]);
+        }
+        cx.simulate_key_with(w, "", "Tab", false, true);
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "alpha\n\nbeta\ngamma\n");
+        assert_eq!(wb(&h, cx).docs[0].doc.cursor(), Position::new(1, 0));
+
+        // Tab with point cursors inserts indentation at each cursor, and
+        // Shift+Tab removes it again.
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.doc.set_cursor(Position::new(0, 0), false);
+            open.extra_cursors = vec![Position::new(2, 0)];
+        });
+        cx.draw(w);
+        cx.simulate_key(w, "", "Tab");
+        cx.draw(w);
+        assert_eq!(
+            text_of(&h, cx, 0),
+            "    alpha\n\n    beta\ngamma\n"
+        );
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.cursor(), Position::new(0, 4));
+            assert_eq!(wb.docs[0].extra_cursors, vec![Position::new(2, 4)]);
+        }
+        cx.simulate_key(w, "", "ISO_Left_Tab");
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "alpha\n\nbeta\ngamma\n");
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.cursor(), Position::new(0, 0));
+            assert_eq!(wb.docs[0].extra_cursors, vec![Position::new(2, 0)]);
+        }
+
+        // Tab with non-empty selections indents the selected lines for every
+        // cursor state.
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.doc
+                .set_selection(Position::new(0, 0), Position::new(0, 2));
+            open.extra_cursors = vec![Position::new(2, 2)];
+        });
+        cx.draw(w);
+        cx.simulate_key(w, "", "Tab");
+        cx.draw(w);
+        assert_eq!(
+            text_of(&h, cx, 0),
+            "    alpha\n\n    beta\ngamma\n"
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn find_next_and_previous_with_f3() {
+    let dir = temp_dir("find-next");
+    let file = dir.join("sample.txt");
+    std::fs::write(&file, "alpha beta\nbeta gamma\nbeta beta\n").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+
+        // F3 with a selection seeds the find query and selects the next match.
+        h.update(cx, |wb, _, _| {
+            wb.docs[0]
+                .doc
+                .set_selection(Position::new(0, 6), Position::new(0, 10));
+        });
+        cx.draw(w);
+        cx.simulate_key(w, "", "F3");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.find.open);
+            assert_eq!(wb.find.query, "beta");
+            assert_eq!(wb.find.index, 1);
+            assert_eq!(wb.focus, bucode::workbench::FocusArea::Find);
+            assert_eq!(wb.docs[0].doc.selection.anchor, Position::new(1, 0));
+            assert_eq!(wb.docs[0].doc.selection.cursor, Position::new(1, 4));
+        }
+        cx.simulate_key(w, "", "F3");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).find.index, 2);
+        assert_eq!(wb(&h, cx).docs[0].doc.selection.anchor, Position::new(2, 0));
+
+        // Shift+F3 steps backward and wraps from the first match to the last.
+        for (index, anchor) in [(1, Position::new(1, 0)), (0, Position::new(0, 6)), (3, Position::new(2, 5))] {
+            cx.simulate_key_with(w, "", "F3", false, true);
+            cx.draw(w);
+            assert_eq!(wb(&h, cx).find.index, index);
+            assert_eq!(wb(&h, cx).docs[0].doc.selection.anchor, anchor);
+        }
+
+        // The command ids also work directly via execute_command and wrap.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.nextMatchFindAction", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).find.index, 0);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.previousMatchFindAction", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).find.index, 3);
+
+        // F3 with an empty query opens the widget for typing without moving.
+        h.update(cx, |wb, _, _| {
+            wb.find.open = false;
+            wb.find.query.clear();
+            wb.docs[0].doc.set_cursor(Position::new(0, 0), false);
+        });
+        cx.draw(w);
+        cx.simulate_key(w, "", "F3");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.find.open);
+            assert!(wb.find.query.is_empty());
+            assert_eq!(wb.focus, bucode::workbench::FocusArea::Find);
+            assert_eq!(wb.docs[0].doc.cursor(), Position::new(0, 0));
+        }
+        type_str(cx, w, "beta");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.selection.anchor, Position::new(0, 6));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn find_widget_whole_word_and_regex_toggles() {
+    let dir = temp_dir("find-options");
+    let file = dir.join("sample.txt");
+    std::fs::write(&file, "foobar foo\nitem1 item22 item\n").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+
+        // Plain find matches "foo" inside "foobar" first.
+        cx.simulate_key_with(w, "", "f", true, false);
+        cx.draw(w);
+        type_str(cx, w, "foo");
+        cx.draw(w);
+        assert_eq!(
+            wb(&h, cx).active_doc().unwrap().doc.selection,
+            bucode::model::document::Selection::between(
+                Position::new(0, 0),
+                Position::new(0, 3)
+            )
+        );
+
+        // Whole-word toggle skips the substring inside "foobar".
+        let b = cx.element_bounds(w, "find-toggle-word").expect("word toggle");
+        cx.simulate_click(w, b.origin.x + 8.0, b.origin.y + 8.0);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.find.whole_word);
+            assert_eq!(wb.find.index, 0);
+            assert_eq!(
+                wb.active_doc().unwrap().doc.selection,
+                bucode::model::document::Selection::between(
+                    Position::new(0, 7),
+                    Position::new(0, 10)
+                )
+            );
+        }
+
+        // Switch the query to a regular expression; with regex off there are
+        // no matches, and the regex toggle finds both whole words.
+        h.update(cx, |wb, _, _| {
+            wb.find.query = "item\\d+".to_string();
+            wb.find.index = 0;
+        });
+        cx.draw(w);
+        cx.simulate_key(w, "", "F3");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(!wb.find.regex);
+            assert_eq!(wb.find.index, 0);
+        }
+        let b = cx.element_bounds(w, "find-toggle-regex").expect("regex toggle");
+        cx.simulate_click(w, b.origin.x + 8.0, b.origin.y + 8.0);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.find.regex);
+            assert_eq!(wb.find.index, 0);
+            assert_eq!(
+                wb.active_doc().unwrap().doc.selection,
+                bucode::model::document::Selection::between(
+                    Position::new(1, 0),
+                    Position::new(1, 5)
+                )
+            );
+        }
+        cx.simulate_key(w, "", "F3");
+        cx.draw(w);
+        assert_eq!(
+            wb(&h, cx).active_doc().unwrap().doc.selection,
+            bucode::model::document::Selection::between(
+                Position::new(1, 6),
+                Position::new(1, 12)
+            )
+        );
+
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn replace_all_is_a_single_undo_step() {
+    let dir = temp_dir("replace-all-undo");
+    let file = dir.join("sample.txt");
+    std::fs::write(&file, "foo foo foo\n").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+        cx.simulate_key_with(w, "", "h", true, false);
+        cx.draw(w);
+        type_str(cx, w, "foo");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Tab");
+        cx.draw(w);
+        type_str(cx, w, "bar");
+        cx.draw(w);
+        let b = cx
+            .element_bounds(w, "find-replace-all")
+            .expect("replace all button");
+        cx.simulate_click(w, b.origin.x + 8.0, b.origin.y + 8.0);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.text(), "bar bar bar\n");
+        assert_eq!(
+            wb(&h, cx).status_message.as_deref(),
+            Some("Replaced 3 occurrences")
+        );
+
+        // A single undo restores all three replacements and the prior text.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.undo", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.text(), "foo foo foo\n");
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.redo", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.text(), "bar bar bar\n");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn expand_and_shrink_selection_use_local_smart_select_without_lsp() {
+    use bucode::model::document::Selection;
+
+    let dir = temp_dir("smart-select-local");
+    let file = dir.join("sample.txt");
+    std::fs::write(&file, "fooBar baz\nsecond").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 4), false);
+        });
+        cx.draw(w);
+
+        let mut expand = |expected: Selection| {
+            h.update(cx, |wb, window, cx| {
+                wb.execute_command("editor.expand_selection_range", window, cx);
+            });
+            cx.draw(w);
+            assert_eq!(wb(&h, cx).docs[0].doc.selection, expected);
+        };
+
+        expand(Selection::between(Position::new(0, 3), Position::new(0, 6)));
+        expand(Selection::between(Position::new(0, 0), Position::new(0, 6)));
+        expand(Selection::between(Position::new(0, 0), Position::new(0, 10)));
+        expand(Selection::between(Position::new(0, 0), Position::new(1, 6)));
+        // Expanding past the full document is a no-op.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.expand_selection_range", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(
+            wb(&h, cx).docs[0].doc.selection,
+            Selection::between(Position::new(0, 0), Position::new(1, 6))
+        );
+
+        let mut shrink = |expected: Selection| {
+            h.update(cx, |wb, window, cx| {
+                wb.execute_command("editor.shrink_selection_range", window, cx);
+            });
+            cx.draw(w);
+            assert_eq!(wb(&h, cx).docs[0].doc.selection, expected);
+        };
+        shrink(Selection::between(Position::new(0, 0), Position::new(0, 10)));
+        shrink(Selection::between(Position::new(0, 0), Position::new(0, 6)));
+        shrink(Selection::between(Position::new(0, 3), Position::new(0, 6)));
+        // Shrinking past the word restores the starting cursor.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.shrink_selection_range", window, cx);
+        });
+        cx.draw(w);
+        {
+            let doc = &wb(&h, cx).docs[0].doc;
+            assert_eq!(doc.selection, Selection::new(Position::new(0, 4)));
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn expand_line_selection_command_and_multi_cursor() {
+    use bucode::model::document::Selection;
+
+    let dir = temp_dir("expand-line-selection");
+    let file = dir.join("lines.txt");
+    std::fs::write(&file, "alpha\nbeta\ngamma").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 2), false);
+        });
+        cx.draw(w);
+
+        // Ctrl+L selects the current line including its newline.
+        cx.simulate_key_with(w, "", "l", true, false);
+        cx.draw(w);
+        {
+            let doc = &wb(&h, cx).docs[0].doc;
+            assert_eq!(
+                doc.selection,
+                Selection::between(Position::new(0, 0), Position::new(1, 0))
+            );
+            assert_eq!(doc.selected_text(), "alpha\n");
+        }
+
+        // Repeating grows one line at a time and stops at the end of the last line.
+        cx.simulate_key_with(w, "", "l", true, false);
+        cx.draw(w);
+        assert_eq!(
+            wb(&h, cx).docs[0].doc.selection,
+            Selection::between(Position::new(0, 0), Position::new(2, 0))
+        );
+        cx.simulate_key_with(w, "", "l", true, false);
+        cx.draw(w);
+        assert_eq!(
+            wb(&h, cx).docs[0].doc.selection,
+            Selection::between(Position::new(0, 0), Position::new(2, 5))
+        );
+        cx.simulate_key_with(w, "", "l", true, false);
+        cx.draw(w);
+        assert_eq!(
+            wb(&h, cx).docs[0].doc.selection,
+            Selection::between(Position::new(0, 0), Position::new(2, 5))
+        );
+
+        // Multi-cursor expansion maps every cursor/selection without edits.
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.doc.set_cursor(Position::new(0, 1), false);
+            open.extra_cursors = vec![Position::new(2, 2)];
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("expandLineSelection", window, cx);
+        });
+        cx.draw(w);
+        {
+            let open = wb(&h, cx).active_doc().unwrap();
+            assert_eq!(
+                open.doc.selection,
+                Selection::between(Position::new(0, 0), Position::new(1, 0))
+            );
+            assert!(open.extra_cursors.is_empty());
+            assert_eq!(
+                open.extra_selections,
+                vec![Selection::between(Position::new(2, 0), Position::new(2, 5))]
+            );
+        }
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("expandLineSelection", window, cx);
+        });
+        cx.draw(w);
+        {
+            let open = wb(&h, cx).active_doc().unwrap();
+            assert_eq!(
+                open.doc.selection,
+                Selection::between(Position::new(0, 0), Position::new(2, 0))
+            );
+            assert_eq!(
+                open.extra_selections,
+                vec![Selection::between(Position::new(2, 0), Position::new(2, 5))]
+            );
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn multi_cursor_line_comment_add_remove_and_undo() {
+    let dir = temp_dir("multicursor-comment");
+    let file = dir.join("m.rs");
+    std::fs::write(&file, "alpha\n// beta\ngamma\n").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.doc.set_cursor(Position::new(0, 2), false);
+            open.extra_cursors = vec![Position::new(1, 5)];
+        });
+        cx.draw(w);
+
+        // Ctrl+/ toggles each cursor's line independently: uncommented line
+        // gains a comment, commented line loses it.
+        cx.simulate_key_with(w, "/", "slash", true, false);
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "// alpha\nbeta\ngamma\n");
+        {
+            let open = wb(&h, cx).active_doc().unwrap();
+            assert_eq!(open.doc.cursor(), Position::new(0, 5));
+            assert_eq!(open.extra_cursors, vec![Position::new(1, 2)]);
+        }
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.undo", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "alpha\n// beta\ngamma\n");
+        assert_eq!(wb(&h, cx).active_doc().unwrap().doc.cursor(), Position::new(0, 2));
+
+        // Add Line Comment forces comments on every cursor's line, even when
+        // already commented.
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.doc.set_cursor(Position::new(0, 2), false);
+            open.extra_cursors = vec![Position::new(1, 5)];
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.addCommentLine", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "// alpha\n// // beta\ngamma\n");
+        {
+            let open = wb(&h, cx).active_doc().unwrap();
+            assert_eq!(open.doc.cursor(), Position::new(0, 5));
+            assert_eq!(open.extra_cursors, vec![Position::new(1, 8)]);
+        }
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.undo", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "alpha\n// beta\ngamma\n");
+
+        // Remove Line Comment strips comments where present and leaves other
+        // lines untouched.
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.doc.set_cursor(Position::new(0, 2), false);
+            open.extra_cursors = vec![Position::new(1, 5)];
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.removeCommentLine", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "alpha\nbeta\ngamma\n");
+        {
+            let open = wb(&h, cx).active_doc().unwrap();
+            assert_eq!(open.doc.cursor(), Position::new(0, 2));
+            assert_eq!(open.extra_cursors, vec![Position::new(1, 2)]);
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn multi_cursor_line_delete_move_copy_edit_atomically() {
+    use bucode::model::document::Selection;
+
+    let dir = temp_dir("multicursor-lines");
+    let file = dir.join("m.txt");
+    std::fs::write(&file, "a\nb\nc\nd\n").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+
+        // Delete Line removes every cursor's line in one edit and keeps one
+        // cursor per merged range.
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.doc.set_cursor(Position::new(1, 1), false);
+            open.extra_cursors = vec![Position::new(3, 1)];
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.delete_line", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "a\nc\n");
+        {
+            let open = wb(&h, cx).active_doc().unwrap();
+            assert_eq!(open.doc.selection, Selection::new(Position::new(1, 1)));
+            assert_eq!(open.extra_cursors, vec![Position::new(2, 0)]);
+            assert!(open.extra_selections.is_empty());
+        }
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.undo", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "a\nb\nc\nd\n");
+        assert_eq!(
+            wb(&h, cx).active_doc().unwrap().doc.selection,
+            Selection::new(Position::new(1, 1))
+        );
+
+        // Move Line Down moves each cursor's line and undo restores the text
+        // and primary selection.
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.doc.set_cursor(Position::new(0, 0), false);
+            open.extra_cursors = vec![Position::new(2, 0)];
+            open.extra_selections.clear();
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.move_line_down", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "b\na\nd\nc\n");
+        {
+            let open = wb(&h, cx).active_doc().unwrap();
+            assert_eq!(open.doc.selection, Selection::new(Position::new(1, 0)));
+            assert_eq!(open.extra_cursors, vec![Position::new(3, 0)]);
+            assert!(open.doc.dirty);
+        }
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.undo", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "a\nb\nc\nd\n");
+        assert_eq!(
+            wb(&h, cx).active_doc().unwrap().doc.selection,
+            Selection::new(Position::new(0, 0))
+        );
+
+        // Move Line Up moves the lower block while a top-line cursor stays
+        // put.
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.doc.set_cursor(Position::new(0, 0), false);
+            open.extra_cursors = vec![Position::new(2, 1)];
+            open.extra_selections.clear();
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.move_line_up", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "a\nc\nb\nd\n");
+        {
+            let open = wb(&h, cx).active_doc().unwrap();
+            assert_eq!(open.doc.selection, Selection::new(Position::new(0, 0)));
+            assert_eq!(open.extra_cursors, vec![Position::new(1, 1)]);
+        }
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.undo", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "a\nb\nc\nd\n");
+
+        // Copy Line Down duplicates each cursor's line as one undoable edit.
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.doc.set_cursor(Position::new(0, 0), false);
+            open.extra_cursors = vec![Position::new(2, 1)];
+            open.extra_selections.clear();
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.copy_line_down", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "a\na\nb\nc\nc\nd\n");
+        {
+            let open = wb(&h, cx).active_doc().unwrap();
+            assert_eq!(open.doc.selection, Selection::new(Position::new(1, 0)));
+            assert_eq!(open.extra_cursors, vec![Position::new(4, 1)]);
+        }
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.undo", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "a\nb\nc\nd\n");
+        assert_eq!(
+            wb(&h, cx).active_doc().unwrap().doc.selection,
+            Selection::new(Position::new(0, 0))
+        );
+
+        // Boundary moves are no-ops on the top and bottom lines.
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.doc.set_cursor(Position::new(0, 0), false);
+            open.extra_cursors.clear();
+            open.extra_selections.clear();
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.move_line_up", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "a\nb\nc\nd\n");
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(4, 0), false);
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.move_line_down", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "a\nb\nc\nd\n");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn add_cursor_above_and_below_preserve_selections() {
+    use bucode::model::document::Selection;
+
+    let dir = temp_dir("add-cursor-above-below");
+    let file = dir.join("m.txt");
+    std::fs::write(&file, "alpha\nbe\ncharlie\ndelta\n").unwrap();
+    let cfg = temp_config("add-cursor-above-below");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 4), false);
+        });
+        cx.draw(w);
+
+        // Add Cursor Below keeps the primary cursor and adds a clamped copy.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.insertCursorBelow", window, cx);
+        });
+        cx.draw(w);
+        {
+            let open = wb(&h, cx).active_doc().unwrap();
+            assert_eq!(open.doc.selection, Selection::new(Position::new(0, 4)));
+            assert_eq!(open.extra_cursors, vec![Position::new(1, 2)]);
+        }
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.insertCursorBelow", window, cx);
+        });
+        cx.draw(w);
+        {
+            let open = wb(&h, cx).active_doc().unwrap();
+            assert_eq!(open.doc.selection, Selection::new(Position::new(0, 4)));
+            assert_eq!(
+                open.extra_cursors,
+                vec![Position::new(1, 2), Position::new(2, 2)]
+            );
+        }
+        // Add Cursor Above translates every existing cursor and dedupes.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.insertCursorAbove", window, cx);
+        });
+        cx.draw(w);
+        {
+            let open = wb(&h, cx).active_doc().unwrap();
+            assert_eq!(
+                open.extra_cursors,
+                vec![
+                    Position::new(0, 2),
+                    Position::new(1, 2),
+                    Position::new(2, 2)
+                ]
+            );
+        }
+
+        // Non-empty selections keep their direction; short target lines clamp.
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.extra_cursors.clear();
+            open.extra_selections.clear();
+            open.doc
+                .set_selection(Position::new(0, 1), Position::new(0, 4));
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.insertCursorBelow", window, cx);
+        });
+        cx.draw(w);
+        {
+            let open = wb(&h, cx).active_doc().unwrap();
+            assert_eq!(
+                open.doc.selection,
+                Selection::between(Position::new(0, 1), Position::new(0, 4))
+            );
+            assert_eq!(
+                open.extra_selections,
+                vec![Selection::between(Position::new(1, 1), Position::new(1, 2))]
+            );
+        }
+
+        // Reversed selection translates reversed.
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.extra_selections.clear();
+            open.doc
+                .set_selection(Position::new(0, 4), Position::new(0, 1));
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.insertCursorBelow", window, cx);
+        });
+        cx.draw(w);
+        {
+            let open = wb(&h, cx).active_doc().unwrap();
+            assert_eq!(
+                open.doc.selection,
+                Selection::between(Position::new(0, 4), Position::new(0, 1))
+            );
+            assert_eq!(
+                open.extra_selections,
+                vec![Selection::between(Position::new(1, 2), Position::new(1, 1))]
+            );
+        }
+
+        // Existing primary, extra selection, and extra cursor all remain and
+        // each non-boundary state contributes a translated copy.
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.doc
+                .set_selection(Position::new(0, 1), Position::new(0, 3));
+            open.extra_selections = vec![Selection::between(
+                Position::new(2, 0),
+                Position::new(2, 2),
+            )];
+            open.extra_cursors = vec![Position::new(3, 1)];
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.add_cursor_below", window, cx);
+        });
+        cx.draw(w);
+        {
+            let open = wb(&h, cx).active_doc().unwrap();
+            assert_eq!(
+                open.doc.selection,
+                Selection::between(Position::new(0, 1), Position::new(0, 3))
+            );
+            assert_eq!(
+                open.extra_cursors,
+                vec![Position::new(3, 1), Position::new(4, 0)]
+            );
+            assert_eq!(
+                open.extra_selections,
+                vec![
+                    Selection::between(Position::new(1, 1), Position::new(1, 2)),
+                    Selection::between(Position::new(2, 0), Position::new(2, 2)),
+                    Selection::between(Position::new(3, 0), Position::new(3, 2)),
+                ]
+            );
+        }
+
+        // Boundary lines are no-ops.
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.extra_cursors.clear();
+            open.extra_selections.clear();
+            open.doc.set_cursor(Position::new(4, 0), false);
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.insertCursorBelow", window, cx);
+        });
+        cx.draw(w);
+        {
+            let open = wb(&h, cx).active_doc().unwrap();
+            assert_eq!(open.doc.selection, Selection::new(Position::new(4, 0)));
+            assert!(open.extra_cursors.is_empty());
+            assert!(open.extra_selections.is_empty());
+        }
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 0), false);
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.insertCursorAbove", window, cx);
+        });
+        cx.draw(w);
+        {
+            let open = wb(&h, cx).active_doc().unwrap();
+            assert_eq!(open.doc.selection, Selection::new(Position::new(0, 0)));
+            assert!(open.extra_cursors.is_empty());
+            assert!(open.extra_selections.is_empty());
+        }
+
+        // The multi-cursor cap bounds additions.
+        let huge = "x\n".repeat(2500);
+        std::fs::write(&file, huge).unwrap();
+        let h2 = open_with_config(cx, Some(&file), &cfg);
+        let w2 = h2.id;
+        h2.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.doc.set_cursor(Position::new(0, 0), false);
+            open.extra_cursors = (1..=1998).map(|line| Position::new(line, 0)).collect();
+        });
+        cx.draw(w2);
+        h2.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.insertCursorBelow", window, cx);
+        });
+        cx.draw(w2);
+        {
+            let open = wb(&h2, cx).active_doc().unwrap();
+            assert_eq!(1 + open.extra_cursors.len(), 2000);
+            assert_eq!(open.extra_cursors.last(), Some(&Position::new(1999, 0)));
+        }
+        h2.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.insertCursorBelow", window, cx);
+        });
+        cx.draw(w2);
+        {
+            let open = wb(&h2, cx).active_doc().unwrap();
+            assert_eq!(1 + open.extra_cursors.len(), 2000);
+            assert_eq!(open.extra_cursors.last(), Some(&Position::new(1999, 0)));
         }
     });
     let _ = std::fs::remove_dir_all(&dir);
