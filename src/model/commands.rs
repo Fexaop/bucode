@@ -576,6 +576,18 @@ pub const COMMANDS: &[Command] = &[
         keybinding: None,
     },
     Command {
+        id: "editor.action.addCursorsToBottom",
+        title: "Add Cursors to Bottom",
+        group: CommandGroup::Selection,
+        keybinding: None,
+    },
+    Command {
+        id: "editor.action.addCursorsToTop",
+        title: "Add Cursors to Top",
+        group: CommandGroup::Selection,
+        keybinding: None,
+    },
+    Command {
         id: "editor.action.selectHighlights",
         title: "Select All Occurrences of Find Match",
         group: CommandGroup::Selection,

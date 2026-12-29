@@ -225,6 +225,68 @@ impl Workbench {
         self.focus_cursor(-1);
     }
 
+    fn add_cursors_to_lines(&mut self, upward: bool) {
+        let Some(open) = self.active_doc_mut() else {
+            return;
+        };
+        let (start, end) = open.doc.selection.normalized();
+        let line = start.line;
+        let start_col = start.col;
+        let end_col = end.col;
+        let line_count = open.doc.line_count();
+        let mut extra_selections: Vec<Selection> = Vec::new();
+        let mut extra_cursors: Vec<Position> = Vec::new();
+        let mut added = 1usize;
+        let push_line = |open: &OpenDoc,
+                             target: usize,
+                             extra_selections: &mut Vec<Selection>,
+                             extra_cursors: &mut Vec<Position>| {
+            let len = open.doc.line_len(target);
+            let anchor = Position::new(target, start_col.min(len));
+            let cursor = Position::new(target, end_col.min(len));
+            if anchor == cursor {
+                extra_cursors.push(anchor);
+            } else {
+                extra_selections.push(Selection::between(anchor, cursor));
+            }
+        };
+        if upward {
+            let mut target = line;
+            while target > 0 && added < MAX_MULTI_SELECTIONS {
+                target -= 1;
+                push_line(open, target, &mut extra_selections, &mut extra_cursors);
+                added += 1;
+            }
+        } else {
+            let mut target = line + 1;
+            while target < line_count && added < MAX_MULTI_SELECTIONS {
+                push_line(open, target, &mut extra_selections, &mut extra_cursors);
+                added += 1;
+                target += 1;
+            }
+        }
+        let len = open.doc.line_len(line);
+        let anchor = Position::new(line, start_col.min(len));
+        let cursor = Position::new(line, end_col.min(len));
+        open.doc.set_selection(anchor, cursor);
+        open.extra_selections = extra_selections;
+        open.extra_cursors = extra_cursors;
+    }
+
+    /// VS Code `editor.action.addCursorsToBottom`: place the primary
+    /// selection on the original start line and repeat its normalized columns
+    /// on every line below, up to the multi-cursor cap.
+    pub(crate) fn add_cursors_to_bottom(&mut self) {
+        self.add_cursors_to_lines(false);
+    }
+
+    /// VS Code `editor.action.addCursorsToTop`: place the primary selection on
+    /// the original start line and repeat its normalized columns on every line
+    /// above, up to the multi-cursor cap.
+    pub(crate) fn add_cursors_to_top(&mut self) {
+        self.add_cursors_to_lines(true);
+    }
+
     /// VS Code `editor.action.insertCursorAtEndOfEachLineSelected`
     /// (Shift+Alt+I): turn each non-empty selection into cursors at the end of
     /// every line it spans, plus the selection end on the final line when it

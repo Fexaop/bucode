@@ -17518,6 +17518,118 @@ fn multi_cursor_focus_next_and_previous_cursor() {
 }
 
 #[test]
+fn multi_cursor_add_cursors_to_bottom_and_top() {
+    let dir = temp_dir("multicursor-top-bottom");
+    let file = dir.join("m.txt");
+    std::fs::write(&file, "alpha\nbe\ncharlie\ndelta\n").unwrap();
+    let cfg = temp_config("multicursor-top-bottom");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.doc.set_selection(Position::new(1, 1), Position::new(1, 2));
+            open.extra_cursors = vec![Position::new(3, 0)];
+        });
+        cx.draw(w);
+
+        // Repeat the primary selection's normalized columns from its start
+        // line down through the last line; prior extras are replaced.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.addCursorsToBottom", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.selection.anchor, Position::new(1, 1));
+            assert_eq!(wb.docs[0].doc.selection.cursor, Position::new(1, 2));
+            assert_eq!(wb.docs[0].extra_selections.len(), 2);
+            assert_eq!(
+                wb.docs[0].extra_selections[0].normalized(),
+                (Position::new(2, 1), Position::new(2, 2))
+            );
+            assert_eq!(
+                wb.docs[0].extra_selections[1].normalized(),
+                (Position::new(3, 1), Position::new(3, 2))
+            );
+            // The trailing empty line clamps to a point cursor.
+            assert_eq!(wb.docs[0].extra_cursors, vec![Position::new(4, 0)]);
+        }
+
+        // Adding to top normalizes a reversed selection and clamps columns on
+        // shorter lines while keeping the original line primary.
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.doc.set_selection(Position::new(2, 5), Position::new(2, 0));
+            open.extra_selections.clear();
+            open.extra_cursors.clear();
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.addCursorsToTop", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.selection.anchor, Position::new(2, 0));
+            assert_eq!(wb.docs[0].doc.selection.cursor, Position::new(2, 5));
+            assert_eq!(wb.docs[0].extra_selections.len(), 2);
+            assert_eq!(
+                wb.docs[0].extra_selections[0].normalized(),
+                (Position::new(1, 0), Position::new(1, 2))
+            );
+            assert_eq!(
+                wb.docs[0].extra_selections[1].normalized(),
+                (Position::new(0, 0), Position::new(0, 5))
+            );
+            assert!(wb.docs[0].extra_cursors.is_empty());
+        }
+
+        // Empty selection repeats point cursors rather than selections.
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.doc.set_cursor(Position::new(1, 1), false);
+            open.extra_selections.clear();
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.addCursorsToBottom", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.docs[0].doc.selection.is_empty());
+            assert_eq!(wb.docs[0].doc.selection.cursor, Position::new(1, 1));
+            assert!(wb.docs[0].extra_selections.is_empty());
+            assert_eq!(
+                wb.docs[0].extra_cursors,
+                vec![Position::new(2, 1), Position::new(3, 1), Position::new(4, 0)]
+            );
+        }
+
+        // Still bounded by the multi-cursor cap on large files.
+        let huge = "x\n".repeat(2500);
+        std::fs::write(&file, huge).unwrap();
+        let h2 = open_with_config(cx, Some(&file), &cfg);
+        let w2 = h2.id;
+        h2.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 0), false);
+        });
+        cx.draw(w2);
+        h2.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.addCursorsToBottom", window, cx);
+        });
+        cx.draw(w2);
+        let wb = wb(&h2, cx);
+        let total = 1 + wb.docs[0].extra_cursors.len() + wb.docs[0].extra_selections.len();
+        assert_eq!(total, 2000);
+        assert_eq!(wb.docs[0].extra_cursors.last(), Some(&Position::new(1999, 0)));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn multi_cursor_edits_undo_and_redo_as_one_step() {
     let dir = temp_dir("multicursor-undo");
     let file = dir.join("m.txt");

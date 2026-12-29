@@ -4579,6 +4579,14 @@ impl Workbench {
                 self.focus_previous_cursor();
                 self.ensure_cursor_visible();
             }
+            "editor.action.addCursorsToBottom" => {
+                self.add_cursors_to_bottom();
+                self.ensure_cursor_visible();
+            }
+            "editor.action.addCursorsToTop" => {
+                self.add_cursors_to_top();
+                self.ensure_cursor_visible();
+            }
             "editor.action.selectHighlights" => {
                 self.select_all_find_matches();
                 self.ensure_cursor_visible();
