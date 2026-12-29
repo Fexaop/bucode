@@ -11665,6 +11665,100 @@ fn workspace_search_regex_include_exclude_filters_and_errors() {
 }
 
 #[test]
+fn workspace_replace_all_updates_disk_and_reloads_clean_docs() {
+    use bucode::workbench::SearchField;
+
+    let dir = temp_dir("search-replace-all");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    let rs = dir.join("src/a.rs");
+    let dirty_file = dir.join("dirty.txt");
+    std::fs::write(&rs, "foo Foo FOO\nfoobar foo\n").unwrap();
+    std::fs::write(&dirty_file, "foo\n").unwrap();
+    let rs = rs.canonicalize().unwrap();
+    let dirty_file = dirty_file.canonicalize().unwrap();
+    let cfg = temp_config("search-replace-all");
+    let timeout = std::time::Duration::from_secs(5);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&dir), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            wb.load_file(&rs);
+            wb.load_file(&dirty_file);
+            wb.load_file(&rs);
+            let idx = wb
+                .docs
+                .iter()
+                .position(|open| open.doc.path.as_deref() == Some(dirty_file.as_path()))
+                .expect("dirty doc");
+            wb.docs[idx]
+                .doc
+                .apply_edit(Position::new(0, 0), Position::new(0, 0), "draft ");
+        });
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("workbench.action.replaceInFiles", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).search_field, SearchField::Replace);
+        assert!(wb(&h, cx).search_replace_open);
+        assert!(cx.element_bounds(w, "search-replace-box").is_some());
+        assert!(!wb(&h, cx).search_replacing);
+
+        let query_box = cx.element_bounds(w, "search-input-box").unwrap();
+        cx.simulate_click(w, query_box.origin.x + 20.0, query_box.origin.y + 10.0);
+        cx.draw(w);
+        type_str(cx, w, "foo");
+        cx.draw(w);
+        let replace_box = cx.element_bounds(w, "search-replace-box").unwrap();
+        cx.simulate_click(w, replace_box.origin.x + 20.0, replace_box.origin.y + 10.0);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).search_field, SearchField::Replace);
+        type_str(cx, w, "bar");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).search_replace, "bar");
+
+        let preserve = cx.element_bounds(w, "search-preserve-case").unwrap();
+        cx.simulate_click(w, preserve.origin.x + 4.0, preserve.origin.y + 4.0);
+        cx.draw(w);
+        assert!(wb(&h, cx).search_preserve_case);
+        let replace_all = cx.element_bounds(w, "search-replace-all").unwrap();
+        cx.simulate_click(w, replace_all.origin.x + 4.0, replace_all.origin.y + 4.0);
+        cx.draw(w);
+        let got = pump_until(cx, w, &h, timeout, |wb| {
+            !wb.search_replacing && wb.search_searched && !wb.search_running
+        });
+        assert!(
+            got,
+            "replace did not finish: replacing={} searched={} running={} error={:?}",
+            wb(&h, cx).search_replacing,
+            wb(&h, cx).search_searched,
+            wb(&h, cx).search_running,
+            wb(&h, cx).search_error
+        );
+        assert_eq!(
+            std::fs::read_to_string(&rs).unwrap(),
+            "bar Bar BAR\nbarbar bar\n"
+        );
+        assert_eq!(std::fs::read_to_string(&dirty_file).unwrap(), "bar\n");
+        let clean = wb(&h, cx)
+            .docs
+            .iter()
+            .find(|open| open.doc.path.as_deref() == Some(rs.as_path()))
+            .unwrap();
+        assert_eq!(clean.doc.text(), "bar Bar BAR\nbarbar bar\n");
+        assert!(!clean.doc.dirty);
+        let dirty = wb(&h, cx)
+            .docs
+            .iter()
+            .find(|open| open.doc.path.as_deref() == Some(dirty_file.as_path()))
+            .unwrap();
+        assert_eq!(dirty.doc.text(), "draft foo\n");
+        assert!(dirty.doc.dirty);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn extensions_can_be_disabled_globally_and_per_workspace() {
     let dir = temp_dir("ext-toggle-ws");
     let file = dir.join("a.txt");

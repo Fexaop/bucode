@@ -720,6 +720,12 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Ctrl+Shift+F"),
     },
     Command {
+        id: "view.replace",
+        title: "Replace in Files",
+        group: CommandGroup::View,
+        keybinding: Some("Ctrl+Shift+H"),
+    },
+    Command {
         id: "view.source_control",
         title: "Show Source Control",
         group: CommandGroup::View,
@@ -1070,7 +1076,8 @@ pub fn canonical_command_id(id: &str) -> &str {
         }
         "workbench.action.chat.open" => "view.chat",
         "workbench.view.explorer" => "view.explorer",
-        "workbench.view.search" => "view.search",
+        "workbench.view.search" | "workbench.action.findInFiles" => "view.search",
+        "workbench.action.replaceInFiles" => "view.replace",
         "workbench.view.scm" => "view.source_control",
         "workbench.view.extensions" => "view.extensions",
         "workbench.view.debug" | "debug.openView" => "debug.open",
@@ -1228,6 +1235,8 @@ mod tests {
             ("workbench.action.openSettings", "preferences.open_settings_ui"),
             ("workbench.action.openSettingsJson", "preferences.open_settings"),
             ("workbench.action.toggleSidebarVisibility", "view.toggle_sidebar"),
+            ("workbench.action.findInFiles", "view.search"),
+            ("workbench.action.replaceInFiles", "view.replace"),
             ("workbench.action.terminal.toggleTerminal", "terminal.toggle"),
             ("workbench.action.debug.start", "run.start"),
             ("workbench.action.gotoSymbol", "go.symbol"),

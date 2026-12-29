@@ -124,6 +124,7 @@ pub enum FocusArea {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SearchField {
     Query,
+    Replace,
     Include,
     Exclude,
 }
@@ -430,6 +431,96 @@ impl SearchScheduler {
 impl Drop for SearchScheduler {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+struct ReplaceJob {
+    root: PathBuf,
+    files: Arc<Vec<PathBuf>>,
+    query: String,
+    replacement: String,
+    excludes: Vec<String>,
+    options: crate::model::workspace::SearchOptions,
+    preserve_case: bool,
+    token: u64,
+    generation: u64,
+}
+
+struct ReplaceScheduler {
+    tx: Option<Sender<ReplaceJob>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl ReplaceScheduler {
+    fn new(tx: Sender<ReplaceJob>, thread: JoinHandle<()>) -> Self {
+        Self {
+            tx: Some(tx),
+            thread: Some(thread),
+        }
+    }
+
+    fn schedule(&self, job: ReplaceJob) -> bool {
+        self.tx.as_ref().is_some_and(|tx| tx.send(job).is_ok())
+    }
+
+    fn shutdown(&mut self) {
+        self.tx.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for ReplaceScheduler {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Background worker for Replace All in Files. A newer request cancels the
+/// previous one through the shared token and queued stale jobs are skipped
+/// before any file is touched.
+fn replace_worker(
+    rx: mpsc::Receiver<ReplaceJob>,
+    ui: UiSender,
+    weak: WeakEntity<Workbench>,
+    token: Arc<std::sync::atomic::AtomicU64>,
+) {
+    while let Ok(mut job) = rx.recv() {
+        while let Ok(next) = rx.try_recv() {
+            job = next;
+        }
+        let job_token = job.token;
+        if token.load(std::sync::atomic::Ordering::SeqCst) != job_token {
+            continue;
+        }
+        let result = {
+            let cancelled = || {
+                token.load(std::sync::atomic::Ordering::SeqCst) != job_token
+            };
+            crate::model::workspace::replace_in_files_with_options_cancellable(
+                &job.root,
+                &job.files,
+                &job.query,
+                &job.replacement,
+                &job.excludes,
+                &job.options,
+                job.preserve_case,
+                &cancelled,
+            )
+        };
+        if token.load(std::sync::atomic::Ordering::SeqCst) != job_token {
+            continue;
+        }
+        let generation = job.generation;
+        let _ = ui.send(move |app| {
+            weak.update(app, |wb, cx| {
+                if generation == wb.search_replace_generation {
+                    wb.finish_replace_all(result, cx);
+                }
+                cx.notify();
+            });
+        });
     }
 }
 
@@ -1983,10 +2074,17 @@ pub struct Workbench {
     pub search_exclude: String,
     pub search_error: Option<String>,
     pub search_field: SearchField,
+    pub search_replace: String,
+    pub search_replace_open: bool,
+    pub search_preserve_case: bool,
+    pub search_replacing: bool,
     search_generation: u64,
     search_token: Arc<std::sync::atomic::AtomicU64>,
     search_scheduler: Option<SearchScheduler>,
     search_files_cache: Option<(u64, Arc<Vec<PathBuf>>)>,
+    search_replace_generation: u64,
+    search_replace_token: Arc<std::sync::atomic::AtomicU64>,
+    search_replace_scheduler: Option<ReplaceScheduler>,
 
     pub status_message: Option<String>,
     pub notifications: Vec<ExtToastNotification>,
@@ -2276,10 +2374,17 @@ impl Workbench {
             search_exclude: String::new(),
             search_error: None,
             search_field: SearchField::Query,
+            search_replace: String::new(),
+            search_replace_open: false,
+            search_preserve_case: false,
+            search_replacing: false,
             search_generation: 0,
             search_token: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             search_scheduler: None,
             search_files_cache: None,
+            search_replace_generation: 0,
+            search_replace_token: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            search_replace_scheduler: None,
             status_message: None,
             notifications: Vec::new(),
             notification_counter: 0,
@@ -4838,6 +4943,14 @@ impl Workbench {
                 self.sidebar = SidebarView::Search;
                 self.sidebar_visible = true;
                 self.focus = FocusArea::Search;
+                self.search_field = SearchField::Query;
+            }
+            "view.replace" => {
+                self.sidebar = SidebarView::Search;
+                self.sidebar_visible = true;
+                self.focus = FocusArea::Search;
+                self.search_replace_open = true;
+                self.search_field = SearchField::Replace;
             }
             "view.extensions" => {
                 self.sidebar = SidebarView::Extensions;
@@ -7486,6 +7599,11 @@ impl Drop for Workbench {
         if let Some(mut scheduler) = self.search_scheduler.take() {
             // Cancel any in-flight scan before joining the worker.
             self.search_token.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            scheduler.shutdown();
+        }
+        if let Some(mut scheduler) = self.search_replace_scheduler.take() {
+            self.search_replace_token
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             scheduler.shutdown();
         }
         if let Some(mut scheduler) = self.ext_marketplace_scheduler.take() {

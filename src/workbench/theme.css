@@ -768,6 +768,10 @@ html, body {
   border: 1px solid var(--accent);
 }
 
+.search-replace-box {
+  margin-top: -4px;
+}
+
 .search-input {
   flex: 1;
   font-size: 13px;
@@ -811,6 +815,16 @@ html, body {
   background: var(--active-bg);
   border-color: var(--accent);
   color: var(--active-fg);
+}
+
+.search-option.disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.search-replace-all {
+  margin-left: auto;
+  padding: 0 8px;
 }
 
 .search-filter-row {

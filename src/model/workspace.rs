@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use fancy_regex::Regex;
 use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 
-use super::document::{is_word_boundary, is_word_boundary_bytes};
+use super::document::{is_word_boundary, is_word_boundary_bytes, preserve_case_replace};
 
 pub const IGNORED_DIRS: &[&str] = &[
     ".git",
@@ -960,6 +960,84 @@ pub fn search_text_in_files(
 
 const MAX_SEARCH_FILE_BYTES: u64 = 512 * 1024;
 
+/// Compiled include/exclude matchers shared by workspace search and replace so
+/// both apply exactly the same file filtering rules.
+struct SearchFileFilter {
+    include: Option<IncludeMatcher>,
+    exclude: ExcludeMatcher,
+    has_excludes: bool,
+    need_name: bool,
+    need_paths: bool,
+}
+
+impl SearchFileFilter {
+    fn new(excludes: &[String], options: &SearchOptions) -> Self {
+        let has_include_filter = options
+            .include
+            .iter()
+            .any(|pattern| !pattern.trim().is_empty());
+        let include = has_include_filter
+            .then(|| IncludeMatcher::from_patterns(&options.include));
+        let mut all_excludes: Vec<String> = excludes
+            .iter()
+            .map(|pattern| pattern.trim().to_string())
+            .filter(|pattern| !pattern.is_empty())
+            .collect();
+        for pattern in &options.exclude {
+            let trimmed = pattern.trim();
+            if !trimmed.is_empty() && !all_excludes.iter().any(|existing| existing == trimmed) {
+                all_excludes.push(trimmed.to_string());
+            }
+        }
+        let exclude = ExcludeMatcher::from_patterns(&all_excludes);
+        let has_excludes = !exclude.is_empty();
+        let need_names = include
+            .as_ref()
+            .is_some_and(|matcher| !matcher.names.is_empty())
+            || (has_excludes && !exclude.names.is_empty());
+        let need_paths = include
+            .as_ref()
+            .is_some_and(|matcher| !matcher.paths.is_empty())
+            || (has_excludes && exclude.has_path_patterns());
+        // Basename filters need the name; a relative fallback also needs it
+        // when a path is not under root.
+        Self {
+            include,
+            exclude,
+            has_excludes,
+            need_name: need_names || need_paths,
+            need_paths,
+        }
+    }
+
+    fn accepts(&self, root: &Path, path: &Path) -> bool {
+        let name = if self.need_name {
+            path.file_name()
+                .map(|n| n.to_string_lossy())
+                .unwrap_or_else(|| Cow::Borrowed(""))
+        } else {
+            Cow::Borrowed("")
+        };
+        let rel_owned = if self.need_paths {
+            path.strip_prefix(root)
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned())
+        } else {
+            None
+        };
+        let rel = rel_owned.as_deref().unwrap_or(name.as_ref());
+        if let Some(matcher) = &self.include {
+            if !matcher.is_match(name.as_ref(), rel) {
+                return false;
+            }
+        }
+        if self.has_excludes && self.exclude.is_excluded(name.as_ref(), rel) {
+            return false;
+        }
+        true
+    }
+}
+
 /// Search a pre-collected file list with regex, whole-word/case options and
 /// include/exclude glob filters. Invalid regular expressions return an error.
 pub fn search_text_in_files_with_options(
@@ -1008,24 +1086,7 @@ pub(crate) fn search_text_in_files_with_options_cancellable(
     } else {
         None
     };
-    let has_include_filter = options
-        .include
-        .iter()
-        .any(|pattern| !pattern.trim().is_empty());
-    let include_matcher = has_include_filter
-        .then(|| IncludeMatcher::from_patterns(&options.include));
-    let mut all_excludes: Vec<String> = excludes
-        .iter()
-        .map(|pattern| pattern.trim().to_string())
-        .filter(|pattern| !pattern.is_empty())
-        .collect();
-    for pattern in &options.exclude {
-        let trimmed = pattern.trim();
-        if !trimmed.is_empty() && !all_excludes.iter().any(|existing| existing == trimmed) {
-            all_excludes.push(trimmed.to_string());
-        }
-    }
-    let exclude_matcher = ExcludeMatcher::from_patterns(&all_excludes);
+    let filter = SearchFileFilter::new(excludes, options);
     let needle = if options.case_sensitive {
         query.to_string()
     } else {
@@ -1033,45 +1094,12 @@ pub(crate) fn search_text_in_files_with_options_cancellable(
     };
     let finder = memchr::memmem::Finder::new(query.as_bytes());
     let ascii_query = query.is_ascii();
-    let has_excludes = !exclude_matcher.is_empty();
-    let need_names = include_matcher
-        .as_ref()
-        .is_some_and(|matcher| !matcher.names.is_empty())
-        || (has_excludes && !exclude_matcher.names.is_empty());
-    let need_paths = include_matcher
-        .as_ref()
-        .is_some_and(|matcher| !matcher.paths.is_empty())
-        || (has_excludes && exclude_matcher.has_path_patterns());
-    // Basename filters need the name; a relative fallback also needs it when
-    // a path is not under root. Avoid allocating the relative string entirely
-    // for the common unfiltered/basename-only search.
-    let need_name = need_names || need_paths;
     let mut hits = Vec::new();
     for path in files {
         if hits.len() >= limit || cancelled() {
             break;
         }
-        let name = if need_name {
-            path.file_name()
-                .map(|n| n.to_string_lossy())
-                .unwrap_or_else(|| Cow::Borrowed(""))
-        } else {
-            Cow::Borrowed("")
-        };
-        let rel_owned = if need_paths {
-            path.strip_prefix(root)
-                .ok()
-                .map(|p| p.to_string_lossy().into_owned())
-        } else {
-            None
-        };
-        let rel = rel_owned.as_deref().unwrap_or(name.as_ref());
-        if let Some(matcher) = &include_matcher {
-            if !matcher.is_match(name.as_ref(), rel) {
-                continue;
-            }
-        }
-        if has_excludes && exclude_matcher.is_excluded(name.as_ref(), rel) {
+        if !filter.accepts(root, path) {
             continue;
         }
         let Ok(meta) = std::fs::symlink_metadata(path) else {
@@ -1226,6 +1254,295 @@ pub(crate) fn search_text_in_files_with_options_cancellable(
         }
     }
     Ok(hits)
+}
+
+/// Outcome of a workspace-wide replace operation.
+#[derive(Clone, Debug, Default)]
+pub struct ReplaceSummary {
+    pub changed_files: Vec<PathBuf>,
+    pub replacements: usize,
+    pub errors: Vec<String>,
+}
+
+/// Replace every non-overlapping match in workspace files using the same
+/// include/exclude, case, whole-word, and regex rules as workspace search.
+/// Files are rewritten atomically while preserving their permissions.
+pub fn replace_in_files_with_options(
+    root: &Path,
+    files: &[PathBuf],
+    query: &str,
+    replacement: &str,
+    excludes: &[String],
+    options: &SearchOptions,
+    preserve_case: bool,
+) -> Result<ReplaceSummary, String> {
+    replace_in_files_with_options_cancellable(
+        root,
+        files,
+        query,
+        replacement,
+        excludes,
+        options,
+        preserve_case,
+        &|| false,
+    )
+}
+
+/// Same as [`replace_in_files_with_options`] but polls `cancelled` between
+/// files and lines so a superseded replace stops doing I/O promptly without
+/// writing partially processed files.
+pub(crate) fn replace_in_files_with_options_cancellable(
+    root: &Path,
+    files: &[PathBuf],
+    query: &str,
+    replacement: &str,
+    excludes: &[String],
+    options: &SearchOptions,
+    preserve_case: bool,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<ReplaceSummary, String> {
+    let mut summary = ReplaceSummary::default();
+    if is_blank_query(query) || cancelled() {
+        return Ok(summary);
+    }
+    let regex = if options.regex {
+        let pattern = if options.case_sensitive {
+            query.to_string()
+        } else {
+            format!("(?i){query}")
+        };
+        Some(
+            Regex::new(&pattern)
+                .map_err(|error| format!("Invalid regular expression: {error}"))?,
+        )
+    } else {
+        None
+    };
+    let needle_lower = if options.case_sensitive {
+        query.to_string()
+    } else {
+        query.to_lowercase()
+    };
+    let filter = SearchFileFilter::new(excludes, options);
+    for path in files {
+        if cancelled() {
+            break;
+        }
+        if !filter.accepts(root, path) {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            continue;
+        };
+        // Skip symlinks and non-regular files, and bound the read so a file
+        // that grows after the size check cannot trigger unbounded allocation.
+        if !meta.file_type().is_file() || meta.len() > MAX_SEARCH_FILE_BYTES {
+            continue;
+        }
+        let Ok(file) = std::fs::File::open(path) else {
+            continue;
+        };
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        if file
+            .take(MAX_SEARCH_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+            || bytes.len() as u64 > MAX_SEARCH_FILE_BYTES
+        {
+            continue;
+        }
+        if bytes.iter().take(1024).any(|&b| b == 0) {
+            continue;
+        }
+        // Replace only valid UTF-8 so lossy decoding can never corrupt a file.
+        let Ok(text) = String::from_utf8(bytes) else {
+            continue;
+        };
+        let mut out = String::with_capacity(text.len());
+        let mut file_replacements = 0usize;
+        let mut cancelled_file = false;
+        for chunk in text.split_inclusive('\n') {
+            if cancelled() {
+                cancelled_file = true;
+                break;
+            }
+            let (line, ending) = if let Some(body) = chunk.strip_suffix('\n') {
+                match body.strip_suffix('\r') {
+                    Some(stripped) => (stripped, "\r\n"),
+                    None => (body, "\n"),
+                }
+            } else {
+                (chunk, "")
+            };
+            match replace_line(
+                line,
+                query,
+                &needle_lower,
+                replacement,
+                options,
+                regex.as_ref(),
+                preserve_case,
+            ) {
+                Some((replaced, count)) => {
+                    out.push_str(&replaced);
+                    out.push_str(ending);
+                    file_replacements += count;
+                }
+                None => out.push_str(chunk),
+            }
+        }
+        if cancelled_file {
+            break;
+        }
+        if file_replacements == 0 {
+            continue;
+        }
+        match write_atomic_preserving(path, &out, Some(meta.permissions())) {
+            Ok(()) => {
+                summary.changed_files.push(path.clone());
+                summary.replacements += file_replacements;
+            }
+            Err(error) => summary.errors.push(format!(
+                "{}: {error}",
+                path.strip_prefix(root).unwrap_or(path).display()
+            )),
+        }
+    }
+    Ok(summary)
+}
+
+fn find_literal_matches(hay: &str, needle: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    if needle.is_empty() {
+        return out;
+    }
+    let mut from = 0usize;
+    while from <= hay.len() {
+        let Some(rel) = hay[from..].find(needle) else {
+            break;
+        };
+        let start = from + rel;
+        let end = start + needle.len();
+        out.push((start, end));
+        from = end;
+    }
+    out
+}
+
+fn replace_line(
+    line: &str,
+    query: &str,
+    needle_lower: &str,
+    replacement: &str,
+    options: &SearchOptions,
+    regex: Option<&Regex>,
+    preserve_case: bool,
+) -> Option<(String, usize)> {
+    let mut out = String::with_capacity(line.len());
+    let mut last = 0usize;
+    let mut count = 0usize;
+    if let Some(regex) = regex {
+        for caps in regex.captures_iter(line).flatten() {
+            let Some(found) = caps.get(0) else { continue };
+            let (start, end) = (found.start(), found.end());
+            if end <= start || start < last {
+                continue;
+            }
+            if options.whole_word && !is_word_boundary(line, start, end) {
+                continue;
+            }
+            let mut expanded = String::new();
+            caps.expand(replacement, &mut expanded);
+            let expanded = if preserve_case {
+                preserve_case_replace(found.as_str(), &expanded)
+            } else {
+                expanded
+            };
+            out.push_str(&line[last..start]);
+            out.push_str(&expanded);
+            last = end;
+            count += 1;
+        }
+    } else {
+        let ranges = if options.case_sensitive {
+            find_literal_matches(line, query)
+        } else {
+            find_case_insensitive_matches(line, needle_lower)
+        };
+        for (start, end) in ranges {
+            if options.whole_word && !is_word_boundary(line, start, end) {
+                continue;
+            }
+            out.push_str(&line[last..start]);
+            let matched = &line[start..end];
+            if preserve_case {
+                out.push_str(&preserve_case_replace(matched, replacement));
+            } else {
+                out.push_str(replacement);
+            }
+            last = end;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    out.push_str(&line[last..]);
+    Some((out, count))
+}
+
+/// Write a replacement result through a unique sibling temp file and rename so
+/// readers never observe a truncated file, preserving the original mode.
+fn write_atomic_preserving(
+    path: &Path,
+    contents: &str,
+    permissions: Option<std::fs::Permissions>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "bucode".to_string());
+    let pid = std::process::id();
+    let mut last_err = None;
+    for _ in 0..32 {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_file_name(format!(".{name}.bucode-replace-{pid}-{seq}"));
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(error);
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let result = (|| -> std::io::Result<()> {
+            if let Some(permissions) = permissions {
+                file.set_permissions(permissions)?;
+            }
+            file.write_all(contents.as_bytes())?;
+            file.flush()?;
+            file.sync_all().ok();
+            drop(file);
+            std::fs::rename(&tmp, path)
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        return result;
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not create temporary file",
+        )
+    }))
 }
 
 #[cfg(test)]
@@ -1931,6 +2248,128 @@ mod tests {
         std::fs::write(dir.join(".git/HEAD"), "0123456789abcdef\n").unwrap();
         assert_eq!(read_git_branch(&dir).as_deref(), Some("0123456"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_in_files_honors_options_case_filters_and_crlf() {
+        let dir = temp_workspace("replace-options");
+        let rust = dir.join("src/main.rs");
+        let text = dir.join("notes.txt");
+        std::fs::write(&rust, "foo Foo FOO\r\nfoobar foo\r\n").unwrap();
+        std::fs::write(&text, "foo\r\n").unwrap();
+        // Binary and invalid UTF-8 files are skipped untouched.
+        let bin = dir.join("bin.dat");
+        std::fs::write(&bin, [0u8, b'f', b'o', b'o']).unwrap();
+        let invalid = dir.join("invalid.txt");
+        std::fs::write(&invalid, [b'f', b'o', b'o', 0xff]).unwrap();
+        let files = vec![rust.clone(), text.clone(), bin.clone(), invalid.clone()];
+
+        let options = SearchOptions {
+            whole_word: true,
+            include: vec!["*.{rs,txt}".to_string()],
+            ..Default::default()
+        };
+        let summary = replace_in_files_with_options(
+            &dir,
+            &files,
+            "foo",
+            "bar",
+            &[],
+            &options,
+            true,
+        )
+        .unwrap();
+        assert_eq!(summary.replacements, 5);
+        assert_eq!(summary.changed_files.len(), 2);
+        assert_eq!(
+            std::fs::read_to_string(&rust).unwrap(),
+            "bar Bar BAR\r\nfoobar bar\r\n"
+        );
+        assert_eq!(std::fs::read_to_string(&text).unwrap(), "bar\r\n");
+        assert_eq!(std::fs::read(&bin).unwrap(), [0u8, b'f', b'o', b'o']);
+        assert_eq!(std::fs::read(&invalid).unwrap(), [b'f', b'o', b'o', 0xff]);
+
+        // Excludes filter out the text file; regex replacement expands captures.
+        let options = SearchOptions {
+            regex: true,
+            case_sensitive: true,
+            exclude: vec!["notes.txt".to_string()],
+            ..Default::default()
+        };
+        let summary = replace_in_files_with_options(
+            &dir,
+            &files,
+            r"(b)(ar)",
+            "$2$1",
+            &[],
+            &options,
+            false,
+        )
+        .unwrap();
+        assert_eq!(summary.replacements, 3);
+        assert_eq!(
+            std::fs::read_to_string(&rust).unwrap(),
+            "arb Bar BAR\r\nfooarb arb\r\n"
+        );
+        assert_eq!(std::fs::read_to_string(&text).unwrap(), "bar\r\n");
+
+        // Invalid regex is reported without touching files.
+        let bad = SearchOptions {
+            regex: true,
+            ..Default::default()
+        };
+        assert!(replace_in_files_with_options(
+            &dir, &files, "(", "x", &[], &bad, false
+        )
+        .unwrap_err()
+        .contains("Invalid regular expression"));
+        assert_eq!(
+            std::fs::read_to_string(&rust).unwrap(),
+            "arb Bar BAR\r\nfooarb arb\r\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_in_files_preserves_permissions_and_stops_on_cancel() {
+        let dir = temp_workspace("replace-cancel");
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        std::fs::write(&a, "hit\n").unwrap();
+        std::fs::write(&b, "hit\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o640)).unwrap();
+        }
+        let files = vec![a.clone(), b.clone()];
+        let calls = std::cell::Cell::new(0usize);
+        let cancelled = || {
+            let n = calls.get();
+            calls.set(n + 1);
+            n >= 3
+        };
+        let summary = replace_in_files_with_options_cancellable(
+            &dir,
+            &files,
+            "hit",
+            "replaced",
+            &[],
+            &SearchOptions::default(),
+            false,
+            &cancelled,
+        )
+        .unwrap();
+        assert_eq!(summary.replacements, 1);
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "replaced\n");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "hit\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&a).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o640);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

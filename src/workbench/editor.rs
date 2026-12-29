@@ -1641,8 +1641,41 @@ impl Workbench {
                     self.focus = FocusArea::Editor;
                 }
             }
+            "Tab" | "ISO_Left_Tab" | "BackTab" => {
+                let fields: &[super::SearchField] = if self.search_replace_open {
+                    &[
+                        super::SearchField::Query,
+                        super::SearchField::Replace,
+                        super::SearchField::Include,
+                        super::SearchField::Exclude,
+                    ]
+                } else {
+                    &[
+                        super::SearchField::Query,
+                        super::SearchField::Include,
+                        super::SearchField::Exclude,
+                    ]
+                };
+                let backwards = key != "Tab" || mods.shift;
+                let idx = fields
+                    .iter()
+                    .position(|field| *field == self.search_field)
+                    .unwrap_or(0);
+                let next = if backwards {
+                    (idx + fields.len() - 1) % fields.len()
+                } else {
+                    (idx + 1) % fields.len()
+                };
+                self.search_field = fields[next];
+                cx.notify();
+                return;
+            }
             "Return" | "KP_Enter" => {
-                self.run_search(cx);
+                if mods.control && mods.alt {
+                    self.run_replace_all(cx);
+                } else {
+                    self.run_search(cx);
+                }
                 let _ = window;
             }
             "BackSpace" => {
@@ -1675,7 +1708,7 @@ impl Workbench {
                 }
             }
         }
-        if changed {
+        if changed && self.search_field != super::SearchField::Replace {
             if self.search_query.trim().is_empty() {
                 self.invalidate_search();
             } else {
@@ -1688,6 +1721,7 @@ impl Workbench {
     fn search_field_mut(&mut self) -> &mut String {
         match self.search_field {
             super::SearchField::Query => &mut self.search_query,
+            super::SearchField::Replace => &mut self.search_replace,
             super::SearchField::Include => &mut self.search_include,
             super::SearchField::Exclude => &mut self.search_exclude,
         }
