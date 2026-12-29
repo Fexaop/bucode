@@ -65,7 +65,7 @@ const PRODUCT_JSON: &str = r#"{
   "dataFolderName": ".bucode",
   "serverDataFolderName": ".bucode-server",
   "serverApplicationName": "bucode-server",
-  "version": "1.90.0",
+  "version": "1.91.0",
   "quality": "stable",
   "commit": "0000000000000000000000000000000000000000",
   "date": "2026-01-01T00:00:00.000Z",

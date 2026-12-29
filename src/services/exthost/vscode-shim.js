@@ -7716,7 +7716,7 @@ function loadLmShim() {
 // ---------------------------------------------------------------------------
 
 const api = {
-  version: '1.90.0',
+  version: '1.91.0',
   commands,
   window,
   workspace,
