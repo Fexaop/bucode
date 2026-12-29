@@ -14,6 +14,9 @@ Speaks LSP over stdin/stdout (Content-Length framing) and implements:
   "rename_other.py" exists next to the document, it is included too so
   unopened-file edit application can be tested)
 - textDocument/references (current doc line 0 col 0 plus the next line col 0)
+- textDocument/documentHighlight (all "highlight_me" occurrences)
+- textDocument/documentLink (LINK -> sibling linked.py file target)
+- textDocument/selectionRange (word -> line -> document chain)
 - textDocument/codeAction (edit-based "Replace with FORMATTED" quickfix, a
   command-only "Run Mock Command" action with command "mock.run", and an
   unresolved "Resolve Replacement" action carrying data for codeAction/resolve)
@@ -283,6 +286,9 @@ def handle(msg):
                         "documentFormattingProvider": True,
                         "renameProvider": True,
                         "referencesProvider": True,
+                        "documentHighlightProvider": True,
+                        "documentLinkProvider": True,
+                        "selectionRangeProvider": True,
                         "codeActionProvider": {"resolveProvider": True},
                         "foldingRangeProvider": True,
                         "inlayHintProvider": {"resolveProvider": True},
@@ -519,6 +525,112 @@ def handle(msg):
                 ],
             }
         )
+        return
+
+    if method == "textDocument/documentHighlight":
+        uri = params["textDocument"]["uri"]
+        doc = DOCS.get(uri, {"text": ""})
+        highlights = []
+        for li, line in enumerate(split_lines(doc["text"])):
+            start = 0
+            kind = 1
+            while True:
+                idx = line.find("highlight_me", start)
+                if idx < 0:
+                    break
+                end = idx + len("highlight_me")
+                highlights.append({
+                    "range": {
+                        "start": {"line": li, "character": col_utf16(line, idx)},
+                        "end": {"line": li, "character": col_utf16(line, end)},
+                    },
+                    "kind": kind,
+                })
+                kind = 2
+                start = end
+        send({"jsonrpc": "2.0", "id": mid, "result": highlights})
+        return
+
+    if method == "textDocument/documentLink":
+        uri = params["textDocument"]["uri"]
+        doc = DOCS.get(uri, {"text": ""})
+        links = []
+        for li, line in enumerate(split_lines(doc["text"])):
+            idx = line.find("LINK")
+            if idx < 0:
+                continue
+            target = os.path.join(os.path.dirname(uri_to_path(uri)), "linked.py")
+            links.append({
+                "range": {
+                    "start": {"line": li, "character": col_utf16(line, idx)},
+                    "end": {"line": li, "character": col_utf16(line, idx + len("LINK"))},
+                },
+                "target": path_to_uri(target),
+                "tooltip": "Open linked file",
+            })
+        send({"jsonrpc": "2.0", "id": mid, "result": links})
+        return
+
+    if method == "textDocument/selectionRange":
+        uri = params["textDocument"]["uri"]
+        doc = DOCS.get(uri, {"text": ""})
+        lines = split_lines(doc["text"])
+        results = []
+        for position in params.get("positions", []):
+            line_no = position.get("line", 0)
+            character = position.get("character", 0)
+            line = lines[line_no] if 0 <= line_no < len(lines) else ""
+            idx = utf16_to_index(line, character)
+            if idx is None:
+                idx = 0
+            start = idx
+            end = idx
+            while start > 0 and (line[start - 1].isalnum() or line[start - 1] == "_"):
+                start -= 1
+            while end < len(line) and (line[end].isalnum() or line[end] == "_"):
+                end += 1
+            if start == end:
+                end = min(len(line), start + 1)
+            last_line = max(0, len(lines) - 1)
+            last_len = len(lines[last_line]) if lines else 0
+            chain = {
+                "range": {
+                    "start": {"line": 0, "character": 0},
+                    "end": {"line": last_line, "character": col_utf16(lines[last_line], last_len) if lines else 0},
+                },
+                "parent": {
+                    "range": {
+                        "start": {"line": line_no, "character": 0},
+                        "end": {"line": line_no, "character": col_utf16(line, len(line))},
+                    },
+                    "parent": {
+                        "range": {
+                            "start": {"line": line_no, "character": col_utf16(line, start)},
+                            "end": {"line": line_no, "character": col_utf16(line, end)},
+                        }
+                    },
+                },
+            }
+            # Inner-most node is the word, matching SelectionRange.parent nesting.
+            results.append({
+                "range": {
+                    "start": {"line": line_no, "character": col_utf16(line, start)},
+                    "end": {"line": line_no, "character": col_utf16(line, end)},
+                },
+                "parent": {
+                    "range": {
+                        "start": {"line": line_no, "character": 0},
+                        "end": {"line": line_no, "character": col_utf16(line, len(line))},
+                    },
+                    "parent": {
+                        "range": {
+                            "start": {"line": 0, "character": 0},
+                            "end": {"line": last_line, "character": col_utf16(lines[last_line], last_len) if lines else 0},
+                        }
+                    },
+                },
+            })
+        send({"jsonrpc": "2.0", "id": mid, "result": results})
         return
 
     if method == "textDocument/codeAction":

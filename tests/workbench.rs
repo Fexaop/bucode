@@ -23780,3 +23780,157 @@ fn lsp_code_lens_resolve_fills_in_command() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+#[test]
+fn lsp_document_highlights_and_links_render_and_open_target() {
+    let dir = temp_dir("lsp-highlight-link");
+    let file = dir.join("sample.py");
+    let linked = dir.join("linked.py");
+    std::fs::write(&file, "see LINK now\nhighlight_me = 1\nvalue = highlight_me\n").unwrap();
+    std::fs::write(&linked, "linked = True\n").unwrap();
+    let cfg = temp_config("lsp-highlight-link");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_lsp.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.lspServers": {{ "python": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.simulate_key_with(w, "", "s", true, false);
+        cx.draw(w);
+        let got = pump_until(cx, w, &h, timeout, |wb| {
+            wb.docs[0].doc_highlights.len() == 2
+                && wb.docs[0].doc_links.len() == 1
+                && wb.docs[0]
+                    .doc_links
+                    .first()
+                    .and_then(|link| link.path.as_ref())
+                    .is_some_and(|path| path == &linked.canonicalize().unwrap())
+        });
+        assert!(
+            got,
+            "document highlights/links did not arrive; status={:?} highlights={:?} links={:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).docs[0].doc_highlights,
+            wb(&h, cx).docs[0].doc_links
+        );
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "doc-highlight-0").is_some());
+        assert!(cx.element_bounds(w, "doc-link-0").is_some());
+        let (x, y) = point_for(&h, cx, 0, 5);
+        cx.simulate_click_with(w, x, y, true, false);
+        cx.draw(w);
+        let opened = pump_until(cx, w, &h, timeout, |wb| {
+            wb.docs.len() == 2
+                && wb
+                    .active_doc()
+                    .and_then(|open| open.doc.path.as_ref())
+                    .is_some_and(|path| path.ends_with("linked.py"))
+        });
+        assert!(
+            opened,
+            "document link did not open target; status={:?} docs={:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx)
+                .docs
+                .iter()
+                .map(|open| open.doc.path.clone())
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            wb(&h, cx)
+                .status_message
+                .as_deref()
+                .unwrap_or("")
+                .contains("Opened link: linked.py"),
+            "status={:?}",
+            wb(&h, cx).status_message
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn lsp_selection_range_provider_expands_and_shrinks() {
+    use bucode::model::document::Selection;
+
+    let dir = temp_dir("lsp-selection-range");
+    let file = dir.join("sample.py");
+    std::fs::write(&file, "outer inner word\nsecond\n").unwrap();
+    let cfg = temp_config("lsp-selection-range");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_lsp.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.lspServers": {{ "python": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.simulate_key_with(w, "", "s", true, false);
+        cx.draw(w);
+        let ready = pump_until(cx, w, &h, timeout, |wb| {
+            wb.lsp_clients
+                .get(&bucode::model::syntax::Language::Python)
+                .is_some()
+        });
+        assert!(ready, "mock LSP did not start");
+        h.update(cx, |wb, _, cx| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 8), false);
+            cx.notify();
+        })
+        .unwrap();
+        cx.draw(w);
+        let mut expand = |expected: Selection| {
+            h.update(cx, |wb, window, cx| {
+                wb.execute_command("editor.action.smartSelect.expand", window, cx);
+            });
+            cx.draw(w);
+            let ok = pump_until(cx, w, &h, timeout, |wb| {
+                wb.docs[0].doc.selection == expected
+            });
+            assert!(
+                ok,
+                "selection did not expand via provider; expected={expected:?} got={:?} status={:?}",
+                wb(&h, cx).docs[0].doc.selection,
+                wb(&h, cx).status_message
+            );
+        };
+        expand(Selection::between(Position::new(0, 6), Position::new(0, 11)));
+        expand(Selection::between(Position::new(0, 0), Position::new(0, 16)));
+        expand(Selection::between(Position::new(0, 0), Position::new(2, 0)));
+        let shrunk = {
+            h.update(cx, |wb, window, cx| {
+                wb.execute_command("editor.action.smartSelect.shrink", window, cx);
+            });
+            cx.draw(w);
+            pump_until(cx, w, &h, timeout, |wb| {
+                wb.docs[0].doc.selection
+                    == Selection::between(Position::new(0, 0), Position::new(0, 16))
+            })
+        };
+        assert!(
+            shrunk,
+            "selection did not shrink via provider; status={:?} selection={:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).docs[0].doc.selection
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
