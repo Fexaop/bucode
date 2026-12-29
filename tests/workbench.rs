@@ -16951,3 +16951,83 @@ fn toggle_zen_mode_hides_and_restores_workbench_chrome() {
     });
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn go_to_next_and_previous_problem_navigates_files_and_wraps() {
+    let dir = temp_dir("problem-nav");
+    let a = dir.join("a.rs");
+    let b = dir.join("b.rs");
+    std::fs::write(&a, "fn a() {\n    bad();\n}\n").unwrap();
+    std::fs::write(&b, "let x = bad;\n").unwrap();
+    let ca = a.canonicalize().unwrap();
+    let cb = b.canonicalize().unwrap();
+    let diag = |line: u32, character: u32, message: &str| {
+        bucode::services::lsp::Diagnostic {
+            range: bucode::services::lsp::LspRange {
+                start: bucode::services::lsp::LspPosition { line, character },
+                end: bucode::services::lsp::LspPosition {
+                    line,
+                    character: character + 1,
+                },
+            },
+            severity: Some(1),
+            code: None,
+            source: None,
+            message: message.into(),
+            tags: None,
+        }
+    };
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&ca));
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            wb.diagnostics
+                .insert(ca.clone(), vec![diag(1, 4, "a problem")]);
+            wb.diagnostics
+                .insert(cb.clone(), vec![diag(0, 8, "b problem")]);
+            wb.docs[0].doc.set_cursor(Position::new(0, 0), false);
+        });
+        cx.draw(w);
+
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.marker.nextInFiles", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.cursor(), Position::new(1, 4));
+
+        // The marker at the exact cursor position is skipped, moving to b.rs.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.marker.nextInFiles", window, cx);
+        });
+        cx.draw(w);
+        {
+            let state = wb(&h, cx);
+            let active = state.active.unwrap();
+            assert_eq!(state.docs[active].doc.path.as_deref(), Some(cb.as_path()));
+            assert_eq!(state.docs[active].doc.cursor(), Position::new(0, 8));
+        }
+
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.marker.prevInFiles", window, cx);
+        });
+        cx.draw(w);
+        {
+            let state = wb(&h, cx);
+            let active = state.active.unwrap();
+            assert_eq!(state.docs[active].doc.path.as_deref(), Some(ca.as_path()));
+            assert_eq!(state.docs[active].doc.cursor(), Position::new(1, 4));
+        }
+
+        // Previous from the first marker wraps to the last marker.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.marker.prevInFiles", window, cx);
+        });
+        cx.draw(w);
+        {
+            let state = wb(&h, cx);
+            let active = state.active.unwrap();
+            assert_eq!(state.docs[active].doc.path.as_deref(), Some(cb.as_path()));
+            assert_eq!(state.docs[active].doc.cursor(), Position::new(0, 8));
+        }
+    });
+}

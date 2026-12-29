@@ -624,6 +624,18 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Ctrl+Shift+X"),
     },
     Command {
+        id: "editor.action.marker.nextInFiles",
+        title: "Go to Next Problem in Files (Error, Warning, Info, Hint)",
+        group: CommandGroup::Go,
+        keybinding: Some("F8"),
+    },
+    Command {
+        id: "editor.action.marker.prevInFiles",
+        title: "Go to Previous Problem in Files (Error, Warning, Info, Hint)",
+        group: CommandGroup::Go,
+        keybinding: Some("Shift+F8"),
+    },
+    Command {
         id: "go.back",
         title: "Go Back",
         group: CommandGroup::Go,

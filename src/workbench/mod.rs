@@ -15,6 +15,7 @@ mod lsp;
 mod navigation;
 mod overlay;
 mod panel;
+mod problems;
 mod settings;
 mod sidebar;
 mod statusbar;
@@ -4675,6 +4676,8 @@ impl Workbench {
             "debug.step_out" => self.debug_step_out(cx),
             "go.back" => self.go_back(),
             "go.forward" => self.go_forward(),
+            "editor.action.marker.nextInFiles" => self.go_to_problem(true),
+            "editor.action.marker.prevInFiles" => self.go_to_problem(false),
             "go.definition" => self.lsp_goto_definition(cx),
             "go.symbol" => self.lsp_request_symbols(cx),
             "go.workspace_symbol" => self.lsp_request_workspace_symbols(cx),

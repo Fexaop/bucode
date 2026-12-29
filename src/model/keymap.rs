@@ -1413,6 +1413,25 @@ mod tests {
     }
 
     #[test]
+    fn problem_navigation_keys_are_bound_in_editor_scope() {
+        let km = Keymap::with_defaults();
+        let next = Chord::parse("f8").unwrap();
+        let prev = Chord::parse("shift+f8").unwrap();
+        assert_eq!(
+            km.lookup(std::slice::from_ref(&next), &ctx_editor()),
+            Lookup::Exact("editor.action.marker.nextInFiles".into())
+        );
+        assert_eq!(
+            km.lookup(&[prev], &ctx_editor()),
+            Lookup::Exact("editor.action.marker.prevInFiles".into())
+        );
+        assert_eq!(
+            km.lookup(std::slice::from_ref(&next), &KeyContext::default()),
+            Lookup::None
+        );
+    }
+
+    #[test]
     fn panel_maximized_context_key() {
         let maximized = KeyContext {
             panel_maximized: true,
