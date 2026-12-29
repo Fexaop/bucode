@@ -1571,7 +1571,7 @@ impl TextDocument {
 
     // ---- editing ----------------------------------------------------------
 
-    fn end_of_text(start: Position, text: &str) -> Position {
+    pub(crate) fn end_of_text(start: Position, text: &str) -> Position {
         let newlines = memchr::memchr_iter(b'\n', text.as_bytes()).count();
         if newlines == 0 {
             Position::new(start.line, start.col + text.chars().count())
@@ -3735,7 +3735,7 @@ impl TextDocument {
 
     /// Apply disjoint edits as a single undo entry. `edits` must be ordered
     /// left-to-right by start position and non-overlapping.
-    fn apply_edits_atomic(
+    pub(crate) fn apply_edits_atomic(
         &mut self,
         edits: &[(Position, Position, &str)],
         selection_after: Selection,

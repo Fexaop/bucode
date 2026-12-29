@@ -1760,19 +1760,24 @@ impl Workbench {
         self.ensure_cursor_visible();
     }
 
-    /// Replace every match (each replacement is an undoable edit).
+    /// Replace every match as a single undoable edit.
     pub(crate) fn replace_all(&mut self) {
         let matches = self.find_matches();
         if matches.is_empty() {
             self.status_message = Some("No results to replace".to_string());
             return;
         }
-        let replacement = self.find.replace.clone();
+        let replacement =
+            crate::model::document::normalize_newlines(&self.find.replace);
         let count = matches.len();
+        let selection_after =
+            Selection::new(TextDocument::end_of_text(matches[0].start, &replacement));
+        let edits: Vec<(Position, Position, &str)> = matches
+            .iter()
+            .map(|m| (m.start, m.end, replacement.as_str()))
+            .collect();
         if let Some(open) = self.active_doc_mut() {
-            for m in matches.iter().rev() {
-                open.doc.apply_edit(m.start, m.end, &replacement);
-            }
+            open.doc.apply_edits_atomic(&edits, selection_after);
             open.refresh_max_line_cols();
         }
         let after = self.find_matches();

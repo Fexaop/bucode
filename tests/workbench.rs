@@ -18652,3 +18652,45 @@ fn find_next_and_previous_with_f3() {
     });
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn replace_all_is_a_single_undo_step() {
+    let dir = temp_dir("replace-all-undo");
+    let file = dir.join("sample.txt");
+    std::fs::write(&file, "foo foo foo\n").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+        cx.simulate_key_with(w, "", "h", true, false);
+        cx.draw(w);
+        type_str(cx, w, "foo");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Tab");
+        cx.draw(w);
+        type_str(cx, w, "bar");
+        cx.draw(w);
+        let b = cx
+            .element_bounds(w, "find-replace-all")
+            .expect("replace all button");
+        cx.simulate_click(w, b.origin.x + 8.0, b.origin.y + 8.0);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.text(), "bar bar bar\n");
+        assert_eq!(
+            wb(&h, cx).status_message.as_deref(),
+            Some("Replaced 3 occurrences")
+        );
+
+        // A single undo restores all three replacements and the prior text.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.undo", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.text(), "foo foo foo\n");
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.redo", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.text(), "bar bar bar\n");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
