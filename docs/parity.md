@@ -297,7 +297,7 @@ UI, folder/remote scopes, schema metadata/validation, profile sync, and
 | Linux/X11 primary target | implemented | Development and benchmark target. |
 | macOS / Windows | partial | Compiles/experimental; native menus, dialogs, and window controls unverified. |
 | Native dirty-close prompt | gap | blenderui 0.6.0 `on_window_closed` fires after closure; needs workaround. |
-| `code`-compatible CLI flags | partial | File/folder open works; `--diff`, `--merge`, `--wait`, `--new-window`, `--goto`, `--user-data-dir` gaps. |
+| `code`-compatible CLI flags | partial | Multiple files, `--goto`, `--user-data-dir`, `--profile`, `--extensions-dir`, `--disable-extensions`/`--disable-extension`, and `--status` work; `--diff`/`--merge`/`--wait`/`--new-window`/`--reuse-window` parse but diff/merge UI and single-instance window handoff are gaps. |
 | URI / deep-link handling | gap | `vscode://` command/file URIs not wired. |
 | Accessibility and localization | gap | No AT-SPI/screen-reader layer or core localization infrastructure yet. |
 | Packaging / auto-update / crash logs | gap | Release binary footprint is tracked, but distribution/update surfaces are not built. |

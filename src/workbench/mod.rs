@@ -2353,6 +2353,13 @@ pub struct Workbench {
     pub exthost: Option<ExtensionHost>,
     exthost_root: Option<PathBuf>,
     pub exthost_ready: bool,
+    /// Explicit extension root from `--extensions-dir`; `None` uses the
+    /// per-user config dir plus VS Code's extension directories.
+    pub extensions_dir: Option<PathBuf>,
+    /// `--disable-extensions`: do not start the extension host.
+    pub disable_extensions: bool,
+    /// `--disable-extension ID` ids disabled for this session only.
+    pub disabled_extensions_cli: Vec<String>,
     pub extensions: Vec<ExtensionInfo>,
     pub ext_commands: Vec<CommandContribution>,
     pub ext_status_items: std::collections::BTreeMap<String, ExtStatusItem>,
@@ -2657,6 +2664,9 @@ impl Workbench {
             exthost: None,
             exthost_root: None,
             exthost_ready: false,
+            extensions_dir: None,
+            disable_extensions: false,
+            disabled_extensions_cli: Vec::new(),
             extensions: Vec::new(),
             ext_commands: Vec::new(),
             ext_status_items: std::collections::BTreeMap::new(),
@@ -3100,6 +3110,37 @@ impl Workbench {
     /// Loads a file into a tab (or activates its existing tab).
     pub fn load_file(&mut self, path: &Path) {
         let _ = self.load_file_checked(path);
+    }
+
+    /// Open CLI positional paths in order, keeping the last one active.
+    pub fn open_startup_paths(&mut self, paths: &[PathBuf]) {
+        for path in paths {
+            if path.is_dir() {
+                if self.workspace.root.as_deref() != Some(path.as_path()) {
+                    if let Err(err) = self.workspace.open(path.clone()) {
+                        self.status_message = Some(format!("Cannot open {}: {err}", path.display()));
+                    } else {
+                        self.schedule_session_save();
+                    }
+                }
+            } else {
+                self.load_file(path);
+            }
+        }
+    }
+
+    /// Open `path` and place the cursor at a 1-based line/column (used by
+    /// `--goto` and other CLI integrations).
+    pub fn open_file_at(&mut self, path: &Path, line: usize, column: Option<usize>) {
+        if !self.load_file_checked(path) {
+            return;
+        }
+        let line = line.max(1).saturating_sub(1);
+        let column = column.unwrap_or(1).max(1).saturating_sub(1);
+        if let Some(open) = self.active_doc_mut() {
+            open.doc.set_cursor(Position::new(line, column), false);
+        }
+        self.ensure_cursor_visible();
     }
 
     /// Internal fallible file load used by Go Back / Go Forward so a missing

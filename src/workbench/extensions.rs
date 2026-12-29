@@ -2440,9 +2440,18 @@ impl Workbench {
         self.apply_theme_state();
     }
 
+    fn extensions_root(&self) -> PathBuf {
+        self.extensions_dir
+            .clone()
+            .unwrap_or_else(|| self.config_dir.join("extensions"))
+    }
+
     /// Start the Bun extension host once per workspace when an extensions
     /// directory with at least one extension folder exists.
     pub(super) fn ensure_exthost(&mut self, cx: &mut Context<Self>) {
+        if self.disable_extensions {
+            return;
+        }
         let Some(root) = self.workspace.root.as_deref() else {
             return;
         };
@@ -2499,18 +2508,23 @@ impl Workbench {
             }
         }
 
-        let mut candidates = vec![self.config_dir.join("extensions")];
-        if crate::model::settings::trust_workspace_local_extensions(&self.config_dir) {
-            candidates.push(root.join(".bucode").join("extensions"));
-            candidates.push(root.join(".vscode").join("extensions"));
-        }
-        if self.config_dir == crate::model::settings::config_dir() {
-            for dir in crate::services::exthost::vscode_extensions_dirs() {
-                if !candidates.contains(&dir) {
-                    candidates.push(dir);
+        let candidates = if let Some(dir) = self.extensions_dir.clone() {
+            vec![dir]
+        } else {
+            let mut candidates = vec![self.config_dir.join("extensions")];
+            if crate::model::settings::trust_workspace_local_extensions(&self.config_dir) {
+                candidates.push(root.join(".bucode").join("extensions"));
+                candidates.push(root.join(".vscode").join("extensions"));
+            }
+            if self.config_dir == crate::model::settings::config_dir() {
+                for dir in crate::services::exthost::vscode_extensions_dirs() {
+                    if !candidates.contains(&dir) {
+                        candidates.push(dir);
+                    }
                 }
             }
-        }
+            candidates
+        };
         let has_extension = candidates.iter().any(|dir| {
             dir.is_dir()
                 && std::fs::read_dir(dir)
@@ -2530,11 +2544,18 @@ impl Workbench {
             crate::model::settings::Theme::Light => "light",
             crate::model::settings::Theme::HighContrast => "high-contrast",
         };
+        let mut disabled = self.extension_state.effective_disabled_ids();
+        for id in &self.disabled_extensions_cli {
+            let id = id.trim().to_ascii_lowercase();
+            if !id.is_empty() && !disabled.contains(&id) {
+                disabled.push(id);
+            }
+        }
         let options = ExtensionHostOptions::default()
             .with_extensions_dirs(candidates)
             .with_workspace_root(root.clone())
             .with_settings(settings)
-            .with_disabled_extensions(self.extension_state.effective_disabled_ids())
+            .with_disabled_extensions(disabled)
             .with_storage_dir(self.config_dir.join("User"))
             .with_theme_kind(theme_kind)
             .with_workbench(true);
@@ -6312,7 +6333,7 @@ impl Workbench {
         self.ext_pending_installs.insert(key.clone());
         self.ext_install_counter += 1;
         let counter = self.ext_install_counter;
-        let extensions_dir = self.config_dir.join("extensions");
+        let extensions_dir = self.extensions_root();
         let tmp = std::env::temp_dir().join(format!(
             "bucode-vsix-download-{}-{}.vsix",
             std::process::id(),
@@ -6375,7 +6396,7 @@ impl Workbench {
     }
 
     pub(crate) fn install_vsix_path(&mut self, path: &Path, cx: &mut Context<Self>) {
-        let extensions_dir = self.config_dir.join("extensions");
+        let extensions_dir = self.extensions_root();
         match vsix::install_vsix(path, &extensions_dir) {
             Ok(installed) => {
                 let msg = format!(
@@ -6403,7 +6424,7 @@ impl Workbench {
     }
 
     fn uninstall_extension(&mut self, id: &str, dir: &Path, cx: &mut Context<Self>) {
-        let config_root = self.config_dir.join("extensions");
+        let config_root = self.extensions_root();
         let ws_root = self
             .workspace
             .root
@@ -7044,7 +7065,7 @@ impl Workbench {
                 "No extension host is running for this folder.",
                 Some(format!(
                     "Install a VSIX or add VS Code-style extensions under {} or <folder>/.bucode/extensions.",
-                    self.config_dir.join("extensions").display()
+                    self.extensions_root().display()
                 )),
             ));
         } else if host_loading && query.trim().is_empty() {
@@ -7068,7 +7089,7 @@ impl Workbench {
                 "Extensions you install will appear here.",
                 Some(format!(
                     "Use Install from VSIX… above or add extensions under {}.",
-                    self.config_dir.join("extensions").display()
+                    self.extensions_root().display()
                 )),
             ));
         }
@@ -7124,7 +7145,7 @@ impl Workbench {
                         .child("No installed extensions match your search."),
                 );
             }
-            let config_root = self.config_dir.join("extensions");
+            let config_root = self.extensions_root();
             let ws_root = self
                 .workspace
                 .root

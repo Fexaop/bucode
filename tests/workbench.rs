@@ -23140,3 +23140,33 @@ fn active_file_duplicate_and_rename_follow_vscode_flows() {
     let _ = std::fs::remove_dir_all(&cfg);
     let _ = std::fs::remove_dir_all(&outside_dir);
 }
+
+#[test]
+fn cli_startup_paths_open_multiple_files_and_goto_position() {
+    let dir = temp_dir("cli-startup");
+    let a = dir.join("a.rs");
+    let b = dir.join("b.rs");
+    let c = dir.join("c.rs");
+    let source: String = (1..=20)
+        .map(|i| format!("fn line_{i}() {{ let x = {i}; }}\n"))
+        .collect();
+    std::fs::write(&a, &source).unwrap();
+    std::fs::write(&b, "fn b() {}\n").unwrap();
+    std::fs::write(&c, "fn c() {}\n").unwrap();
+    let cfg = temp_config("cli-startup");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&a), &cfg);
+        let w = h.id;
+        let _ = h.update(cx, |wb, _, cx| {
+            wb.open_startup_paths(&[a.clone(), b.clone(), c.clone()]);
+            wb.open_file_at(&a, 12, Some(4));
+            cx.notify();
+        });
+        cx.draw(w);
+        let wb = wb(&h, cx);
+        assert_eq!(wb.docs.len(), 3, "docs: {:?}", wb.docs.iter().map(|d| d.doc.path.clone()).collect::<Vec<_>>());
+        assert_eq!(wb.active_doc().and_then(|d| d.doc.path.clone()), Some(a.canonicalize().unwrap()));
+        assert_eq!(wb.active_doc().unwrap().doc.cursor(), Position::new(11, 3));
+        assert!(wb.active_doc().unwrap().scroll_y >= 0.0);
+    });
+}

@@ -73,7 +73,7 @@ One crate, three layers, plus process glue:
 | `src/workbench/titlebar.rs` | Client-side title bar, menus (title + dropdown layer), window controls. |
 | `src/workbench/statusbar.rs` | Status bar (git branch, messages, cursor, language, extension items). |
 | `src/workbench/theme.css` | Dark Modern / Light / High Contrast stylesheet via CSS variables. |
-| `src/app.rs` | CLI parsing, fonts, native window, headless screenshot mode. |
+| `src/app.rs` | CLI parsing (`code`-compatible flags, startup paths/goto, profile/extension-dir overrides), fonts, native window, headless screenshot mode. |
 | `src/bin/largefile-bench.rs` | Large-file rope/highlight/find/save micro-benchmark binary. |
 | `src/bin/scroll-bench.rs` | Scroll-frame rendering micro-benchmark binary. |
 | `tests/workbench.rs` | Headless end-to-end tests driving the real window and events. |
