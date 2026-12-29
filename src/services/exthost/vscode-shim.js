@@ -882,6 +882,33 @@ class InlayHintLabelPart {
   }
 }
 
+class InlineValueText {
+  constructor(range, text) {
+    this.range = asRange(range);
+    this.text = String(text === undefined || text === null ? '' : text);
+  }
+}
+
+class InlineValueVariableLookup {
+  constructor(range, variableName, caseSensitiveLookup) {
+    this.range = asRange(range);
+    this.variableName =
+      variableName === undefined || variableName === null ? undefined : String(variableName);
+    this.caseSensitiveLookup =
+      caseSensitiveLookup === undefined || caseSensitiveLookup === null
+        ? true
+        : Boolean(caseSensitiveLookup);
+  }
+}
+
+class InlineValueEvaluatableExpression {
+  constructor(range, expression) {
+    this.range = asRange(range);
+    this.expression =
+      expression === undefined || expression === null ? undefined : String(expression);
+  }
+}
+
 class InlayHint {
   constructor(position, label, kind) {
     this.position = asPosition(position);
@@ -960,6 +987,13 @@ class SemanticTokensEdit {
     this.start = start;
     this.deleteCount = deleteCount;
     this.data = data === undefined ? undefined : new Uint32Array(data);
+  }
+}
+
+class SemanticTokensEdits {
+  constructor(edits, resultId) {
+    this.edits = Array.isArray(edits) ? edits : [];
+    this.resultId = resultId;
   }
 }
 
@@ -1648,6 +1682,64 @@ class TextEdit {
   }
 }
 
+class SnippetTextEdit {
+  constructor(range, snippet) {
+    this.range = asRange(range);
+    this.snippet = snippet;
+    this.keepWhitespace = false;
+    this.annotationId = undefined;
+  }
+  static replace(range, snippet) {
+    return new SnippetTextEdit(range, snippet);
+  }
+  static insert(position, snippet) {
+    const p = asPosition(position);
+    return new SnippetTextEdit(new Range(p, p), snippet);
+  }
+}
+
+class DataTransferItem {
+  constructor(value) {
+    this.value = value;
+  }
+  asString() {
+    if (typeof this.value === 'string') return Promise.resolve(this.value);
+    try {
+      return Promise.resolve(JSON.stringify(this.value));
+    } catch (err) {
+      return Promise.reject(err);
+    }
+  }
+  asFile() {
+    if (this.value && typeof this.value === 'object' && typeof this.value.data === 'function') {
+      return this.value;
+    }
+    return undefined;
+  }
+}
+
+class DataTransfer {
+  constructor() {
+    this._items = new Map();
+  }
+  get(mimeType) {
+    return this._items.get(String(mimeType === undefined || mimeType === null ? '' : mimeType).toLowerCase());
+  }
+  set(mimeType, value) {
+    const key = String(mimeType === undefined || mimeType === null ? '' : mimeType).toLowerCase();
+    if (value === undefined || value === null) this._items.delete(key);
+    else this._items.set(key, value instanceof DataTransferItem ? value : new DataTransferItem(value));
+  }
+  forEach(callbackfn, thisArg) {
+    for (const [mimeType, item] of this._items) {
+      callbackfn.call(thisArg, item, mimeType, this);
+    }
+  }
+  [Symbol.iterator]() {
+    return this._items.entries();
+  }
+}
+
 class WorkspaceEdit {
   constructor() {
     this._edits = [];
@@ -2076,9 +2168,95 @@ class TextDocument {
     return new Range(this.validatePosition(r.start), this.validatePosition(r.end));
   }
   save() {
-    if (typeof bridge.saveDocument !== 'function') return Promise.resolve(false);
-    return Promise.resolve(bridge.saveDocument(this.fileName)).then((ok) => ok === true);
+    return saveTextDocumentInstance(this);
   }
+}
+
+function findOpenTextDocumentForSave(pathOrUri) {
+  const path = pathOfUriOrPath(pathOrUri);
+  if (!path) return undefined;
+  const normalized = nodePath.normalize(path);
+  for (const entry of documentCache.values()) {
+    if (
+      entry &&
+      entry.doc &&
+      !entry.doc.isClosed &&
+      typeof entry.doc.fileName === 'string' &&
+      entry.doc.fileName &&
+      nodePath.normalize(entry.doc.fileName) === normalized
+    ) {
+      return entry.doc;
+    }
+  }
+  if (typeof bridge.getDocument === 'function') {
+    const snapshot = bridge.getDocument(path);
+    if (snapshot) return documentFromSnapshot(snapshot);
+  }
+  return undefined;
+}
+
+async function runWillSaveTextDocument(document, reason) {
+  if (!document || onWillSaveTextDocumentEmitter._listeners.length === 0) return true;
+  const pending = [];
+  const startVersion = document.version;
+  const event = {
+    document,
+    reason: typeof reason === 'number' ? reason : TextDocumentSaveReason.Manual,
+    waitUntil(thenable) {
+      if (thenable !== undefined && thenable !== null) {
+        pending.push(Promise.resolve(thenable));
+      }
+    },
+  };
+  onWillSaveTextDocumentEmitter.fire(event);
+  if (pending.length === 0) return true;
+  const results = await Promise.all(
+    pending.map((promise) =>
+      promise.catch((err) => {
+        try {
+          bridge.log(
+            `onWillSaveTextDocument participant failed: ${err && err.stack ? err.stack : err}`
+          );
+        } catch (_err) {
+          // ignore logging errors
+        }
+        return undefined;
+      })
+    )
+  );
+  if (document.version !== startVersion) return true;
+  const entries = [];
+  for (const result of results) {
+    if (!Array.isArray(result)) continue;
+    for (const edit of result) {
+      if (!edit || typeof edit !== 'object' || !edit.range) continue;
+      const range = asRange(edit.range);
+      entries.push({
+        uri: document.uri,
+        start: range.start,
+        end: range.end,
+        text: edit.newText === undefined || edit.newText === null ? '' : String(edit.newText),
+      });
+    }
+  }
+  if (entries.length === 0) return true;
+  try {
+    return await workspace.applyEdit({ entries: () => entries, _fileOps: [] });
+  } catch (err) {
+    try {
+      bridge.log(`onWillSaveTextDocument edit failed: ${err && err.message ? err.message : err}`);
+    } catch (_err) {
+      // ignore logging errors
+    }
+    return false;
+  }
+}
+
+async function saveTextDocumentInstance(document) {
+  if (!document || typeof bridge.saveDocument !== 'function') return false;
+  await runWillSaveTextDocument(document, TextDocumentSaveReason.Manual);
+  const ok = await Promise.resolve(bridge.saveDocument(document.fileName));
+  return ok === true;
 }
 
 
@@ -2317,7 +2495,10 @@ const onDidChangeWorkspaceFoldersEmitter = new EventEmitter();
 const onDidOpenTextDocumentEmitter = new EventEmitter();
 const onDidChangeTextDocumentEmitter = new EventEmitter();
 const onDidSaveTextDocumentEmitter = new EventEmitter();
+const onWillSaveTextDocumentEmitter = new EventEmitter();
 const onDidCloseTextDocumentEmitter = new EventEmitter();
+const onWillSaveNotebookDocumentEmitter = new EventEmitter();
+const onDidChangeWorkspaceTrustedFoldersEmitter = new EventEmitter();
 const onDidChangeTextEditorSelectionEmitter = new EventEmitter();
 const onDidChangeTextEditorVisibleRangesEmitter = new EventEmitter();
 const onDidChangeTextEditorOptionsEmitter = new EventEmitter();
@@ -5743,6 +5924,26 @@ class TabInputNotebookDiff {
 
 class TabInputTerminal {}
 
+class TabInputInteractiveWindow {
+  constructor(uri) {
+    this.uri = uri;
+  }
+}
+
+class TabInputTextMerge {
+  constructor(base, input1, input2) {
+    this.base = base;
+    this.input1 = input1;
+    this.input2 = input2;
+  }
+}
+
+class TabInputTextMultiDiff {
+  constructor(textDiffs) {
+    this.textDiffs = Array.isArray(textDiffs) ? textDiffs : [];
+  }
+}
+
 const EMPTY_TAB_GROUP_TABS = Object.freeze([]);
 const EMPTY_TAB_GROUP = Object.freeze({
   isActive: true,
@@ -5840,6 +6041,15 @@ const window = {
   },
   showSaveDialog(options, token) {
     return showSaveDialogImpl(options, token);
+  },
+  errorMessage(message, ...items) {
+    return messageActionRequest('error', message, items);
+  },
+  registerShareProvider(_provider) {
+    return noopDisposable();
+  },
+  registerQuickDiffProvider(_schemeOrOptions, _provider) {
+    return noopDisposable();
   },
   showWorkspaceFolderPick(options, token) {
     const root = bridge.getWorkspaceRoot ? bridge.getWorkspaceRoot() : null;
@@ -6749,6 +6959,14 @@ const notebookSerializers = new Map();
 const aiTextSearchProviders = new Map();
 const notebookCellStatusBarProviders = new Map();
 let nextNotebookSerializerToken = 1;
+const notebookDocumentsByUri = new Map();
+const onDidOpenNotebookDocumentEmitter = new EventEmitter();
+const onDidChangeNotebookDocumentEmitter = new EventEmitter();
+const onDidSaveNotebookDocumentEmitter = new EventEmitter();
+const onDidCloseNotebookDocumentEmitter = new EventEmitter();
+const resourceLabelFormatters = new Map();
+const remoteAuthorityResolvers = new Map();
+let nextUntitledNotebookId = 1;
 
 function registerNotebookSerializerImpl(notebookType, serializer, options) {
   const token = nextNotebookSerializerToken++;
@@ -6779,12 +6997,22 @@ const workspace = {
     return undefined;
   },
   get notebookDocuments() {
-    return [];
+    return Array.from(notebookDocumentsByUri.values()).filter((doc) => !doc.isClosed);
   },
-  onDidOpenNotebookDocument: new EventEmitter().event,
-  onDidChangeNotebookDocument: new EventEmitter().event,
-  onDidSaveNotebookDocument: new EventEmitter().event,
-  onDidCloseNotebookDocument: new EventEmitter().event,
+  onDidOpenNotebookDocument: onDidOpenNotebookDocumentEmitter.event,
+  onDidChangeNotebookDocument: onDidChangeNotebookDocumentEmitter.event,
+  onDidSaveNotebookDocument: onDidSaveNotebookDocumentEmitter.event,
+  onDidCloseNotebookDocument: onDidCloseNotebookDocumentEmitter.event,
+  get isAgentManaged() {
+    return typeof bridge.isAgentManaged === 'function' ? Boolean(bridge.isAgentManaged()) : false;
+  },
+  isResourceTrusted(_uri) {
+    return Promise.resolve(Boolean(workspace.isTrusted));
+  },
+  requestResourceTrust(_options) {
+    return Promise.resolve(Boolean(workspace.isTrusted));
+  },
+  onDidChangeWorkspaceTrustedFolders: onDidChangeWorkspaceTrustedFoldersEmitter.event,
   get textDocuments() {
     const snapshots = (bridge.getDocuments ? bridge.getDocuments() : []) || [];
     const docs = snapshots.map((snapshot) => documentFromSnapshot(snapshot)).filter(Boolean);
@@ -6936,17 +7164,151 @@ const workspace = {
     }
     return Promise.all(promises).then((results) => results.every((ok) => ok !== false));
   },
-  saveAll(includeUntitled) {
-    const docs = this.textDocuments || [];
-    const paths = docs
-      .filter((doc) => includeUntitled || (!doc.isUntitled && doc.uri && doc.uri.scheme !== 'untitled'))
-      .map((doc) => doc.fileName)
-      .filter((p) => typeof p === 'string' && p);
+  async saveAll(includeUntitled) {
+    const docs = (this.textDocuments || []).filter(
+      (doc) => includeUntitled || (!doc.isUntitled && doc.uri && doc.uri.scheme !== 'untitled')
+    );
+    const savable = docs.filter((doc) => typeof doc.fileName === 'string' && doc.fileName);
+    const paths = savable.map((doc) => doc.fileName);
     if (paths.length === 0) return Promise.resolve(true);
+    for (const doc of savable) {
+      await runWillSaveTextDocument(doc, TextDocumentSaveReason.Manual);
+    }
     if (typeof bridge.saveAll === 'function') {
       return Promise.resolve(bridge.saveAll(paths)).then((ok) => ok === true);
     }
-    return Promise.resolve(true);
+    return true;
+  },
+  save(uri) {
+    const path = pathOfUriOrPath(uri);
+    if (!path) return Promise.resolve(undefined);
+    const doc = findOpenTextDocumentForSave(path);
+    if (!doc) return Promise.resolve(undefined);
+    return saveTextDocumentInstance(doc).then(
+      (ok) => (ok ? (uri instanceof Uri ? uri : doc.uri) : undefined),
+      () => undefined
+    );
+  },
+  updateWorkspaceFolders(start, deleteCount, ...foldersToAdd) {
+    if (typeof bridge.updateWorkspaceFolders !== 'function') return false;
+    const serialized = foldersToAdd
+      .filter((folder) => folder && typeof folder === 'object')
+      .map((folder) => ({
+        uri: folder.uri instanceof Uri ? folder.uri.toString() : folder.uri,
+        name: folder.name === undefined || folder.name === null ? '' : String(folder.name),
+      }));
+    try {
+      const count =
+        deleteCount === undefined || deleteCount === null
+          ? null
+          : Math.max(0, Math.trunc(Number(deleteCount) || 0));
+      return bridge.updateWorkspaceFolders(start, count, serialized) !== false;
+    } catch (err) {
+      bridge.log(`updateWorkspaceFolders failed: ${err && err.message ? err.message : err}`);
+      return false;
+    }
+  },
+  decode(content, options) {
+    try {
+      const bytes =
+        content instanceof Uint8Array
+          ? content
+          : content instanceof ArrayBuffer
+            ? new Uint8Array(content)
+            : new Uint8Array(content || []);
+      const encoding =
+        options && typeof options === 'object' && options.encoding
+          ? String(options.encoding)
+          : 'utf-8';
+      const Decoder = typeof TextDecoder !== 'undefined' ? TextDecoder : nodeUtil.TextDecoder;
+      return Promise.resolve(new Decoder(encoding).decode(bytes));
+    } catch (err) {
+      return Promise.reject(err);
+    }
+  },
+  encode(content, _options) {
+    try {
+      const text =
+        content instanceof Uint8Array
+          ? new TextDecoder('utf-8').decode(content)
+          : content === undefined || content === null
+            ? ''
+            : String(content);
+      return Promise.resolve(new TextEncoder().encode(text));
+    } catch (err) {
+      return Promise.reject(err);
+    }
+  },
+  openNotebookDocument(uriOrType, content) {
+    if (typeof uriOrType === 'string' && !looksLikeUriString(uriOrType) && !nodePath.isAbsolute(uriOrType)) {
+      const notebookType = uriOrType;
+      const uri = Uri.parse(
+        `untitled:Untitled-${nextUntitledNotebookId++}.${notebookType === 'jupyter-notebook' ? 'ipynb' : 'nb'}`
+      );
+      const doc = createNotebookDocumentFromData(uri, notebookType, content, true);
+      notebookDocumentsByUri.set(uri.toString(), doc);
+      onDidOpenNotebookDocumentEmitter.fire(doc);
+      return Promise.resolve(doc);
+    }
+    let uri;
+    if (uriOrType instanceof Uri) uri = uriOrType;
+    else if (typeof uriOrType === 'string') {
+      uri = looksLikeUriString(uriOrType) ? Uri.parse(uriOrType) : Uri.file(uriOrType);
+    } else if (uriOrType && typeof uriOrType === 'object' && typeof uriOrType.scheme === 'string') {
+      uri = Uri.from(uriOrType);
+    }
+    if (!uri) return Promise.reject(new Error('openNotebookDocument requires a Uri'));
+    const key = uri.toString();
+    const existing = notebookDocumentsByUri.get(key);
+    if (existing && !existing.isClosed) return Promise.resolve(existing);
+    const path = uri.scheme === 'file' ? pathOfUriOrPath(uri) : undefined;
+    if (!path) {
+      const doc = createNotebookDocumentFromData(uri, notebookTypeForPath(uri.path || ''), undefined, false);
+      notebookDocumentsByUri.set(key, doc);
+      onDidOpenNotebookDocumentEmitter.fire(doc);
+      return Promise.resolve(doc);
+    }
+    return nodeFsPromises.readFile(path, 'utf8').then(
+      (text) => {
+        const parsed = parseNotebookFile(uri, text);
+        notebookDocumentsByUri.set(key, parsed);
+        onDidOpenNotebookDocumentEmitter.fire(parsed);
+        return parsed;
+      },
+      (err) => Promise.reject(new Error(`cannot open notebook: ${path}: ${err && err.message ? err.message : err}`))
+    );
+  },
+  registerResourceLabelFormatter(formatter) {
+    if (!formatter || typeof formatter !== 'object') {
+      throw new Error('resource label formatter must be an object');
+    }
+    const token = {};
+    resourceLabelFormatters.set(token, formatter);
+    return new Disposable(() => {
+      resourceLabelFormatters.delete(token);
+    });
+  },
+  openTunnel(options) {
+    if (typeof bridge.openTunnel === 'function') {
+      try {
+        return Promise.resolve(bridge.openTunnel(options));
+      } catch (err) {
+        return Promise.reject(err);
+      }
+    }
+    return Promise.resolve(undefined);
+  },
+  registerRemoteAuthorityResolver(authorityPrefix, resolver) {
+    if (!resolver || typeof resolver !== 'object') {
+      throw new Error('remote authority resolver must be an object');
+    }
+    const key = String(authorityPrefix === undefined || authorityPrefix === null ? '' : authorityPrefix);
+    const token = {};
+    remoteAuthorityResolvers.set(key, { resolver, token });
+    return new Disposable(() => {
+      const current = remoteAuthorityResolvers.get(key);
+      if (current && current.token === token) remoteAuthorityResolvers.delete(key);
+    });
   },
   asRelativePath(pathOrUri, includeWorkspaceFolder) {
     const p = pathOfUriOrPath(pathOrUri) || '';
@@ -7448,11 +7810,16 @@ const workspace = {
       portAttributesProviders.delete(token);
     });
   },
+  registerQuickDiffProvider(_schemeOrOptions, _provider) {
+    return noopDisposable();
+  },
   onDidChangeConfiguration: onDidChangeConfigurationEmitter.event,
   onDidOpenTextDocument: onDidOpenTextDocumentEmitter.event,
   onDidChangeTextDocument: onDidChangeTextDocumentEmitter.event,
+  onWillSaveTextDocument: onWillSaveTextDocumentEmitter.event,
   onDidSaveTextDocument: onDidSaveTextDocumentEmitter.event,
   onDidCloseTextDocument: onDidCloseTextDocumentEmitter.event,
+  onWillSaveNotebookDocument: onWillSaveNotebookDocumentEmitter.event,
   onDidChangeWorkspaceFolders: onDidChangeWorkspaceFoldersEmitter.event,
   onDidCreateFiles: onDidCreateFilesEmitter.event,
   onDidDeleteFiles: onDidDeleteFilesEmitter.event,
@@ -8039,6 +8406,21 @@ const languages = {
     }
     return noopDisposable();
   },
+  getTokenInformationAtPosition(document, position) {
+    try {
+      const pos = asPosition(position);
+      const lineLength =
+        document && typeof document.lineAt === 'function'
+          ? document.lineAt(Math.min(pos.line, Math.max(0, document.lineCount - 1))).text.length
+          : pos.character;
+      return Promise.resolve({
+        type: StandardTokenType.Other,
+        range: new Range(pos.line, 0, pos.line, Math.max(pos.character, lineLength)),
+      });
+    } catch (err) {
+      return Promise.reject(err);
+    }
+  },
   registerHoverProvider: (selector, provider) => registerLanguageProvider('hover', selector, provider),
   registerDefinitionProvider: (selector, provider) =>
     registerLanguageProvider('definition', selector, provider),
@@ -8206,6 +8588,10 @@ const extensions = {
     return extensionFromMetadata(all.find((ext) => String(ext.id).toLowerCase() === wanted));
   },
   get all() {
+    const all = bridge.getExtensions ? bridge.getExtensions() : [];
+    return all.map(extensionFromMetadata).filter(Boolean);
+  },
+  get allAcrossExtensionHosts() {
     const all = bridge.getExtensions ? bridge.getExtensions() : [];
     return all.map(extensionFromMetadata).filter(Boolean);
   },
@@ -8643,7 +9029,7 @@ const ProgressLocation = { SourceControl: 1, Window: 10, Notification: 15 };
 const ExtensionMode = { Production: 1, Development: 2, Test: 3 };
 const TextDocumentSaveReason = { Manual: 1, AfterDelay: 2, FocusOut: 3 };
 const UIKind = { Desktop: 1, Web: 2 };
-const ColorThemeKind = { Light: 1, Dark: 2, HighContrast: 3 };
+const ColorThemeKind = { Light: 1, Dark: 2, HighContrast: 3, HighContrastLight: 4 };
 const QuickPickItemKind = { Separator: -1, Default: 0 };
 const TreeItemCollapsibleState = { None: 0, Collapsed: 1, Expanded: 2 };
 const LanguageStatusSeverity = { Information: 0, Warning: 1, Error: 2 };
@@ -8710,6 +9096,98 @@ const ChatSessionStatus = {
   InProgress: 2,
   NeedsInput: 3,
 };
+// Proposed/private API enums and lightweight classes. These are not part of
+// the stable API but installed extensions reference them; exporting compatible
+// shapes prevents `undefined is not a constructor` and `instanceof` throws.
+const StandardTokenType = { Other: 0, Comment: 1, String: 2, RegEx: 3 };
+const CommentState = { Draft: 0, Published: 1 };
+const CommentThreadApplicability = { Current: 0, Outdated: 1 };
+const CommentThreadFocus = { Comment: 0, Thread: 1, Reply: 2 };
+const ExternalUriOpenerPriority = { Option: 0, Default: 1, Preferred: 2, None: 3 };
+const PortAutoForwardAction = { Notify: 1, OpenBrowser: 2, OpenBrowserOnce: 3, Ignore: 4 };
+const StructuralDiffClassification = { Header: 1, Implementation: 2 };
+const TestResultState = { Queued: 1, Running: 2, Passed: 3, Failed: 4, Skipped: 5, Errored: 6 };
+const CandidatePortSource = { None: 0, Auto: 1, Output: 2 };
+const RemoteAuthorityResolverErrorCode = {
+  Unknown: 0,
+  NotAvailable: 1,
+  TemporarilyNotAvailable: 2,
+  Expected: 3,
+};
+
+class PortAttributes {
+  constructor(port) {
+    this.port = port;
+    this.autoForwarded = undefined;
+    this.label = undefined;
+    this.onAutoForward = undefined;
+    this.needsDynamicForwarding = undefined;
+    this.protocol = undefined;
+    this.host = undefined;
+    this.closeable = undefined;
+  }
+}
+
+class RemoteAuthorityResolverError extends Error {
+  constructor(message, code, detail) {
+    super(
+      message === undefined || message === null
+        ? 'Remote authority resolver error'
+        : String(message)
+    );
+    this.name = 'RemoteAuthorityResolverError';
+    this.code =
+      code === undefined || code === null ? RemoteAuthorityResolverErrorCode.Unknown : code;
+    this.detail = detail;
+  }
+  static isNotAvailable(err) {
+    return (
+      err instanceof RemoteAuthorityResolverError &&
+      err.code === RemoteAuthorityResolverErrorCode.NotAvailable
+    );
+  }
+  static isTemporarilyNotAvailable(err) {
+    return (
+      err instanceof RemoteAuthorityResolverError &&
+      err.code === RemoteAuthorityResolverErrorCode.TemporarilyNotAvailable
+    );
+  }
+  static isExpectedError(err) {
+    return (
+      err instanceof RemoteAuthorityResolverError &&
+      err.code === RemoteAuthorityResolverErrorCode.Expected
+    );
+  }
+}
+
+class ResolvedAuthority {
+  constructor(host, port, connectionToken) {
+    this.host = host;
+    this.port = port;
+    this.connectionToken = connectionToken;
+  }
+}
+
+class ManagedResolvedAuthority {
+  constructor(makeConnection, options) {
+    this.makeConnection = typeof makeConnection === 'function' ? makeConnection : undefined;
+    this.options = options;
+  }
+}
+
+class DebugVisualization {
+  constructor(uri) {
+    this.uri = uri;
+    this.visualization = undefined;
+  }
+}
+
+class NotebookRendererScript {
+  constructor(uri, requiresMessaging) {
+    this.uri = uri;
+    this.requiresMessaging = requiresMessaging;
+  }
+}
 
 class NotebookData {
   constructor(cells) {
@@ -8727,6 +9205,260 @@ class NotebookCellData {
     this.metadata = undefined;
     this.executionSummary = undefined;
   }
+}
+
+class NotebookCellOutputItem {
+  constructor(data, mime) {
+    this.data =
+      data instanceof Uint8Array
+        ? data
+        : data instanceof ArrayBuffer
+          ? new Uint8Array(data)
+          : data && typeof data === 'object' && data.byteLength !== undefined
+            ? new Uint8Array(data.buffer || data)
+            : new Uint8Array(data || []);
+    this.mime = String(mime === undefined || mime === null ? '' : mime);
+  }
+  static text(value, mime) {
+    const encoded = new TextEncoder().encode(
+      value === undefined || value === null ? '' : String(value)
+    );
+    return new NotebookCellOutputItem(
+      encoded,
+      mime === undefined || mime === null ? 'text/plain' : String(mime)
+    );
+  }
+  static json(value, mime) {
+    const encoded = new TextEncoder().encode(JSON.stringify(value));
+    return new NotebookCellOutputItem(
+      encoded,
+      mime === undefined || mime === null ? 'application/json' : String(mime)
+    );
+  }
+  static stdout(value) {
+    return NotebookCellOutputItem.text(value, 'application/vnd.code.notebook.stdout');
+  }
+  static stderr(value) {
+    return NotebookCellOutputItem.text(value, 'application/vnd.code.notebook.stderr');
+  }
+  static error(value) {
+    return NotebookCellOutputItem.json(
+      value === undefined || value === null
+        ? { name: 'Error', message: 'Unknown error' }
+        : value,
+      'application/vnd.code.notebook.error'
+    );
+  }
+}
+
+class NotebookCellOutput {
+  constructor(items, metadata) {
+    this.items = Array.isArray(items) ? items : [];
+    this.metadata = metadata;
+  }
+}
+
+class NotebookCellStatusBarItem {
+  constructor(text, alignment) {
+    this.text = String(text === undefined || text === null ? '' : text);
+    this.alignment =
+      typeof alignment === 'number' ? alignment : NotebookCellStatusBarAlignment.Left;
+    this.command = undefined;
+    this.tooltip = undefined;
+    this.priority = undefined;
+    this.accessibilityInformation = undefined;
+  }
+}
+
+class NotebookCell {
+  constructor(notebook, index, kind, value, languageId, metadata, outputs, executionSummary) {
+    this.notebook = notebook;
+    this.index = index;
+    this.kind = kind === NotebookCellKind.Markup ? NotebookCellKind.Markup : NotebookCellKind.Code;
+    this.metadata = metadata && typeof metadata === 'object' ? metadata : {};
+    this.outputs = Array.isArray(outputs) ? outputs : [];
+    this.executionSummary = executionSummary;
+    const path = (notebook.uri && (notebook.uri.path || notebook.uri.fsPath)) || '/notebook';
+    this.document = new TextDocument({
+      uri: Uri.from({
+        scheme: 'vscode-notebook-cell',
+        authority: '',
+        path,
+        query: '',
+        fragment: `cell-${index}`,
+      }),
+      path: '',
+      languageId:
+        languageId ||
+        (this.kind === NotebookCellKind.Markup ? 'markdown' : 'plaintext'),
+      text: value === undefined || value === null ? '' : String(value),
+      version: 1,
+      isDirty: false,
+    });
+  }
+}
+
+class NotebookDocument {
+  constructor(uri, notebookType, cells, metadata, isUntitled) {
+    this.uri = uri;
+    this.notebookType = String(
+      notebookType === undefined || notebookType === null ? '' : notebookType
+    );
+    this.version = 1;
+    this.isDirty = false;
+    this.isUntitled = Boolean(isUntitled);
+    this.isClosed = false;
+    this.metadata = metadata && typeof metadata === 'object' ? metadata : {};
+    this._cells = [];
+    if (Array.isArray(cells)) {
+      for (const cell of cells) {
+        if (cell && typeof cell === 'object' && cell.document) {
+          cell.index = this._cells.length;
+          this._cells.push(cell);
+        }
+      }
+    }
+  }
+  get cellCount() {
+    return this._cells.length;
+  }
+  cellAt(index) {
+    const i = Math.trunc(Number(index) || 0);
+    if (i < 0 || i >= this._cells.length) {
+      throw new Error(`Illegal notebook cell index: ${index}`);
+    }
+    return this._cells[i];
+  }
+  getCells(range) {
+    if (!range) return this._cells.slice();
+    const start = Math.max(0, Math.min(this._cells.length, Math.trunc(range.start) || 0));
+    const end = Math.max(start, Math.min(this._cells.length, Math.trunc(range.end) || 0));
+    return this._cells.slice(start, end);
+  }
+  save() {
+    return Promise.resolve(false);
+  }
+}
+
+function notebookTypeForPath(pathValue) {
+  const p = String(pathValue || '').toLowerCase();
+  if (p.endsWith('.ipynb')) return 'jupyter-notebook';
+  return 'notebook';
+}
+
+function ipynbSourceText(source) {
+  if (Array.isArray(source)) return source.join('');
+  return source === undefined || source === null ? '' : String(source);
+}
+
+function parseNotebookOutputs(rawOutputs) {
+  if (!Array.isArray(rawOutputs)) return [];
+  const outputs = [];
+  for (const raw of rawOutputs) {
+    if (!raw || typeof raw !== 'object') continue;
+    const items = [];
+    if (raw.output_type === 'stream') {
+      const mime =
+        raw.name === 'stderr'
+          ? 'application/vnd.code.notebook.stderr'
+          : 'application/vnd.code.notebook.stdout';
+      items.push(NotebookCellOutputItem.text(ipynbSourceText(raw.text), mime));
+    } else if (raw.output_type === 'error') {
+      items.push(
+        NotebookCellOutputItem.error({
+          name: raw.ename === undefined ? 'Error' : String(raw.ename),
+          message: raw.evalue === undefined ? '' : String(raw.evalue),
+          stack: Array.isArray(raw.traceback) ? raw.traceback.join('\n') : undefined,
+        })
+      );
+    } else if (raw.data && typeof raw.data === 'object') {
+      for (const [mime, value] of Object.entries(raw.data)) {
+        if (typeof value === 'string') {
+          items.push(NotebookCellOutputItem.text(value, mime));
+        } else if (Array.isArray(value)) {
+          items.push(NotebookCellOutputItem.text(value.join(''), mime));
+        }
+      }
+    }
+    if (items.length > 0) {
+      outputs.push(
+        new NotebookCellOutput(
+          items,
+          raw.metadata && typeof raw.metadata === 'object' ? raw.metadata : undefined
+        )
+      );
+    }
+  }
+  return outputs;
+}
+
+function createNotebookDocumentFromData(uri, notebookType, content, isUntitled) {
+  const data = content && typeof content === 'object' ? content : {};
+  const metadata = data.metadata && typeof data.metadata === 'object' ? data.metadata : {};
+  const doc = new NotebookDocument(uri, notebookType, [], metadata, isUntitled);
+  const rawCells = Array.isArray(data.cells) ? data.cells : [];
+  doc._cells = rawCells.map((raw, index) => {
+    const cell = raw && typeof raw === 'object' ? raw : {};
+    const kind =
+      cell.kind === NotebookCellKind.Markup ? NotebookCellKind.Markup : NotebookCellKind.Code;
+    const languageId =
+      typeof cell.languageId === 'string' && cell.languageId
+        ? cell.languageId
+        : kind === NotebookCellKind.Markup
+          ? 'markdown'
+          : 'plaintext';
+    const value = cell.value === undefined || cell.value === null ? '' : String(cell.value);
+    return new NotebookCell(
+      doc,
+      index,
+      kind,
+      value,
+      languageId,
+      cell.metadata,
+      cell.outputs || [],
+      cell.executionSummary
+    );
+  });
+  return doc;
+}
+
+function parseNotebookFile(uri, text) {
+  const notebookType = notebookTypeForPath(uri.path || uri.toString());
+  let parsed = null;
+  try {
+    parsed = JSON.parse(text);
+  } catch (_err) {
+    parsed = null;
+  }
+  if (!parsed || typeof parsed !== 'object') {
+    return createNotebookDocumentFromData(uri, notebookType, undefined, false);
+  }
+  const metadata = parsed.metadata && typeof parsed.metadata === 'object' ? parsed.metadata : {};
+  const kernelLanguage =
+    metadata.kernelspec && typeof metadata.kernelspec.language === 'string'
+      ? metadata.kernelspec.language
+      : metadata.language_info && typeof metadata.language_info.name === 'string'
+        ? metadata.language_info.name
+        : 'python';
+  const rawCells = Array.isArray(parsed.cells) ? parsed.cells : [];
+  const cells = rawCells.map((raw) => {
+    const cell = raw && typeof raw === 'object' ? raw : {};
+    const isMarkup = cell.cell_type === 'markdown' || cell.cell_type === 'raw';
+    const kind = isMarkup ? NotebookCellKind.Markup : NotebookCellKind.Code;
+    const languageId = isMarkup
+      ? 'markdown'
+      : typeof cell.language === 'string' && cell.language
+        ? cell.language
+        : kernelLanguage;
+    return {
+      kind,
+      value: ipynbSourceText(cell.source),
+      languageId,
+      metadata: cell.metadata && typeof cell.metadata === 'object' ? cell.metadata : {},
+      outputs: parseNotebookOutputs(cell.outputs),
+    };
+  });
+  return createNotebookDocumentFromData(uri, notebookType, { cells, metadata }, false);
 }
 
 class NotebookRange {
@@ -9061,6 +9793,11 @@ const api = {
   ai,
   NotebookData,
   NotebookCellData,
+  NotebookCell,
+  NotebookCellOutputItem,
+  NotebookCellOutput,
+  NotebookCellStatusBarItem,
+  NotebookDocument,
   NotebookRange,
   NotebookEdit,
   TextSearchMatch2,
@@ -9099,6 +9836,9 @@ const api = {
   TabInputNotebook,
   TabInputNotebookDiff,
   TabInputTerminal,
+  TabInputInteractiveWindow,
+  TabInputTextMerge,
+  TabInputTextMultiDiff,
   MarkdownString,
   SnippetString,
   CompletionItem,
@@ -9139,7 +9879,14 @@ const api = {
   SemanticTokensLegend,
   SemanticTokens,
   SemanticTokensEdit,
+  SemanticTokensEdits,
   SemanticTokensBuilder,
+  InlineValueText,
+  InlineValueVariableLookup,
+  InlineValueEvaluatableExpression,
+  SnippetTextEdit,
+  DataTransferItem,
+  DataTransfer,
   LinkedEditingRanges,
   CallHierarchyIncomingCall,
   CallHierarchyOutgoingCall,
@@ -9213,6 +9960,22 @@ const api = {
   TextDocumentSaveReason,
   UIKind,
   ColorThemeKind,
+  StandardTokenType,
+  CommentState,
+  CommentThreadApplicability,
+  CommentThreadFocus,
+  ExternalUriOpenerPriority,
+  PortAutoForwardAction,
+  PortAttributes,
+  RemoteAuthorityResolverError,
+  RemoteAuthorityResolverErrorCode,
+  ResolvedAuthority,
+  ManagedResolvedAuthority,
+  StructuralDiffClassification,
+  TestResultState,
+  CandidatePortSource,
+  DebugVisualization,
+  NotebookRendererScript,
   QuickPickItemKind,
   LanguageStatusSeverity,
   InputBoxValidationSeverity,
@@ -9248,6 +10011,8 @@ const lazyDebugApiExports = [
   'debug',
   'DebugSession',
   'DebugConsole',
+  'DebugThread',
+  'DebugStackFrame',
   'DebugConfigurationProviderTriggerKind',
   'Breakpoint',
   'SourceBreakpoint',

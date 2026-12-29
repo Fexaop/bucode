@@ -8972,3 +8972,405 @@ exports.activate = function () {
     assert_eq!(h.shutdown_and_wait(timeout), Some(0));
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn shim_stable_api_parity_round_trip() {
+    let root = temp_root("stable-api-parity");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    fs::write(workspace.join("hello.txt"), "abc").unwrap();
+    fs::write(
+        workspace.join("demo.ipynb"),
+        r##"{
+  "cells": [
+    {"cell_type": "markdown", "source": ["# Heading\n"], "metadata": {}},
+    {
+      "cell_type": "code",
+      "source": ["print(42)\n"],
+      "metadata": {},
+      "execution_count": 1,
+      "outputs": [
+        {"output_type": "stream", "name": "stdout", "text": ["42\n"]},
+        {"output_type": "error", "ename": "ValueError", "evalue": "bad", "traceback": ["line1", "line2"]}
+      ]
+    }
+  ],
+  "metadata": {
+    "kernelspec": {"language": "python", "name": "python3"},
+    "language_info": {"name": "python"}
+  },
+  "nbformat": 4,
+  "nbformat_minor": 5
+}
+"##,
+    )
+    .unwrap();
+
+    let source = r#"
+const vscode = require('vscode');
+const waitEvents = [];
+const openedNotebooks = [];
+
+exports.activate = function () {
+  vscode.workspace.onWillSaveTextDocument(function (event) {
+    waitEvents.push(event.reason + ':' + event.document.fileName.split('/').pop());
+    if (event.document.fileName.endsWith('hello.txt') && event.reason === vscode.TextDocumentSaveReason.Manual) {
+      event.waitUntil(Promise.resolve([
+        vscode.TextEdit.insert(new vscode.Position(0, 0), 'PRE:')
+      ]));
+    }
+  });
+  vscode.workspace.onDidOpenNotebookDocument(function (doc) {
+    openedNotebooks.push(doc.uri.scheme + ':' + doc.cellCount);
+  });
+
+  vscode.commands.registerCommand('sample.api', async function () {
+    const root = vscode.workspace.rootPath;
+    const uri = vscode.Uri.file(root + '/hello.txt');
+    const doc = vscode.window.activeTextEditor.document;
+
+    const snippetReplace = vscode.SnippetTextEdit.replace(
+      new vscode.Range(0, 0, 0, 1),
+      new vscode.SnippetString('x')
+    );
+    const snippetInsert = vscode.SnippetTextEdit.insert(
+      new vscode.Position(1, 2),
+      new vscode.SnippetString('y')
+    );
+    const classes = [
+      snippetReplace.range.end.character,
+      snippetInsert.range.start.line + ',' + snippetInsert.range.end.character,
+      snippetReplace.snippet.value,
+      new vscode.InlineValueText(new vscode.Range(0, 0, 0, 1), 'v = 1').text,
+      new vscode.InlineValueVariableLookup(new vscode.Range(0, 0, 0, 1), 'foo').caseSensitiveLookup,
+      String(new vscode.InlineValueEvaluatableExpression(new vscode.Range(0, 0, 0, 1)).expression),
+      new vscode.SemanticTokensEdits([new vscode.SemanticTokensEdit(0, 1)], 'r1').resultId,
+      vscode.ColorThemeKind.HighContrastLight
+    ].join('|');
+
+    const tokenInfo = await vscode.languages.getTokenInformationAtPosition(
+      doc,
+      new vscode.Position(0, 1)
+    );
+    const tokenOk =
+      tokenInfo.type === vscode.StandardTokenType.Other && tokenInfo.range.start.line === 0;
+
+    const dt = new vscode.DataTransfer();
+    dt.set('Text/Plain', 'hello');
+    dt.set('application/json', { a: 1 });
+    const dtKeys = [];
+    dt.forEach(function (_item, mime) { dtKeys.push(mime); });
+    const dtIterated = Array.from(dt[Symbol.iterator]()).map(function (pair) { return pair[0]; });
+    const dtPlain = await dt.get('text/plain').asString();
+    const dtJson = await dt.get('APPLICATION/JSON').asString();
+    const dtSame = dt.get('TEXT/PLAIN') === dt.get('text/plain');
+    const dtItem = new vscode.DataTransferItem({ v: 2 });
+    const dtFile = { name: 'a.txt', uri: uri, data: async function () { return new Uint8Array([1]); } };
+    const dtFileItem = new vscode.DataTransferItem(dtFile);
+    const dataSummary = [
+      dtKeys.sort().join(','),
+      dtIterated.sort().join(','),
+      dtPlain,
+      dtJson,
+      dtSame,
+      dtItem.value.v,
+      dtFileItem.asFile() === dtFile,
+      dt.get('text/plain').asFile() === undefined
+    ].join('|');
+
+    const oText = vscode.NotebookCellOutputItem.text('hello');
+    const oJson = vscode.NotebookCellOutputItem.json({ ok: true }, 'application/vnd.test+json');
+    const oOut = vscode.NotebookCellOutputItem.stdout('out\n');
+    const oErr = vscode.NotebookCellOutputItem.stderr('err\n');
+    const oError = vscode.NotebookCellOutputItem.error({ name: 'E', message: 'boom' });
+    const output = new vscode.NotebookCellOutput([oOut, oErr, oText, oJson, oError], { tag: 1 });
+    const decodedText = await vscode.workspace.decode(oText.data);
+    const decodedJson = JSON.parse(await vscode.workspace.decode(oJson.data));
+    const decodedError = JSON.parse(await vscode.workspace.decode(oError.data));
+    const statusItem = new vscode.NotebookCellStatusBarItem(
+      'st',
+      vscode.NotebookCellStatusBarAlignment.Right
+    );
+    const statusProvider = vscode.notebooks.registerNotebookCellStatusBarItemProvider(
+      'jupyter-notebook',
+      { provideCellStatusBarItems: function () { return statusItem; } }
+    );
+    const statusOk =
+      statusItem.alignment === 2 && statusItem.text === 'st' &&
+      typeof statusProvider.dispose === 'function';
+    statusProvider.dispose();
+    const outputsSummary = [
+      oText.mime,
+      oJson.mime,
+      oOut.mime,
+      oErr.mime,
+      oError.mime,
+      decodedText,
+      decodedJson.ok,
+      decodedError.name + ':' + decodedError.message,
+      output.items.length,
+      output.metadata.tag,
+      statusOk
+    ].join('|');
+
+    const data = new vscode.NotebookData([
+      new vscode.NotebookCellData(vscode.NotebookCellKind.Markup, '# Title\n', 'markdown'),
+      new vscode.NotebookCellData(vscode.NotebookCellKind.Code, 'print(1)\n', 'python')
+    ]);
+    data.cells[1].outputs = [output];
+    data.metadata = { custom: { x: 1 } };
+    const untitled = await vscode.workspace.openNotebookDocument('jupyter-notebook', data);
+    const untitledSummary = [
+      untitled.uri.scheme,
+      untitled.isUntitled,
+      untitled.notebookType,
+      untitled.cellCount,
+      untitled.cellAt(0).kind,
+      untitled.cellAt(0).document.languageId,
+      JSON.stringify(untitled.cellAt(1).document.getText()),
+      untitled.cellAt(1).outputs.length,
+      untitled.cellAt(1).outputs[0].items.length,
+      untitled.metadata.custom.x
+    ].join('|');
+
+    const fileNb = await vscode.workspace.openNotebookDocument(
+      vscode.Uri.file(root + '/demo.ipynb')
+    );
+    const fc0 = fileNb.cellAt(0);
+    const fc1 = fileNb.cellAt(1);
+    const fileOut0 = await vscode.workspace.decode(fc1.outputs[0].items[0].data);
+    const fileErrJson = JSON.parse(await vscode.workspace.decode(fc1.outputs[1].items[0].data));
+    const fileInfo = [
+      fileNb.notebookType,
+      fileNb.cellCount,
+      fc0.kind,
+      fc0.document.languageId,
+      JSON.stringify(fc0.document.getText()),
+      fc1.document.languageId,
+      JSON.stringify(fc1.document.getText()),
+      JSON.stringify(fileOut0),
+      fc1.outputs[1].items[0].mime,
+      fileErrJson.name + ':' + fileErrJson.message
+    ].join('|');
+
+    const decodeOk =
+      (await vscode.workspace.decode(new TextEncoder().encode('héllo'))) === 'héllo';
+    const encoded = await vscode.workspace.encode('abc');
+    const encodedOk = encoded instanceof Uint8Array && encoded.length === 3;
+    const trust =
+      String(await vscode.workspace.isResourceTrusted(uri)) + ':' +
+      String(await vscode.workspace.requestResourceTrust({ uri: uri }));
+    const formatter = vscode.workspace.registerResourceLabelFormatter({
+      scheme: 'file',
+      formatting: { label: '${authority}${path}' }
+    });
+    const resolver = vscode.workspace.registerRemoteAuthorityResolver('mock', {
+      resolve: async function () { return new vscode.ResolvedAuthority('localhost', 1); }
+    });
+    const tunnel = await vscode.workspace.openTunnel({
+      localAddressPort: 9999,
+      remoteAddress: { host: 'localhost', port: 9999 }
+    });
+    const resourceApi = [
+      typeof formatter.dispose === 'function',
+      typeof resolver.dispose === 'function',
+      tunnel === undefined,
+      String(vscode.workspace.updateWorkspaceFolders(0, 0))
+    ].join('|');
+    formatter.dispose();
+    resolver.dispose();
+
+    const errorObj = new vscode.RemoteAuthorityResolverError(
+      'm',
+      vscode.RemoteAuthorityResolverErrorCode.NotAvailable
+    );
+    const proposed = [
+      new vscode.PortAttributes(3000).port,
+      vscode.PortAutoForwardAction.Ignore,
+      vscode.CommentState.Draft,
+      vscode.CommentThreadApplicability.Outdated,
+      vscode.CommentThreadFocus.Reply,
+      vscode.ExternalUriOpenerPriority.Preferred,
+      vscode.StructuralDiffClassification.Implementation,
+      vscode.TestResultState.Failed,
+      vscode.CandidatePortSource.Output,
+      vscode.RemoteAuthorityResolverError.isNotAvailable(errorObj),
+      new vscode.ResolvedAuthority('h', 1, 'tok').port,
+      new vscode.ManagedResolvedAuthority(async function () {}) instanceof
+        vscode.ManagedResolvedAuthority,
+      new vscode.DebugVisualization(uri).uri.scheme,
+      new vscode.NotebookRendererScript(uri, 'auto').requiresMessaging,
+      new vscode.TabInputInteractiveWindow(uri).uri.scheme,
+      new vscode.TabInputTextMerge(uri, uri, uri).input2 === uri,
+      new vscode.TabInputTextMultiDiff([{ uri: uri }]).textDiffs.length
+    ].join('|');
+
+    const debugOk = [
+      typeof vscode.DebugThread === 'function',
+      typeof vscode.DebugStackFrame === 'function',
+      typeof vscode.debug.onDidChangeActiveStackItem === 'function',
+      vscode.debug.activeStackItem === undefined
+    ].join('|');
+    const miscApi = [
+      typeof vscode.window.errorMessage === 'function',
+      typeof vscode.window.registerShareProvider === 'function',
+      typeof vscode.window.registerQuickDiffProvider === 'function',
+      typeof vscode.workspace.registerQuickDiffProvider === 'function',
+      Array.isArray(vscode.extensions.allAcrossExtensionHosts) &&
+        vscode.extensions.allAcrossExtensionHosts.length === 1,
+      typeof vscode.workspace.onWillSaveTextDocument === 'function',
+      typeof vscode.workspace.save === 'function',
+      typeof vscode.workspace.saveAll === 'function',
+      String(vscode.workspace.isAgentManaged),
+      typeof vscode.workspace.onDidChangeWorkspaceTrustedFolders === 'function'
+    ].join('|');
+
+    const saved = await doc.save();
+    return JSON.stringify({
+      classes: classes,
+      tokens: tokenOk,
+      data: dataSummary,
+      outputs: outputsSummary,
+      untitled: untitledSummary,
+      file: fileInfo,
+      notebookCount: vscode.workspace.notebookDocuments.length,
+      openedNotebooks: openedNotebooks.join(','),
+      decode: decodeOk && encodedOk,
+      trust: trust,
+      resources: resourceApi,
+      proposed: proposed,
+      debug: debugOk,
+      misc: miscApi,
+      saved: saved,
+      willSave: waitEvents.join(',')
+    });
+  });
+  return {};
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "api-ext",
+        &json!({
+            "name": "api-ext",
+            "publisher": "acme",
+            "version": "1.0.0",
+            "main": "index.js",
+            "activationEvents": ["onCommand:sample.api"],
+            "contributes": { "commands": [{ "command": "sample.api", "title": "API" }] }
+        }),
+        "index.js",
+        source,
+    );
+
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace.clone()),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(15);
+    h.wait_ready(timeout);
+    let hello_path = workspace.join("hello.txt");
+    assert!(h.host.did_open(
+        hello_path.clone(),
+        "plaintext".to_string(),
+        "abc".to_string(),
+        1
+    ));
+    assert!(h.host.set_active_editor(Some(
+        ActiveEditorSnapshot::new(&hello_path, "plaintext", "abc").with_version(1)
+    )));
+    assert!(h.host.execute_command("sample.api", 21));
+
+    // onWillSaveTextDocument waitUntil edits must be applied before save.
+    let edit = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::ApplyWorkspaceEdit { .. }))
+        .expect("will-save applyEdit request");
+    match edit {
+        ExtHostEvent::ApplyWorkspaceEdit {
+            request_id,
+            edits,
+            file_operations,
+        } => {
+            assert_eq!(
+                edits,
+                vec![ExtWorkspaceTextEdit {
+                    path: hello_path.clone(),
+                    start: ExtPosition::new(0, 0),
+                    end: ExtPosition::new(0, 0),
+                    text: "PRE:".to_string(),
+                }]
+            );
+            assert!(file_operations.is_empty());
+            assert!(h.host.ack_request(request_id, true, None));
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    let save = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::SaveDocument { .. }))
+        .expect("document.save request after will-save edits");
+    match save {
+        ExtHostEvent::SaveDocument { request_id, path } => {
+            assert_eq!(path, hello_path);
+            assert!(h.host.ack_request(request_id, true, None));
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    }
+    let result = h
+        .wait_for(timeout, |e| matches!(e, ExtHostEvent::CommandResult { request_id: 21, .. }))
+        .expect("sample.api result");
+    let summary: Value = match result {
+        ExtHostEvent::CommandResult {
+            ok,
+            error,
+            result,
+            ..
+        } => {
+            assert!(ok, "sample.api failed: {error:?}");
+            let value = result.expect("sample.api should return JSON");
+            let text = value.as_str().unwrap_or_else(|| panic!("expected string: {value}"));
+            serde_json::from_str(text).expect("summary should be JSON")
+        }
+        other => unreachable!("unexpected: {other:?}"),
+    };
+
+    assert_eq!(summary["classes"], json!("1|1,2|x|v = 1|true|undefined|r1|4"));
+    assert_eq!(summary["tokens"], json!(true));
+    assert_eq!(
+        summary["data"],
+        json!("application/json,text/plain|application/json,text/plain|hello|{\"a\":1}|true|2|true|true")
+    );
+    assert_eq!(
+        summary["outputs"],
+        json!("text/plain|application/vnd.test+json|application/vnd.code.notebook.stdout|application/vnd.code.notebook.stderr|application/vnd.code.notebook.error|hello|true|E:boom|5|1|true")
+    );
+    assert_eq!(
+        summary["untitled"],
+        json!(r#"untitled|true|jupyter-notebook|2|1|markdown|"print(1)\n"|1|5|1"#)
+    );
+    assert_eq!(
+        summary["file"],
+        json!(r##"jupyter-notebook|2|1|markdown|"# Heading\n"|python|"print(42)\n"|"42\n"|application/vnd.code.notebook.error|ValueError:bad"##)
+    );
+    assert_eq!(summary["notebookCount"], json!(2));
+    assert_eq!(summary["openedNotebooks"], json!("untitled:2,file:2"));
+    assert_eq!(summary["decode"], json!(true));
+    assert_eq!(summary["trust"], json!("true:true"));
+    assert_eq!(summary["resources"], json!("true|true|true|false"));
+    assert_eq!(
+        summary["proposed"],
+        json!("3000|4|0|1|2|2|2|4|2|true|1|true|file|auto|file|true|1")
+    );
+    assert_eq!(summary["debug"], json!("true|true|true|true"));
+    assert_eq!(
+        summary["misc"],
+        json!("true|true|true|true|true|true|true|true|false|true")
+    );
+    assert_eq!(summary["saved"], json!(true));
+    assert_eq!(summary["willSave"], json!("1:hello.txt"));
+
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+    let _ = fs::remove_dir_all(&root);
+}
