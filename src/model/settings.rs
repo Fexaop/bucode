@@ -568,46 +568,96 @@ impl Settings {
     }
 }
 
-/// Canonicalize alias settings keys within a single settings layer. When a
-/// layer defines more than one spelling of the same setting, the first listed
-/// alias wins, matching [`Settings::lookup`].
-fn normalize_alias_keys(value: &mut Value) {
-    const ALIAS_GROUPS: &[&[&str]] = &[
-        &["workbench.colorTheme", "theme"],
+/// Canonical settings keys and the accepted spellings for each, most
+/// preferred first. Shared by alias normalization and the parity matrix
+/// test that keeps `docs/parity.md` aligned with the parser.
+pub const SETTING_KEYS: &[(&str, &[&str])] = &[
+    ("workbench.colorTheme", &["workbench.colorTheme", "theme"]),
+    ("workbench.iconTheme", &["workbench.iconTheme"]),
+    (
+        "editor.wordWrap",
         &["editor.wordWrap", "wordWrap", "word_wrap"],
-        &["editor.minimap.enabled", "minimap"],
+    ),
+    ("editor.minimap.enabled", &["editor.minimap.enabled", "minimap"]),
+    (
+        "editor.lineNumbers",
         &["editor.lineNumbers", "lineNumbers", "line_numbers"],
-        &["breadcrumbs.enabled", "breadcrumbs"],
+    ),
+    ("breadcrumbs.enabled", &["breadcrumbs.enabled", "breadcrumbs"]),
+    ("workbench.statusBar.visible", &["workbench.statusBar.visible"]),
+    (
+        "workbench.activityBar.visible",
         &["workbench.activityBar.visible", "activityBar.visible"],
-        &["files.autoSave", "autoSave", "auto_save"],
+    ),
+    (
+        "workbench.activityBar.location",
+        &["workbench.activityBar.location"],
+    ),
+    ("window.menuBarVisibility", &["window.menuBarVisibility"]),
+    ("files.autoSave", &["files.autoSave", "autoSave", "auto_save"]),
+    (
+        "files.autoSaveDelay",
         &["files.autoSaveDelay", "autoSaveDelay"],
+    ),
+    (
+        "editor.formatOnSave",
         &["editor.formatOnSave", "formatOnSave"],
+    ),
+    (
+        "files.trimTrailingWhitespace",
         &["files.trimTrailingWhitespace", "trimTrailingWhitespace"],
+    ),
+    (
+        "files.trimTrailingWhitespaceInRegexAndStrings",
         &[
             "files.trimTrailingWhitespaceInRegexAndStrings",
             "trimTrailingWhitespaceInRegexAndStrings",
         ],
+    ),
+    (
+        "files.trimFinalNewlines",
         &["files.trimFinalNewlines", "trimFinalNewlines"],
+    ),
+    (
+        "files.insertFinalNewline",
         &["files.insertFinalNewline", "insertFinalNewline"],
+    ),
+    (
+        "bucode.filesExclude",
         &["bucode.filesExclude", "files.exclude"],
+    ),
+    (
+        "bucode.searchExclude",
         &["bucode.searchExclude", "search.exclude"],
+    ),
+    (
+        "bucode.terminalShell",
         &["bucode.terminalShell", "terminal.integrated.shell"],
-        &["bucode.lspServers", "lspServers"],
+    ),
+    ("bucode.lspServers", &["bucode.lspServers", "lspServers"]),
+    (
+        "bucode.debugAdapters",
         &["bucode.debugAdapters", "debugAdapters"],
-    ];
+    ),
+];
+
+/// Canonicalize alias settings keys within a single settings layer. When a
+/// layer defines more than one spelling of the same setting, the first listed
+/// alias wins, matching [`Settings::lookup`].
+fn normalize_alias_keys(value: &mut Value) {
     let Some(obj) = value.as_object_mut() else {
         return;
     };
-    for group in ALIAS_GROUPS {
-        let Some(canonical) = group.first() else {
+    for &(canonical, group) in SETTING_KEYS {
+        if group.len() <= 1 {
             continue;
-        };
+        }
         let chosen = group.iter().find_map(|key| obj.get(*key).cloned());
         if let Some(chosen) = chosen {
-            for key in group.iter() {
+            for key in group {
                 obj.remove(*key);
             }
-            obj.insert((*canonical).to_string(), chosen);
+            obj.insert(canonical.to_string(), chosen);
         }
     }
 }

@@ -1,0 +1,296 @@
+# bucode core parity matrix
+
+Source of truth for the core-parity roadmap in the plan. It tracks the core
+surfaces bucode exposes to users, keybindings, menus, and extension
+contributions, together with the known gaps that are still being closed.
+
+`tests/parity.rs` checks this file against the code:
+
+- every internal command ID in `COMMANDS` must appear exactly once in the
+  command catalog, and no stale ID may be listed;
+- every command ID or VS Code alias in the alias table must resolve through
+  `canonical_command_id` to an existing `COMMANDS` entry;
+- every settings key and alias in the settings table must be known to
+  `model::settings::SETTING_KEYS`, and every known key must be documented.
+
+When a new core command or setting is added, update this file in the same
+commit.
+
+## Status legend
+
+- `implemented` — wired through the command/keybinding/settings path and covered
+  by at least one test.
+- `partial` — available on some surfaces or with documented limits.
+- `gap` — planned and tracked; not yet available in core.
+- `intentional` — deliberately differs from VS Code; reason recorded below.
+
+## Commands
+
+### Core command catalog
+
+Every ID in `src/model/commands.rs` (`COMMANDS`) is listed below by group.
+
+**File** — `file.new`, `file.open_file`, `file.open_folder`, `file.save`, `file.save_as`, `file.save_all`, `file.revert`, `file.close_editor`, `file.close_all`, `file.close_saved`, `file.close_others`, `file.close_to_right`, `file.reopen_closed_editor`, `workbench.action.toggleAutoSave`
+**Workspaces** — `workbench.action.closeFolder`
+**Explorer** — `explorer.new_file`, `explorer.new_folder`, `explorer.rename`, `explorer.delete`, `explorer.refresh`, `explorer.collapse_folders`, `explorer.reveal_active_file`, `explorer.copy_path`, `explorer.copy_relative_path`
+**View** — `view.next_editor`, `view.prev_editor`, `view.split_editor`, `view.split_editor_down`, `view.close_editor_group`, `editor.toggle_fold`, `editor.fold_all`, `editor.unfold_all`, `view.command_palette`, `view.quick_open`, `view.toggle_sidebar`, `breadcrumbs.toggle`, `editor.action.toggleWordWrap`, `editor.action.toggleMinimap`, `workbench.action.toggleMenuBar`, `workbench.action.toggleActivityBarVisibility`, `workbench.action.toggleStatusbarVisibility`, `view.explorer`, `view.search`, `view.replace`, `view.source_control`, `view.extensions`, `workbench.action.toggleMaximizedPanel`, `workbench.action.toggleZenMode`, `view.toggle_panel`, `view.problems`, `view.output`, `view.debug_console`, `view.chat`, `view.toggle_chat_sidebar`
+**Edit** — `edit.undo`, `edit.redo`, `edit.cut`, `edit.copy`, `edit.paste`, `edit.find`, `editor.action.nextMatchFindAction`, `editor.action.previousMatchFindAction`, `editor.completion`, `editor.action.inlineSuggest.trigger`, `editor.hover`, `editor.signature_help`, `editor.format`, `editor.format_selection`, `editor.rename`, `editor.references`, `editor.code_action`, `edit.replace`, `edit.toggle_comment`, `editor.action.addCommentLine`, `editor.action.removeCommentLine`, `edit.toggle_block_comment`, `edit.delete_line`, `edit.insert_line_above`, `edit.insert_line_below`, `edit.indent_lines`, `edit.outdent_lines`, `edit.move_line_up`, `edit.move_line_down`, `edit.copy_line_up`, `edit.copy_line_down`, `edit.duplicate_selection`, `edit.transpose`, `edit.delete_all_left`, `edit.delete_all_right`, `edit.delete_duplicate_lines`, `edit.sort_lines_ascending`, `edit.sort_lines_descending`, `edit.join_lines`, `edit.reverse_lines`, `edit.trim_trailing_whitespace`, `edit.transform_to_uppercase`, `edit.transform_to_lowercase`, `edit.transform_to_title_case`, `edit.transform_to_snake_case`, `edit.transform_to_kebab_case`, `edit.transform_to_camel_case`, `edit.transform_to_pascal_case`
+**Selection** — `editor.action.insertCursorAbove`, `editor.action.insertCursorBelow`, `selection.select_all`, `editor.action.addSelectionToNextFindMatch`, `editor.action.addSelectionToPreviousFindMatch`, `editor.action.moveSelectionToNextFindMatch`, `editor.action.moveSelectionToPreviousFindMatch`, `editor.action.focusNextCursor`, `editor.action.focusPreviousCursor`, `editor.action.addCursorsToBottom`, `editor.action.addCursorsToTop`, `editor.action.selectHighlights`, `editor.action.insertCursorAtEndOfEachLineSelected`, `cursorUndo`, `cursorRedo`, `expandLineSelection`, `editor.expand_selection_range`, `editor.shrink_selection_range`, `editor.action.selectToBracket`
+**Go** — `editor.action.marker.nextInFiles`, `editor.action.marker.prevInFiles`, `go.back`, `go.forward`, `go.definition`, `go.symbol`, `go.workspace_symbol`, `go.to_line`, `editor.action.jumpToBracket`, `go.line_start`, `go.line_end`
+**Run** — `run.start`, `debug.open`, `debug.select_configuration`, `debug.add_watch`, `debug.open_launch`, `debug.create_launch`, `debug.add_inline_breakpoint`, `debug.remove_all_breakpoints`, `run.run_without_debugging`, `run.stop`, `run.restart`, `debug.continue`, `debug.toggle_breakpoint`, `debug.step_over`, `debug.step_into`, `debug.step_out`, `debug.pause`
+**Extensions** — `extensions.install_vsix`
+**Preferences** — `preferences.open_settings`, `preferences.open_settings_ui`, `preferences.open_workspace_settings`, `preferences.open_keybindings`, `preferences.color_theme`, `preferences.icon_theme`
+**Terminal** — `terminal.toggle`, `terminal.new`
+**Help** — `help.about`
+
+### VS Code command aliases
+
+`canonical_command_id` maps VS Code built-in IDs to bucode's internal command
+registry before dispatch. Aliases are accepted through `execute_command`,
+keybindings, menus, and extension command references.
+
+| VS Code command IDs | bucode command | Status |
+| --- | --- | --- |
+| `workbench.action.files.newUntitledFile` | `file.new` | implemented |
+| `workbench.action.files.openFile`, `workbench.action.files.openFileFolder` | `file.open_file` | implemented |
+| `workbench.action.files.openFolder`, `workbench.action.files.openFolderViaWorkspace` | `file.open_folder` | implemented |
+| `workbench.action.files.save` | `file.save` | implemented |
+| `workbench.action.files.saveAs` | `file.save_as` | implemented |
+| `workbench.action.files.saveAll` | `file.save_all` | implemented |
+| `workbench.action.files.revert`, `workbench.action.files.revertFile` | `file.revert` | implemented |
+| `workbench.action.closeActiveEditor` | `file.close_editor` | implemented |
+| `workbench.action.closeAllEditors` | `file.close_all` | implemented |
+| `workbench.action.closeSavedEditors` | `file.close_saved` | implemented |
+| `workbench.action.closeEditorsInOtherGroups` | `file.close_others` | implemented |
+| `workbench.action.closeEditorsToTheRight` | `file.close_to_right` | implemented |
+| `workbench.action.reopenClosedEditor` | `file.reopen_closed_editor` | implemented |
+| `explorer.newFile` | `explorer.new_file` | implemented |
+| `explorer.newFolder` | `explorer.new_folder` | implemented |
+| `renameFile` | `explorer.rename` | implemented |
+| `deleteFile` | `explorer.delete` | implemented |
+| `workbench.files.action.refreshFilesExplorer` | `explorer.refresh` | implemented |
+| `workbench.files.action.collapseExplorerFolders` | `explorer.collapse_folders` | implemented |
+| `workbench.files.action.showActiveFileInExplorer` | `explorer.reveal_active_file` | implemented |
+| `copyFilePath` | `explorer.copy_path` | implemented |
+| `copyRelativeFilePath` | `explorer.copy_relative_path` | implemented |
+| `workbench.action.showCommands` | `view.command_palette` | implemented |
+| `workbench.action.quickOpen` | `view.quick_open` | implemented |
+| `workbench.action.nextEditor`, `workbench.action.nextEditorInGroup` | `view.next_editor` | implemented |
+| `workbench.action.previousEditor`, `workbench.action.previousEditorInGroup` | `view.prev_editor` | implemented |
+| `workbench.action.splitEditor` | `view.split_editor` | implemented |
+| `workbench.action.splitEditorDown`, `workbench.action.splitEditorOrthogonal` | `view.split_editor_down` | implemented |
+| `workbench.action.closeActiveEditorGroup`, `workbench.action.closeAllGroups` | `view.close_editor_group` | implemented |
+| `workbench.action.toggleSidebarVisibility` | `view.toggle_sidebar` | implemented |
+| `workbench.action.togglePanel` | `view.toggle_panel` | implemented |
+| `workbench.action.problems.focus` | `view.problems` | implemented |
+| `workbench.action.output.toggleOutput` | `view.output` | implemented |
+| `workbench.action.debug.console`, `workbench.debug.action.toggleRepl` | `view.debug_console` | implemented |
+| `workbench.action.chat.open` | `view.chat` | implemented |
+| `workbench.view.explorer` | `view.explorer` | implemented |
+| `workbench.view.search`, `workbench.action.findInFiles` | `view.search` | implemented |
+| `workbench.action.replaceInFiles` | `view.replace` | implemented |
+| `workbench.view.scm` | `view.source_control` | implemented |
+| `workbench.view.extensions` | `view.extensions` | implemented |
+| `workbench.view.debug`, `debug.openView` | `debug.open` | implemented |
+| `workbench.action.openSettings`, `workbench.action.openGlobalSettings` | `preferences.open_settings_ui` | implemented |
+| `workbench.action.openSettingsJson` | `preferences.open_settings` | implemented |
+| `workbench.action.openWorkspaceSettings` | `preferences.open_workspace_settings` | implemented |
+| `workbench.action.openGlobalKeybindings` | `preferences.open_keybindings` | implemented |
+| `workbench.action.selectTheme` | `preferences.color_theme` | implemented |
+| `workbench.action.selectIconTheme` | `preferences.icon_theme` | implemented |
+| `workbench.action.showAboutDialog` | `help.about` | implemented |
+| `workbench.action.terminal.toggleTerminal` | `terminal.toggle` | implemented |
+| `workbench.action.terminal.new` | `terminal.new` | implemented |
+| `workbench.action.debug.start` | `run.start` | implemented |
+| `workbench.action.debug.run` | `run.run_without_debugging` | implemented |
+| `workbench.action.debug.stop` | `run.stop` | implemented |
+| `workbench.action.debug.restart` | `run.restart` | implemented |
+| `workbench.action.debug.continue` | `debug.continue` | implemented |
+| `workbench.action.debug.pause` | `debug.pause` | implemented |
+| `workbench.action.debug.stepOver` | `debug.step_over` | implemented |
+| `workbench.action.debug.stepInto` | `debug.step_into` | implemented |
+| `workbench.action.debug.stepOut` | `debug.step_out` | implemented |
+| `workbench.action.debug.configure` | `debug.open_launch` | implemented |
+| `workbench.action.debug.selectandstart` | `debug.select_configuration` | implemented |
+| `debug.toggleBreakpoint`, `editor.debug.action.toggleBreakpoint` | `debug.toggle_breakpoint` | implemented |
+| `debug.removeAllBreakpoints` | `debug.remove_all_breakpoints` | implemented |
+| `editor.debug.action.conditionalBreakpoint` | `debug.add_inline_breakpoint` | implemented |
+| `workbench.action.navigateBack` | `go.back` | implemented |
+| `workbench.action.navigateForward` | `go.forward` | implemented |
+| `editor.action.revealDefinition`, `editor.action.goToDeclaration` | `go.definition` | implemented |
+| `workbench.action.gotoSymbol`, `editor.action.quickOutline` | `go.symbol` | implemented |
+| `workbench.action.showAllSymbols` | `go.workspace_symbol` | implemented |
+| `workbench.action.gotoLine`, `editor.action.gotoLine` | `go.to_line` | implemented |
+| `editor.action.findReferences`, `editor.action.goToReferences`, `editor.action.referenceSearch.trigger` | `editor.references` | implemented |
+| `editor.action.quickFix`, `editor.action.codeAction` | `editor.code_action` | implemented |
+| `editor.action.rename` | `editor.rename` | implemented |
+| `editor.action.showHover` | `editor.hover` | implemented |
+| `editor.action.triggerSuggest` | `editor.completion` | implemented |
+| `editor.action.triggerParameterHints` | `editor.signature_help` | implemented |
+| `editor.action.formatDocument` | `editor.format` | implemented |
+| `editor.action.formatSelection` | `editor.format_selection` | implemented |
+| `editor.action.marker.next` | `editor.action.marker.nextInFiles` | implemented |
+| `editor.action.marker.prev` | `editor.action.marker.prevInFiles` | implemented |
+| `editor.toggleFold`, `editor.fold` | `editor.toggle_fold` | implemented |
+| `editor.foldAll` | `editor.fold_all` | implemented |
+| `editor.unfoldAll` | `editor.unfold_all` | implemented |
+| `actions.find` | `edit.find` | implemented |
+| `editor.action.startFindReplaceAction` | `edit.replace` | implemented |
+| `editor.action.nextSelectionMatchFindAction` | `editor.action.nextMatchFindAction` | implemented |
+| `editor.action.previousSelectionMatchFindAction` | `editor.action.previousMatchFindAction` | implemented |
+| `editor.action.smartSelect.expand`, `editor.action.smartSelect.grow` | `editor.expand_selection_range` | implemented |
+| `editor.action.smartSelect.shrink` | `editor.shrink_selection_range` | implemented |
+| `editor.action.commentLine` | `edit.toggle_comment` | implemented |
+| `editor.action.blockComment` | `edit.toggle_block_comment` | implemented |
+| `editor.action.clipboardCopyAction` | `edit.copy` | implemented |
+| `editor.action.clipboardCutAction` | `edit.cut` | implemented |
+| `editor.action.clipboardPasteAction` | `edit.paste` | implemented |
+| `editor.action.selectAll` | `selection.select_all` | implemented |
+| `editor.action.deleteLines` | `edit.delete_line` | implemented |
+| `editor.action.insertLineBefore` | `edit.insert_line_above` | implemented |
+| `editor.action.insertLineAfter` | `edit.insert_line_below` | implemented |
+| `editor.action.indentLines` | `edit.indent_lines` | implemented |
+| `editor.action.outdentLines` | `edit.outdent_lines` | implemented |
+| `editor.action.moveLinesUpAction` | `edit.move_line_up` | implemented |
+| `editor.action.moveLinesDownAction` | `edit.move_line_down` | implemented |
+| `editor.action.copyLinesUpAction` | `edit.copy_line_up` | implemented |
+| `editor.action.copyLinesDownAction` | `edit.copy_line_down` | implemented |
+| `editor.action.duplicateSelection` | `edit.duplicate_selection` | implemented |
+| `editor.action.transpose` | `edit.transpose` | implemented |
+| `deleteAllLeft` | `edit.delete_all_left` | implemented |
+| `deleteAllRight` | `edit.delete_all_right` | implemented |
+| `editor.action.removeDuplicateLines` | `edit.delete_duplicate_lines` | implemented |
+| `editor.action.sortLinesAscending` | `edit.sort_lines_ascending` | implemented |
+| `editor.action.sortLinesDescending` | `edit.sort_lines_descending` | implemented |
+| `editor.action.joinLines` | `edit.join_lines` | implemented |
+| `editor.action.reverseLines` | `edit.reverse_lines` | implemented |
+| `editor.action.trimTrailingWhitespace` | `edit.trim_trailing_whitespace` | implemented |
+| `editor.action.transformToUppercase` | `edit.transform_to_uppercase` | implemented |
+| `editor.action.transformToLowercase` | `edit.transform_to_lowercase` | implemented |
+| `editor.action.transformToTitlecase` | `edit.transform_to_title_case` | implemented |
+| `editor.action.transformToSnakecase` | `edit.transform_to_snake_case` | implemented |
+| `editor.action.transformToKebabcase` | `edit.transform_to_kebab_case` | implemented |
+| `editor.action.transformToCamelcase` | `edit.transform_to_camel_case` | implemented |
+| `editor.action.transformToPascalcase` | `edit.transform_to_pascal_case` | implemented |
+
+Commands whose VS Code IDs already equal bucode's internal ID pass through
+unchanged (for example `editor.action.addCommentLine`,
+`editor.action.removeCommentLine`, and `editor.action.inlineSuggest.trigger`).
+
+### Command execution contracts
+
+| Surface | Status | Notes |
+| --- | --- | --- |
+| Palette/menu dispatch | implemented | `COMMANDS` is the palette source; menus use the same IDs. |
+| `canonical_command_id` normalization | implemented | Applied at the top of `Workbench::execute_command_inner`. |
+| Arguments and return values | partial | Tests cover core editing/search calls; extension command return values are tracked by the extension workstream. |
+| Context-key enablement | partial | `when` evaluation works for keybindings/menus; full per-command enablement metadata is still being built out. |
+| Unknown command diagnostics | partial | Dispatched commands fall through to the explicit missing-command path; extension errors are surfaced. |
+
+## Settings
+
+Settings are parsed from JSONC layers (user, `.vscode/settings.json`,
+`.bucode/settings.json`) with alias normalization before merging. The settings
+UI currently edits a subset (`partial`); aliases are accepted on every layer.
+
+| Canonical key | Accepted aliases | Default | Scope | Status |
+| --- | --- | --- | --- | --- |
+| `workbench.colorTheme` | `theme` | `"Dark Modern"` | user, workspace | implemented |
+| `workbench.iconTheme` | — | `"Bucode Classic"` | user, workspace | implemented |
+| `editor.wordWrap` | `wordWrap`, `word_wrap` | `false` | user, workspace | implemented |
+| `editor.minimap.enabled` | `minimap` | `true` | user, workspace | implemented |
+| `editor.lineNumbers` | `lineNumbers`, `line_numbers` | `true` | user, workspace | implemented |
+| `breadcrumbs.enabled` | `breadcrumbs` | `true` | user, workspace | implemented |
+| `workbench.statusBar.visible` | — | `true` | user, workspace | implemented |
+| `workbench.activityBar.visible` | `activityBar.visible` | `true` | user, workspace | implemented |
+| `workbench.activityBar.location` | — | visible (unset) | user, workspace | implemented |
+| `window.menuBarVisibility` | — | `"classic"` | user, workspace | implemented |
+| `files.autoSave` | `autoSave`, `auto_save` | `"off"` | user, workspace | implemented |
+| `files.autoSaveDelay` | `autoSaveDelay` | `1000` | user, workspace | implemented |
+| `editor.formatOnSave` | `formatOnSave` | `false` | user, workspace | implemented |
+| `files.trimTrailingWhitespace` | `trimTrailingWhitespace` | `false` | user, workspace | implemented |
+| `files.trimTrailingWhitespaceInRegexAndStrings` | `trimTrailingWhitespaceInRegexAndStrings` | `true` | user, workspace | implemented |
+| `files.trimFinalNewlines` | `trimFinalNewlines` | `false` | user, workspace | implemented |
+| `files.insertFinalNewline` | `insertFinalNewline` | `false` | user, workspace | implemented |
+| `bucode.filesExclude` | `files.exclude` | `[]` | user, workspace | implemented |
+| `bucode.searchExclude` | `search.exclude` | `[]` | user, workspace | implemented |
+| `bucode.terminalShell` | `terminal.integrated.shell` | unset | user, workspace | implemented |
+| `bucode.lspServers` | `lspServers` | `{}` | user, workspace | implemented |
+| `bucode.debugAdapters` | `debugAdapters` | `{}` | user, workspace | implemented |
+
+Known settings gaps (Workstream 2.2): language-specific overrides,
+folder/remote scopes, schema metadata/descriptions in the UI, profile sync,
+and `onDidChangeConfiguration` coverage for every key remain `partial`/`gap`.
+
+## Keybindings, context keys, and menus
+
+| Area | Status | Notes |
+| --- | --- | --- |
+| Default keybindings from `COMMANDS` | implemented | `default_bindings` adds chords and VS Code Linux extras. |
+| User `keybindings.json` overlay/removal | implemented | Later user entries replace defaults; `-command` removes. |
+| Extension-contributed keybindings | implemented | Loaded before user bindings so user wins. |
+| Context-dependent chords (`when`) | implemented | `when` grammar covers `&&`, `||`, `!`, parentheses, comparisons, regex, and unknown keys. |
+| Full workbench context keys | implemented | Focus, visibility, search/find, quick input, debug, dirty/untitled, multi-selection, terminal, SCM conflict. |
+| Keybinding editor UI | gap | No recording/search/conflict UI yet; JSON editing works. |
+| Menu contribution points | partial | Core titlebar/editor/explorer/tab menus exist; extension contribution lookup is being hardened. |
+| Keybinding/context hot-path cache | gap | Parsed `when` expressions are not cached yet; measure before optimizing. |
+
+## Language and diagnostics
+
+| Capability | Status | Notes |
+| --- | --- | --- |
+| LSP initialize/document sync/diagnostics | implemented | Push and pull diagnostics, version guards, Problems integration. |
+| Completion/hover/signature help/code actions | implemented | Core flows covered by mock LSP integration tests. |
+| Rename/references/definition/symbols | implemented | Workspace edits and symbol palettes wired. |
+| Formatting (document/selection/on save) | implemented | Runs through active language server. |
+| Folding | partial | Heuristic plus LSP range support; gutter chevrons and fold-level commands are partial. |
+| Semantic tokens | partial | Document tokens styled; delta and modifiers coverage incomplete. |
+| Inlay hints / code lenses | partial | Commands/edits/wrap and refresh parity incomplete. |
+| Selection ranges / call hierarchy / type hierarchy / document links / linked editing | gap | Provider surfaces still to be added. |
+| Built-in TS/JS/JSON/CSS/HTML/Markdown services | partial | Markdown preview and config schemas exist; bundled language-service parity is incomplete. |
+
+## Workbench surfaces
+
+| Surface | Status | Notes |
+| --- | --- | --- |
+| Activity bar, sidebar, status bar, title bar menus | implemented | Visibility toggles, menu bar modes, zen mode, panel maximize. |
+| Editor groups, split/move/close | implemented | Horizontal/vertical splits, group focus, close group, move tab commands. |
+| Tab drag/reorder and overflow scrolling | gap | No pointer drag/reorder or overflow scroller yet. |
+| Explorer file operations | partial | Create/rename/delete/copy path/reveal active; duplicate/open-to-side/reveal-in-OS/multi-select gaps. |
+| Workspace search and replace | implemented | Filters, include/exclude, regex/whole-word/preserve-case, background replace, atomic writes. |
+| Search editor | gap | Workspace search only; no dedicated search editor. |
+| Quick input / palette / confirm dialogs | partial | Single/multi pick, extension pick/input, confirm flows; full VS Code QuickPick events/buttons and input validation partial. |
+| Notifications | partial | Severity, actions, dedupe; progress/persist/do-not-show-again partial. |
+| Output channels | partial | Single LSP/extension output buffer; per-channel selection/filtering/levels/timestamps gap. |
+| Source control | partial | Core git CLI flows: statuses, staging, commit, branches, diff preview; partial staging, stash/rebase, multi-repo gaps. |
+| Debug | partial | Primary session plus compounds, breakpoints, variables, watch, console; remaining reverse requests and settings UI gaps. |
+| Terminal | partial | PTY-backed VT100, tabs via task/extension terminals; profiles, splits, reflow/search, mouse reporting gaps. |
+| Tasks | partial | `tasks.json`, matchers, custom execution; platform overrides and built-in matcher catalogs gaps. |
+| Testing / Comments / Notebooks | gap | Core UI surfaces and extension contracts still to be built. |
+| Chat | partial | Built-in participant UI and context; full agent/tool/extension LM integration depends on extension track. |
+| Diff and merge editors | gap | No side-by-side diff or 3-way merge editor yet. |
+| Session restore / hot exit | partial | Editors/groups/scroll/selection restore; untitled backup and crash recovery prompts partial. |
+
+## Platform, CLI, and lifecycle
+
+| Area | Status | Notes |
+| --- | --- | --- |
+| Linux/X11 primary target | implemented | Development and benchmark target. |
+| macOS / Windows | partial | Compiles/experimental; native menus, dialogs, and window controls unverified. |
+| Native dirty-close prompt | gap | blenderui 0.6.0 `on_window_closed` fires after closure; needs workaround. |
+| `code`-compatible CLI flags | partial | File/folder open works; `--diff`, `--merge`, `--wait`, `--new-window`, `--goto`, `--user-data-dir` gaps. |
+| URI / deep-link handling | gap | `vscode://` command/file URIs not wired. |
+| Accessibility and localization | gap | No AT-SPI/screen-reader layer or core localization infrastructure yet. |
+| Packaging / auto-update / crash logs | gap | Release binary footprint is tracked, but distribution/update surfaces are not built. |
+
+## Known intentional differences
+
+- **No Electron/DOM/JS UI runtime.** bucode renders natively through BUI;
+  extension UI and webviews are bridged separately by the extension workstream.
+- **Extension host is optional and external.** Core startup and the benchmarks
+  do not require Bun or an extension host unless extensions are activated.
+- **Git is CLI-backed.** bucode shells out to the installed `git` binary rather
+  than embedding a git implementation; workflows require `git` on `PATH`.
+- **Workspace search has bounded caps.** Large workspaces cap file/result volume
+  to keep memory bounded; limits are tracked as a parity gap (search editor /
+  configurable paging).
