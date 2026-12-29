@@ -1136,6 +1136,17 @@ pub fn canonical_command_id(id: &str) -> &str {
         "editor.foldAll" => "editor.fold_all",
         "editor.unfoldAll" => "editor.unfold_all",
 
+        // Find and replace
+        "actions.find" => "edit.find",
+        "editor.action.startFindReplaceAction" => "edit.replace",
+        "editor.action.nextMatchFindAction" | "editor.action.nextSelectionMatchFindAction" => {
+            "editor.action.nextMatchFindAction"
+        }
+        "editor.action.previousMatchFindAction"
+        | "editor.action.previousSelectionMatchFindAction" => {
+            "editor.action.previousMatchFindAction"
+        }
+
         // Selection, comments, lines, clipboard, case
         "editor.action.smartSelect.expand" | "editor.action.smartSelect.grow" => {
             "editor.expand_selection_range"

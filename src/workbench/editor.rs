@@ -1729,6 +1729,11 @@ impl Workbench {
         let case = self.find.case_sensitive;
         let whole_word = self.find.whole_word;
         let regex = self.find.regex;
+        let selection = if self.find.in_selection {
+            self.find.selection_range
+        } else {
+            None
+        };
         if query.is_empty() {
             return Rc::new(Vec::new());
         }
@@ -1741,6 +1746,7 @@ impl Workbench {
                 && cache.case_sensitive == case
                 && cache.whole_word == whole_word
                 && cache.regex == regex
+                && cache.selection == selection
                 && cache.query == query
             {
                 return cache.matches.clone();
@@ -1750,6 +1756,7 @@ impl Workbench {
             case_sensitive: case,
             whole_word,
             regex,
+            selection,
         };
         let matches = Rc::new(open.doc.find_all_with_options(&query, options, 2000));
         open.find_cache = Some(FindCache {
@@ -1758,9 +1765,33 @@ impl Workbench {
             case_sensitive: case,
             whole_word,
             regex,
+            selection,
             matches: matches.clone(),
         });
         matches
+    }
+
+    fn toggle_find_in_selection(&mut self) {
+        self.with_cursor_history(|this| {
+            if this.find.in_selection {
+                this.find.in_selection = false;
+                this.find.selection_range = None;
+            } else {
+                let Some((start, end)) = this.active_doc().and_then(|o| o.doc.selected_range())
+                else {
+                    this.status_message = Some("No selection to search in".to_string());
+                    return;
+                };
+                this.find.in_selection = true;
+                this.find.selection_range = Some((start, end));
+            }
+            this.find.index = 0;
+            this.jump_to_find(0);
+        });
+    }
+
+    fn toggle_find_preserve_case(&mut self) {
+        self.find.preserve_case = !self.find.preserve_case;
     }
 
     fn toggle_find_case(&mut self) {
@@ -1889,10 +1920,47 @@ impl Workbench {
         }
         let idx = self.find.index.min(matches.len() - 1);
         let m = matches[idx].clone();
-        let replacement = self.find.replace.clone();
+        let base = crate::model::document::normalize_newlines(&self.find.replace);
+        let replacement = if self.find.preserve_case {
+            let matched = self
+                .active_doc()
+                .map(|open| open.doc.slice(m.start, m.end))
+                .unwrap_or_default();
+            crate::model::document::preserve_case_replace(&matched, &base)
+        } else {
+            base
+        };
+        let old_sel_end = if self.find.in_selection {
+            self.find
+                .selection_range
+                .and_then(|(_, end)| self.active_doc().map(|open| open.doc.offset_of(end)))
+        } else {
+            None
+        };
+        let mut delta: isize = replacement.chars().count() as isize;
+        if let Some(open) = self.active_doc() {
+            let removed = open
+                .doc
+                .offset_of(m.end)
+                .saturating_sub(open.doc.offset_of(m.start));
+            delta -= removed as isize;
+        }
         if let Some(open) = self.active_doc_mut() {
             open.doc.apply_edit(m.start, m.end, &replacement);
             open.refresh_max_line_cols();
+        }
+        if let (Some((start, _)), Some(old_end)) = (self.find.selection_range, old_sel_end) {
+            let new_end = if delta >= 0 {
+                old_end.saturating_add(delta as usize)
+            } else {
+                old_end.saturating_sub((-delta) as usize)
+            };
+            if let Some(pos) = self
+                .active_doc()
+                .map(|open| open.doc.position_of_offset(new_end))
+            {
+                self.find.selection_range = Some((start, pos));
+            }
         }
         let after = self.find_matches();
         if after.is_empty() {
@@ -1915,18 +1983,64 @@ impl Workbench {
             self.status_message = Some("No results to replace".to_string());
             return;
         }
-        let replacement =
-            crate::model::document::normalize_newlines(&self.find.replace);
+        let base = crate::model::document::normalize_newlines(&self.find.replace);
+        let preserve_case = self.find.preserve_case;
+        let old_sel_end = if self.find.in_selection {
+            self.find
+                .selection_range
+                .and_then(|(_, end)| self.active_doc().map(|open| open.doc.offset_of(end)))
+        } else {
+            None
+        };
+        let mut total_delta: isize = 0;
+        let mut replacements: Vec<String> = Vec::with_capacity(matches.len());
+        {
+            let open = self.active_doc();
+            for m in matches.iter() {
+                let replacement = if preserve_case {
+                    let matched = open
+                        .map(|o| o.doc.slice(m.start, m.end))
+                        .unwrap_or_default();
+                    crate::model::document::preserve_case_replace(&matched, &base)
+                } else {
+                    base.clone()
+                };
+                if let Some(o) = open {
+                    let removed = o
+                        .doc
+                        .offset_of(m.end)
+                        .saturating_sub(o.doc.offset_of(m.start));
+                    total_delta += replacement.chars().count() as isize - removed as isize;
+                }
+                replacements.push(replacement);
+            }
+        }
         let count = matches.len();
-        let selection_after =
-            Selection::new(TextDocument::end_of_text(matches[0].start, &replacement));
+        let selection_after = Selection::new(TextDocument::end_of_text(
+            matches[0].start,
+            &replacements[0],
+        ));
         let edits: Vec<(Position, Position, &str)> = matches
             .iter()
-            .map(|m| (m.start, m.end, replacement.as_str()))
+            .zip(replacements.iter())
+            .map(|(m, replacement)| (m.start, m.end, replacement.as_str()))
             .collect();
         if let Some(open) = self.active_doc_mut() {
             open.doc.apply_edits_atomic(&edits, selection_after);
             open.refresh_max_line_cols();
+        }
+        if let (Some((start, _)), Some(old_end)) = (self.find.selection_range, old_sel_end) {
+            let new_end = if total_delta >= 0 {
+                old_end.saturating_add(total_delta as usize)
+            } else {
+                old_end.saturating_sub((-total_delta) as usize)
+            };
+            if let Some(pos) = self
+                .active_doc()
+                .map(|open| open.doc.position_of_offset(new_end))
+            {
+                self.find.selection_range = Some((start, pos));
+            }
         }
         let after = self.find_matches();
         if after.is_empty() {
@@ -1949,6 +2063,8 @@ impl Workbench {
                 "c" => self.toggle_find_case(),
                 "w" => self.toggle_find_whole_word(),
                 "r" => self.toggle_find_regex(),
+                "l" => self.toggle_find_in_selection(),
+                "p" => self.toggle_find_preserve_case(),
                 _ => {}
             }
             cx.notify();
@@ -2873,6 +2989,8 @@ impl Workbench {
         let find_case = self.find.case_sensitive;
         let find_whole_word = self.find.whole_word;
         let find_regex = self.find.regex;
+        let find_in_selection = self.find.in_selection;
+        let find_preserve_case = self.find.preserve_case;
         let find_index = self.find.index;
         let find_replace_open = self.find.replace_open;
         let find_replace = self.find.replace.clone();
@@ -2976,12 +3094,25 @@ impl Workbench {
             if find_count > 0 {
                 find_current = find_index.min(find_count - 1);
                 for (mi, m) in matches.iter().enumerate() {
-                    if m.start.line >= first_line && m.start.line <= last_line {
-                        find_by_line.entry(m.start.line).or_default().push((
-                            m.start.col,
-                            m.end.col,
-                            mi == find_current,
-                        ));
+                    if m.end.line < first_line || m.start.line > last_line {
+                        continue;
+                    }
+                    let line_start = m.start.line.max(first_line);
+                    let line_end = m.end.line.min(last_line);
+                    for line in line_start..=line_end {
+                        let sc = if line == m.start.line { m.start.col } else { 0 };
+                        let ec = if line == m.end.line {
+                            m.end.col
+                        } else {
+                            self.docs[idx].doc.line_len(line)
+                        };
+                        if ec <= sc {
+                            continue;
+                        }
+                        find_by_line
+                            .entry(line)
+                            .or_default()
+                            .push((sc, ec, mi == find_current));
                     }
                 }
             }
@@ -4200,6 +4331,16 @@ impl Workbench {
             } else {
                 "find-toggle"
             };
+            let selection_class = if find_in_selection {
+                "find-toggle on"
+            } else {
+                "find-toggle"
+            };
+            let preserve_case_class = if find_preserve_case {
+                "find-toggle on"
+            } else {
+                "find-toggle"
+            };
             let replace_toggle_class = if find_replace_open {
                 "find-toggle text-toggle on"
             } else {
@@ -4283,6 +4424,36 @@ impl Workbench {
                                     }),
                                 )
                                 .child(".*"),
+                        )
+                        .child(
+                            div()
+                                .id("find-toggle-selection")
+                                .class(selection_class)
+                                .title("Find in Selection")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_find_in_selection();
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("Sel"),
+                        )
+                        .child(
+                            div()
+                                .id("find-toggle-preserve-case")
+                                .class(preserve_case_class)
+                                .title("Preserve Case")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_find_preserve_case();
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("AB"),
                         )
                         .child(
                             div()

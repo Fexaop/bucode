@@ -167,6 +167,7 @@ pub struct FindCache {
     pub case_sensitive: bool,
     pub whole_word: bool,
     pub regex: bool,
+    pub selection: Option<(Position, Position)>,
     pub matches: Rc<Vec<FindMatch>>,
 }
 
@@ -1894,6 +1895,12 @@ pub struct FindState {
     pub replace_open: bool,
     pub replace: String,
     pub focus_replace: bool,
+    /// Restrict matching to the captured editor selection.
+    pub in_selection: bool,
+    /// Editor range captured when Find in Selection was enabled.
+    pub selection_range: Option<(Position, Position)>,
+    /// Project the match's casing onto replacement text.
+    pub preserve_case: bool,
 }
 
 #[derive(Clone, Copy, Debug)]

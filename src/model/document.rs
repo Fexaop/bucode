@@ -130,6 +130,49 @@ pub struct FindOptions {
     pub case_sensitive: bool,
     pub whole_word: bool,
     pub regex: bool,
+    /// Restrict matches to a range (Find in Selection).
+    pub selection: Option<(Position, Position)>,
+}
+
+/// Apply VS Code style Preserve Case replacement: the matched text's casing
+/// classification (all lower, all upper, or Title case) is projected onto the
+/// replacement. Mixed-case inputs leave the replacement untouched.
+pub fn preserve_case_replace(matched: &str, replacement: &str) -> String {
+    let mut letters = matched.chars().filter(|c| c.is_alphabetic());
+    let Some(first) = letters.next() else {
+        return replacement.to_string();
+    };
+    let first_upper = first.is_uppercase();
+    let first_lower = first.is_lowercase();
+    let mut all_upper = first_upper;
+    let mut all_lower = first_lower;
+    let mut rest_lower = true;
+    for ch in letters {
+        if ch.is_uppercase() {
+            all_lower = false;
+            rest_lower = false;
+        } else if ch.is_lowercase() {
+            all_upper = false;
+        } else {
+            rest_lower = false;
+        }
+    }
+    if all_upper {
+        return replacement.to_uppercase();
+    }
+    if all_lower {
+        return replacement.to_lowercase();
+    }
+    if first_upper && rest_lower {
+        let mut chars = replacement.chars();
+        if let Some(first) = chars.next() {
+            return first
+                .to_uppercase()
+                .chain(chars)
+                .collect::<String>();
+        }
+    }
+    replacement.to_string()
 }
 
 #[inline]
@@ -1195,37 +1238,49 @@ impl TextDocument {
             case_sensitive,
             whole_word,
             regex,
+            selection,
         } = options;
+        let selection = selection.map(|(a, b)| if a <= b { (a, b) } else { (b, a) });
+        let in_bounds = |start: Position, end: Position| {
+            selection.is_none_or(|(sel_start, sel_end)| start >= sel_start && end <= sel_end)
+        };
         if regex {
+            // Regex search runs over the whole document so patterns can span
+            // newlines; `m` keeps `^`/`$` matching line boundaries as VS Code's
+            // find regex does.
             let pattern: Cow<'_, str> = if case_sensitive {
-                Cow::Borrowed(query)
+                Cow::Owned(format!("(?m){query}"))
             } else {
-                Cow::Owned(format!("(?i){query}"))
+                Cow::Owned(format!("(?mi){query}"))
             };
             let Ok(regex) = fancy_regex::Regex::new(&pattern) else {
                 return out;
             };
-            self.rope.for_each_line_while(|li, line| {
-                for found in regex.find_iter(line).flatten() {
-                    let (bstart, bend) = (found.start(), found.end());
-                    if bend <= bstart {
-                        continue;
-                    }
-                    if whole_word && !is_word_boundary(line, bstart, bend) {
-                        continue;
-                    }
-                    let start_col = line[..bstart].chars().count();
-                    let end_col = line[..bend].chars().count();
-                    out.push(FindMatch {
-                        start: Position::new(li, start_col),
-                        end: Position::new(li, end_col),
-                    });
-                    if out.len() >= limit {
-                        return false;
-                    }
+            let text = self.rope.text();
+            let mut last_byte = 0usize;
+            let mut last_char = 0usize;
+            for found in regex.find_iter(&text).flatten() {
+                let (bstart, bend) = (found.start(), found.end());
+                if bend <= bstart {
+                    continue;
                 }
-                true
-            });
+                if whole_word && !is_word_boundary(&text, bstart, bend) {
+                    continue;
+                }
+                let char_start = last_char + text[last_byte..bstart].chars().count();
+                let char_end = char_start + text[bstart..bend].chars().count();
+                last_byte = bend;
+                last_char = char_end;
+                let start = self.position_of_offset(char_start);
+                let end = self.position_of_offset(char_end);
+                if !in_bounds(start, end) {
+                    continue;
+                }
+                out.push(FindMatch { start, end });
+                if out.len() >= limit {
+                    break;
+                }
+            }
             return out;
         }
         let ascii_ci = !case_sensitive && query.is_ascii();
@@ -1266,10 +1321,13 @@ impl TextDocument {
                         from = bend.max(bstart + 1);
                         continue;
                     }
-                    out.push(FindMatch {
-                        start: Position::new(li, bstart),
-                        end: Position::new(li, bend),
-                    });
+                    let start = Position::new(li, bstart);
+                    let end = Position::new(li, bend);
+                    if !in_bounds(start, end) {
+                        from = bend.max(bstart + 1);
+                        continue;
+                    }
+                    out.push(FindMatch { start, end });
                     if out.len() >= limit {
                         return false;
                     }
@@ -1297,12 +1355,13 @@ impl TextDocument {
                     if whole_word && !is_word_boundary(line, bstart, bend) {
                         continue;
                     }
-                    out.push(FindMatch {
-                        start: Position::new(li, start_col),
-                        end: Position::new(li, end_col),
-                    });
-                    if out.len() >= limit {
-                        return false;
+                    let start = Position::new(li, start_col);
+                    let end = Position::new(li, end_col);
+                    if in_bounds(start, end) {
+                        out.push(FindMatch { start, end });
+                        if out.len() >= limit {
+                            return false;
+                        }
                     }
                 }
                 return true;
@@ -1364,12 +1423,13 @@ impl TextDocument {
                         continue;
                     }
                 }
-                out.push(FindMatch {
-                    start: Position::new(li, start_col),
-                    end: Position::new(li, end_col),
-                });
-                if out.len() >= limit {
-                    return false;
+                let start = Position::new(li, start_col);
+                let end = Position::new(li, end_col);
+                if in_bounds(start, end) {
+                    out.push(FindMatch { start, end });
+                    if out.len() >= limit {
+                        return false;
+                    }
                 }
             }
             true
@@ -6075,6 +6135,7 @@ mod tests {
                 case_sensitive: true,
                 whole_word: true,
                 regex: false,
+                ..Default::default()
             },
             100,
         );
@@ -6183,6 +6244,106 @@ mod tests {
                 (Position::new(0, 13), Position::new(0, 18)),
             ]
         );
+    }
+
+    #[test]
+    fn find_regex_spans_lines_and_preserves_unicode_positions() {
+        let d = doc("start\nfoo\nbar\nend Ä\nfoo\nEND");
+        let spans = |matches: Vec<FindMatch>| -> Vec<(Position, Position)> {
+            matches.into_iter().map(|m| (m.start, m.end)).collect()
+        };
+        let multiline = d.find_all_with_options(
+            r"start\nfoo\nbar",
+            FindOptions {
+                regex: true,
+                ..Default::default()
+            },
+            10,
+        );
+        assert_eq!(
+            spans(multiline),
+            vec![(Position::new(0, 0), Position::new(2, 3))]
+        );
+        // ^ and $ remain line anchors in the whole-document regex path.
+        let anchors = d.find_all_with_options(
+            "^foo$",
+            FindOptions {
+                regex: true,
+                case_sensitive: true,
+                ..Default::default()
+            },
+            10,
+        );
+        assert_eq!(
+            spans(anchors),
+            vec![
+                (Position::new(1, 0), Position::new(1, 3)),
+                (Position::new(4, 0), Position::new(4, 3)),
+            ]
+        );
+        // Non-ASCII characters before a match map to character columns.
+        let unicode = d.find_all_with_options(
+            r"Ä\nfoo",
+            FindOptions {
+                regex: true,
+                case_sensitive: true,
+                ..Default::default()
+            },
+            10,
+        );
+        assert_eq!(
+            spans(unicode),
+            vec![(Position::new(3, 4), Position::new(4, 3))]
+        );
+    }
+
+    #[test]
+    fn find_in_selection_restricts_literal_and_regex_matches() {
+        let d = doc("foo x foo\nfoo foo\nfoo");
+        let spans = |matches: Vec<FindMatch>| -> Vec<(Position, Position)> {
+            matches.into_iter().map(|m| (m.start, m.end)).collect()
+        };
+        let selection = Some((Position::new(0, 6), Position::new(2, 1)));
+        let literal = d.find_all_with_options(
+            "foo",
+            FindOptions {
+                selection,
+                ..Default::default()
+            },
+            10,
+        );
+        assert_eq!(
+            spans(literal),
+            vec![
+                (Position::new(0, 6), Position::new(0, 9)),
+                (Position::new(1, 0), Position::new(1, 3)),
+                (Position::new(1, 4), Position::new(1, 7)),
+            ]
+        );
+        let regex = d.find_all_with_options(
+            r"foo\s+foo",
+            FindOptions {
+                regex: true,
+                selection: Some((Position::new(0, 0), Position::new(1, 7))),
+                ..Default::default()
+            },
+            10,
+        );
+        assert_eq!(
+            spans(regex),
+            vec![(Position::new(0, 6), Position::new(1, 3))]
+        );
+    }
+
+    #[test]
+    fn preserve_case_replace_projects_match_casing() {
+        use super::preserve_case_replace;
+        assert_eq!(preserve_case_replace("foo", "Bar"), "bar");
+        assert_eq!(preserve_case_replace("FOO", "bar"), "BAR");
+        assert_eq!(preserve_case_replace("Foo", "bar baz"), "Bar baz");
+        assert_eq!(preserve_case_replace("fooBar", "baz"), "baz");
+        assert_eq!(preserve_case_replace("123", "x"), "x");
+        assert_eq!(preserve_case_replace("ÄÖ", "ä"), "Ä");
     }
 
     #[test]

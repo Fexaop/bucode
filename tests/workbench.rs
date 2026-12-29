@@ -19585,6 +19585,139 @@ fn find_widget_whole_word_and_regex_toggles() {
 }
 
 #[test]
+fn find_in_selection_and_preserve_case_replace() {
+    use bucode::model::document::Selection;
+
+    let dir = temp_dir("find-parity");
+    let file = dir.join("sample.txt");
+    std::fs::write(&file, "foo Foo FOO\nfoo\nfoo\n").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+
+        // Selecting the first two lines then enabling Find in Selection limits
+        // matching to the captured range.
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_selection(
+                Position::new(0, 0),
+                Position::new(1, 3),
+            );
+        });
+        cx.draw(w);
+        cx.simulate_key_with(w, "", "f", true, false);
+        cx.draw(w);
+        let b = cx
+            .element_bounds(w, "find-toggle-selection")
+            .expect("selection toggle");
+        cx.simulate_click(w, b.origin.x + 4.0, b.origin.y + 4.0);
+        cx.draw(w);
+        assert!(wb(&h, cx).find.in_selection);
+        assert_eq!(
+            wb(&h, cx).find.selection_range,
+            Some((Position::new(0, 0), Position::new(1, 3)))
+        );
+        type_str(cx, w, "foo");
+        cx.draw(w);
+        assert_eq!(
+            wb(&h, cx).active_doc().unwrap().doc.selection,
+            Selection::between(Position::new(0, 0), Position::new(0, 3))
+        );
+        // Stepping visits the third in-selection match then wraps, skipping
+        // the final line outside the captured range.
+        cx.simulate_key(w, "", "F3");
+        cx.draw(w);
+        assert_eq!(
+            wb(&h, cx).active_doc().unwrap().doc.selection,
+            Selection::between(Position::new(0, 4), Position::new(0, 7))
+        );
+        cx.simulate_key(w, "", "F3");
+        cx.draw(w);
+        assert_eq!(
+            wb(&h, cx).active_doc().unwrap().doc.selection,
+            Selection::between(Position::new(0, 8), Position::new(0, 11))
+        );
+        cx.simulate_key(w, "", "F3");
+        cx.draw(w);
+        assert_eq!(
+            wb(&h, cx).active_doc().unwrap().doc.selection,
+            Selection::between(Position::new(1, 0), Position::new(1, 3))
+        );
+        cx.simulate_key(w, "", "F3");
+        cx.draw(w);
+        assert_eq!(
+            wb(&h, cx).active_doc().unwrap().doc.selection,
+            Selection::between(Position::new(0, 0), Position::new(0, 3))
+        );
+        // Toggle selection off and replace all with preserve case enabled.
+        let b = cx
+            .element_bounds(w, "find-toggle-selection")
+            .expect("selection toggle");
+        cx.simulate_click(w, b.origin.x + 4.0, b.origin.y + 4.0);
+        cx.draw(w);
+        assert!(!wb(&h, cx).find.in_selection);
+
+        // Open the replace row from the existing case-insensitive "foo" query.
+        let b = cx
+            .element_bounds(w, "find-toggle-replace")
+            .expect("replace toggle");
+        cx.simulate_click(w, b.origin.x + 4.0, b.origin.y + 4.0);
+        cx.draw(w);
+        type_str(cx, w, "bar");
+        cx.draw(w);
+        let b = cx
+            .element_bounds(w, "find-toggle-preserve-case")
+            .expect("preserve case toggle");
+        cx.simulate_click(w, b.origin.x + 4.0, b.origin.y + 4.0);
+        cx.draw(w);
+        assert!(wb(&h, cx).find.preserve_case);
+        let b = cx
+            .element_bounds(w, "find-replace-all")
+            .expect("replace all button");
+        cx.simulate_click(w, b.origin.x + 8.0, b.origin.y + 8.0);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.text(), "bar Bar BAR\nbar\nbar\n");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn multiline_regex_find_and_command_aliases() {
+    let dir = temp_dir("find-multiline");
+    let file = dir.join("sample.txt");
+    std::fs::write(&file, "start\nmiddle\nend\n").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("actions.find", window, cx);
+        });
+        cx.draw(w);
+        assert!(wb(&h, cx).find.open);
+        assert!(!wb(&h, cx).find.replace_open);
+        h.update(cx, |wb, _, _| {
+            wb.find.query = r"start\nmiddle".to_string();
+            wb.find.regex = true;
+            wb.find.index = 0;
+        });
+        cx.simulate_key(w, "", "F3");
+        cx.draw(w);
+        assert_eq!(
+            wb(&h, cx).active_doc().unwrap().doc.selection,
+            bucode::model::document::Selection::between(
+                Position::new(0, 0),
+                Position::new(1, 6)
+            )
+        );
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.startFindReplaceAction", window, cx);
+        });
+        cx.draw(w);
+        assert!(wb(&h, cx).find.replace_open);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn replace_all_is_a_single_undo_step() {
     let dir = temp_dir("replace-all-undo");
     let file = dir.join("sample.txt");
