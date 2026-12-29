@@ -277,10 +277,10 @@ Code clone. Current limitations include:
   are declined cleanly; compound child sessions page variables and
   `preLaunchTask` runs named shell/process tasks from `tasks.json` (including
   nested `dependsOn` and compound task chains, with `dependsOrder: "sequence"`
-  barriers and `"parallel"` fan-out in concurrent task terminals) or extension
-  task providers before launch, though platform-specific task overrides and
-  extension-provider `dependsOn` composition are not implemented; `command`
-  inputs require an extension-host command.
+  barriers and `"parallel"` fan-out in concurrent task terminals, and per-task
+  `windows`/`osx`/`linux` command/args/options overrides) or extension task
+  providers before launch, though extension-provider `dependsOn` composition is
+  not implemented; `command` inputs require an extension-host command.
 - Editor groups support nested horizontal/vertical grids (Split Editor Right/
   Down). Language features depend on the configured LSP server or extension
   provider. Folding and syntax resynchronization are heuristic in some cases.

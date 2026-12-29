@@ -345,7 +345,9 @@ render through the same row mapping as the primary.
 - `model::task::parse_tasks_json` / `load_task_definitions` parse named
   shell/process tasks from `.vscode/tasks.json` and `.bucode/tasks.json`
   (`.bucode` overrides by label) including command/args, `options.cwd`,
-  `options.env`, shell override, `isBackground`, `dependsOn` (string, array or
+  `options.env`, shell override, `isBackground`, per-task platform overrides
+  (`windows`/`osx`/`linux` replace command/type/args and merge options),
+  legacy top-level platform `tasks` blocks, `dependsOn` (string, array or
   `{ label }` entries), `dependsOrder`, and workspace/file/input variable
   substitution when launched. Tasks with `dependsOn` and no command are
   recognized as compound tasks. `resolve_task_plan_tree` builds a dependency
@@ -368,11 +370,11 @@ render through the same row mapping as the primary.
   task providers (`vscode.tasks.fetchTasks`/`executeTask`).
 - Limits: task terminals are rendered as a tab strip but do not support split
   panes; extension-provider tasks have no `dependsOn`/compound composition;
-  there are no platform-specific task overrides or local `tasks.json` problem
-  matcher registration; there is no built-in problem matcher catalog (only
-  extension-contributed definitions), no `relatedInformation` captures, and
-  `onDidStartTaskProcess` is not emitted. Custom task definitions are passed to
-  the callback without `${...}` variable substitution.
+  there is no local `tasks.json` problem matcher registration; there is no
+  built-in problem matcher catalog (only extension-contributed definitions), no
+  `relatedInformation` captures, and `onDidStartTaskProcess` is not emitted.
+  Custom task definitions are passed to the callback without `${...}` variable
+  substitution.
 
 ## Debugger
 
@@ -809,9 +811,10 @@ render through the same row mapping as the primary.
   supports integrated PTYs, detached `external` execution and null env removal,
   `startDebugging` resolves launch inputs and inline/named compounds into child
   sessions, and other reverse DAP requests are declined cleanly. Tasks support
-  `tasks.json` `dependsOn`/compound sequencing with parallel `dependsOrder`
-  and concurrent task terminals, though platform-specific task overrides and
-  extension-provider task dependency composition remain unimplemented. `launch.json` variables resolve at session start; persisted
+  `tasks.json` `dependsOn`/compound sequencing with parallel `dependsOrder`,
+  concurrent task terminals, and per-task `windows`/`osx`/`linux` command
+  overrides, though extension-provider task dependency composition remains
+  unimplemented. `launch.json` variables resolve at session start; persisted
   breakpoints restore before the next session and resend to the adapter.
 - Opening and saving files remain synchronous; opening a 25 MiB file takes
   ~100 ms. Search, git, LSP, PTY, watcher, extension host and autosave are

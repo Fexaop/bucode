@@ -211,7 +211,46 @@ fn task_string_list(value: Option<&Value>) -> Vec<String> {
     }
 }
 
-fn parse_task_definition(value: &Value) -> Option<TaskDefinition> {
+/// Host platform key used to select `windows`/`osx`/`linux` blocks in
+/// `.vscode/tasks.json`. The explicit enum keeps parsing deterministic in
+/// tests and lets callers reason about all three platforms on any host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskPlatform {
+    Windows,
+    MacOs,
+    Linux,
+}
+
+impl TaskPlatform {
+    pub fn current() -> Self {
+        if cfg!(target_os = "windows") {
+            Self::Windows
+        } else if cfg!(target_os = "macos") {
+            Self::MacOs
+        } else {
+            Self::Linux
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Windows => "windows",
+            Self::MacOs => "osx",
+            Self::Linux => "linux",
+        }
+    }
+}
+
+fn task_env_string(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text.clone()),
+        Value::Number(number) => Some(number.to_string()),
+        Value::Bool(flag) => Some(flag.to_string()),
+        _ => None,
+    }
+}
+
+fn parse_task_definition(value: &Value, platform: TaskPlatform) -> Option<TaskDefinition> {
     let obj = value.as_object()?;
     let hidden = obj
         .get("hidden")
@@ -250,11 +289,8 @@ fn parse_task_definition(value: &Value) -> Option<TaskDefinition> {
         .and_then(Value::as_object)
         .map(|map| {
             map.iter()
-                .filter_map(|(key, value)| match value {
-                    Value::String(text) => Some((key.clone(), text.clone())),
-                    Value::Number(number) => Some((key.clone(), number.to_string())),
-                    Value::Bool(flag) => Some((key.clone(), flag.to_string())),
-                    _ => None,
+                .filter_map(|(key, value)| {
+                    task_env_string(value).map(|text| (key.clone(), text))
                 })
                 .collect()
         })
@@ -286,7 +322,7 @@ fn parse_task_definition(value: &Value) -> Option<TaskDefinition> {
         .filter(|order| !order.is_empty())
         .unwrap_or("parallel")
         .to_ascii_lowercase();
-    Some(TaskDefinition {
+    let mut task = TaskDefinition {
         label,
         kind,
         command_line: None,
@@ -301,22 +337,111 @@ fn parse_task_definition(value: &Value) -> Option<TaskDefinition> {
         hidden,
         depends_on,
         depends_order,
-    })
+    };
+    if let Some(overrides) = obj.get(platform.key()).and_then(Value::as_object) {
+        apply_platform_override(&mut task, overrides);
+    }
+    Some(task)
 }
 
-/// Parse a JSONC `tasks.json` file into task definitions.
+/// Apply VS Code's per-task platform override semantics: `command`, `type`
+/// and `args` replace the base values, while `options` merges (`cwd` and
+/// `shell` fields override individually, `env` entries merge over the base).
+fn apply_platform_override(task: &mut TaskDefinition, overrides: &serde_json::Map<String, Value>) {
+    if let Some(kind) = overrides
+        .get("type")
+        .and_then(Value::as_str)
+        .map(str::to_ascii_lowercase)
+    {
+        if kind == "process" {
+            task.kind = "process".to_string();
+        } else if kind == "shell" {
+            task.kind = "shell".to_string();
+        }
+    }
+    if let Some(command) = overrides.get("command").and_then(Value::as_str) {
+        task.command = Some(command.to_string());
+    }
+    if overrides.contains_key("args") {
+        task.args = task_string_list(overrides.get("args"));
+    }
+    let Some(options) = overrides.get("options").and_then(Value::as_object) else {
+        return;
+    };
+    if let Some(cwd) = options
+        .get("cwd")
+        .and_then(Value::as_str)
+        .filter(|cwd| !cwd.is_empty())
+    {
+        task.cwd = Some(PathBuf::from(cwd));
+    }
+    if let Some(env) = options.get("env").and_then(Value::as_object) {
+        for (key, value) in env {
+            if let Some(text) = task_env_string(value) {
+                task.env.insert(key.clone(), text);
+            }
+        }
+    }
+    match options.get("shell").or_else(|| options.get("shellPath")) {
+        Some(Value::String(text)) if !text.trim().is_empty() => {
+            task.shell_path = Some(text.clone());
+        }
+        Some(Value::Object(map)) => {
+            if let Some(executable) = map
+                .get("executable")
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+            {
+                task.shell_path = Some(executable.to_string());
+            }
+            if map.contains_key("args") {
+                task.shell_args = task_string_list(map.get("args"));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Parse a JSONC `tasks.json` file for the current host platform.
 pub fn parse_tasks_json(text: &str) -> Result<Vec<TaskDefinition>, String> {
+    parse_tasks_json_for_platform(text, TaskPlatform::current())
+}
+
+/// Parse a JSONC `tasks.json` file while selecting a fixed platform override.
+pub fn parse_tasks_json_for_platform(
+    text: &str,
+    platform: TaskPlatform,
+) -> Result<Vec<TaskDefinition>, String> {
     let value = parse_jsonc(text).map_err(|e| format!("{e}"))?;
-    let tasks = value
+    let mut tasks = value
         .get("tasks")
         .and_then(Value::as_array)
         .map(|items| {
             items
                 .iter()
-                .filter_map(parse_task_definition)
+                .filter_map(|item| parse_task_definition(item, platform))
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
+    // Legacy top-level platform task blocks override tasks by label and add
+    // any platform-only entries, matching VS Code's legacy task assignment.
+    if let Some(platform_tasks) = value
+        .get(platform.key())
+        .and_then(Value::as_object)
+        .and_then(|platform| platform.get("tasks"))
+        .and_then(Value::as_array)
+    {
+        for task in platform_tasks
+            .iter()
+            .filter_map(|item| parse_task_definition(item, platform))
+        {
+            if let Some(existing) = tasks.iter_mut().find(|item| item.label == task.label) {
+                *existing = task;
+            } else {
+                tasks.push(task);
+            }
+        }
+    }
     Ok(tasks)
 }
 
@@ -1305,6 +1430,123 @@ mod tests {
         let err = resolve_task_plan(&dir, "A").unwrap_err();
         assert!(err.contains("unknown task 'Nope'"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn platform_overrides_replace_command_args_and_merge_options() {
+        let text = r#"{
+            "version": "2.0.0",
+            "tasks": [
+                {
+                    "label": "Build",
+                    "type": "shell",
+                    "command": "base",
+                    "args": ["base-arg"],
+                    "options": {
+                        "cwd": "base-dir",
+                        "env": { "KEEP": "1", "MODE": "base" },
+                        "shell": { "executable": "/bin/sh", "args": ["-c"] }
+                    },
+                    "windows": {
+                        "type": "process",
+                        "command": "cmd.exe",
+                        "args": ["/C", "build"],
+                        "options": {
+                            "cwd": "win-dir",
+                            "env": { "MODE": "windows", "EXTRA": 2 },
+                            "shell": { "executable": "cmd.exe" }
+                        }
+                    },
+                    "osx": {
+                        "command": "/bin/zsh",
+                        "args": ["mac"],
+                        "options": { "env": { "MODE": "mac" } }
+                    },
+                    "linux": {
+                        "command": "bash",
+                        "args": ["-e", "make"],
+                        "options": {
+                            "cwd": "linux-dir",
+                            "env": { "MODE": "linux" },
+                            "shell": { "args": ["-lc"] }
+                        }
+                    }
+                },
+                {
+                    "label": "Run",
+                    "type": "process",
+                    "command": "base-run"
+                }
+            ],
+            "windows": { "tasks": [{ "label": "Legacy", "command": "win-legacy" }] },
+            "osx": { "tasks": [{ "label": "Legacy", "command": "mac-legacy" }] },
+            "linux": {
+                "tasks": [
+                    { "label": "Legacy", "command": "linux-legacy" },
+                    { "label": "Run", "command": "linux-run" }
+                ]
+            }
+        }"#;
+
+        let windows = parse_tasks_json_for_platform(text, TaskPlatform::Windows).unwrap();
+        let build = windows.iter().find(|task| task.label == "Build").unwrap();
+        assert_eq!(build.kind, "process");
+        assert_eq!(build.command.as_deref(), Some("cmd.exe"));
+        assert_eq!(build.args, vec!["/C", "build"]);
+        assert_eq!(build.cwd.as_deref(), Some(Path::new("win-dir")));
+        assert_eq!(build.env.get("KEEP").map(String::as_str), Some("1"));
+        assert_eq!(build.env.get("MODE").map(String::as_str), Some("windows"));
+        assert_eq!(build.env.get("EXTRA").map(String::as_str), Some("2"));
+        assert_eq!(build.shell_path.as_deref(), Some("cmd.exe"));
+        assert_eq!(build.shell_args, vec!["-c"]);
+        assert!(
+            windows
+                .iter()
+                .any(|task| task.label == "Legacy"
+                    && task.command.as_deref() == Some("win-legacy"))
+        );
+        assert!(
+            windows
+                .iter()
+                .any(|task| task.label == "Run"
+                    && task.command.as_deref() == Some("base-run"))
+        );
+
+        let mac = parse_tasks_json_for_platform(text, TaskPlatform::MacOs).unwrap();
+        let build = mac.iter().find(|task| task.label == "Build").unwrap();
+        assert_eq!(build.kind, "shell");
+        assert_eq!(build.command.as_deref(), Some("/bin/zsh"));
+        assert_eq!(build.args, vec!["mac"]);
+        assert_eq!(build.cwd.as_deref(), Some(Path::new("base-dir")));
+        assert_eq!(build.env.get("KEEP").map(String::as_str), Some("1"));
+        assert_eq!(build.env.get("MODE").map(String::as_str), Some("mac"));
+        assert_eq!(build.shell_path.as_deref(), Some("/bin/sh"));
+        assert_eq!(build.shell_args, vec!["-c"]);
+        assert!(
+            mac.iter()
+                .any(|task| task.label == "Legacy"
+                    && task.command.as_deref() == Some("mac-legacy"))
+        );
+
+        let linux = parse_tasks_json_for_platform(text, TaskPlatform::Linux).unwrap();
+        let build = linux.iter().find(|task| task.label == "Build").unwrap();
+        assert_eq!(build.command.as_deref(), Some("bash"));
+        assert_eq!(build.args, vec!["-e", "make"]);
+        assert_eq!(build.cwd.as_deref(), Some(Path::new("linux-dir")));
+        assert_eq!(build.env.get("KEEP").map(String::as_str), Some("1"));
+        assert_eq!(build.env.get("MODE").map(String::as_str), Some("linux"));
+        assert_eq!(build.shell_path.as_deref(), Some("/bin/sh"));
+        assert_eq!(build.shell_args, vec!["-lc"]);
+        let legacy = linux.iter().find(|task| task.label == "Legacy").unwrap();
+        assert_eq!(legacy.command.as_deref(), Some("linux-legacy"));
+        let run = linux.iter().find(|task| task.label == "Run").unwrap();
+        assert_eq!(run.kind, "shell");
+        assert_eq!(run.command.as_deref(), Some("linux-run"));
+
+        assert_eq!(
+            parse_tasks_json(text).unwrap(),
+            parse_tasks_json_for_platform(text, TaskPlatform::current()).unwrap()
+        );
     }
 
     #[test]
