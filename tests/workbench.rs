@@ -12497,6 +12497,101 @@ fn move_editor_commands_change_groups_and_collapse_empty_source() {
 }
 
 #[test]
+fn explorer_open_to_side_opens_file_in_new_group_without_duplicating_docs() {
+    let dir = temp_dir("explorer-open-side");
+    let a = dir.join("a.py");
+    let b = dir.join("b.py");
+    std::fs::write(&a, "def a():\n    return 1\n").unwrap();
+    std::fs::write(&b, "def b():\n    return 2\n").unwrap();
+    let cfg = temp_config("explorer-open-side");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&a), &cfg);
+        let w = h.id;
+
+        // Explorer context menu exposes Open to the Side and executes it
+        // through VS Code's command id.
+        h.update(cx, |wb, _, cx| {
+            wb.focus = bucode::workbench::FocusArea::Explorer;
+            wb.workspace.selected = Some(b.clone());
+            wb.context_menu = Some(bucode::workbench::ContextMenuState {
+                x: 0.0,
+                y: 0.0,
+                target: bucode::workbench::ContextMenuTarget::Explorer {
+                    path: b.clone(),
+                    is_dir: false,
+                },
+                submenus: Vec::new(),
+            });
+            cx.notify();
+        });
+        cx.draw(w);
+        let item = cx
+            .element_bounds(w, "context-menu-explorer.open_to_side")
+            .expect("explorer context menu Open to the Side");
+        cx.simulate_click(
+            w,
+            item.origin.x + 10.0,
+            item.origin.y + item.size.height / 2.0,
+        );
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs.len(), 2);
+            assert_eq!(wb.active, Some(1));
+            assert_eq!(wb.focus, bucode::workbench::FocusArea::Editor);
+            let split = wb.split.as_ref().expect("open to side creates a split");
+            assert_eq!(split.groups.len(), 2);
+            assert_eq!(split.active_group, 1);
+            assert_eq!(split.groups[0].tabs, vec![0]);
+            assert_eq!(split.groups[1].tabs, vec![1]);
+            assert_eq!(wb.docs[1].doc.path.as_deref(), Some(b.as_path()));
+        }
+        assert!(cx.element_bounds(w, "editor-group-0").is_some());
+        assert!(cx.element_bounds(w, "editor-group-1").is_some());
+
+        // Running the VS Code alias while focused in the editor opens the
+        // active file to the side in another group, reusing its document.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("explorer.openToSide", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs.len(), 2, "existing doc must not be duplicated");
+            let split = wb.split.as_ref().unwrap();
+            assert_eq!(split.groups.len(), 3);
+            assert_eq!(split.active_group, 2);
+            assert_eq!(split.groups[2].tabs, vec![1]);
+            assert_eq!(wb.active, Some(1));
+        }
+
+        // Selecting a folder reports a status message instead of opening a
+        // phantom editor or splitting further.
+        h.update(cx, |wb, _, _| {
+            wb.focus = bucode::workbench::FocusArea::Explorer;
+            wb.workspace.selected = Some(dir.clone());
+        });
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("explorer.open_to_side", window, cx);
+        });
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs.len(), 2);
+            assert_eq!(wb.split.as_ref().unwrap().groups.len(), 3);
+            assert!(
+                wb.status_message
+                    .as_deref()
+                    .is_some_and(|m| m.contains("Folders cannot be opened")),
+                "status={:?}",
+                wb.status_message
+            );
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn tab_drag_reorders_single_group_and_moves_between_groups() {
     let dir = temp_dir("tab-drag");
     let a = dir.join("a.py");

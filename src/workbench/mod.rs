@@ -4830,6 +4830,84 @@ impl Workbench {
         self.focus = FocusArea::Explorer;
     }
 
+    /// Open the Explorer selection (or the active file outside Explorer)
+    /// beside the current editor group, matching VS Code's `explorer.openToSide`.
+    fn open_explorer_resource_to_side(&mut self) {
+        let Some(path) = self.explorer_target_path() else {
+            self.status_message = Some("Select a file to open to the side".into());
+            return;
+        };
+        if path.is_dir() {
+            self.status_message = Some("Folders cannot be opened in the editor".into());
+            return;
+        }
+        self.sync_navigation_location(navigation::NavReason::Normal);
+        let path = path.canonicalize().unwrap_or(path);
+        let original_len = self.docs.len();
+        let original_active = self.active;
+        let idx = if let Some(i) = self
+            .docs
+            .iter()
+            .position(|o| o.doc.path.as_deref() == Some(path.as_path()))
+        {
+            if !self.ensure_doc_hydrated(i) {
+                self.status_message = Some(format!("Cannot open {}", path.display()));
+                return;
+            }
+            i
+        } else {
+            match TextDocument::open(&path) {
+                Ok(doc) => {
+                    let idx = self.docs.len();
+                    self.docs.push(OpenDoc::fresh(doc, 0.0, 0.0, None));
+                    idx
+                }
+                Err(e) => {
+                    self.status_message = Some(format!("Cannot open {}: {}", path.display(), e));
+                    return;
+                }
+            }
+        };
+        if self.split.is_none() && original_len > 0 {
+            self.split = Some(EditorSplit::single(
+                (0..original_len).collect(),
+                original_active.filter(|&i| i < original_len),
+            ));
+        }
+        if let Some(split) = self.split.as_mut() {
+            let group = split.active_group.min(split.groups.len().saturating_sub(1));
+            let new_group = split.groups.len();
+            split.split_group(group, Some(idx), SplitOrientation::Horizontal);
+            split.active_group = new_group;
+            split.sync_legacy();
+        }
+        self.active = Some(idx);
+        self.active_webview = None;
+        self.settings_open = false;
+        self.focus = FocusArea::Editor;
+        self.find.index = 0;
+        self.workspace.reveal(&path);
+        if !self.char_measured {
+            self.probe_attempts = 0;
+        }
+        self.schedule_session_save();
+    }
+
+    /// Resource used by Explorer-originated file commands: the selected item
+    /// while the Explorer has focus, otherwise the active editor's file.
+    fn explorer_target_path(&self) -> Option<PathBuf> {
+        if self.focus == FocusArea::Explorer {
+            self.workspace
+                .selected
+                .clone()
+                .or_else(|| self.active_doc().and_then(|open| open.doc.path.clone()))
+        } else {
+            self.active_doc()
+                .and_then(|open| open.doc.path.clone())
+                .or_else(|| self.workspace.selected.clone())
+        }
+    }
+
     fn save_as_prompt(&mut self) {
         let Some(idx) = self.active else { return };
         if !self.ensure_doc_hydrated(idx) {
@@ -4936,6 +5014,7 @@ impl Workbench {
                 self.workspace.collapse_all();
             }
             "explorer.reveal_active_file" => self.reveal_active_file_in_explorer(),
+            "explorer.open_to_side" => self.open_explorer_resource_to_side(),
             "explorer.copy_path" => self.copy_resource_path(false, window),
             "explorer.copy_relative_path" => self.copy_resource_path(true, window),
             "edit.undo" => {
@@ -6375,15 +6454,7 @@ impl Workbench {
     /// Copy the focused Explorer selection (or active file) path to the
     /// clipboard, mirroring VS Code's Copy Path and Copy Relative Path.
     fn copy_resource_path(&mut self, relative: bool, window: &mut Window) {
-        let path = if self.focus == FocusArea::Explorer {
-            self.workspace
-                .selected
-                .clone()
-                .or_else(|| self.active_doc().and_then(|open| open.doc.path.clone()))
-        } else {
-            self.active_doc().and_then(|open| open.doc.path.clone())
-        };
-        let Some(path) = path else {
+        let Some(path) = self.explorer_target_path() else {
             return;
         };
         let text = if relative {

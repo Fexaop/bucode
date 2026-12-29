@@ -8400,6 +8400,7 @@ impl Workbench {
             ContextMenuTarget::Explorer { .. } => (
                 "explorer/context",
                 &[
+                    ("explorer.open_to_side", "0_open@10"),
                     ("explorer.new_file", "1_modification@10"),
                     ("explorer.new_folder", "1_modification@20"),
                     ("explorer.rename", "2_rename@10"),
