@@ -1040,6 +1040,17 @@ html, body {
   overflow: hidden;
 }
 
+.tabs-scroll {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: row;
+  align-items: stretch;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+
 .tabs-bar.drop-target {
   background: var(--hover);
 }

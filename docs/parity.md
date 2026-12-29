@@ -259,7 +259,7 @@ and `onDidChangeConfiguration` coverage for every key remain `partial`/`gap`.
 | Activity bar, sidebar, status bar, title bar menus | implemented | Visibility toggles, menu bar modes, zen mode, panel maximize. |
 | Editor groups, split/move/close | implemented | Horizontal/vertical splits, group focus, close group, move tab commands. |
 | Tab drag/reorder | implemented | Pointer drag reorders single-group tabs and moves tabs between split groups with a drop marker; empty source groups collapse. |
-| Tab overflow scrolling | gap | Tab bar still clips instead of scrolling/overflowing into the tab list. |
+| Tab overflow scrolling | implemented | Tab strip scrolls horizontally with the wheel and reveals the active tab on activation; bar actions stay pinned. |
 | Explorer file operations | partial | Create/rename/delete/copy path/reveal active; duplicate/open-to-side/reveal-in-OS/multi-select gaps. |
 | Workspace search and replace | implemented | Filters, include/exclude, regex/whole-word/preserve-case, background replace, atomic writes. |
 | Search editor | gap | Workspace search only; no dedicated search editor. |

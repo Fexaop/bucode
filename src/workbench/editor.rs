@@ -2177,9 +2177,29 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        let active_tab = if self.settings_open || self.active_webview.is_some() {
+            None
+        } else if let Some(split) = self.split.as_ref() {
+            self.active
+                .filter(|&idx| idx < self.docs.len())
+                .map(|idx| (split.active_group, idx))
+        } else {
+            self.active
+                .filter(|&idx| idx < self.docs.len())
+                .map(|idx| (0, idx))
+        };
+        if let Some(key) = active_tab {
+            if self.last_active_tab != Some(key) {
+                self.last_active_tab = Some(key);
+                self.tab_scroll_pending = Some(key);
+                self.tab_scroll_retry = 0;
+            }
+        } else {
+            self.last_active_tab = None;
+        }
         if self.split.is_some() && !self.settings_open && self.active_webview.is_none() {
             let mut col = div().class("editor-col");
-            col = col.child(self.render_editor_groups(cx));
+            col = col.child(self.render_editor_groups(window, cx));
             if self.panel_shown() {
                 col = col.child(self.render_panel_resizer(cx));
                 col = col.child(self.render_panel(window, cx));
@@ -2188,7 +2208,7 @@ impl Workbench {
         }
         let mut col = div().class("editor-col");
         if self.tabs_visible() {
-            col = col.child(self.render_tabs(cx));
+            col = col.child(self.render_tabs(window, cx));
         }
         if self.settings_open {
             col = col.child(self.render_settings_view(cx));
@@ -2224,7 +2244,7 @@ impl Workbench {
         col
     }
 
-    fn render_editor_groups(&mut self, cx: &mut Context<Self>) -> Div {
+    fn render_editor_groups(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         // Move the layout out for the frame instead of cloning every group,
         // tab list, and weight vector. No synchronous render path reads
         // `self.split`; event listeners only read it after it is restored.
@@ -2236,6 +2256,7 @@ impl Workbench {
         let root = self.render_editor_layout_node(
             &split.layout,
             &split,
+            window,
             &mut horizontal_resizers,
             &mut vertical_resizers,
             cx,
@@ -2248,6 +2269,7 @@ impl Workbench {
         &mut self,
         node: &EditorLayout,
         split: &EditorSplit,
+        window: &mut Window,
         horizontal_resizers: &mut usize,
         vertical_resizers: &mut usize,
         cx: &mut Context<Self>,
@@ -2277,6 +2299,7 @@ impl Workbench {
                     left_peer,
                     top_peer,
                     tabs,
+                    window,
                     cx,
                 )
                 .style(css!("min-width: 0; min-height: 0;"))
@@ -2306,6 +2329,7 @@ impl Workbench {
                         .render_editor_layout_node(
                             child,
                             split,
+                            window,
                             horizontal_resizers,
                             vertical_resizers,
                             cx,
@@ -2408,6 +2432,7 @@ impl Workbench {
         left_peer: bool,
         top_peer: bool,
         tabs: &[usize],
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let mut class = String::from("editor-group");
@@ -2431,7 +2456,7 @@ impl Workbench {
                 }),
             );
         if self.tabs_visible() {
-            pane = pane.child(self.render_group_tabs(group, tabs, idx, cx));
+            pane = pane.child(self.render_group_tabs(group, tabs, idx, window, cx));
         }
         if self.breadcrumbs_visible() {
             pane = pane.child(self.render_breadcrumbs_for(idx, cx));
@@ -2444,13 +2469,68 @@ impl Workbench {
         pane
     }
 
+    /// Reveal the active tab horizontally inside its group's scroll strip.
+    /// Uses the previous frame's bounds, so a newly added tab retries once
+    /// after it has been laid out.
+    fn reveal_pending_tab(
+        &mut self,
+        window: &mut Window,
+        group: usize,
+        split: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((pending_group, doc)) = self.tab_scroll_pending else {
+            return;
+        };
+        if pending_group != group {
+            return;
+        }
+        let bar_id = format!("tabs-scroll-{group}");
+        let tab_id = if split {
+            format!("tab-{group}-{doc}")
+        } else {
+            format!("tab-{doc}")
+        };
+        let (Some(bar), Some(tab)) = (window.bounds_of(&bar_id), window.bounds_of(&tab_id))
+        else {
+            if self.tab_scroll_retry < 2 {
+                self.tab_scroll_retry += 1;
+                cx.notify();
+            } else {
+                self.tab_scroll_pending = None;
+                self.tab_scroll_retry = 0;
+            }
+            return;
+        };
+        let (current, _) = window.scroll_offset(&bar_id);
+        let bar_left = bar.origin.x;
+        let bar_right = bar_left + bar.size.width;
+        let tab_left = tab.origin.x;
+        let tab_right = tab_left + tab.size.width;
+        let target = if tab_left < bar_left {
+            current + (tab_left - bar_left)
+        } else if tab_right > bar_right {
+            current + (tab_right - bar_right)
+        } else {
+            current
+        }
+        .max(0.0);
+        if (target - current).abs() > 0.5 {
+            window.set_scroll_offset(&bar_id, target, 0.0);
+        }
+        self.tab_scroll_pending = None;
+        self.tab_scroll_retry = 0;
+    }
+
     fn render_group_tabs(
         &mut self,
         group: usize,
         tabs: &[usize],
         active_idx: Option<usize>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        self.reveal_pending_tab(window, group, true, cx);
         let drop_index = self.tab_drag.as_ref().and_then(|drag| {
             (drag.active && drag.drop_group == Some(group))
                 .then_some(drag.drop_index)
@@ -2461,16 +2541,16 @@ impl Workbench {
         } else {
             "tabs-bar"
         };
-        let mut bar = div()
-            .id(format!("tabs-bar-{group}"))
-            .class(bar_class);
+        let mut scroll = div()
+            .id(format!("tabs-scroll-{group}"))
+            .class("tabs-scroll");
         let mut visual = 0usize;
         for &i in tabs {
             if i >= self.docs.len() {
                 continue;
             }
             if drop_index == Some(visual) {
-                bar = bar.child(div().class("tab-drop-marker"));
+                scroll = scroll.child(div().class("tab-drop-marker"));
             }
             let active = active_idx == Some(i);
             let name = self.doc_display_name(i);
@@ -2525,14 +2605,17 @@ impl Workbench {
                     )
                     .child(icons::icon(icons::CLOSE)),
             );
-            bar = bar.child(tab);
+            scroll = scroll.child(tab);
             visual += 1;
         }
         if drop_index == Some(visual) {
-            bar = bar.child(div().class("tab-drop-marker"));
+            scroll = scroll.child(div().class("tab-drop-marker"));
         }
-        bar = bar.child(div().class("tabs-spacer"));
-        bar.child(self.render_tab_actions(group, active_idx, cx))
+        div()
+            .id(format!("tabs-bar-{group}"))
+            .class(bar_class)
+            .child(scroll)
+            .child(self.render_tab_actions(group, active_idx, cx))
     }
 
     fn render_tab_actions(
@@ -2671,7 +2754,7 @@ impl Workbench {
             }))
     }
 
-    fn render_tabs(&mut self, cx: &mut Context<Self>) -> Div {
+    fn render_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let drop_index = self.tab_drag.as_ref().and_then(|drag| {
             (drag.active && drag.drop_group == Some(0))
                 .then_some(drag.drop_index)
@@ -2682,13 +2765,14 @@ impl Workbench {
         } else {
             "tabs-bar"
         };
-        let mut bar = div().id("tabs-bar-0").class(bar_class);
+        self.reveal_pending_tab(window, 0, false, cx);
+        let mut scroll = div().id("tabs-scroll-0").class("tabs-scroll");
         let settings_open = self.settings_open;
         let webview_active = self.active_webview.is_some();
         let mut visual = 0usize;
         for i in 0..self.docs.len() {
             if drop_index == Some(visual) {
-                bar = bar.child(div().class("tab-drop-marker"));
+                scroll = scroll.child(div().class("tab-drop-marker"));
             }
             let active = !settings_open && !webview_active && self.active == Some(i);
             let name = self.doc_display_name(i);
@@ -2744,15 +2828,15 @@ impl Workbench {
                     )
                     .child(icons::icon(icons::CLOSE)),
             );
-            bar = bar.child(tab);
+            scroll = scroll.child(tab);
             visual += 1;
         }
         if drop_index == Some(visual) {
-            bar = bar.child(div().class("tab-drop-marker"));
+            scroll = scroll.child(div().class("tab-drop-marker"));
         }
         if settings_open {
             let class = if settings_open { "tab active" } else { "tab" };
-            bar = bar.child(
+            scroll = scroll.child(
                 div()
                     .id("tab-settings")
                     .class(class)
@@ -2793,7 +2877,7 @@ impl Workbench {
             let pid_click = panel_id.clone();
             let pid_menu = panel_id.clone();
             let pid_close = panel_id.clone();
-            bar = bar.child(
+            scroll = scroll.child(
                 div()
                     .id(format!("tab-webview-{panel_id}"))
                     .class(class)
@@ -2841,13 +2925,16 @@ impl Workbench {
                     ),
             );
         }
-        bar = bar.child(div().class("tabs-spacer"));
         let tab_doc = if settings_open || self.active_webview.is_some() {
             None
         } else {
             self.active
         };
-        bar.child(self.render_tab_actions(0, tab_doc, cx))
+        div()
+            .id("tabs-bar-0")
+            .class(bar_class)
+            .child(scroll)
+            .child(self.render_tab_actions(0, tab_doc, cx))
     }
 
     fn scope_symbol_header(line: &str) -> Option<String> {

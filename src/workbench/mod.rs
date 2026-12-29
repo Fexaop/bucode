@@ -2096,6 +2096,12 @@ pub struct Workbench {
     pub tab_drag: Option<TabDrag>,
     tab_bar_rects: Vec<TabRect>,
     tab_rects: Vec<(usize, usize, TabRect)>,
+    /// Active editor whose tab should be revealed in a horizontally scrolled
+    /// tab strip on the next render. Kept as a one-shot request so idle frames
+    /// do not query layout bounds.
+    pub tab_scroll_pending: Option<(usize, usize)>,
+    tab_scroll_retry: u8,
+    last_active_tab: Option<(usize, usize)>,
     pub focus: FocusArea,
     pub overlay: Overlay,
     pub menu: Option<CommandGroup>,
@@ -2404,6 +2410,9 @@ impl Workbench {
             tab_drag: None,
             tab_bar_rects: Vec::new(),
             tab_rects: Vec::new(),
+            tab_scroll_pending: None,
+            tab_scroll_retry: 0,
+            last_active_tab: None,
             focus: FocusArea::Editor,
             overlay: Overlay::None,
             menu: None,

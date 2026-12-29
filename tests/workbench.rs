@@ -12609,6 +12609,76 @@ fn tab_drag_reorders_single_group_and_moves_between_groups() {
 }
 
 #[test]
+fn tab_overflow_scrolls_and_reveals_the_active_tab() {
+    let dir = temp_dir("tab-overflow");
+    let cfg = temp_config("tab-overflow");
+    let mut paths = Vec::new();
+    for i in 0..24 {
+        let p = dir.join(format!("file-{i:02}.txt"));
+        std::fs::write(&p, format!("file {i}\n")).unwrap();
+        paths.push(p);
+    }
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&paths[0]), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, _, cx| {
+            for p in paths.iter().skip(1) {
+                wb.load_file(p);
+            }
+            cx.notify();
+        });
+        cx.draw(w);
+        cx.draw(w);
+        let scroll = cx
+            .element_bounds(w, "tabs-scroll-0")
+            .expect("tab scroll container");
+        let active = cx
+            .element_bounds(w, "tab-23")
+            .expect("last active tab");
+        assert!(
+            active.origin.x >= scroll.origin.x - 0.5
+                && active.origin.x + active.size.width <= scroll.origin.x + scroll.size.width + 0.5,
+            "active tab should be scrolled into view: tab={active:?} bar={scroll:?}"
+        );
+        let first = cx.element_bounds(w, "tab-0").expect("first tab");
+        let first_before = first.origin.x;
+
+        // Wheel over the tab strip scrolls it horizontally.
+        cx.simulate_scroll(
+            w,
+            scroll.origin.x + scroll.size.width * 0.5,
+            scroll.origin.y + scroll.size.height * 0.5,
+            -8,
+        );
+        cx.draw(w);
+        let first = cx.element_bounds(w, "tab-0").expect("first tab");
+        assert!(
+            first.origin.x < first_before - 1.0,
+            "wheel should scroll leftwards: before={first_before}, after={}",
+            first.origin.x
+        );
+
+        // Activating the first document reveals it again.
+        h.update(cx, |wb, _, cx| {
+            wb.activate_doc(0);
+            cx.notify();
+        });
+        cx.draw(w);
+        cx.draw(w);
+        let scroll = cx.element_bounds(w, "tabs-scroll-0").unwrap();
+        let first = cx.element_bounds(w, "tab-0").unwrap();
+        assert!(
+            first.origin.x >= scroll.origin.x - 0.5
+                && first.origin.x + first.size.width <= scroll.origin.x + scroll.size.width + 0.5,
+            "activated tab should be revealed: tab={first:?} bar={scroll:?}"
+        );
+        assert!(wb(&h, cx).tab_scroll_pending.is_none());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn supports_more_than_two_editor_groups_with_focus_resize_close_and_remap() {
     let dir = temp_dir("split-many");
     let a = dir.join("a.py");
