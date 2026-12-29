@@ -312,6 +312,43 @@ impl OpenDoc {
         self.code_lenses_by_line = by_line;
     }
 
+    /// Replace one resolved code lens in place, keeping the cached line index
+    /// in sync without rebuilding it from every lens on the document.
+    pub(super) fn replace_code_lens(
+        &mut self,
+        version: u64,
+        index: usize,
+        lens: CodeLensSpan,
+    ) -> bool {
+        let old_line = {
+            let Some((cached_version, lenses)) = self.code_lenses.as_mut() else {
+                return false;
+            };
+            if *cached_version != version || index >= lenses.len() {
+                return false;
+            }
+            let old_line = lenses[index].line;
+            lenses[index] = lens.clone();
+            old_line
+        };
+        for line in [old_line, lens.line] {
+            let Some((_, lenses)) = self.code_lenses.as_ref() else {
+                return false;
+            };
+            let entries: Vec<CodeLensSpan> = lenses
+                .iter()
+                .filter(|entry| entry.line == line)
+                .cloned()
+                .collect();
+            if entries.is_empty() {
+                self.code_lenses_by_line.remove(&line);
+            } else {
+                self.code_lenses_by_line.insert(line, entries);
+            }
+        }
+        true
+    }
+
     pub fn restored(
         mut doc: TextDocument,
         anchor: Position,
@@ -1660,6 +1697,10 @@ pub struct InlayHintSpan {
 }
 
 /// One decodable code lens with its command target.
+///
+/// An unresolved lens returned by a server with `codeLensProvider.resolveProvider`
+/// has an empty `command` and carries opaque `data` until `codeLens/resolve`
+/// fills in the command.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CodeLensSpan {
     pub line: usize,
@@ -1669,6 +1710,7 @@ pub struct CodeLensSpan {
     pub title: String,
     pub command: String,
     pub arguments: Vec<serde_json::Value>,
+    pub data: Option<serde_json::Value>,
 }
 
 /// One decoded semantic token applied over syntax highlighting.

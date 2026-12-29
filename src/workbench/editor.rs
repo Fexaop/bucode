@@ -292,6 +292,9 @@ fn inlay_width(hint: &InlayHintSpan) -> usize {
 }
 
 fn code_lens_width(lens: &CodeLensSpan) -> usize {
+    if lens.command.is_empty() {
+        return 0;
+    }
     // "▶ " + title + one-cell gap between lenses.
     lens.title.chars().count() + 3
 }
@@ -3883,6 +3886,9 @@ impl Workbench {
             let lens_shift_cells: usize = row_lenses.iter().map(code_lens_width).sum();
             let mut lens_x = text_left;
             for (lens_idx, lens) in row_lenses.iter().enumerate() {
+                if lens.command.is_empty() {
+                    continue;
+                }
                 let command = lens.command.clone();
                 let arguments = lens.arguments.clone();
                 let title = format!("▶ {}", lens.title);

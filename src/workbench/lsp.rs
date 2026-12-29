@@ -45,6 +45,7 @@ use super::{
 
 const MAX_COMPLETION_ROWS: usize = 12;
 const MAX_CODE_LENSES: usize = 5000;
+const MAX_CODE_LENS_RESOLVES: usize = 64;
 const MAX_CODE_LENS_TITLE_BYTES: usize = 1024;
 const MAX_CODE_LENS_COMMAND_BYTES: usize = 4096;
 const MAX_CODE_LENS_ARGS: usize = 64;
@@ -3716,6 +3717,76 @@ impl Workbench {
         }
     }
 
+    fn request_unresolved_code_lenses(
+        &mut self,
+        idx: usize,
+        version: u64,
+        path: &Path,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = self.docs[idx].doc.language;
+        let Some(client) = self.lsp_clients.get(&lang).cloned() else {
+            return;
+        };
+        if !client.capabilities().code_lens_resolve {
+            return;
+        }
+        let Some((cached_version, lenses)) = self.docs[idx].code_lenses.as_ref() else {
+            return;
+        };
+        if *cached_version != version {
+            return;
+        }
+        let pending: Vec<(usize, serde_json::Value)> = lenses
+            .iter()
+            .enumerate()
+            .filter(|(_, lens)| lens.command.is_empty())
+            .filter_map(|(index, lens)| {
+                let data = lens.data.clone()?;
+                let start_text = self.docs[idx].doc.line(lens.line);
+                let end_text = self
+                    .docs[idx]
+                    .doc
+                    .line(lens.end_line.min(self.docs[idx].doc.line_count().saturating_sub(1)));
+                Some((
+                    index,
+                    json!({
+                        "range": {
+                            "start": {
+                                "line": lens.line,
+                                "character": utf16_col(&start_text, lens.col),
+                            },
+                            "end": {
+                                "line": lens.end_line,
+                                "character": utf16_col(&end_text, lens.end_col),
+                            },
+                        },
+                        "data": data,
+                    }),
+                ))
+            })
+            .take(MAX_CODE_LENS_RESOLVES)
+            .collect();
+        for (index, payload) in pending {
+            client.request(
+                "codeLens/resolve",
+                payload,
+                LspRequestTag::CodeLensResolve {
+                    path: path.to_path_buf(),
+                    version,
+                    index,
+                },
+            );
+        }
+        if !self.docs[idx]
+            .code_lenses
+            .as_ref()
+            .is_some_and(|(_, lenses)| lenses.iter().all(|lens| !lens.command.is_empty()))
+        {
+            cx.notify();
+        }
+    }
+
     pub(super) fn activate_inlay_hint(
         &mut self,
         line: usize,
@@ -4396,6 +4467,34 @@ impl Workbench {
                 }
                 let lenses = parse_code_lenses(&value, &self.docs[idx].doc);
                 self.docs[idx].set_code_lenses(version, lenses);
+                self.request_unresolved_code_lenses(idx, version, &path, cx);
+            }
+            LspRequestTag::CodeLensResolve {
+                path,
+                version,
+                index,
+            } => {
+                let value = match result {
+                    Ok(value) => value,
+                    Err(error) => {
+                        if self.active_doc_version_matches(&path, version) {
+                            self.status_message = Some(format!("Code lens resolve failed: {error}"));
+                        }
+                        return;
+                    }
+                };
+                let Some(idx) = self.doc_idx_current_version(&path, version) else {
+                    return;
+                };
+                let Some(resolved) = parse_code_lens(&value, &self.docs[idx].doc) else {
+                    return;
+                };
+                if resolved.command.is_empty() {
+                    return;
+                }
+                if self.docs[idx].replace_code_lens(version, index, resolved) {
+                    cx.notify();
+                }
             }
             LspRequestTag::ExecuteCommand { command } => match result {
                 Ok(_) => self.status_message = Some(format!("Command completed: {command}")),
@@ -5077,7 +5176,8 @@ fn truncate_feature_string(text: &str, max_bytes: usize) -> String {
 }
 
 /// Decode normalized code lenses into line/character spans clipped to the
-/// document. Lenses without a command target are ignored.
+/// document. A lens without a command is kept only when it carries resolve
+/// `data`; otherwise it has no target and is ignored.
 pub(super) fn parse_code_lenses(
     result: &serde_json::Value,
     doc: &TextDocument,
@@ -5089,98 +5189,103 @@ pub(super) fn parse_code_lenses(
     else {
         return Vec::new();
     };
-    let line_count = doc.line_count();
     let mut lenses = Vec::with_capacity(items.len().min(1024));
     for item in items {
         if lenses.len() >= MAX_CODE_LENSES {
             break;
         }
-        let Some(range) = item.get("range") else {
+        let Some(lens) = parse_code_lens(item, doc) else {
             continue;
         };
-        let Some(start) = range.get("start") else {
-            continue;
-        };
-        let Some(end) = range.get("end") else {
-            continue;
-        };
-        let Some(line) = start.get("line").and_then(serde_json::Value::as_u64) else {
-            continue;
-        };
-        let Some(character) = start
-            .get("character")
-            .and_then(serde_json::Value::as_u64)
-        else {
-            continue;
-        };
-        let Some(command) = item.get("command") else {
-            continue;
-        };
-        let Some(command_id) = command
-            .get("command")
-            .and_then(serde_json::Value::as_str)
-            .filter(|id| !id.is_empty())
-        else {
-            continue;
-        };
-        let title = command
-            .get("title")
-            .and_then(serde_json::Value::as_str)
-            .filter(|title| !title.is_empty())
-            .unwrap_or(command_id);
-        let title = truncate_feature_string(title, MAX_CODE_LENS_TITLE_BYTES);
-        let command_id = truncate_feature_string(command_id, MAX_CODE_LENS_COMMAND_BYTES);
-        let arguments = command
-            .get("arguments")
-            .and_then(serde_json::Value::as_array)
-            .map(|args| {
-                let mut kept = Vec::new();
-                let mut bytes = 0usize;
-                for arg in args.iter().take(MAX_CODE_LENS_ARGS) {
-                    let len = serde_json::to_string(arg)
-                        .map(|text| text.len())
-                        .unwrap_or(usize::MAX);
-                    if bytes.saturating_add(len) > MAX_CODE_LENS_ARGS_BYTES {
-                        break;
-                    }
-                    bytes = bytes.saturating_add(len);
-                    kept.push(arg.clone());
-                }
-                kept
-            })
-            .unwrap_or_default();
-        let line = line as usize;
-        if line >= line_count {
-            continue;
-        }
-        let end_line = end
-            .get("line")
-            .and_then(serde_json::Value::as_u64)
-            .map(|v| (v as usize).min(line_count.saturating_sub(1)))
-            .unwrap_or(line);
-        let end_character = end
-            .get("character")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(character);
-        let start_text = doc.line(line);
-        let end_text = doc.line(end_line);
-        let col = char_col_from_utf16(&start_text, character.min(u32::MAX as u64) as u32);
-        let end_col = char_col_from_utf16(
-            &end_text,
-            end_character.min(u32::MAX as u64) as u32,
-        );
-        lenses.push(CodeLensSpan {
-            line,
-            col,
-            end_line,
-            end_col,
-            title,
-            command: command_id,
-            arguments,
-        });
+        lenses.push(lens);
     }
     lenses.sort_by_key(|lens| (lens.line, lens.col));
     lenses
+}
+
+pub(super) fn parse_code_lens(
+    item: &serde_json::Value,
+    doc: &TextDocument,
+) -> Option<CodeLensSpan> {
+    let range = item.get("range")?;
+    let start = range.get("start")?;
+    let end = range.get("end")?;
+    let line = start.get("line").and_then(serde_json::Value::as_u64)? as usize;
+    let character = start
+        .get("character")
+        .and_then(serde_json::Value::as_u64)?;
+    let line_count = doc.line_count();
+    if line >= line_count {
+        return None;
+    }
+    let command = item.get("command").and_then(serde_json::Value::as_object);
+    let command_id = command
+        .and_then(|command| command.get("command"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|id| !id.is_empty());
+    let data = item
+        .get("data")
+        .filter(|value| !value.is_null())
+        .cloned();
+    if command_id.is_none() && data.is_none() {
+        return None;
+    }
+    let title = command
+        .and_then(|command| command.get("title"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|title| !title.is_empty())
+        .or(command_id)
+        .unwrap_or("");
+    let title = truncate_feature_string(title, MAX_CODE_LENS_TITLE_BYTES);
+    let command_id = match command_id {
+        Some(id) => truncate_feature_string(id, MAX_CODE_LENS_COMMAND_BYTES),
+        None => String::new(),
+    };
+    let arguments = command
+        .and_then(|command| command.get("arguments"))
+        .and_then(serde_json::Value::as_array)
+        .map(|args| {
+            let mut kept = Vec::new();
+            let mut bytes = 0usize;
+            for arg in args.iter().take(MAX_CODE_LENS_ARGS) {
+                let len = serde_json::to_string(arg)
+                    .map(|text| text.len())
+                    .unwrap_or(usize::MAX);
+                if bytes.saturating_add(len) > MAX_CODE_LENS_ARGS_BYTES {
+                    break;
+                }
+                bytes = bytes.saturating_add(len);
+                kept.push(arg.clone());
+            }
+            kept
+        })
+        .unwrap_or_default();
+    let end_line = end
+        .get("line")
+        .and_then(serde_json::Value::as_u64)
+        .map(|v| (v as usize).min(line_count.saturating_sub(1)))
+        .unwrap_or(line);
+    let end_character = end
+        .get("character")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(character);
+    let start_text = doc.line(line);
+    let end_text = doc.line(end_line);
+    let col = char_col_from_utf16(&start_text, character.min(u32::MAX as u64) as u32);
+    let end_col = char_col_from_utf16(
+        &end_text,
+        end_character.min(u32::MAX as u64) as u32,
+    );
+    Some(CodeLensSpan {
+        line,
+        col,
+        end_line,
+        end_col,
+        title,
+        command: command_id,
+        arguments,
+        data,
+    })
 }
 
 fn parse_inlay_command(item: &serde_json::Value) -> Option<(String, Vec<serde_json::Value>)> {
@@ -5895,12 +6000,16 @@ mod tests {
                     "command": {"command": "lens.fallback"}
                 },
                 {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}},
+                {
+                    "range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 2}},
+                    "data": {"label": "alpha"}
+                },
                 {"range": {"start": {"line": 9, "character": 0}, "end": {"line": 9, "character": 1}},
                  "command": {"title": "Out", "command": "lens.out"}}
             ]
         });
         let lenses = parse_code_lenses(&result, &doc);
-        assert_eq!(lenses.len(), 2);
+        assert_eq!(lenses.len(), 3);
         assert_eq!(lenses[0].line, 0);
         assert_eq!(lenses[0].col, 2);
         assert_eq!(lenses[0].end_line, 0);
@@ -5910,6 +6019,11 @@ mod tests {
         assert_eq!(lenses[0].arguments, vec![json!(1), json!("x")]);
         assert_eq!(lenses[1].line, 1);
         assert_eq!(lenses[1].title, "lens.fallback");
+        assert!(lenses[1].data.is_none());
+        assert_eq!(lenses[2].line, 1);
+        assert_eq!(lenses[2].col, 0);
+        assert!(lenses[2].command.is_empty());
+        assert_eq!(lenses[2].data, Some(json!({"label": "alpha"})));
         assert!(parse_code_lenses(&json!(null), &doc).is_empty());
     }
 

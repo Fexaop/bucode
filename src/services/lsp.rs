@@ -788,6 +788,11 @@ pub enum LspRequestTag {
         path: PathBuf,
         version: u64,
     },
+    CodeLensResolve {
+        path: PathBuf,
+        version: u64,
+        index: usize,
+    },
     ColorPresentation {
         path: PathBuf,
         range: LspRange,

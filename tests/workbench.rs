@@ -5582,6 +5582,7 @@ exports.activate = function () {
                     title: "Resolved alpha".into(),
                     command: "codelens.run".into(),
                     arguments: vec![serde_json::json!("resolved")],
+                    data: None,
                 }
             );
             assert_eq!(lenses[1].line, 0);
@@ -23713,6 +23714,67 @@ fn lsp_inlay_hint_actions_apply_edits_and_resolve() {
                 .contains("Applied inlay hint: : fix"),
             "status={:?}",
             wb(&h, cx).status_message
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn lsp_code_lens_resolve_fills_in_command() {
+    let dir = temp_dir("lsp-code-lens-resolve");
+    let file = dir.join("sample.py");
+    std::fs::write(&file, "fn resolve_me() {\n}\n").unwrap();
+    let cfg = temp_config("lsp-code-lens-resolve");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_lsp.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.lspServers": {{ "python": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.simulate_key_with(w, "", "s", true, false);
+        cx.draw(w);
+        let resolved = pump_until(cx, w, &h, timeout, |wb| {
+            let v = wb.docs[0].doc.version;
+            wb.docs[0].code_lenses.as_ref().is_some_and(|(lv, lenses)| {
+                *lv == v
+                    && lenses.len() == 1
+                    && lenses[0].command == "mock.run"
+                    && lenses[0].title == "Resolved lens resolve_me"
+            }) && wb
+                .lsp_output
+                .iter()
+                .any(|line| line.contains("code-lens-resolve:{\"name\": \"resolve_me\"}"))
+        });
+        assert!(
+            resolved,
+            "codeLens/resolve did not fill in the lens; status={:?} lenses={:?} output={:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).docs[0].code_lenses,
+            wb(&h, cx).lsp_output
+        );
+        cx.draw(w);
+        let lens = cx.element_bounds(w, "code-lens-0-0").unwrap();
+        cx.simulate_click(w, lens.origin.x + 8.0, lens.origin.y + 8.0);
+        cx.draw(w);
+        let ran = pump_until(cx, w, &h, timeout, |wb| {
+            wb.lsp_output
+                .iter()
+                .any(|line| line.contains("command:mock.run") && line.contains("lens-resolved"))
+        });
+        assert!(
+            ran,
+            "resolved code lens command did not run: {:?}",
+            wb(&h, cx).lsp_output
         );
     });
     let _ = std::fs::remove_dir_all(&dir);

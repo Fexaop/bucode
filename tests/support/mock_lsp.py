@@ -21,6 +21,9 @@ Speaks LSP over stdin/stdout (Content-Length framing) and implements:
 - textDocument/inlayHint (inferred types for "let" lines plus textEdits and
   resolve data for "hint_fix"/"hint_resolve" markers)
 - inlayHint/resolve (returns an edit replacing "hint_resolve" with "HINT_RESOLVED")
+- textDocument/codeLens (resolved "mock.run" lenses for "fn" lines plus an
+  unresolved "fn resolve_me" lens carrying data for codeLens/resolve)
+- codeLens/resolve (fills in the command for unresolved lenses)
 - workspace/executeCommand (logs "command:<command>:<arguments-json>" and succeeds)
 - workspace/configuration server->client request right after initialized
 """
@@ -283,7 +286,7 @@ def handle(msg):
                         "codeActionProvider": {"resolveProvider": True},
                         "foldingRangeProvider": True,
                         "inlayHintProvider": {"resolveProvider": True},
-                        "codeLensProvider": {"resolveProvider": False},
+                        "codeLensProvider": {"resolveProvider": True},
                         "semanticTokensProvider": {
                             "legend": {
                                 "tokenTypes": ["keyword", "variable", "function", "string", "comment", "number"],
@@ -718,18 +721,43 @@ def handle(msg):
                 name = line[3:].split("(")[0].strip() or "demo"
                 start = line.find(name)
                 end = start + len(name)
-                lenses.append({
-                    "range": {
-                        "start": {"line": li, "character": col_utf16(line, start)},
-                        "end": {"line": li, "character": col_utf16(line, end)},
-                    },
-                    "command": {
-                        "title": "Run " + name,
-                        "command": "mock.run",
-                        "arguments": ["lens", name],
-                    },
-                })
+                lens_range = {
+                    "start": {"line": li, "character": col_utf16(line, start)},
+                    "end": {"line": li, "character": col_utf16(line, end)},
+                }
+                if name == "resolve_me":
+                    lenses.append({
+                        "range": lens_range,
+                        "data": {"name": name},
+                    })
+                else:
+                    lenses.append({
+                        "range": lens_range,
+                        "command": {
+                            "title": "Run " + name,
+                            "command": "mock.run",
+                            "arguments": ["lens", name],
+                        },
+                    })
         send({"jsonrpc": "2.0", "id": mid, "result": lenses})
+        return
+
+    if method == "codeLens/resolve":
+        data = params.get("data") or {}
+        log("code-lens-resolve:" + json.dumps(data, sort_keys=True))
+        name = data.get("name", "demo")
+        send({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "range": params.get("range"),
+                "command": {
+                    "title": "Resolved lens " + str(name),
+                    "command": "mock.run",
+                    "arguments": ["lens-resolved", name],
+                },
+            },
+        })
         return
 
     if method == "workspace/executeCommand":

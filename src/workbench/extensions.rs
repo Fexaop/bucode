@@ -2039,6 +2039,7 @@ impl Workbench {
             | Tag::InlayHints { path, .. }
             | Tag::InlayHintResolve { path, .. }
             | Tag::CodeLenses { path, .. }
+            | Tag::CodeLensResolve { path, .. }
             | Tag::ColorPresentation { path, .. } => path,
             Tag::WorkspaceSymbol { .. } | Tag::ExecuteCommand { .. } => return None,
         })
