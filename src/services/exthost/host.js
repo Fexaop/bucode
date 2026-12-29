@@ -51,6 +51,53 @@ const HOST_DIR =
   import.meta.dir || nodePath.dirname(decodeURIComponent(new URL(import.meta.url).pathname));
 const SHIM_PATH = nodePath.join(HOST_DIR, 'vscode-shim.js');
 
+// Some extensions (e.g. custom CSS) locate VS Code's workbench HTML through
+// `globalThis._VSCODE_FILE_ROOT` / `env.appRoot`. Provide a stable virtual
+// installation root backed by writable user storage.
+let virtualAppRoot = null;
+function ensureVirtualAppRoot() {
+  if (virtualAppRoot) return virtualAppRoot;
+  const base = state.storageDir || HOST_DIR;
+  const root = nodePath.join(base, 'vscode-app');
+  virtualAppRoot = root;
+  globalThis._VSCODE_FILE_ROOT = root;
+  try {
+    const workbenchDir = nodePath.join(root, 'vs', 'code', 'electron-browser', 'workbench');
+    fs.mkdirSync(workbenchDir, { recursive: true });
+    const htmlPath = nodePath.join(workbenchDir, 'workbench.html');
+    if (!fs.existsSync(htmlPath)) {
+      fs.writeFileSync(
+        htmlPath,
+        '<!DOCTYPE html>\n<html><head><meta charset="UTF-8"></head><body></body></html>\n'
+      );
+    }
+    const productPath = nodePath.join(root, 'product.json');
+    if (!fs.existsSync(productPath)) {
+      const sourceProduct = nodePath.join(HOST_DIR, 'product.json');
+      try {
+        fs.copyFileSync(sourceProduct, productPath);
+      } catch (_err) {
+        fs.writeFileSync(
+          productPath,
+          JSON.stringify(
+            {
+              nameShort: 'bucode',
+              nameLong: 'bucode',
+              applicationName: 'bucode',
+              version: '1.151.0',
+            },
+            null,
+            2
+          )
+        );
+      }
+    }
+  } catch (_err) {
+    // Best-effort virtual install root; extensions can still activate without it.
+  }
+  return root;
+}
+
 const rawStdoutWrite = process.stdout.write.bind(process.stdout);
 const nodeUtil = require('node:util');
 
@@ -145,6 +192,7 @@ const state = {
   configMeta: {}, // full setting key -> contributed schema/metadata
   languageConfigDefaults: {}, // languageId -> { full key -> default }
   contextKeys: {}, // dynamically set context keys (setContext command)
+  publishedConfigKeys: {}, // config.<key> context keys sent to the workbench
   problemMatchers: new Map(),
   problemPatterns: new Map(),
   disabledExtensions: new Set(),
@@ -321,15 +369,15 @@ function fileWatcherMatches(watcher, pathValue) {
 
 // Stream workspace entries to workspaceContains matchers without building or
 // sorting the full list; `visit` returns true to stop once all candidates match.
-function walkWorkspaceEntries(root, visit) {
+async function walkWorkspaceEntries(root, visit) {
   const limit = 20000;
   let count = 0;
   let stop = false;
-  const walk = (dir, relBase) => {
+  const walk = async (dir, relBase) => {
     if (stop || count >= limit) return;
     let dirents;
     try {
-      dirents = fs.readdirSync(dir, { withFileTypes: true });
+      dirents = await fs.promises.readdir(dir, { withFileTypes: true });
     } catch (_err) {
       return;
     }
@@ -346,7 +394,7 @@ function walkWorkspaceEntries(root, visit) {
         isFile = entry.isFile();
         if (entry.isSymbolicLink()) {
           full = nodePath.join(dir, name);
-          const stat = fs.statSync(full);
+          const stat = await fs.promises.stat(full);
           isFile = stat.isFile();
           // Do not follow directory symlinks to avoid cycles.
         }
@@ -366,14 +414,15 @@ function walkWorkspaceEntries(root, visit) {
           return;
         }
         if (full === null) full = nodePath.join(dir, name);
-        walk(full, rel);
+        await walk(full, rel);
+        if (stop) return;
       }
     }
   };
-  walk(root, '');
+  await walk(root, '');
 }
 
-function activateWorkspaceContainsExtensions() {
+async function activateWorkspaceContainsExtensions() {
   if (!state.workspaceRoot) return;
   const patternCache = new Map();
   const candidates = [];
@@ -401,7 +450,8 @@ function activateWorkspaceContainsExtensions() {
   }
   if (candidates.length === 0) return;
   let remaining = candidates.length;
-  walkWorkspaceEntries(state.workspaceRoot, (entry) => {
+  await walkWorkspaceEntries(state.workspaceRoot, (entry) => {
+    if (hostShuttingDown) return true;
     for (const candidate of candidates) {
       if (!candidate.matched && candidate.matcher.test(entry)) {
         candidate.matched = true;
@@ -410,6 +460,7 @@ function activateWorkspaceContainsExtensions() {
     }
     return remaining === 0;
   });
+  if (hostShuttingDown) return;
   for (const candidate of candidates) {
     if (!candidate.matched) continue;
     activateExtension(candidate.ext).catch((err) =>
@@ -532,11 +583,13 @@ function getActiveSnapshot() {
 function putDocument(pathValue, languageId, text, version, selection) {
   const key = keyFor(pathValue);
   const existing = state.documents.get(key);
+  const nextText =
+    text === undefined || text === null ? (existing ? existing.text : '') : String(text);
   const doc = {
     path: pathValue === undefined || pathValue === null ? (existing ? existing.path : '') : pathValue,
     languageId: languageId !== undefined ? languageId : existing ? existing.languageId : 'plaintext',
     version: typeof version === 'number' ? version : existing ? existing.version : 1,
-    text: text === undefined || text === null ? (existing ? existing.text : '') : String(text),
+    text: nextText,
     selection:
       selection !== undefined
         ? normalizeSelection(selection)
@@ -544,6 +597,11 @@ function putDocument(pathValue, languageId, text, version, selection) {
           ? existing.selection
           : undefined,
   };
+  // Keep the incremental line index across metadata-only document updates
+  // (for example setActiveEditor selection updates) while the text is unchanged.
+  if (existing && existing._lineStarts && existing.text === nextText) {
+    doc._lineStarts = existing._lineStarts;
+  }
   state.documents.set(key, doc);
   return doc;
 }
@@ -698,6 +756,15 @@ function pendingUiRequest(requestId, event, token, cancelValue, legacy) {
 
 function treeIconToString(iconPath) {
   if (iconPath === undefined || iconPath === null) return undefined;
+  if (
+    typeof iconPath === 'object' &&
+    typeof iconPath.id === 'string' &&
+    iconPath.id.trim() &&
+    typeof iconPath.fsPath !== 'string' &&
+    typeof iconPath.path !== 'string'
+  ) {
+    return `$(${iconPath.id.trim()})`;
+  }
   if (typeof iconPath === 'string') return iconPath;
   if (typeof iconPath.fsPath === 'string') return iconPath.fsPath;
   if (typeof iconPath.path === 'string') return iconPath.path;
@@ -841,6 +908,46 @@ function lookupSettingKey(settings, key) {
   return { found: true, value: current };
 }
 
+function publishConfigContextKeys() {
+  if (!state.initialized) return;
+  ensureConfigContributions();
+  const keys = new Set([
+    ...Object.keys(state.configDefaults || {}),
+    ...Object.keys(state.configMeta || {}),
+  ]);
+  const settings =
+    state.settings && typeof state.settings === 'object' ? state.settings : {};
+  for (const key of Object.keys(settings)) {
+    if (typeof key === 'string' && key && !isUnsafeKey(key)) keys.add(key);
+  }
+  const published = state.publishedConfigKeys;
+  for (const key of keys) {
+    if (!key || isUnsafeKey(key)) continue;
+    let found = lookupSettingKey(settings, key);
+    if (!found.found) found = lookupSettingKey(state.configDefaults, key);
+    const fullKey = `config.${key}`;
+    if (!found.found || found.value === undefined) {
+      if (Object.prototype.hasOwnProperty.call(published, fullKey)) {
+        delete published[fullKey];
+        defineSafeKey(state.contextKeys, fullKey, false);
+        send({ type: 'contextKey', key: fullKey, value: false });
+      }
+      continue;
+    }
+    const safe = sanitizeJsonValue(found.value, new Set(), 0);
+    if (safe === undefined) continue;
+    if (
+      Object.prototype.hasOwnProperty.call(published, fullKey) &&
+      jsonValuesEqual(published[fullKey], safe)
+    ) {
+      continue;
+    }
+    defineSafeKey(published, fullKey, safe);
+    defineSafeKey(state.contextKeys, fullKey, safe);
+    send({ type: 'contextKey', key: fullKey, value: safe });
+  }
+}
+
 function jsonValuesEqual(a, b) {
   if (a === b) return true;
   if (a === null || b === null) return false;
@@ -864,6 +971,29 @@ function jsonValuesEqual(a, b) {
   return true;
 }
 
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function collectChangedSettingKeys(previous, next) {
+  const changed = [];
+  const walk = (left, right, prefix) => {
+    if (jsonValuesEqual(left, right)) return;
+    if (isPlainObject(left) && isPlainObject(right)) {
+      const keys = new Set([...Object.keys(left), ...Object.keys(right)]);
+      for (const key of keys) {
+        if (isUnsafeKey(key)) continue;
+        const path = prefix ? `${prefix}.${key}` : key;
+        walk(left[key], right[key], path);
+      }
+      return;
+    }
+    if (prefix) changed.push(prefix);
+  };
+  walk(previous || {}, next || {}, '');
+  return changed;
+}
+
 function applySettingValue(settings, key, value, isRemove) {
   if (!settings || typeof settings !== 'object') return false;
   if (!key || isUnsafeKey(key)) return false;
@@ -885,22 +1015,23 @@ function effectiveSettingsWithPending() {
   return effective;
 }
 
-function dispatchConfigurationChangedSafe() {
+function dispatchConfigurationChangedSafe(changedKeys) {
   try {
     if (bridge && bridge.dispatch && typeof bridge.dispatch.configurationChanged === 'function') {
-      bridge.dispatch.configurationChanged();
+      bridge.dispatch.configurationChanged(Array.isArray(changedKeys) ? changedKeys : []);
     }
   } catch (err) {
     log(`configuration change dispatch failed: ${describeError(err)}`);
   }
 }
 
-function reconcileEffectiveSettings(forceNotify) {
+function reconcileEffectiveSettings() {
   const next = effectiveSettingsWithPending();
-  const changed = !jsonValuesEqual(state.settings, next);
+  const changedKeys = collectChangedSettingKeys(state.settings, next);
   state.settings = next;
-  if (forceNotify || changed) dispatchConfigurationChangedSafe();
-  return changed;
+  publishConfigContextKeys();
+  if (changedKeys.length > 0) dispatchConfigurationChangedSafe(changedKeys);
+  return changedKeys.length > 0;
 }
 
 function treeItemLabel(item) {
@@ -1038,7 +1169,13 @@ async function handleGetTreeChildren(msg) {
               ? item.command.title
               : item.command.command,
           arguments: Array.isArray(item.command.arguments)
-            ? safeJson(item.command.arguments) || []
+            ? item.command.arguments.map((arg) =>
+                arg === child
+                  ? { $bucodeTreeItem: true, viewId, handle }
+                  : safeJson(arg) === undefined
+                    ? null
+                    : safeJson(arg)
+              )
             : [],
         };
         out.command = command;
@@ -2400,53 +2537,107 @@ async function handleLanguageRequest(msg) {
 // Bridge installed before the shim/extension code runs
 // ---------------------------------------------------------------------------
 
-function contributedLanguageIdForPath(pathValue) {
-  const full = String(pathValue === undefined || pathValue === null ? '' : pathValue);
-  if (!full) return undefined;
-  const base = nodePath.basename(full);
-  const lowerBase = base.toLowerCase();
-  const ext = nodePath.extname(full).slice(1).toLowerCase();
-  let filenameMatch;
-  let extensionMatch;
-  let patternMatch;
+let languageContributionIndex = null;
+let contributedLanguageIdListCache = null;
+let extensionByIdCache = null;
+
+function invalidateExtensionCaches() {
+  languageContributionIndex = null;
+  contributedLanguageIdListCache = null;
+  extensionByIdCache = null;
+}
+
+function extensionIndex() {
+  if (!extensionByIdCache) {
+    extensionByIdCache = new Map();
+    for (const extension of state.extensions) {
+      const id = String(extension.id || '').toLowerCase();
+      if (!extensionByIdCache.has(id)) extensionByIdCache.set(id, extension);
+    }
+  }
+  return extensionByIdCache;
+}
+
+function buildLanguageContributionIndex() {
+  const filenameMatches = new Map();
+  const extensionMatches = new Map();
+  const patternMatches = [];
   for (const extension of state.extensions) {
     if (!extension.enabled) continue;
     const languages = Array.isArray(extension.languages) ? extension.languages : [];
     for (const language of languages) {
       if (!language || typeof language.id !== 'string' || !language.id) continue;
       for (const filename of language.filenames || []) {
-        if (String(filename).toLowerCase() === lowerBase) filenameMatch = language.id;
+        filenameMatches.set(String(filename).toLowerCase(), language.id);
       }
-      if (ext) {
-        for (const raw of language.extensions || []) {
-          const normalized = String(raw).trim().replace(/^\./, '').toLowerCase();
-          if (normalized && normalized === ext) extensionMatch = language.id;
-        }
+      for (const raw of language.extensions || []) {
+        const normalized = String(raw).trim().replace(/^\./, '').toLowerCase();
+        if (normalized) extensionMatches.set(normalized, language.id);
       }
       for (const pattern of language.filenamePatterns || []) {
         try {
-          const re = globToRegExp(pattern);
-          if (re.test(base) || re.test(full)) patternMatch = language.id;
+          patternMatches.push({ re: globToRegExp(pattern), id: language.id });
         } catch (_err) {
           // Ignore malformed patterns.
         }
       }
     }
   }
-  return filenameMatch || extensionMatch || patternMatch;
+  return { filenameMatches, extensionMatches, patternMatches };
+}
+
+function contributedLanguageIdForPath(pathValue) {
+  const full = String(pathValue === undefined || pathValue === null ? '' : pathValue);
+  if (!full) return undefined;
+  const base = nodePath.basename(full);
+  const lowerBase = base.toLowerCase();
+  const ext = nodePath.extname(full).slice(1).toLowerCase();
+  const index =
+    languageContributionIndex || (languageContributionIndex = buildLanguageContributionIndex());
+  const filenameMatch = index.filenameMatches.get(lowerBase);
+  const extensionMatch = ext ? index.extensionMatches.get(ext) : undefined;
+  if (filenameMatch || extensionMatch) return filenameMatch || extensionMatch;
+  let patternMatch;
+  for (const entry of index.patternMatches) {
+    if (entry.re.test(base) || entry.re.test(full)) patternMatch = entry.id;
+  }
+  return patternMatch;
 }
 
 function contributedLanguageIds() {
-  const ids = [];
-  for (const extension of state.extensions) {
-    if (!extension.enabled) continue;
-    for (const language of extension.languages || []) {
-      if (language && typeof language.id === 'string' && language.id && !ids.includes(language.id)) {
-        ids.push(language.id);
+  if (!contributedLanguageIdListCache) {
+    const ids = [];
+    const seen = new Set();
+    for (const extension of state.extensions) {
+      if (!extension.enabled) continue;
+      for (const language of extension.languages || []) {
+        if (language && typeof language.id === 'string' && language.id && !seen.has(language.id)) {
+          seen.add(language.id);
+          ids.push(language.id);
+        }
       }
     }
+    contributedLanguageIdListCache = ids;
   }
-  return ids;
+  return contributedLanguageIdListCache.slice();
+}
+
+function extensionMetadata(ext) {
+  return {
+    id: ext.id,
+    name: ext.name,
+    displayName: ext.displayName,
+    publisher: ext.publisher,
+    version: ext.version,
+    path: ext.dir,
+    main: ext.mainRel,
+    packageJSON: ext.manifest,
+    active: ext.activated,
+    enabled: ext.enabled,
+    failed: ext.failed,
+    exports: ext.api,
+    icons: ext.icons,
+  };
 }
 
 const bridge = {
@@ -2511,7 +2702,7 @@ const bridge = {
     let language = String(rawLang).split('.')[0].replace('_', '-') || 'en';
     if (language === 'C' || language === 'POSIX') language = 'en';
     return {
-      appRoot: HOST_DIR,
+      appRoot: ensureVirtualAppRoot(),
       language,
       uriScheme: 'bucode',
       machineId: state.machineId,
@@ -2549,29 +2740,21 @@ const bridge = {
     return Array.from(state.documents.values()).map(snapshotOf);
   },
   getExtensions() {
-    return state.extensions.map((ext) => ({
-      id: ext.id,
-      name: ext.name,
-      displayName: ext.displayName,
-      publisher: ext.publisher,
-      version: ext.version,
-      path: ext.dir,
-      main: ext.mainRel,
-      packageJSON: ext.manifest,
-      active: ext.activated,
-      enabled: ext.enabled,
-      failed: ext.failed,
-      exports: ext.api,
-    }));
+    return state.extensions.map(extensionMetadata);
+  },
+  getExtension(extensionId) {
+    if (extensionId === undefined || extensionId === null) return null;
+    const ext = findExtensionById(String(extensionId));
+    return ext ? extensionMetadata(ext) : null;
   },
   isExtensionActive(extensionId) {
     const id = String(extensionId).toLowerCase();
-    const ext = state.extensions.find((e) => e.id.toLowerCase() === id);
+    const ext = extensionIndex().get(id);
     return Boolean(ext && ext.activated);
   },
   activateExtension(extensionId) {
     const id = String(extensionId).toLowerCase();
-    const ext = state.extensions.find((e) => e.id.toLowerCase() === id);
+    const ext = extensionIndex().get(id);
     if (!ext) return Promise.reject(new Error(`extension '${extensionId}' is not installed`));
     if (ext.disabled) return Promise.reject(new Error(`extension '${extensionId}' is disabled`));
     return activateExtension(ext);
@@ -2765,7 +2948,7 @@ const bridge = {
           if (state.pendingSettingUpdates.get(requestId) === entry) {
             state.pendingSettingUpdates.delete(requestId);
           }
-          reconcileEffectiveSettings(false);
+          reconcileEffectiveSettings();
           resolve();
         },
         reject(error) {
@@ -2776,14 +2959,14 @@ const bridge = {
           if (state.pendingSettingUpdates.get(requestId) === entry) {
             state.pendingSettingUpdates.delete(requestId);
           }
-          reconcileEffectiveSettings(false);
+          reconcileEffectiveSettings();
           reject(error instanceof Error ? error : new Error(String(error)));
         },
       };
       state.pendingSettingUpdates.set(requestId, entry);
       // Apply optimistically so getConfiguration() observes the value while
       // the workbench persists it and sends back a refreshed snapshot.
-      reconcileEffectiveSettings(false);
+      reconcileEffectiveSettings();
       entry.timer = setTimeout(() => {
         entry.reject(new Error(`setting update '${key}' timed out`));
       }, 800);
@@ -3483,12 +3666,40 @@ function localizeManifest(manifest, extensionDir, raw) {
         return match && typeof nls[match[1]] === 'string' ? nls[match[1]] : value;
       };
       if (manifest.contributes) {
-        for (const list of ['commands', 'themes', 'iconThemes']) {
+        for (const list of ['commands', 'themes', 'iconThemes', 'submenus']) {
           if (Array.isArray(manifest.contributes[list])) {
             for (const item of manifest.contributes[list]) {
               if (item && typeof item.label === 'string') item.label = localize(item.label);
               if (item && typeof item.title === 'string') item.title = localize(item.title);
               if (item && typeof item.category === 'string') item.category = localize(item.category);
+            }
+          }
+        }
+        if (Array.isArray(manifest.contributes.viewsWelcome)) {
+          for (const item of manifest.contributes.viewsWelcome) {
+            if (item && typeof item.contents === 'string') item.contents = localize(item.contents);
+          }
+        }
+        if (Array.isArray(manifest.contributes.customEditors)) {
+          for (const item of manifest.contributes.customEditors) {
+            if (item && typeof item.displayName === 'string') item.displayName = localize(item.displayName);
+          }
+        }
+        const rawViewContainers = manifest.contributes.viewsContainers;
+        if (rawViewContainers && typeof rawViewContainers === 'object') {
+          for (const list of Object.values(rawViewContainers)) {
+            if (!Array.isArray(list)) continue;
+            for (const item of list) {
+              if (item && typeof item.title === 'string') item.title = localize(item.title);
+            }
+          }
+        }
+        const rawViewsByContainer = manifest.contributes.views;
+        if (rawViewsByContainer && typeof rawViewsByContainer === 'object' && !Array.isArray(rawViewsByContainer)) {
+          for (const list of Object.values(rawViewsByContainer)) {
+            if (!Array.isArray(list)) continue;
+            for (const item of list) {
+              if (item && typeof item.name === 'string') item.name = localize(item.name);
             }
           }
         }
@@ -3700,10 +3911,66 @@ function ensureProblemContributions() {
 const WORKBENCH_MENU_LOCATIONS = new Set([
   'commandPalette',
   'editor/context',
+  'editor/title',
+  'editor/title/context',
   'explorer/context',
+  'view/title',
+  'view/item/context',
+  'scm/title',
+  'scm/resourceState/context',
+  'scm/resourceGroup/context',
+  'scm/resourceFolder/context',
 ]);
 
+function resolveCommandIcon(rawIcon, extensionDir) {
+  let value = rawIcon;
+  if (value && typeof value === 'object') {
+    value =
+      state.themeKind === 'light'
+        ? value.light || value.dark
+        : value.dark || value.light;
+  }
+  if (typeof value !== 'string' || !value.trim()) return undefined;
+  const trimmed = value.trim();
+  if (trimmed.startsWith('$(') || trimmed.startsWith('codicon-')) return trimmed;
+  try {
+    const resolved = nodePath.resolve(extensionDir, trimmed);
+    if (fs.existsSync(resolved)) return resolved;
+  } catch (_err) {
+    // Fall through to the raw codicon-style name.
+  }
+  return trimmed;
+}
+
+function resolveContributionIcon(rawIcon, extensionDir) {
+  let value = rawIcon;
+  if (value && typeof value === 'object') {
+    value =
+      state.themeKind === 'light'
+        ? value.light || value.dark
+        : value.dark || value.light;
+  }
+  if (typeof value !== 'string') return {};
+  const trimmed = value.trim();
+  if (!trimmed) return {};
+  if (trimmed.startsWith('$(') || trimmed.startsWith('codicon-')) {
+    return { iconName: trimmed };
+  }
+  if (!trimmed.includes('/') && !trimmed.includes('\\') && !trimmed.includes('.')) {
+    return { iconName: trimmed };
+  }
+  const resolved = resolveExtensionResource(extensionDir, trimmed);
+  if (!resolved) return {};
+  try {
+    if (fs.existsSync(resolved)) return { icon: resolved };
+  } catch (_err) {
+    // Treat unreadable icon paths as missing so the workbench falls back.
+  }
+  return {};
+}
+
 function discoverExtensions() {
+  invalidateExtensionCaches();
   const seenDirs = new Set();
   state.extensions = [];
   state.problemMatchers = new Map();
@@ -3813,6 +4080,21 @@ function discoverExtensions() {
   }
   {
     const selected = Array.from(selectedById.values()).sort((a, b) => a.order - b.order);
+    const declaredSubmenuIds = new Set();
+    for (const record of selected) {
+      const contributed =
+        record.manifest &&
+        record.manifest.contributes &&
+        typeof record.manifest.contributes === 'object'
+          ? record.manifest.contributes
+          : null;
+      if (!contributed || !Array.isArray(contributed.submenus)) continue;
+      for (const item of contributed.submenus) {
+        if (item && typeof item.id === 'string' && item.id.trim()) {
+          declaredSubmenuIds.add(item.id.trim());
+        }
+      }
+    }
     for (const record of selected) {
       const manifest = record.manifest;
       const extensionDir = record.extensionDir;
@@ -3856,6 +4138,8 @@ function discoverExtensions() {
         const category = typeof item.category === 'string' ? item.category : undefined;
         const contribution = { command: item.command, title, extension: id };
         if (category) contribution.category = category;
+        const icon = resolveCommandIcon(item.icon, extensionDir);
+        if (icon) contribution.icon = icon;
         contributions.push(contribution);
         contributedCommands.push(item.command);
       }
@@ -3944,30 +4228,152 @@ function discoverExtensions() {
       }
       const viewContainers = [];
       const views = [];
+      const viewWelcomes = [];
+      const customEditors = [];
+      const submenus = [];
+      const icons = [];
+      if (
+        enabled &&
+        contributes &&
+        contributes.icons &&
+        typeof contributes.icons === 'object' &&
+        !Array.isArray(contributes.icons)
+      ) {
+        for (const [rawId, rawIcon] of Object.entries(contributes.icons)) {
+          if (icons.length >= 1024) break;
+          if (!rawIcon || typeof rawIcon !== 'object' || Array.isArray(rawIcon)) continue;
+          const iconId = String(rawId).trim();
+          if (!iconId || isUnsafeKey(iconId)) continue;
+          const entry = { id: iconId, extension: id };
+          if (typeof rawIcon.description === 'string' && rawIcon.description.trim()) {
+            entry.description = rawIcon.description.trim();
+          }
+          for (const variant of ['default', 'dark', 'light']) {
+            const rawFontDef = rawIcon[variant];
+            if (!rawFontDef || typeof rawFontDef !== 'object' || Array.isArray(rawFontDef)) {
+              continue;
+            }
+            if (
+              typeof rawFontDef.fontPath !== 'string' ||
+              !rawFontDef.fontPath.trim() ||
+              typeof rawFontDef.fontCharacter !== 'string' ||
+              !rawFontDef.fontCharacter.trim()
+            ) {
+              continue;
+            }
+            const resolvedFontPath = resolveExtensionResource(extensionDir, rawFontDef.fontPath);
+            if (!resolvedFontPath) continue;
+            entry[variant] = {
+              fontPath: resolvedFontPath,
+              fontCharacter: rawFontDef.fontCharacter,
+            };
+          }
+          if (!entry.default && !entry.dark && !entry.light) continue;
+          icons.push(entry);
+        }
+      }
       if (enabled && contributes) {
-        const rawContainers =
+        const containersByLocation =
           contributes.viewsContainers &&
-          Array.isArray(contributes.viewsContainers.activitybar)
-            ? contributes.viewsContainers.activitybar
+          typeof contributes.viewsContainers === 'object' &&
+          !Array.isArray(contributes.viewsContainers)
+            ? contributes.viewsContainers
+            : {};
+        for (const location of ['activitybar', 'panel', 'secondarySidebar']) {
+          const rawContainers = Array.isArray(containersByLocation[location])
+            ? containersByLocation[location]
             : [];
-        for (const item of rawContainers) {
-          if (!item || typeof item.id !== 'string' || !item.id.trim()) continue;
-          const containerId = item.id.trim();
-          if (seenContainerIds.has(containerId)) continue;
-          seenContainerIds.add(containerId);
-          const container = {
-            id: containerId,
-            title:
-              typeof item.title === 'string' && item.title.trim() ? item.title.trim() : containerId,
+          for (const item of rawContainers) {
+            if (!item || typeof item.id !== 'string' || !item.id.trim()) continue;
+            const containerId = item.id.trim();
+            if (seenContainerIds.has(containerId)) continue;
+            seenContainerIds.add(containerId);
+            const container = {
+              id: containerId,
+              location,
+              title:
+                typeof item.title === 'string' && item.title.trim() ? item.title.trim() : containerId,
+              extension: id,
+            };
+            const containerIcon = resolveContributionIcon(item.icon, extensionDir);
+            if (containerIcon.icon) container.icon = containerIcon.icon;
+            if (containerIcon.iconName) container.iconName = containerIcon.iconName;
+            if (typeof item.when === 'string' && item.when.trim()) {
+              container.when = item.when.trim();
+            }
+            viewContainers.push(container);
+          }
+        }
+        const rawWelcomes = Array.isArray(contributes.viewsWelcome)
+          ? contributes.viewsWelcome
+          : [];
+        for (const item of rawWelcomes) {
+          if (!item || typeof item !== 'object') continue;
+          const view = typeof item.view === 'string' ? item.view.trim() : '';
+          const contents = typeof item.contents === 'string' ? item.contents : '';
+          if (!view || !contents.trim()) continue;
+          const welcome = { view, contents, extension: id };
+          if (typeof item.when === 'string' && item.when.trim()) {
+            welcome.when = item.when.trim();
+          }
+          viewWelcomes.push(welcome);
+        }
+        const rawCustomEditors = Array.isArray(contributes.customEditors)
+          ? contributes.customEditors
+          : [];
+        for (const item of rawCustomEditors) {
+          if (!item || typeof item !== 'object') continue;
+          const viewType = typeof item.viewType === 'string' ? item.viewType.trim() : '';
+          if (!viewType) continue;
+          const displayName =
+            typeof item.displayName === 'string' && item.displayName.trim()
+              ? item.displayName.trim()
+              : viewType;
+          const rawSelectors = Array.isArray(item.selector)
+            ? item.selector
+            : item.selector && typeof item.selector === 'object'
+              ? [item.selector]
+              : Array.isArray(item.selectors)
+                ? item.selectors
+                : item.selectors && typeof item.selectors === 'object'
+                  ? [item.selectors]
+                  : [];
+          const selectors = [];
+          for (const rawSelector of rawSelectors) {
+            if (!rawSelector || typeof rawSelector !== 'object') continue;
+            const selector = {};
+            for (const field of ['filenamePattern', 'glob', 'scheme', 'language']) {
+              if (typeof rawSelector[field] === 'string' && rawSelector[field].trim()) {
+                selector[field] = rawSelector[field].trim();
+              }
+            }
+            if (Object.keys(selector).length > 0) selectors.push(selector);
+          }
+          if (selectors.length === 0) continue;
+          const editor = { viewType, displayName, selectors, extension: id };
+          if (typeof item.priority === 'string' && item.priority.trim()) {
+            editor.priority = item.priority.trim();
+          }
+          customEditors.push(editor);
+        }
+        const rawSubmenus = Array.isArray(contributes.submenus)
+          ? contributes.submenus
+          : [];
+        for (const item of rawSubmenus) {
+          if (!item || typeof item !== 'object') continue;
+          const submenuId = typeof item.id === 'string' ? item.id.trim() : '';
+          if (!submenuId) continue;
+          const submenu = {
+            id: submenuId,
+            label:
+              typeof item.label === 'string' && item.label.trim() ? item.label.trim() : submenuId,
             extension: id,
           };
-          if (typeof item.icon === 'string' && item.icon.trim()) {
-            container.icon = nodePath.resolve(extensionDir, item.icon);
+          const submenuIcon = resolveCommandIcon(item.icon, extensionDir);
+          if (submenuIcon) {
+            submenu.icon = submenuIcon;
           }
-          if (typeof item.when === 'string' && item.when.trim()) {
-            container.when = item.when.trim();
-          }
-          viewContainers.push(container);
+          submenus.push(submenu);
         }
         const rawViews =
           contributes.views &&
@@ -3990,9 +4396,9 @@ function discoverExtensions() {
               type: typeof item.type === 'string' && item.type ? item.type : 'tree',
               extension: id,
             };
-            if (typeof item.icon === 'string' && item.icon.trim()) {
-              view.icon = nodePath.resolve(extensionDir, item.icon);
-            }
+            const viewIcon = resolveContributionIcon(item.icon, extensionDir);
+            if (viewIcon.icon) view.icon = viewIcon.icon;
+            if (viewIcon.iconName) view.iconName = viewIcon.iconName;
             if (typeof item.when === 'string' && item.when.trim()) {
               view.when = item.when.trim();
             }
@@ -4123,7 +4529,13 @@ function discoverExtensions() {
         if (rawMenus && typeof rawMenus === 'object' && !Array.isArray(rawMenus)) {
           for (const [location, list] of Object.entries(rawMenus)) {
             if (!Array.isArray(list)) continue;
-            if (state.workbench && !WORKBENCH_MENU_LOCATIONS.has(location)) continue;
+            if (
+              state.workbench &&
+              !WORKBENCH_MENU_LOCATIONS.has(location) &&
+              !declaredSubmenuIds.has(location)
+            ) {
+              continue;
+            }
             for (const item of list) {
               if (!item || typeof item !== 'object') continue;
               const menu = { location: String(location), extension: id };
@@ -4138,6 +4550,10 @@ function discoverExtensions() {
                 if (typeof item[field] === 'string' && item[field].trim()) {
                   menu[field] = item[field].trim();
                 }
+              }
+              const menuIcon = resolveCommandIcon(item.icon, extensionDir);
+              if (menuIcon) {
+                menu.icon = menuIcon;
               }
               menus.push(menu);
             }
@@ -4164,8 +4580,12 @@ function discoverExtensions() {
         contributions,
         themes,
         iconThemes,
+        icons,
         viewContainers,
         views,
+        viewWelcomes,
+        customEditors,
+        submenus,
         keybindings,
         menus,
         languages,
@@ -4449,6 +4869,41 @@ function makeExtensionObject(ext) {
   };
 }
 
+function makeEnvironmentVariableCollection() {
+  const entries = new Map();
+  const collection = {
+    persistent: false,
+    description: '',
+    replace(variable, value) {
+      entries.set(String(variable), { type: 1, value: String(value) });
+    },
+    append(variable, value) {
+      entries.set(String(variable), { type: 2, value: String(value) });
+    },
+    prepend(variable, value) {
+      entries.set(String(variable), { type: 3, value: String(value) });
+    },
+    get(variable) {
+      return entries.get(String(variable));
+    },
+    delete(variable) {
+      entries.delete(String(variable));
+    },
+    clear() {
+      entries.clear();
+    },
+    forEach(callback, thisArg) {
+      for (const [variable, mutator] of entries) {
+        callback.call(thisArg, variable, mutator, collection);
+      }
+    },
+    [Symbol.iterator]() {
+      return entries.entries();
+    },
+  };
+  return collection;
+}
+
 function makeExtensionContext(ext) {
   const shim = ensureVscode();
   const Uri = shim && shim.Uri;
@@ -4487,6 +4942,20 @@ function makeExtensionContext(ext) {
     },
   };
   if (!ext.extensionObject) ext.extensionObject = makeExtensionObject(ext);
+  const environmentVariableCollection = makeEnvironmentVariableCollection();
+  const scopedEnvironmentCollections = new Map();
+  environmentVariableCollection.getScoped = (scope) => {
+    const folderKey =
+      scope && scope.workspaceFolder && scope.workspaceFolder.uri
+        ? String(scope.workspaceFolder.uri.toString())
+        : '*';
+    let scoped = scopedEnvironmentCollections.get(folderKey);
+    if (!scoped) {
+      scoped = makeEnvironmentVariableCollection();
+      scopedEnvironmentCollections.set(folderKey, scoped);
+    }
+    return scoped;
+  };
   return {
     subscriptions: [],
     extension: ext.extensionObject,
@@ -4506,18 +4975,7 @@ function makeExtensionContext(ext) {
     storagePath: workspaceStoragePath,
     logPath,
     languageModelAccessInformation,
-    environmentVariableCollection: {
-      persistent: false,
-      description: '',
-      replace() {},
-      append() {},
-      prepend() {},
-      get() {},
-      delete() {},
-      clear() {},
-      forEach() {},
-      [Symbol.iterator]: function* () {},
-    },
+    environmentVariableCollection,
   };
 }
 
@@ -4625,7 +5083,7 @@ function removeCommandsOwnedBy(owner) {
 
 function findExtensionById(id) {
   const wanted = String(id || '').toLowerCase();
-  return state.extensions.find((ext) => ext.id.toLowerCase() === wanted);
+  return extensionIndex().get(wanted);
 }
 
 async function resolveCommand(command) {
@@ -5545,6 +6003,7 @@ function handleInit(msg) {
       : [];
   state.workspaceRoot = typeof msg.workspaceRoot === 'string' && msg.workspaceRoot ? msg.workspaceRoot : null;
   state.storageDir = typeof msg.storageDir === 'string' && msg.storageDir ? msg.storageDir : null;
+  ensureVirtualAppRoot();
   state.confirmedSettings = sanitizeSettingsObject(msg.settings);
   state.settings = cloneSettings(state.confirmedSettings);
   if (typeof msg.themeKind === 'string' && msg.themeKind) state.themeKind = msg.themeKind;
@@ -5557,6 +6016,7 @@ function handleInit(msg) {
   );
 
   discoverExtensions();
+  publishConfigContextKeys();
 
   const extensions = state.extensions.map((ext) => ({
     id: ext.id,
@@ -5570,8 +6030,12 @@ function handleInit(msg) {
     main: ext.mainRel,
     themes: ext.themes,
     iconThemes: ext.iconThemes,
+    icons: ext.icons,
     viewContainers: ext.viewContainers,
     views: ext.views,
+    viewWelcomes: ext.viewWelcomes,
+    customEditors: ext.customEditors,
+    submenus: ext.submenus,
     keybindings: ext.keybindings,
     menus: ext.menus,
     languages: ext.languages,
@@ -5602,12 +6066,25 @@ function handleInit(msg) {
       });
     });
   });
-  setImmediate(activateWorkspaceContainsExtensions);
+  setImmediate(() => {
+    activateWorkspaceContainsExtensions().catch((err) =>
+      log(`workspaceContains activation error: ${err && err.stack ? err.stack : err}`)
+    );
+  });
 }
 
 function reviveCommandArg(value) {
   if (Array.isArray(value)) return value.map(reviveCommandArg);
   if (!value || typeof value !== 'object') return value;
+  if (value.$bucodeTreeItem === true) {
+    const viewId = String(value.viewId === undefined || value.viewId === null ? '' : value.viewId);
+    const handle = String(value.handle === undefined || value.handle === null ? '' : value.handle);
+    const entry = state.treeProviders.get(viewId);
+    if (entry && entry.elements.has(handle)) {
+      return entry.elements.get(handle);
+    }
+    return undefined;
+  }
   if (value.$bucodeUri === true) {
     const components = {};
     for (const key of Object.keys(value)) {
@@ -5666,11 +6143,15 @@ function activationBarrier(events) {
 async function drainDocumentDispatchQueue() {
   if (documentDispatchRunning) return;
   documentDispatchRunning = true;
+  let head = 0;
   try {
-    while (documentDispatchQueue.length > 0 && !hostShuttingDown) {
-      const item = documentDispatchQueue.shift();
+    while (head < documentDispatchQueue.length && !hostShuttingDown) {
+      const item = documentDispatchQueue[head];
+      documentDispatchQueue[head] = undefined;
+      head++;
       try {
-        await item.callback();
+        const result = item.callback();
+        if (result && typeof result.then === 'function') await result;
       } catch (err) {
         log(`document event '${item.label}' dispatch failed: ${err && err.stack ? err.stack : err}`);
       }
@@ -5679,8 +6160,14 @@ async function drainDocumentDispatchQueue() {
     documentDispatchRunning = false;
     if (hostShuttingDown) {
       documentDispatchQueue.length = 0;
-    } else if (documentDispatchQueue.length > 0) {
-      drainDocumentDispatchQueue();
+    } else {
+      if (head > 0) {
+        if (head >= documentDispatchQueue.length) documentDispatchQueue.length = 0;
+        else documentDispatchQueue.splice(0, head);
+      }
+      if (documentDispatchQueue.length > 0) {
+        drainDocumentDispatchQueue();
+      }
     }
   }
 }
@@ -5694,12 +6181,15 @@ function enqueueDocumentDispatch(label, callback) {
 function handleDidOpen(msg) {
   const doc = putDocument(msg.path, msg.languageId, msg.text, msg.version);
   const key = keyFor(msg.path);
+  // Capture up-front so a later setActiveEditor queued before this dispatch
+  // cannot make the open emit a duplicate active-editor notification.
+  const wasActive = state.activeKey === key;
   enqueueDocumentDispatch('didOpen', async () => {
     await activationBarrier([`onLanguage:${doc.languageId}`]);
     if (hostShuttingDown) return;
     const latest = state.documents.get(key) || doc;
-    bridge.dispatch.documentOpened(snapshotOf(latest));
-    if (state.activeKey === key) {
+    bridge.dispatch.documentOpened(snapshotOf(latest), latest._lineStarts);
+    if (wasActive && state.activeKey === key) {
       bridge.dispatch.activeEditorChanged(getActiveSnapshot());
     }
   });
@@ -5711,23 +6201,121 @@ function handleDidChange(msg) {
   enqueueDocumentDispatch('didChange', () => {
     if (hostShuttingDown) return;
     const latest = state.documents.get(key) || doc;
-    bridge.dispatch.documentChanged(snapshotOf(latest));
-    if (state.activeKey === key) {
-      bridge.dispatch.activeEditorChanged(getActiveSnapshot());
-    }
+    bridge.dispatch.documentChanged(snapshotOf(latest), latest._lineStarts);
   });
 }
 
 function computeDocumentLineStarts(text) {
   const starts = [0];
-  for (let i = 0; i < text.length; i++) {
-    const code = text.charCodeAt(i);
-    if (code === 13) {
-      if (text.charCodeAt(i + 1) === 10) i++;
-      starts.push(i + 1);
-    } else if (code === 10) {
-      starts.push(i + 1);
+  const length = text.length;
+  if (length === 0) return starts;
+  // Scanning by native indexOf avoids a per-code-unit JS loop in this
+  // per-keystroke path; the \r pre-check keeps the LF-only case to one
+  // forward pass without a second full suffix scan for \r.
+  if (text.indexOf('\r') === -1) {
+    let lf = text.indexOf('\n');
+    while (lf !== -1) {
+      starts.push(lf + 1);
+      lf = text.indexOf('\n', lf + 1);
     }
+    return starts;
+  }
+  let lf = text.indexOf('\n');
+  let cr = text.indexOf('\r');
+  while (lf !== -1 || cr !== -1) {
+    if (cr !== -1 && (lf === -1 || cr < lf)) {
+      let next = cr + 1;
+      if (next < length && text.startsWith('\n', next)) {
+        next++;
+        lf = text.indexOf('\n', next);
+      }
+      starts.push(next);
+      cr = text.indexOf('\r', next);
+    } else {
+      const next = lf + 1;
+      starts.push(next);
+      lf = text.indexOf('\n', next);
+    }
+  }
+  return starts;
+}
+
+function lineIndexAtOffset(lineStarts, offset) {
+  let low = 0;
+  let high = lineStarts.length - 1;
+  while (low < high) {
+    const mid = (low + high + 1) >> 1;
+    if (lineStarts[mid] <= offset) low = mid;
+    else high = mid - 1;
+  }
+  return low;
+}
+
+// Updates a cached line-start array after replacing oldText[startOffset..endOffset)
+// with `insert`. The edit-touched lines are re-derived from `insert` and the old
+// break immediately before/after the range; untouched suffix starts are shifted
+// by the length delta. Returns null when the edit splits a CRLF pair, in which
+// case the caller falls back to a full scan.
+function updateDocumentLineStarts(oldStarts, oldText, startOffset, endOffset, insert) {
+  const oldLength = oldText.length;
+  if (
+    (startOffset > 0 &&
+      startOffset < oldLength &&
+      oldText.startsWith('\r', startOffset - 1) &&
+      oldText.startsWith('\n', startOffset)) ||
+    (endOffset > 0 &&
+      endOffset < oldLength &&
+      oldText.startsWith('\r', endOffset - 1) &&
+      oldText.startsWith('\n', endOffset))
+  ) {
+    return null;
+  }
+  const startLine = lineIndexAtOffset(oldStarts, startOffset);
+  const base = oldStarts[startLine];
+  const suffixLine = lineIndexAtOffset(oldStarts, endOffset) + 1;
+  const insertLength = insert.length;
+  const delta = insertLength - (endOffset - startOffset);
+  const charAfterReplace =
+    endOffset < oldLength && oldText.startsWith('\n', endOffset) ? 10 : -1;
+  const dropBase =
+    startOffset === base &&
+    base > 0 &&
+    oldText.startsWith('\r', base - 1) &&
+    (insertLength > 0 ? insert.charCodeAt(0) === 10 : charAfterReplace === 10);
+  let insertBreaks = 0;
+  for (let i = 0; i < insertLength; i++) {
+    const code = insert.charCodeAt(i);
+    if (code === 13) {
+      if (i + 1 < insertLength) {
+        if (insert.charCodeAt(i + 1) === 10) i++;
+        insertBreaks++;
+      } else if (charAfterReplace !== 10) {
+        insertBreaks++;
+      }
+    } else if (code === 10) {
+      insertBreaks++;
+    }
+  }
+  const prefixCount = startLine + 1 - (dropBase ? 1 : 0);
+  const suffixCount = oldStarts.length - suffixLine;
+  const starts = new Array(prefixCount + insertBreaks + suffixCount);
+  let write = 0;
+  for (let i = 0; i < prefixCount; i++) starts[write++] = oldStarts[i];
+  for (let i = 0; i < insertLength; i++) {
+    const code = insert.charCodeAt(i);
+    if (code === 13) {
+      if (i + 1 < insertLength) {
+        if (insert.charCodeAt(i + 1) === 10) i++;
+        starts[write++] = startOffset + i + 1;
+      } else if (charAfterReplace !== 10) {
+        starts[write++] = startOffset + i + 1;
+      }
+    } else if (code === 10) {
+      starts[write++] = startOffset + i + 1;
+    }
+  }
+  for (let i = suffixLine; i < oldStarts.length; i++) {
+    starts[write++] = oldStarts[i] + delta;
   }
   return starts;
 }
@@ -5736,10 +6324,10 @@ function documentLineContentEnd(text, lineStarts, line) {
   const start = lineStarts[line];
   const next = line + 1 < lineStarts.length ? lineStarts[line + 1] : text.length;
   let end = next;
-  if (end > start && text.charCodeAt(end - 1) === 10) {
+  if (end > start && text.startsWith('\n', end - 1)) {
     end -= 1;
-    if (end > start && text.charCodeAt(end - 1) === 13) end -= 1;
-  } else if (end > start && text.charCodeAt(end - 1) === 13) {
+    if (end > start && text.startsWith('\r', end - 1)) end -= 1;
+  } else if (end > start && text.startsWith('\r', end - 1)) {
     end -= 1;
   }
   return end;
@@ -5787,6 +6375,7 @@ function handleDidChangeIncremental(msg) {
   let text = existing.text;
   const changes = Array.isArray(msg.changes) ? msg.changes : [];
   const applied = [];
+  let lineStarts = existing._lineStarts || null;
   for (let index = 0; index < changes.length; index++) {
     const change = changes[index];
     if (!change || typeof change !== 'object') {
@@ -5799,7 +6388,7 @@ function handleDidChangeIncremental(msg) {
       log(`ignoring incremental change #${index} with invalid positions for ${key}`);
       continue;
     }
-    const lineStarts = computeDocumentLineStarts(text);
+    if (lineStarts === null) lineStarts = computeDocumentLineStarts(text);
     const startOffset = offsetAtTextPosition(text, startPosition, lineStarts);
     const endOffset = offsetAtTextPosition(text, endPosition, lineStarts);
     if (startOffset > endOffset) {
@@ -5818,9 +6407,14 @@ function handleDidChangeIncremental(msg) {
       rangeOffset: startOffset,
       rangeLength: endOffset - startOffset,
     });
-    text = text.slice(0, startOffset) + insert + text.slice(endOffset);
+    if (startOffset !== endOffset || insert.length > 0) {
+      const oldText = text;
+      text = text.slice(0, startOffset) + insert + text.slice(endOffset);
+      lineStarts = updateDocumentLineStarts(lineStarts, oldText, startOffset, endOffset, insert);
+    }
   }
   const doc = putDocument(msg.path, undefined, text, msg.version);
+  if (lineStarts) doc._lineStarts = lineStarts;
   enqueueDocumentDispatch('didChangeIncremental', () => {
     if (hostShuttingDown) return;
     const latest = state.documents.get(key);
@@ -5834,10 +6428,9 @@ function handleDidChangeIncremental(msg) {
       }
     }
     if (!snapshot) return;
-    bridge.dispatch.documentChanged(snapshot);
-    if (state.activeKey === key) {
-      bridge.dispatch.activeEditorChanged(getActiveSnapshot());
-    }
+    // The cached line starts match whichever document supplied `snapshot`;
+    // absent/invalid caches are undefined so the shim computes its own.
+    bridge.dispatch.documentChanged(snapshot, latest ? latest._lineStarts : doc._lineStarts);
   });
 }
 
@@ -5909,9 +6502,10 @@ function handleSetActiveEditor(msg) {
   }
   const selectionChanged = wasActive && !sameSelection(priorSelection, incomingSelection ?? priorSelection);
   state.activeKey = key;
-  const activationLanguage = (state.documents.get(key) || doc).languageId;
-  enqueueDocumentDispatch('setActiveEditor', async () => {
-    await activationBarrier([`onLanguage:${activationLanguage}`]);
+  const activeDoc = state.documents.get(key) || doc;
+  const activationLanguage = activeDoc.languageId;
+  const needsActivation = !wasActive || !existing || existing.languageId !== activationLanguage;
+  const emitActiveEditor = () => {
     if (hostShuttingDown) return;
     const activeSnapshot = getActiveSnapshot();
     if (!activeSnapshot) {
@@ -5926,13 +6520,21 @@ function handleSetActiveEditor(msg) {
     } else {
       bridge.dispatch.activeEditorChanged(activeSnapshot);
     }
-  });
+  };
+  if (needsActivation) {
+    enqueueDocumentDispatch('setActiveEditor', async () => {
+      await activationBarrier([`onLanguage:${activationLanguage}`]);
+      emitActiveEditor();
+    });
+  } else {
+    enqueueDocumentDispatch('setActiveEditor', emitActiveEditor);
+  }
 }
 
 function handleUpdateSettings(msg) {
   state.confirmedSettings = sanitizeSettingsObject(msg.settings);
   state.settingsSnapshotCounter += 1;
-  reconcileEffectiveSettings(true);
+  reconcileEffectiveSettings();
 }
 
 function handleAckEdit(msg) {

@@ -65,7 +65,7 @@ const PRODUCT_JSON: &str = r#"{
   "dataFolderName": ".bucode",
   "serverDataFolderName": ".bucode-server",
   "serverApplicationName": "bucode-server",
-  "version": "1.91.0",
+  "version": "1.151.0",
   "quality": "stable",
   "commit": "0000000000000000000000000000000000000000",
   "date": "2026-01-01T00:00:00.000Z",
@@ -238,6 +238,9 @@ pub struct ExtensionInfo {
     /// `contributes.views` entries (tree/webview views in any container).
     #[serde(default)]
     pub views: Vec<ViewContribution>,
+    /// `contributes.icons` entries (custom icon fonts).
+    #[serde(default)]
+    pub icons: Vec<IconContribution>,
     /// `contributes.keybindings` entries.
     #[serde(default)]
     pub keybindings: Vec<KeybindingContribution>,
@@ -253,6 +256,15 @@ pub struct ExtensionInfo {
     /// `contributes.chatParticipants` entries.
     #[serde(default)]
     pub chat_participants: Vec<ChatParticipantContribution>,
+    /// `contributes.viewsWelcome` entries.
+    #[serde(default)]
+    pub view_welcomes: Vec<ViewWelcomeContribution>,
+    /// `contributes.customEditors` entries.
+    #[serde(default)]
+    pub custom_editors: Vec<CustomEditorContribution>,
+    /// `contributes.submenus` entries.
+    #[serde(default)]
+    pub submenus: Vec<SubmenuContribution>,
     /// Whether the extension is enabled (false when disabled globally or in
     /// this workspace). Disabled extensions are listed but never activated.
     #[serde(default = "default_enabled")]
@@ -302,6 +314,34 @@ pub struct IconThemeContribution {
     pub extension: Option<String>,
 }
 
+/// One glyph definition from `contributes.icons.<id>`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IconDefinition {
+    #[serde(default)]
+    pub font_path: PathBuf,
+    #[serde(default)]
+    pub font_character: String,
+}
+
+/// One custom icon font glyph declared in `contributes.icons`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IconContribution {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default, rename = "default")]
+    pub default_definition: Option<IconDefinition>,
+    #[serde(default)]
+    pub light: Option<IconDefinition>,
+    #[serde(default)]
+    pub dark: Option<IconDefinition>,
+    #[serde(default)]
+    pub extension: Option<String>,
+}
+
 /// One activity-bar view container declared in
 /// `contributes.viewsContainers.activitybar`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -309,12 +349,80 @@ pub struct IconThemeContribution {
 pub struct ViewContainerContribution {
     #[serde(default)]
     pub id: String,
+    #[serde(default = "default_view_container_location")]
+    pub location: String,
     #[serde(default)]
     pub title: String,
     #[serde(default)]
     pub icon: Option<PathBuf>,
+    /// Named icon (`$(codicon-or-custom-id)` or `codicon-*`) when the manifest
+    /// did not reference an image file.
+    #[serde(default)]
+    pub icon_name: Option<String>,
     #[serde(default)]
     pub when: Option<String>,
+    #[serde(default)]
+    pub extension: Option<String>,
+}
+
+fn default_view_container_location() -> String {
+    "activitybar".into()
+}
+
+/// One welcome view declared in an extension's `contributes.viewsWelcome`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewWelcomeContribution {
+    #[serde(default)]
+    pub view: String,
+    #[serde(default)]
+    pub contents: String,
+    #[serde(default)]
+    pub when: Option<String>,
+    #[serde(default)]
+    pub extension: Option<String>,
+}
+
+/// One submenu declared in an extension's `contributes.submenus`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubmenuContribution {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub extension: Option<String>,
+}
+
+/// One selector declared in a custom editor's `selector` / `selectors`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomEditorSelector {
+    #[serde(default)]
+    pub filename_pattern: Option<String>,
+    #[serde(default)]
+    pub glob: Option<String>,
+    #[serde(default)]
+    pub scheme: Option<String>,
+    #[serde(default)]
+    pub language: Option<String>,
+}
+
+/// One custom editor declared in an extension's `contributes.customEditors`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomEditorContribution {
+    #[serde(default)]
+    pub view_type: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default, alias = "selector")]
+    pub selectors: Vec<CustomEditorSelector>,
+    #[serde(default)]
+    pub priority: Option<String>,
     #[serde(default)]
     pub extension: Option<String>,
 }
@@ -334,6 +442,10 @@ pub struct ViewContribution {
     pub kind: String,
     #[serde(default)]
     pub icon: Option<PathBuf>,
+    /// Named icon (`$(codicon-or-custom-id)` or `codicon-*`) when the manifest
+    /// did not reference an image file.
+    #[serde(default)]
+    pub icon_name: Option<String>,
     #[serde(default)]
     pub when: Option<String>,
     #[serde(default)]
@@ -354,6 +466,8 @@ pub struct CommandContribution {
     pub title: String,
     #[serde(default)]
     pub category: Option<String>,
+    #[serde(default)]
+    pub icon: Option<String>,
     #[serde(default)]
     pub extension: Option<String>,
 }
@@ -395,6 +509,8 @@ pub struct MenuContribution {
     pub alt: Option<String>,
     #[serde(default)]
     pub submenu: Option<String>,
+    #[serde(default)]
+    pub icon: Option<String>,
     #[serde(default)]
     pub extension: Option<String>,
 }

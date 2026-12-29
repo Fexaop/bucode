@@ -3741,14 +3741,14 @@ exports.activate = function () {
     h.wait_ready(timeout);
     let message = h
         .wait_for(timeout, |e| {
-            matches!(e, ExtHostEvent::Message { text, .. } if text.starts_with("1.91.0|"))
+            matches!(e, ExtHostEvent::Message { text, .. } if text.starts_with("1.151.0|"))
         })
         .expect("activation should report constructed classes");
     match message {
         ExtHostEvent::Message { text, .. } => {
             assert_eq!(
                 text,
-                "1.91.0|1|true|1|x$1|4|quickfix.test|true|zap|charts.red|**/*.rs|sample.run|FileNotFound|2|function|object"
+                "1.151.0|1|true|1|x$1|4|quickfix.test|true|zap|charts.red|**/*.rs|sample.run|FileNotFound|2|function|object"
             );
         }
         _ => unreachable!(),

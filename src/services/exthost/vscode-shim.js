@@ -809,6 +809,44 @@ class FileSystemError extends Error {
   }
 }
 
+function toFileSystemError(err) {
+  if (err instanceof FileSystemError) return err;
+  const code = err && typeof err.code === 'string' ? err.code : '';
+  let fsCode = 'Unknown';
+  if (code === 'ENOENT') fsCode = 'FileNotFound';
+  else if (code === 'EEXIST' || code === 'ENOTEMPTY') fsCode = 'FileExists';
+  else if (code === 'ENOTDIR') fsCode = 'FileNotADirectory';
+  else if (code === 'EISDIR') fsCode = 'FileIsADirectory';
+  else if (code === 'EACCES' || code === 'EPERM') fsCode = 'NoPermissions';
+  else if (code === 'ENOSPC' || code === 'EROFS' || code === 'EIO') fsCode = 'Unavailable';
+  const message = err && typeof err.message === 'string' ? err.message : String(err);
+  return new FileSystemError(message, fsCode);
+}
+
+function wrapFileSystemApi(api) {
+  const wrapped = {};
+  for (const [name, value] of Object.entries(api)) {
+    if (typeof value !== 'function') {
+      wrapped[name] = value;
+      continue;
+    }
+    wrapped[name] = function wrappedFileSystemCall(...args) {
+      try {
+        const result = value.apply(this, args);
+        if (result && typeof result.then === 'function') {
+          return result.catch((err) => {
+            throw toFileSystemError(err);
+          });
+        }
+        return result;
+      } catch (err) {
+        throw toFileSystemError(err);
+      }
+    };
+  }
+  return wrapped;
+}
+
 const LogLevel = { Off: 0, Trace: 1, Debug: 2, Info: 3, Warning: 4, Error: 5 };
 
 class DocumentHighlight {
@@ -1754,49 +1792,112 @@ function serializePosition(pos) {
 function computeLines(text) {
   const source = String(text);
   const lines = [];
+  const length = source.length;
   let start = 0;
-  for (let i = 0; i < source.length; i++) {
-    const code = source.charCodeAt(i);
-    if (code === 10) {
-      lines.push({ text: source.slice(start, i), start, end: i, breakEnd: i + 1 });
-      start = i + 1;
-    } else if (code === 13) {
-      if (i + 1 < source.length && source.charCodeAt(i + 1) === 10) {
-        lines.push({ text: source.slice(start, i), start, end: i, breakEnd: i + 2 });
-        i++;
-        start = i + 1;
-      } else {
-        lines.push({ text: source.slice(start, i), start, end: i, breakEnd: i + 1 });
-        start = i + 1;
-      }
+  if (source.indexOf('\r') === -1) {
+    let lf = source.indexOf('\n');
+    while (lf !== -1) {
+      lines.push({ text: source.slice(start, lf), start, end: lf, breakEnd: lf + 1 });
+      start = lf + 1;
+      lf = source.indexOf('\n', start);
+    }
+    lines.push({ text: source.slice(start), start, end: length, breakEnd: length });
+    return lines;
+  }
+  let lf = source.indexOf('\n');
+  let cr = source.indexOf('\r');
+  while (lf !== -1 || cr !== -1) {
+    if (cr !== -1 && (lf === -1 || cr < lf)) {
+      const next = cr + 1 < length && source.startsWith('\n', cr + 1) ? cr + 2 : cr + 1;
+      lines.push({ text: source.slice(start, cr), start, end: cr, breakEnd: next });
+      start = next;
+      cr = source.indexOf('\r', next);
+      if (lf !== -1 && lf < next) lf = source.indexOf('\n', next);
+    } else {
+      const next = lf + 1;
+      lines.push({ text: source.slice(start, lf), start, end: lf, breakEnd: next });
+      start = next;
+      lf = source.indexOf('\n', next);
     }
   }
-  lines.push({ text: source.slice(start), start, end: source.length, breakEnd: source.length });
+  lines.push({ text: source.slice(start), start, end: length, breakEnd: length });
   return lines;
+}
+
+function computeLineStarts(source) {
+  const starts = [0];
+  const length = source.length;
+  if (length === 0) return starts;
+  if (source.indexOf('\r') === -1) {
+    let lf = source.indexOf('\n');
+    while (lf !== -1) {
+      starts.push(lf + 1);
+      lf = source.indexOf('\n', lf + 1);
+    }
+    return starts;
+  }
+  let lf = source.indexOf('\n');
+  let cr = source.indexOf('\r');
+  while (lf !== -1 || cr !== -1) {
+    if (cr !== -1 && (lf === -1 || cr < lf)) {
+      let next = cr + 1;
+      if (next < length && source.startsWith('\n', next)) {
+        next++;
+        lf = source.indexOf('\n', next);
+      }
+      starts.push(next);
+      cr = source.indexOf('\r', next);
+    } else {
+      const next = lf + 1;
+      starts.push(next);
+      lf = source.indexOf('\n', next);
+    }
+  }
+  return starts;
+}
+
+function lineContentEndFromStarts(source, starts, line) {
+  const start = starts[line];
+  const next = line + 1 < starts.length ? starts[line + 1] : source.length;
+  let end = next;
+  if (end > start && source.startsWith('\n', end - 1)) {
+    end -= 1;
+    if (end > start && source.startsWith('\r', end - 1)) end -= 1;
+  } else if (end > start && source.startsWith('\r', end - 1)) {
+    end -= 1;
+  }
+  return end;
+}
+
+function positionFromLineStarts(source, starts, offset) {
+  const clamped = Math.max(0, Math.min(Math.trunc(Number(offset) || 0), source.length));
+  let lo = 0;
+  let hi = starts.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (starts[mid] <= clamped) lo = mid;
+    else hi = mid - 1;
+  }
+  const start = starts[lo];
+  const end = lineContentEndFromStarts(source, starts, lo);
+  return new Position(lo, Math.max(0, Math.min(clamped - start, end - start)));
 }
 
 function textPositionAtOffset(text, offset) {
   const source = String(text === undefined || text === null ? '' : text);
-  const lines = computeLines(source);
-  const clamped = Math.max(0, Math.min(Math.trunc(Number(offset) || 0), source.length));
-  let lo = 0;
-  let hi = lines.length - 1;
-  while (lo < hi) {
-    const mid = (lo + hi + 1) >> 1;
-    if (lines[mid].start <= clamped) lo = mid;
-    else hi = mid - 1;
-  }
-  const info = lines[lo];
-  return new Position(lo, Math.min(clamped - info.start, info.text.length));
+  return positionFromLineStarts(source, computeLineStarts(source), offset);
 }
 
 function textOffsetAtPosition(text, position) {
   const source = String(text === undefined || text === null ? '' : text);
-  const lines = computeLines(source);
-  const line = Math.max(0, Math.min(Math.trunc(Number(position && position.line) || 0), lines.length - 1));
-  const info = lines[line];
-  const character = Math.max(0, Math.min(Math.trunc(Number(position && position.character) || 0), info.text.length));
-  return info.start + character;
+  const starts = computeLineStarts(source);
+  const line = Math.max(0, Math.min(Math.trunc(Number(position && position.line) || 0), starts.length - 1));
+  const end = lineContentEndFromStarts(source, starts, line);
+  const character = Math.max(
+    0,
+    Math.min(Math.trunc(Number(position && position.character) || 0), end - starts[line])
+  );
+  return starts[line] + character;
 }
 
 function diffTextContentChanges(previousText, nextText) {
@@ -1816,11 +1917,12 @@ function diffTextContentChanges(previousText, nextText) {
   }
   const removedStart = prefix;
   const removedEnd = oldText.length - suffix;
+  const oldStarts = computeLineStarts(oldText);
   return [
     {
       range: new Range(
-        textPositionAtOffset(oldText, removedStart),
-        textPositionAtOffset(oldText, removedEnd)
+        positionFromLineStarts(oldText, oldStarts, removedStart),
+        positionFromLineStarts(oldText, oldStarts, removedEnd)
       ),
       rangeOffset: removedStart,
       rangeLength: Math.max(0, removedEnd - removedStart),
@@ -1858,7 +1960,7 @@ function uriForSnapshotPath(pathValue) {
 }
 
 class TextDocument {
-  constructor(snapshot) {
+  constructor(snapshot, lineStarts) {
     this._text = snapshot.text === undefined || snapshot.text === null ? '' : String(snapshot.text);
     this.uri =
       snapshot.uri && typeof snapshot.uri === 'object' && typeof snapshot.uri.scheme === 'string'
@@ -1874,25 +1976,50 @@ class TextDocument {
     this.isDirty = typeof snapshot.isDirty === 'boolean' ? snapshot.isDirty : false;
     this.isUntitled = this.uri.scheme === 'untitled';
     this.isClosed = typeof snapshot.isClosed === 'boolean' ? snapshot.isClosed : false;
-    if (typeof snapshot.eol === 'number') this.eol = snapshot.eol;
-    else this.eol = this._text.includes('\r\n') ? 2 : 1; // EndOfLine.CRLF when present, otherwise LF.
+    this._eol = typeof snapshot.eol === 'number' ? snapshot.eol : undefined;
     this.encoding = typeof snapshot.encoding === 'string' && snapshot.encoding ? snapshot.encoding : 'utf8';
+    // The host may pass its cached line starts alongside a document snapshot;
+    // otherwise they are derived lazily when a line/position API is used.
+    this._lineStartsCache = Array.isArray(lineStarts) ? lineStarts : null;
     this._linesCache = null;
+  }
+  get eol() {
+    if (this._eol === undefined) {
+      this._eol = this._text.includes('\r\n') ? 2 : 1; // EndOfLine.CRLF when present, otherwise LF.
+    }
+    return this._eol;
+  }
+  set eol(value) {
+    this._eol = value;
   }
   _lineInfo() {
     if (this._linesCache === null) this._linesCache = computeLines(this._text);
     return this._linesCache;
   }
+  _lineStarts() {
+    if (this._lineStartsCache === null) {
+      this._lineStartsCache = computeLineStarts(this._text);
+    }
+    return this._lineStartsCache;
+  }
   get lineCount() {
-    return this._lineInfo().length;
+    return this._lineStarts().length;
   }
   lineAt(lineOrPosition) {
     const line = typeof lineOrPosition === 'number' ? lineOrPosition : lineOrPosition.line;
-    const lines = this._lineInfo();
-    if (!Number.isInteger(line) || line < 0 || line >= lines.length) {
+    const starts = this._lineStarts();
+    if (!Number.isInteger(line) || line < 0 || line >= starts.length) {
       throw new Error(`Illegal value for line: ${line}`);
     }
-    return new TextLine(line, lines[line], line === lines.length - 1);
+    const start = starts[line];
+    const end = lineContentEndFromStarts(this._text, starts, line);
+    const info = {
+      text: this._text.slice(start, end),
+      start,
+      end,
+      breakEnd: line + 1 < starts.length ? starts[line + 1] : this._text.length,
+    };
+    return new TextLine(line, info, line === starts.length - 1);
   }
   getText(range) {
     if (!range) return this._text;
@@ -1903,34 +2030,39 @@ class TextDocument {
   }
   offsetAt(position) {
     const p = asPosition(position);
-    const lines = this._lineInfo();
-    if (p.line >= lines.length) return this._text.length;
-    const info = lines[p.line];
-    const character = Math.max(0, Math.min(p.character, info.text.length));
-    return info.start + character;
+    const starts = this._lineStarts();
+    if (p.line >= starts.length) return this._text.length;
+    const start = starts[p.line];
+    const end = lineContentEndFromStarts(this._text, starts, p.line);
+    const character = Math.max(0, Math.min(p.character, end - start));
+    return start + character;
   }
   positionAt(offset) {
     const clamped = Math.max(0, Math.min(Math.trunc(offset), this._text.length));
-    const lines = this._lineInfo();
+    const starts = this._lineStarts();
     let lo = 0;
-    let hi = lines.length - 1;
+    let hi = starts.length - 1;
     while (lo < hi) {
       const mid = (lo + hi + 1) >> 1;
-      if (lines[mid].start <= clamped) lo = mid;
+      if (starts[mid] <= clamped) lo = mid;
       else hi = mid - 1;
     }
-    const info = lines[lo];
-    return new Position(lo, Math.min(clamped - info.start, info.text.length));
+    const start = starts[lo];
+    const end = lineContentEndFromStarts(this._text, starts, lo);
+    return new Position(lo, Math.max(0, Math.min(clamped - start, end - start)));
   }
   validatePosition(position) {
     const p = asPosition(position);
-    const lines = this._lineInfo();
-    if (p.line >= lines.length) {
-      const last = lines.length - 1;
-      return new Position(last, lines[last].text.length);
+    const starts = this._lineStarts();
+    if (p.line >= starts.length) {
+      const last = starts.length - 1;
+      const start = starts[last];
+      const end = lineContentEndFromStarts(this._text, starts, last);
+      return new Position(last, end - start);
     }
-    const info = lines[p.line];
-    return new Position(p.line, Math.min(p.character, info.text.length));
+    const start = starts[p.line];
+    const end = lineContentEndFromStarts(this._text, starts, p.line);
+    return new Position(p.line, Math.min(p.character, end - start));
   }
   validateRange(range) {
     const r = asRange(range);
@@ -2007,7 +2139,7 @@ function documentSnapshotText(snapshot) {
   return snapshot.text === undefined || snapshot.text === null ? '' : String(snapshot.text);
 }
 
-function documentFromSnapshot(snapshot) {
+function documentFromSnapshot(snapshot, lineStarts) {
   if (!snapshot) return undefined;
   const hasPath = snapshot.path !== undefined && snapshot.path !== null && snapshot.path !== '';
   const hasUri = snapshot.uri && typeof snapshot.uri === 'object' && typeof snapshot.uri.scheme === 'string';
@@ -2023,10 +2155,16 @@ function documentFromSnapshot(snapshot) {
     cached.version === version &&
     cached.text === text
   ) {
+    if (
+      Array.isArray(lineStarts) &&
+      cached.doc._lineStartsCache === null
+    ) {
+      cached.doc._lineStartsCache = lineStarts;
+    }
     return cached.doc;
   }
   // Replacing the entry drops the previous cached document for this path.
-  const doc = new TextDocument(snapshot);
+  const doc = new TextDocument(snapshot, lineStarts);
   documentCache.set(base, { languageId, version, text, doc });
   return doc;
 }
@@ -2290,7 +2428,6 @@ bridge.dispatch = {
     }
   },
   selectionChanged(snapshot) {
-    clearActiveEditorCache();
     const editor = activeEditor();
     if (!editor) return;
     if (snapshot) editor._applySnapshotSelection(snapshot);
@@ -2300,25 +2437,44 @@ bridge.dispatch = {
       selections: editor.selections,
     });
   },
-  configurationChanged(section) {
+  configurationChanged(changedKeys) {
+    clearConfigurationCaches();
     clearActiveEditorCache();
+    const all = !Array.isArray(changedKeys);
+    const keys = all
+      ? []
+      : changedKeys
+          .filter((key) => typeof key === 'string' && key)
+          .map((key) => String(key));
     onDidChangeConfigurationEmitter.fire({
       affectsConfiguration(requested) {
-        if (!section || !requested) return true;
-        return requested === section || String(requested).startsWith(`${section}.`) || String(section).startsWith(`${requested}.`);
+        if (!requested) return false;
+        if (all) return true;
+        if (keys.length === 0) return false;
+        const target = String(requested);
+        for (const key of keys) {
+          if (
+            key === target ||
+            key.startsWith(`${target}.`) ||
+            target.startsWith(`${key}.`)
+          ) {
+            return true;
+          }
+        }
+        return false;
       },
     });
   },
-  documentOpened(snapshot) {
-    const doc = documentFromSnapshot(snapshot);
+  documentOpened(snapshot, lineStarts) {
+    const doc = documentFromSnapshot(snapshot, lineStarts);
     if (doc) onDidOpenTextDocumentEmitter.fire(doc);
   },
-  documentChanged(snapshot) {
+  documentChanged(snapshot, lineStarts) {
     if (!snapshot) return;
     const base = documentSnapshotBase(snapshot);
     const previous = documentCache.get(base);
     const previousText = previous ? previous.doc._text : undefined;
-    const doc = documentFromSnapshot(snapshot);
+    const doc = documentFromSnapshot(snapshot, lineStarts);
     if (!doc) return;
     let contentChanges = [];
     if (Array.isArray(snapshot.contentChanges)) {
@@ -2335,7 +2491,11 @@ bridge.dispatch = {
           if (typeof change.rangeLength === 'number') result.rangeLength = change.rangeLength;
           return result;
         });
-    } else if (previousText !== undefined && previousText !== doc._text) {
+    } else if (
+      previousText !== undefined &&
+      previousText !== doc._text &&
+      onDidChangeTextDocumentEmitter._listeners.length > 0
+    ) {
       contentChanges = diffTextContentChanges(previousText, doc._text);
     }
     onDidChangeTextDocumentEmitter.fire({
@@ -2733,8 +2893,23 @@ function languageScopeId(scope) {
   return undefined;
 }
 
+let languageSettingsCache = new WeakMap();
+let configResolveCache = new WeakMap();
+let configDescendantsCache = new WeakMap();
+let configChildKeysCache = new WeakMap();
+const configProxyCache = new Map();
+
+function clearConfigurationCaches() {
+  languageSettingsCache = new WeakMap();
+  configResolveCache = new WeakMap();
+  configDescendantsCache = new WeakMap();
+  configChildKeysCache = new WeakMap();
+}
+
 function languageSettingsFor(settings, languageId) {
   if (!languageId || !settings || typeof settings !== 'object') return null;
+  let perSettings = languageSettingsCache.get(settings);
+  if (perSettings && perSettings.has(languageId)) return perSettings.get(languageId);
   const bracket = `[${languageId}]`;
   const merged = {};
   let found = false;
@@ -2755,7 +2930,13 @@ function languageSettingsFor(settings, languageId) {
     merged[inner] = value;
     found = true;
   }
-  return found ? merged : null;
+  const result = found ? merged : null;
+  if (!perSettings) {
+    perSettings = new Map();
+    languageSettingsCache.set(settings, perSettings);
+  }
+  perSettings.set(languageId, result);
+  return result;
 }
 
 function configDefaultFor(fullKey) {
@@ -2908,6 +3089,10 @@ function schemaConfigDefaultFor(fullKey) {
 function hasConfigDescendants(prefix, languageId) {
   if (!prefix) return true;
   if (isUnsafeConfigKey(prefix)) return false;
+  const settings = (bridge.getSettings ? bridge.getSettings() : {}) || {};
+  let perSettings = configDescendantsCache.get(settings);
+  const cacheKey = `${languageId || ''}\u0000${prefix}`;
+  if (perSettings && perSettings.has(cacheKey)) return perSettings.get(cacheKey);
   const prefixDot = `${prefix}.`;
   let found = false;
   const inspectMap = (map) => {
@@ -2926,7 +3111,6 @@ function hasConfigDescendants(prefix, languageId) {
     if (nested.found && isPlainConfigObject(nested.value)) found = true;
   };
   inspectMap(typeof bridge.getSettingDefaults === 'function' ? bridge.getSettingDefaults() : null);
-  const settings = (bridge.getSettings ? bridge.getSettings() : {}) || {};
   inspectMap(settings);
   if (!found && languageId) {
     if (typeof bridge.getLanguageSettingDefaults === 'function') {
@@ -2934,10 +3118,19 @@ function hasConfigDescendants(prefix, languageId) {
     }
     inspectMap(languageSettingsFor(settings, languageId));
   }
+  if (!perSettings) {
+    perSettings = new Map();
+    configDescendantsCache.set(settings, perSettings);
+  }
+  perSettings.set(cacheKey, found);
   return found;
 }
 
 function collectConfigChildKeys(prefix, languageId) {
+  const settings = (bridge.getSettings ? bridge.getSettings() : {}) || {};
+  let perSettings = configChildKeysCache.get(settings);
+  const cacheKey = `${languageId || ''}\u0000${prefix}`;
+  if (perSettings && perSettings.has(cacheKey)) return new Set(perSettings.get(cacheKey));
   const keys = new Set();
   const addKey = (key, map) => {
     if (typeof key !== 'string' || !key || isUnsafeConfigKey(key)) return;
@@ -2973,7 +3166,6 @@ function collectConfigChildKeys(prefix, languageId) {
     }
   };
   visit(typeof bridge.getSettingDefaults === 'function' ? bridge.getSettingDefaults() : null);
-  const settings = (bridge.getSettings ? bridge.getSettings() : {}) || {};
   visit(settings);
   if (languageId) {
     if (typeof bridge.getLanguageSettingDefaults === 'function') {
@@ -2993,6 +3185,12 @@ function collectConfigChildKeys(prefix, languageId) {
       for (const key of Object.keys(langSettings)) addKey(key, langSettings);
     }
   }
+  const keysArray = Array.from(keys);
+  if (!perSettings) {
+    perSettings = new Map();
+    configChildKeysCache.set(settings, perSettings);
+  }
+  perSettings.set(cacheKey, keysArray);
   return keys;
 }
 
@@ -3019,20 +3217,32 @@ function buildSectionSnapshot(prefix, languageId) {
 
 function resolveConfigurationValue(fullKey, languageId) {
   const settings = (bridge.getSettings ? bridge.getSettings() : {}) || {};
+  let perSettings = configResolveCache.get(settings);
+  const cacheKey = `${languageId || ''}\u0000${fullKey}`;
+  if (perSettings && perSettings.has(cacheKey)) return perSettings.get(cacheKey);
+  let result;
   if (languageId) {
     const languageSettings = languageSettingsFor(settings, languageId);
     if (languageSettings) {
       const override = lookupSetting(languageSettings, fullKey);
-      if (override.found) return override;
+      if (override.found) result = override;
     }
   }
-  const explicit = lookupSetting(settings, fullKey);
-  if (explicit.found) return explicit;
-  if (languageId) {
-    const languageDefault = languageConfigDefaultFor(languageId, fullKey);
-    if (languageDefault.found) return languageDefault;
+  if (!result) {
+    const explicit = lookupSetting(settings, fullKey);
+    if (explicit.found) result = explicit;
   }
-  return configDefaultFor(fullKey);
+  if (!result && languageId) {
+    const languageDefault = languageConfigDefaultFor(languageId, fullKey);
+    if (languageDefault.found) result = languageDefault;
+  }
+  if (!result) result = configDefaultFor(fullKey);
+  if (!perSettings) {
+    perSettings = new Map();
+    configResolveCache.set(settings, perSettings);
+  }
+  perSettings.set(cacheKey, result);
+  return result;
 }
 
 function configPropertyResult(prefix, prop, languageId, proxyCache) {
@@ -3061,7 +3271,7 @@ function configPropertyExists(prefix, prop, languageId) {
 }
 
 function createConfigProxy(prefix, languageId, includeMethods, proxyCache) {
-  const cacheKey = `${includeMethods ? 'm' : 'v'}:${prefix}`;
+  const cacheKey = `${includeMethods ? 'm' : 'v'}:${languageId || ''}\u0000${prefix}`;
   if (proxyCache && proxyCache.has(cacheKey)) return proxyCache.get(cacheKey);
   const target = {};
   const fullKey = (key) => (prefix ? `${prefix}.${key}` : String(key));
@@ -3224,8 +3434,7 @@ function createConfigProxy(prefix, languageId, includeMethods, proxyCache) {
 function getConfiguration(section, scope) {
   const prefix = section === undefined || section === null ? '' : String(section);
   const languageId = languageScopeId(scope);
-  const proxyCache = new Map();
-  return createConfigProxy(prefix, languageId, true, proxyCache);
+  return createConfigProxy(prefix, languageId, true, configProxyCache);
 }
 
 function asUriOrParse(value) {
@@ -3256,13 +3465,23 @@ const LANGUAGE_BY_EXT = {
   xml: 'xml', svg: 'xml', txt: 'plaintext', log: 'plaintext', lock: 'plaintext',
 };
 
+const languageIdPathCache = new Map();
+
 function languageIdForPath(path) {
+  const key = String(path || '');
+  if (languageIdPathCache.has(key)) return languageIdPathCache.get(key);
+  let result;
   if (typeof bridge.languageIdForPath === 'function') {
     const contributed = bridge.languageIdForPath(path);
-    if (typeof contributed === 'string' && contributed) return contributed;
+    if (typeof contributed === 'string' && contributed) result = contributed;
   }
-  const ext = nodePath.extname(String(path || '')).slice(1).toLowerCase();
-  return LANGUAGE_BY_EXT[ext] || 'plaintext';
+  if (!result) {
+    const ext = nodePath.extname(key).slice(1).toLowerCase();
+    result = LANGUAGE_BY_EXT[ext] || 'plaintext';
+  }
+  if (languageIdPathCache.size >= 2048) languageIdPathCache.clear();
+  languageIdPathCache.set(key, result);
+  return result;
 }
 
 function normalizeGlob(pattern) {
@@ -3619,6 +3838,15 @@ const commands = {
 
 function treeIconToString(iconPath) {
   if (iconPath === undefined || iconPath === null) return undefined;
+  if (
+    typeof iconPath === 'object' &&
+    typeof iconPath.id === 'string' &&
+    iconPath.id.trim() &&
+    typeof iconPath.fsPath !== 'string' &&
+    typeof iconPath.path !== 'string'
+  ) {
+    return `$(${iconPath.id.trim()})`;
+  }
   if (typeof iconPath === 'string') return iconPath;
   if (typeof iconPath.fsPath === 'string') return iconPath.fsPath;
   if (typeof iconPath.path === 'string') return iconPath.path;
@@ -3849,7 +4077,7 @@ function registerCustomEditorProviderImpl(viewType, provider, options) {
   });
 }
 
-function customEditorTextDocument(path) {
+async function customEditorTextDocument(path) {
   const snapshot = typeof bridge.getDocument === 'function' ? bridge.getDocument(path) : undefined;
   if (snapshot) {
     const doc = documentFromSnapshot(snapshot);
@@ -3857,7 +4085,7 @@ function customEditorTextDocument(path) {
   }
   let text = '';
   try {
-    text = nodeFs.readFileSync(path, 'utf8');
+    text = await nodeFsPromises.readFile(path, 'utf8');
   } catch (_err) {
     // Missing/unreadable files still resolve as an empty document so the
     // provider can decide how to report the error.
@@ -3920,7 +4148,7 @@ async function openCustomEditorApi(panelId, viewType, pathValue, title) {
   panel.onDidDispose(cleanup);
   try {
     if (typeof provider.resolveCustomTextEditor === 'function') {
-      const document = customEditorTextDocument(path);
+      const document = await customEditorTextDocument(path);
       if (!document) throw new Error(`cannot open custom editor document: ${path}`);
       await Promise.resolve(
         provider.resolveCustomTextEditor(document, panel, tokenSource.token)
@@ -4165,13 +4393,15 @@ function messageActionRequest(level, message, rest) {
     options = args[0];
     rawItems = args.slice(1);
   }
-  bridge.send({ type: 'message', level, text: String(message) });
   const items = rawItems.filter(
     (item) =>
       typeof item === 'string' ||
       (item && typeof item === 'object' && typeof item.title === 'string')
   );
-  if (items.length === 0) return Promise.resolve(undefined);
+  if (items.length === 0) {
+    bridge.send({ type: 'message', level, text: String(message) });
+    return Promise.resolve(undefined);
+  }
   const normalized = items.map((item) =>
     typeof item === 'string'
       ? { label: item, description: '', detail: '', picked: false, isCloseAffordance: false }
@@ -5459,6 +5689,11 @@ const EMPTY_TAB_GROUP = Object.freeze({
 });
 const onDidChangeTabGroupsEmitter = new EventEmitter();
 const onDidChangeTabsEmitter = new EventEmitter();
+const onDidChangeActiveNotebookEditorEmitter = new EventEmitter();
+const onDidChangeVisibleNotebookEditorsEmitter = new EventEmitter();
+const onDidChangeNotebookEditorSelectionEmitter = new EventEmitter();
+const onDidChangeNotebookEditorVisibleRangesEmitter = new EventEmitter();
+const portAttributesProviders = new Map();
 const windowTabGroups = {
   get all() {
     return Object.freeze([]);
@@ -5499,6 +5734,22 @@ const window = {
   activeNotebookEditor: undefined,
   get visibleNotebookEditors() {
     return [];
+  },
+  onDidChangeActiveNotebookEditor: onDidChangeActiveNotebookEditorEmitter.event,
+  onDidChangeVisibleNotebookEditors: onDidChangeVisibleNotebookEditorsEmitter.event,
+  onDidChangeNotebookEditorSelection: onDidChangeNotebookEditorSelectionEmitter.event,
+  onDidChangeNotebookEditorVisibleRanges: onDidChangeNotebookEditorVisibleRangesEmitter.event,
+  showNotebookDocument(_notebook, _options) {
+    const emitter = new EventEmitter();
+    const editor = {
+      notebook: _notebook,
+      selections: [],
+      visibleRanges: [],
+      viewColumn: 1,
+      onDidChangeSelection: emitter.event,
+      revealRange() {},
+    };
+    return Promise.resolve(editor);
   },
   createQuickPick() {
     return createQuickPickImpl();
@@ -6553,13 +6804,16 @@ const workspace = {
     const snapshot = bridge.getDocument ? bridge.getDocument(path) : undefined;
     if (snapshot) return Promise.resolve(documentFromSnapshot(snapshot) || new TextDocument(snapshot));
     languageId = languageIdForPath(path);
-    try {
-      const text = nodeFs.readFileSync(path, 'utf8');
-      const diskSnapshot = { path, languageId, text, version: 1 };
-      return Promise.resolve(documentFromSnapshot(diskSnapshot) || new TextDocument(diskSnapshot));
-    } catch (_err) {
-      return Promise.resolve(documentFromSnapshot({ path, languageId, text: '', version: 1 }) || new TextDocument({ path, languageId, text: '', version: 1 }));
-    }
+    return nodeFsPromises.readFile(path, 'utf8').then(
+      (text) => {
+        const diskSnapshot = { path, languageId, text, version: 1 };
+        return documentFromSnapshot(diskSnapshot) || new TextDocument(diskSnapshot);
+      },
+      () => {
+        const diskSnapshot = { path, languageId, text: '', version: 1 };
+        return documentFromSnapshot(diskSnapshot) || new TextDocument(diskSnapshot);
+      }
+    );
   },
   applyEdit(edit, _token) {
     if (!edit || typeof edit.entries !== 'function') return Promise.resolve(false);
@@ -6944,7 +7198,7 @@ const workspace = {
       if (current && current.token === token) aiTextSearchProviders.delete(id);
     });
   },
-  fs: {
+  fs: wrapFileSystemApi({
     async readFile(uri) {
       const provider = providerForUri('readFile', uriFromUnknown(uri));
       if (provider) return new Uint8Array(await Promise.resolve(provider.readFile(uriFromUnknown(uri))));
@@ -7098,7 +7352,7 @@ const workspace = {
       if (!entry) return undefined;
       return entry.options && entry.options.isWritable !== undefined ? Boolean(entry.options.isWritable) : true;
     },
-  },
+  }),
   createFileSystemWatcher(
     globPattern,
     ignoreCreateEvents,
@@ -7123,6 +7377,13 @@ const workspace = {
   },
   registerFileSystemProvider(scheme, provider, options) {
     return registerFileSystemProvider(scheme, provider, options);
+  },
+  registerPortAttributesProvider(_selector, _provider) {
+    const token = {};
+    portAttributesProviders.set(token, { selector: _selector, provider: _provider });
+    return new Disposable(() => {
+      portAttributesProviders.delete(token);
+    });
   },
   onDidChangeConfiguration: onDidChangeConfigurationEmitter.event,
   onDidOpenTextDocument: onDidOpenTextDocumentEmitter.event,
@@ -7513,13 +7774,16 @@ function extensionFromMetadata(meta) {
       return bridge.activateExtension ? bridge.activateExtension(id) : Promise.resolve(undefined);
     },
     get exports() {
-      if (bridge.getExtensions) {
+      let fresh;
+      if (typeof bridge.getExtension === 'function') {
+        fresh = bridge.getExtension(id);
+      } else if (bridge.getExtensions) {
         const all = bridge.getExtensions();
-        const fresh = Array.isArray(all)
+        fresh = Array.isArray(all)
           ? all.find((ext) => String(ext.id).toLowerCase() === id.toLowerCase())
           : undefined;
-        if (fresh && 'exports' in fresh) return fresh.exports;
       }
+      if (fresh && 'exports' in fresh) return fresh.exports;
       return meta.exports;
     },
   };
@@ -7528,6 +7792,10 @@ function extensionFromMetadata(meta) {
 const extensions = {
   getExtension(_id) {
     if (_id === undefined || _id === null) return undefined;
+    if (typeof bridge.getExtension === 'function') {
+      const direct = bridge.getExtension(String(_id));
+      if (direct) return extensionFromMetadata(direct);
+    }
     const wanted = String(_id).toLowerCase();
     const all = bridge.getExtensions ? bridge.getExtensions() : [];
     return extensionFromMetadata(all.find((ext) => String(ext.id).toLowerCase() === wanted));
@@ -8131,7 +8399,69 @@ class ChatSessionChangedFile2 {
   }
 }
 
+function createNotebookCellExecutionImpl(cell) {
+  const tokenSource = new CancellationTokenSource();
+  return {
+    cell,
+    token: tokenSource.token,
+    executionOrder: undefined,
+    start() {},
+    end() {
+      try {
+        tokenSource.cancel();
+      } catch (_err) {
+        // ignore cancellation failures
+      }
+    },
+    clearOutput() {
+      return Promise.resolve();
+    },
+    replaceOutput() {
+      return Promise.resolve();
+    },
+    appendOutput() {
+      return Promise.resolve();
+    },
+    replaceOutputItems() {
+      return Promise.resolve();
+    },
+    appendOutputItems() {
+      return Promise.resolve();
+    },
+  };
+}
+
+function createNotebookControllerImpl(id, notebookType, label, handler) {
+  const selectedEmitter = new EventEmitter();
+  const controller = {
+    id: String(id === undefined || id === null ? '' : id),
+    notebookType: String(notebookType === undefined || notebookType === null ? '' : notebookType),
+    label: String(label === undefined || label === null ? '' : label),
+    description: undefined,
+    detail: undefined,
+    supportedLanguages: undefined,
+    supportsExecutionOrder: false,
+    executeHandler: typeof handler === 'function' ? handler : () => {},
+    interruptHandler: undefined,
+    onDidChangeSelectedNotebooks: selectedEmitter.event,
+    createNotebookCellExecution(cell) {
+      return createNotebookCellExecutionImpl(cell);
+    },
+    updateNotebookAffinity() {},
+    dispose() {
+      selectedEmitter.dispose();
+    },
+  };
+  return controller;
+}
+
 const notebooks = {
+  createNotebookController(id, notebookType, label, handler, _rendererScripts) {
+    return createNotebookControllerImpl(id, notebookType, label, handler);
+  },
+  createNotebookControllerDetectionTask(_notebookType) {
+    return new Disposable(() => {});
+  },
   registerNotebookCellStatusBarItemProvider(notebookType, provider) {
     const id = String(notebookType === undefined || notebookType === null ? '' : notebookType).trim();
     if (!id) throw new Error('notebook type must be a non-empty string');
@@ -8144,6 +8474,18 @@ const notebooks = {
       const current = notebookCellStatusBarProviders.get(id);
       if (current && current.token === token) notebookCellStatusBarProviders.delete(id);
     });
+  },
+  createRendererMessaging(_rendererId) {
+    const emitter = new EventEmitter();
+    return {
+      onDidReceiveMessage: emitter.event,
+      postMessage(_message, _editor) {
+        return Promise.resolve(false);
+      },
+    };
+  },
+  registerKernelSourceActionProvider(_notebookType, _provider) {
+    return new Disposable(() => {});
   },
   onDidChangeNotebookCellExecutionState: new EventEmitter().event,
 };
@@ -8299,7 +8641,7 @@ function loadLmShim() {
 // ---------------------------------------------------------------------------
 
 const api = {
-  version: '1.91.0',
+  version: '1.151.0',
   commands,
   window,
   workspace,

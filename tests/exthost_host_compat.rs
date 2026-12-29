@@ -213,7 +213,7 @@ fn host_exposes_product_json_default_nls_and_context_extension() {
     assert_eq!(product["applicationName"], json!("bucode"));
     assert_eq!(product["nameLong"], json!("bucode"));
     assert_eq!(product["quality"], json!("stable"));
-    assert_eq!(product["version"], json!("1.91.0"));
+    assert_eq!(product["version"], json!("1.151.0"));
     assert_eq!(product["serverDataFolderName"], json!(".bucode-server"));
     assert_eq!(product["serverApplicationName"], json!("bucode-server"));
     let commit = product["commit"].as_str().expect("product commit string");
@@ -259,7 +259,7 @@ fn host_exposes_product_json_default_nls_and_context_extension() {
     assert_eq!(snapshot["product"]["applicationName"], json!("bucode"));
     assert_eq!(snapshot["product"]["commit"], json!(commit));
     assert_eq!(snapshot["product"]["quality"], json!("stable"));
-    assert_eq!(snapshot["product"]["version"], json!("1.91.0"));
+    assert_eq!(snapshot["product"]["version"], json!("1.151.0"));
     assert_eq!(
         snapshot["product"]["serverDataFolderName"],
         json!(".bucode-server")

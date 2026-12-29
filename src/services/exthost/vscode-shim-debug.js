@@ -1142,6 +1142,12 @@ const debug = {
       if (index >= 0) debugTrackerFactories.splice(index, 1);
     });
   },
+  registerDebugVisualizationProvider(_id, _provider) {
+    return new Disposable(() => {});
+  },
+  registerDebugVisualizationTreeProvider(_id, _provider) {
+    return new Disposable(() => {});
+  },
   addBreakpoints(breakpoints) {
     debugAddBreakpoints(breakpoints);
   },
