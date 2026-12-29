@@ -24,12 +24,19 @@ pub struct FileLocationDef {
 pub struct ProblemPatternDef {
     #[serde(default)]
     pub regexp: String,
+    /// Optional `kind: "file"`/`"location"` from a tasks.json pattern.
+    #[serde(default)]
+    pub kind: Option<String>,
     #[serde(default)]
     pub file: Option<usize>,
     #[serde(default)]
     pub line: Option<usize>,
     #[serde(default)]
     pub column: Option<usize>,
+    /// Combined `line`, `line,column` or
+    /// `startLine,startColumn,endLine,endColumn` capture.
+    #[serde(default)]
+    pub location: Option<usize>,
     #[serde(default)]
     pub end_line: Option<usize>,
     #[serde(default)]
@@ -158,6 +165,9 @@ pub struct TaskDefinition {
     pub depends_on: Vec<String>,
     /// `parallel` (default in tasks.json) or `sequence`.
     pub depends_order: String,
+    /// Resolved problem matchers from `tasks.json` `problemMatcher`
+    /// declarations/built-ins/inline definitions.
+    pub problem_matchers: Vec<ProblemMatcherDef>,
 }
 
 impl TaskDefinition {
@@ -250,7 +260,565 @@ fn task_env_string(value: &Value) -> Option<String> {
     }
 }
 
-fn parse_task_definition(value: &Value, platform: TaskPlatform) -> Option<TaskDefinition> {
+fn capture_index(value: Option<&Value>) -> Option<usize> {
+    let index = value?.as_u64()? as usize;
+    (index > 0).then_some(index)
+}
+
+fn parse_problem_pattern(value: &Value, single: bool) -> Option<ProblemPatternDef> {
+    let obj = value.as_object()?;
+    let regexp = obj.get("regexp")?.as_str()?.to_string();
+    if regexp.is_empty() {
+        return None;
+    }
+    let mut kind = obj
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(|kind| kind.to_ascii_lowercase());
+    if single && kind.is_none() {
+        kind = Some("location".to_string());
+    }
+    let mut file = capture_index(obj.get("file"));
+    let mut line = capture_index(obj.get("line"));
+    let mut column = capture_index(obj.get("column"));
+    let location = capture_index(obj.get("location"));
+    let end_line = capture_index(obj.get("endLine"));
+    let end_column = capture_index(obj.get("endColumn"));
+    let mut message = obj
+        .get("message")
+        .and_then(Value::as_u64)
+        .map(|index| index as usize);
+    if single {
+        // Match VS Code's parser defaults for an inline single-line pattern.
+        let is_file_kind = kind.as_deref() == Some("file");
+        if file.is_none() {
+            file = Some(1);
+        }
+        if message.is_none() {
+            message = Some(0);
+        }
+        if !is_file_kind && location.is_none() && line.is_none() {
+            if line.is_none() {
+                line = Some(2);
+            }
+            if column.is_none() {
+                column = Some(3);
+            }
+        }
+    }
+    let (code_index, code_literal) = match obj.get("code") {
+        Some(Value::Number(number)) => (
+            number.as_u64().filter(|index| *index > 0).map(|index| index as usize),
+            None,
+        ),
+        Some(Value::String(text)) if !text.is_empty() => (None, Some(text.clone())),
+        _ => (
+            capture_index(obj.get("codeIndex")),
+            obj.get("codeLiteral")
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+                .map(str::to_string),
+        ),
+    };
+    Some(ProblemPatternDef {
+        regexp,
+        kind,
+        file,
+        line,
+        column,
+        location,
+        end_line,
+        end_column,
+        severity: capture_index(obj.get("severity")),
+        code_index,
+        code_literal,
+        message,
+        loop_pattern: obj.get("loop").and_then(Value::as_bool).unwrap_or(false),
+    })
+}
+
+/// Built-in VS Code problem patterns available through `$name` references in
+/// `tasks.json` matchers.
+fn builtin_problem_patterns(name: &str) -> Option<Vec<ProblemPatternDef>> {
+    let one = |regexp: &str,
+               file: Option<usize>,
+               line: Option<usize>,
+               column: Option<usize>,
+               location: Option<usize>,
+               severity: Option<usize>,
+               code_index: Option<usize>,
+               message: Option<usize>,
+               loop_pattern: bool| ProblemPatternDef {
+        regexp: regexp.to_string(),
+        kind: None,
+        file,
+        line,
+        column,
+        location,
+        end_line: None,
+        end_column: None,
+        severity,
+        code_index,
+        code_literal: None,
+        message,
+        loop_pattern,
+    };
+    let patterns = match name {
+        "msCompile" => vec![one(
+            r"^\s*(?:\s*\d+>)?(\S.*?)(?:\((\d+|\d+,\d+|\d+,\d+,\d+,\d+)\))?\s*:\s*(?:(\S+)\s+)?((?:fatal +)?error|warning|info)\s+(\w+\d+)?\s*:\s*(.*)$",
+            Some(1),
+            None,
+            None,
+            Some(2),
+            Some(4),
+            Some(5),
+            Some(6),
+            false,
+        )],
+        "gulp-tsc" => vec![one(
+            r"^([^\s].*)\((\d+|\d+,\d+|\d+,\d+,\d+,\d+)\):\s+(\d+)\s+(.*)$",
+            Some(1),
+            None,
+            None,
+            Some(2),
+            None,
+            Some(3),
+            Some(4),
+            false,
+        )],
+        "cpp" => vec![one(
+            r"^(\S.*)\((\d+|\d+,\d+|\d+,\d+,\d+,\d+)\):\s+(error|warning|info)\s+(C\d+)\s*:\s*(.*)$",
+            Some(1),
+            None,
+            None,
+            Some(2),
+            Some(3),
+            Some(4),
+            Some(5),
+            false,
+        )],
+        "csc" => vec![one(
+            r"^(\S.*)\((\d+|\d+,\d+|\d+,\d+,\d+,\d+)\):\s+(error|warning|info)\s+(CS\d+)\s*:\s*(.*)$",
+            Some(1),
+            None,
+            None,
+            Some(2),
+            Some(3),
+            Some(4),
+            Some(5),
+            false,
+        )],
+        "vb" => vec![one(
+            r"^(\S.*)\((\d+|\d+,\d+|\d+,\d+,\d+,\d+)\):\s+(error|warning|info)\s+(BC\d+)\s*:\s*(.*)$",
+            Some(1),
+            None,
+            None,
+            Some(2),
+            Some(3),
+            Some(4),
+            Some(5),
+            false,
+        )],
+        "lessCompile" => vec![one(
+            r"^\s*(.*) in file (.*) line no. (\d+)$",
+            Some(2),
+            Some(3),
+            None,
+            None,
+            None,
+            None,
+            Some(1),
+            false,
+        )],
+        "jshint" => vec![one(
+            r"^(.*):\s+line\s+(\d+),\s+col\s+(\d+),\s(.+?)(?:\s+\((\w)(\d+)\))?$",
+            Some(1),
+            Some(2),
+            Some(3),
+            None,
+            Some(5),
+            Some(6),
+            Some(4),
+            false,
+        )],
+        "jshint-stylish" => vec![
+            one(r"^(.+)$", Some(1), None, None, None, None, None, None, false),
+            one(
+                r"^\s+line\s+(\d+)\s+col\s+(\d+)\s+(.+?)(?:\s+\((\w)(\d+)\))?$",
+                None,
+                Some(1),
+                Some(2),
+                None,
+                Some(4),
+                Some(5),
+                Some(3),
+                true,
+            ),
+        ],
+        "eslint-compact" => vec![one(
+            r"^(.+):\sline\s(\d+),\scol\s(\d+),\s(Error|Warning|Info)\s-\s(.+)\s\((.+)\)$",
+            Some(1),
+            Some(2),
+            Some(3),
+            None,
+            Some(4),
+            Some(6),
+            Some(5),
+            false,
+        )],
+        "eslint-stylish" => vec![
+            one(
+                r"^((?:[a-zA-Z]:)*[./\\]+.*?)$",
+                Some(1),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+            ),
+            one(
+                r"^\s+(\d+):(\d+)\s+(error|warning|info)\s+(.+?)(?:\s\s+(.*))?$",
+                None,
+                Some(1),
+                Some(2),
+                None,
+                Some(3),
+                Some(5),
+                Some(4),
+                true,
+            ),
+        ],
+        "go" => vec![one(
+            r"^([^:]*: )?((.:)?[^:]*):(\d+)(:(\d+))?: (.*)$",
+            Some(2),
+            Some(4),
+            Some(6),
+            None,
+            None,
+            None,
+            Some(7),
+            false,
+        )],
+        _ => return None,
+    };
+    Some(patterns)
+}
+
+fn builtin_problem_matcher(name: &str) -> Option<ProblemMatcherDef> {
+    let (owner, source, kind, base, severity, pattern_name) = match name {
+        "msCompile" => (
+            "msCompile",
+            "cpp",
+            "absolute",
+            Some("${workspaceFolder}"),
+            None,
+            "msCompile",
+        ),
+        "lessCompile" => (
+            "lessCompile",
+            "less",
+            "absolute",
+            Some("${workspaceFolder}"),
+            Some("error"),
+            "lessCompile",
+        ),
+        "gulp-tsc" => (
+            "typescript",
+            "ts",
+            "relative",
+            Some("${workspaceFolder}"),
+            None,
+            "gulp-tsc",
+        ),
+        "jshint" => (
+            "jshint",
+            "jshint",
+            "absolute",
+            Some("${workspaceFolder}"),
+            None,
+            "jshint",
+        ),
+        "jshint-stylish" => (
+            "jshint",
+            "jshint",
+            "absolute",
+            Some("${workspaceFolder}"),
+            None,
+            "jshint-stylish",
+        ),
+        "eslint-compact" => (
+            "eslint",
+            "eslint",
+            "absolute",
+            Some("${workspaceFolder}"),
+            None,
+            "eslint-compact",
+        ),
+        "eslint-stylish" => (
+            "eslint",
+            "eslint",
+            "absolute",
+            Some("${workspaceFolder}"),
+            None,
+            "eslint-stylish",
+        ),
+        "go" => (
+            "go",
+            "go",
+            "relative",
+            Some("${workspaceFolder}"),
+            None,
+            "go",
+        ),
+        _ => return None,
+    };
+    Some(ProblemMatcherDef {
+        name: name.to_string(),
+        owner: owner.to_string(),
+        source: Some(source.to_string()),
+        file_location: FileLocationDef {
+            kind: kind.to_string(),
+            base: base.map(PathBuf::from),
+        },
+        pattern: builtin_problem_patterns(pattern_name)?,
+        background: None,
+        severity: severity.map(str::to_string),
+    })
+}
+
+struct ProblemMatcherContext<'a> {
+    declares: BTreeMap<String, &'a Value>,
+    global: Vec<ProblemMatcherDef>,
+}
+
+impl<'a> ProblemMatcherContext<'a> {
+    fn from_config(config: &'a Value, platform: TaskPlatform) -> Self {
+        let mut declares = BTreeMap::new();
+        if let Some(items) = config.get("declares").and_then(Value::as_array) {
+            for item in items {
+                if let Some(name) = item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(|name| name.trim().trim_start_matches('$'))
+                    .filter(|name| !name.is_empty())
+                {
+                    declares.insert(name.to_string(), item);
+                }
+            }
+        }
+        let mut context = Self {
+            declares,
+            global: Vec::new(),
+        };
+        let global_value = config
+            .get(platform.key())
+            .and_then(Value::as_object)
+            .and_then(|obj| obj.get("problemMatcher"))
+            .or_else(|| config.get("problemMatcher"));
+        if let Some(value) = global_value {
+            context.global = context.resolve_task_value(value);
+        }
+        context
+    }
+
+    fn resolve_named(&self, name: &str, depth: usize) -> Option<ProblemMatcherDef> {
+        if depth > 16 {
+            return None;
+        }
+        if let Some(def) = builtin_problem_matcher(name) {
+            return Some(def);
+        }
+        let raw = *self.declares.get(name)?;
+        if raw.is_object() {
+            self.parse_matcher_object(raw, Some(name), depth + 1)
+        } else {
+            None
+        }
+    }
+
+    fn resolve_task_value(&self, value: &Value) -> Vec<ProblemMatcherDef> {
+        match value {
+            Value::String(name) => {
+                let Some(key) = name.trim().strip_prefix('$') else {
+                    return Vec::new();
+                };
+                self.resolve_named(key, 0).into_iter().collect()
+            }
+            Value::Object(_) => self
+                .parse_matcher_object(value, None, 0)
+                .into_iter()
+                .collect(),
+            Value::Array(items) => items
+                .iter()
+                .flat_map(|item| self.resolve_task_value(item))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn parse_matcher_object(
+        &self,
+        value: &Value,
+        name_hint: Option<&str>,
+        depth: usize,
+    ) -> Option<ProblemMatcherDef> {
+        if depth > 16 {
+            return None;
+        }
+        let obj = value.as_object()?;
+        let mut def = obj
+            .get("base")
+            .and_then(Value::as_str)
+            .and_then(|base| base.strip_prefix('$'))
+            .and_then(|base| self.resolve_named(base.trim(), depth + 1))
+            .unwrap_or_default();
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .or(name_hint)
+            .map(|name| name.trim().trim_start_matches('$'))
+            .unwrap_or("");
+        if !name.is_empty() {
+            def.name = name.to_string();
+        }
+        if let Some(owner) = obj.get("owner").and_then(Value::as_str) {
+            def.owner = owner.to_string();
+        } else if def.owner.is_empty() {
+            def.owner = if name.is_empty() {
+                "task".to_string()
+            } else {
+                name.to_string()
+            };
+        }
+        if let Some(source) = obj.get("source").and_then(Value::as_str) {
+            def.source = Some(source.to_string());
+        }
+        if let Some(severity) = obj.get("severity").and_then(Value::as_str) {
+            def.severity = Some(severity.to_string());
+        }
+        if let Some(file_location) = obj.get("fileLocation") {
+            def.file_location = parse_file_location(file_location);
+        } else if def.file_location.kind.is_empty() {
+            def.file_location = FileLocationDef {
+                kind: "relative".to_string(),
+                base: Some(PathBuf::from("${workspaceFolder}")),
+            };
+        }
+        if let Some(pattern) = obj.get("pattern") {
+            let patterns = parse_matcher_pattern(pattern);
+            if !patterns.is_empty() {
+                def.pattern = patterns;
+            }
+        }
+        if let Some(background) = obj
+            .get("background")
+            .or_else(|| obj.get("watching"))
+            .and_then(Value::as_object)
+        {
+            let regexp_of = |key: &str| {
+                background.get(key).and_then(|value| match value {
+                    Value::String(text) => Some(text.clone()),
+                    Value::Object(map) => map
+                        .get("regexp")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    _ => None,
+                })
+            };
+            let begins = regexp_of("beginsPattern").unwrap_or_default();
+            let ends = regexp_of("endsPattern").unwrap_or_default();
+            if !begins.is_empty() || !ends.is_empty() {
+                def.background = Some(BackgroundDef {
+                    begins_pattern: begins,
+                    ends_pattern: ends,
+                    active_on_start: background
+                        .get("activeOnStart")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                });
+            }
+        } else if let (Some(begins), Some(ends)) = (
+            obj.get("watchedTaskBeginsRegExp").and_then(Value::as_str),
+            obj.get("watchedTaskEndsRegExp").and_then(Value::as_str),
+        ) {
+            def.background = Some(BackgroundDef {
+                begins_pattern: begins.to_string(),
+                ends_pattern: ends.to_string(),
+                active_on_start: false,
+            });
+        }
+        if def.pattern.is_empty() {
+            return None;
+        }
+        Some(def)
+    }
+}
+
+fn parse_file_location(value: &Value) -> FileLocationDef {
+    match value {
+        Value::String(kind) if !kind.trim().is_empty() => {
+            let kind = kind.trim().to_ascii_lowercase();
+            let base = matches!(kind.as_str(), "relative" | "autodetect" | "search")
+                .then(|| PathBuf::from("${workspaceFolder}"));
+            FileLocationDef { kind, base }
+        }
+        Value::Array(items) => {
+            let kind = items
+                .first()
+                .and_then(Value::as_str)
+                .unwrap_or("relative")
+                .trim()
+                .to_ascii_lowercase();
+            let base = items
+                .get(1)
+                .and_then(Value::as_str)
+                .filter(|base| !base.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| {
+                    matches!(kind.as_str(), "relative" | "autodetect" | "search")
+                        .then(|| PathBuf::from("${workspaceFolder}"))
+                });
+            FileLocationDef { kind, base }
+        }
+        _ => FileLocationDef::default(),
+    }
+}
+
+fn parse_matcher_pattern(value: &Value) -> Vec<ProblemPatternDef> {
+    match value {
+        Value::String(name) => name
+            .trim()
+            .strip_prefix('$')
+            .and_then(builtin_problem_patterns)
+            .unwrap_or_default(),
+        Value::Object(_) => parse_problem_pattern(value, true)
+            .into_iter()
+            .collect(),
+        Value::Array(items) => {
+            let single = items.len() <= 1;
+            items
+                .iter()
+                .filter_map(|item| match item {
+                    Value::String(name) => name
+                        .trim()
+                        .strip_prefix('$')
+                        .and_then(builtin_problem_patterns),
+                    _ => parse_problem_pattern(item, single).map(|pattern| vec![pattern]),
+                })
+                .flatten()
+                .collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn parse_task_definition(
+    value: &Value,
+    platform: TaskPlatform,
+    matchers: &ProblemMatcherContext<'_>,
+) -> Option<TaskDefinition> {
     let obj = value.as_object()?;
     let hidden = obj
         .get("hidden")
@@ -322,6 +890,14 @@ fn parse_task_definition(value: &Value, platform: TaskPlatform) -> Option<TaskDe
         .filter(|order| !order.is_empty())
         .unwrap_or("parallel")
         .to_ascii_lowercase();
+    let platform_overrides = obj.get(platform.key()).and_then(Value::as_object);
+    let matcher_value = platform_overrides
+        .and_then(|overrides| overrides.get("problemMatcher"))
+        .or_else(|| obj.get("problemMatcher"));
+    let problem_matchers = match matcher_value {
+        Some(value) => matchers.resolve_task_value(value),
+        None => matchers.global.clone(),
+    };
     let mut task = TaskDefinition {
         label,
         kind,
@@ -337,8 +913,9 @@ fn parse_task_definition(value: &Value, platform: TaskPlatform) -> Option<TaskDe
         hidden,
         depends_on,
         depends_order,
+        problem_matchers,
     };
-    if let Some(overrides) = obj.get(platform.key()).and_then(Value::as_object) {
+    if let Some(overrides) = platform_overrides {
         apply_platform_override(&mut task, overrides);
     }
     Some(task)
@@ -413,13 +990,14 @@ pub fn parse_tasks_json_for_platform(
     platform: TaskPlatform,
 ) -> Result<Vec<TaskDefinition>, String> {
     let value = parse_jsonc(text).map_err(|e| format!("{e}"))?;
+    let matchers = ProblemMatcherContext::from_config(&value, platform);
     let mut tasks = value
         .get("tasks")
         .and_then(Value::as_array)
         .map(|items| {
             items
                 .iter()
-                .filter_map(|item| parse_task_definition(item, platform))
+                .filter_map(|item| parse_task_definition(item, platform, &matchers))
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
@@ -433,7 +1011,7 @@ pub fn parse_tasks_json_for_platform(
     {
         for task in platform_tasks
             .iter()
-            .filter_map(|item| parse_task_definition(item, platform))
+            .filter_map(|item| parse_task_definition(item, platform, &matchers))
         {
             if let Some(existing) = tasks.iter_mut().find(|item| item.label == task.label) {
                 *existing = task;
@@ -902,16 +1480,16 @@ fn clear_pattern_captures(partial: &mut PartialProblem, pattern: &ProblemPattern
     if pattern.file.is_some() {
         partial.file = None;
     }
-    if pattern.line.is_some() {
+    if pattern.line.is_some() || pattern.location.is_some() {
         partial.line = None;
     }
-    if pattern.column.is_some() {
+    if pattern.column.is_some() || pattern.location.is_some() {
         partial.column = None;
     }
-    if pattern.end_line.is_some() {
+    if pattern.end_line.is_some() || pattern.location.is_some() {
         partial.end_line = None;
     }
-    if pattern.end_column.is_some() {
+    if pattern.end_column.is_some() || pattern.location.is_some() {
         partial.end_column = None;
     }
     if pattern.severity.is_some() {
@@ -922,6 +1500,44 @@ fn clear_pattern_captures(partial: &mut PartialProblem, pattern: &ProblemPattern
     }
     if pattern.code_index.is_some() || pattern.code_literal.is_some() {
         partial.code = None;
+    }
+}
+
+fn expand_matcher_path(
+    path: &Path,
+    cwd: Option<&Path>,
+    workspace_root: Option<&Path>,
+) -> PathBuf {
+    let text = path.to_string_lossy();
+    if !text.contains("${") {
+        return path.to_path_buf();
+    }
+    let root = workspace_root
+        .or(cwd)
+        .unwrap_or_else(|| Path::new("."));
+    let cwd_value = cwd.unwrap_or(root);
+    let expanded = text
+        .replace("${workspaceFolder}", &root.to_string_lossy())
+        .replace("${workspaceRoot}", &root.to_string_lossy())
+        .replace("${cwd}", &cwd_value.to_string_lossy());
+    PathBuf::from(expanded)
+}
+
+fn parse_location_capture(value: &str) -> Option<(usize, usize, Option<usize>, Option<usize>)> {
+    let parts: Vec<&str> = value.split(',').collect();
+    let first = parts.first()?.trim().parse::<usize>().ok()?;
+    let line = first.saturating_sub(1);
+    let column = parts
+        .get(1)
+        .and_then(|part| part.trim().parse::<usize>().ok())
+        .map(|value| value.saturating_sub(1))
+        .unwrap_or(0);
+    if parts.len() > 3 {
+        let end_line = parts[2].trim().parse::<usize>().ok()?.saturating_sub(1);
+        let end_column = parts[3].trim().parse::<usize>().ok()?.saturating_sub(1);
+        Some((line, column, Some(end_line), Some(end_column)))
+    } else {
+        Some((line, column, None, None))
     }
 }
 
@@ -974,13 +1590,14 @@ impl CompiledMatcher {
             .filter(|s| !s.is_empty())
             .unwrap_or(&owner)
             .to_string();
-        let base = def
+        let raw_base = def
             .file_location
             .base
             .clone()
             .or_else(|| cwd.map(Path::to_path_buf))
             .or_else(|| workspace_root.map(Path::to_path_buf))
             .unwrap_or_else(|| PathBuf::from("."));
+        let base = expand_matcher_path(&raw_base, cwd, workspace_root);
         let kind = if def.file_location.kind.is_empty() {
             "relative".to_string()
         } else {
@@ -1050,6 +1667,19 @@ impl CompiledMatcher {
         };
         if let Some(file) = capture(pattern.file) {
             self.partial.file = Some(file);
+        }
+        if let Some(location) =
+            capture(pattern.location).and_then(|s| parse_location_capture(&s))
+        {
+            let (line, column, end_line, end_column) = location;
+            self.partial.line = Some(line);
+            self.partial.column = Some(column);
+            if let Some(end_line) = end_line {
+                self.partial.end_line = Some(end_line);
+            }
+            if let Some(end_column) = end_column {
+                self.partial.end_column = Some(end_column);
+            }
         }
         if let Some(line) = capture(pattern.line).and_then(|s| s.trim().parse::<usize>().ok()) {
             self.partial.line = Some(line.saturating_sub(1));
@@ -1847,4 +2477,195 @@ mod tests {
         assert_eq!(unique.len(), labels.len());
         let _ = std::fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn local_tasks_json_problem_matchers_and_builtin_catalogs() {
+        let text = r#"{
+            "version": "2.0.0",
+            "tasks": [
+                {
+                    "label": "Inline",
+                    "type": "shell",
+                    "command": "true",
+                    "problemMatcher": {
+                        "owner": "local",
+                        "source": "Local",
+                        "fileLocation": ["relative", "${workspaceFolder}/src"],
+                        "pattern": [{
+                            "regexp": "^(.+):(\\d+):(\\d+): (error|warning): (.*)$",
+                            "file": 1,
+                            "line": 2,
+                            "column": 3,
+                            "severity": 4,
+                            "message": 5
+                        }]
+                    }
+                },
+                {
+                    "label": "Builtin",
+                    "type": "shell",
+                    "command": "true",
+                    "problemMatcher": "$eslint-compact"
+                },
+                {
+                    "label": "Style",
+                    "type": "shell",
+                    "command": "true",
+                    "problemMatcher": "$eslint-stylish"
+                },
+                {
+                    "label": "Declared",
+                    "type": "shell",
+                    "command": "true",
+                    "problemMatcher": "$myMatcher"
+                },
+                {
+                    "label": "Base",
+                    "type": "shell",
+                    "command": "true",
+                    "problemMatcher": {
+                        "base": "$go",
+                        "owner": "override",
+                        "source": "Go custom"
+                    }
+                },
+                {
+                    "label": "Default",
+                    "type": "shell",
+                    "command": "true"
+                },
+                {
+                    "label": "Platform",
+                    "type": "shell",
+                    "command": "true",
+                    "problemMatcher": "$go",
+                    "windows": { "problemMatcher": "$msCompile" },
+                    "linux": { "problemMatcher": "$gulp-tsc" }
+                }
+            ],
+            "declares": [{
+                "name": "myMatcher",
+                "owner": "declared",
+                "source": "Decl",
+                "fileLocation": "absolute",
+                "pattern": {
+                    "regexp": "^DECL:(.+):(\\d+):(.*)$",
+                    "file": 1,
+                    "line": 2,
+                    "message": 3
+                }
+            }],
+            "problemMatcher": [{
+                "owner": "global",
+                "source": "Global",
+                "fileLocation": "absolute",
+                "pattern": {
+                    "regexp": "^GLOB:(.+):(\\d+):(.*)$",
+                    "file": 1,
+                    "line": 2,
+                    "message": 3
+                }
+            }]
+        }"#;
+
+        let tasks = parse_tasks_json(text).unwrap();
+        let by_label = |label: &str| tasks.iter().find(|task| task.label == label).unwrap();
+        let root = Path::new("/work");
+
+        let inline = &by_label("Inline").problem_matchers;
+        assert_eq!(inline.len(), 1);
+        assert_eq!(inline[0].owner, "local");
+        let mut set = TaskProblemMatcherSet::new(inline, None, Some(root));
+        let problems = set.feed_bytes(b"a.rs:4:2: warning: bad local\n");
+        assert_eq!(problems.len(), 1);
+        assert_eq!(problems[0].path, PathBuf::from("/work/src/a.rs"));
+        assert_eq!(problems[0].line, 3);
+        assert_eq!(problems[0].column, 1);
+        assert_eq!(problems[0].severity, 2);
+        assert_eq!(problems[0].message, "bad local");
+
+        let eslint = &by_label("Builtin").problem_matchers;
+        assert_eq!(eslint.len(), 1);
+        assert_eq!(eslint[0].owner, "eslint");
+        let mut set = TaskProblemMatcherSet::new(eslint, None, Some(root));
+        let problems = set.feed_bytes(b"a.js: line 7, col 3, Error - bad thing (no-undef)\n");
+        assert_eq!(problems.len(), 1);
+        assert_eq!(problems[0].path, PathBuf::from("a.js"));
+        assert_eq!(problems[0].line, 6);
+        assert_eq!(problems[0].column, 2);
+        assert_eq!(problems[0].severity, 1);
+        assert_eq!(problems[0].message, "bad thing");
+        assert_eq!(problems[0].code.as_deref(), Some("no-undef"));
+
+        let stylish = &by_label("Style").problem_matchers;
+        assert_eq!(stylish.len(), 1);
+        let mut set = TaskProblemMatcherSet::new(stylish, None, Some(root));
+        let problems = set.feed_bytes(
+            b"/tmp/b.js\n  2:4  error  bad style  no-semi\n  5:1  warning  second  unused\n",
+        );
+        assert_eq!(problems.len(), 2);
+        assert_eq!(problems[0].path, PathBuf::from("/tmp/b.js"));
+        assert_eq!(problems[0].line, 1);
+        assert_eq!(problems[0].column, 3);
+        assert_eq!(problems[0].message, "bad style");
+        assert_eq!(problems[0].code.as_deref(), Some("no-semi"));
+        assert_eq!(problems[1].line, 4);
+        assert_eq!(problems[1].severity, 2);
+        assert_eq!(problems[1].message, "second");
+
+        let declared = &by_label("Declared").problem_matchers;
+        assert_eq!(declared.len(), 1);
+        assert_eq!(declared[0].owner, "declared");
+        assert_eq!(declared[0].source.as_deref(), Some("Decl"));
+        let mut set = TaskProblemMatcherSet::new(declared, None, Some(root));
+        let problems = set.feed_bytes(b"DECL:/tmp/c.rs:9:oops\n");
+        assert_eq!(problems.len(), 1);
+        assert_eq!(problems[0].path, PathBuf::from("/tmp/c.rs"));
+        assert_eq!(problems[0].line, 8);
+        assert_eq!(problems[0].message, "oops");
+
+        let base = &by_label("Base").problem_matchers;
+        assert_eq!(base.len(), 1);
+        assert_eq!(base[0].owner, "override");
+        assert_eq!(base[0].source.as_deref(), Some("Go custom"));
+        let mut set = TaskProblemMatcherSet::new(base, None, Some(root));
+        let problems = set.feed_bytes(b"main.go:10:2: bad go\n");
+        assert_eq!(problems.len(), 1);
+        assert_eq!(problems[0].path, PathBuf::from("/work/main.go"));
+        assert_eq!(problems[0].line, 9);
+        assert_eq!(problems[0].column, 1);
+        assert_eq!(problems[0].message, "bad go");
+        assert_eq!(problems[0].owner, "override");
+
+        let global = &by_label("Default").problem_matchers;
+        assert_eq!(global.len(), 1);
+        assert_eq!(global[0].owner, "global");
+        let mut set = TaskProblemMatcherSet::new(global, None, Some(root));
+        let problems = set.feed_bytes(b"GLOB:x.rs:3:global\n");
+        assert_eq!(problems.len(), 1);
+        assert_eq!(problems[0].message, "global");
+
+        // Parse command output location captures with start/end positions.
+        let ms = builtin_problem_matcher("msCompile").unwrap();
+        let mut set = TaskProblemMatcherSet::new(&[ms], None, Some(root));
+        let problems = set.feed_bytes(b"/tmp/m.cpp(12,4): error C2065: undeclared\n");
+        assert_eq!(problems.len(), 1);
+        assert_eq!(problems[0].path, PathBuf::from("/tmp/m.cpp"));
+        assert_eq!(problems[0].line, 11);
+        assert_eq!(problems[0].column, 3);
+        assert_eq!(problems[0].severity, 1);
+        assert_eq!(problems[0].code.as_deref(), Some("C2065"));
+        assert_eq!(problems[0].message, "undeclared");
+
+        // Platform-specific problemMatcher overrides replace the base.
+        let windows = parse_tasks_json_for_platform(text, TaskPlatform::Windows).unwrap();
+        let platform = windows.iter().find(|task| task.label == "Platform").unwrap();
+        assert_eq!(platform.problem_matchers[0].owner, "msCompile");
+        let linux = parse_tasks_json_for_platform(text, TaskPlatform::Linux).unwrap();
+        let platform = linux.iter().find(|task| task.label == "Platform").unwrap();
+        assert_eq!(platform.problem_matchers[0].owner, "typescript");
+        let mac = parse_tasks_json_for_platform(text, TaskPlatform::MacOs).unwrap();
+        let platform = mac.iter().find(|task| task.label == "Platform").unwrap();
+        assert_eq!(platform.problem_matchers[0].owner, "go");
+    }
+
 }

@@ -9363,6 +9363,110 @@ fn debugger_compound_prelaunch_task_runs_and_gates_launch() {
 }
 
 #[test]
+fn debugger_prelaunch_local_task_problem_matcher_emits_diagnostics() {
+    use bucode::workbench::DebugStatus;
+
+    let dir = temp_dir("debug-prelaunch-matcher");
+    let file = dir.join("main.rs");
+    std::fs::write(&file, "fn line_1() {}\nfn line_2() {}\n").unwrap();
+    let cfg = temp_config("debug-prelaunch-matcher");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_dap.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.debugAdapters": {{ "mock": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join(".vscode")).unwrap();
+    let launch = serde_json::json!({
+        "version": "0.2.0",
+        "configurations": [{
+            "name": "Alpha",
+            "type": "mock",
+            "request": "launch",
+            "program": "${file}",
+            "preLaunchTask": "Compile",
+            "stopOnEntry": true
+        }]
+    });
+    std::fs::write(
+        dir.join(".vscode/launch.json"),
+        serde_json::to_string_pretty(&launch).unwrap(),
+    )
+    .unwrap();
+    let tasks = serde_json::json!({
+        "version": "2.0.0",
+        "tasks": [{
+            "label": "Compile",
+            "type": "shell",
+            "command": "printf 'main.rs:2:3: error: local matcher problem\\n'",
+            "options": { "cwd": "${workspaceFolder}" },
+            "problemMatcher": {
+                "owner": "local",
+                "source": "Local Matcher",
+                "fileLocation": ["relative", "${workspaceFolder}"],
+                "pattern": {
+                    "regexp": "^(.+):(\\d+):(\\d+): (error|warning): (.*)$",
+                    "file": 1,
+                    "line": 2,
+                    "column": 3,
+                    "severity": 4,
+                    "message": 5
+                }
+            }
+        }]
+    });
+    std::fs::write(
+        dir.join(".vscode/tasks.json"),
+        serde_json::to_string_pretty(&tasks).unwrap(),
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.draw(w);
+        let activity = cx.element_bounds(w, "activity-Run").expect("Run activity");
+        cx.simulate_click(w, activity.origin.x + 20.0, activity.origin.y + 20.0);
+        cx.draw(w);
+        let play = cx.element_bounds(w, "run-start").expect("config play");
+        cx.simulate_click(w, play.origin.x + 8.0, play.origin.y + 8.0);
+        cx.draw(w);
+        let launched = pump_until(cx, w, &h, timeout, |wb| {
+            wb.debug.status == DebugStatus::Paused
+                && wb
+                    .diagnostics_for(&file)
+                    .iter()
+                    .any(|diag| diag.message == "local matcher problem")
+        });
+        assert!(
+            launched,
+            "local task matcher diagnostics missing: status={:?} visible={:?} diags={:?} terminal={:?}",
+            wb(&h, cx).debug.status,
+            wb(&h, cx).panel_visible,
+            wb(&h, cx).diagnostics_for(&file),
+            wb(&h, cx).terminal.as_ref().map(|t| t.model.all_text())
+        );
+        let wb = wb(&h, cx);
+        let diags = wb.diagnostics_for(&file);
+        assert_eq!(diags.len(), 1, "diagnostics: {diags:?}");
+        let diag = &diags[0];
+        assert_eq!(diag.message, "local matcher problem");
+        assert_eq!(diag.severity_code(), 1);
+        assert_eq!(diag.source.as_deref(), Some("Local Matcher"));
+        assert_eq!(diag.range.start.line, 1);
+        assert_eq!(diag.range.start.character, 2);
+        assert_eq!(wb.workspace_diagnostic_counts(), (1, 0));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn debugger_compound_prelaunch_task_from_extension_provider() {
     use bucode::workbench::DebugStatus;
 

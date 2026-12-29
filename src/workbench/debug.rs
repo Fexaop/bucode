@@ -4747,6 +4747,12 @@ impl Workbench {
                 root.join(path)
             }
         });
+        let problem_matchers = task
+            .problem_matchers
+            .iter()
+            .filter(|def| !def.name.is_empty())
+            .map(|def| def.name.clone())
+            .collect();
         crate::services::exthost::ExtTaskExecution {
             name: task.label,
             source: "tasks.json".to_string(),
@@ -4764,8 +4770,8 @@ impl Workbench {
             shell_path: task.shell_path.as_deref().map(sub),
             shell_args: task.shell_args.iter().map(|arg| sub(arg)).collect(),
             is_background: task.is_background,
-            problem_matchers: Vec::new(),
-            problem_matcher_defs: Vec::new(),
+            problem_matchers,
+            problem_matcher_defs: task.problem_matchers,
         }
     }
 

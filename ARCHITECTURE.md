@@ -334,10 +334,11 @@ render through the same row mapping as the primary.
   tasks kill their PTY.
 - `model::task::TaskProblemMatcherSet` line-buffers task output bytes, strips
   ANSI escapes, runs single or sequential multi-line patterns, extracts
-  file/line/column/severity/message/code captures, resolves relative/absolute/
-  auto-detected paths, and applies background matcher windows. Dual-line start
-  and end background matching works even when a chunk contains the entire
-  begins/problems/ends transcript.
+  file/line/column/severity/message/code captures (including combined
+  `line,column` / range `location` captures), resolves relative/absolute/
+  auto-detected paths and `${workspaceFolder}`/`${cwd}` bases, and applies
+  background matcher windows. Dual-line start and end background matching works
+  even when a chunk contains the entire begins/problems/ends transcript.
 - Task diagnostics are stored in `Workbench::task_diagnostics` (cleared on the
   next task run) and merged into `diagnostics_for`,
   `workspace_diagnostic_counts`, editor squiggles, the status bar and the
@@ -346,10 +347,16 @@ render through the same row mapping as the primary.
   shell/process tasks from `.vscode/tasks.json` and `.bucode/tasks.json`
   (`.bucode` overrides by label) including command/args, `options.cwd`,
   `options.env`, shell override, `isBackground`, per-task platform overrides
-  (`windows`/`osx`/`linux` replace command/type/args and merge options),
-  legacy top-level platform `tasks` blocks, `dependsOn` (string, array or
-  `{ label }` entries), `dependsOrder`, and workspace/file/input variable
-  substitution when launched. Tasks with `dependsOn` and no command are
+  (`windows`/`osx`/`linux` replace command/type/args, merge options and select
+  platform-specific `problemMatcher`), legacy top-level platform `tasks`
+  blocks, `problemMatcher` as string/object/array (local `declares`, `base`
+  inheritance, `pattern` `$name` refs, inline multi-line patterns,
+  `background`/`watching`), built-in `$msCompile`, `$lessCompile`,
+  `$gulp-tsc`, `$jshint`, `$jshint-stylish`, `$eslint-compact`,
+  `$eslint-stylish` and `$go` matcher/pattern catalogs plus the top-level
+  default matcher, `dependsOn` (string, array or `{ label }` entries),
+  `dependsOrder`, and workspace/file/input variable substitution when
+  launched. Tasks with `dependsOn` and no command are
   recognized as compound tasks. `resolve_task_plan_tree` builds a dependency
   tree preserving `dependsOrder` (`Sequence` barriers and `Parallel` fan-out,
   deduped dependencies, compound wrappers omitted, cycles/unknown deps
@@ -370,9 +377,8 @@ render through the same row mapping as the primary.
   task providers (`vscode.tasks.fetchTasks`/`executeTask`).
 - Limits: task terminals are rendered as a tab strip but do not support split
   panes; extension-provider tasks have no `dependsOn`/compound composition;
-  there is no local `tasks.json` problem matcher registration; there is no
-  built-in problem matcher catalog (only extension-contributed definitions), no
-  `relatedInformation` captures, and `onDidStartTaskProcess` is not emitted.
+  local matcher `applyTo` and search-file-location modes and `relatedInformation`
+  captures are not implemented, and `onDidStartTaskProcess` is not emitted.
   Custom task definitions are passed to the callback without `${...}` variable
   substitution.
 

@@ -284,7 +284,7 @@ UI, folder/remote scopes, schema metadata/validation, profile sync, and
 | Source control | partial | Core git CLI flows: statuses, staging, commit, branches, diff preview; partial staging, stash/rebase, multi-repo gaps. |
 | Debug | partial | Primary session plus compounds, breakpoints, variables, watch, console; remaining reverse requests and settings UI gaps. |
 | Terminal | partial | PTY-backed VT100, tabs via task/extension terminals; profiles, splits, reflow/search, mouse reporting gaps. |
-| Tasks | partial | `tasks.json` with per-task `windows`/`osx`/`linux` command/args/options overrides, extension matchers, custom execution; local `tasks.json` matcher registration and built-in matcher catalogs gaps. |
+| Tasks | partial | `tasks.json` with per-task platform overrides, local `problemMatcher` declarations/inline/built-in catalogs producing Problems diagnostics, extension matchers, custom execution; `applyTo`/search-location matcher modes and extension task dependency composition gaps. |
 | Testing / Comments / Notebooks | gap | Core UI surfaces and extension contracts still to be built. |
 | Chat | partial | Built-in participant UI and context; full agent/tool/extension LM integration depends on extension track. |
 | Diff and merge editors | gap | No side-by-side diff or 3-way merge editor yet. |
