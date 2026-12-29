@@ -28,6 +28,25 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 
 const require = createRequire(import.meta.url);
 
+// Extensions expect VS Code's localization configuration at module load time
+// (e.g. `JSON.parse(process.env.VSCODE_NLS_CONFIG).locale`). Derive a minimal
+// valid config from the process locale when the parent did not provide one.
+if (!process.env.VSCODE_NLS_CONFIG) {
+  const rawLocale = process.env.LC_ALL || process.env.LC_MESSAGES || process.env.LANG || 'en';
+  let locale = String(rawLocale).split('.')[0].replace(/_/g, '-') || 'en';
+  if (locale === 'C' || locale === 'POSIX' || !/^[A-Za-z]{2,3}(?:-[A-Za-z0-9]+)*$/.test(locale)) {
+    locale = 'en';
+  }
+  process.env.VSCODE_NLS_CONFIG = JSON.stringify({
+    locale,
+    userLocale: locale,
+    osLocale: locale,
+    resolvedLanguage: locale,
+    defaultLanguage: 'en',
+    availableLanguages: {},
+  });
+}
+
 const HOST_DIR =
   import.meta.dir || nodePath.dirname(decodeURIComponent(new URL(import.meta.url).pathname));
 const SHIM_PATH = nodePath.join(HOST_DIR, 'vscode-shim.js');
@@ -2257,6 +2276,9 @@ function withProviderTimeout(promise, source) {
 }
 
 async function ensureLanguageActivated(languageId) {
+  // Startup extensions can contribute language providers from their eager
+  // activation. Keep language requests deterministic while that still runs.
+  if (state.startupActivation) await state.startupActivation;
   const candidates = eligibleExtensionsForEvents([`onLanguage:${languageId}`]);
   for (const ext of candidates) {
     await activateExtension(ext);
@@ -4299,6 +4321,41 @@ function makePersistentSecrets(filePath, shim) {
   };
 }
 
+function extensionKindValue(ext) {
+  const manifest = ext && ext.manifest;
+  const raw = manifest && manifest.extensionKind;
+  const kinds = Array.isArray(raw) ? raw : typeof raw === 'string' ? [raw] : [];
+  const normalized = kinds
+    .filter((kind) => typeof kind === 'string')
+    .map((kind) => kind.toLowerCase());
+  // vscode.ExtensionKind: UI = 1, Workspace = 2.
+  if (normalized.includes('ui')) return 1;
+  if (normalized.includes('workspace')) return 2;
+  return ext && ext.hasMain ? 2 : 1;
+}
+
+function makeExtensionObject(ext) {
+  const shim = ensureVscode();
+  const Uri = shim && shim.Uri;
+  const extensionUri = Uri && ext.dir ? Uri.file(ext.dir) : undefined;
+  return {
+    id: ext.id,
+    extensionPath: ext.dir,
+    extensionUri,
+    packageJSON: ext.manifest || {},
+    extensionKind: extensionKindValue(ext),
+    get isActive() {
+      return Boolean(ext.activated);
+    },
+    get exports() {
+      return ext.api;
+    },
+    activate() {
+      return activateExtension(ext);
+    },
+  };
+}
+
 function makeExtensionContext(ext) {
   const shim = ensureVscode();
   const Uri = shim && shim.Uri;
@@ -4336,8 +4393,10 @@ function makeExtensionContext(ext) {
       return true;
     },
   };
+  if (!ext.extensionObject) ext.extensionObject = makeExtensionObject(ext);
   return {
     subscriptions: [],
+    extension: ext.extensionObject,
     extensionPath: ext.dir,
     extensionUri: uriFor(ext.dir),
     globalState,
@@ -4532,19 +4591,47 @@ async function resolveCommand(command) {
 }
 
 function activateStartupExtensions() {
-  const running = [];
-  for (const ext of state.extensions) {
-    if (ext.disabled) continue;
-    const eager = ext.activationEvents.includes('*') || ext.activationEvents.includes('onStartupFinished');
-    if (eager) {
+  const eager = state.extensions.filter(
+    (ext) =>
+      !ext.disabled &&
+      (ext.activationEvents.includes('*') || ext.activationEvents.includes('onStartupFinished'))
+  );
+  if (eager.length === 0) return Promise.resolve([]);
+  return new Promise((resolve) => {
+    const running = [];
+    let index = 0;
+    let finished = false;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      resolve(running);
+    };
+    const startNext = () => {
+      if (finished) return;
+      if (hostShuttingDown || state.shuttingDown) {
+        finish();
+        return;
+      }
+      if (index >= eager.length) {
+        Promise.all(running).then(finish);
+        return;
+      }
+      const ext = eager[index++];
       running.push(
         activateExtension(ext).catch((err) =>
           log(`startup activation error: ${err && err.stack ? err.stack : err}`)
         )
       );
-    }
-  }
-  return Promise.all(running);
+      if (index < eager.length) {
+        // Start at most one extension per event-loop turn so Ready flushes and
+        // host messages (commands, pings) interleave with heavy bundle loads.
+        setImmediate(startNext);
+      } else {
+        Promise.all(running).then(finish);
+      }
+    };
+    startNext();
+  });
 }
 
 function chatHistoryFor(participantId) {
@@ -5254,8 +5341,20 @@ function handleInit(msg) {
   send({ type: 'ready', extensions, commands });
 
   // Eager activation runs after Ready so a broken startup extension can never
-  // delay or prevent discovery/command contributions.
-  state.startupActivation = Promise.resolve().then(activateStartupExtensions);
+  // delay or prevent discovery/command contributions. Defer it to a macrotask
+  // so the Ready line flushes before extension bundles are loaded.
+  state.startupActivation = new Promise((resolve) => {
+    setImmediate(() => {
+      if (hostShuttingDown || state.shuttingDown) {
+        resolve([]);
+        return;
+      }
+      activateStartupExtensions().then(resolve, (err) => {
+        log(`startup activation error: ${err && err.stack ? err.stack : err}`);
+        resolve([]);
+      });
+    });
+  });
   setImmediate(activateWorkspaceContainsExtensions);
 }
 

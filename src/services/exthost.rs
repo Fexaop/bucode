@@ -55,6 +55,29 @@ const SHIM_LM_JS: &str = include_str!("exthost/vscode-shim-lm.js");
 const SHIM_PACKAGE_JSON: &str =
     "{\n  \"name\": \"vscode\",\n  \"version\": \"0.0.0\",\n  \"main\": \"index.js\"\n}\n";
 const SHIM_INDEX_JS: &str = "module.exports = require('../../vscode-shim.js');\n";
+/// Minimal VS Code-compatible `product.json` written next to the extracted
+/// host. Extensions resolve `vscode.env.appRoot` to that directory and read
+/// product metadata (commit/quality/version/server fields) at activation.
+const PRODUCT_JSON: &str = r#"{
+  "nameShort": "bucode",
+  "nameLong": "bucode",
+  "applicationName": "bucode",
+  "dataFolderName": ".bucode",
+  "serverDataFolderName": ".bucode-server",
+  "serverApplicationName": "bucode-server",
+  "version": "1.90.0",
+  "quality": "stable",
+  "commit": "0000000000000000000000000000000000000000",
+  "date": "2026-01-01T00:00:00.000Z",
+  "extensionsGallery": {
+    "serviceUrl": "https://marketplace.visualstudio.com/_apis/public/gallery",
+    "itemUrl": "https://marketplace.visualstudio.com/items"
+  }
+}
+"#;
+/// Default localization configuration exposed to extensions through
+/// `VSCODE_NLS_CONFIG` when the parent environment does not set one.
+const DEFAULT_NLS_CONFIG: &str = "{\"locale\":\"en\",\"userLocale\":\"en\",\"osLocale\":\"en\",\"resolvedLanguage\":\"en\",\"defaultLanguage\":\"en\",\"availableLanguages\":{}}";
 
 /// Maximum number of newline-delimited messages queued for the writer thread.
 /// Sends never block the UI thread: when the queue is full the message is
@@ -1746,6 +1769,9 @@ impl ExtensionHost {
         } else {
             cmd.env("NODE_PATH", &scripts.node_path);
         }
+        if std::env::var_os("VSCODE_NLS_CONFIG").is_none() {
+            cmd.env("VSCODE_NLS_CONFIG", DEFAULT_NLS_CONFIG);
+        }
 
         let child = cmd.spawn().map_err(|e| {
             format!(
@@ -2540,6 +2566,7 @@ fn scripts_hash() -> String {
     fnv1a64(&mut hash, SHIM_LM_JS.as_bytes());
     fnv1a64(&mut hash, SHIM_PACKAGE_JSON.as_bytes());
     fnv1a64(&mut hash, SHIM_INDEX_JS.as_bytes());
+    fnv1a64(&mut hash, PRODUCT_JSON.as_bytes());
     format!("{hash:016x}")
 }
 
@@ -2765,6 +2792,7 @@ fn extract_scripts(cache_override: Option<&Path>) -> Result<ExtractedScripts, St
     write_if_changed(&dir.join("vscode-shim-lm.js"), SHIM_LM_JS)?;
     write_if_changed(&shim_pkg.join("package.json"), SHIM_PACKAGE_JSON)?;
     write_if_changed(&shim_pkg.join("index.js"), SHIM_INDEX_JS)?;
+    write_if_changed(&dir.join("product.json"), PRODUCT_JSON)?;
     Ok(ExtractedScripts {
         host: dir.join("host.js"),
         node_path,
