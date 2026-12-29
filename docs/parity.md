@@ -262,7 +262,7 @@ UI, folder/remote scopes, schema metadata/validation, profile sync, and
 | Rename/references/definition/symbols | implemented | Workspace edits and symbol palettes wired. |
 | Formatting (document/selection/on save) | implemented | Runs through active language server. |
 | Folding | partial | Heuristic plus LSP/extension range support; gutter chevrons and fold-level commands are partial. |
-| Semantic tokens | partial | Document tokens styled; delta and modifiers coverage incomplete. |
+| Semantic tokens | partial | Direct LSP full-document and extension-provider tokens styled with shared overlays; delta requests and token modifiers coverage incomplete. |
 | Inlay hints / code lenses | partial | Commands/edits/wrap and refresh parity incomplete. |
 | Selection ranges / call hierarchy / type hierarchy / document links / linked editing | gap | Provider surfaces still to be added. |
 | Built-in TS/JS/JSON/CSS/HTML/Markdown services | partial | Markdown preview and config schemas exist; bundled language-service parity is incomplete. |

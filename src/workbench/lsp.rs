@@ -897,6 +897,13 @@ impl Workbench {
             self.fold_ranges_requested = None;
         }
         if self
+            .lsp_semantic_tokens_requested
+            .as_ref()
+            .is_some_and(|(p, _)| *p == key)
+        {
+            self.lsp_semantic_tokens_requested = None;
+        }
+        if self
             .selection_chain
             .as_ref()
             .is_some_and(|s| s.path_key == key)
@@ -1094,6 +1101,7 @@ impl Workbench {
         self.on_type_pending = None;
         self.color_requested = None;
         self.fold_ranges_requested = None;
+        self.lsp_semantic_tokens_requested = None;
         self.selection_chain = None;
         self.selection_pending = None;
         for open in &mut self.docs {
@@ -1235,6 +1243,30 @@ impl Workbench {
                     },
                 );
                 self.fold_ranges_requested = Some((key.clone(), version));
+            }
+        }
+
+        // Semantic tokens: full document request, version keyed. Direct LSP
+        // tokens share the same overlay cache as extension-provider tokens.
+        if let Some(client) = self.lsp_clients.get(&lang).cloned() {
+            let caps = client.capabilities();
+            if caps.semantic_tokens.enabled
+                && caps.semantic_tokens.full
+                && self.docs[idx].doc.line_count() <= crate::model::syntax::MAX_SYNTAX_LINES
+                && !self
+                    .lsp_semantic_tokens_requested
+                    .as_ref()
+                    .is_some_and(|(p, v)| *p == key && *v == version)
+            {
+                client.request(
+                    "textDocument/semanticTokens/full",
+                    json!({ "textDocument": { "uri": uri_from_path(&path) } }),
+                    LspRequestTag::SemanticTokens {
+                        path: path.clone(),
+                        version,
+                    },
+                );
+                self.lsp_semantic_tokens_requested = Some((key.clone(), version));
             }
         }
     }
@@ -4009,6 +4041,33 @@ impl Workbench {
                     self.refresh_active_wrap();
                 }
             }
+            LspRequestTag::SemanticTokens { path, version } => {
+                let Ok(value) = result else {
+                    return;
+                };
+                let key = Self::diag_key(&path);
+                let Some(idx) = self
+                    .docs
+                    .iter()
+                    .position(|o| o.doc.path.as_ref().is_some_and(|p| Self::diag_key(p) == key))
+                else {
+                    return;
+                };
+                if self.docs[idx].doc.version != version {
+                    return;
+                }
+                let lang = self.docs[idx].doc.language;
+                let Some(legend) = self
+                    .lsp_clients
+                    .get(&lang)
+                    .map(|client| client.capabilities().semantic_tokens.token_types)
+                else {
+                    return;
+                };
+                let spans =
+                    parse_lsp_semantic_tokens(&value, &self.docs[idx].doc, &legend);
+                self.docs[idx].set_semantic_tokens(version, spans);
+            }
             LspRequestTag::ExecuteCommand { command } => match result {
                 Ok(_) => self.status_message = Some(format!("Command completed: {command}")),
                 Err(e) => self.status_message = Some(format!("Command failed: {e}")),
@@ -4873,6 +4932,83 @@ pub(super) fn parse_inlay_hints(
     hints
 }
 
+/// Decode standard LSP `SemanticTokens` delta-encoded data using the server
+/// legend into byte-offset spans clipped to the document.
+pub(super) fn parse_lsp_semantic_tokens(
+    result: &serde_json::Value,
+    doc: &TextDocument,
+    legend: &[String],
+) -> Vec<SemanticTokenSpan> {
+    let Some(items) = result
+        .get("data")
+        .and_then(serde_json::Value::as_array)
+        .or_else(|| result.as_array())
+    else {
+        return Vec::new();
+    };
+    let line_count = doc.line_count();
+    let mut spans = Vec::with_capacity((items.len() / 5).min(4096));
+    let mut line: u64 = 0;
+    let mut start: u64 = 0;
+    for chunk in items.chunks_exact(5) {
+        if spans.len() >= 100_000 {
+            break;
+        }
+        let (Some(delta_line), Some(delta_start), Some(length), Some(token_type)) = (
+            chunk[0].as_u64(),
+            chunk[1].as_u64(),
+            chunk[2].as_u64(),
+            chunk[3].as_u64(),
+        ) else {
+            break;
+        };
+        if chunk[4].as_u64().is_none() {
+            break;
+        }
+        if delta_line > 0 {
+            line = line.saturating_add(delta_line);
+            start = delta_start;
+        } else {
+            start = start.saturating_add(delta_start);
+        }
+        if length == 0 {
+            continue;
+        }
+        let Some(kind) = usize::try_from(token_type)
+            .ok()
+            .and_then(|index| legend.get(index))
+            .and_then(|name| semantic_token_kind(name))
+        else {
+            continue;
+        };
+        let Ok(line_index) = usize::try_from(line) else {
+            continue;
+        };
+        if line_index >= line_count {
+            continue;
+        }
+        let text = doc.line(line_index);
+        let start_col = char_col_from_utf16(&text, start.min(u32::MAX as u64) as u32);
+        let end16 = start.saturating_add(length).min(u32::MAX as u64) as u32;
+        let end_col = char_col_from_utf16(&text, end16);
+        if end_col <= start_col {
+            continue;
+        }
+        let start_byte = byte_of_col(&text, start_col);
+        let end_byte = byte_of_col(&text, end_col);
+        if end_byte > start_byte {
+            spans.push(SemanticTokenSpan {
+                line: line_index,
+                start: start_byte,
+                end: end_byte,
+                kind,
+            });
+        }
+    }
+    spans.sort_by_key(|span| (span.line, span.start));
+    spans
+}
+
 /// Decode normalized semantic tokens from the extension host (`line`,
 /// `start`/`length` in UTF-16 units, `type` name) into byte-offset spans.
 pub(super) fn parse_semantic_tokens(
@@ -5519,6 +5655,56 @@ mod tests {
         state.query.clear();
         Workbench::refilter_completion(&mut state);
         assert_eq!(state.filtered, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn parses_lsp_semantic_tokens_deltas_and_legend() {
+        let doc = TextDocument::from_text(None, "a😀bc\nsecond\n");
+        let legend = vec![
+            "keyword".to_string(),
+            "variable".to_string(),
+            "function".to_string(),
+        ];
+        let result = json!({
+            "resultId": "r1",
+            "data": [
+                0, 0, 1, 0, 0,
+                0, 1, 2, 1, 0,
+                1, 0, 6, 0, 0,
+                0, 2, 0, 2, 0,
+                0, 1, 1, 99, 0
+            ]
+        });
+        let spans = parse_lsp_semantic_tokens(&result, &doc, &legend);
+        assert_eq!(spans.len(), 3);
+        assert_eq!(
+            spans[0],
+            SemanticTokenSpan {
+                line: 0,
+                start: 0,
+                end: 1,
+                kind: TokenKind::Keyword,
+            }
+        );
+        assert_eq!(
+            spans[1],
+            SemanticTokenSpan {
+                line: 0,
+                start: 1,
+                end: 5,
+                kind: TokenKind::Variable,
+            }
+        );
+        assert_eq!(
+            spans[2],
+            SemanticTokenSpan {
+                line: 1,
+                start: 0,
+                end: 6,
+                kind: TokenKind::Keyword,
+            }
+        );
+        assert!(parse_lsp_semantic_tokens(&json!(null), &doc, &legend).is_empty());
     }
 
     #[test]

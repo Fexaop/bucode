@@ -23237,3 +23237,87 @@ fn lsp_folding_ranges_apply_and_refresh_after_edits() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+#[test]
+fn lsp_semantic_tokens_overlay_and_refresh_for_new_versions() {
+    let dir = temp_dir("lsp-sem");
+    let file = dir.join("sample.py");
+    std::fs::write(&file, "def alpha():\n    value = \"hello\"\n    total = 42\n").unwrap();
+    let cfg = temp_config("lsp-sem");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_lsp.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.lspServers": {{ "python": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.simulate_key_with(w, "", "s", true, false);
+        cx.draw(w);
+        let got = pump_until(cx, w, &h, timeout, |wb| {
+            wb.docs[0]
+                .semantic_tokens
+                .as_ref()
+                .is_some_and(|(v, spans)| *v == wb.docs[0].doc.version && !spans.is_empty())
+        });
+        assert!(
+            got,
+            "LSP semantic tokens did not arrive; status: {:?}",
+            wb(&h, cx).status_message
+        );
+        {
+            let wb = wb(&h, cx);
+            let (_, spans) = wb.docs[0].semantic_tokens.as_ref().unwrap();
+            assert!(spans.iter().any(|s| {
+                s.line == 0
+                    && s.start == 0
+                    && s.end == 3
+                    && s.kind == bucode::model::syntax::TokenKind::Keyword
+            }));
+            assert!(spans.iter().any(|s| {
+                s.line == 1
+                    && s.start == 4
+                    && s.end == 9
+                    && s.kind == bucode::model::syntax::TokenKind::Variable
+            }));
+            assert!(spans.iter().any(|s| {
+                s.line == 1
+                    && s.start == 12
+                    && s.end == 19
+                    && s.kind == bucode::model::syntax::TokenKind::String
+            }));
+        }
+
+        h.update(cx, |wb, _, cx| {
+            wb.docs[0].doc.set_cursor(Position::new(3, 0), false);
+            wb.docs[0].doc.insert_text("item = 99");
+            cx.notify();
+        })
+        .unwrap();
+        cx.draw(w);
+        let refreshed = pump_until(cx, w, &h, timeout, |wb| {
+            wb.docs[0]
+                .semantic_tokens
+                .as_ref()
+                .is_some_and(|(v, spans)| {
+                    *v == wb.docs[0].doc.version
+                        && spans.iter().any(|s| {
+                            s.line == 3
+                                && s.start == 0
+                                && s.end == 4
+                                && s.kind == bucode::model::syntax::TokenKind::Variable
+                        })
+                })
+        });
+        assert!(refreshed, "semantic tokens did not refresh for the new version");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}

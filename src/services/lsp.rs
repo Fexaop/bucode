@@ -60,6 +60,60 @@ impl Default for ProviderCapability {
     }
 }
 
+/// Decoded `semanticTokensProvider` server capabilities and legend.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct SemanticTokensCapability {
+    pub enabled: bool,
+    pub token_types: Vec<String>,
+    pub token_modifiers: Vec<String>,
+    pub full: bool,
+    pub delta: bool,
+}
+
+impl SemanticTokensCapability {
+    pub fn type_name(&self, index: u32) -> Option<&str> {
+        self.token_types.get(index as usize).map(String::as_str)
+    }
+}
+
+fn semantic_tokens_capability(raw: Option<&Value>) -> SemanticTokensCapability {
+    let Some(obj) = raw.and_then(Value::as_object) else {
+        return SemanticTokensCapability::default();
+    };
+    let legend = obj.get("legend").and_then(Value::as_object);
+    let names = |key: &str| {
+        legend
+            .and_then(|legend| legend.get(key))
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let full_value = obj.get("full");
+    let full = match full_value {
+        Some(Value::Bool(enabled)) => *enabled,
+        None | Some(Value::Null) | Some(Value::Object(_)) => true,
+        Some(_) => true,
+    };
+    let delta = full_value
+        .and_then(Value::as_object)
+        .and_then(|full| full.get("delta"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    SemanticTokensCapability {
+        enabled: true,
+        token_types: names("tokenTypes"),
+        token_modifiers: names("tokenModifiers"),
+        full,
+        delta,
+    }
+}
+
 /// Parsed subset of LSP `ServerCapabilities`.
 ///
 /// Capability gating is deliberately permissive: a missing or `null` key
@@ -89,6 +143,7 @@ pub struct ServerCapabilities {
     pub document_color: bool,
     pub selection_range: bool,
     pub folding_range: bool,
+    pub semantic_tokens: SemanticTokensCapability,
 }
 
 impl Default for ServerCapabilities {
@@ -116,6 +171,7 @@ impl Default for ServerCapabilities {
             document_color: true,
             selection_range: true,
             folding_range: true,
+            semantic_tokens: SemanticTokensCapability::default(),
         }
     }
 }
@@ -481,6 +537,9 @@ impl ServerCapabilities {
                     lsp_types::FoldingRangeProviderCapability::Simple(false)
                 )
             });
+        out.semantic_tokens = semantic_tokens_capability(
+            map.and_then(|map| map.get("semanticTokensProvider")),
+        );
         out
     }
 
@@ -564,6 +623,7 @@ impl ServerCapabilities {
                     )
                 },
             );
+        out.semantic_tokens = semantic_tokens_capability(map.get("semanticTokensProvider"));
         out
     }
 
@@ -634,6 +694,10 @@ pub enum LspRequestTag {
         version: u64,
     },
     FoldingRange {
+        path: PathBuf,
+        version: u64,
+    },
+    SemanticTokens {
         path: PathBuf,
         version: u64,
     },
@@ -3382,6 +3446,43 @@ mod tests {
         assert!(!disabled.document_color);
         assert!(!disabled.selection_range);
         assert!(!disabled.folding_range);
+    }
+
+    #[test]
+    fn parses_semantic_tokens_capability_and_legend() {
+        let disabled = ServerCapabilities::parse(Some(&json!({
+            "semanticTokensProvider": false
+        })));
+        assert!(!disabled.semantic_tokens.enabled);
+
+        let enabled = ServerCapabilities::parse(Some(&json!({
+            "semanticTokensProvider": {
+                "legend": {
+                    "tokenTypes": ["keyword", "variable", "function"],
+                    "tokenModifiers": ["declaration", "deprecated"]
+                },
+                "full": {"delta": true},
+                "range": true
+            }
+        })));
+        assert!(enabled.semantic_tokens.enabled);
+        assert!(enabled.semantic_tokens.full);
+        assert!(enabled.semantic_tokens.delta);
+        assert_eq!(enabled.semantic_tokens.type_name(1), Some("variable"));
+        assert_eq!(enabled.semantic_tokens.type_name(9), None);
+        assert_eq!(
+            enabled.semantic_tokens.token_modifiers,
+            vec!["declaration".to_string(), "deprecated".to_string()]
+        );
+
+        let no_full = ServerCapabilities::parse(Some(&json!({
+            "semanticTokensProvider": {
+                "legend": {"tokenTypes": [], "tokenModifiers": []},
+                "full": false
+            }
+        })));
+        assert!(no_full.semantic_tokens.enabled);
+        assert!(!no_full.semantic_tokens.full);
     }
 
     #[test]

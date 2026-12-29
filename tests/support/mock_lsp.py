@@ -21,6 +21,7 @@ Speaks LSP over stdin/stdout (Content-Length framing) and implements:
 """
 import json
 import os
+import re
 import sys
 from urllib.parse import quote, unquote, urlparse
 
@@ -274,6 +275,13 @@ def handle(msg):
                         "referencesProvider": True,
                         "codeActionProvider": True,
                         "foldingRangeProvider": True,
+                        "semanticTokensProvider": {
+                            "legend": {
+                                "tokenTypes": ["keyword", "variable", "function", "string", "comment", "number"],
+                                "tokenModifiers": ["declaration"],
+                            },
+                            "full": {"delta": False},
+                        },
                         "executeCommandProvider": {"commands": ["mock.run"]},
                     },
                     "serverInfo": {"name": "mock-lsp", "version": "1.0"},
@@ -554,6 +562,50 @@ def handle(msg):
             if end > li:
                 ranges.append({"startLine": li, "endLine": end, "kind": "region"})
         send({"jsonrpc": "2.0", "id": mid, "result": ranges})
+        return
+
+    if method == "textDocument/semanticTokens/full":
+        uri = params["textDocument"]["uri"]
+        doc = DOCS.get(uri, {"text": ""})
+        keywords = {"def", "return", "class", "if", "else", "for", "in", "import", "from", "as", "True", "False", "None"}
+        pattern = re.compile(r'"[^"]*"|[A-Za-z_][A-Za-z0-9_]*|\d+')
+        encoded = []
+        prev_line = 0
+        prev_start = 0
+        for li, line in enumerate(split_lines(doc["text"])):
+            for match in pattern.finditer(line):
+                word = match.group(0)
+                if word.startswith('"'):
+                    token_type = 3
+                elif word.isdigit():
+                    token_type = 5
+                elif word in keywords:
+                    token_type = 0
+                elif word == "alpha":
+                    token_type = 2
+                else:
+                    token_type = 1
+                start = col_utf16(line, match.start())
+                length = col_utf16(line, match.end()) - start
+                if length <= 0:
+                    continue
+                if li != prev_line:
+                    delta_line = li - prev_line
+                    delta_start = start
+                else:
+                    delta_line = 0
+                    delta_start = start - prev_start
+                prev_line = li
+                prev_start = start
+                encoded.extend([delta_line, delta_start, length, token_type, 0])
+        send({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "resultId": "mock-" + str(doc.get("version", 0)),
+                "data": encoded,
+            },
+        })
         return
 
     if method == "workspace/executeCommand":

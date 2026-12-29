@@ -2034,6 +2034,7 @@ impl Workbench {
             | Tag::SelectionRange { path, .. }
             | Tag::DocumentColor { path, .. }
             | Tag::FoldingRange { path, .. }
+            | Tag::SemanticTokens { path, .. }
             | Tag::ColorPresentation { path, .. } => path,
             Tag::WorkspaceSymbol { .. } | Tag::ExecuteCommand { .. } => return None,
         })
