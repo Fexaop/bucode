@@ -124,6 +124,30 @@ pub struct FindMatch {
     pub end: Position,
 }
 
+/// Options for document find matching, mirroring the find widget's toggles.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FindOptions {
+    pub case_sensitive: bool,
+    pub whole_word: bool,
+    pub regex: bool,
+}
+
+#[inline]
+pub(crate) fn is_word_boundary(text: &str, start: usize, end: usize) -> bool {
+    let before = text[..start].chars().next_back();
+    let after = text[end..].chars().next();
+    let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    !word(before) && !word(after)
+}
+
+#[inline]
+pub(crate) fn is_word_boundary_bytes(text: &[u8], start: usize, end: usize) -> bool {
+    let word = |b: Option<&u8>| {
+        b.is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'_')
+    };
+    !word(start.checked_sub(1).and_then(|i| text.get(i))) && !word(text.get(end))
+}
+
 /// Target case for `TextDocument::transform_case`, matching VS Code's
 /// `editor.action.transformTo*` actions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1144,8 +1168,64 @@ impl TextDocument {
     }
 
     pub fn find_all(&self, query: &str, case_sensitive: bool, limit: usize) -> Vec<FindMatch> {
+        self.find_all_with_options(
+            query,
+            FindOptions {
+                case_sensitive,
+                ..Default::default()
+            },
+            limit,
+        )
+    }
+
+    /// Find matches honoring the find widget's case, whole-word, and regular
+    /// expression options. The default literal path remains unchanged so the
+    /// large-file search benchmark keeps its fast scanner.
+    pub fn find_all_with_options(
+        &self,
+        query: &str,
+        options: FindOptions,
+        limit: usize,
+    ) -> Vec<FindMatch> {
         let mut out = Vec::new();
         if query.is_empty() || limit == 0 {
+            return out;
+        }
+        let FindOptions {
+            case_sensitive,
+            whole_word,
+            regex,
+        } = options;
+        if regex {
+            let pattern: Cow<'_, str> = if case_sensitive {
+                Cow::Borrowed(query)
+            } else {
+                Cow::Owned(format!("(?i){query}"))
+            };
+            let Ok(regex) = fancy_regex::Regex::new(&pattern) else {
+                return out;
+            };
+            self.rope.for_each_line_while(|li, line| {
+                for found in regex.find_iter(line).flatten() {
+                    let (bstart, bend) = (found.start(), found.end());
+                    if bend <= bstart {
+                        continue;
+                    }
+                    if whole_word && !is_word_boundary(line, bstart, bend) {
+                        continue;
+                    }
+                    let start_col = line[..bstart].chars().count();
+                    let end_col = line[..bend].chars().count();
+                    out.push(FindMatch {
+                        start: Position::new(li, start_col),
+                        end: Position::new(li, end_col),
+                    });
+                    if out.len() >= limit {
+                        return false;
+                    }
+                }
+                true
+            });
             return out;
         }
         let ascii_ci = !case_sensitive && query.is_ascii();
@@ -1182,6 +1262,10 @@ impl TextDocument {
                         from = bstart + 1;
                         continue;
                     }
+                    if whole_word && !is_word_boundary_bytes(hay, bstart, bend) {
+                        from = bend.max(bstart + 1);
+                        continue;
+                    }
                     out.push(FindMatch {
                         start: Position::new(li, bstart),
                         end: Position::new(li, bend),
@@ -1207,6 +1291,12 @@ impl TextDocument {
                     cursor_col += line[cursor_byte..bstart].chars().count();
                     let start_col = cursor_col;
                     let end_col = start_col + needle_chars;
+                    from = bend.max(bstart + 1);
+                    cursor_byte = from;
+                    cursor_col = end_col;
+                    if whole_word && !is_word_boundary(line, bstart, bend) {
+                        continue;
+                    }
                     out.push(FindMatch {
                         start: Position::new(li, start_col),
                         end: Position::new(li, end_col),
@@ -1214,9 +1304,6 @@ impl TextDocument {
                     if out.len() >= limit {
                         return false;
                     }
-                    from = bend.max(bstart + 1);
-                    cursor_byte = from;
-                    cursor_col = end_col;
                 }
                 return true;
             }
@@ -1232,6 +1319,14 @@ impl TextDocument {
                 }
             }
             let line_chars = folded_orig.len();
+            let orig_char_bytes: Vec<usize> = if whole_word {
+                line.char_indices()
+                    .map(|(byte, _)| byte)
+                    .chain(std::iter::once(line.len()))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let hay = folded.as_bytes();
             let mut from = 0usize;
             let mut cursor_byte = 0usize;
@@ -1253,6 +1348,22 @@ impl TextDocument {
                     .get(folded_end.saturating_sub(1))
                     .map(|orig| orig + 1)
                     .unwrap_or(start_col);
+                from = bend.max(bstart + 1);
+                cursor_byte = from;
+                folded_cursor = folded_end;
+                if whole_word {
+                    let orig_start = orig_char_bytes
+                        .get(start_col)
+                        .copied()
+                        .unwrap_or(line.len());
+                    let orig_end = orig_char_bytes
+                        .get(end_col)
+                        .copied()
+                        .unwrap_or(line.len());
+                    if !is_word_boundary(line, orig_start, orig_end) {
+                        continue;
+                    }
+                }
                 out.push(FindMatch {
                     start: Position::new(li, start_col),
                     end: Position::new(li, end_col),
@@ -1260,9 +1371,6 @@ impl TextDocument {
                 if out.len() >= limit {
                     return false;
                 }
-                from = bend.max(bstart + 1);
-                cursor_byte = from;
-                folded_cursor = folded_end;
             }
             true
         });
@@ -5633,6 +5741,129 @@ mod tests {
         assert_eq!(m[0].end, Position::new(0, 3));
         let m2 = d.find_all("Foo", true, 100);
         assert_eq!(m2.len(), 1);
+    }
+
+    #[test]
+    fn find_all_with_options_supports_whole_word_and_regex() {
+        let d = doc("foo foobar foo_bar foo\nFoo foo");
+        let spans = |matches: Vec<FindMatch>| -> Vec<(Position, Position)> {
+            matches.into_iter().map(|m| (m.start, m.end)).collect()
+        };
+
+        let whole = d.find_all_with_options(
+            "foo",
+            FindOptions {
+                case_sensitive: true,
+                whole_word: true,
+                regex: false,
+            },
+            100,
+        );
+        assert_eq!(
+            spans(whole),
+            vec![
+                (Position::new(0, 0), Position::new(0, 3)),
+                (Position::new(0, 19), Position::new(0, 22)),
+                (Position::new(1, 4), Position::new(1, 7)),
+            ]
+        );
+        let whole_ci = d.find_all_with_options(
+            "FOO",
+            FindOptions {
+                whole_word: true,
+                ..Default::default()
+            },
+            100,
+        );
+        assert_eq!(
+            spans(whole_ci),
+            vec![
+                (Position::new(0, 0), Position::new(0, 3)),
+                (Position::new(0, 19), Position::new(0, 22)),
+                (Position::new(1, 0), Position::new(1, 3)),
+                (Position::new(1, 4), Position::new(1, 7)),
+            ]
+        );
+
+        let regex_doc = doc("alpha1 alpha22\nBETA beta");
+        let alpha = regex_doc.find_all_with_options(
+            r"alpha\d+",
+            FindOptions {
+                regex: true,
+                ..Default::default()
+            },
+            100,
+        );
+        assert_eq!(
+            spans(alpha),
+            vec![
+                (Position::new(0, 0), Position::new(0, 6)),
+                (Position::new(0, 7), Position::new(0, 14)),
+            ]
+        );
+        let beta = regex_doc.find_all_with_options(
+            "beta",
+            FindOptions {
+                regex: true,
+                ..Default::default()
+            },
+            100,
+        );
+        assert_eq!(
+            spans(beta),
+            vec![
+                (Position::new(1, 0), Position::new(1, 4)),
+                (Position::new(1, 5), Position::new(1, 9)),
+            ]
+        );
+        let regex_whole = d.find_all_with_options(
+            "foo",
+            FindOptions {
+                regex: true,
+                whole_word: true,
+                ..Default::default()
+            },
+            100,
+        );
+        assert_eq!(
+            spans(regex_whole),
+            vec![
+                (Position::new(0, 0), Position::new(0, 3)),
+                (Position::new(0, 19), Position::new(0, 22)),
+                (Position::new(1, 0), Position::new(1, 3)),
+                (Position::new(1, 4), Position::new(1, 7)),
+            ]
+        );
+        assert!(
+            d.find_all_with_options(
+                "(",
+                FindOptions {
+                    regex: true,
+                    ..Default::default()
+                },
+                10
+            )
+            .is_empty()
+        );
+
+        // Whole-word filtering also applies to the non-ASCII case-insensitive
+        // folding path.
+        let unicode = doc("Äpfel Xäpfel äpfel");
+        let hits = unicode.find_all_with_options(
+            "äpfel",
+            FindOptions {
+                whole_word: true,
+                ..Default::default()
+            },
+            10,
+        );
+        assert_eq!(
+            spans(hits),
+            vec![
+                (Position::new(0, 0), Position::new(0, 5)),
+                (Position::new(0, 13), Position::new(0, 18)),
+            ]
+        );
     }
 
     #[test]

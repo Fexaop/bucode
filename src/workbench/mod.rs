@@ -160,6 +160,8 @@ pub struct FindCache {
     pub version: u64,
     pub query: String,
     pub case_sensitive: bool,
+    pub whole_word: bool,
+    pub regex: bool,
     pub matches: Rc<Vec<FindMatch>>,
 }
 
@@ -1835,6 +1837,8 @@ pub struct FindState {
     pub open: bool,
     pub query: String,
     pub case_sensitive: bool,
+    pub whole_word: bool,
+    pub regex: bool,
     pub index: usize,
     pub replace_open: bool,
     pub replace: String,

@@ -18654,6 +18654,88 @@ fn find_next_and_previous_with_f3() {
 }
 
 #[test]
+fn find_widget_whole_word_and_regex_toggles() {
+    let dir = temp_dir("find-options");
+    let file = dir.join("sample.txt");
+    std::fs::write(&file, "foobar foo\nitem1 item22 item\n").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+
+        // Plain find matches "foo" inside "foobar" first.
+        cx.simulate_key_with(w, "", "f", true, false);
+        cx.draw(w);
+        type_str(cx, w, "foo");
+        cx.draw(w);
+        assert_eq!(
+            wb(&h, cx).active_doc().unwrap().doc.selection,
+            bucode::model::document::Selection::between(
+                Position::new(0, 0),
+                Position::new(0, 3)
+            )
+        );
+
+        // Whole-word toggle skips the substring inside "foobar".
+        let b = cx.element_bounds(w, "find-toggle-word").expect("word toggle");
+        cx.simulate_click(w, b.origin.x + 8.0, b.origin.y + 8.0);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.find.whole_word);
+            assert_eq!(wb.find.index, 0);
+            assert_eq!(
+                wb.active_doc().unwrap().doc.selection,
+                bucode::model::document::Selection::between(
+                    Position::new(0, 7),
+                    Position::new(0, 10)
+                )
+            );
+        }
+
+        // Switch the query to a regular expression; with regex off there are
+        // no matches, and the regex toggle finds both whole words.
+        h.update(cx, |wb, _, _| {
+            wb.find.query = "item\\d+".to_string();
+            wb.find.index = 0;
+        });
+        cx.draw(w);
+        cx.simulate_key(w, "", "F3");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(!wb.find.regex);
+            assert_eq!(wb.find.index, 0);
+        }
+        let b = cx.element_bounds(w, "find-toggle-regex").expect("regex toggle");
+        cx.simulate_click(w, b.origin.x + 8.0, b.origin.y + 8.0);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.find.regex);
+            assert_eq!(wb.find.index, 0);
+            assert_eq!(
+                wb.active_doc().unwrap().doc.selection,
+                bucode::model::document::Selection::between(
+                    Position::new(1, 0),
+                    Position::new(1, 5)
+                )
+            );
+        }
+        cx.simulate_key(w, "", "F3");
+        cx.draw(w);
+        assert_eq!(
+            wb(&h, cx).active_doc().unwrap().doc.selection,
+            bucode::model::document::Selection::between(
+                Position::new(1, 6),
+                Position::new(1, 12)
+            )
+        );
+
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn replace_all_is_a_single_undo_step() {
     let dir = temp_dir("replace-all-undo");
     let file = dir.join("sample.txt");

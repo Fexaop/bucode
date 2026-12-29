@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use fancy_regex::Regex;
 use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 
+use super::document::{is_word_boundary, is_word_boundary_bytes};
+
 pub const IGNORED_DIRS: &[&str] = &[
     ".git",
     "node_modules",
@@ -766,21 +768,6 @@ pub fn search_text_ex(
     excludes: &[String],
 ) -> Vec<SearchHit> {
     search_text_options(root, query, limit, excludes, false, false)
-}
-
-fn is_word_boundary(text: &str, start: usize, end: usize) -> bool {
-    let before = text[..start].chars().next_back();
-    let after = text[end..].chars().next();
-    let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
-    !word(before) && !word(after)
-}
-
-#[inline]
-fn is_word_boundary_bytes(text: &[u8], start: usize, end: usize) -> bool {
-    let word = |b: Option<&u8>| {
-        b.is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'_')
-    };
-    !word(start.checked_sub(1).and_then(|i| text.get(i))) && !word(text.get(end))
 }
 
 /// Search with options: case sensitivity and whole-word matching. Returns

@@ -1727,6 +1727,8 @@ impl Workbench {
     fn find_matches_for(&mut self, idx: usize) -> Rc<Vec<FindMatch>> {
         let query = self.find.query.clone();
         let case = self.find.case_sensitive;
+        let whole_word = self.find.whole_word;
+        let regex = self.find.regex;
         if query.is_empty() {
             return Rc::new(Vec::new());
         }
@@ -1735,18 +1737,54 @@ impl Workbench {
         };
         let version = open.doc.version;
         if let Some(cache) = &open.find_cache {
-            if cache.version == version && cache.case_sensitive == case && cache.query == query {
+            if cache.version == version
+                && cache.case_sensitive == case
+                && cache.whole_word == whole_word
+                && cache.regex == regex
+                && cache.query == query
+            {
                 return cache.matches.clone();
             }
         }
-        let matches = Rc::new(open.doc.find_all(&query, case, 2000));
+        let options = crate::model::document::FindOptions {
+            case_sensitive: case,
+            whole_word,
+            regex,
+        };
+        let matches = Rc::new(open.doc.find_all_with_options(&query, options, 2000));
         open.find_cache = Some(FindCache {
             version,
             query,
             case_sensitive: case,
+            whole_word,
+            regex,
             matches: matches.clone(),
         });
         matches
+    }
+
+    fn toggle_find_case(&mut self) {
+        self.with_cursor_history(|this| {
+            this.find.case_sensitive = !this.find.case_sensitive;
+            this.find.index = 0;
+            this.jump_to_find(0);
+        });
+    }
+
+    fn toggle_find_whole_word(&mut self) {
+        self.with_cursor_history(|this| {
+            this.find.whole_word = !this.find.whole_word;
+            this.find.index = 0;
+            this.jump_to_find(0);
+        });
+    }
+
+    fn toggle_find_regex(&mut self) {
+        self.with_cursor_history(|this| {
+            this.find.regex = !this.find.regex;
+            this.find.index = 0;
+            this.jump_to_find(0);
+        });
     }
 
     /// F3 / Shift+F3. Opens the find widget and seeds it from a single-line
@@ -1906,6 +1944,16 @@ impl Workbench {
     fn find_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = e.keystroke.key.as_str();
         let mods = &e.keystroke.modifiers;
+        if mods.alt && !mods.control {
+            match key.to_ascii_lowercase().as_str() {
+                "c" => self.toggle_find_case(),
+                "w" => self.toggle_find_whole_word(),
+                "r" => self.toggle_find_regex(),
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
         match key {
             "Escape" => {
                 self.find.open = false;
@@ -2785,6 +2833,8 @@ impl Workbench {
         let find_focus = self.focus == FocusArea::Find;
         let find_query = self.find.query.clone();
         let find_case = self.find.case_sensitive;
+        let find_whole_word = self.find.whole_word;
+        let find_regex = self.find.regex;
         let find_index = self.find.index;
         let find_replace_open = self.find.replace_open;
         let find_replace = self.find.replace.clone();
@@ -4101,6 +4151,16 @@ impl Workbench {
             } else {
                 "find-toggle"
             };
+            let word_class = if find_whole_word {
+                "find-toggle on"
+            } else {
+                "find-toggle"
+            };
+            let regex_class = if find_regex {
+                "find-toggle on"
+            } else {
+                "find-toggle"
+            };
             let replace_toggle_class = if find_replace_open {
                 "find-toggle text-toggle on"
             } else {
@@ -4142,20 +4202,48 @@ impl Workbench {
                         )
                         .child(
                             div()
+                                .id("find-toggle-case")
                                 .class(case_class)
+                                .title("Match Case")
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, _, _, cx| {
                                         cx.stop_propagation();
-                                        this.with_cursor_history(|this| {
-                                            this.find.case_sensitive = !this.find.case_sensitive;
-                                            this.find.index = 0;
-                                            this.jump_to_find(0);
-                                        });
+                                        this.toggle_find_case();
                                         cx.notify();
                                     }),
                                 )
                                 .child("Aa"),
+                        )
+                        .child(
+                            div()
+                                .id("find-toggle-word")
+                                .class(word_class)
+                                .title("Match Whole Word")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_find_whole_word();
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("ab"),
+                        )
+                        .child(
+                            div()
+                                .id("find-toggle-regex")
+                                .class(regex_class)
+                                .title("Use Regular Expression")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_find_regex();
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(".*"),
                         )
                         .child(
                             div()
