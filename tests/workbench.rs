@@ -17555,3 +17555,205 @@ fn multi_cursor_insert_cursor_at_end_of_each_selected_line() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+#[test]
+fn cursor_undo_redo_walks_selection_history() {
+    let dir = temp_dir("cursor-undo-nav");
+    let file = dir.join("m.txt");
+    std::fs::write(&file, "alpha beta\ngamma delta\n").unwrap();
+    let cfg = temp_config("cursor-undo-nav");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+
+        // Pure cursor movements create history.
+        for _ in 0..3 {
+            cx.simulate_key(w, "", "Right");
+            cx.draw(w);
+        }
+        assert_eq!(wb(&h, cx).docs[0].doc.cursor(), Position::new(0, 3));
+
+        // Ctrl+U walks back one selection state at a time and stops at the
+        // oldest recorded position.
+        for expected in [2, 1, 0, 0] {
+            cx.simulate_key_with(w, "", "u", true, false);
+            cx.draw(w);
+            assert_eq!(wb(&h, cx).docs[0].doc.cursor(), Position::new(0, expected));
+        }
+
+        // Cursor Redo replays the transitions and no-ops at the top.
+        for expected in [1, 2, 3, 3] {
+            h.update(cx, |wb, window, cx| {
+                wb.execute_command("cursorRedo", window, cx);
+            });
+            cx.draw(w);
+            assert_eq!(wb(&h, cx).docs[0].doc.cursor(), Position::new(0, expected));
+        }
+
+        // A new movement clears the redo stack.
+        cx.simulate_key_with(w, "", "u", true, false);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.cursor(), Position::new(0, 2));
+        cx.simulate_key(w, "", "Right");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.cursor(), Position::new(0, 3));
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("cursorRedo", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.cursor(), Position::new(0, 3));
+
+        // Selection changes restore both anchor and cursor direction.
+        cx.simulate_key_with(w, "", "Right", false, true);
+        cx.simulate_key_with(w, "", "Right", false, true);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.selection.anchor, Position::new(0, 3));
+            assert_eq!(wb.docs[0].doc.selection.cursor, Position::new(0, 5));
+        }
+        cx.simulate_key_with(w, "", "u", true, false);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.selection.anchor, Position::new(0, 3));
+            assert_eq!(wb.docs[0].doc.selection.cursor, Position::new(0, 4));
+        }
+        cx.simulate_key_with(w, "", "u", true, false);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.selection.anchor, Position::new(0, 3));
+            assert_eq!(wb.docs[0].doc.selection.cursor, Position::new(0, 3));
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn cursor_undo_restores_multi_cursor_state() {
+    let dir = temp_dir("cursor-undo-multi");
+    let file = dir.join("m.txt");
+    std::fs::write(&file, "foo foo bar\nfoo baz\n").unwrap();
+    let cfg = temp_config("cursor-undo-multi");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 1), false);
+        });
+        cx.draw(w);
+        for _ in 0..3 {
+            cx.simulate_key_with(w, "", "d", true, false);
+            cx.draw(w);
+        }
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.selection.anchor, Position::new(1, 0));
+            assert_eq!(wb.docs[0].doc.selection.cursor, Position::new(1, 3));
+            assert_eq!(wb.docs[0].extra_selections.len(), 2);
+        }
+
+        // Escape collapses the multi-cursor state; Cursor Undo restores all
+        // selections exactly.
+        cx.simulate_key(w, "", "Escape");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.selection.cursor, Position::new(1, 3));
+            assert!(wb.docs[0].doc.selection.is_empty());
+            assert!(wb.docs[0].extra_selections.is_empty());
+            assert!(wb.docs[0].extra_cursors.is_empty());
+        }
+        cx.simulate_key_with(w, "", "u", true, false);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.selection.anchor, Position::new(1, 0));
+            assert_eq!(wb.docs[0].doc.selection.cursor, Position::new(1, 3));
+            assert_eq!(wb.docs[0].extra_selections.len(), 2);
+        }
+
+        // Another undo steps back to the two-selection state; Redo returns
+        // to the three-selection state.
+        cx.simulate_key_with(w, "", "u", true, false);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.selection.anchor, Position::new(0, 4));
+            assert_eq!(wb.docs[0].doc.selection.cursor, Position::new(0, 7));
+            assert_eq!(wb.docs[0].extra_selections.len(), 1);
+        }
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("cursorRedo", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.selection.anchor, Position::new(1, 0));
+            assert_eq!(wb.docs[0].doc.selection.cursor, Position::new(1, 3));
+            assert_eq!(wb.docs[0].extra_selections.len(), 2);
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn cursor_undo_clears_on_edit_and_restores_scroll() {
+    let dir = temp_dir("cursor-undo-edit");
+    let file = dir.join("m.txt");
+    let lines: String = (0..80).map(|i| format!("line {i}\n")).collect();
+    std::fs::write(&file, lines).unwrap();
+    let cfg = temp_config("cursor-undo-edit");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+
+        // Scroll down before moving; Cursor Undo restores the scroll offset
+        // captured when the transition started.
+        let (vp_x, vp_y, _, _) = wb(&h, cx).editor_viewport();
+        cx.simulate_scroll(w, vp_x, vp_y, -12);
+        cx.draw(w);
+        let scrolled = wb(&h, cx).docs[0].scroll_y;
+        assert!(scrolled > 0.0);
+        cx.simulate_key(w, "", "Right");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Right");
+        cx.draw(w);
+        cx.simulate_key_with(w, "", "u", true, false);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.cursor(), Position::new(0, 1));
+        cx.simulate_key_with(w, "", "u", true, false);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.cursor(), Position::new(0, 0));
+        assert!((wb(&h, cx).docs[0].scroll_y - scrolled).abs() < 0.01);
+
+        // A content edit clears the cursor history, including redo.
+        type_str(cx, w, "X");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.line(0), "Xline 0");
+        let after_edit = wb(&h, cx).docs[0].doc.cursor();
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("cursorUndo", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.line(0), "Xline 0");
+            assert_eq!(wb.docs[0].doc.cursor(), after_edit);
+        }
+
+        // Movement after the edit starts a fresh cursor history.
+        cx.simulate_key(w, "", "Right");
+        cx.draw(w);
+        let moved = wb(&h, cx).docs[0].doc.cursor();
+        assert_ne!(after_edit, moved);
+        cx.simulate_key_with(w, "", "u", true, false);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.cursor(), after_edit);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}

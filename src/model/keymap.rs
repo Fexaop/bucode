@@ -1437,6 +1437,7 @@ mod tests {
         let next = Chord::parse("ctrl+d").unwrap();
         let all = Chord::parse("ctrl+shift+l").unwrap();
         let line_ends = Chord::parse("shift+alt+i").unwrap();
+        let cursor_undo = Chord::parse("ctrl+u").unwrap();
         assert_eq!(
             km.lookup(std::slice::from_ref(&next), &ctx_editor()),
             Lookup::Exact("editor.action.addSelectionToNextFindMatch".into())
@@ -1449,6 +1450,11 @@ mod tests {
             km.lookup(std::slice::from_ref(&line_ends), &ctx_editor()),
             Lookup::Exact("editor.action.insertCursorAtEndOfEachLineSelected".into())
         );
+        assert_eq!(
+            km.lookup(std::slice::from_ref(&cursor_undo), &ctx_editor()),
+            Lookup::Exact("cursorUndo".into())
+        );
+        assert!(km.display_for("cursorRedo").is_none());
         assert_eq!(
             km.lookup(&[next], &KeyContext::default()),
             Lookup::None

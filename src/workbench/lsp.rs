@@ -2277,11 +2277,11 @@ impl Workbench {
     }
 
     fn apply_selection_range(&mut self, idx: usize, range: LspRange) {
-        {
-            let open = &mut self.docs[idx];
+        self.with_cursor_history(|this| {
+            let open = &mut this.docs[idx];
             let (start, end) = selection_range_positions(&open.doc, range);
             open.doc.set_selection(start, end);
-        }
+        });
         self.ensure_cursor_visible();
     }
 
@@ -2933,6 +2933,7 @@ impl Workbench {
                     for (start, end, replacement) in plan.edits {
                         self.docs[idx].doc.apply_edit(start, end, &replacement);
                     }
+                    self.docs[idx].clear_cursor_history();
                     self.docs[idx].refresh_max_line_cols();
                     stats.files += 1;
                     stats.edits += edit_count;
@@ -3145,6 +3146,10 @@ impl Workbench {
     }
 
     fn apply_definition_locations(&mut self, locations: Vec<LspLocation>) {
+        self.with_cursor_history(|this| this.apply_definition_locations_inner(locations));
+    }
+
+    fn apply_definition_locations_inner(&mut self, locations: Vec<LspLocation>) {
         let Some(loc) = locations.first() else {
             self.status_message = Some("No definition found".into());
             return;
@@ -3688,6 +3693,7 @@ impl Workbench {
                     return;
                 }
                 apply_edits_to_doc(&mut self.docs[idx].doc, &edits);
+                self.docs[idx].clear_cursor_history();
                 self.docs[idx].refresh_max_line_cols();
                 let clamped = self.docs[idx].doc.clamp_pos(self.docs[idx].doc.cursor());
                 self.docs[idx].doc.set_cursor(clamped, false);
@@ -3781,7 +3787,9 @@ impl Workbench {
                             self.status_message = Some("Shrank selection".into());
                         } else if base.0 != base.1 {
                             let cursor = self.docs[idx].doc.clamp_pos(pending.cursor);
-                            self.docs[idx].doc.set_cursor(cursor, false);
+                            self.with_cursor_history(|this| {
+                                this.docs[idx].doc.set_cursor(cursor, false);
+                            });
                             self.selection_chain = None;
                             self.ensure_cursor_visible();
                             self.status_message = Some("Shrank selection".into());
@@ -3861,6 +3869,7 @@ impl Workbench {
                     return;
                 }
                 apply_edits_to_doc(&mut self.docs[idx].doc, &edits);
+                self.docs[idx].clear_cursor_history();
                 self.docs[idx].refresh_max_line_cols();
                 self.ensure_cursor_visible();
                 self.status_message = Some(format!("Color applied: {}", first.label));
@@ -3883,6 +3892,7 @@ impl Workbench {
             return;
         };
         apply_edits_to_doc(&mut self.docs[idx].doc, edits);
+        self.docs[idx].clear_cursor_history();
         self.docs[idx].refresh_max_line_cols();
         self.ensure_cursor_visible();
         self.status_message = Some(status.to_string());
@@ -3955,6 +3965,7 @@ impl Workbench {
             )
         };
         self.docs[active].doc.apply_edit(start, end, &text);
+        self.docs[active].clear_cursor_history();
         self.docs[active].refresh_max_line_cols();
         self.completion = None;
         self.auto_completion_pending = false;

@@ -807,6 +807,15 @@ impl Workbench {
     }
 
     fn accept_palette_item(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_cursor_history(|this| this.accept_palette_item_inner(idx, window, cx));
+    }
+
+    fn accept_palette_item_inner(
+        &mut self,
+        idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Overlay::Palette(state) = std::mem::replace(&mut self.overlay, Overlay::None) else {
             return;
         };

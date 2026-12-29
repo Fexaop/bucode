@@ -3506,10 +3506,12 @@ impl Workbench {
                     self.load_file(&target);
                     if let Some(selection) = selection {
                         if let Some(idx) = self.ext_doc_index(&target) {
-                            let doc = &self.docs[idx].doc;
-                            let anchor = Self::doc_position_from_ext(doc, selection.anchor);
-                            let active = Self::doc_position_from_ext(doc, selection.active);
-                            self.docs[idx].doc.set_selection(anchor, active);
+                            self.with_cursor_history(|this| {
+                                let doc = &this.docs[idx].doc;
+                                let anchor = Self::doc_position_from_ext(doc, selection.anchor);
+                                let active = Self::doc_position_from_ext(doc, selection.active);
+                                this.docs[idx].doc.set_selection(anchor, active);
+                            });
                         }
                     }
                     if preserve_focus {
@@ -5140,6 +5142,7 @@ impl Workbench {
             None => (cursor, cursor),
         };
         self.docs[idx].doc.apply_edit(start, end, &text);
+        self.docs[idx].clear_cursor_history();
         self.docs[idx].refresh_max_line_cols();
         self.inline_generation = self.inline_generation.wrapping_add(1);
         self.inline_completion = None;
@@ -5643,6 +5646,7 @@ impl Workbench {
             for (start, end, replacement) in plan.edits {
                 self.docs[idx].doc.apply_edit(start, end, &replacement);
             }
+            self.docs[idx].clear_cursor_history();
             self.docs[idx].refresh_max_line_cols();
         }
         if apply_result.is_ok() {
@@ -5691,6 +5695,7 @@ impl Workbench {
         for (start, end, text) in converted {
             self.docs[idx].doc.apply_edit(start, end, &text);
         }
+        self.docs[idx].clear_cursor_history();
         self.docs[idx].refresh_max_line_cols();
         true
     }

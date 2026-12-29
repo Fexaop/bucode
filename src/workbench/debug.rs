@@ -5903,43 +5903,45 @@ impl Workbench {
     }
 
     fn debug_reveal_frame(&mut self, frame: &DapStackFrame) {
-        let Some(path) = frame.source.clone() else {
-            return;
-        };
-        let target = normalize_debug_path(&path);
-        let is_open = self.docs.iter().any(|open| {
-            open.doc
-                .path
-                .as_deref()
-                .is_some_and(|p| normalize_debug_path(p) == target)
-        });
-        if !is_open && path.is_file() {
-            self.load_file(&path);
-        }
-        if let Some(idx) = self.docs.iter().position(|open| {
-            open.doc
-                .path
-                .as_deref()
-                .is_some_and(|p| normalize_debug_path(p) == target)
-        }) {
-            if self.active != Some(idx) {
-                self.load_file(&path);
-            }
-            if let Some(idx) = self.active {
-                if self.docs[idx]
-                    .doc
+        self.with_cursor_history(|this| {
+            let Some(path) = frame.source.clone() else {
+                return;
+            };
+            let target = normalize_debug_path(&path);
+            let is_open = this.docs.iter().any(|open| {
+                open.doc
                     .path
                     .as_deref()
                     .is_some_and(|p| normalize_debug_path(p) == target)
-                {
-                    let doc = &mut self.docs[idx].doc;
-                    let line = frame.line.min(doc.line_count().saturating_sub(1));
-                    let col = frame.column.min(doc.line_len(line));
-                    doc.set_cursor(Position::new(line, col), false);
-                    self.ensure_cursor_visible();
+            });
+            if !is_open && path.is_file() {
+                this.load_file(&path);
+            }
+            if let Some(idx) = this.docs.iter().position(|open| {
+                open.doc
+                    .path
+                    .as_deref()
+                    .is_some_and(|p| normalize_debug_path(p) == target)
+            }) {
+                if this.active != Some(idx) {
+                    this.load_file(&path);
+                }
+                if let Some(idx) = this.active {
+                    if this.docs[idx]
+                        .doc
+                        .path
+                        .as_deref()
+                        .is_some_and(|p| normalize_debug_path(p) == target)
+                    {
+                        let doc = &mut this.docs[idx].doc;
+                        let line = frame.line.min(doc.line_count().saturating_sub(1));
+                        let col = frame.column.min(doc.line_len(line));
+                        doc.set_cursor(Position::new(line, col), false);
+                        this.ensure_cursor_visible();
+                    }
                 }
             }
-        }
+        });
     }
 
     fn debug_select_frame_state(&mut self, frame_id: i64) {

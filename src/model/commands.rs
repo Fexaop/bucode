@@ -558,6 +558,18 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Shift+Alt+I"),
     },
     Command {
+        id: "cursorUndo",
+        title: "Cursor Undo",
+        group: CommandGroup::Selection,
+        keybinding: Some("Ctrl+U"),
+    },
+    Command {
+        id: "cursorRedo",
+        title: "Cursor Redo",
+        group: CommandGroup::Selection,
+        keybinding: None,
+    },
+    Command {
         id: "editor.expand_selection_range",
         title: "Expand Selection",
         group: CommandGroup::Selection,

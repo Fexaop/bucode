@@ -6,6 +6,7 @@
 //! UI-free under `crate::model`.
 
 mod chat;
+mod cursor_undo;
 mod debug;
 mod editor;
 mod extensions;
@@ -171,6 +172,7 @@ impl OpenDoc {
         restore_token: Option<u64>,
     ) -> Self {
         let max_line_cols = compute_max_line_cols(&doc);
+        let history_version = doc.version;
         Self {
             doc,
             scroll_x,
@@ -206,6 +208,9 @@ impl OpenDoc {
             folds: HashSet::new(),
             extra_cursors: Vec::new(),
             extra_selections: Vec::new(),
+            cursor_undo: Vec::new(),
+            cursor_redo: Vec::new(),
+            cursor_history_version: history_version,
         }
     }
 
@@ -259,6 +264,7 @@ impl OpenDoc {
         self.provider_fold_ranges_version = None;
         self.folds.clear();
         self.clear_multi_cursors();
+        self.clear_cursor_history();
     }
 
     pub(super) fn set_inlay_hints(&mut self, version: u64, hints: Vec<InlayHintSpan>) {
@@ -713,6 +719,11 @@ pub struct OpenDoc {
     /// Additional selections for multi-cursor editing (Select Next/All
     /// Occurrences). The document's own selection is the primary selection.
     pub extra_selections: Vec<Selection>,
+    /// Bounded Cursor Undo / Cursor Redo stacks for this document.
+    cursor_undo: Vec<cursor_undo::CursorStackElement>,
+    cursor_redo: Vec<cursor_undo::CursorStackElement>,
+    /// Document content version the cursor history belongs to.
+    cursor_history_version: u64,
 }
 
 impl OpenDoc {
@@ -1865,6 +1876,9 @@ pub struct Workbench {
     closed_editors: Vec<ClosedEditor>,
     /// Bounded Go Back / Go Forward navigation stack.
     navigation: navigation::NavigationHistory,
+    /// Bumped whenever Cursor Undo/Redo applies a state so enclosing input
+    /// wrappers do not record the restored state as a new transition.
+    cursor_history_epoch: u64,
     /// True while Save All is prompting Save As for dirty untitled buffers.
     pending_save_all: bool,
     /// Startup work (LSP/exthost) and background hydration wait for the first
@@ -2144,6 +2158,7 @@ impl Workbench {
             next_deferred_token: 1,
             closed_editors: Vec::new(),
             navigation: navigation::NavigationHistory::default(),
+            cursor_history_epoch: 0,
             pending_save_all: false,
             first_paint_done: false,
             first_paint_scheduled: false,
@@ -4182,6 +4197,10 @@ impl Workbench {
     // ---- commands ---------------------------------------------------------
 
     pub fn execute_command(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_cursor_history(|this| this.execute_command_inner(id, window, cx));
+    }
+
+    fn execute_command_inner(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
         self.editor_tab_menu = None;
         self.context_menu = None;
@@ -4520,6 +4539,22 @@ impl Workbench {
                     open.doc.select_all();
                 }
             }
+            "cursorUndo" | "cursorRedo" => {
+                let applied = if let Some(open) = self.active_doc_mut() {
+                    if id == "cursorUndo" {
+                        open.cursor_undo()
+                    } else {
+                        open.cursor_redo()
+                    }
+                } else {
+                    false
+                };
+                if applied {
+                    self.cursor_history_epoch = self.cursor_history_epoch.wrapping_add(1);
+                    self.clamp_scroll();
+                    self.schedule_session_save();
+                }
+            }
             "editor.action.addSelectionToNextFindMatch" => {
                 self.add_selection_to_next_find_match();
                 self.ensure_cursor_visible();
@@ -4845,6 +4880,10 @@ impl Workbench {
     }
 
     fn submit_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_cursor_history(|this| this.submit_input_inner(window, cx));
+    }
+
+    fn submit_input_inner(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Overlay::Input(state) = std::mem::replace(&mut self.overlay, Overlay::None) else {
             return;
         };

@@ -633,6 +633,15 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.with_cursor_history(|this| this.handle_key_inner(e, window, cx));
+    }
+
+    fn handle_key_inner(
+        &mut self,
+        e: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match &self.overlay {
             Overlay::Palette(_) => {
                 self.palette_key(e, window, cx);
@@ -3526,35 +3535,42 @@ impl Workbench {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                    this.refresh_active_wrap();
-                    let rel_y = e.position.y.0 - this.geom.vp_y;
-                    let scroll_y = this.docs.get(idx).map(|o| o.scroll_y).unwrap_or(0.0);
-                    let row_count = this.docs[idx].wrap.as_ref().map(|w| w.row_count()).unwrap_or_else(|| this.docs[idx].doc.line_count()).max(1);
-                    let row = ((rel_y + scroll_y) / LINE_H).floor().max(0.0) as usize;
-                    let row = row.min(row_count.saturating_sub(1));
-                    let line = if let Some(w) = &this.docs[idx].wrap {
-                        w.row(row).map(|r| r.line).unwrap_or(row)
-                    } else {
-                        row
-                    };
-                    let rel_x = e.position.x.0 - this.geom.vp_x;
-                    if rel_x < 18.0 {
-                        let is_active = idx == this.active.unwrap_or(idx);
-                        if is_active && this.foldable_at_line(line) {
-                            this.toggle_fold_at(line);
+                    this.with_cursor_history(|this| {
+                        this.refresh_active_wrap();
+                        let rel_y = e.position.y.0 - this.geom.vp_y;
+                        let scroll_y = this.docs.get(idx).map(|o| o.scroll_y).unwrap_or(0.0);
+                        let row_count = this.docs[idx]
+                            .wrap
+                            .as_ref()
+                            .map(|w| w.row_count())
+                            .unwrap_or_else(|| this.docs[idx].doc.line_count())
+                            .max(1);
+                        let row = ((rel_y + scroll_y) / LINE_H).floor().max(0.0) as usize;
+                        let row = row.min(row_count.saturating_sub(1));
+                        let line = if let Some(w) = &this.docs[idx].wrap {
+                            w.row(row).map(|r| r.line).unwrap_or(row)
                         } else {
-                            this.debug_toggle_breakpoint_for_line(idx, line, cx);
+                            row
+                        };
+                        let rel_x = e.position.x.0 - this.geom.vp_x;
+                        if rel_x < 18.0 {
+                            let is_active = idx == this.active.unwrap_or(idx);
+                            if is_active && this.foldable_at_line(line) {
+                                this.toggle_fold_at(line);
+                            } else {
+                                this.debug_toggle_breakpoint_for_line(idx, line, cx);
+                            }
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
                         }
+                        if let Some(open) = this.docs.get_mut(idx) {
+                            open.doc.select_line_at(line);
+                        }
+                        this.focus = FocusArea::Editor;
                         cx.stop_propagation();
                         cx.notify();
-                        return;
-                    }
-                    if let Some(open) = this.docs.get_mut(idx) {
-                        open.doc.select_line_at(line);
-                    }
-                    this.focus = FocusArea::Editor;
-                    cx.stop_propagation();
-                    cx.notify();
+                    });
                 }),
             );
         for n in numbers {
@@ -3603,42 +3619,46 @@ impl Workbench {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                    if this.split.is_some() {
-                        this.focus_editor_group(group);
-                    }
-                    this.focus = FocusArea::Editor;
-                    this.lsp_pointer_activity();
-                    this.completion = None;
-                    this.hover = None;
-                    this.signature_help = None;
-                    this.signature_help_pending = false;
-                    if let Some(pos) = this.position_from_point(e.position.x.0, e.position.y.0) {
-                        if e.modifiers.control && this.open_document_link_at(pos) {
-                            this.dragging = false;
-                            cx.stop_propagation();
-                            cx.notify();
-                            return;
+                    this.with_cursor_history(|this| {
+                        if this.split.is_some() {
+                            this.focus_editor_group(group);
                         }
-                        if e.modifiers.alt {
-                            this.add_extra_cursor_at(pos);
-                            this.dragging = false;
-                            cx.notify();
-                            return;
-                        }
-                        if let Some(open) = this.active_doc_mut() {
-                            open.clear_multi_cursors();
-                            if e.click_count >= 2 {
-                                open.doc.select_word_at(pos);
-                            } else if e.modifiers.shift {
-                                open.doc.set_cursor(pos, true);
-                            } else {
-                                open.doc.set_cursor(pos, false);
+                        this.focus = FocusArea::Editor;
+                        this.lsp_pointer_activity();
+                        this.completion = None;
+                        this.hover = None;
+                        this.signature_help = None;
+                        this.signature_help_pending = false;
+                        if let Some(pos) =
+                            this.position_from_point(e.position.x.0, e.position.y.0)
+                        {
+                            if e.modifiers.control && this.open_document_link_at(pos) {
+                                this.dragging = false;
+                                cx.stop_propagation();
+                                cx.notify();
+                                return;
                             }
+                            if e.modifiers.alt {
+                                this.add_extra_cursor_at(pos);
+                                this.dragging = false;
+                                cx.notify();
+                                return;
+                            }
+                            if let Some(open) = this.active_doc_mut() {
+                                open.clear_multi_cursors();
+                                if e.click_count >= 2 {
+                                    open.doc.select_word_at(pos);
+                                } else if e.modifiers.shift {
+                                    open.doc.set_cursor(pos, true);
+                                } else {
+                                    open.doc.set_cursor(pos, false);
+                                }
+                            }
+                            this.dragging = true;
                         }
-                        this.dragging = true;
-                    }
-                    this.ensure_cursor_visible();
-                    cx.notify();
+                        this.ensure_cursor_visible();
+                        cx.notify();
+                    });
                 }),
             )
             .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, window, cx| {
@@ -3658,11 +3678,13 @@ impl Workbench {
                 // handlers such as code lenses and breakpoints.
                 window.set_pointer_capture(cx);
                 if let Some(pos) = this.position_from_point(e.position.x.0, e.position.y.0) {
-                    if let Some(open) = this.active_doc_mut() {
-                        let anchor = open.doc.selection.anchor;
-                        open.doc.set_selection(anchor, pos);
-                    }
-                    this.ensure_cursor_visible();
+                    this.with_cursor_history(|this| {
+                        if let Some(open) = this.active_doc_mut() {
+                            let anchor = open.doc.selection.anchor;
+                            open.doc.set_selection(anchor, pos);
+                        }
+                        this.ensure_cursor_visible();
+                    });
                     cx.notify();
                 }
             }))
@@ -3808,9 +3830,11 @@ impl Workbench {
                                     MouseButton::Left,
                                     cx.listener(|this, _, _, cx| {
                                         cx.stop_propagation();
-                                        this.find.case_sensitive = !this.find.case_sensitive;
-                                        this.find.index = 0;
-                                        this.jump_to_find(0);
+                                        this.with_cursor_history(|this| {
+                                            this.find.case_sensitive = !this.find.case_sensitive;
+                                            this.find.index = 0;
+                                            this.jump_to_find(0);
+                                        });
                                         cx.notify();
                                     }),
                                 )
@@ -3823,7 +3847,7 @@ impl Workbench {
                                     MouseButton::Left,
                                     cx.listener(|this, _, _, cx| {
                                         cx.stop_propagation();
-                                        this.find_step(-1);
+                                        this.with_cursor_history(|this| this.find_step(-1));
                                         cx.notify();
                                     }),
                                 )
@@ -3836,7 +3860,7 @@ impl Workbench {
                                     MouseButton::Left,
                                     cx.listener(|this, _, _, cx| {
                                         cx.stop_propagation();
-                                        this.find_step(1);
+                                        this.with_cursor_history(|this| this.find_step(1));
                                         cx.notify();
                                     }),
                                 )
@@ -3893,7 +3917,7 @@ impl Workbench {
                                     MouseButton::Left,
                                     cx.listener(|this, _, _, cx| {
                                         cx.stop_propagation();
-                                        this.replace_current();
+                                        this.with_cursor_history(|this| this.replace_current());
                                         cx.notify();
                                     }),
                                 )
@@ -3907,7 +3931,7 @@ impl Workbench {
                                     MouseButton::Left,
                                     cx.listener(|this, _, _, cx| {
                                         cx.stop_propagation();
-                                        this.replace_all();
+                                        this.with_cursor_history(|this| this.replace_all());
                                         cx.notify();
                                     }),
                                 )
