@@ -730,6 +730,17 @@ fn default_bindings() -> Vec<Keybinding> {
         // VS Code's navigation history chords are global on Linux.
         ("ctrl+alt+-", "go.back", None),
         ("ctrl+shift+-", "go.forward", None),
+        // VS Code Linux secondary Add Cursor Above/Below bindings.
+        (
+            "ctrl+shift+up",
+            "editor.action.insertCursorAbove",
+            Some("editorTextFocus"),
+        ),
+        (
+            "ctrl+shift+down",
+            "editor.action.insertCursorBelow",
+            Some("editorTextFocus"),
+        ),
         // VS Code renames from the Explorer with F2 and deletes with Delete;
         // both share editor keys but are scoped by the focus context.
         ("f2", "explorer.rename", Some("explorerFocus")),
@@ -1016,8 +1027,26 @@ mod tests {
         for (key, command) in [
             ("alt+up", "edit.move_line_up"),
             ("alt+down", "edit.move_line_down"),
-            ("shift+alt+up", "edit.copy_line_up"),
-            ("shift+alt+down", "edit.copy_line_down"),
+            ("ctrl+shift+alt+up", "edit.copy_line_up"),
+            ("ctrl+shift+alt+down", "edit.copy_line_down"),
+        ] {
+            let chord = Chord::parse(key).unwrap();
+            assert_eq!(
+                km.lookup(&[chord.clone()], &ctx_editor()),
+                Lookup::Exact(command.into())
+            );
+            assert_eq!(km.lookup(&[chord], &KeyContext::default()), Lookup::None);
+        }
+    }
+
+    #[test]
+    fn add_cursor_above_below_chords_match_vscode_linux() {
+        let km = Keymap::with_defaults();
+        for (key, command) in [
+            ("shift+alt+up", "editor.action.insertCursorAbove"),
+            ("shift+alt+down", "editor.action.insertCursorBelow"),
+            ("ctrl+shift+up", "editor.action.insertCursorAbove"),
+            ("ctrl+shift+down", "editor.action.insertCursorBelow"),
         ] {
             let chord = Chord::parse(key).unwrap();
             assert_eq!(

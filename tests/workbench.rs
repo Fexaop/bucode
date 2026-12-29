@@ -18861,3 +18861,211 @@ fn multi_cursor_line_comment_add_remove_and_undo() {
     });
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn add_cursor_above_and_below_preserve_selections() {
+    use bucode::model::document::Selection;
+
+    let dir = temp_dir("add-cursor-above-below");
+    let file = dir.join("m.txt");
+    std::fs::write(&file, "alpha\nbe\ncharlie\ndelta\n").unwrap();
+    let cfg = temp_config("add-cursor-above-below");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 4), false);
+        });
+        cx.draw(w);
+
+        // Add Cursor Below keeps the primary cursor and adds a clamped copy.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.insertCursorBelow", window, cx);
+        });
+        cx.draw(w);
+        {
+            let open = wb(&h, cx).active_doc().unwrap();
+            assert_eq!(open.doc.selection, Selection::new(Position::new(0, 4)));
+            assert_eq!(open.extra_cursors, vec![Position::new(1, 2)]);
+        }
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.insertCursorBelow", window, cx);
+        });
+        cx.draw(w);
+        {
+            let open = wb(&h, cx).active_doc().unwrap();
+            assert_eq!(open.doc.selection, Selection::new(Position::new(0, 4)));
+            assert_eq!(
+                open.extra_cursors,
+                vec![Position::new(1, 2), Position::new(2, 2)]
+            );
+        }
+        // Add Cursor Above translates every existing cursor and dedupes.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.insertCursorAbove", window, cx);
+        });
+        cx.draw(w);
+        {
+            let open = wb(&h, cx).active_doc().unwrap();
+            assert_eq!(
+                open.extra_cursors,
+                vec![
+                    Position::new(0, 2),
+                    Position::new(1, 2),
+                    Position::new(2, 2)
+                ]
+            );
+        }
+
+        // Non-empty selections keep their direction; short target lines clamp.
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.extra_cursors.clear();
+            open.extra_selections.clear();
+            open.doc
+                .set_selection(Position::new(0, 1), Position::new(0, 4));
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.insertCursorBelow", window, cx);
+        });
+        cx.draw(w);
+        {
+            let open = wb(&h, cx).active_doc().unwrap();
+            assert_eq!(
+                open.doc.selection,
+                Selection::between(Position::new(0, 1), Position::new(0, 4))
+            );
+            assert_eq!(
+                open.extra_selections,
+                vec![Selection::between(Position::new(1, 1), Position::new(1, 2))]
+            );
+        }
+
+        // Reversed selection translates reversed.
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.extra_selections.clear();
+            open.doc
+                .set_selection(Position::new(0, 4), Position::new(0, 1));
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.insertCursorBelow", window, cx);
+        });
+        cx.draw(w);
+        {
+            let open = wb(&h, cx).active_doc().unwrap();
+            assert_eq!(
+                open.doc.selection,
+                Selection::between(Position::new(0, 4), Position::new(0, 1))
+            );
+            assert_eq!(
+                open.extra_selections,
+                vec![Selection::between(Position::new(1, 2), Position::new(1, 1))]
+            );
+        }
+
+        // Existing primary, extra selection, and extra cursor all remain and
+        // each non-boundary state contributes a translated copy.
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.doc
+                .set_selection(Position::new(0, 1), Position::new(0, 3));
+            open.extra_selections = vec![Selection::between(
+                Position::new(2, 0),
+                Position::new(2, 2),
+            )];
+            open.extra_cursors = vec![Position::new(3, 1)];
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.add_cursor_below", window, cx);
+        });
+        cx.draw(w);
+        {
+            let open = wb(&h, cx).active_doc().unwrap();
+            assert_eq!(
+                open.doc.selection,
+                Selection::between(Position::new(0, 1), Position::new(0, 3))
+            );
+            assert_eq!(
+                open.extra_cursors,
+                vec![Position::new(3, 1), Position::new(4, 0)]
+            );
+            assert_eq!(
+                open.extra_selections,
+                vec![
+                    Selection::between(Position::new(1, 1), Position::new(1, 2)),
+                    Selection::between(Position::new(2, 0), Position::new(2, 2)),
+                    Selection::between(Position::new(3, 0), Position::new(3, 2)),
+                ]
+            );
+        }
+
+        // Boundary lines are no-ops.
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.extra_cursors.clear();
+            open.extra_selections.clear();
+            open.doc.set_cursor(Position::new(4, 0), false);
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.insertCursorBelow", window, cx);
+        });
+        cx.draw(w);
+        {
+            let open = wb(&h, cx).active_doc().unwrap();
+            assert_eq!(open.doc.selection, Selection::new(Position::new(4, 0)));
+            assert!(open.extra_cursors.is_empty());
+            assert!(open.extra_selections.is_empty());
+        }
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 0), false);
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.insertCursorAbove", window, cx);
+        });
+        cx.draw(w);
+        {
+            let open = wb(&h, cx).active_doc().unwrap();
+            assert_eq!(open.doc.selection, Selection::new(Position::new(0, 0)));
+            assert!(open.extra_cursors.is_empty());
+            assert!(open.extra_selections.is_empty());
+        }
+
+        // The multi-cursor cap bounds additions.
+        let huge = "x\n".repeat(2500);
+        std::fs::write(&file, huge).unwrap();
+        let h2 = open_with_config(cx, Some(&file), &cfg);
+        let w2 = h2.id;
+        h2.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.doc.set_cursor(Position::new(0, 0), false);
+            open.extra_cursors = (1..=1998).map(|line| Position::new(line, 0)).collect();
+        });
+        cx.draw(w2);
+        h2.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.insertCursorBelow", window, cx);
+        });
+        cx.draw(w2);
+        {
+            let open = wb(&h2, cx).active_doc().unwrap();
+            assert_eq!(1 + open.extra_cursors.len(), 2000);
+            assert_eq!(open.extra_cursors.last(), Some(&Position::new(1999, 0)));
+        }
+        h2.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.insertCursorBelow", window, cx);
+        });
+        cx.draw(w2);
+        {
+            let open = wb(&h2, cx).active_doc().unwrap();
+            assert_eq!(1 + open.extra_cursors.len(), 2000);
+            assert_eq!(open.extra_cursors.last(), Some(&Position::new(1999, 0)));
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}

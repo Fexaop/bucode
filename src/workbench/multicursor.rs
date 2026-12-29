@@ -225,6 +225,87 @@ impl Workbench {
         self.focus_cursor(-1);
     }
 
+    /// VS Code `editor.action.insertCursorAbove` / `insertCursorBelow`
+    /// (legacy ids `editor.add_cursor_above` / `below`): keep every existing
+    /// cursor and selection and add a translated copy one line up
+    /// (`delta < 0`) or down (`delta > 0`). Each translated endpoint shifts
+    /// one line preserving selection direction, columns clamp to the target
+    /// line length, and the multi-cursor cap is respected.
+    pub fn add_cursor_vertical(&mut self, delta: isize) {
+        if delta == 0 {
+            return;
+        }
+        let Some(open) = self.active_doc_mut() else {
+            return;
+        };
+        let line_count = open.doc.line_count();
+        if line_count == 0 {
+            return;
+        }
+        let step: isize = if delta < 0 { -1 } else { 1 };
+        let max_line = line_count - 1;
+
+        // Gather existing states (primary first) without duplicates.
+        let mut existing: Vec<Selection> = Vec::with_capacity(
+            1 + open.extra_selections.len() + open.extra_cursors.len(),
+        );
+        existing.push(open.doc.selection);
+        for selection in open.extra_selections.iter().copied() {
+            if !existing.contains(&selection) {
+                existing.push(selection);
+            }
+        }
+        for &pos in &open.extra_cursors {
+            let selection = Selection::new(pos);
+            if !existing.contains(&selection) {
+                existing.push(selection);
+            }
+        }
+        if existing.len() >= MAX_MULTI_SELECTIONS {
+            return;
+        }
+
+        let translate_pos = |pos: Position| -> Position {
+            let line = (pos.line as isize + step).clamp(0, max_line as isize) as usize;
+            let col = pos.col.min(open.doc.line_len(line));
+            Position::new(line, col)
+        };
+        let translated: Vec<Selection> = existing
+            .iter()
+            .map(|state| {
+                Selection::between(translate_pos(state.anchor), translate_pos(state.cursor))
+            })
+            .collect();
+
+        let mut total = existing.len();
+        for selection in translated {
+            if total >= MAX_MULTI_SELECTIONS {
+                break;
+            }
+            if existing.contains(&selection) {
+                continue;
+            }
+            if selection.is_empty() {
+                if open.extra_cursors.contains(&selection.cursor) {
+                    continue;
+                }
+                open.extra_cursors.push(selection.cursor);
+            } else if !open.extra_selections.contains(&selection) {
+                open.extra_selections.push(selection);
+            } else {
+                continue;
+            }
+            existing.push(selection);
+            total += 1;
+        }
+        open.extra_selections.sort_by_key(|s| {
+            let (start, end) = s.normalized();
+            (start, end, s.anchor, s.cursor)
+        });
+        open.extra_cursors.sort();
+        self.ensure_cursor_visible();
+    }
+
     fn add_cursors_to_lines(&mut self, upward: bool) {
         let Some(open) = self.active_doc_mut() else {
             return;

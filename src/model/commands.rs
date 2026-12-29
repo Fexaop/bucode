@@ -360,16 +360,16 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Ctrl+K Ctrl+J"),
     },
     Command {
-        id: "editor.add_cursor_above",
+        id: "editor.action.insertCursorAbove",
         title: "Add Cursor Above",
         group: CommandGroup::Selection,
-        keybinding: Some("Ctrl+Alt+Up"),
+        keybinding: Some("Shift+Alt+Up"),
     },
     Command {
-        id: "editor.add_cursor_below",
+        id: "editor.action.insertCursorBelow",
         title: "Add Cursor Below",
         group: CommandGroup::Selection,
-        keybinding: Some("Ctrl+Alt+Down"),
+        keybinding: Some("Shift+Alt+Down"),
     },
     Command {
         id: "edit.replace",
@@ -447,13 +447,13 @@ pub const COMMANDS: &[Command] = &[
         id: "edit.copy_line_up",
         title: "Copy Line Up",
         group: CommandGroup::Edit,
-        keybinding: Some("Shift+Alt+Up"),
+        keybinding: Some("Ctrl+Shift+Alt+Up"),
     },
     Command {
         id: "edit.copy_line_down",
         title: "Copy Line Down",
         group: CommandGroup::Edit,
-        keybinding: Some("Shift+Alt+Down"),
+        keybinding: Some("Ctrl+Shift+Alt+Down"),
     },
     Command {
         id: "edit.duplicate_selection",

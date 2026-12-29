@@ -4834,8 +4834,12 @@ impl Workbench {
             "expandLineSelection" => self.expand_line_selection(),
             "editor.expand_selection_range" => self.expand_selection_range(cx),
             "editor.shrink_selection_range" => self.shrink_selection_range(cx),
-            "editor.add_cursor_above" => self.add_cursor_vertical(-1),
-            "editor.add_cursor_below" => self.add_cursor_vertical(1),
+            "editor.action.insertCursorAbove" | "editor.add_cursor_above" => {
+                self.add_cursor_vertical(-1)
+            }
+            "editor.action.insertCursorBelow" | "editor.add_cursor_below" => {
+                self.add_cursor_vertical(1)
+            }
             "go.to_line" => self.open_input(InputPurpose::GoToLine, "Go to Line/Column", ""),
             "go.line_start" => self.editor_motion(crate::model::document::Motion::Home, false),
             "go.line_end" => self.editor_motion(crate::model::document::Motion::End, false),
@@ -5557,42 +5561,6 @@ impl Workbench {
         let Some(open) = self.active_doc_mut() else { return };
         let primary = open.doc.cursor();
         open.doc.set_cursor(primary, false);
-        if pos != primary && !open.extra_cursors.contains(&pos) {
-            open.extra_cursors.push(pos);
-        }
-        self.ensure_cursor_visible();
-    }
-
-    /// Add a cursor one line above (`delta < 0`) or below (`delta > 0`) the
-    /// outermost existing cursor, matching its column where possible.
-    pub fn add_cursor_vertical(&mut self, delta: isize) {
-        let Some(open) = self.active_doc_mut() else { return };
-        let primary = open.doc.cursor();
-        open.doc.set_cursor(primary, false);
-        let line_count = open.doc.line_count();
-        let mut cursors: Vec<Position> = vec![primary];
-        for &p in &open.extra_cursors {
-            if p != primary && !cursors.contains(&p) {
-                cursors.push(p);
-            }
-        }
-        let (from_line, new_line) = if delta > 0 {
-            let low = cursors.iter().map(|p| p.line).max().unwrap_or(0);
-            (low, low + 1)
-        } else {
-            let high = cursors.iter().map(|p| p.line).min().unwrap_or(0);
-            (high, high.saturating_sub(1))
-        };
-        if new_line == from_line || new_line >= line_count {
-            return;
-        }
-        let from_pos = cursors
-            .iter()
-            .find(|p| p.line == from_line)
-            .copied()
-            .unwrap_or(primary);
-        let new_line_len = open.doc.line_len(new_line);
-        let pos = Position::new(new_line, from_pos.col.min(new_line_len));
         if pos != primary && !open.extra_cursors.contains(&pos) {
             open.extra_cursors.push(pos);
         }
