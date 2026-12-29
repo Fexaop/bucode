@@ -4237,6 +4237,37 @@ impl TextDocument {
         text
     }
 
+    /// Monotonic marker used to group the undo entries created by one
+    /// multi-cursor edit into a single undo step.
+    pub(crate) fn undo_revision_marker(&self) -> u64 {
+        self.next_revision
+    }
+
+    /// Merge every undo entry created since `marker` into one step. Undo
+    /// restores `selection_before`; redo restores the current selection.
+    pub(crate) fn merge_undo_since(&mut self, marker: u64, selection_before: Selection) {
+        let Some(start) = self.undo.iter().position(|entry| entry.after_rev >= marker) else {
+            return;
+        };
+        let entries = self.undo.split_off(start);
+        let mut iter = entries.into_iter();
+        let Some(mut merged) = iter.next() else {
+            return;
+        };
+        for entry in iter {
+            merged.edits.extend(entry.edits);
+            merged.after = entry.after;
+            merged.after_rev = entry.after_rev;
+        }
+        merged.before = Selection::between(
+            self.clamp_pos(selection_before.anchor),
+            self.clamp_pos(selection_before.cursor),
+        );
+        merged.after = self.selection;
+        merged.coalesce = Coalesce::None;
+        self.undo.push(merged);
+    }
+
     pub fn undo(&mut self) -> bool {
         let Some(mut entry) = self.undo.pop() else {
             return false;

@@ -841,6 +841,8 @@ impl Workbench {
             return;
         }
         let fallback = open.doc.cursor();
+        let before = open.doc.selection;
+        let undo_marker = open.doc.undo_revision_marker();
         let ranges = collect_multi_ranges(open);
         let mut results: Vec<(Position, bool)> = Vec::with_capacity(ranges.len());
         for range in ranges.iter().rev().copied() {
@@ -854,6 +856,7 @@ impl Workbench {
             results.push((after, is_primary));
         }
         finish_multi_cursors(open, results, fallback);
+        open.doc.merge_undo_since(undo_marker, before);
     }
 
     fn multi_delete_backward(&mut self) {
@@ -863,6 +866,8 @@ impl Workbench {
             return;
         }
         let fallback = open.doc.cursor();
+        let before = open.doc.selection;
+        let undo_marker = open.doc.undo_revision_marker();
         let ranges = collect_multi_ranges(open);
         let mut results: Vec<(Position, bool)> = Vec::with_capacity(ranges.len());
         for range in ranges.iter().rev().copied() {
@@ -900,6 +905,7 @@ impl Workbench {
             results.push((after, is_primary));
         }
         finish_multi_cursors(open, results, fallback);
+        open.doc.merge_undo_since(undo_marker, before);
     }
 
     fn multi_delete_forward(&mut self) {
@@ -909,6 +915,8 @@ impl Workbench {
             return;
         }
         let fallback = open.doc.cursor();
+        let before = open.doc.selection;
+        let undo_marker = open.doc.undo_revision_marker();
         let ranges = collect_multi_ranges(open);
         let mut results: Vec<(Position, bool)> = Vec::with_capacity(ranges.len());
         for range in ranges.iter().rev().copied() {
@@ -938,6 +946,7 @@ impl Workbench {
             results.push((after, is_primary));
         }
         finish_multi_cursors(open, results, fallback);
+        open.doc.merge_undo_since(undo_marker, before);
     }
 
     /// Move all cursors for plain arrow/Home/End keys when extra cursors or

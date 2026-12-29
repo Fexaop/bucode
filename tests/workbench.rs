@@ -17221,3 +17221,60 @@ fn multi_cursor_select_next_skips_selected_and_deletes_together() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+#[test]
+fn multi_cursor_edits_undo_and_redo_as_one_step() {
+    let dir = temp_dir("multicursor-undo");
+    let file = dir.join("m.txt");
+    std::fs::write(&file, "foo foo foo\n").unwrap();
+    let cfg = temp_config("multicursor-undo");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 1), false);
+        });
+        cx.draw(w);
+
+        // Replace every occurrence at once.
+        cx.simulate_key_with(w, "", "l", true, true);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].extra_selections.len(), 2);
+        type_str(cx, w, "X");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.line(0), "X X X");
+
+        // One undo restores the entire multi-cursor edit.
+        cx.simulate_key_with(w, "", "z", true, false);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.line(0), "foo foo foo");
+            assert_eq!(wb.docs[0].doc.selected_text(), "foo");
+            assert_eq!(wb.docs[0].doc.selection.anchor, Position::new(0, 0));
+            assert_eq!(wb.docs[0].doc.selection.cursor, Position::new(0, 3));
+        }
+        // One redo reapplies every cursor's change.
+        cx.simulate_key_with(w, "", "y", true, false);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.line(0), "X X X");
+
+        // Undo back, then delete all selected occurrences in one Backspace.
+        cx.simulate_key_with(w, "", "z", true, false);
+        cx.draw(w);
+        cx.simulate_key_with(w, "", "l", true, true);
+        cx.draw(w);
+        cx.simulate_key(w, "", "BackSpace");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.line(0), "  ");
+
+        cx.simulate_key_with(w, "", "z", true, false);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.line(0), "foo foo foo");
+        cx.simulate_key_with(w, "", "y", true, false);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.line(0), "  ");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
