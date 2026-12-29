@@ -556,6 +556,74 @@ fn extension_letter_icon(display_name: &str, id: &str) -> Div {
         .child(letter)
 }
 
+fn render_ext_skeleton_rows(rows: usize) -> Div {
+    const TITLE_WIDTHS: [&str; 4] = ["ext-w-md", "ext-w-lg", "ext-w-sm", "ext-w-md"];
+    const DESC_WIDTHS: [&str; 4] = ["ext-w-lg", "ext-w-md", "ext-w-lg", "ext-w-sm"];
+    let mut list = div().class("ext-skeleton-list");
+    for i in 0..rows {
+        list = list.child(
+            div()
+                .class("ext-skeleton-row")
+                .child(div().class("ext-skeleton-icon"))
+                .child(
+                    div()
+                        .class("ext-skeleton-info")
+                        .child(div().class(format!(
+                            "ext-skeleton-line {}",
+                            TITLE_WIDTHS[i % TITLE_WIDTHS.len()]
+                        )))
+                        .child(div().class(format!(
+                            "ext-skeleton-line ext-skeleton-dim {}",
+                            DESC_WIDTHS[i % DESC_WIDTHS.len()]
+                        )))
+                        .child(div().class("ext-skeleton-line ext-skeleton-faint ext-w-xs")),
+                ),
+        );
+    }
+    list
+}
+
+fn render_ext_loading_panel(id: &'static str, title: &str, subtitle: &str, rows: usize) -> Div {
+    div()
+        .id(id)
+        .class("ext-loading-state")
+        .child(
+            div()
+                .class("ext-loading-header")
+                .child(
+                    div()
+                        .class("ext-loading-icon")
+                        .child(icons::icon(icons::EXTENSIONS)),
+                )
+                .child(
+                    div()
+                        .class("ext-loading-copy")
+                        .child(div().class("ext-loading-title").child(title.to_string()))
+                        .child(div().class("ext-loading-subtitle").child(subtitle.to_string())),
+                ),
+        )
+        .child(render_ext_skeleton_rows(rows))
+}
+
+fn render_ext_empty_state(
+    id: &'static str,
+    glyph: &str,
+    title: &str,
+    description: &str,
+    hint: Option<String>,
+) -> Div {
+    let mut card = div()
+        .id(id)
+        .class("ext-empty-state")
+        .child(div().class("ext-empty-icon").child(icons::icon(glyph)))
+        .child(div().class("ext-empty-title").child(title.to_string()))
+        .child(div().class("ext-empty-desc").child(description.to_string()));
+    if let Some(hint) = hint {
+        card = card.child(div().class("ext-empty-hint").child(hint));
+    }
+    card
+}
+
 fn open_external_uri(uri: &str) -> Result<(), String> {
     let target = validate_external_uri(uri)?;
     let mut command = if cfg!(target_os = "macos") {
@@ -2313,13 +2381,25 @@ impl Workbench {
         let weak = cx.weak_entity();
         let callback_scope = scope.clone();
         let callback: ExtHostEventCallback = Arc::new(move |event| {
+            // Extension output can flood during startup (loggers, language
+            // servers, bundled tools). Those lines only affect the Output
+            // panel, so avoid forcing a full workbench repaint per line while
+            // that panel is hidden.
+            let quiet = matches!(
+                event,
+                ExtHostEvent::Log { .. } | ExtHostEvent::Output { .. }
+            );
             let sender = sender.clone();
             let scope = callback_scope.clone();
             sender.send(move |app| {
                 weak.update(app, |wb, cx| {
                     if wb.ext_scope_matches(&scope, generation) {
                         wb.on_exthost_event(event, cx);
-                        cx.notify();
+                        if !quiet
+                            || (wb.panel_visible && wb.panel_tab == PanelTab::Output)
+                        {
+                            cx.notify();
+                        }
                     }
                 });
             });
@@ -6276,11 +6356,21 @@ impl Workbench {
             body = body.child(self.render_ext_view_section(&view_id, view_name, is_webview, cx));
         }
         if !has_view {
-            return body.child(
-                div()
-                    .class("placeholder-panel")
-                    .child("No views are contributed in this container."),
-            );
+            if self.exthost.is_some() && !self.exthost_ready {
+                return body.child(render_ext_loading_panel(
+                    "ext-container-loading",
+                    "Loading extension views…",
+                    "Waiting for the extension host to register contributed views.",
+                    4,
+                ));
+            }
+            return body.child(render_ext_empty_state(
+                "ext-container-empty",
+                icons::EXTENSIONS,
+                "No views contributed",
+                "This extension container does not contribute any views yet.",
+                None,
+            ));
         }
         body
     }
@@ -6336,26 +6426,42 @@ impl Workbench {
             ),
         );
 
+        let host_loading = self.exthost.is_some() && !self.exthost_ready;
         if self.exthost.is_none() {
+            body = body.child(render_ext_empty_state(
+                "ext-host-stopped",
+                icons::EXTENSIONS,
+                "No extensions loaded",
+                "No extension host is running for this folder.",
+                Some(format!(
+                    "Install a VSIX or add VS Code-style extensions under {} or <folder>/.bucode/extensions.",
+                    self.config_dir.join("extensions").display()
+                )),
+            ));
+        } else if host_loading && query.trim().is_empty() {
             body = body.child(
                 div()
-                    .class("placeholder-panel")
-                    .child("No extension host is running for this folder.")
-                    .child(
-                        div()
-                            .class("ext-path-hint")
-                            .child(format!(
-                                "Install a VSIX or add VS Code-style extensions under {} or <folder>/.bucode/extensions.",
-                                self.config_dir.join("extensions").display()
-                            )),
-                    ),
+                    .id("ext-installed-header")
+                    .class("section-header")
+                    .child("INSTALLED · LOADING"),
             );
+            body = body.child(render_ext_loading_panel(
+                "extensions-loading",
+                "Loading extensions…",
+                "Discovering installed extensions and starting the extension host.",
+                6,
+            ));
         } else if self.extensions.is_empty() && query.trim().is_empty() {
-            body = body.child(
-                div()
-                    .class("placeholder-panel")
-                    .child("No extensions installed."),
-            );
+            body = body.child(render_ext_empty_state(
+                "ext-installed-empty",
+                icons::EXTENSIONS,
+                "No extensions installed",
+                "Extensions you install will appear here.",
+                Some(format!(
+                    "Use Install from VSIX… above or add extensions under {}.",
+                    self.config_dir.join("extensions").display()
+                )),
+            ));
         }
 
         let query_lower = query.trim().to_ascii_lowercase();
@@ -6564,8 +6670,9 @@ impl Workbench {
                 body = body.child(
                     div()
                         .id("ext-market-loading")
-                        .class("ext-market-state")
-                        .child("Searching Open VSX…"),
+                        .class("ext-market-state ext-market-loading-state")
+                        .child("Searching Open VSX…")
+                        .child(render_ext_skeleton_rows(3)),
                 );
             }
             if let Some(err) = self.ext_marketplace_error.clone() {
