@@ -831,13 +831,23 @@ impl Workbench {
     }
 
     fn multi_insert_text(&mut self, text: &str) {
+        self.multi_replace_text(text, true);
+    }
+
+    /// Replace every multi-cursor range with `text` as one undo step. In the
+    /// single-cursor case, `type_single_char` preserves auto-closing pair
+    /// behavior for typed input; paste always inserts verbatim.
+    fn multi_replace_text(&mut self, text: &str, type_single_char: bool) {
         let Some(open) = self.active_doc_mut() else { return };
         if !open.has_multi_cursor() {
-            if text.chars().count() == 1 {
+            if type_single_char && text.chars().count() == 1 {
                 open.doc.type_char(text.chars().next().unwrap());
             } else {
                 open.doc.insert_text(text);
             }
+            return;
+        }
+        if text.is_empty() {
             return;
         }
         let fallback = open.doc.cursor();
@@ -857,6 +867,80 @@ impl Workbench {
         }
         finish_multi_cursors(open, results, fallback);
         open.doc.merge_undo_since(undo_marker, before);
+    }
+
+    /// Text for Copy/Cut. Multiple selections are joined in document order
+    /// with newlines, matching VS Code; point cursors contribute nothing.
+    pub(super) fn editor_copy_text(&mut self) -> String {
+        let Some(open) = self.active_doc() else {
+            return String::new();
+        };
+        if !open.has_multi_cursor() {
+            return open.doc.selected_text();
+        }
+        let ranges = collect_multi_ranges(open);
+        let mut text = String::new();
+        for range in ranges {
+            if range.start == range.end {
+                continue;
+            }
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&open.doc.slice(range.start, range.end));
+        }
+        text
+    }
+
+    /// Cut every selected range as one undoable edit, returning the combined
+    /// text for the clipboard. Empty selections are untouched.
+    pub(super) fn editor_cut_text(&mut self) -> String {
+        let Some(open) = self.active_doc_mut() else {
+            return String::new();
+        };
+        if !open.has_multi_cursor() {
+            return open.doc.delete_selection();
+        }
+        let ranges = collect_multi_ranges(open);
+        if !ranges.iter().any(|r| r.start != r.end) {
+            return String::new();
+        }
+        let mut text = String::new();
+        for range in &ranges {
+            if range.start == range.end {
+                continue;
+            }
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&open.doc.slice(range.start, range.end));
+        }
+        let fallback = open.doc.cursor();
+        let before = open.doc.selection;
+        let undo_marker = open.doc.undo_revision_marker();
+        let mut results: Vec<(Position, bool)> = Vec::with_capacity(ranges.len());
+        for range in ranges.iter().rev().copied() {
+            let MultiRange { start, end, is_primary } = range;
+            if start == end {
+                results.push((start, is_primary));
+                continue;
+            }
+            open.doc.set_selection(start, end);
+            open.doc.delete_selection();
+            let after = open.doc.cursor();
+            for (r, _) in results.iter_mut() {
+                shift_position_delete(r, start, end);
+            }
+            results.push((after, is_primary));
+        }
+        finish_multi_cursors(open, results, fallback);
+        open.doc.merge_undo_since(undo_marker, before);
+        text
+    }
+
+    /// Paste clipboard text into every cursor/selection as one undo step.
+    pub(super) fn editor_paste_text(&mut self, text: &str) {
+        self.multi_replace_text(text, false);
     }
 
     fn multi_delete_backward(&mut self) {

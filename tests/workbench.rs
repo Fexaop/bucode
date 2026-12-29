@@ -17278,3 +17278,173 @@ fn multi_cursor_edits_undo_and_redo_as_one_step() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+#[test]
+fn editor_clipboard_copy_cut_paste_single_selection_regression() {
+    let dir = temp_dir("clipboard-single");
+    let file = dir.join("m.txt");
+    std::fs::write(&file, "hello world\n").unwrap();
+    let cfg = temp_config("clipboard-single");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_selection(Position::new(0, 0), Position::new(0, 5));
+        });
+        cx.draw(w);
+
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.copy", window, cx);
+        });
+        let copied = h
+            .update(cx, |_, window, _| window.read_clipboard())
+            .unwrap();
+        assert_eq!(copied.as_deref(), Some("hello"));
+        assert_eq!(text_of(&h, cx, 0), "hello world\n");
+
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.cut", window, cx);
+        });
+        cx.draw(w);
+        let cut = h
+            .update(cx, |_, window, _| window.read_clipboard())
+            .unwrap();
+        assert_eq!(cut.as_deref(), Some("hello"));
+        assert_eq!(text_of(&h, cx, 0), " world\n");
+        assert_eq!(wb(&h, cx).docs[0].doc.cursor(), Position::new(0, 0));
+
+        h.update(cx, |_, window, _| window.write_clipboard("hi"));
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.paste", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "hi world\n");
+        assert_eq!(wb(&h, cx).docs[0].doc.cursor(), Position::new(0, 2));
+
+        // Pasting replaces a single selection.
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_selection(Position::new(0, 0), Position::new(0, 2));
+        });
+        cx.draw(w);
+        h.update(cx, |_, window, _| window.write_clipboard("yo"));
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.paste", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "yo world\n");
+        assert_eq!(wb(&h, cx).docs[0].doc.cursor(), Position::new(0, 2));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn multi_cursor_copy_cut_paste_all_selections() {
+    use bucode::model::document::Selection;
+
+    let dir = temp_dir("clipboard-multicursor");
+    let file = dir.join("m.txt");
+    std::fs::write(&file, "aaa bbb ccc\nddd eee fff\n").unwrap();
+    let cfg = temp_config("clipboard-multicursor");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_selection(Position::new(0, 0), Position::new(0, 3));
+            wb.docs[0].extra_selections = vec![
+                Selection::between(Position::new(0, 4), Position::new(0, 7)),
+                Selection::between(Position::new(1, 8), Position::new(1, 11)),
+            ];
+            wb.docs[0].extra_cursors = vec![Position::new(1, 0)];
+        });
+        cx.draw(w);
+
+        // Copy joins non-empty selections in document order; point cursors do
+        // not contribute text.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.copy", window, cx);
+        });
+        let copied = h
+            .update(cx, |_, window, _| window.read_clipboard())
+            .unwrap();
+        assert_eq!(copied.as_deref(), Some("aaa\nbbb\nfff"));
+        assert_eq!(text_of(&h, cx, 0), "aaa bbb ccc\nddd eee fff\n");
+
+        // Cut deletes every selected range, keeps the point cursor, and copies
+        // the same combined text.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.cut", window, cx);
+        });
+        cx.draw(w);
+        let cut = h
+            .update(cx, |_, window, _| window.read_clipboard())
+            .unwrap();
+        assert_eq!(cut.as_deref(), Some("aaa\nbbb\nfff"));
+        assert_eq!(text_of(&h, cx, 0), "  ccc\nddd eee \n");
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.cursor(), Position::new(0, 0));
+            let mut extras = wb.docs[0].extra_cursors.clone();
+            extras.sort();
+            assert_eq!(
+                extras,
+                vec![Position::new(0, 1), Position::new(1, 0), Position::new(1, 8)]
+            );
+            assert!(wb.docs[0].extra_selections.is_empty());
+        }
+
+        // One undo reverts the whole multi-selection cut.
+        cx.simulate_key_with(w, "", "z", true, false);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(
+                wb.docs[0].doc.text(),
+                "aaa bbb ccc\nddd eee fff\n"
+            );
+            assert_eq!(
+                wb.docs[0].doc.selected_text(),
+                "aaa"
+            );
+            assert_eq!(wb.docs[0].doc.selection.anchor, Position::new(0, 0));
+            assert_eq!(wb.docs[0].doc.selection.cursor, Position::new(0, 3));
+        }
+
+        // Paste replaces every selection and inserts at the point cursor as
+        // one undoable step.
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_selection(Position::new(0, 0), Position::new(0, 3));
+            wb.docs[0].extra_selections = vec![Selection::between(
+                Position::new(0, 4),
+                Position::new(0, 7),
+            )];
+            wb.docs[0].extra_cursors = vec![Position::new(1, 8)];
+        });
+        cx.draw(w);
+        h.update(cx, |_, window, _| window.write_clipboard("Z"));
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.paste", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "Z Z ccc\nddd eee Zfff\n");
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.cursor(), Position::new(0, 1));
+            let mut extras = wb.docs[0].extra_cursors.clone();
+            extras.sort();
+            assert_eq!(extras, vec![Position::new(0, 3), Position::new(1, 9)]);
+            assert!(wb.docs[0].extra_selections.is_empty());
+        }
+
+        cx.simulate_key_with(w, "", "z", true, false);
+        cx.draw(w);
+        assert_eq!(
+            text_of(&h, cx, 0),
+            "aaa bbb ccc\nddd eee fff\n"
+        );
+        assert_eq!(wb(&h, cx).docs[0].doc.selection.anchor, Position::new(0, 0));
+        assert_eq!(wb(&h, cx).docs[0].doc.selection.cursor, Position::new(0, 3));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}

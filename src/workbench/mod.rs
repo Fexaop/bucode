@@ -4483,27 +4483,21 @@ impl Workbench {
                 self.ensure_cursor_visible();
             }
             "edit.cut" => {
-                if let Some(open) = self.active_doc_mut() {
-                    let text = open.doc.delete_selection();
-                    if !text.is_empty() {
-                        window.write_clipboard(&text);
-                    }
+                let text = self.editor_cut_text();
+                if !text.is_empty() {
+                    window.write_clipboard(&text);
                 }
                 self.ensure_cursor_visible();
             }
             "edit.copy" => {
-                if let Some(open) = self.active_doc() {
-                    let text = open.doc.selected_text();
-                    if !text.is_empty() {
-                        window.write_clipboard(&text);
-                    }
+                let text = self.editor_copy_text();
+                if !text.is_empty() {
+                    window.write_clipboard(&text);
                 }
             }
             "edit.paste" => {
                 if let Some(text) = window.read_clipboard() {
-                    if let Some(open) = self.active_doc_mut() {
-                        open.doc.insert_text(&text);
-                    }
+                    self.editor_paste_text(&text);
                     self.ensure_cursor_visible();
                 }
             }
