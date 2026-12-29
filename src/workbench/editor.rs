@@ -9,8 +9,8 @@ use blenderui::prelude::*;
 use std::rc::Rc;
 
 use crate::model::document::{
-    FindMatch, Motion, Position, TAB_WIDTH, byte_of_col, char_col_from_utf16, display_col,
-    expand_tabs_with_width,
+    FindMatch, Motion, Position, Selection, TAB_WIDTH, TextDocument, byte_of_col,
+    char_col_from_utf16, display_col, expand_tabs_with_width,
 };
 use crate::model::keymap::{Chord, Lookup, normalize_key};
 use crate::model::settings::Theme;
@@ -194,6 +194,41 @@ pub(super) fn finish_multi_cursors(
     open.doc.set_cursor(primary_final, false);
     open.extra_cursors = extras;
     open.extra_selections.clear();
+}
+
+/// Apply a cursor motion to one selection/cursor state, matching the editor's
+/// single-cursor collapse and selection-extension semantics.
+fn move_multi_selection(
+    doc: &TextDocument,
+    selection: Selection,
+    motion: Motion,
+    extend: bool,
+) -> Selection {
+    if !extend {
+        if !selection.is_empty()
+            && matches!(
+                motion,
+                Motion::Left | Motion::Right | Motion::Up | Motion::Down
+            )
+        {
+            let (start, end) = selection.normalized();
+            let target = match motion {
+                Motion::Left | Motion::Up => start,
+                Motion::Right | Motion::Down => end,
+                _ => unreachable!(),
+            };
+            return Selection::new(target);
+        }
+        let (target, _) = doc.motion_target(selection.cursor, motion, None);
+        return Selection::new(target);
+    }
+    let anchor = if selection.is_empty() {
+        selection.cursor
+    } else {
+        selection.anchor
+    };
+    let (target, _) = doc.motion_target(selection.cursor, motion, None);
+    Selection::between(anchor, target)
 }
 
 fn token_class(kind: TokenKind) -> &'static str {
@@ -832,7 +867,54 @@ impl Workbench {
 
     pub(crate) fn editor_motion(&mut self, motion: Motion, extend: bool) {
         if let Some(open) = self.active_doc_mut() {
-            open.doc.move_cursor(motion, extend);
+            if !open.has_multi_cursor() {
+                open.doc.move_cursor(motion, extend);
+            } else {
+                let primary =
+                    move_multi_selection(&open.doc, open.doc.selection, motion, extend);
+                let mut extra_selections: Vec<Selection> =
+                    Vec::with_capacity(open.extra_selections.len());
+                let mut extra_cursors: Vec<Position> =
+                    Vec::with_capacity(open.extra_cursors.len());
+                let mut emit_extra = |moved: Selection| {
+                    if moved == primary {
+                        return;
+                    }
+                    if moved.is_empty() {
+                        if !extra_cursors.contains(&moved.cursor) {
+                            extra_cursors.push(moved.cursor);
+                        }
+                    } else if !extra_selections.contains(&moved) {
+                        extra_selections.push(moved);
+                    }
+                };
+                let extras = std::mem::take(&mut open.extra_selections);
+                for selection in extras {
+                    emit_extra(move_multi_selection(
+                        &open.doc, selection, motion, extend,
+                    ));
+                }
+                let cursors = std::mem::take(&mut open.extra_cursors);
+                for cursor in cursors {
+                    emit_extra(move_multi_selection(
+                        &open.doc,
+                        Selection::new(cursor),
+                        motion,
+                        extend,
+                    ));
+                }
+                if primary.is_empty() {
+                    if let Some(index) = extra_cursors
+                        .iter()
+                        .position(|cursor| *cursor == primary.cursor)
+                    {
+                        extra_cursors.remove(index);
+                    }
+                }
+                open.doc.set_selection(primary.anchor, primary.cursor);
+                open.extra_selections = extra_selections;
+                open.extra_cursors = extra_cursors;
+            }
         }
         self.signature_help = None;
         self.signature_help_pending = false;
@@ -1103,79 +1185,6 @@ impl Workbench {
         open.doc.merge_undo_since(undo_marker, before);
     }
 
-    /// Move all cursors for plain arrow/Home/End keys when extra cursors or
-    /// selections exist. Returns false when there is no multi-cursor state or
-    /// the key is not handled.
-    fn multi_move_key(&mut self, key: &str) -> bool {
-        if !matches!(key, "Left" | "Right" | "Up" | "Down" | "Home" | "End") {
-            return false;
-        }
-        let Some(open) = self.active_doc_mut() else { return false };
-        if !open.has_multi_cursor() {
-            return false;
-        }
-        let fallback = open.doc.cursor();
-        let ranges = collect_multi_ranges(open);
-        let line_count = open.doc.line_count();
-        let mut results: Vec<(Position, bool)> = Vec::with_capacity(ranges.len());
-        for range in ranges {
-            let mut p = if range.start != range.end {
-                match key {
-                    "Left" | "Up" => {
-                        results.push((range.start, range.is_primary));
-                        continue;
-                    }
-                    "Right" | "Down" => {
-                        results.push((range.end, range.is_primary));
-                        continue;
-                    }
-                    "Home" => range.start,
-                    "End" => range.end,
-                    _ => return false,
-                }
-            } else {
-                range.start
-            };
-            match key {
-                "Left" => {
-                    if p.col > 0 {
-                        p.col -= 1;
-                    } else if p.line > 0 {
-                        p.line -= 1;
-                        p.col = open.doc.line_len(p.line);
-                    }
-                }
-                "Right" => {
-                    let len = open.doc.line_len(p.line);
-                    if p.col < len {
-                        p.col += 1;
-                    } else if p.line + 1 < line_count {
-                        p.line += 1;
-                        p.col = 0;
-                    }
-                }
-                "Up" => {
-                    if p.line > 0 {
-                        p.line -= 1;
-                        p.col = p.col.min(open.doc.line_len(p.line));
-                    }
-                }
-                "Down" => {
-                    if p.line + 1 < line_count {
-                        p.line += 1;
-                        p.col = p.col.min(open.doc.line_len(p.line));
-                    }
-                }
-                "Home" => p.col = 0,
-                "End" => p.col = open.doc.line_len(p.line),
-                _ => return false,
-            }
-            results.push((p, range.is_primary));
-        }
-        finish_multi_cursors(open, results, fallback);
-        true
-    }
-
     fn editor_key(&mut self, e: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         if self.active.is_none() {
             return;
@@ -1185,14 +1194,6 @@ impl Workbench {
         let ctrl = mods.control;
         let shift = mods.shift;
         let alt = mods.alt;
-
-        if !ctrl && !alt && !shift && self.multi_move_key(key) {
-            self.signature_help = None;
-            self.signature_help_pending = false;
-            self.ensure_cursor_visible();
-            cx.notify();
-            return;
-        }
 
         if ctrl {
             let lower = key.to_ascii_lowercase();

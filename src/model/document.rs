@@ -1332,9 +1332,15 @@ impl TextDocument {
         self.break_coalesce();
     }
 
-    pub fn move_cursor(&mut self, motion: Motion, extend: bool) {
-        self.break_coalesce();
-        let old = self.selection.cursor;
+    /// Compute the cursor destination for `motion` from `old`, preserving a
+    /// vertical goal column across short lines. Returns the clamped position
+    /// and the goal column to remember for the next vertical motion.
+    pub(crate) fn motion_target(
+        &self,
+        old: Position,
+        motion: Motion,
+        goal_col: Option<usize>,
+    ) -> (Position, Option<usize>) {
         let line_count = self.rope.line_count();
         let mut goal: Option<usize> = None;
         let new = match motion {
@@ -1357,7 +1363,7 @@ impl TextDocument {
                 }
             }
             Motion::Up => {
-                let g = self.goal_col.unwrap_or(old.col);
+                let g = goal_col.unwrap_or(old.col);
                 goal = Some(g);
                 if old.line > 0 {
                     Position::new(old.line - 1, g.min(self.line_len(old.line - 1)))
@@ -1366,7 +1372,7 @@ impl TextDocument {
                 }
             }
             Motion::Down => {
-                let g = self.goal_col.unwrap_or(old.col);
+                let g = goal_col.unwrap_or(old.col);
                 goal = Some(g);
                 if old.line + 1 < line_count {
                     Position::new(old.line + 1, g.min(self.line_len(old.line + 1)))
@@ -1400,7 +1406,13 @@ impl TextDocument {
                 Position::new(target, old.col.min(self.line_len(target)))
             }
         };
-        let new = self.clamp_pos(new);
+        (self.clamp_pos(new), goal)
+    }
+
+    pub fn move_cursor(&mut self, motion: Motion, extend: bool) {
+        self.break_coalesce();
+        let old = self.selection.cursor;
+        let (new, goal) = self.motion_target(old, motion, self.goal_col);
         if extend {
             if self.selection.is_empty() {
                 self.selection.anchor = old;

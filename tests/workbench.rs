@@ -17686,6 +17686,155 @@ fn multi_cursor_word_delete_backward_and_forward() {
 }
 
 #[test]
+fn multi_cursor_move_word_document_and_extend_selections() {
+    use bucode::model::document::Selection;
+
+    let dir = temp_dir("multicursor-motion");
+    let file = dir.join("m.txt");
+    std::fs::write(&file, "alpha beta\ngamma delta\nomega").unwrap();
+    let cfg = temp_config("multicursor-motion");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.doc.set_cursor(Position::new(0, 0), false);
+            open.extra_cursors = vec![Position::new(1, 0), Position::new(2, 0)];
+        });
+        cx.draw(w);
+
+        // Ctrl+Right/Left move every cursor by whole words.
+        cx.simulate_key_with(w, "", "Right", true, false);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.cursor(), Position::new(0, 5));
+            let mut extras = wb.docs[0].extra_cursors.clone();
+            extras.sort();
+            assert_eq!(extras, vec![Position::new(1, 5), Position::new(2, 5)]);
+        }
+        cx.simulate_key_with(w, "", "Right", true, false);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.cursor(), Position::new(0, 10));
+            let mut extras = wb.docs[0].extra_cursors.clone();
+            extras.sort();
+            assert_eq!(extras, vec![Position::new(1, 11), Position::new(2, 5)]);
+        }
+        cx.simulate_key_with(w, "", "Left", true, false);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.cursor(), Position::new(0, 6));
+            let mut extras = wb.docs[0].extra_cursors.clone();
+            extras.sort();
+            assert_eq!(extras, vec![Position::new(1, 6), Position::new(2, 0)]);
+        }
+
+        // Ctrl+Home collapses every cursor onto the document start and
+        // deduplicates them; Ctrl+End does the same at the document end.
+        cx.simulate_key_with(w, "", "Home", true, false);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.cursor(), Position::new(0, 0));
+            assert!(wb.docs[0].extra_cursors.is_empty());
+            assert!(wb.docs[0].extra_selections.is_empty());
+        }
+        cx.simulate_key_with(w, "", "End", true, false);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.cursor(), Position::new(2, 5));
+            assert!(wb.docs[0].extra_cursors.is_empty());
+        }
+
+        // Shift extension preserves each anchor, turns point cursors into
+        // selections, and keeps selection direction.
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.doc.set_selection(Position::new(0, 0), Position::new(0, 2));
+            open.extra_selections = vec![Selection::between(
+                Position::new(1, 0),
+                Position::new(1, 2),
+            )];
+            open.extra_cursors = vec![Position::new(2, 0)];
+        });
+        cx.draw(w);
+        cx.simulate_key_with(w, "", "Right", false, true);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(
+                wb.docs[0].doc.selection,
+                Selection::between(Position::new(0, 0), Position::new(0, 3))
+            );
+            assert_eq!(wb.docs[0].extra_selections.len(), 2);
+            assert_eq!(
+                wb.docs[0].extra_selections[0],
+                Selection::between(Position::new(1, 0), Position::new(1, 3))
+            );
+            assert_eq!(
+                wb.docs[0].extra_selections[1],
+                Selection::between(Position::new(2, 0), Position::new(2, 1))
+            );
+            assert!(wb.docs[0].extra_cursors.is_empty());
+        }
+
+        // Plain arrows collapse each selection to its directional edge.
+        cx.simulate_key(w, "", "Left");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.docs[0].doc.selection.is_empty());
+            assert_eq!(wb.docs[0].doc.cursor(), Position::new(0, 0));
+            assert!(wb.docs[0].extra_selections.is_empty());
+            let mut extras = wb.docs[0].extra_cursors.clone();
+            extras.sort();
+            assert_eq!(extras, vec![Position::new(1, 0), Position::new(2, 0)]);
+        }
+
+        // Ctrl+Shift+Right extends every point cursor by a word.
+        cx.simulate_key_with(w, "", "Right", true, true);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(
+                wb.docs[0].doc.selection,
+                Selection::between(Position::new(0, 0), Position::new(0, 5))
+            );
+            assert_eq!(wb.docs[0].extra_selections.len(), 2);
+            assert_eq!(
+                wb.docs[0].extra_selections[0],
+                Selection::between(Position::new(1, 0), Position::new(1, 5))
+            );
+            assert_eq!(
+                wb.docs[0].extra_selections[1],
+                Selection::between(Position::new(2, 0), Position::new(2, 5))
+            );
+        }
+
+        // Typing replaces all extended word selections in one undoable edit.
+        type_str(cx, w, "X");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.line(0), "X beta");
+            assert_eq!(wb.docs[0].doc.line(1), "X delta");
+            assert_eq!(wb.docs[0].doc.line(2), "X");
+        }
+        cx.simulate_key_with(w, "", "z", true, false);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.line(0), "alpha beta");
+        assert_eq!(wb(&h, cx).docs[0].doc.line(1), "gamma delta");
+        assert_eq!(wb(&h, cx).docs[0].doc.line(2), "omega");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn multi_cursor_edits_undo_and_redo_as_one_step() {
     let dir = temp_dir("multicursor-undo");
     let file = dir.join("m.txt");
