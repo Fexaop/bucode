@@ -170,6 +170,61 @@ impl Workbench {
         self.move_selection_to_find_match(FindDirection::Previous);
     }
 
+    fn focus_cursor(&mut self, delta: isize) {
+        let Some(open) = self.active_doc_mut() else {
+            return;
+        };
+        let primary = open.doc.selection;
+        let mut states: Vec<Selection> = Vec::with_capacity(
+            1 + open.extra_selections.len() + open.extra_cursors.len(),
+        );
+        states.push(primary);
+        states.extend(open.extra_selections.iter().copied());
+        states.extend(
+            open.extra_cursors
+                .iter()
+                .map(|&pos| Selection::new(pos)),
+        );
+        if states.len() <= 1 {
+            return;
+        }
+        states.sort_by_key(|selection| selection.normalized());
+        let Some(index) = states.iter().position(|selection| *selection == primary) else {
+            return;
+        };
+        let count = states.len();
+        let target = (index as isize + delta).rem_euclid(count as isize) as usize;
+        let chosen = states.remove(target);
+        open.doc.set_selection(chosen.anchor, chosen.cursor);
+        open.extra_selections.clear();
+        open.extra_cursors.clear();
+        let primary_now = open.doc.selection;
+        for selection in states {
+            if selection == primary_now {
+                continue;
+            }
+            if selection.is_empty() {
+                if !open.extra_cursors.contains(&selection.cursor) {
+                    open.extra_cursors.push(selection.cursor);
+                }
+            } else if !open.extra_selections.contains(&selection) {
+                open.extra_selections.push(selection);
+            }
+        }
+    }
+
+    /// VS Code `editor.action.focusNextCursor`: make the next cursor
+    /// (in document order, wrapping around) the primary cursor.
+    pub(crate) fn focus_next_cursor(&mut self) {
+        self.focus_cursor(1);
+    }
+
+    /// VS Code `editor.action.focusPreviousCursor`: make the previous cursor
+    /// (in document order, wrapping around) the primary cursor.
+    pub(crate) fn focus_previous_cursor(&mut self) {
+        self.focus_cursor(-1);
+    }
+
     /// VS Code `editor.action.insertCursorAtEndOfEachLineSelected`
     /// (Shift+Alt+I): turn each non-empty selection into cursors at the end of
     /// every line it spans, plus the selection end on the final line when it

@@ -1449,6 +1449,8 @@ mod tests {
         );
         assert!(km.display_for("editor.action.addSelectionToPreviousFindMatch").is_none());
         assert!(km.display_for("editor.action.moveSelectionToPreviousFindMatch").is_none());
+        assert!(km.display_for("editor.action.focusNextCursor").is_none());
+        assert!(km.display_for("editor.action.focusPreviousCursor").is_none());
         assert_eq!(
             km.lookup(std::slice::from_ref(&all), &ctx_editor()),
             Lookup::Exact("editor.action.selectHighlights".into())

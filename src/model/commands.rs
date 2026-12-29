@@ -564,6 +564,18 @@ pub const COMMANDS: &[Command] = &[
         keybinding: None,
     },
     Command {
+        id: "editor.action.focusNextCursor",
+        title: "Focus Next Cursor",
+        group: CommandGroup::Selection,
+        keybinding: None,
+    },
+    Command {
+        id: "editor.action.focusPreviousCursor",
+        title: "Focus Previous Cursor",
+        group: CommandGroup::Selection,
+        keybinding: None,
+    },
+    Command {
         id: "editor.action.selectHighlights",
         title: "Select All Occurrences of Find Match",
         group: CommandGroup::Selection,

@@ -17411,6 +17411,113 @@ fn multi_cursor_move_last_selection_next_and_previous_find_match() {
 }
 
 #[test]
+fn multi_cursor_focus_next_and_previous_cursor() {
+    use bucode::model::document::Selection;
+
+    let dir = temp_dir("multicursor-focus");
+    let file = dir.join("m.txt");
+    std::fs::write(&file, "foo bar baz\n").unwrap();
+    let cfg = temp_config("multicursor-focus");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.doc.set_selection(Position::new(0, 0), Position::new(0, 3));
+            open.extra_selections = vec![Selection::between(
+                Position::new(0, 4),
+                Position::new(0, 7),
+            )];
+            open.extra_cursors = vec![Position::new(0, 8)];
+        });
+        cx.draw(w);
+
+        // Focus Next walks forward in document order and keeps every other
+        // selection/cursor intact.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.focusNextCursor", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.selection.anchor, Position::new(0, 4));
+            assert_eq!(wb.docs[0].doc.selection.cursor, Position::new(0, 7));
+            assert_eq!(wb.docs[0].extra_selections.len(), 1);
+            assert_eq!(
+                wb.docs[0].extra_selections[0].normalized(),
+                (Position::new(0, 0), Position::new(0, 3))
+            );
+            assert_eq!(wb.docs[0].extra_cursors, vec![Position::new(0, 8)]);
+        }
+
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.focusNextCursor", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.docs[0].doc.selection.is_empty());
+            assert_eq!(wb.docs[0].doc.selection.cursor, Position::new(0, 8));
+            assert_eq!(wb.docs[0].extra_selections.len(), 2);
+            assert!(wb.docs[0].extra_cursors.is_empty());
+        }
+
+        // Wraps back to the topmost selection.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.focusNextCursor", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.selection.anchor, Position::new(0, 0));
+            assert_eq!(wb.docs[0].doc.selection.cursor, Position::new(0, 3));
+            assert_eq!(wb.docs[0].extra_selections.len(), 1);
+            assert_eq!(wb.docs[0].extra_cursors, vec![Position::new(0, 8)]);
+        }
+
+        // Focus Previous wraps from the first selection to the last cursor.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.focusPreviousCursor", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.docs[0].doc.selection.is_empty());
+            assert_eq!(wb.docs[0].doc.selection.cursor, Position::new(0, 8));
+            assert_eq!(wb.docs[0].extra_selections.len(), 2);
+            assert!(wb.docs[0].extra_cursors.is_empty());
+        }
+
+        // Moving backwards preserves selection direction on the new primary.
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.doc.set_selection(Position::new(0, 3), Position::new(0, 0));
+            open.extra_selections = vec![Selection::between(
+                Position::new(0, 4),
+                Position::new(0, 7),
+            )];
+            open.extra_cursors.clear();
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.focusNextCursor", window, cx);
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.focusPreviousCursor", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.selection.anchor, Position::new(0, 3));
+            assert_eq!(wb.docs[0].doc.selection.cursor, Position::new(0, 0));
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn multi_cursor_edits_undo_and_redo_as_one_step() {
     let dir = temp_dir("multicursor-undo");
     let file = dir.join("m.txt");
