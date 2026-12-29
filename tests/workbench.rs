@@ -23427,3 +23427,89 @@ fn lsp_inlay_hints_and_code_lenses_apply_and_refresh() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+#[test]
+fn lsp_code_action_resolve_applies_resolved_edit() {
+    let dir = temp_dir("lsp-code-action-resolve");
+    let file = dir.join("sample.py");
+    std::fs::write(&file, "resolve_me = 1\n").unwrap();
+    let cfg = temp_config("lsp-code-action-resolve");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_lsp.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.lspServers": {{ "python": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.simulate_key_with(w, "", "s", true, false);
+        cx.draw(w);
+        let ready = pump_until(cx, w, &h, timeout, |wb| {
+            wb.lsp_clients
+                .get(&bucode::model::syntax::Language::Python)
+                .is_some_and(|client| client.capabilities().code_action_resolve)
+        });
+        assert!(
+            ready,
+            "mock LSP did not advertise codeActionProvider.resolveProvider; status={:?}",
+            wb(&h, cx).status_message
+        );
+
+        cx.simulate_key_with(w, "", ".", true, false);
+        cx.draw(w);
+        let actions_open = pump_until(cx, w, &h, timeout, |wb| {
+            matches!(&wb.overlay, Overlay::Palette(s) if s.mode == PaletteMode::CodeActions && s.items.len() >= 3)
+        });
+        assert!(
+            actions_open,
+            "code actions palette did not include unresolved action; status={:?}",
+            wb(&h, cx).status_message
+        );
+        {
+            let wb = wb(&h, cx);
+            let Overlay::Palette(state) = &wb.overlay else {
+                panic!("expected palette");
+            };
+            assert_eq!(state.items[2].label, "Resolve Replacement");
+            assert!(state.items[2].detail.contains("quickfix"));
+        }
+        cx.simulate_key(w, "", "Down");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Down");
+        cx.draw(w);
+        cx.simulate_key(w, "", "Return");
+        cx.draw(w);
+        let resolved = pump_until(cx, w, &h, timeout, |wb| {
+            wb.docs[0].doc.text() == "RESOLVED = 1\n"
+                && wb
+                    .lsp_output
+                    .iter()
+                    .any(|line| line.contains(r#"code-action-resolve:{"id": "resolve-replacement"}"#))
+        });
+        assert!(
+            resolved,
+            "codeAction/resolve did not apply; status={:?} text={:?} output={:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).docs[0].doc.text(),
+            wb(&h, cx).lsp_output
+        );
+        assert!(
+            wb(&h, cx)
+                .status_message
+                .as_deref()
+                .unwrap_or("")
+                .contains("Applied code action: Resolve Replacement"),
+            "status={:?}",
+            wb(&h, cx).status_message
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}

@@ -137,6 +137,7 @@ pub struct ServerCapabilities {
     pub range_formatting: bool,
     pub rename: bool,
     pub code_action: bool,
+    pub code_action_resolve: bool,
     pub execute_command: bool,
     pub document_highlight: bool,
     pub document_link: bool,
@@ -169,6 +170,7 @@ impl Default for ServerCapabilities {
             range_formatting: true,
             rename: true,
             code_action: true,
+            code_action_resolve: false,
             execute_command: true,
             document_highlight: true,
             document_link: true,
@@ -518,6 +520,21 @@ impl ServerCapabilities {
                     lsp_types::CodeActionProviderCapability::Simple(false)
                 )
             });
+        out.code_action_resolve = typed
+            .code_action_provider
+            .as_ref()
+            .and_then(|provider| match provider {
+                lsp_types::CodeActionProviderCapability::Options(options) => {
+                    options.resolve_provider
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                provider_object_flag(
+                    map.and_then(|map| map.get("codeActionProvider")),
+                    "resolveProvider",
+                )
+            });
         out.execute_command = typed.execute_command_provider.is_some()
             || map.is_none_or(|m| capability_key_enabled(m, "executeCommandProvider"));
         out.document_highlight = typed
@@ -621,6 +638,8 @@ impl ServerCapabilities {
                 )
             },
         );
+        out.code_action_resolve =
+            provider_object_flag(map.get("codeActionProvider"), "resolveProvider");
         out.execute_command = typed_bool_capability::<lsp_types::ExecuteCommandOptions>(
             map.get("executeCommandProvider"),
             |_| true,
@@ -716,6 +735,10 @@ pub enum LspRequestTag {
     CodeAction {
         path: PathBuf,
         pos: LspPosition,
+        version: u64,
+    },
+    CodeActionResolve {
+        path: PathBuf,
         version: u64,
     },
     DocumentHighlight {
@@ -1242,6 +1265,7 @@ pub struct CodeAction {
     pub is_preferred: bool,
     pub edit: Option<WorkspaceEdit>,
     pub command: Option<(String, Vec<Value>)>,
+    pub data: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1291,12 +1315,17 @@ fn convert_code_action_or_command(
                 is_preferred,
                 edit,
                 command: Some(command_payload(&command)),
+                data: raw_item
+                    .get("data")
+                    .filter(|value| !value.is_null())
+                    .cloned(),
             })
         }
         lsp_types::CodeActionOrCommand::CodeAction(action) => {
             let edit = action.edit.as_ref().map(convert_lsp_workspace_edit);
             let command = action.command.as_ref().map(command_payload);
-            if edit.is_none() && command.is_none() {
+            let data = action.data.clone();
+            if edit.is_none() && command.is_none() && data.is_none() {
                 return None;
             }
             Some(CodeAction {
@@ -1305,6 +1334,7 @@ fn convert_code_action_or_command(
                 is_preferred: action.is_preferred.unwrap_or(false),
                 edit,
                 command,
+                data,
             })
         }
     }
@@ -1332,6 +1362,7 @@ fn convert_legacy_code_action(action: LegacyCodeAction) -> Option<CodeAction> {
         is_preferred,
         edit,
         command,
+        data: None,
     })
 }
 
@@ -1367,7 +1398,11 @@ fn parse_code_action_fallback(item: &Value) -> Option<CodeAction> {
             Some((name, arguments))
         }
     });
-    if edit.is_none() && command.is_none() {
+    let data = item
+        .get("data")
+        .filter(|value| !value.is_null())
+        .cloned();
+    if edit.is_none() && command.is_none() && data.is_none() {
         return None;
     }
     Some(CodeAction {
@@ -1376,29 +1411,27 @@ fn parse_code_action_fallback(item: &Value) -> Option<CodeAction> {
         is_preferred,
         edit,
         command,
+        data,
     })
 }
 
-/// Parse `textDocument/codeAction` results; actions without an edit or command
-/// are dropped because bucode does not resolve actions.
+pub fn parse_code_action(item: &Value) -> Option<CodeAction> {
+    match serde_json::from_value::<lsp_types::CodeActionOrCommand>(item.clone()) {
+        Ok(action) => convert_code_action_or_command(item, action),
+        Err(_) => match serde_json::from_value::<LegacyCodeAction>(item.clone()) {
+            Ok(legacy) => convert_legacy_code_action(legacy),
+            Err(_) => parse_code_action_fallback(item),
+        },
+    }
+}
+
+/// Parse `textDocument/codeAction` results; actions with an edit, command, or
+/// resolve data are retained.
 pub fn parse_code_actions(result: &Value) -> Vec<CodeAction> {
     let Some(items) = result.as_array() else {
         return Vec::new();
     };
-    let mut out = Vec::new();
-    for item in items {
-        let action = match serde_json::from_value::<lsp_types::CodeActionOrCommand>(item.clone()) {
-            Ok(action) => convert_code_action_or_command(item, action),
-            Err(_) => match serde_json::from_value::<LegacyCodeAction>(item.clone()) {
-                Ok(legacy) => convert_legacy_code_action(legacy),
-                Err(_) => parse_code_action_fallback(item),
-            },
-        };
-        if let Some(action) = action {
-            out.push(action);
-        }
-    }
-    out
+    items.iter().filter_map(parse_code_action).collect()
 }
 
 pub fn completion_kind_label(kind: Option<u32>) -> &'static str {
@@ -3516,6 +3549,18 @@ mod tests {
 
     #[test]
     fn parses_inlay_hint_and_code_lens_capabilities() {
+        let actions = ServerCapabilities::parse(Some(&json!({
+            "codeActionProvider": {"resolveProvider": true}
+        })));
+        assert!(actions.code_action);
+        assert!(actions.code_action_resolve);
+
+        let no_resolve = ServerCapabilities::parse(Some(&json!({
+            "codeActionProvider": true
+        })));
+        assert!(no_resolve.code_action);
+        assert!(!no_resolve.code_action_resolve);
+
         let hints = ServerCapabilities::parse(Some(&json!({
             "inlayHintProvider": {"resolveProvider": true}
         })));
@@ -4174,6 +4219,16 @@ mod tests {
             Some(("mock.plain".to_string(), vec![json!(1), json!(true)]))
         );
         assert!(parse_code_actions(&json!(null)).is_empty());
+        let unresolved = parse_code_action(&json!({
+            "title": "Resolve me",
+            "kind": "quickfix",
+            "data": {"id": 7}
+        }))
+        .expect("unresolved action with data should be retained");
+        assert!(unresolved.edit.is_none());
+        assert!(unresolved.command.is_none());
+        assert_eq!(unresolved.data, Some(json!({"id": 7})));
+        assert!(parse_code_action(&json!({"title": "No-op"})).is_none());
     }
 
     #[test]

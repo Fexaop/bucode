@@ -2028,6 +2028,7 @@ impl Workbench {
             | Tag::Rename { path, .. }
             | Tag::References { path, .. }
             | Tag::CodeAction { path, .. }
+            | Tag::CodeActionResolve { path, .. }
             | Tag::DocumentHighlight { path, .. }
             | Tag::DocumentLink { path, .. }
             | Tag::OnTypeFormatting { path, .. }

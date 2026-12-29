@@ -24,7 +24,8 @@ use crate::model::viewmap::WrapLayout;
 use crate::services::lsp::{
     CompletionItem, Diagnostic, LspCallback, LspClient, LspEvent, LspLocation, LspPosition,
     LspRange, LspRequestTag, MAX_COMPLETION_ITEMS, ResourceOperationKind, ServerSpec,
-    SignatureHelpData, TextEdit, WorkspaceEdit, command_available, parse_code_actions,
+    SignatureHelpData, TextEdit, WorkspaceEdit, command_available, parse_code_action,
+    parse_code_actions,
     parse_color_informations, parse_color_presentations, parse_completion_list,
     parse_document_highlights, parse_document_links, parse_folding_ranges,
     parse_hover, parse_locations, parse_selection_ranges, parse_signature_help, parse_symbols,
@@ -2944,6 +2945,59 @@ impl Workbench {
         let Some(action) = self.code_actions.get(idx).cloned() else {
             return;
         };
+        if action.edit.is_none() && action.command.is_none() {
+            self.request_code_action_resolve(action, cx);
+            return;
+        }
+        self.apply_code_action_entry(action, cx);
+    }
+
+    fn request_code_action_resolve(&mut self, action: crate::services::lsp::CodeAction, cx: &mut Context<Self>) {
+        let Some(data) = action.data.clone() else {
+            self.status_message = Some("Code action has no edit or command".into());
+            cx.notify();
+            return;
+        };
+        let Some(open) = self.active_doc() else {
+            return;
+        };
+        let Some(path) = open.doc.path.clone() else {
+            return;
+        };
+        let lang = open.doc.language;
+        let version = open.doc.version;
+        let Some(client) = self.lsp_clients.get(&lang).cloned() else {
+            self.status_message = Some("No language server for code action resolution".into());
+            cx.notify();
+            return;
+        };
+        if !client.capabilities().code_action_resolve {
+            self.status_message = Some("Language server cannot resolve code actions".into());
+            cx.notify();
+            return;
+        }
+        let mut payload = serde_json::Map::new();
+        payload.insert("title".into(), json!(action.title));
+        if let Some(kind) = action.kind {
+            payload.insert("kind".into(), json!(kind));
+        }
+        if action.is_preferred {
+            payload.insert("isPreferred".into(), json!(true));
+        }
+        payload.insert("data".into(), data);
+        client.request(
+            "codeAction/resolve",
+            serde_json::Value::Object(payload),
+            LspRequestTag::CodeActionResolve {
+                path,
+                version,
+            },
+        );
+        self.status_message = Some(format!("Resolving code action: {}", action.title));
+        cx.notify();
+    }
+
+    fn apply_code_action_entry(&mut self, action: crate::services::lsp::CodeAction, cx: &mut Context<Self>) {
         let command = action.command.clone();
         let mut edit_status = None;
         let mut edit_scheduled = false;
@@ -3853,6 +3907,27 @@ impl Workbench {
                 }
                 self.code_actions = actions;
                 self.open_palette(super::PaletteMode::CodeActions);
+            }
+            LspRequestTag::CodeActionResolve { path, version } => {
+                if !self.active_doc_version_matches(&path, version) {
+                    return;
+                }
+                let value = match result {
+                    Ok(value) => value,
+                    Err(e) => {
+                        self.status_message = Some(format!("Code action resolve failed: {e}"));
+                        return;
+                    }
+                };
+                let Some(action) = parse_code_action(&value) else {
+                    self.status_message = Some("Resolved code action is empty".into());
+                    return;
+                };
+                if action.edit.is_none() && action.command.is_none() {
+                    self.status_message = Some("Resolved code action has no edit or command".into());
+                    return;
+                }
+                self.apply_code_action_entry(action, cx);
             }
             LspRequestTag::DocumentHighlight { path, version, pos } => {
                 let Ok(value) = result else {

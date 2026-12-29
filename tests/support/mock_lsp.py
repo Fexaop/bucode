@@ -14,8 +14,10 @@ Speaks LSP over stdin/stdout (Content-Length framing) and implements:
   "rename_other.py" exists next to the document, it is included too so
   unopened-file edit application can be tested)
 - textDocument/references (current doc line 0 col 0 plus the next line col 0)
-- textDocument/codeAction (edit-based "Replace with FORMATTED" quickfix plus a
-  command-only "Run Mock Command" action with command "mock.run")
+- textDocument/codeAction (edit-based "Replace with FORMATTED" quickfix, a
+  command-only "Run Mock Command" action with command "mock.run", and an
+  unresolved "Resolve Replacement" action carrying data for codeAction/resolve)
+- codeAction/resolve (returns an edit replacing "resolve_me" with "RESOLVED")
 - workspace/executeCommand (logs "command:<command>:<arguments-json>" and succeeds)
 - workspace/configuration server->client request right after initialized
 """
@@ -273,7 +275,7 @@ def handle(msg):
                         "documentFormattingProvider": True,
                         "renameProvider": True,
                         "referencesProvider": True,
-                        "codeActionProvider": True,
+                        "codeActionProvider": {"resolveProvider": True},
                         "foldingRangeProvider": True,
                         "inlayHintProvider": {"resolveProvider": True},
                         "codeLensProvider": {"resolveProvider": False},
@@ -538,7 +540,44 @@ def handle(msg):
                         "command": "mock.run",
                         "arguments": ["mock-arg"],
                     },
+                    {
+                        "title": "Resolve Replacement",
+                        "kind": "quickfix",
+                        "data": {"id": "resolve-replacement"},
+                    },
                 ],
+            }
+        )
+        return
+
+    if method == "codeAction/resolve":
+        data = params.get("data")
+        log("code-action-resolve:" + json.dumps(data, sort_keys=True))
+        uri = None
+        for doc_uri in DOCS:
+            if "resolve_me" in DOCS[doc_uri].get("text", ""):
+                uri = doc_uri
+                break
+        if uri is None:
+            send({"jsonrpc": "2.0", "id": mid, "result": params})
+            return
+        doc = DOCS[uri]
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": mid,
+                "result": {
+                    "title": params.get("title", "Resolve Replacement"),
+                    "kind": params.get("kind"),
+                    "edit": {
+                        "documentChanges": [
+                            {
+                                "textDocument": {"uri": uri, "version": doc.get("version", 0)},
+                                "edits": replace_edits(doc["text"], "resolve_me", "RESOLVED"),
+                            }
+                        ]
+                    },
+                },
             }
         )
         return
