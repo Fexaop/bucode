@@ -990,6 +990,9 @@ fn default_bindings() -> Vec<Keybinding> {
     for (key, command, when) in [
         ("ctrl+shift+z", "edit.redo", Some("editorTextFocus")),
         ("ctrl+shift+p", "view.command_palette", None),
+        // F5 starts a session when idle and continues the active session while
+        // debugging, matching VS Code's context-dependent F5.
+        ("f5", "debug.continue", Some("inDebugMode")),
         // VS Code's navigation history chords are global on Linux.
         ("ctrl+alt+-", "go.back", None),
         ("ctrl+shift+-", "go.forward", None),
@@ -1249,6 +1252,25 @@ mod tests {
             editor_text_focus: true,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn f5_starts_debugging_when_idle_and_continues_while_debugging() {
+        let km = Keymap::with_defaults();
+        let chord = Chord::parse("f5").unwrap();
+        assert_eq!(
+            km.lookup(&[chord.clone()], &KeyContext::default()),
+            Lookup::Exact("run.start".into())
+        );
+        let debugging = KeyContext {
+            in_debug_mode: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            km.lookup(&[chord], &debugging),
+            Lookup::Exact("debug.continue".into())
+        );
+        assert_eq!(km.display_for("debug.continue"), Some("F5"));
     }
 
     #[test]

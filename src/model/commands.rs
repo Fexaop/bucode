@@ -876,6 +876,12 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Ctrl+Shift+F5"),
     },
     Command {
+        id: "debug.continue",
+        title: "Continue",
+        group: CommandGroup::Run,
+        keybinding: Some("F5"),
+    },
+    Command {
         id: "debug.toggle_breakpoint",
         title: "Toggle Breakpoint",
         group: CommandGroup::Run,
