@@ -1112,10 +1112,10 @@ impl Workbench {
 
     // ---- requests -----------------------------------------------------------
 
-    /// Poll document-scoped language providers (highlights, links, colors)
-    /// for the active document. Inlay hints, code lenses, semantic tokens and
-    /// folding ranges are polled through the extension-host pending requests
-    /// in `refresh_active_wrap`; direct LSP folding is intentionally absent.
+    /// Poll document-scoped language providers (highlights, links, colors,
+    /// folding ranges) for the active document. Inlay hints, code lenses and
+    /// semantic tokens are polled through the extension-host pending requests
+    /// in `refresh_active_wrap`.
     pub(super) fn poll_document_language_features(&mut self) {
         let Some(idx) = self.active else { return };
         let lang = self.docs[idx].doc.language;
@@ -1211,6 +1211,32 @@ impl Workbench {
 
         // Colors: document-scoped, version keyed.
         self.poll_document_colors(idx, &path, &key, version, lang);
+
+        // Folding ranges: document-scoped, version keyed. Direct LSP ranges
+        // merge with heuristic/extension folds in `refresh_active_wrap`.
+        let supports_folding = self
+            .lsp_clients
+            .get(&lang)
+            .is_some_and(|client| client.capabilities().folding_range);
+        if supports_folding
+            && !self
+                .fold_ranges_requested
+                .as_ref()
+                .is_some_and(|(p, v)| *p == key && *v == version)
+            && self.docs[idx].doc.line_count() <= crate::model::viewmap::MAX_WRAP_LINES
+        {
+            if let Some(client) = self.lsp_clients.get(&lang).cloned() {
+                client.request(
+                    "textDocument/foldingRange",
+                    json!({ "textDocument": { "uri": uri_from_path(&path) } }),
+                    LspRequestTag::FoldingRange {
+                        path: path.clone(),
+                        version,
+                    },
+                );
+                self.fold_ranges_requested = Some((key.clone(), version));
+            }
+        }
     }
 
     fn poll_document_colors(
@@ -3957,6 +3983,31 @@ impl Workbench {
                 self.docs[idx].refresh_max_line_cols();
                 self.ensure_cursor_visible();
                 self.status_message = Some(format!("Color applied: {}", first.label));
+            }
+            LspRequestTag::FoldingRange { path, version } => {
+                let Ok(value) = result else {
+                    return;
+                };
+                let key = Self::diag_key(&path);
+                let Some(idx) = self
+                    .docs
+                    .iter()
+                    .position(|o| o.doc.path.as_ref().is_some_and(|p| Self::diag_key(p) == key))
+                else {
+                    return;
+                };
+                if self.docs[idx].doc.version != version {
+                    return;
+                }
+                let line_count = self.docs[idx].doc.line_count();
+                let ranges = parse_folding_ranges(&value, line_count);
+                self.docs[idx].provider_fold_ranges = ranges;
+                self.docs[idx].provider_fold_ranges_version = Some(version);
+                self.docs[idx].fold_ranges_version = None;
+                self.docs[idx].wrap_key = None;
+                if self.active == Some(idx) {
+                    self.refresh_active_wrap();
+                }
             }
             LspRequestTag::ExecuteCommand { command } => match result {
                 Ok(_) => self.status_message = Some(format!("Command completed: {command}")),

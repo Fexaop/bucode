@@ -273,6 +273,7 @@ def handle(msg):
                         "renameProvider": True,
                         "referencesProvider": True,
                         "codeActionProvider": True,
+                        "foldingRangeProvider": True,
                         "executeCommandProvider": {"commands": ["mock.run"]},
                     },
                     "serverInfo": {"name": "mock-lsp", "version": "1.0"},
@@ -530,6 +531,29 @@ def handle(msg):
                 ],
             }
         )
+        return
+
+    if method == "textDocument/foldingRange":
+        uri = params["textDocument"]["uri"]
+        doc = DOCS.get(uri, {"text": ""})
+        lines = split_lines(doc["text"])
+        ranges = []
+        for li, line in enumerate(lines):
+            if not line.startswith("def ") or not line.rstrip().endswith(":"):
+                continue
+            end = li
+            j = li + 1
+            while j < len(lines):
+                if lines[j].startswith("    ") or lines[j].strip() == "":
+                    end = j
+                    j += 1
+                else:
+                    break
+            while end > li and lines[end].strip() == "":
+                end -= 1
+            if end > li:
+                ranges.append({"startLine": li, "endLine": end, "kind": "region"})
+        send({"jsonrpc": "2.0", "id": mid, "result": ranges})
         return
 
     if method == "workspace/executeCommand":

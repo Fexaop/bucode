@@ -23170,3 +23170,70 @@ fn cli_startup_paths_open_multiple_files_and_goto_position() {
         assert!(wb.active_doc().unwrap().scroll_y >= 0.0);
     });
 }
+
+#[test]
+fn lsp_folding_ranges_apply_and_refresh_after_edits() {
+    let dir = temp_dir("lsp-fold");
+    let file = dir.join("sample.py");
+    std::fs::write(&file, "def foo():\n    a = 1\n    b = 2\n").unwrap();
+    let cfg = temp_config("lsp-fold");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_lsp.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.lspServers": {{ "python": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.simulate_key_with(w, "", "s", true, false);
+        cx.draw(w);
+        let got = pump_until(cx, w, &h, timeout, |wb| {
+            wb.docs[0].provider_fold_ranges == vec![(0, 2)]
+        });
+        assert!(
+            got,
+            "LSP folding ranges did not arrive; status: {:?}",
+            wb(&h, cx).status_message
+        );
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.foldable_at_line(0));
+            let idx = wb.active.unwrap();
+            assert_eq!(wb.docs[idx].provider_fold_ranges_version, Some(wb.docs[idx].doc.version));
+        }
+        h.update(cx, |wb, _, cx| {
+            wb.toggle_fold_at(0);
+            cx.notify();
+        })
+        .unwrap();
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let idx = wb.active.unwrap();
+            assert!(wb.docs[idx].folds.contains(&0));
+        }
+
+        // Insert a new body line; the refreshed folding range must cover it.
+        h.update(cx, |wb, _, cx| {
+            wb.docs[0].doc.set_cursor(Position::new(2, 9), false);
+            wb.docs[0].doc.insert_text("\n    c = 3");
+            cx.notify();
+        })
+        .unwrap();
+        cx.draw(w);
+        let refreshed = pump_until(cx, w, &h, timeout, |wb| {
+            wb.docs[0].provider_fold_ranges == vec![(0, 3)]
+                && wb.docs[0].provider_fold_ranges_version == Some(wb.docs[0].doc.version)
+        });
+        assert!(refreshed, "folding ranges did not refresh for the new version");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}

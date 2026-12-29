@@ -2033,6 +2033,7 @@ impl Workbench {
             | Tag::OnTypeFormatting { path, .. }
             | Tag::SelectionRange { path, .. }
             | Tag::DocumentColor { path, .. }
+            | Tag::FoldingRange { path, .. }
             | Tag::ColorPresentation { path, .. } => path,
             Tag::WorkspaceSymbol { .. } | Tag::ExecuteCommand { .. } => return None,
         })

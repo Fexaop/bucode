@@ -261,7 +261,7 @@ UI, folder/remote scopes, schema metadata/validation, profile sync, and
 | Completion/hover/signature help/code actions | implemented | Core flows covered by mock LSP integration tests. |
 | Rename/references/definition/symbols | implemented | Workspace edits and symbol palettes wired. |
 | Formatting (document/selection/on save) | implemented | Runs through active language server. |
-| Folding | partial | Heuristic plus LSP range support; gutter chevrons and fold-level commands are partial. |
+| Folding | partial | Heuristic plus LSP/extension range support; gutter chevrons and fold-level commands are partial. |
 | Semantic tokens | partial | Document tokens styled; delta and modifiers coverage incomplete. |
 | Inlay hints / code lenses | partial | Commands/edits/wrap and refresh parity incomplete. |
 | Selection ranges / call hierarchy / type hierarchy / document links / linked editing | gap | Provider surfaces still to be added. |

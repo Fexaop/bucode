@@ -88,6 +88,7 @@ pub struct ServerCapabilities {
     pub document_link: bool,
     pub document_color: bool,
     pub selection_range: bool,
+    pub folding_range: bool,
 }
 
 impl Default for ServerCapabilities {
@@ -114,6 +115,7 @@ impl Default for ServerCapabilities {
             document_link: true,
             document_color: true,
             selection_range: true,
+            folding_range: true,
         }
     }
 }
@@ -470,6 +472,15 @@ impl ServerCapabilities {
                     lsp_types::SelectionRangeProviderCapability::Simple(false)
                 )
             });
+        out.folding_range = typed
+            .folding_range_provider
+            .as_ref()
+            .map_or(true, |provider| {
+                !matches!(
+                    provider,
+                    lsp_types::FoldingRangeProviderCapability::Simple(false)
+                )
+            });
         out
     }
 
@@ -543,6 +554,16 @@ impl ServerCapabilities {
                     )
                 },
             );
+        out.folding_range =
+            typed_bool_capability::<lsp_types::FoldingRangeProviderCapability>(
+                map.get("foldingRangeProvider"),
+                |provider| {
+                    !matches!(
+                        provider,
+                        lsp_types::FoldingRangeProviderCapability::Simple(false)
+                    )
+                },
+            );
         out
     }
 
@@ -609,6 +630,10 @@ pub enum LspRequestTag {
         generation: u64,
     },
     DocumentColor {
+        path: PathBuf,
+        version: u64,
+    },
+    FoldingRange {
         path: PathBuf,
         version: u64,
     },
@@ -3336,7 +3361,8 @@ mod tests {
             "documentHighlightProvider": false,
             "documentLinkProvider": false,
             "colorProvider": false,
-            "selectionRangeProvider": false
+            "selectionRangeProvider": false,
+            "foldingRangeProvider": false
         })));
         assert!(!disabled.completion.enabled);
         assert!(!disabled.signature_help.enabled);
@@ -3355,6 +3381,7 @@ mod tests {
         assert!(!disabled.document_link);
         assert!(!disabled.document_color);
         assert!(!disabled.selection_range);
+        assert!(!disabled.folding_range);
     }
 
     #[test]
