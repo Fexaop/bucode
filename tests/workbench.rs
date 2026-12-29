@@ -22206,6 +22206,140 @@ fn explorer_multi_select_actions_follow_vscode_flows() {
 }
 
 #[test]
+fn explorer_drag_drop_moves_and_copies_between_folders() {
+    let dir = temp_dir("explorer-drag");
+    let root = dir.canonicalize().unwrap();
+    let sub = root.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let a = root.join("a.txt");
+    let b = root.join("b.txt");
+    let c = root.join("c.txt");
+    let d = root.join("d.txt");
+    for (path, text) in [(&a, "a\n"), (&b, "b\n"), (&c, "c\n"), (&d, "d\n")] {
+        std::fs::write(path, text).unwrap();
+    }
+    let cfg = temp_config("explorer-drag");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&root), &cfg);
+        let w = h.id;
+        cx.draw(w);
+
+        let row_point = |cx: &mut App, id: &str| {
+            let bounds = cx
+                .element_bounds(w, id)
+                .unwrap_or_else(|| panic!("missing explorer row {id}"));
+            (bounds.origin.x + 40.0, bounds.origin.y + 10.0)
+        };
+
+        // Drag a.txt onto the sub folder: the drag activates after the press
+        // and moves the file on release, revealing the destination folder.
+        let from = row_point(cx, "tree-a.txt");
+        cx.simulate_press(w, from.0, from.1);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let drag = wb.explorer_drag.as_ref().expect("drag candidate");
+            assert!(!drag.active);
+            assert_eq!(drag.sources, vec![a.clone()]);
+        }
+        let to = row_point(cx, "tree-sub");
+        cx.simulate_mouse_move(w, to.0, to.1);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let drag = wb.explorer_drag.as_ref().expect("active drag");
+            assert!(drag.active);
+            assert_eq!(drag.drop_target.as_deref(), Some(sub.as_path()));
+        }
+        assert!(cx.element_bounds(w, "tree-sub").is_some());
+        cx.simulate_release(w, to.0, to.1);
+        cx.draw(w);
+        let sub_a = sub.join("a.txt");
+        assert!(!a.exists());
+        assert_eq!(std::fs::read_to_string(&sub_a).unwrap(), "a\n");
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.explorer_drag.is_none());
+            assert_eq!(wb.workspace.selected.as_deref(), Some(sub_a.as_path()));
+            assert!(wb
+                .status_message
+                .as_deref()
+                .is_some_and(|message| message.contains("Moved") && message.contains("sub/a.txt")));
+        }
+
+        // A drop with copy modifier leaves the source in place and creates a
+        // copy in the destination folder.
+        let from = row_point(cx, "tree-b.txt");
+        cx.simulate_press(w, from.0, from.1);
+        cx.draw(w);
+        let to = row_point(cx, "tree-sub");
+        cx.simulate_mouse_move(w, to.0, to.1);
+        cx.draw(w);
+        h.update(cx, |wb, _, cx| {
+            wb.explorer_drag
+                .as_mut()
+                .expect("drag active")
+                .copy = true;
+            cx.notify();
+        });
+        cx.draw(w);
+        cx.simulate_release(w, to.0, to.1);
+        cx.draw(w);
+        let sub_b = sub.join("b.txt");
+        assert!(b.exists(), "copy must keep the source");
+        assert_eq!(std::fs::read_to_string(&sub_b).unwrap(), "b\n");
+        assert!(wb(&h, cx)
+            .status_message
+            .as_deref()
+            .is_some_and(|message| message.contains("Copied") && message.contains("sub/b.txt")));
+
+        // Ctrl-click extends the selection; dragging one selected row moves
+        // every selected entry into the target folder.
+        let (cx_pos, cy) = row_point(cx, "tree-c.txt");
+        cx.simulate_click(w, cx_pos, cy);
+        cx.draw(w);
+        let (dx, dy) = row_point(cx, "tree-d.txt");
+        cx.simulate_click_with(w, dx, dy, true, false);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).explorer_selected_paths(), vec![c.clone(), d.clone()]);
+        let from = row_point(cx, "tree-c.txt");
+        cx.simulate_press(w, from.0, from.1);
+        cx.draw(w);
+        let to = row_point(cx, "tree-sub");
+        cx.simulate_mouse_move(w, to.0, to.1);
+        cx.draw(w);
+        cx.simulate_release(w, to.0, to.1);
+        cx.draw(w);
+        assert!(!c.exists() && !d.exists());
+        assert!(sub.join("c.txt").exists() && sub.join("d.txt").exists());
+        assert!(wb(&h, cx)
+            .status_message
+            .as_deref()
+            .is_some_and(|message| message.contains("Moved 2 items")));
+
+        // Dropping onto the workspace root header moves a nested file back to
+        // the root.
+        let from = row_point(cx, "tree-sub/a.txt");
+        cx.simulate_press(w, from.0, from.1);
+        cx.draw(w);
+        let to = row_point(cx, "explorer-root-header");
+        cx.simulate_mouse_move(w, to.0, to.1);
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let drag = wb.explorer_drag.as_ref().expect("root drop drag");
+            assert_eq!(drag.drop_target.as_deref(), Some(root.as_path()));
+        }
+        cx.simulate_release(w, to.0, to.1);
+        cx.draw(w);
+        assert!(a.exists());
+        assert!(!sub_a.exists());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn active_file_duplicate_and_rename_follow_vscode_flows() {
     let dir = temp_dir("active-file-ops");
     let root = dir.canonicalize().unwrap();

@@ -598,6 +598,18 @@ html, body {
   height: 16px;
 }
 
+.tree-row.dragging {
+  opacity: 0.55;
+}
+
+.tree-row.drag-over,
+.explorer-root-header.drag-over {
+  background: var(--active-bg);
+  color: var(--active-fg);
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}
+
 .tree-label {
   overflow: hidden;
   text-overflow: ellipsis;

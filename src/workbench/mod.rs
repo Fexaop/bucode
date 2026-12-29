@@ -974,6 +974,29 @@ pub struct TabDrag {
 
 const TAB_DRAG_THRESHOLD: f32 = 4.0;
 const TAB_DROP_VERTICAL_SLOP: f32 = 24.0;
+const EXPLORER_DRAG_THRESHOLD: f32 = 4.0;
+
+/// Pointer drag in progress on an Explorer tree row. Like tab drags the drag
+/// only becomes active after a small threshold so plain clicks keep behaving
+/// as clicks. Drop targets are folder rows (including the workspace root)
+/// captured from the last rendered frame while the drag is in flight.
+#[derive(Clone, Debug)]
+pub struct ExplorerDrag {
+    pub sources: Vec<PathBuf>,
+    source_dirs: Vec<bool>,
+    pub start: (f32, f32),
+    pub pointer: (f32, f32),
+    pub active: bool,
+    pub copy: bool,
+    pub drop_target: Option<PathBuf>,
+}
+
+/// Last rendered rectangle of a folder row that can accept an Explorer drop.
+#[derive(Clone, Debug)]
+pub struct ExplorerRowRect {
+    pub path: PathBuf,
+    pub rect: TabRect,
+}
 
 /// Last rendered rectangle of a tab or tab bar, in window coordinates. Kept
 /// only while a tab drag is in flight because `Window::bounds_of` cannot see
@@ -1544,6 +1567,16 @@ pub enum ExplorerPrompt {
 pub struct ExplorerClipboard {
     pub paths: Vec<PathBuf>,
     pub cut: bool,
+}
+
+/// Outcome of transferring one or more Explorer entries into a target folder,
+/// shared by clipboard paste and drag/drop.
+#[derive(Debug, Default)]
+struct ExplorerTransfer {
+    destinations: Vec<PathBuf>,
+    moved_sources: Vec<PathBuf>,
+    dropped_sources: Vec<PathBuf>,
+    error: Option<String>,
 }
 
 /// Target metadata for the active-file Duplicate/Rename input prompt.
@@ -2160,6 +2193,10 @@ pub struct Workbench {
     pub explorer_selection_anchor: Option<PathBuf>,
     /// Cut/copied Explorer entries waiting for Paste (or cancel-cut).
     pub explorer_clipboard: Option<ExplorerClipboard>,
+    /// Pointer drag of Explorer rows for move/copy drops on folder rows.
+    pub explorer_drag: Option<ExplorerDrag>,
+    explorer_row_rects: Vec<ExplorerRowRect>,
+    explorer_drag_suppress_click: bool,
     pub find: FindState,
     pub dragging: bool,
 
@@ -2481,6 +2518,9 @@ impl Workbench {
             explorer_selection: Vec::new(),
             explorer_selection_anchor: None,
             explorer_clipboard: None,
+            explorer_drag: None,
+            explorer_row_rects: Vec::new(),
+            explorer_drag_suppress_click: false,
             find: FindState::default(),
             dragging: false,
             search_query: String::new(),
@@ -4749,40 +4789,54 @@ impl Workbench {
         self.explorer_selection_anchor = Some(anchor);
     }
 
-    /// Handle a left click on an Explorer tree row: plain clicks select and
-    /// open/toggle, Ctrl toggles membership without opening, Shift selects the
-    /// range from the anchor.
-    pub(crate) fn click_explorer_row(&mut self, path: PathBuf, is_dir: bool, mods: Modifiers) {
+    /// Apply the selection part of a left click on an Explorer tree row:
+    /// plain selects, Ctrl toggles membership, Shift selects the range from
+    /// the anchor. Opening/toggling happens on release (see
+    /// `activate_explorer_row`) so press+drag does not mutate the tree layout.
+    pub(crate) fn select_explorer_row(&mut self, path: &Path, mods: Modifiers) {
         self.focus = FocusArea::Explorer;
         if mods.shift {
-            self.extend_explorer_selection(&path);
+            self.extend_explorer_selection(path);
             return;
         }
         if mods.control {
-            let was_selected = self.explorer_is_selected(&path);
+            let was_selected = self.explorer_is_selected(path);
             let mut selection = self.explorer_selected_paths();
             if was_selected {
-                selection.retain(|selected| selected != &path);
+                selection.retain(|selected| selected != path);
                 self.explorer_selection = selection;
-                if self.workspace.selected.as_deref() == Some(path.as_path()) {
+                if self.workspace.selected.as_deref() == Some(path) {
                     self.workspace.selected = self.explorer_selection.last().cloned();
                 }
             } else {
-                if !selection.contains(&path) {
-                    selection.push(path.clone());
+                if !selection.iter().any(|selected| selected == path) {
+                    selection.push(path.to_path_buf());
                 }
                 self.explorer_selection = selection;
-                self.workspace.selected = Some(path.clone());
+                self.workspace.selected = Some(path.to_path_buf());
             }
-            self.explorer_selection_anchor = Some(path);
+            self.explorer_selection_anchor = Some(path.to_path_buf());
             return;
         }
-        self.select_explorer_single(&path);
+        // Pressing an already-selected row inside a multi-selection keeps the
+        // selection so the press can start a drag of every selected entry;
+        // the click-release path collapses it back to a single selection when
+        // no drag happened.
+        if self.explorer_is_selected(path) && self.explorer_selected_paths().len() > 1 {
+            return;
+        }
+        self.select_explorer_single(path);
+    }
+
+    /// Open a file or toggle a folder on a plain Explorer click release.
+    pub(crate) fn activate_explorer_row(&mut self, path: &Path, is_dir: bool) {
+        self.focus = FocusArea::Explorer;
+        self.select_explorer_single(path);
         if is_dir {
-            self.workspace.toggle_dir(&path);
+            self.workspace.toggle_dir(path);
             self.prune_explorer_selection_to_visible();
         } else {
-            self.load_file(&path);
+            self.load_file(path);
         }
     }
 
@@ -5643,6 +5697,68 @@ impl Workbench {
         self.rebase_explorer_selection(old, new);
     }
 
+    /// Move or copy a batch of Explorer entries into `target_dir`. Copies and
+    /// colliding moves get VS Code incremental names; moves rebase open
+    /// editors and selection paths beneath the moved entries.
+    fn transfer_explorer_entries(
+        &mut self,
+        sources: &[PathBuf],
+        target_dir: &Path,
+        copy: bool,
+        verb: &str,
+    ) -> ExplorerTransfer {
+        let mode = self.settings.explorer_incremental_naming;
+        let mut transfer = ExplorerTransfer::default();
+        for source in sources {
+            let source_name = source
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| source.display().to_string());
+            if !copy {
+                // A moved folder already handled in this batch covers its
+                // descendants; stale paths were removed or moved externally.
+                if !source.exists()
+                    || transfer
+                        .moved_sources
+                        .iter()
+                        .any(|moved| source != moved && source.starts_with(moved))
+                {
+                    transfer.dropped_sources.push(source.clone());
+                    continue;
+                }
+                if source.parent() == Some(target_dir) {
+                    continue;
+                }
+            }
+            let destination = match self.workspace.paste_destination(source, target_dir, mode) {
+                Ok(destination) => destination,
+                Err(err) => {
+                    transfer.error = Some(format!("Cannot {verb} {source_name}: {err}"));
+                    break;
+                }
+            };
+            let result = if copy {
+                self.workspace.copy_entry(source, &destination)
+            } else {
+                self.workspace.move_entry(source, &destination)
+            };
+            match result {
+                Ok(new_path) => {
+                    if !copy {
+                        self.apply_explorer_move(source, &new_path);
+                        transfer.moved_sources.push(source.clone());
+                    }
+                    transfer.destinations.push(new_path);
+                }
+                Err(err) => {
+                    transfer.error = Some(format!("Cannot {verb} {source_name}: {err}"));
+                    break;
+                }
+            }
+        }
+        transfer
+    }
+
     /// Paste the Explorer clipboard into the selected folder (or the parent
     /// of the selected file). Copies get VS Code incremental names; cuts move
     /// the entries and rebase any open editors beneath them.
@@ -5656,57 +5772,16 @@ impl Workbench {
             return;
         };
         let target_dir = self.explorer_new_parent().unwrap_or(root);
-        let mode = self.settings.explorer_incremental_naming;
-        let mut pasted: Vec<PathBuf> = Vec::new();
-        let mut moved_sources: Vec<PathBuf> = Vec::new();
-        let mut dropped_sources: Vec<PathBuf> = Vec::new();
-        let mut error: Option<String> = None;
-        for source in &clipboard.paths {
-            let source_name = source
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| source.display().to_string());
-            if clipboard.cut {
-                // A cut folder already moved in this batch covers its
-                // descendants; stale paths were removed or moved externally.
-                if !source.exists()
-                    || moved_sources
-                        .iter()
-                        .any(|moved| source != moved && source.starts_with(moved))
-                {
-                    dropped_sources.push(source.clone());
-                    continue;
-                }
-                if source.parent() == Some(target_dir.as_path()) {
-                    continue;
-                }
-            }
-            let destination = match self.workspace.paste_destination(source, &target_dir, mode) {
-                Ok(destination) => destination,
-                Err(err) => {
-                    error = Some(format!("Cannot paste {source_name}: {err}"));
-                    break;
-                }
-            };
-            let result = if clipboard.cut {
-                self.workspace.move_entry(source, &destination)
-            } else {
-                self.workspace.copy_entry(source, &destination)
-            };
-            match result {
-                Ok(new_path) => {
-                    if clipboard.cut {
-                        self.apply_explorer_move(source, &new_path);
-                        moved_sources.push(source.clone());
-                    }
-                    pasted.push(new_path);
-                }
-                Err(err) => {
-                    error = Some(format!("Cannot paste {source_name}: {err}"));
-                    break;
-                }
-            }
-        }
+        let transfer = self.transfer_explorer_entries(
+            &clipboard.paths,
+            &target_dir,
+            !clipboard.cut,
+            "paste",
+        );
+        let pasted = transfer.destinations;
+        let moved_sources = transfer.moved_sources;
+        let dropped_sources = transfer.dropped_sources;
+        let error = transfer.error;
         if clipboard.cut && (!moved_sources.is_empty() || !dropped_sources.is_empty()) {
             let covered = |path: &PathBuf| {
                 moved_sources.contains(path)
@@ -5762,6 +5837,201 @@ impl Workbench {
                 "Nothing to paste".into()
             });
             self.focus = FocusArea::Explorer;
+        }
+    }
+
+    /// Begin a potential drag from an Explorer tree row. The drag activates
+    /// only after the pointer moves past a small threshold so plain clicks
+    /// keep their existing select/open behavior.
+    pub(crate) fn begin_explorer_drag(&mut self, path: &Path, x: f32, y: f32) {
+        self.explorer_drag_suppress_click = false;
+        let Some(root) = self.workspace.root.clone() else {
+            self.explorer_drag = None;
+            return;
+        };
+        if path == root
+            || !path.starts_with(&root)
+            || !path.exists()
+            || !self.explorer_is_selected(path)
+        {
+            self.explorer_drag = None;
+            return;
+        }
+        let sources: Vec<PathBuf> = self
+            .explorer_selected_paths()
+            .into_iter()
+            .filter(|source| source != &root && source.starts_with(&root) && source.exists())
+            .collect();
+        if sources.is_empty() {
+            self.explorer_drag = None;
+            return;
+        }
+        let source_dirs: Vec<bool> = sources.iter().map(|source| source.is_dir()).collect();
+        self.explorer_drag = Some(ExplorerDrag {
+            sources,
+            source_dirs,
+            start: (x, y),
+            pointer: (x, y),
+            active: false,
+            copy: false,
+            drop_target: None,
+        });
+    }
+
+    fn update_explorer_drag(
+        &mut self,
+        x: f32,
+        y: f32,
+        modifiers: Modifiers,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = self.explorer_drag.as_ref() else {
+            return;
+        };
+        let start = drag.start;
+        let became_active = !drag.active
+            && (x - start.0).powi(2) + (y - start.1).powi(2)
+                >= EXPLORER_DRAG_THRESHOLD * EXPLORER_DRAG_THRESHOLD;
+        if became_active {
+            window.set_pointer_capture(cx);
+            if let Some(drag) = self.explorer_drag.as_mut() {
+                drag.active = true;
+            }
+        } else if !drag.active {
+            if let Some(drag) = self.explorer_drag.as_mut() {
+                drag.pointer = (x, y);
+            }
+            return;
+        }
+        let copy = modifiers.control || modifiers.alt;
+        if let Some(drag) = self.explorer_drag.as_mut() {
+            drag.pointer = (x, y);
+            drag.copy = copy;
+        }
+        let target = self.explorer_drop_target_at(x, y, copy);
+        if let Some(drag) = self.explorer_drag.as_mut() {
+            drag.drop_target = target;
+        }
+    }
+
+    fn explorer_drop_target_at(&self, x: f32, y: f32, copy: bool) -> Option<PathBuf> {
+        let drag = self.explorer_drag.as_ref()?;
+        let mut best: Option<(&PathBuf, f32)> = None;
+        for row in &self.explorer_row_rects {
+            let rect = &row.rect;
+            if rect.w <= 0.0 || rect.h <= 0.0 {
+                continue;
+            }
+            if x < rect.x || x > rect.x + rect.w || y < rect.y || y > rect.y + rect.h {
+                continue;
+            }
+            let area = rect.w * rect.h;
+            match best {
+                Some((_, best_area)) if best_area <= area => {}
+                _ => best = Some((&row.path, area)),
+            }
+        }
+        let (target, _) = best?;
+        if !target.is_dir() {
+            return None;
+        }
+        let mut all_same_parent = !drag.sources.is_empty();
+        for (index, source) in drag.sources.iter().enumerate() {
+            if source == target {
+                return None;
+            }
+            if drag.source_dirs.get(index).copied().unwrap_or(false)
+                && target.starts_with(source)
+            {
+                return None;
+            }
+            if source.parent() != Some(target.as_path()) {
+                all_same_parent = false;
+            }
+        }
+        if !copy && all_same_parent {
+            return None;
+        }
+        Some(target.clone())
+    }
+
+    /// Snapshot visible folder row rectangles from the last rendered frame
+    /// while an Explorer drag is in flight. Event listeners cannot query
+    /// arbitrary element bounds because the frame is lent out during dispatch.
+    pub(super) fn capture_explorer_layout(&mut self, window: &Window) {
+        self.explorer_row_rects.clear();
+        let Some(root) = self.workspace.root.clone() else {
+            return;
+        };
+        if let Some(bounds) = window.bounds_of("explorer-root-header") {
+            self.explorer_row_rects.push(ExplorerRowRect {
+                path: root,
+                rect: TabRect::from_bounds(bounds),
+            });
+        }
+        let rows = self.workspace.rows_shared();
+        for row in rows.iter() {
+            if !row.is_dir {
+                continue;
+            }
+            let id = format!("tree-{}", self.rel_path(&row.path));
+            if let Some(bounds) = window.bounds_of(&id) {
+                self.explorer_row_rects.push(ExplorerRowRect {
+                    path: row.path.clone(),
+                    rect: TabRect::from_bounds(bounds),
+                });
+            }
+        }
+    }
+
+    fn finish_explorer_drag(&mut self, cx: &mut Context<Self>) {
+        self.explorer_row_rects.clear();
+        let Some(drag) = self.explorer_drag.take() else {
+            return;
+        };
+        if !drag.active {
+            return;
+        }
+        self.explorer_drag_suppress_click = true;
+        let Some(target_dir) = drag.drop_target else {
+            return;
+        };
+        let copy = drag.copy;
+        let transfer =
+            self.transfer_explorer_entries(&drag.sources, &target_dir, copy, if copy { "copy" } else { "move" });
+        let destinations = transfer.destinations;
+        let error = transfer.error;
+        if !destinations.is_empty() {
+            self.workspace.reload();
+            if target_dir.exists() {
+                self.workspace.expand(&target_dir);
+            }
+            if let Some(last) = destinations.last().cloned() {
+                self.workspace.reveal(&last);
+                self.workspace.selected = Some(last);
+            }
+            self.explorer_selection = destinations.clone();
+            self.explorer_selection_anchor = destinations.last().cloned();
+            self.prune_explorer_selection_to_visible();
+            self.focus = FocusArea::Explorer;
+            self.schedule_session_save();
+            self.refresh_git(cx);
+        }
+        if let Some(error) = error {
+            self.status_message = Some(error);
+        } else if destinations.len() == 1 {
+            let label = if copy { "Copied" } else { "Moved" };
+            self.status_message = Some(format!("{label} {}", self.rel_path(&destinations[0])));
+        } else if destinations.len() > 1 {
+            let label = if copy { "Copied" } else { "Moved" };
+            self.status_message = Some(format!("{label} {} items", destinations.len()));
+        } else {
+            self.status_message = Some(if copy {
+                "Nothing to copy".into()
+            } else {
+                "Nothing to move".into()
+            });
         }
     }
 
@@ -9178,15 +9448,19 @@ impl Render for Workbench {
         if self.tab_drag.is_some() {
             self.capture_tab_layout(window);
         }
+        if self.explorer_drag.is_some() {
+            self.capture_explorer_layout(window);
+        }
         // Only attach window-wide pointer listeners while a pointer drag is
         // active; an idle workbench pays nothing for mouse motion/up events.
-        if self.resize_drag.is_some() || self.tab_drag.is_some() {
+        if self.resize_drag.is_some() || self.tab_drag.is_some() || self.explorer_drag.is_some() {
             let weak = cx.weak_entity();
             root = root.on_mouse_event::<MouseMoveEvent>(move |e, phase, window, app| {
                 if !phase.bubble() {
                     return;
                 }
                 let (x, y) = (e.position.x.0, e.position.y.0);
+                let modifiers = e.modifiers;
                 weak.update(app, |this, cx| {
                     if this.resize_drag.is_some() {
                         this.update_resize(x, y, window);
@@ -9195,6 +9469,11 @@ impl Render for Workbench {
                     }
                     if this.tab_drag.is_some() {
                         this.update_tab_drag(x, y, window, cx);
+                        cx.notify();
+                        return;
+                    }
+                    if this.explorer_drag.is_some() {
+                        this.update_explorer_drag(x, y, modifiers, window, cx);
                         cx.notify();
                     }
                 });
@@ -9210,6 +9489,10 @@ impl Render for Workbench {
                     }
                     if this.tab_drag.is_some() {
                         this.finish_tab_drag();
+                        changed = true;
+                    }
+                    if this.explorer_drag.is_some() {
+                        this.finish_explorer_drag(cx);
                         changed = true;
                     }
                     if changed {

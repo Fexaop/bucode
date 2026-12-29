@@ -355,9 +355,24 @@ impl Workbench {
             body = body.child(row_el);
         }
 
+        let root_drag_over = self
+            .explorer_drag
+            .as_ref()
+            .is_some_and(|drag| {
+                drag.active
+                    && drag
+                        .drop_target
+                        .as_deref()
+                        .is_some_and(|target| target == root_path.as_path())
+            });
         body = body.child(
             div()
-                .class("section-header explorer-root-header")
+                .id("explorer-root-header")
+                .class(if root_drag_over {
+                    "section-header explorer-root-header drag-over"
+                } else {
+                    "section-header explorer-root-header"
+                })
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
@@ -393,15 +408,32 @@ impl Workbench {
             let path = row.path.clone();
             let is_dir = row.is_dir;
             let is_selected = self.explorer_is_selected(row.path.as_path());
-            let class = if is_selected {
-                "tree-row selected"
-            } else {
-                "tree-row"
-            };
+            let dragging = self.explorer_drag.as_ref().is_some_and(|drag| {
+                drag.active && drag.sources.iter().any(|source| source == &path)
+            });
+            let drag_over = self.explorer_drag.as_ref().is_some_and(|drag| {
+                drag.active
+                    && drag
+                        .drop_target
+                        .as_deref()
+                        .is_some_and(|target| target == path.as_path())
+            });
+            let mut class = String::from("tree-row");
+            if is_selected {
+                class.push_str(" selected");
+            }
+            if dragging {
+                class.push_str(" dragging");
+            }
+            if drag_over {
+                class.push_str(" drag-over");
+            }
             let pad = 8.0 + row.depth as f32 * 12.0;
             let id = format!("tree-{}", self.rel_path(&path));
             let lang = Language::from_path(&path);
             let ctx_path = path.clone();
+            let drag_path = path.clone();
+            let click_path = path.clone();
 
             let mut row_el = div()
                 .id(id)
@@ -410,10 +442,22 @@ impl Workbench {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                        this.click_explorer_row(path.clone(), is_dir, e.modifiers);
+                        this.select_explorer_row(&drag_path, e.modifiers);
+                        this.begin_explorer_drag(&drag_path, e.position.x.0, e.position.y.0);
                         cx.notify();
                     }),
                 )
+                .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+                    if this.explorer_drag_suppress_click {
+                        this.explorer_drag_suppress_click = false;
+                        return;
+                    }
+                    if e.down.modifiers.control || e.down.modifiers.shift {
+                        return;
+                    }
+                    this.activate_explorer_row(&click_path, is_dir);
+                    cx.notify();
+                }))
                 .on_context_menu(cx.listener(
                     move |this, e: &ContextMenuEvent, _, cx| {
                         cx.stop_propagation();
