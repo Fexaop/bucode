@@ -204,6 +204,12 @@ pub const COMMANDS: &[Command] = &[
         keybinding: None,
     },
     Command {
+        id: "explorer.reveal_in_os",
+        title: "Open Containing Folder",
+        group: CommandGroup::Explorer,
+        keybinding: None,
+    },
+    Command {
         id: "explorer.copy_path",
         title: "Copy Path",
         group: CommandGroup::Explorer,
@@ -1081,6 +1087,9 @@ pub fn canonical_command_id(id: &str) -> &str {
         "workbench.files.action.collapseExplorerFolders" => "explorer.collapse_folders",
         "workbench.files.action.showActiveFileInExplorer" => "explorer.reveal_active_file",
         "explorer.openToSide" => "explorer.open_to_side",
+        "revealFileInOS" | "workbench.action.files.revealActiveFileInWindows" => {
+            "explorer.reveal_in_os"
+        }
         "copyFilePath" => "explorer.copy_path",
         "copyRelativeFilePath" => "explorer.copy_relative_path",
 
@@ -1266,6 +1275,7 @@ mod tests {
             ("workbench.action.closeActiveEditor", "file.close_editor"),
             ("explorer.newFile", "explorer.new_file"),
             ("explorer.openToSide", "explorer.open_to_side"),
+            ("revealFileInOS", "explorer.reveal_in_os"),
             ("workbench.action.showCommands", "view.command_palette"),
             ("workbench.action.openSettings", "preferences.open_settings_ui"),
             ("workbench.action.openSettingsJson", "preferences.open_settings"),

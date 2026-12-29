@@ -8393,6 +8393,7 @@ impl Workbench {
                     ("view.close_editor_group", "1_layout@30"),
                     ("file.reopen_closed_editor", "2_reopen@10"),
                     ("file.revert", "2_reopen@20"),
+                    ("explorer.reveal_in_os", "2_files@10"),
                     ("explorer.copy_path", "1_cutcopypaste@10"),
                     ("explorer.copy_relative_path", "1_cutcopypaste@20"),
                 ],
@@ -8401,6 +8402,7 @@ impl Workbench {
                 "explorer/context",
                 &[
                     ("explorer.open_to_side", "0_open@10"),
+                    ("explorer.reveal_in_os", "0_open@20"),
                     ("explorer.new_file", "1_modification@10"),
                     ("explorer.new_folder", "1_modification@20"),
                     ("explorer.rename", "2_rename@10"),

@@ -1024,6 +1024,14 @@ fn default_bindings() -> Vec<Keybinding> {
             "explorer.copy_relative_path",
             Some("editorTextFocus"),
         ),
+        // Reveal in OS is Ctrl+Alt+R outside the editor (Linux) and Ctrl+K R
+        // for the active file everywhere, matching VS Code.
+        (
+            "ctrl+alt+r",
+            "explorer.reveal_in_os",
+            Some("!editorTextFocus"),
+        ),
+        ("ctrl+k r", "explorer.reveal_in_os", None),
     ] {
         if let Some(keys) = parse_sequence(key) {
             // Do not duplicate a command+keys pair already present.
@@ -1705,6 +1713,30 @@ mod tests {
         assert_eq!(
             km.lookup(&relative_editor, &editor),
             Lookup::Exact("explorer.copy_relative_path".into())
+        );
+    }
+
+    #[test]
+    fn reveal_in_os_chords_are_focus_scoped() {
+        let km = Keymap::with_defaults();
+        let non_editor = KeyContext::default();
+        let editor = ctx_editor();
+
+        let plain = Chord::parse("ctrl+alt+r").unwrap();
+        assert_eq!(
+            km.lookup(std::slice::from_ref(&plain), &non_editor),
+            Lookup::Exact("explorer.reveal_in_os".into())
+        );
+        assert_eq!(km.lookup(&[plain], &editor), Lookup::None);
+
+        let active = parse_sequence("ctrl+k r").unwrap();
+        assert_eq!(
+            km.lookup(&active, &editor),
+            Lookup::Exact("explorer.reveal_in_os".into())
+        );
+        assert_eq!(
+            km.lookup(&active, &non_editor),
+            Lookup::Exact("explorer.reveal_in_os".into())
         );
     }
 

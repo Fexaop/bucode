@@ -15,6 +15,7 @@ mod icons;
 mod lsp;
 mod multicursor;
 mod navigation;
+mod os_open;
 mod overlay;
 mod panel;
 mod problems;
@@ -4893,6 +4894,18 @@ impl Workbench {
         self.schedule_session_save();
     }
 
+    /// Reveal the Explorer selection or active editor file in the platform
+    /// file manager, matching VS Code's `revealFileInOS`.
+    fn reveal_resource_in_os(&mut self) {
+        let Some(path) = self.explorer_target_path() else {
+            self.status_message = Some("Select a file or folder to reveal".into());
+            return;
+        };
+        if let Err(err) = os_open::reveal_in_os(&path) {
+            self.status_message = Some(format!("Cannot reveal {}: {err}", path.display()));
+        }
+    }
+
     /// Resource used by Explorer-originated file commands: the selected item
     /// while the Explorer has focus, otherwise the active editor's file.
     fn explorer_target_path(&self) -> Option<PathBuf> {
@@ -5015,6 +5028,7 @@ impl Workbench {
             }
             "explorer.reveal_active_file" => self.reveal_active_file_in_explorer(),
             "explorer.open_to_side" => self.open_explorer_resource_to_side(),
+            "explorer.reveal_in_os" => self.reveal_resource_in_os(),
             "explorer.copy_path" => self.copy_resource_path(false, window),
             "explorer.copy_relative_path" => self.copy_resource_path(true, window),
             "edit.undo" => {

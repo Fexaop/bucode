@@ -12592,6 +12592,101 @@ fn explorer_open_to_side_opens_file_in_new_group_without_duplicating_docs() {
 }
 
 #[test]
+fn reveal_in_os_exposes_context_actions_and_rejects_missing_paths() {
+    let dir = temp_dir("reveal-os");
+    let root = dir.canonicalize().unwrap();
+    let file = root.join("a.txt");
+    std::fs::write(&file, "a\n").unwrap();
+    let missing = root.join("missing.txt");
+    let cfg = temp_config("reveal-os");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&root), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            wb.load_file(&file);
+        });
+        cx.draw(w);
+
+        // Explorer context menu exposes Reveal in OS; clicking it for a
+        // missing path reports an error without spawning a file manager.
+        h.update(cx, |wb, _, cx| {
+            wb.focus = bucode::workbench::FocusArea::Explorer;
+            wb.workspace.selected = Some(missing.clone());
+            wb.context_menu = Some(bucode::workbench::ContextMenuState {
+                x: 0.0,
+                y: 0.0,
+                target: bucode::workbench::ContextMenuTarget::Explorer {
+                    path: missing.clone(),
+                    is_dir: false,
+                },
+                submenus: Vec::new(),
+            });
+            cx.notify();
+        });
+        cx.draw(w);
+        let item = cx
+            .element_bounds(w, "context-menu-explorer.reveal_in_os")
+            .expect("explorer context menu Reveal in OS");
+        cx.simulate_click(
+            w,
+            item.origin.x + 10.0,
+            item.origin.y + item.size.height / 2.0,
+        );
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.context_menu.is_none());
+            assert!(
+                wb.status_message
+                    .as_deref()
+                    .is_some_and(|m| m.contains("Cannot reveal") && m.contains("missing.txt")),
+                "status={:?}",
+                wb.status_message
+            );
+        }
+
+        // Editor tab context menu also carries the action, and the VS Code
+        // alias resolves through the command dispatch path. Remove the file
+        // from disk first so the test never launches the host file manager.
+        std::fs::remove_file(&file).unwrap();
+        h.update(cx, |wb, window, cx| {
+            wb.workspace.selected = Some(missing.clone());
+            wb.focus = bucode::workbench::FocusArea::Editor;
+            wb.execute_command("revealFileInOS", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(
+                wb.status_message
+                    .as_deref()
+                    .is_some_and(|m| m.contains("Cannot reveal") && m.contains("a.txt")),
+                "status={:?}",
+                wb.status_message
+            );
+        }
+        h.update(cx, |wb, _, cx| {
+            wb.context_menu = Some(bucode::workbench::ContextMenuState {
+                x: 0.0,
+                y: 0.0,
+                target: bucode::workbench::ContextMenuTarget::EditorTab {
+                    group: 0,
+                    doc: 0,
+                },
+                submenus: Vec::new(),
+            });
+            cx.notify();
+        });
+        cx.draw(w);
+        assert!(cx
+            .element_bounds(w, "context-menu-explorer.reveal_in_os")
+            .is_some());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn tab_drag_reorders_single_group_and_moves_between_groups() {
     let dir = temp_dir("tab-drag");
     let a = dir.join("a.py");
