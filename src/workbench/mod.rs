@@ -4300,9 +4300,7 @@ impl Workbench {
                 self.lsp_after_editor_edit(None, cx);
             }
             "edit.indent_lines" => {
-                let changed = self
-                    .active_doc_mut()
-                    .is_some_and(|open| open.doc.indent_lines());
+                let changed = self.multi_shift_lines(false);
                 if changed {
                     if let Some(open) = self.active_doc_mut() {
                         open.refresh_max_line_cols();
@@ -4312,9 +4310,7 @@ impl Workbench {
                 self.lsp_after_editor_edit(None, cx);
             }
             "edit.outdent_lines" => {
-                let changed = self
-                    .active_doc_mut()
-                    .is_some_and(|open| open.doc.outdent_lines());
+                let changed = self.multi_shift_lines(true);
                 if changed {
                     if let Some(open) = self.active_doc_mut() {
                         open.refresh_max_line_cols();

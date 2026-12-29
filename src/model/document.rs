@@ -3248,46 +3248,31 @@ impl TextDocument {
         None
     }
 
-    fn shift_lines(
-        &mut self,
+    fn compute_shift_edits(
+        &self,
+        lines: &[usize],
+        should_indent_empty: &[bool],
         is_unshift: bool,
         tab_size: usize,
         indent_size: usize,
         insert_spaces: bool,
         use_tab_stops: bool,
-    ) -> bool {
+    ) -> Vec<ShiftEdit> {
         let tab_size = tab_size.max(1);
         let indent_size = indent_size.max(1);
-        let original = self.selection;
-        let (selection_start, selection_end) = original.normalized();
-        let selection_start = self.clamp_pos(selection_start);
-        let selection_end = self.clamp_pos(selection_end);
-        let last_line = self.line_count().saturating_sub(1);
-        let start_line = selection_start.line.min(last_line);
-        let mut end_line = selection_end.line.min(last_line);
-        if selection_end.col == 0 && start_line != end_line {
-            end_line -= 1;
-        }
-        let should_indent_empty_lines = start_line == end_line;
-        let mut use_last_edit_range = false;
-        let mut selection_start_stays_put = false;
         let mut edits: Vec<ShiftEdit> = Vec::new();
         let config = self.language.language_configuration();
 
         if use_tab_stops {
-            // Indenting or outdenting on a whitespace-only line places the
-            // cursor at the end of the resulting indentation.
-            if original.is_empty()
-                && self
-                    .line(start_line)
-                    .chars()
-                    .all(|ch| ch.is_whitespace())
-            {
-                use_last_edit_range = true;
-            }
-
             let mut previous_line_extra_spaces = 0usize;
-            for line_idx in start_line..=end_line {
+            let mut previous_line: Option<usize> = None;
+            for (index, &line_idx) in lines.iter().enumerate() {
+                if previous_line.is_some_and(|prev| prev + 1 != line_idx) {
+                    previous_line_extra_spaces = 0;
+                }
+                previous_line = Some(line_idx);
+                let should_indent_empty_lines =
+                    should_indent_empty.get(index).copied().unwrap_or(false);
                 let mut extra_spaces = 0usize;
                 let line_text = self.line_owned(line_idx);
                 let line_len = line_text.chars().count();
@@ -3363,24 +3348,17 @@ impl TextDocument {
                     end_col: indentation_end,
                     text: desired,
                 });
-                if line_idx == start_line && !original.is_empty() {
-                    // Keep the selection start column put when the edit
-                    // happens at or after it.
-                    selection_start_stays_put =
-                        selection_start.col <= indentation_end;
-                }
                 previous_line_extra_spaces = extra_spaces;
             }
         } else {
-            if !is_unshift && original.is_empty() && self.line_len(start_line) == 0 {
-                use_last_edit_range = true;
-            }
             let one_indent = if insert_spaces {
                 " ".repeat(indent_size)
             } else {
                 "\t".to_string()
             };
-            for line_idx in start_line..=end_line {
+            for (index, &line_idx) in lines.iter().enumerate() {
+                let should_indent_empty_lines =
+                    should_indent_empty.get(index).copied().unwrap_or(false);
                 let line_text = self.line_owned(line_idx);
                 let line_len = line_text.chars().count();
                 let first_non_ws = first_non_whitespace_index(&line_text);
@@ -3415,16 +3393,59 @@ impl TextDocument {
                         end_col: 0,
                         text: one_indent.clone(),
                     });
-                    if line_idx == start_line && !original.is_empty() {
-                        selection_start_stays_put = selection_start.col == 0;
-                    }
                 }
             }
         }
+        edits
+    }
 
-        if edits.is_empty() {
-            return false;
+    fn shift_prefix(edits: &[ShiftEdit]) -> Vec<isize> {
+        let mut prefix = Vec::with_capacity(edits.len() + 1);
+        prefix.push(0isize);
+        for edit in edits {
+            let delta = edit.text.chars().count() as isize - edit.end_col as isize;
+            prefix.push(prefix.last().copied().unwrap_or(0) + delta);
         }
+        prefix
+    }
+
+    /// Map one selection through a set of line-shift edits using the same
+    /// marker tracking and start-stays-put rules as the single-selection
+    /// command.
+    fn map_shift_selection(
+        &self,
+        original: Selection,
+        edits: &[ShiftEdit],
+        prefix: &[isize],
+        is_unshift: bool,
+        use_tab_stops: bool,
+    ) -> Selection {
+        let (selection_start, selection_end) = original.normalized();
+        let selection_start = self.clamp_pos(selection_start);
+        let selection_end = self.clamp_pos(selection_end);
+        let last_line = self.line_count().saturating_sub(1);
+        let start_line = selection_start.line.min(last_line);
+        let use_last_edit_range = if original.is_empty() {
+            if use_tab_stops {
+                self.line(start_line).chars().all(|ch| ch.is_whitespace())
+            } else {
+                !is_unshift && self.line_len(start_line) == 0
+            }
+        } else {
+            false
+        };
+        let selection_start_stays_put = if original.is_empty() {
+            false
+        } else if let Ok(idx) = edits.binary_search_by_key(&start_line, |edit| edit.line) {
+            let edit = &edits[idx];
+            if use_tab_stops {
+                selection_start.col <= edit.end_col
+            } else {
+                !is_unshift && selection_start.col == 0
+            }
+        } else {
+            false
+        };
 
         let original_is_empty = original.is_empty();
         let mut node_start =
@@ -3456,12 +3477,6 @@ impl TextDocument {
             );
         }
 
-        let mut prefix = Vec::with_capacity(edits.len() + 1);
-        prefix.push(0isize);
-        for edit in &edits {
-            let delta = edit.text.chars().count() as isize - edit.end_col as isize;
-            prefix.push(prefix.last().copied().unwrap_or(0) + delta);
-        }
         let delta_before_line = |line: usize| -> isize {
             let idx = edits.partition_point(|edit| edit.line < line);
             prefix[idx]
@@ -3516,13 +3531,20 @@ impl TextDocument {
                 };
             }
         }
-        let selection_after = if use_last_edit_range {
-            let first = &edits[0];
-            Selection::new(Position::new(first.line, first.text.chars().count()))
-        } else {
-            result
-        };
-        let refs: Vec<(Position, Position, &str)> = edits
+        if use_last_edit_range {
+            if let Ok(idx) = edits.binary_search_by_key(&start_line, |edit| edit.line) {
+                let edit = &edits[idx];
+                return Selection::new(Position::new(
+                    edit.line,
+                    edit.text.chars().count(),
+                ));
+            }
+        }
+        result
+    }
+
+    fn shift_refs(edits: &[ShiftEdit]) -> Vec<(Position, Position, &str)> {
+        edits
             .iter()
             .map(|edit| {
                 (
@@ -3531,8 +3553,133 @@ impl TextDocument {
                     edit.text.as_str(),
                 )
             })
-            .collect();
+            .collect()
+    }
+
+    fn shift_lines(
+        &mut self,
+        is_unshift: bool,
+        tab_size: usize,
+        indent_size: usize,
+        insert_spaces: bool,
+        use_tab_stops: bool,
+    ) -> bool {
+        let tab_size = tab_size.max(1);
+        let indent_size = indent_size.max(1);
+        let original = self.selection;
+        let (selection_start, selection_end) = original.normalized();
+        let selection_start = self.clamp_pos(selection_start);
+        let selection_end = self.clamp_pos(selection_end);
+        let last_line = self.line_count().saturating_sub(1);
+        let start_line = selection_start.line.min(last_line);
+        let mut end_line = selection_end.line.min(last_line);
+        if selection_end.col == 0 && start_line != end_line {
+            end_line -= 1;
+        }
+        let lines: Vec<usize> = (start_line..=end_line).collect();
+        let should_indent_empty = vec![start_line == end_line; lines.len()];
+        let edits = self.compute_shift_edits(
+            &lines,
+            &should_indent_empty,
+            is_unshift,
+            tab_size,
+            indent_size,
+            insert_spaces,
+            use_tab_stops,
+        );
+        if edits.is_empty() {
+            return false;
+        }
+        let prefix = Self::shift_prefix(&edits);
+        let selection_after = self.map_shift_selection(
+            original,
+            &edits,
+            &prefix,
+            is_unshift,
+            use_tab_stops,
+        );
+        let refs = Self::shift_refs(&edits);
         self.apply_edits_atomic(&refs, selection_after)
+    }
+
+    /// Shift the lines covered by every selection/cursor as one atomic edit.
+    /// `states[0]` is the primary selection; all states are updated in place.
+    pub(crate) fn shift_lines_multi(
+        &mut self,
+        states: &mut [Selection],
+        is_unshift: bool,
+        tab_size: usize,
+        indent_size: usize,
+        insert_spaces: bool,
+        use_tab_stops: bool,
+    ) -> bool {
+        if states.is_empty() {
+            return false;
+        }
+        let tab_size = tab_size.max(1);
+        let indent_size = indent_size.max(1);
+        let last_line = self.line_count().saturating_sub(1);
+        let mut line_flags: Vec<(usize, bool)> = Vec::new();
+        for state in states.iter() {
+            let (start, end) = state.normalized();
+            let start = self.clamp_pos(start);
+            let end = self.clamp_pos(end);
+            let start_line = start.line.min(last_line);
+            let mut end_line = end.line.min(last_line);
+            if end.col == 0 && start_line != end_line {
+                end_line -= 1;
+            }
+            let indent_empty = start_line == end_line;
+            for line in start_line..=end_line {
+                line_flags.push((line, indent_empty));
+            }
+        }
+        line_flags.sort_by_key(|(line, _)| *line);
+        let mut lines: Vec<usize> = Vec::with_capacity(line_flags.len());
+        let mut should_indent_empty: Vec<bool> = Vec::with_capacity(line_flags.len());
+        for (line, flag) in line_flags {
+            if lines.last() == Some(&line) {
+                if let Some(last) = should_indent_empty.last_mut() {
+                    *last |= flag;
+                }
+            } else {
+                lines.push(line);
+                should_indent_empty.push(flag);
+            }
+        }
+        let edits = self.compute_shift_edits(
+            &lines,
+            &should_indent_empty,
+            is_unshift,
+            tab_size,
+            indent_size,
+            insert_spaces,
+            use_tab_stops,
+        );
+        if edits.is_empty() {
+            return false;
+        }
+        let prefix = Self::shift_prefix(&edits);
+        let mapped: Vec<Selection> = states
+            .iter()
+            .map(|state| {
+                self.map_shift_selection(
+                    *state,
+                    &edits,
+                    &prefix,
+                    is_unshift,
+                    use_tab_stops,
+                )
+            })
+            .collect();
+        let refs = Self::shift_refs(&edits);
+        if !self.apply_edits_atomic(&refs, mapped[0]) {
+            return false;
+        }
+        for (state, result) in states.iter_mut().zip(mapped) {
+            *state = result;
+        }
+        true
     }
 
     /// Remove duplicate lines in the selected line range. A single-line

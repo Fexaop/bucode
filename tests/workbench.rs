@@ -18369,3 +18369,211 @@ fn cursor_undo_clears_on_edit_and_restores_scroll() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+#[test]
+fn multi_cursor_indent_and_outdent_lines() {
+    let dir = temp_dir("multicursor-indent");
+    let file = dir.join("m.txt");
+    std::fs::write(&file, "alpha\nbeta\ngamma\ndelta\n").unwrap();
+    let cfg = temp_config("multicursor-indent");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            wb.docs[0].doc.set_cursor(Position::new(0, 1), false);
+            wb.docs[0].extra_cursors = vec![Position::new(2, 2)];
+        });
+        cx.draw(w);
+
+        // Indent Line shifts every cursor's line and moves each cursor with
+        // the inserted indentation.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.indent_lines", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(
+            text_of(&h, cx, 0),
+            "    alpha\nbeta\n    gamma\ndelta\n"
+        );
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.cursor(), Position::new(0, 5));
+            assert_eq!(wb.docs[0].extra_cursors, vec![Position::new(2, 6)]);
+        }
+
+        // Outdent Line is the inverse and restores cursor columns.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.outdent_lines", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "alpha\nbeta\ngamma\ndelta\n");
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.cursor(), Position::new(0, 1));
+            assert_eq!(wb.docs[0].extra_cursors, vec![Position::new(2, 2)]);
+        }
+
+        // Each multi-cursor shift is a single undo/redo step.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.undo", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(
+            text_of(&h, cx, 0),
+            "    alpha\nbeta\n    gamma\ndelta\n"
+        );
+        assert_eq!(wb(&h, cx).docs[0].doc.cursor(), Position::new(0, 5));
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.undo", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "alpha\nbeta\ngamma\ndelta\n");
+        assert_eq!(wb(&h, cx).docs[0].doc.cursor(), Position::new(0, 1));
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.redo", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(
+            text_of(&h, cx, 0),
+            "    alpha\nbeta\n    gamma\ndelta\n"
+        );
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.redo", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "alpha\nbeta\ngamma\ndelta\n");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn multi_cursor_indent_selections_empty_lines_and_tab() {
+    use bucode::model::document::Selection;
+
+    let dir = temp_dir("multicursor-indent-sel");
+    let file = dir.join("m.txt");
+    std::fs::write(&file, "alpha\n\nbeta\ngamma\n").unwrap();
+    let cfg = temp_config("multicursor-indent-sel");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            // A multi-line selection spanning an empty middle line keeps that
+            // line empty, matching VS Code's indent behavior.
+            open.doc
+                .set_selection(Position::new(0, 2), Position::new(1, 2));
+            open.extra_cursors = vec![Position::new(2, 1), Position::new(3, 0)];
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.indent_lines", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(
+            text_of(&h, cx, 0),
+            "    alpha\n\n    beta\n    gamma\n"
+        );
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(
+                wb.docs[0].doc.selection,
+                Selection::between(Position::new(0, 6), Position::new(1, 0))
+            );
+            assert_eq!(
+                wb.docs[0].extra_cursors,
+                vec![Position::new(2, 5), Position::new(3, 4)]
+            );
+        }
+
+        // Shift+Tab outdents all lines and restores selection/cursor columns.
+        cx.simulate_key_with(w, "", "Tab", false, true);
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "alpha\n\nbeta\ngamma\n");
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(
+                wb.docs[0].doc.selection,
+                Selection::between(Position::new(0, 2), Position::new(1, 0))
+            );
+            assert_eq!(
+                wb.docs[0].extra_cursors,
+                vec![Position::new(2, 1), Position::new(3, 0)]
+            );
+        }
+
+        // An empty cursor on an empty line indents that line and places the
+        // cursor at the end of the new indentation.
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.doc.set_cursor(Position::new(1, 0), false);
+            open.extra_selections.clear();
+            open.extra_cursors = vec![Position::new(0, 1)];
+        });
+        cx.draw(w);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("edit.indent_lines", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(
+            text_of(&h, cx, 0),
+            "    alpha\n    \nbeta\ngamma\n"
+        );
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.cursor(), Position::new(1, 4));
+            assert_eq!(wb.docs[0].extra_cursors, vec![Position::new(0, 5)]);
+        }
+        cx.simulate_key_with(w, "", "Tab", false, true);
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "alpha\n\nbeta\ngamma\n");
+        assert_eq!(wb(&h, cx).docs[0].doc.cursor(), Position::new(1, 0));
+
+        // Tab with point cursors inserts indentation at each cursor, and
+        // Shift+Tab removes it again.
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.doc.set_cursor(Position::new(0, 0), false);
+            open.extra_cursors = vec![Position::new(2, 0)];
+        });
+        cx.draw(w);
+        cx.simulate_key(w, "", "Tab");
+        cx.draw(w);
+        assert_eq!(
+            text_of(&h, cx, 0),
+            "    alpha\n\n    beta\ngamma\n"
+        );
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.cursor(), Position::new(0, 4));
+            assert_eq!(wb.docs[0].extra_cursors, vec![Position::new(2, 4)]);
+        }
+        cx.simulate_key(w, "", "ISO_Left_Tab");
+        cx.draw(w);
+        assert_eq!(text_of(&h, cx, 0), "alpha\n\nbeta\ngamma\n");
+        {
+            let wb = wb(&h, cx);
+            assert_eq!(wb.docs[0].doc.cursor(), Position::new(0, 0));
+            assert_eq!(wb.docs[0].extra_cursors, vec![Position::new(2, 0)]);
+        }
+
+        // Tab with non-empty selections indents the selected lines for every
+        // cursor state.
+        h.update(cx, |wb, _, _| {
+            let open = &mut wb.docs[0];
+            open.doc
+                .set_selection(Position::new(0, 0), Position::new(0, 2));
+            open.extra_cursors = vec![Position::new(2, 2)];
+        });
+        cx.draw(w);
+        cx.simulate_key(w, "", "Tab");
+        cx.draw(w);
+        assert_eq!(
+            text_of(&h, cx, 0),
+            "    alpha\n\n    beta\ngamma\n"
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}

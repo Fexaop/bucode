@@ -1185,6 +1185,66 @@ impl Workbench {
         open.doc.merge_undo_since(undo_marker, before);
     }
 
+    /// Indent or outdent the lines touched by every multi-cursor state as one
+    /// atomic edit. For single-cursor documents this falls back to the
+    /// existing line commands.
+    pub(super) fn multi_shift_lines(&mut self, is_unshift: bool) -> bool {
+        let Some(open) = self.active_doc_mut() else {
+            return false;
+        };
+        if !open.has_multi_cursor() {
+            return if is_unshift {
+                open.doc.outdent_lines()
+            } else {
+                open.doc.indent_lines()
+            };
+        }
+        let mut states = Vec::with_capacity(
+            1 + open.extra_selections.len() + open.extra_cursors.len(),
+        );
+        states.push(open.doc.selection);
+        states.extend(open.extra_selections.iter().copied());
+        states.extend(open.extra_cursors.iter().map(|&p| Selection::new(p)));
+        let changed = open.doc.shift_lines_multi(
+            &mut states,
+            is_unshift,
+            TAB_WIDTH,
+            TAB_WIDTH,
+            true,
+            true,
+        );
+        if !changed {
+            return false;
+        }
+        let primary = states[0];
+        open.doc.set_selection(primary.anchor, primary.cursor);
+        open.extra_selections.clear();
+        open.extra_cursors.clear();
+        for state in states.into_iter().skip(1) {
+            if state == primary {
+                continue;
+            }
+            if state.is_empty() {
+                if !open.extra_cursors.contains(&state.cursor) {
+                    open.extra_cursors.push(state.cursor);
+                }
+            } else if !open.extra_selections.contains(&state) {
+                open.extra_selections.push(state);
+            }
+        }
+        if primary.is_empty() {
+            open.extra_cursors.retain(|p| *p != primary.cursor);
+        } else {
+            open.extra_selections.retain(|s| *s != primary);
+        }
+        open.extra_selections.sort_by_key(|s| {
+            let (start, end) = s.normalized();
+            (start, end, s.anchor, s.cursor)
+        });
+        open.extra_cursors.sort();
+        true
+    }
+
     fn editor_key(&mut self, e: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         if self.active.is_none() {
             return;
@@ -1304,7 +1364,24 @@ impl Workbench {
             "Tab" => {
                 self.signature_help = None;
                 self.signature_help_pending = false;
-                if let Some(open) = self.active_doc_mut() {
+                if self
+                    .active_doc()
+                    .is_some_and(|open| open.has_multi_cursor())
+                {
+                    if shift {
+                        self.multi_shift_lines(true);
+                    } else {
+                        let point_only = self.active_doc().is_some_and(|open| {
+                            open.doc.selection.is_empty()
+                                && open.extra_selections.is_empty()
+                        });
+                        if point_only {
+                            self.multi_insert_text(crate::model::document::INDENT);
+                        } else {
+                            self.multi_shift_lines(false);
+                        }
+                    }
+                } else if let Some(open) = self.active_doc_mut() {
                     if shift {
                         open.doc.outdent();
                     } else {
@@ -1317,7 +1394,12 @@ impl Workbench {
             "ISO_Left_Tab" | "BackTab" => {
                 self.signature_help = None;
                 self.signature_help_pending = false;
-                if let Some(open) = self.active_doc_mut() {
+                if self
+                    .active_doc()
+                    .is_some_and(|open| open.has_multi_cursor())
+                {
+                    self.multi_shift_lines(true);
+                } else if let Some(open) = self.active_doc_mut() {
                     open.doc.outdent();
                 }
                 self.ensure_cursor_visible();
