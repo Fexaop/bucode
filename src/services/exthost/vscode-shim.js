@@ -1619,6 +1619,13 @@ class Diagnostic {
   }
 }
 
+class DiagnosticRelatedInformation {
+  constructor(location, message) {
+    this.location = location;
+    this.message = String(message === undefined || message === null ? '' : message);
+  }
+}
+
 class TextEdit {
   constructor(range, newText) {
     this.range = asRange(range);
@@ -2581,32 +2588,82 @@ function commandToString(command) {
   return String(command);
 }
 
-function createStatusBarItem(alignmentOrId, priority) {
-  const id = `statusbar.${++statusBarCounter}`;
+function normalizeStatusBarAlignment(value) {
+  return value === StatusBarAlignment.Right ? StatusBarAlignment.Right : StatusBarAlignment.Left;
+}
+
+function normalizeStatusBarPriority(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return 0;
+  const priority = Math.trunc(value);
+  return Math.max(-2147483648, Math.min(2147483647, priority));
+}
+
+function statusBarColorString(value) {
+  if (typeof value === 'string') return value;
+  if (value && typeof value === 'object' && typeof value.id === 'string') return value.id;
+  return undefined;
+}
+
+function accessibilityInformationPayload(value) {
+  if (!value || typeof value !== 'object') return undefined;
+  const payload = {
+    label: value.label === undefined || value.label === null ? '' : String(value.label),
+  };
+  if (value.role !== undefined && value.role !== null) {
+    payload.role = String(value.role);
+  }
+  return payload;
+}
+
+function createStatusBarItem(alignmentOrId, alignmentOrPriority, priorityArg) {
+  let explicitId;
+  let alignment = StatusBarAlignment.Left;
+  let priority = 0;
+  if (typeof alignmentOrId === 'string') {
+    explicitId = alignmentOrId;
+    alignment = normalizeStatusBarAlignment(alignmentOrPriority);
+    priority = normalizeStatusBarPriority(priorityArg);
+  } else {
+    alignment = normalizeStatusBarAlignment(alignmentOrId);
+    priority = normalizeStatusBarPriority(alignmentOrPriority);
+  }
+  const id =
+    explicitId !== undefined && explicitId !== ''
+      ? explicitId
+      : `statusbar.${++statusBarCounter}`;
   let text = '';
   let tooltip;
   let command;
   let color;
   let backgroundColor;
   let itemName = '';
+  let accessibilityInformation;
   let visible = false;
   let disposed = false;
 
+  const payload = (isVisible) => ({
+    type: 'statusBar',
+    id,
+    text: String(text === undefined || text === null ? '' : text),
+    tooltip: tooltipToString(tooltip),
+    command: commandToString(command),
+    visible: isVisible,
+    alignment,
+    priority,
+    color: statusBarColorString(color),
+    backgroundColor: statusBarColorString(backgroundColor),
+    name: String(itemName === undefined || itemName === null ? '' : itemName),
+    accessibilityInformation: accessibilityInformationPayload(accessibilityInformation),
+  });
+
   const emit = () => {
     if (disposed) return;
-    bridge.send({
-      type: 'statusBar',
-      id,
-      text: String(text === undefined || text === null ? '' : text),
-      tooltip: tooltipToString(tooltip),
-      command: commandToString(command),
-      visible,
-    });
+    bridge.send(payload(visible));
   };
 
   const item = {
-    alignment: typeof alignmentOrId === 'number' ? alignmentOrId : StatusBarAlignment.Left,
-    priority: typeof priority === 'number' ? priority : typeof alignmentOrId === 'number' ? priority || 0 : 0,
+    alignment,
+    priority,
     get id() {
       return id;
     },
@@ -2649,12 +2706,16 @@ function createStatusBarItem(alignmentOrId, priority) {
       return itemName;
     },
     set name(value) {
-      itemName = value;
+      itemName = value === undefined || value === null ? '' : String(value);
+      emit();
     },
     get accessibilityInformation() {
-      return undefined;
+      return accessibilityInformation;
     },
-    set accessibilityInformation(_value) {},
+    set accessibilityInformation(value) {
+      accessibilityInformation = value;
+      emit();
+    },
     show() {
       if (disposed) return;
       visible = true;
@@ -2667,16 +2728,10 @@ function createStatusBarItem(alignmentOrId, priority) {
     },
     dispose() {
       if (disposed) return;
-      disposed = true;
       visible = false;
-      bridge.send({
-        type: 'statusBar',
-        id,
-        text: String(text === undefined || text === null ? '' : text),
-        tooltip: tooltipToString(tooltip),
-        command: commandToString(command),
-        visible: false,
-      });
+      const finalPayload = payload(false);
+      disposed = true;
+      bridge.send(finalPayload);
     },
   };
   return item;
@@ -3644,6 +3699,7 @@ function createLanguageStatusItem(id, selector) {
   let detail;
   let busy = false;
   let command;
+  let accessibilityInformation;
   let visible = true;
   let disposed = false;
 
@@ -3656,6 +3712,10 @@ function createLanguageStatusItem(id, selector) {
       tooltip: tooltipToString(detail || name || ''),
       command: commandToString(command),
       visible,
+      alignment: StatusBarAlignment.Left,
+      priority: 0,
+      name: String(name === undefined || name === null ? '' : name),
+      accessibilityInformation: accessibilityInformationPayload(accessibilityInformation),
     });
   };
 
@@ -3705,9 +3765,12 @@ function createLanguageStatusItem(id, selector) {
       emit();
     },
     get accessibilityInformation() {
-      return undefined;
+      return accessibilityInformation;
     },
-    set accessibilityInformation(_v) {},
+    set accessibilityInformation(v) {
+      accessibilityInformation = v;
+      emit();
+    },
     show() {
       if (disposed || visible) return;
       visible = true;
@@ -7399,118 +7462,431 @@ const workspace = {
   onWillRenameFiles: onWillRenameFilesEmitter.event,
 };
 
-function emitDiagnostics(uri, diagnostics) {
-  const path = pathOfUriOrPath(uri);
-  if (!path) return;
-  const list = (Array.isArray(diagnostics) ? diagnostics : []).map((diag) => {
-    const range = diag && diag.range ? diag.range : {};
-    const start = range.start || {};
-    const end = range.end || {};
-    let code;
-    if (diag && diag.code !== undefined && diag.code !== null) {
-      if (typeof diag.code === 'object' && diag.code.value !== undefined) {
-        code = String(diag.code.value);
-      } else {
-        code = String(diag.code);
-      }
-    }
-    return {
-      start: { line: Number(start.line) || 0, character: Number(start.character) || 0 },
-      end: { line: Number(end.line) || 0, character: Number(end.character) || 0 },
-      severity: diag && typeof diag.severity === 'number' ? diag.severity : 0,
-      message: diag && diag.message !== undefined ? String(diag.message) : '',
-      source: diag && diag.source !== undefined ? String(diag.source) : undefined,
-      code,
-    };
-  });
-  bridge.send({ type: 'diagnostics', path, diagnostics: list });
-  try {
-    onDidChangeDiagnosticsEmitter.fire({ uris: [asUriOrParse(path)] });
-  } catch (_err) {
-    // Listener failures must not break diagnostic publishing.
+const activeDiagnosticCollections = new Set();
+let generatedDiagnosticCollectionId = 0;
+
+function normalizeDiagnosticUri(value) {
+  let candidate = value;
+  if (
+    candidate &&
+    typeof candidate === 'object' &&
+    !(candidate instanceof Uri) &&
+    candidate.uri !== undefined
+  ) {
+    candidate = candidate.uri;
   }
+  let uri = uriFromUnknown(candidate);
+  if (!uri) {
+    const key =
+      candidate && typeof candidate.toString === 'function'
+        ? candidate.toString()
+        : String(candidate === undefined || candidate === null ? '' : candidate);
+    uri = Uri.parse(key);
+  }
+  return { key: uri.toString(), uri };
 }
 
-function diagnosticCollection(name) {
-  const map = new Map();
-  const paths = new Map();
-  let disposed = false;
-  const keyOf = (uri) => (uri && typeof uri.toString === 'function' ? uri.toString() : String(uri));
-  const remember = (uri) => {
-    const key = keyOf(uri);
-    const path = pathOfUriOrPath(uri);
-    if (path) paths.set(key, path);
-    return key;
+function normalizeDiagnosticCode(code) {
+  if (code === undefined || code === null) return undefined;
+  if (typeof code === 'object' && !Array.isArray(code)) {
+    const normalized = { ...code };
+    if (normalized.target !== undefined && normalized.target !== null) {
+      const target = uriFromUnknown(normalized.target);
+      if (target) normalized.target = target;
+    }
+    return normalized;
+  }
+  return code;
+}
+
+function normalizeDiagnosticRelatedInformation(info) {
+  if (!info || typeof info !== 'object') return info;
+  const rawLocation = info.location;
+  let location = rawLocation;
+  if (rawLocation && typeof rawLocation === 'object') {
+    const hasUri = rawLocation.uri !== undefined && rawLocation.uri !== null;
+    const hasRange = rawLocation.range !== undefined && rawLocation.range !== null;
+    if (hasUri && hasRange) {
+      const uriInfo = normalizeDiagnosticUri(rawLocation.uri);
+      let range;
+      try {
+        range = asRange(rawLocation.range);
+      } catch (_err) {
+        range = new Range(0, 0, 0, 0);
+      }
+      if (
+        !(rawLocation instanceof Location) ||
+        rawLocation.uri !== uriInfo.uri ||
+        rawLocation.range !== range
+      ) {
+        location = new Location(uriInfo.uri, range);
+      }
+    }
+  }
+  if (info instanceof DiagnosticRelatedInformation && info.location === location) {
+    return info;
+  }
+  return new DiagnosticRelatedInformation(location, info.message);
+}
+
+function normalizeDiagnostic(diag) {
+  const source = diag && typeof diag === 'object' ? diag : {};
+  let range;
+  try {
+    range =
+      source.range !== undefined && source.range !== null
+        ? asRange(source.range)
+        : new Range(0, 0, 0, 0);
+  } catch (_err) {
+    range = new Range(0, 0, 0, 0);
+  }
+  if (source instanceof Diagnostic && source.range instanceof Range) {
+    let needsClone = false;
+    if (Array.isArray(source.relatedInformation)) {
+      for (const info of source.relatedInformation) {
+        if (
+          !(info instanceof DiagnosticRelatedInformation) ||
+          !(info.location instanceof Location) ||
+          !(info.location.range instanceof Range) ||
+          !(info.location.uri instanceof Uri)
+        ) {
+          needsClone = true;
+          break;
+        }
+      }
+    }
+    if (!needsClone) return source;
+  }
+  const message =
+    source.message === undefined || source.message === null ? '' : String(source.message);
+  const severity =
+    typeof source.severity === 'number' && Number.isFinite(source.severity) ? source.severity : 0;
+  const normalized = new Diagnostic(range, message, severity);
+  normalized.source =
+    source.source === undefined || source.source === null ? undefined : String(source.source);
+  normalized.code = normalizeDiagnosticCode(source.code);
+  normalized.relatedInformation = Array.isArray(source.relatedInformation)
+    ? source.relatedInformation.map(normalizeDiagnosticRelatedInformation)
+    : undefined;
+  normalized.tags = Array.isArray(source.tags) ? source.tags.slice() : undefined;
+  return normalized;
+}
+
+function serializeDiagnosticForBridge(diag) {
+  const range = diag && diag.range ? diag.range : {};
+  const start = range.start || {};
+  const end = range.end || {};
+  let code;
+  if (diag && diag.code !== undefined && diag.code !== null) {
+    if (
+      typeof diag.code === 'object' &&
+      diag.code.value !== undefined &&
+      diag.code.value !== null
+    ) {
+      code = String(diag.code.value);
+    } else {
+      code = String(diag.code);
+    }
+  }
+  const severity =
+    diag && typeof diag.severity === 'number' && Number.isFinite(diag.severity)
+      ? Math.max(0, Math.min(255, Math.trunc(diag.severity)))
+      : 0;
+  const position = (value) => {
+    const line = Number(value && value.line);
+    const character = Number(value && value.character);
+    return {
+      line: Number.isFinite(line)
+        ? Math.max(0, Math.min(4294967295, Math.trunc(line)))
+        : 0,
+      character: Number.isFinite(character)
+        ? Math.max(0, Math.min(4294967295, Math.trunc(character)))
+        : 0,
+    };
   };
-  const notifyChanged = (uris) => {
-    if (uris.length === 0) return;
+  return {
+    start: position(start),
+    end: position(end),
+    severity,
+    message: diag && diag.message !== undefined && diag.message !== null ? String(diag.message) : '',
+    source:
+      diag && diag.source !== undefined && diag.source !== null
+        ? String(diag.source)
+        : undefined,
+    code,
+  };
+}
+
+function diagnosticSignature(diag) {
+  const range = diag && diag.range ? diag.range : {};
+  const start = range.start || {};
+  const end = range.end || {};
+  let code;
+  if (diag && diag.code && typeof diag.code === 'object') {
+    code = {
+      value:
+        diag.code.value === undefined || diag.code.value === null
+          ? null
+          : String(diag.code.value),
+      target:
+        diag.code.target === undefined || diag.code.target === null
+          ? null
+          : typeof diag.code.target.toString === 'function'
+            ? diag.code.target.toString()
+            : String(diag.code.target),
+    };
+  } else {
+    code =
+      diag && diag.code !== undefined && diag.code !== null ? String(diag.code) : null;
+  }
+  const relatedInformation =
+    diag && Array.isArray(diag.relatedInformation)
+      ? diag.relatedInformation.map((info) => {
+          const location = info && info.location ? info.location : {};
+          const locationRange = location.range || {};
+          const locationStart = locationRange.start || {};
+          const locationEnd = locationRange.end || {};
+          return {
+            uri:
+              location.uri === undefined || location.uri === null
+                ? null
+                : typeof location.uri.toString === 'function'
+                  ? location.uri.toString()
+                  : String(location.uri),
+            range: [
+              Number(locationStart.line) || 0,
+              Number(locationStart.character) || 0,
+              Number(locationEnd.line) || 0,
+              Number(locationEnd.character) || 0,
+            ],
+            message: info && info.message !== undefined ? String(info.message) : '',
+          };
+        })
+      : null;
+  return {
+    start: [Number(start.line) || 0, Number(start.character) || 0],
+    end: [Number(end.line) || 0, Number(end.character) || 0],
+    severity: diag && typeof diag.severity === 'number' ? diag.severity : 0,
+    message:
+      diag && diag.message !== undefined && diag.message !== null ? String(diag.message) : '',
+    source:
+      diag && diag.source !== undefined && diag.source !== null
+        ? String(diag.source)
+        : null,
+    code,
+    tags: diag && Array.isArray(diag.tags) ? diag.tags.slice() : null,
+    relatedInformation,
+  };
+}
+
+function aggregateDiagnosticsForKey(key) {
+  const list = [];
+  for (const state of activeDiagnosticCollections) {
+    const entries = state.map.get(key);
+    if (!entries || entries.length === 0) continue;
+    for (const diagnostic of entries) list.push(diagnostic);
+  }
+  return list;
+}
+
+function diagnosticUriForKey(key, preferredState, hints) {
+  if (hints && hints.has(key)) return hints.get(key);
+  if (preferredState && preferredState.uris.has(key)) {
+    return preferredState.uris.get(key);
+  }
+  for (const state of activeDiagnosticCollections) {
+    if (state.uris.has(key)) return state.uris.get(key);
+  }
+  return Uri.parse(key);
+}
+
+function runDiagnosticMutation(state, keys, hints, mutate) {
+  const orderedKeys = [];
+  const seen = new Set();
+  for (const key of keys) {
+    if (seen.has(key)) continue;
+    seen.add(key);
+    orderedKeys.push(key);
+  }
+  const before = new Map();
+  for (const key of orderedKeys) {
+    const list = aggregateDiagnosticsForKey(key);
+    before.set(key, JSON.stringify(list.map(diagnosticSignature)));
+  }
+  mutate();
+  const changed = [];
+  for (const key of orderedKeys) {
+    const list = aggregateDiagnosticsForKey(key);
+    const after = JSON.stringify(list.map(diagnosticSignature));
+    if (after === before.get(key)) continue;
+    changed.push({
+      key,
+      uri: diagnosticUriForKey(key, state, hints),
+      list,
+    });
+  }
+  for (const entry of changed) {
+    const path = pathOfUriOrPath(entry.uri);
+    if (!path) continue;
+    bridge.send({
+      type: 'diagnostics',
+      path,
+      diagnostics: entry.list.map(serializeDiagnosticForBridge),
+    });
+  }
+  if (changed.length > 0) {
+    const uris = [];
+    const seenUris = new Set();
+    for (const entry of changed) {
+      const uriKey =
+        entry.uri && typeof entry.uri.toString === 'function'
+          ? entry.uri.toString()
+          : entry.key;
+      if (seenUris.has(uriKey)) continue;
+      seenUris.add(uriKey);
+      uris.push(entry.uri);
+    }
     try {
       onDidChangeDiagnosticsEmitter.fire({ uris });
     } catch (_err) {
-      // Listener failures must not break diagnostic cleanup.
+      // Listener failures must not break diagnostic publishing.
     }
-  };
-  const clearOne = (key) => {
-    map.delete(key);
-    const path = paths.get(key);
-    paths.delete(key);
-    if (!path) return undefined;
-    bridge.send({ type: 'diagnostics', path, diagnostics: [] });
-    return asUriOrParse(path);
-  };
-  return {
-    name,
+  }
+  return changed;
+}
+
+function diagnosticCollection(name) {
+  const collectionName =
+    name === undefined || name === null || name === ''
+      ? `_generated_diagnostic_collection_name_#${generatedDiagnosticCollectionId++}`
+      : String(name);
+  const map = new Map();
+  const uris = new Map();
+  const onChangeEmitter = new EventEmitter();
+  const state = { map, uris };
+  activeDiagnosticCollections.add(state);
+  let disposed = false;
+
+  const collection = {
+    get name() {
+      return collectionName;
+    },
+    onDidChange: onChangeEmitter.event,
     set(uriOrEntries, diagnostics) {
       if (disposed) return;
+      if (uriOrEntries === undefined || uriOrEntries === null) {
+        collection.clear();
+        return;
+      }
       if (Array.isArray(uriOrEntries)) {
+        const hints = new Map();
+        const grouped = new Map();
         for (const pair of uriOrEntries) {
-          if (pair && pair[0] !== undefined) {
-            const key = remember(pair[0]);
-            const list = pair[1] || [];
-            map.set(key, list);
-            emitDiagnostics(pair[0], list);
+          if (!Array.isArray(pair) || pair[0] === undefined || pair[0] === null) continue;
+          const info = normalizeDiagnosticUri(pair[0]);
+          if (!grouped.has(info.key)) {
+            hints.set(info.key, info.uri);
+            grouped.set(info.key, []);
+          }
+          const target = grouped.get(info.key);
+          const incoming = pair[1];
+          if (incoming === undefined || incoming === null) {
+            target.length = 0;
+          } else if (Array.isArray(incoming)) {
+            for (const diagnostic of incoming) target.push(normalizeDiagnostic(diagnostic));
           }
         }
-      } else if (uriOrEntries !== undefined) {
-        const key = remember(uriOrEntries);
-        const list = diagnostics || [];
-        map.set(key, list);
-        emitDiagnostics(uriOrEntries, list);
+        const keys = Array.from(grouped.keys());
+        if (keys.length === 0) return;
+        runDiagnosticMutation(state, keys, hints, () => {
+          for (const key of keys) {
+            map.set(key, grouped.get(key));
+            uris.set(key, hints.get(key));
+          }
+        });
+        onChangeEmitter.fire(keys.map((key) => hints.get(key)));
+        return;
       }
+      const info = normalizeDiagnosticUri(uriOrEntries);
+      if (diagnostics === undefined || diagnostics === null) {
+        collection.delete(uriOrEntries);
+        return;
+      }
+      const list = Array.isArray(diagnostics)
+        ? diagnostics.map(normalizeDiagnostic)
+        : [];
+      const hints = new Map([[info.key, info.uri]]);
+      runDiagnosticMutation(state, [info.key], hints, () => {
+        map.set(info.key, list);
+        uris.set(info.key, info.uri);
+      });
+      onChangeEmitter.fire([info.uri]);
     },
     get(uri) {
-      return map.get(keyOf(uri));
+      if (disposed) return [];
+      const { key } = normalizeDiagnosticUri(uri);
+      const list = map.get(key);
+      return list ? list.slice() : [];
     },
     has(uri) {
-      return map.has(keyOf(uri));
+      if (disposed) return false;
+      const { key } = normalizeDiagnosticUri(uri);
+      return map.has(key);
     },
     delete(uri) {
       if (disposed) return;
-      const changed = clearOne(keyOf(uri));
-      if (changed) notifyChanged([changed]);
+      const info = normalizeDiagnosticUri(uri);
+      if (!map.has(info.key)) return;
+      const storedUri = uris.get(info.key) || info.uri;
+      const hints = new Map([[info.key, storedUri]]);
+      runDiagnosticMutation(state, [info.key], hints, () => {
+        map.delete(info.key);
+        uris.delete(info.key);
+      });
+      onChangeEmitter.fire([storedUri]);
     },
     clear() {
       if (disposed) return;
-      const changed = [];
-      for (const key of Array.from(map.keys())) {
-        const uri = clearOne(key);
-        if (uri) changed.push(uri);
-      }
-      paths.clear();
-      notifyChanged(changed);
+      const keys = Array.from(map.keys());
+      if (keys.length === 0) return;
+      const hints = new Map();
+      for (const key of keys) hints.set(key, uris.get(key) || Uri.parse(key));
+      runDiagnosticMutation(state, keys, hints, () => {
+        map.clear();
+        uris.clear();
+      });
+      onChangeEmitter.fire(keys.map((key) => hints.get(key)));
     },
     forEach(callback, thisArg) {
-      for (const [key, value] of map) {
-        callback.call(thisArg, Uri.parse(key), value, this);
+      if (disposed) return;
+      for (const [key, list] of map) {
+        callback.call(thisArg, uris.get(key) || Uri.parse(key), list.slice(), collection);
+      }
+    },
+    *[Symbol.iterator]() {
+      if (disposed) return;
+      for (const [key, list] of map) {
+        yield [uris.get(key) || Uri.parse(key), list.slice()];
       }
     },
     dispose() {
       if (disposed) return;
-      this.clear();
-      disposed = true;
-      paths.clear();
+      const keys = Array.from(map.keys());
+      const hints = new Map();
+      for (const key of keys) hints.set(key, uris.get(key) || Uri.parse(key));
+      runDiagnosticMutation(state, keys, hints, () => {
+        activeDiagnosticCollections.delete(state);
+        map.clear();
+        uris.clear();
+        disposed = true;
+      });
+      if (keys.length > 0) {
+        onChangeEmitter.fire(keys.map((key) => hints.get(key)));
+      }
+      onChangeEmitter.dispose();
     },
   };
+  return collection;
 }
 
 function registerLanguageProvider(kind, selector, provider, extra) {
@@ -7657,6 +8033,12 @@ const languages = {
     registerLanguageProvider('completion', selector, provider, { triggerCharacters }),
   registerInlineCompletionItemProvider: (selector, provider) =>
     registerLanguageProvider('inlineCompletion', selector, provider),
+  registerInlineValuesProvider: (_selector, provider) => {
+    if (!provider || typeof provider !== 'object') {
+      throw new Error('register inlineValues provider requires a provider object');
+    }
+    return noopDisposable();
+  },
   registerHoverProvider: (selector, provider) => registerLanguageProvider('hover', selector, provider),
   registerDefinitionProvider: (selector, provider) =>
     registerLanguageProvider('definition', selector, provider),
@@ -7724,6 +8106,29 @@ const languages = {
     return createLanguageStatusItem(id, selector);
   },
   createDiagnosticCollection: diagnosticCollection,
+  getDiagnostics(resource) {
+    if (resource !== undefined && resource !== null) {
+      const { key } = normalizeDiagnosticUri(resource);
+      return aggregateDiagnosticsForKey(key);
+    }
+    const index = new Map();
+    const results = [];
+    for (const state of activeDiagnosticCollections) {
+      for (const [key, list] of state.map) {
+        if (!list || list.length === 0) continue;
+        let entryIndex = index.get(key);
+        if (entryIndex === undefined) {
+          entryIndex = results.length;
+          index.set(key, entryIndex);
+          const uri = state.uris.get(key) || diagnosticUriForKey(key, state);
+          results.push([uri, []]);
+        }
+        const target = results[entryIndex][1];
+        for (const diagnostic of list) target.push(diagnostic);
+      }
+    }
+    return results;
+  },
   setLanguageConfiguration(language, configuration) {
     const languageId = typeof language === 'string' ? language.trim() : '';
     if (!languageId) return noopDisposable();
@@ -8789,6 +9194,7 @@ const api = {
   DeclarationCoverage,
   FileCoverage,
   Diagnostic,
+  DiagnosticRelatedInformation,
   CancellationError,
   CancellationTokenSource,
   StatusBarAlignment,

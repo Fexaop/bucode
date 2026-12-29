@@ -751,6 +751,17 @@ pub struct ExtDiagnostic {
     pub code: Option<String>,
 }
 
+/// Screen-reader metadata attached to an extension status bar item
+/// (`StatusBarItem.accessibilityInformation`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtAccessibilityInformation {
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub role: Option<String>,
+}
+
 /// One item shown in an extension UI prompt (`window.showQuickPick` /
 /// `window.showInformationMessage` with actions).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1296,6 +1307,14 @@ StatusBar {
         tooltip: Option<String>,
         command: Option<String>,
         visible: bool,
+        /// VS Code `StatusBarAlignment`: 1 = left, 2 = right.
+        alignment: i32,
+        /// Higher priority items are placed further left within their group.
+        priority: i32,
+        color: Option<String>,
+        background_color: Option<String>,
+        name: String,
+        accessibility_information: Option<ExtAccessibilityInformation>,
     },
     /// Edits requested by `activeTextEditor.edit(...)`. Positions are 0-based
     /// line/character; `insert` has `start == end`.
@@ -3017,6 +3036,10 @@ struct RawShowInputBox {
     password: bool,
 }
 
+fn default_status_bar_alignment() -> i32 {
+    1
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawStatusBar {
@@ -3030,6 +3053,18 @@ struct RawStatusBar {
     command: Option<String>,
     #[serde(default)]
     visible: bool,
+    #[serde(default = "default_status_bar_alignment")]
+    alignment: i32,
+    #[serde(default)]
+    priority: i32,
+    #[serde(default)]
+    color: Option<String>,
+    #[serde(default)]
+    background_color: Option<String>,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    accessibility_information: Option<ExtAccessibilityInformation>,
 }
 
 #[derive(Deserialize)]
@@ -3736,6 +3771,12 @@ fn parse_event(value: Value) -> Result<Option<ExtHostEvent>, String> {
                 tooltip: raw.tooltip,
                 command: raw.command,
                 visible: raw.visible,
+                alignment: if raw.alignment == 2 { 2 } else { 1 },
+                priority: raw.priority,
+                color: raw.color,
+                background_color: raw.background_color,
+                name: raw.name,
+                accessibility_information: raw.accessibility_information,
             }
         }
         "createTerminal" => {
@@ -4961,7 +5002,7 @@ mod tests {
             other => panic!("expected ContextKey, got {other:?}"),
         }
 
-        // statusBar
+        // statusBar (minimal payload: safe defaults)
         let event = parse_event(json!({
             "type": "statusBar",
             "id": "myStatus",
@@ -4975,11 +5016,68 @@ mod tests {
                 id,
                 text,
                 visible,
+                alignment,
+                priority,
+                color,
+                background_color,
+                name,
+                accessibility_information,
                 ..
             } => {
                 assert_eq!(id, "myStatus");
                 assert_eq!(text, "hello");
                 assert!(visible);
+                assert_eq!(alignment, 1);
+                assert_eq!(priority, 0);
+                assert_eq!(color, None);
+                assert_eq!(background_color, None);
+                assert_eq!(name, "");
+                assert_eq!(accessibility_information, None);
+            }
+            other => panic!("expected StatusBar, got {other:?}"),
+        }
+
+        // statusBar (full payload including accessibility metadata)
+        let event = parse_event(json!({
+            "type": "statusBar",
+            "id": "myStatus",
+            "text": "hello",
+            "tooltip": "tip",
+            "command": "cmd",
+            "visible": true,
+            "alignment": 2,
+            "priority": 100,
+            "color": "statusBarItem.errorForeground",
+            "backgroundColor": "#112233",
+            "name": "My Status",
+            "accessibilityInformation": { "label": "Status", "role": "button" }
+        }))
+        .unwrap()
+        .unwrap();
+        match event {
+            ExtHostEvent::StatusBar {
+                id,
+                tooltip,
+                command,
+                alignment,
+                priority,
+                color,
+                background_color,
+                name,
+                accessibility_information,
+                ..
+            } => {
+                assert_eq!(id, "myStatus");
+                assert_eq!(tooltip.as_deref(), Some("tip"));
+                assert_eq!(command.as_deref(), Some("cmd"));
+                assert_eq!(alignment, 2);
+                assert_eq!(priority, 100);
+                assert_eq!(color.as_deref(), Some("statusBarItem.errorForeground"));
+                assert_eq!(background_color.as_deref(), Some("#112233"));
+                assert_eq!(name, "My Status");
+                let accessibility = accessibility_information.expect("accessibility info");
+                assert_eq!(accessibility.label, "Status");
+                assert_eq!(accessibility.role.as_deref(), Some("button"));
             }
             other => panic!("expected StatusBar, got {other:?}"),
         }

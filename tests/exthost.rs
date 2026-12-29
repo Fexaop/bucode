@@ -1599,6 +1599,519 @@ exports.activate = function (context) {
 }
 
 #[test]
+fn diagnostics_collection_aggregation_and_queries_match_vscode() {
+    let root = temp_root("diagnostics-api");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    let source = r#"
+const vscode = require('vscode');
+const path = require('path');
+
+exports.activate = function (context) {
+  context.subscriptions.push(vscode.commands.registerCommand('diag.run', function () {
+    const assert = (cond, msg) => { if (!cond) throw new Error('assert: ' + msg); };
+    const root = vscode.workspace.rootPath;
+    const A = vscode.Uri.file(path.join(root, 'a.py'));
+    const B = vscode.Uri.file(path.join(root, 'b.py'));
+    const C = vscode.Uri.file(path.join(root, 'c.py'));
+    const T = vscode.Uri.file(path.join(root, 'target.py'));
+    const changes = [];
+    const sub = vscode.languages.onDidChangeDiagnostics((e) => {
+      changes.push(e.uris.map((u) => path.basename(u.fsPath)).sort().join(','));
+    });
+    const names = () => vscode.languages.getDiagnostics()
+      .map(([uri, list]) => path.basename(uri.fsPath) + ':' + list.map((d) => d.message).join('|'))
+      .sort()
+      .join(';');
+
+    assert(vscode.languages.getDiagnostics().length === 0, 'initial global empty');
+    assert(vscode.languages.getDiagnostics(A).length === 0, 'initial resource empty');
+    const c1 = vscode.languages.createDiagnosticCollection('one');
+    const c2 = vscode.languages.createDiagnosticCollection('two');
+
+    const d1 = new vscode.Diagnostic(
+      new vscode.Range(0, 0, 0, 3),
+      'first',
+      vscode.DiagnosticSeverity.Warning
+    );
+    d1.source = 'pylance';
+    d1.code = { value: 'P1', target: T };
+    d1.tags = [vscode.DiagnosticTag.Unnecessary];
+    d1.relatedInformation = [
+      new vscode.DiagnosticRelatedInformation(
+        new vscode.Location(B, new vscode.Range(1, 0, 1, 2)),
+        'related'
+      )
+    ];
+
+    c1.set(A, [d1]);
+    assert(changes[changes.length - 1] === 'a.py', 'first set event');
+    const check = vscode.languages.getDiagnostics(A);
+    assert(check.length === 1, 'resource len 1');
+    assert(check[0] instanceof vscode.Diagnostic, 'Diagnostic instance');
+    assert(check[0].range instanceof vscode.Range, 'Range instance');
+    assert(check[0].severity === vscode.DiagnosticSeverity.Warning, 'severity');
+    assert(check[0].message === 'first', 'message');
+    assert(check[0].source === 'pylance', 'source');
+    assert(check[0].code && check[0].code.value === 'P1', 'code value');
+    assert(check[0].code.target instanceof vscode.Uri, 'code target instance');
+    assert(check[0].code.target.toString() === T.toString(), 'code target');
+    assert(
+      Array.isArray(check[0].tags) && check[0].tags[0] === vscode.DiagnosticTag.Unnecessary,
+      'tags'
+    );
+    assert(check[0].relatedInformation.length === 1, 'related len');
+    const rel = check[0].relatedInformation[0];
+    assert(rel instanceof vscode.DiagnosticRelatedInformation, 'related instance');
+    assert(rel.message === 'related', 'related message');
+    assert(rel.location instanceof vscode.Location, 'location instance');
+    assert(rel.location.uri.toString() === B.toString(), 'related uri');
+    assert(rel.location.range instanceof vscode.Range, 'related range');
+    const globalOne = vscode.languages.getDiagnostics();
+    assert(globalOne.length === 1, 'global len 1');
+    assert(globalOne[0][0] instanceof vscode.Uri, 'global uri instance');
+    assert(globalOne[0][0].toString() === A.toString(), 'global uri');
+    assert(globalOne[0][1].length === 1, 'global diag len');
+
+    let count = changes.length;
+    c1.set(A, []);
+    assert(changes.length === count + 1 && changes[changes.length - 1] === 'a.py', 'empty set event');
+    assert(vscode.languages.getDiagnostics(A).length === 0, 'empty set clear');
+    assert(vscode.languages.getDiagnostics().length === 0, 'empty set global');
+    count = changes.length;
+    c1.set(A, []);
+    assert(changes.length === count, 'redundant empty set silent');
+    c1.delete(A);
+    assert(changes.length === count, 'delete empty silent');
+    c1.delete(A);
+    assert(changes.length === count, 'delete absent silent');
+
+    c1.set(A, [d1]);
+    const d2 = new vscode.Diagnostic(
+      new vscode.Range(2, 0, 2, 4),
+      'second',
+      vscode.DiagnosticSeverity.Error
+    );
+    d2.source = 'ruff';
+    c2.set(A, [d2]);
+    const both = vscode.languages.getDiagnostics(A);
+    assert(both.length === 2, 'duplicates across collections');
+    assert(both[0].message === 'first' && both[1].message === 'second', 'collection order');
+    assert(vscode.languages.getDiagnostics().length === 1, 'single global uri');
+    assert(vscode.languages.getDiagnostics()[0][1].length === 2, 'global duplicates');
+
+    count = changes.length;
+    c1.set(B, []);
+    assert(changes.length === count, 'empty set on fresh uri silent');
+    assert(names() === 'a.py:first|second', 'empty entry filtered from global: ' + names());
+
+    const d3 = new vscode.Diagnostic(
+      new vscode.Range(0, 0, 0, 1),
+      'discarded',
+      vscode.DiagnosticSeverity.Information
+    );
+    const d4 = new vscode.Diagnostic(
+      new vscode.Range(0, 0, 0, 1),
+      'discarded2',
+      vscode.DiagnosticSeverity.Information
+    );
+    const d5 = new vscode.Diagnostic(
+      new vscode.Range(0, 0, 0, 2),
+      'batch',
+      vscode.DiagnosticSeverity.Hint
+    );
+    const d6 = new vscode.Diagnostic(
+      new vscode.Range(0, 0, 0, 2),
+      'third',
+      vscode.DiagnosticSeverity.Information
+    );
+    c1.set([
+      [B, [d3]],
+      [B, [d4]],
+      [B, undefined],
+      [B, [d5]],
+      [C, [d6]],
+    ]);
+    assert(
+      changes[changes.length - 1] === 'b.py,c.py',
+      'entries batched event: ' + changes.join('/')
+    );
+    assert(
+      vscode.languages.getDiagnostics(B).length === 1 &&
+        vscode.languages.getDiagnostics(B)[0].message === 'batch',
+      'entries duplicate concat/reset'
+    );
+    assert(
+      vscode.languages.getDiagnostics(C).length === 1 &&
+        vscode.languages.getDiagnostics(C)[0].message === 'third',
+      'entries c'
+    );
+    assert(names() === 'a.py:first|second;b.py:batch;c.py:third', 'names after entries: ' + names());
+
+    c1.set(B, [d6]);
+    assert(vscode.languages.getDiagnostics(B)[0].message === 'third', 'single replacement');
+    assert(changes[changes.length - 1] === 'b.py', 'replacement event');
+
+    c1.delete(C);
+    assert(changes[changes.length - 1] === 'c.py', 'delete event');
+    assert(vscode.languages.getDiagnostics(C).length === 0, 'delete gone');
+
+    c1.delete(A);
+    assert(changes[changes.length - 1] === 'a.py', 'delete one collection event');
+    const remaining = vscode.languages.getDiagnostics(A);
+    assert(remaining.length === 1 && remaining[0].message === 'second', 'other collection remains');
+    assert(vscode.languages.getDiagnostics().length === 2, 'global has a and b');
+
+    c2.clear();
+    assert(changes[changes.length - 1] === 'a.py', 'clear event');
+    assert(vscode.languages.getDiagnostics(A).length === 0, 'clear A');
+    assert(vscode.languages.getDiagnostics().length === 1, 'only b remains');
+    count = changes.length;
+    c2.clear();
+    assert(changes.length === count, 'empty clear silent');
+
+    c1.set(C, [d6]);
+    const d7 = new vscode.Diagnostic(
+      new vscode.Range(0, 0, 0, 3),
+      'two-c',
+      vscode.DiagnosticSeverity.Hint
+    );
+    c2.set(C, [d7]);
+    assert(vscode.languages.getDiagnostics(C).length === 2, 'dispose setup');
+    c1.dispose();
+    const afterDisposeOne = vscode.languages.getDiagnostics(C);
+    assert(
+      afterDisposeOne.length === 1 && afterDisposeOne[0].message === 'two-c',
+      'dispose removes one collection'
+    );
+    assert(changes[changes.length - 1] === 'b.py,c.py', 'dispose one event');
+    c2.dispose();
+    assert(vscode.languages.getDiagnostics(C).length === 0, 'dispose removes all');
+    assert(vscode.languages.getDiagnostics().length === 0, 'final global empty');
+    assert(changes[changes.length - 1] === 'c.py', 'dispose final event');
+
+    sub.dispose();
+    vscode.window.showInformationMessage('diag:report:' + JSON.stringify({ changes: changes }));
+  }));
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "diag-ext",
+        &json!({
+            "name": "diag-ext",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "index.js",
+            "activationEvents": ["onCommand:diag.run"],
+            "contributes": { "commands": [{ "command": "diag.run", "title": "Diag Run" }] }
+        }),
+        "index.js",
+        source,
+    );
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace.clone()),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    h.wait_ready(timeout);
+    let (ok, error, _) = execute_command_result(&mut h, "diag.run", 41, timeout);
+    assert!(ok, "diag.run failed: {error:?}");
+    let report = wait_info_message(&mut h, timeout, "diag:report:");
+    let report: Value =
+        serde_json::from_str(report.trim_start_matches("diag:report:")).expect("diag report JSON");
+    assert_eq!(
+        report["changes"],
+        json!([
+            "a.py",
+            "a.py",
+            "a.py",
+            "a.py",
+            "b.py,c.py",
+            "b.py",
+            "c.py",
+            "a.py",
+            "a.py",
+            "c.py",
+            "c.py",
+            "b.py,c.py",
+            "c.py",
+        ])
+    );
+
+    let diagnostics: Vec<(&Path, Vec<&str>)> = h
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            ExtHostEvent::Diagnostics { path, diagnostics } => Some((
+                path.as_path(),
+                diagnostics.iter().map(|d| d.message.as_str()).collect::<Vec<_>>(),
+            )),
+            _ => None,
+        })
+        .collect();
+    let first_b = diagnostics
+        .iter()
+        .find(|(path, _)| path.file_name().and_then(|name| name.to_str()) == Some("b.py"))
+        .expect("diagnostics for b.py");
+    assert_eq!(first_b.1, vec!["batch"]);
+    assert!(diagnostics.iter().any(|(path, messages)| {
+        path.file_name().and_then(|name| name.to_str()) == Some("a.py")
+            && messages.as_slice() == ["first", "second"]
+    }));
+    assert!(diagnostics.iter().any(|(path, messages)| {
+        path.file_name().and_then(|name| name.to_str()) == Some("c.py")
+            && messages.as_slice() == ["third", "two-c"]
+    }));
+    for filename in ["a.py", "b.py", "c.py"] {
+        let last = diagnostics
+            .iter()
+            .rev()
+            .find(|(path, _)| path.file_name().and_then(|name| name.to_str()) == Some(filename))
+            .unwrap_or_else(|| panic!("missing diagnostics events for {filename}"));
+        assert!(
+            last.1.is_empty(),
+            "last diagnostics for {filename} should clear: {last:?}"
+        );
+    }
+    let _ = workspace;
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+}
+
+#[test]
+fn status_bar_payload_includes_alignment_priority_colors_and_accessibility() {
+    let root = temp_root("status-bar-payload");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    let source = r#"
+const vscode = require('vscode');
+
+exports.activate = function (context) {
+  context.subscriptions.push(vscode.commands.registerCommand('statusbar.run', function () {
+    const assert = (cond, msg) => { if (!cond) throw new Error('assert: ' + msg); };
+    const explicit = vscode.window.createStatusBarItem(
+      'acme.status',
+      vscode.StatusBarAlignment.Right,
+      42
+    );
+    assert(explicit.id === 'acme.status', 'explicit id');
+    assert(explicit.alignment === vscode.StatusBarAlignment.Right, 'explicit alignment');
+    assert(explicit.priority === 42, 'explicit priority');
+    explicit.name = 'Acme';
+    explicit.accessibilityInformation = { label: 'Acme status', role: 'button' };
+    explicit.color = new vscode.ThemeColor('statusBarItem.errorForeground');
+    explicit.backgroundColor = '#112233';
+    explicit.tooltip = 'Acme tooltip';
+    explicit.command = 'acme.open';
+    explicit.text = 'Acme $(beaker)';
+    explicit.show();
+    explicit.name = 'Acme Updated';
+    explicit.accessibilityInformation = { label: 'Acme updated', role: 'status' };
+    explicit.text = 'Acme Updated';
+    explicit.dispose();
+
+    const generated = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 7);
+    assert(generated.alignment === vscode.StatusBarAlignment.Left, 'generated alignment');
+    assert(generated.priority === 7, 'generated priority');
+    assert(generated.id.startsWith('statusbar.'), 'generated id');
+    generated.text = 'Generated';
+    generated.color = '#abcdef';
+    generated.show();
+    generated.hide();
+    generated.dispose();
+
+    const lang = vscode.languages.createLanguageStatusItem('acme.lang', { language: '*' });
+    lang.name = 'Acme Lang';
+    lang.accessibilityInformation = { label: 'Acme language status', role: 'status' };
+    lang.text = 'Lang ready';
+    lang.show();
+    lang.dispose();
+
+    vscode.window.showInformationMessage('statusbar:report:' + JSON.stringify({
+      explicitId: explicit.id,
+      generatedId: generated.id
+    }));
+  }));
+};
+"#;
+    write_extension(
+        &extensions_dir,
+        "status-ext",
+        &json!({
+            "name": "status-ext",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "index.js",
+            "activationEvents": ["onCommand:statusbar.run"],
+            "contributes": { "commands": [{ "command": "statusbar.run", "title": "Status Run" }] }
+        }),
+        "index.js",
+        source,
+    );
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    h.wait_ready(timeout);
+    let (ok, error, _) = execute_command_result(&mut h, "statusbar.run", 52, timeout);
+    assert!(ok, "statusbar.run failed: {error:?}");
+    let report = wait_info_message(&mut h, timeout, "statusbar:report:");
+    let report: Value = serde_json::from_str(report.trim_start_matches("statusbar:report:"))
+        .expect("status bar report JSON");
+    assert_eq!(report["explicitId"], "acme.status");
+    let generated_id = report["generatedId"]
+        .as_str()
+        .expect("generated status bar id");
+    assert!(generated_id.starts_with("statusbar."));
+
+    let explicit_events: Vec<&ExtHostEvent> = h
+        .events
+        .iter()
+        .filter(|event| matches!(event, ExtHostEvent::StatusBar { id, .. } if id == "acme.status"))
+        .collect();
+    assert!(!explicit_events.is_empty(), "expected explicit status bar events");
+    let mut saw_visible_final = false;
+    for event in &explicit_events {
+        match event {
+            ExtHostEvent::StatusBar {
+                alignment, priority, ..
+            } => {
+                assert_eq!(*alignment, 2);
+                assert_eq!(*priority, 42);
+            }
+            _ => unreachable!(),
+        }
+        if let ExtHostEvent::StatusBar {
+            text,
+            tooltip,
+            command,
+            visible,
+            color,
+            background_color,
+            name,
+            accessibility_information,
+            ..
+        } = event
+        {
+            if *visible && text == "Acme Updated" {
+                assert_eq!(tooltip.as_deref(), Some("Acme tooltip"));
+                assert_eq!(command.as_deref(), Some("acme.open"));
+                assert_eq!(color.as_deref(), Some("statusBarItem.errorForeground"));
+                assert_eq!(background_color.as_deref(), Some("#112233"));
+                assert_eq!(name.as_str(), "Acme Updated");
+                let accessibility = accessibility_information
+                    .as_ref()
+                    .expect("accessibility information");
+                assert_eq!(accessibility.label, "Acme updated");
+                assert_eq!(accessibility.role.as_deref(), Some("status"));
+                saw_visible_final = true;
+            }
+        }
+    }
+    assert!(saw_visible_final, "final visible payload should include all fields");
+    let last = explicit_events.last().unwrap();
+    match last {
+        ExtHostEvent::StatusBar {
+            text,
+            tooltip,
+            command,
+            visible,
+            alignment,
+            priority,
+            color,
+            background_color,
+            name,
+            accessibility_information,
+            ..
+        } => {
+            assert!(!*visible);
+            assert_eq!(text.as_str(), "Acme Updated");
+            assert_eq!(tooltip.as_deref(), Some("Acme tooltip"));
+            assert_eq!(command.as_deref(), Some("acme.open"));
+            assert_eq!(*alignment, 2);
+            assert_eq!(*priority, 42);
+            assert_eq!(color.as_deref(), Some("statusBarItem.errorForeground"));
+            assert_eq!(background_color.as_deref(), Some("#112233"));
+            assert_eq!(name.as_str(), "Acme Updated");
+            let accessibility = accessibility_information
+                .as_ref()
+                .expect("dispose accessibility information");
+            assert_eq!(accessibility.label, "Acme updated");
+            assert_eq!(accessibility.role.as_deref(), Some("status"));
+        }
+        _ => unreachable!(),
+    }
+
+    let generated_events: Vec<&ExtHostEvent> = h
+        .events
+        .iter()
+        .filter(|event| matches!(event, ExtHostEvent::StatusBar { id, .. } if id == generated_id))
+        .collect();
+    assert!(!generated_events.is_empty(), "expected generated status bar events");
+    assert!(generated_events.iter().any(|event| matches!(
+        event,
+        ExtHostEvent::StatusBar {
+            text,
+            visible,
+            alignment,
+            priority,
+            color,
+            name,
+            accessibility_information,
+            ..
+        } if *visible
+            && text == "Generated"
+            && *alignment == 1
+            && *priority == 7
+            && color.as_deref() == Some("#abcdef")
+            && name.is_empty()
+            && accessibility_information.is_none()
+    )));
+
+    let lang_events: Vec<&ExtHostEvent> = h
+        .events
+        .iter()
+        .filter(|event| matches!(event, ExtHostEvent::StatusBar { id, .. } if id.starts_with("langstatus.")))
+        .collect();
+    let last_lang = lang_events.last().expect("language status events");
+    match last_lang {
+        ExtHostEvent::StatusBar {
+            text,
+            visible,
+            alignment,
+            priority,
+            color,
+            background_color,
+            name,
+            accessibility_information,
+            ..
+        } => {
+            assert!(!*visible);
+            assert_eq!(text.as_str(), "Lang ready");
+            assert_eq!(*alignment, 1);
+            assert_eq!(*priority, 0);
+            assert_eq!(color, &None);
+            assert_eq!(background_color, &None);
+            assert_eq!(name.as_str(), "Acme Lang");
+            let accessibility = accessibility_information
+                .as_ref()
+                .expect("language status accessibility information");
+            assert_eq!(accessibility.label, "Acme language status");
+            assert_eq!(accessibility.role.as_deref(), Some("status"));
+        }
+        _ => unreachable!(),
+    }
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+}
+
+#[test]
 fn disabled_extensions_are_listed_without_commands_or_activation() {
     let root = temp_root("disabled-ext");
     let extensions_dir = root.join("extensions");
