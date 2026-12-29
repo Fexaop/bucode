@@ -794,6 +794,14 @@ pub enum LspRequestTag {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LspRefreshKind {
+    SemanticTokens,
+    InlayHints,
+    CodeLenses,
+    FoldingRanges,
+}
+
 #[derive(Clone, Debug)]
 pub enum LspEvent {
     Started { client: LspClient },
@@ -810,6 +818,9 @@ pub enum LspEvent {
     Log {
         level: i64,
         message: String,
+    },
+    Refresh {
+        kind: LspRefreshKind,
     },
     Exited { code: Option<i32> },
 }
@@ -3195,6 +3206,16 @@ fn handle_incoming(shared: &Arc<Shared>, msg: &Message, callback: &LspCallback) 
     match msg {
         Message::Request(req) => {
             // Server -> client request: answer with the least surprising default.
+            let refresh = match req.method.as_str() {
+                "workspace/semanticTokens/refresh" => Some(LspRefreshKind::SemanticTokens),
+                "workspace/inlayHint/refresh" => Some(LspRefreshKind::InlayHints),
+                "workspace/codeLens/refresh" => Some(LspRefreshKind::CodeLenses),
+                "workspace/foldingRange/refresh" => Some(LspRefreshKind::FoldingRanges),
+                _ => None,
+            };
+            if let Some(kind) = refresh {
+                callback(LspEvent::Refresh { kind });
+            }
             let result = match req.method.as_str() {
                 "workspace/configuration" => {
                     let n = serde_json::from_value::<lsp_types::ConfigurationParams>(

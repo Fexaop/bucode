@@ -23,7 +23,7 @@ use crate::model::syntax::{Language, TokenKind};
 use crate::model::viewmap::WrapLayout;
 use crate::services::lsp::{
     CompletionItem, Diagnostic, LspCallback, LspClient, LspEvent, LspLocation, LspPosition,
-    LspRange, LspRequestTag, MAX_COMPLETION_ITEMS, ResourceOperationKind, ServerSpec,
+    LspRange, LspRefreshKind, LspRequestTag, MAX_COMPLETION_ITEMS, ResourceOperationKind, ServerSpec,
     SignatureHelpData, TextEdit, WorkspaceEdit, command_available, parse_code_action,
     parse_code_actions,
     parse_color_informations, parse_color_presentations, parse_completion_list,
@@ -644,6 +644,24 @@ impl Workbench {
         }
     }
 
+    /// A language server asked the client to re-pull cached document data.
+    /// Clear the matching single-slot request trackers and poll immediately
+    /// when the refreshed language is active so the next response replaces
+    /// the overlay even if the document version did not change.
+    fn on_lsp_refresh(&mut self, lang: Language, kind: LspRefreshKind) {
+        match kind {
+            LspRefreshKind::SemanticTokens => self.lsp_semantic_tokens_requested = None,
+            LspRefreshKind::InlayHints => self.lsp_inlay_hints_requested = None,
+            LspRefreshKind::CodeLenses => self.lsp_code_lenses_requested = None,
+            LspRefreshKind::FoldingRanges => self.fold_ranges_requested = None,
+        }
+        let active_lang = self.active.map(|idx| self.docs[idx].doc.language);
+        if active_lang == Some(lang) {
+            self.refresh_active_wrap();
+            self.poll_document_language_features();
+        }
+    }
+
     pub(super) fn on_lsp_event(
         &mut self,
         lang: Language,
@@ -717,6 +735,7 @@ impl Workbench {
                 }
                 self.push_output(message);
             }
+            LspEvent::Refresh { kind } => self.on_lsp_refresh(lang, kind),
             LspEvent::Exited { code } => {
                 let was_spawning = self.lsp_spawning.remove(&lang);
                 let client = self.lsp_clients.remove(&lang);

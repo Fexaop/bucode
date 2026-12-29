@@ -23513,3 +23513,101 @@ fn lsp_code_action_resolve_applies_resolved_edit() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+#[test]
+fn lsp_server_refresh_requests_repoll_document_features() {
+    let dir = temp_dir("lsp-refresh");
+    let file = dir.join("sample.py");
+    std::fs::write(
+        &file,
+        "let value = 1\ndef alpha():\n    let other = 2\nfn refresh() {\n}\n",
+    )
+    .unwrap();
+    let cfg = temp_config("lsp-refresh");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_lsp.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.lspServers": {{ "python": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.simulate_key_with(w, "", "s", true, false);
+        cx.draw(w);
+        let got = pump_until(cx, w, &h, timeout, |wb| {
+            let v = wb.docs[0].doc.version;
+            wb.docs[0].provider_fold_ranges == vec![(1, 2)]
+                && wb.docs[0]
+                    .inlay_hints
+                    .as_ref()
+                    .is_some_and(|(hv, hints)| *hv == v && hints.len() == 2)
+                && wb.docs[0]
+                    .code_lenses
+                    .as_ref()
+                    .is_some_and(|(lv, lenses)| *lv == v && lenses.len() == 1)
+                && wb.docs[0]
+                    .semantic_tokens
+                    .as_ref()
+                    .is_some_and(|(sv, spans)| *sv == v && !spans.is_empty())
+        });
+        assert!(
+            got,
+            "initial document features did not arrive; status={:?}",
+            wb(&h, cx).status_message
+        );
+        let version_before = wb(&h, cx).docs[0].doc.version;
+
+        cx.draw(w);
+        let lens = cx.element_bounds(w, "code-lens-3-0").unwrap();
+        cx.simulate_click(w, lens.origin.x + 8.0, lens.origin.y + 8.0);
+        cx.draw(w);
+        let refreshed = pump_until(cx, w, &h, timeout, |wb| {
+            let output = &wb.lsp_output;
+            ["910", "911", "912", "913"].iter().all(|id| {
+                output
+                    .iter()
+                    .any(|line| line.starts_with(&format!("refresh-reply:{id}:")))
+            }) && output
+                .iter()
+                .filter(|line| *line == "request:textDocument/inlayHint")
+                .count()
+                >= 2
+                && output
+                    .iter()
+                    .filter(|line| *line == "request:textDocument/codeLens")
+                    .count()
+                    >= 2
+                && output
+                    .iter()
+                    .filter(|line| *line == "request:textDocument/semanticTokens/full")
+                    .count()
+                    >= 2
+                && output
+                    .iter()
+                    .filter(|line| *line == "request:textDocument/foldingRange")
+                    .count()
+                    >= 2
+        });
+        assert!(
+            refreshed,
+            "refresh requests did not repoll features; output={:?} status={:?}",
+            wb(&h, cx).lsp_output,
+            wb(&h, cx).status_message
+        );
+        assert_eq!(wb(&h, cx).docs[0].doc.version, version_before);
+        let v = wb(&h, cx).docs[0].doc.version;
+        assert!(wb(&h, cx).docs[0]
+            .inlay_hints
+            .as_ref()
+            .is_some_and(|(hv, hints)| *hv == v && hints.len() == 2));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}

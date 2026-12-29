@@ -259,6 +259,8 @@ def handle(msg):
         # Response to our workspace/configuration request.
         if mid == 900:
             log("config-reply:" + json.dumps(msg.get("result")))
+        if mid in (910, 911, 912, 913):
+            log("refresh-reply:" + str(mid) + ":" + json.dumps(msg.get("result")))
         return
 
     if method == "initialize":
@@ -583,6 +585,7 @@ def handle(msg):
         return
 
     if method == "textDocument/foldingRange":
+        log("request:textDocument/foldingRange")
         uri = params["textDocument"]["uri"]
         doc = DOCS.get(uri, {"text": ""})
         lines = split_lines(doc["text"])
@@ -606,6 +609,7 @@ def handle(msg):
         return
 
     if method == "textDocument/semanticTokens/full":
+        log("request:textDocument/semanticTokens/full")
         uri = params["textDocument"]["uri"]
         doc = DOCS.get(uri, {"text": ""})
         keywords = {"def", "return", "class", "if", "else", "for", "in", "import", "from", "as", "True", "False", "None"}
@@ -650,6 +654,7 @@ def handle(msg):
         return
 
     if method == "textDocument/inlayHint":
+        log("request:textDocument/inlayHint")
         uri = params["textDocument"]["uri"]
         doc = DOCS.get(uri, {"text": ""})
         hints = []
@@ -667,6 +672,7 @@ def handle(msg):
         return
 
     if method == "textDocument/codeLens":
+        log("request:textDocument/codeLens")
         uri = params["textDocument"]["uri"]
         doc = DOCS.get(uri, {"text": ""})
         lenses = []
@@ -693,6 +699,15 @@ def handle(msg):
         command = params.get("command", "")
         arguments = params.get("arguments", [])
         log("command:" + str(command) + ":" + json.dumps(arguments))
+        if command == "mock.run" and "refresh" in arguments:
+            for rid, method_name in (
+                (910, "workspace/semanticTokens/refresh"),
+                (911, "workspace/inlayHint/refresh"),
+                (912, "workspace/codeLens/refresh"),
+                (913, "workspace/foldingRange/refresh"),
+            ):
+                send({"jsonrpc": "2.0", "id": rid, "method": method_name})
+                log("refresh-sent:" + method_name)
         send({"jsonrpc": "2.0", "id": mid, "result": None})
         return
 
