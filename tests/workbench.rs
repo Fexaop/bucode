@@ -18577,3 +18577,78 @@ fn multi_cursor_indent_selections_empty_lines_and_tab() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+#[test]
+fn find_next_and_previous_with_f3() {
+    let dir = temp_dir("find-next");
+    let file = dir.join("sample.txt");
+    std::fs::write(&file, "alpha beta\nbeta gamma\nbeta beta\n").unwrap();
+    Application::headless().run(|cx| {
+        let h = open(cx, Some(&file));
+        let w = h.id;
+
+        // F3 with a selection seeds the find query and selects the next match.
+        h.update(cx, |wb, _, _| {
+            wb.docs[0]
+                .doc
+                .set_selection(Position::new(0, 6), Position::new(0, 10));
+        });
+        cx.draw(w);
+        cx.simulate_key(w, "", "F3");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.find.open);
+            assert_eq!(wb.find.query, "beta");
+            assert_eq!(wb.find.index, 1);
+            assert_eq!(wb.focus, bucode::workbench::FocusArea::Find);
+            assert_eq!(wb.docs[0].doc.selection.anchor, Position::new(1, 0));
+            assert_eq!(wb.docs[0].doc.selection.cursor, Position::new(1, 4));
+        }
+        cx.simulate_key(w, "", "F3");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).find.index, 2);
+        assert_eq!(wb(&h, cx).docs[0].doc.selection.anchor, Position::new(2, 0));
+
+        // Shift+F3 steps backward and wraps from the first match to the last.
+        for (index, anchor) in [(1, Position::new(1, 0)), (0, Position::new(0, 6)), (3, Position::new(2, 5))] {
+            cx.simulate_key_with(w, "", "F3", false, true);
+            cx.draw(w);
+            assert_eq!(wb(&h, cx).find.index, index);
+            assert_eq!(wb(&h, cx).docs[0].doc.selection.anchor, anchor);
+        }
+
+        // The command ids also work directly via execute_command and wrap.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.nextMatchFindAction", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).find.index, 0);
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("editor.action.previousMatchFindAction", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).find.index, 3);
+
+        // F3 with an empty query opens the widget for typing without moving.
+        h.update(cx, |wb, _, _| {
+            wb.find.open = false;
+            wb.find.query.clear();
+            wb.docs[0].doc.set_cursor(Position::new(0, 0), false);
+        });
+        cx.draw(w);
+        cx.simulate_key(w, "", "F3");
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.find.open);
+            assert!(wb.find.query.is_empty());
+            assert_eq!(wb.focus, bucode::workbench::FocusArea::Find);
+            assert_eq!(wb.docs[0].doc.cursor(), Position::new(0, 0));
+        }
+        type_str(cx, w, "beta");
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).docs[0].doc.selection.anchor, Position::new(0, 6));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}

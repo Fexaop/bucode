@@ -276,6 +276,18 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Ctrl+F"),
     },
     Command {
+        id: "editor.action.nextMatchFindAction",
+        title: "Find Next",
+        group: CommandGroup::Edit,
+        keybinding: Some("F3"),
+    },
+    Command {
+        id: "editor.action.previousMatchFindAction",
+        title: "Find Previous",
+        group: CommandGroup::Edit,
+        keybinding: Some("Shift+F3"),
+    },
+    Command {
         id: "editor.completion",
         title: "Trigger Suggest",
         group: CommandGroup::Edit,

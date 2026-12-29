@@ -4518,6 +4518,8 @@ impl Workbench {
             }
             "edit.find" => self.open_find(),
             "edit.replace" => self.open_find_replace(),
+            "editor.action.nextMatchFindAction" => self.find_next_previous(1),
+            "editor.action.previousMatchFindAction" => self.find_next_previous(-1),
             "edit.toggle_comment" => {
                 if let Some(open) = self.active_doc_mut() {
                     open.doc.toggle_line_comment();

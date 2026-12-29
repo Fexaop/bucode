@@ -1639,6 +1639,66 @@ impl Workbench {
         matches
     }
 
+    /// F3 / Shift+F3. Opens the find widget and seeds it from a single-line
+    /// selection when the query is empty, otherwise steps from the current
+    /// match relative to the active selection.
+    pub(crate) fn find_next_previous(&mut self, delta: isize) {
+        if self.active_doc().is_none() {
+            return;
+        }
+        if self.find.open && !self.find.query.is_empty() {
+            self.find_step(delta);
+            self.ensure_cursor_visible();
+            return;
+        }
+        self.find.open = true;
+        self.find.focus_replace = false;
+        self.focus = FocusArea::Find;
+        if self.find.query.is_empty() {
+            if let Some(open) = self.active_doc() {
+                if let Some((a, b)) = open.doc.selected_range() {
+                    if a.line == b.line {
+                        let text = open.doc.slice(a, b);
+                        if !text.is_empty() && !text.contains('\n') {
+                            self.find.query = text;
+                            self.find.index = 0;
+                        }
+                    }
+                }
+            }
+        }
+        if self.find.query.is_empty() {
+            return;
+        }
+        let matches = self.find_matches();
+        if matches.is_empty() {
+            self.find.index = 0;
+            return;
+        }
+        let Some(open) = self.active_doc() else {
+            return;
+        };
+        let (start, end) = open.doc.selection.normalized();
+        let next = if let Some(idx) = matches
+            .iter()
+            .position(|m| m.start == start && m.end == end)
+        {
+            (idx as isize + delta).rem_euclid(matches.len() as isize) as usize
+        } else if delta >= 0 {
+            matches
+                .iter()
+                .position(|m| m.start >= end)
+                .unwrap_or(0)
+        } else {
+            matches
+                .iter()
+                .rposition(|m| m.end <= start)
+                .unwrap_or(matches.len() - 1)
+        };
+        self.jump_to_find(next);
+        self.ensure_cursor_visible();
+    }
+
     fn find_matches(&mut self) -> Rc<Vec<FindMatch>> {
         match self.active {
             Some(idx) if idx < self.docs.len() => self.find_matches_for(idx),

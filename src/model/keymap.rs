@@ -702,6 +702,11 @@ fn default_bindings() -> Vec<Keybinding> {
         // editor has focus; file and view commands are global.
         let when = if cmd.id == "edit.find" {
             Some("!findInputFocus".to_string())
+        } else if matches!(
+            cmd.id,
+            "editor.action.nextMatchFindAction" | "editor.action.previousMatchFindAction"
+        ) {
+            Some("editorFocus".to_string())
         } else if cmd.id.starts_with("editor.")
             || matches!(
                 cmd.group,
