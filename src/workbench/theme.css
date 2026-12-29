@@ -1596,6 +1596,8 @@ html, body {
   top: 44px;
   right: 12px;
   width: 360px;
+  max-height: 65vh;
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -4228,6 +4230,10 @@ html, body {
   height: 16px;
 }
 
+.ext-tree-icon .codicon {
+  font-size: 16px;
+}
+
 .ext-tree-icon-fallback {
   width: 16px;
   height: 16px;
@@ -6740,6 +6746,8 @@ html, body {
   z-index: 260;
   width: 360px;
   max-width: 80vw;
+  max-height: 65vh;
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -6816,4 +6824,309 @@ html, body {
 .notification-close:hover {
   background: var(--hover);
   color: var(--fg);
+}
+
+/* ---- extension container views, welcomes, actions, panel/secondary ---- */
+
+.ext-container-views {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.ext-view-header {
+  gap: 0;
+}
+
+.ext-view-header .chevron {
+  margin-right: 2px;
+}
+
+.ext-view-title {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.ext-view-title-icon {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.ext-view-title-icon .codicon {
+  font-size: 14px;
+}
+
+.ext-view-mask {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  display: block;
+}
+
+.ext-view-title-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ext-view-actions {
+  margin-left: auto;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+.ext-view-action {
+  width: 22px;
+  height: 22px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 4px;
+  cursor: pointer;
+  color: var(--fg);
+  font-size: 11px;
+  overflow: hidden;
+}
+
+.ext-view-action:hover {
+  background: var(--hover);
+}
+
+.ext-view-action-labeled {
+  width: auto;
+  min-width: 22px;
+  max-width: 148px;
+  padding: 0 5px;
+}
+
+.ext-view-action-icon {
+  width: 16px;
+  height: 16px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  color: var(--fg);
+}
+
+.ext-action-mask {
+  width: 16px;
+  height: 16px;
+  display: block;
+}
+
+.ext-view-action-label {
+  max-width: 96px;
+  padding: 0 4px;
+  font-size: 11px;
+  font-weight: 400;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ext-welcome {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 12px 10px 12px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--fg);
+  white-space: normal;
+}
+
+.ext-welcome-line {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+}
+
+.ext-welcome-text {
+  color: var(--fg);
+}
+
+.ext-welcome-icon {
+  font-size: 14px;
+  color: var(--fg-dim);
+}
+
+.ext-welcome-link {
+  color: var(--accent);
+  cursor: pointer;
+  text-decoration: none;
+}
+
+.ext-welcome-link:hover {
+  text-decoration: underline;
+}
+
+.ext-panel-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.ext-panel-tab {
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ext-tab-label {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.ext-tab-icon {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.ext-tab-icon .codicon {
+  font-size: 14px;
+  margin-right: 0;
+}
+
+.ext-tab-mask {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  display: block;
+}
+
+.ext-secondary-title {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex: 1;
+}
+
+.ext-secondary-header .chat-view-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ext-secondary-switch {
+  flex: none;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 2px;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--border);
+  overflow-x: auto;
+}
+
+.ext-secondary-tab {
+  flex: none;
+  padding: 2px 8px;
+  border-radius: 3px;
+  font-size: 11px;
+  color: var(--fg-dim);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.ext-secondary-tab:hover {
+  background: var(--hover);
+  color: var(--fg);
+}
+
+.ext-secondary-tab.active {
+  background: var(--selected);
+  color: var(--fg-title);
+}
+
+.ext-secondary-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+/* Extension menu submenus (context menus and view-title overflow). */
+.menu-node-submenu {
+  display: flex;
+  flex-direction: column;
+}
+
+.menu-row-submenu {
+  justify-content: flex-start;
+  gap: 6px;
+}
+
+.context-menu .menu-row,
+.ext-view-menu .menu-row {
+  gap: 6px;
+}
+
+.menu-row-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.menu-chevron {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  color: var(--fg-dim);
+}
+
+.menu-row:hover .menu-chevron {
+  color: var(--active-fg);
+}
+
+.menu-submenu-children {
+  display: flex;
+  flex-direction: column;
+  margin-left: 8px;
+  padding-left: 6px;
+  border-left: 1px solid var(--popup-border);
+}
+
+.menu-row-empty {
+  opacity: 0.55;
+  cursor: default;
+  font-style: italic;
+}
+
+.menu-row-empty:hover {
+  background: transparent;
+  color: var(--fg);
+}
+
+.ext-view-more {
+  font-size: 13px;
 }

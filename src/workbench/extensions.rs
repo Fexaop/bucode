@@ -15,10 +15,11 @@ use crate::model::document::{Position, TextDocument, char_col_from_utf16, utf16_
 use crate::model::launch::parse_configuration_value;
 use crate::model::syntax::{GrammarSpec, Language, LanguageSpec};
 use crate::services::exthost::{
-    ActiveEditorSnapshot, CommandContribution, ExtDebugBreakpoint, ExtDebugSession, ExtEdit,
-    ExtFileOperation, ExtHostEvent, ExtHostEventCallback, ExtHostMessage, ExtPosition, ExtRange,
-    ExtSelection, ExtTextChange, ExtWorkspaceTextEdit, ExtensionHost, ExtensionHostOptions,
-    ExtensionInfo, ExtTreeItem, ViewContainerContribution, ViewContribution,
+    ActiveEditorSnapshot, CommandContribution, CustomEditorContribution, CustomEditorSelector,
+    ExtDebugBreakpoint, ExtDebugSession, ExtEdit, ExtFileOperation, ExtHostEvent,
+    ExtHostEventCallback, ExtHostMessage, ExtPosition, ExtRange, ExtSelection, ExtTextChange,
+    ExtWorkspaceTextEdit, ExtensionHost, ExtensionHostOptions, ExtensionInfo, ExtTreeItem,
+    ViewContainerContribution, ViewContribution,
 };
 use crate::services::lsp::Diagnostic;
 use crate::services::{marketplace, vsix};
@@ -28,7 +29,8 @@ use serde_json::Value;
 use super::icons;
 use super::{
     ContextMenuTarget, ExtClipboardOp, ExtInputState, ExtLanguagePending, ExtNotification,
-    ExtPickState, ExtProgressState, ExtQuickPickRequest, ExtToastNotification, FocusArea,
+    ExtPickState, ExtProgressState, ExtQuickPickRequest, ExtToastNotification,
+    ExtViewMenuState, FocusArea,
     InlineActivitySnapshot, InlineCompletionCommand, InlineCompletionItemState,
     InlineCompletionState, InputPurpose, InputState, Overlay, PaletteMode, PanelTab, SidebarView,
     Workbench,
@@ -76,7 +78,7 @@ const EXT_HOST_RETRY_BASE_MS: u64 = 500;
 const EXT_HOST_RETRY_MAX_MS: u64 = 30_000;
 const EXT_PENDING_TIMEOUT: Duration = Duration::from_secs(30);
 const EXT_PENDING_LIMIT: usize = 512;
-const EXT_NOTIFICATION_LIMIT: usize = 20;
+const EXT_NOTIFICATION_LIMIT: usize = 4;
 
 fn ext_host_scope_states() -> std::sync::MutexGuard<'static, HashMap<ExtHostScope, ExtHostScopeState>> {
     EXT_HOST_SCOPE_STATES
@@ -245,7 +247,7 @@ fn when_mentions_key(when: &str, key: &str) -> bool {
         return false;
     }
     let is_boundary = |ch: char| {
-        ch.is_whitespace() || matches!(ch, '!' | '=' | '~' | '&' | '|' | '(' | ')')
+        ch.is_whitespace() || matches!(ch, '!' | '=' | '~' | '&' | '|' | '(' | ')' | '<' | '>')
     };
     when.match_indices(key).any(|(idx, _)| {
         let before = when[..idx].chars().next_back();
@@ -277,6 +279,77 @@ fn dedupe_extensions_by_id(extensions: Vec<ExtensionInfo>) -> Vec<ExtensionInfo>
 /// menus. Disabled and failed extensions remain listed but unavailable.
 fn extension_is_available(ext: &ExtensionInfo) -> bool {
     ext.enabled && !ext.failed
+}
+
+fn normalize_named_icon(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 {
+        return None;
+    }
+    if trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+        || trimmed.contains('(')
+        || trimmed.contains(')')
+    {
+        // Keep the parentheses of a leading `$(name)` wrapper, but reject
+        // stray ones or path-like values.
+        if trimmed.starts_with("$(")
+            && trimmed.ends_with(')')
+            && !trimmed.contains('/')
+            && !trimmed.contains('\\')
+            && !trimmed.contains('\0')
+        {
+            let inner = &trimmed[2..trimmed.len() - 1];
+            if !inner.is_empty() && !inner.contains('(') && !inner.contains(')') {
+                return Some(trimmed.to_string());
+            }
+        }
+        return None;
+    }
+    if trimmed.starts_with("$(") && !trimmed.ends_with(')') {
+        return None;
+    }
+    let name = icons::icon_lookup_name(trimmed);
+    if name.is_empty() || name.len() > 200 {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// Validate a contributed container/view icon. Named icons win; paths must
+/// stay inside the extension root and point to a regular file. Manifests
+/// processed by older hosts sometimes resolved `$(name)` / `codicon-*` as
+/// relative paths, so recover those names from bogus path basenames.
+fn normalize_extension_icon(
+    icon: Option<PathBuf>,
+    icon_name: Option<&str>,
+    extension_root: &Path,
+) -> (Option<PathBuf>, Option<String>) {
+    if let Some(name) = icon_name.and_then(normalize_named_icon) {
+        return (None, Some(name));
+    }
+    let Some(path) = icon else {
+        return (None, None);
+    };
+    if let Some(resolved) =
+        crate::model::theme::resolve_theme_contribution_path(&path, extension_root)
+    {
+        if resolved.is_file() {
+            return (Some(resolved), None);
+        }
+    }
+    let basename = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    if let Some(name) = normalize_named_icon(basename) {
+        let named = basename.starts_with("$(") || basename.starts_with("codicon-");
+        if named || !basename.contains('.') {
+            return (None, Some(name));
+        }
+    }
+    (None, None)
 }
 
 /// Lexically normalize a path without touching the filesystem.
@@ -2026,6 +2099,29 @@ impl Workbench {
         text: &str,
         actions: Vec<String>,
     ) {
+        if let Some(request_id) = request_id {
+            let duplicate_id = self
+                .notifications
+                .iter()
+                .any(|note| note.request_id == Some(request_id))
+                || self
+                    .ext_notifications
+                    .iter()
+                    .any(|note| note.request_id == request_id);
+            if duplicate_id {
+                self.respond_ext_ui(request_id, Value::Null);
+                return;
+            }
+        }
+        let duplicate = self.notifications.iter().any(|note| {
+            note.level == level && note.text == text && note.actions == actions
+        });
+        if duplicate {
+            if let Some(request_id) = request_id {
+                self.respond_ext_ui(request_id, Value::Null);
+            }
+            return;
+        }
         self.notification_counter = self.notification_counter.wrapping_add(1);
         self.notifications.push(ExtToastNotification {
             id: self.notification_counter,
@@ -2043,6 +2139,28 @@ impl Workbench {
     }
 
     fn push_ext_action_notification(&mut self, notification: ExtNotification) {
+        let duplicate_id = self
+            .notifications
+            .iter()
+            .any(|note| note.request_id == Some(notification.request_id))
+            || self
+                .ext_notifications
+                .iter()
+                .any(|note| note.request_id == notification.request_id);
+        if duplicate_id {
+            self.respond_ext_ui(notification.request_id, Value::Null);
+            return;
+        }
+        let duplicate = self.ext_notifications.iter().any(|note| {
+            note.level == notification.level
+                && note.message == notification.message
+                && note.detail == notification.detail
+                && note.items == notification.items
+        });
+        if duplicate {
+            self.respond_ext_ui(notification.request_id, Value::Null);
+            return;
+        }
         self.ext_notifications.push(notification);
         while self.ext_notifications.len() > EXT_NOTIFICATION_LIMIT {
             let dropped = self.ext_notifications.remove(0);
@@ -2215,7 +2333,10 @@ impl Workbench {
         self.ext_status_items.clear();
         self.ext_views.clear();
         self.ext_view_containers.clear();
+        self.ext_custom_icons.clear();
         self.ext_sidebar_container.clear();
+        self.ext_panel_container = None;
+        self.ext_secondary_container = None;
         self.ext_context_keys.clear();
         self.ext_tree.clear();
         self.ext_webviews.clear();
@@ -2458,6 +2579,66 @@ impl Workbench {
         })
     }
 
+    /// Rebuild registered glyphs for extension `contributes.icons` entries.
+    /// Runs on host ready and when the active color theme kind changes, never
+    /// per frame. Font files are validated and registered once per process.
+    pub(super) fn rebuild_extension_custom_icons(&mut self) {
+        let light = matches!(
+            self.active_color_theme.kind,
+            crate::model::settings::Theme::Light
+        );
+        let mut map = icons::CustomIconMap::new();
+        for ext in self.extensions.iter().filter(|ext| extension_is_available(ext)) {
+            let mut glyphs = HashMap::new();
+            for icon in &ext.icons {
+                if glyphs.len() >= 1024 {
+                    break;
+                }
+                let id = icon.id.trim();
+                if id.is_empty() || glyphs.contains_key(id) {
+                    continue;
+                }
+                let definition = if light {
+                    icon.light
+                        .as_ref()
+                        .or(icon.default_definition.as_ref())
+                        .or(icon.dark.as_ref())
+                } else {
+                    icon.dark
+                        .as_ref()
+                        .or(icon.default_definition.as_ref())
+                        .or(icon.light.as_ref())
+                };
+                let Some(definition) = definition else {
+                    continue;
+                };
+                let Some(glyph) = icons::decode_font_character(&definition.font_character) else {
+                    continue;
+                };
+                let Some(path) = crate::model::theme::resolve_theme_contribution_path(
+                    &definition.font_path,
+                    &ext.path,
+                ) else {
+                    continue;
+                };
+                let Some(family) = icons::register_custom_font(&path) else {
+                    continue;
+                };
+                glyphs.insert(
+                    id.to_string(),
+                    icons::CustomIcon {
+                        family,
+                        glyph: glyph.to_string(),
+                    },
+                );
+            }
+            if !glyphs.is_empty() {
+                map.insert(ext.id.clone(), glyphs);
+            }
+        }
+        self.ext_custom_icons = map;
+    }
+
     /// Rebuild the contributed tree/webview view lists from the current key
     /// context (including extension `setContext` keys) and container filters.
     fn refresh_extension_views(&mut self, reset_tree: bool) {
@@ -2504,7 +2685,15 @@ impl Workbench {
                 {
                     let id = view.id.trim();
                     if !id.is_empty() && seen_view_ids.insert(id.to_string()) {
-                        views.push(view.clone());
+                        let mut view = view.clone();
+                        let (icon, icon_name) = normalize_extension_icon(
+                            view.icon.take(),
+                            view.icon_name.as_deref(),
+                            &ext.path,
+                        );
+                        view.icon = icon;
+                        view.icon_name = icon_name;
+                        views.push(view);
                     }
                 }
             }
@@ -2527,21 +2716,36 @@ impl Workbench {
                     .any(|view| view.container.trim() == id)
                 {
                     let mut container = container.clone();
-                    // The host resolves activity-bar icons from the manifest;
-                    // re-validate them against the extension root and require a
-                    // readable image before rendering (fall back to a codicon).
-                    container.icon = container.icon.take().and_then(|icon| {
-                        let resolved = crate::model::theme::resolve_theme_contribution_path(
-                            &icon,
-                            &ext.path,
-                        )?;
-                        resolved.is_file().then_some(resolved)
-                    });
+                    let (icon, icon_name) = normalize_extension_icon(
+                        container.icon.take(),
+                        container.icon_name.as_deref(),
+                        &ext.path,
+                    );
+                    container.icon = icon;
+                    container.icon_name = icon_name;
                     containers.push(container);
                 }
             }
         }
         self.ext_view_containers = containers;
+        // Drop selections for containers that disappeared (or moved to a
+        // different workbench area) so the panel and secondary sidebar never
+        // render stale contributions until a new selection is made.
+        if self.ext_panel_container.as_deref().is_some_and(|id| {
+            !self
+                .ext_view_containers
+                .iter()
+                .any(|container| container.id == id && container.location == "panel")
+        }) {
+            self.ext_panel_container = None;
+        }
+        if self.ext_secondary_container.as_deref().is_some_and(|id| {
+            !self.ext_view_containers.iter().any(|container| {
+                container.id == id && container.location == "secondarySidebar"
+            })
+        }) {
+            self.ext_secondary_container = None;
+        }
         if reset_tree {
             self.clear_tree_expectations(None);
             self.ext_tree.clear();
@@ -2590,8 +2794,10 @@ impl Workbench {
 
     fn extension_sidebar_container_valid(&self, id: &str) -> bool {
         !id.is_empty()
-            && (self.ext_view_containers.iter().any(|container| container.id == id)
-                || self.ext_views.iter().any(|view| view.container == id))
+            && self.ext_view_containers.iter().any(|container| {
+                container.id == id
+                    && (container.location.is_empty() || container.location == "activitybar")
+            })
     }
 
     /// Keep a still-valid selected extension container across host restarts,
@@ -2603,7 +2809,10 @@ impl Workbench {
         }
         self.ext_sidebar_container = self
             .ext_view_containers
-            .first()
+            .iter()
+            .find(|container| {
+                container.location.is_empty() || container.location == "activitybar"
+            })
             .map(|container| container.id.clone())
             .unwrap_or_default();
         if self.sidebar == SidebarView::ExtensionView {
@@ -2655,6 +2864,7 @@ impl Workbench {
             })
             .collect();
         self.exthost_ready = true;
+        self.rebuild_extension_custom_icons();
         self.with_ext_scope_state(|state| {
             state.attempts = 0;
             state.next_retry = None;
@@ -3259,6 +3469,7 @@ impl Workbench {
                     if affects_views {
                         self.refresh_extension_views(false);
                     }
+                    cx.notify();
                 }
             }
             ExtHostEvent::TreeProvider { view_id } => {
@@ -6147,8 +6358,52 @@ impl Workbench {
         cx.notify();
     }
 
+    fn extension_named_icon(&self, extension: Option<&str>, icon: &str) -> Option<Div> {
+        icons::extension_named_icon(&self.ext_custom_icons, extension, icon)
+    }
+
+    /// Render a container/view icon from its validated named icon or image
+    /// path. Callers wrap the result in their surface-specific sizing box.
+    pub(super) fn extension_icon_el(
+        &self,
+        icon: Option<&Path>,
+        icon_name: Option<&str>,
+        extension: Option<&str>,
+        mask_class: &'static str,
+    ) -> Option<Div> {
+        if let Some(name) = icon_name {
+            if let Some(el) = self.extension_named_icon(extension, name) {
+                return Some(el);
+            }
+        }
+        icon.and_then(icons::readable_mask_path)
+            .and_then(|path| icons::mask_icon(&path, mask_class))
+    }
+
+    fn ext_command_icon_el(&self, extension: Option<&str>, icon: &str) -> Option<Div> {
+        let trimmed = icon.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.starts_with("$(") || trimmed.starts_with("codicon-") {
+            let glyph = self
+                .extension_named_icon(extension, trimmed)
+                .unwrap_or_else(|| icons::icon(icons::SETTINGS_GEAR));
+            return Some(div().class("ext-view-action-icon").child(glyph));
+        }
+        if let Some(path) = icons::readable_mask_path(Path::new(trimmed)) {
+            if let Some(masked) = icons::mask_icon(&path, "ext-action-mask") {
+                return Some(div().class("ext-view-action-icon").child(masked));
+            }
+        }
+        self.extension_named_icon(extension, trimmed)
+            .map(|glyph| div().class("ext-view-action-icon").child(glyph))
+    }
+
     fn render_ext_tree_nodes(
         view_id: &str,
+        extension: Option<&str>,
+        custom_icons: &icons::CustomIconMap,
         nodes: &[super::ExtTreeItemNode],
         depth: usize,
         state: &super::ExtTreeViewState,
@@ -6191,6 +6446,10 @@ impl Workbench {
                             .class("icon ext-tree-icon")
                             .child(img().src(icon.clone())),
                     );
+                } else if let Some(named) =
+                    icons::extension_named_icon(custom_icons, extension, icon)
+                {
+                    row = row.child(div().class("icon ext-tree-icon").child(named));
                 } else {
                     row = row.child(
                         div()
@@ -6226,12 +6485,36 @@ impl Workbench {
                     this.toggle_ext_tree_node(&view_id_owned, &key, &handle, cx);
                 }
             }));
+            let ctx_view = view_id.to_string();
+            let ctx_handle = node.handle.clone();
+            let ctx_value = node.context_value.clone();
+            let ctx_resource = node.resource_uri.clone();
+            row = row.on_context_menu(cx.listener(
+                move |this, e: &ContextMenuEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.focus = FocusArea::Explorer;
+                    this.context_menu = Some(super::ContextMenuState {
+                        x: e.position.x.0,
+                        y: e.position.y.0,
+                        target: ContextMenuTarget::ExtTreeItem {
+                            view_id: ctx_view.clone(),
+                            handle: ctx_handle.clone(),
+                            context_value: ctx_value.clone(),
+                            resource_uri: ctx_resource.clone(),
+                        },
+                        submenus: Vec::new(),
+                    });
+                    cx.notify();
+                },
+            ));
             rows.push(row);
             if expanded {
                 if let Some(children) = state.children.get(&node.key) {
                     ancestors.push(node.key.clone());
                     rows.extend(Self::render_ext_tree_nodes(
                         view_id,
+                        extension,
+                        custom_icons,
                         children,
                         depth + 1,
                         state,
@@ -6272,20 +6555,39 @@ impl Workbench {
                     .child("Loading…"),
             );
         };
-        if let Some(error) = &state.error {
-            return container.child(div().class("ext-tree-empty").child(error.clone()));
+        let error = state.error.clone();
+        let has_roots = !state.roots.is_empty();
+        let requested = state.requested;
+        if !has_roots {
+            if let Some(error) = error {
+                return container.child(div().class("ext-tree-empty").child(error));
+            }
+            if requested {
+                if let Some(welcome) = self.render_ext_welcome(view_id, cx) {
+                    return container.child(welcome);
+                }
+                return container.child(div().class("ext-tree-empty").child("No items"));
+            }
+            return container
+                .child(div().class("ext-tree-empty").child("Loading…"));
         }
-        if state.roots.is_empty() {
-            return container.child(
-                div()
-                    .class("ext-tree-empty")
-                    .child(if state.requested { "No items" } else { "Loading…" }),
-            );
+        if let Some(error) = error {
+            return container.child(div().class("ext-tree-empty").child(error));
         }
+        let Some(state) = self.ext_tree.get(view_id) else {
+            return container;
+        };
+        let extension = self
+            .ext_views
+            .iter()
+            .find(|view| view.id == view_id)
+            .and_then(|view| view.extension.clone());
         let mut ancestors = Vec::new();
         let mut rows_left = MAX_EXT_TREE_ROWS;
         let rows = Self::render_ext_tree_nodes(
             view_id,
+            extension.as_deref(),
+            &self.ext_custom_icons,
             &state.roots,
             0,
             state,
@@ -6299,13 +6601,221 @@ impl Workbench {
         container
     }
 
+    fn render_ext_welcome(&mut self, view_id: &str, cx: &mut Context<Self>) -> Option<Div> {
+        let mut ctx = self.key_context();
+        ctx.extra
+            .insert("view".to_string(), serde_json::json!(view_id));
+        let mut contents: Vec<(String, String)> = Vec::new();
+        for ext in self.extensions.iter().filter(|ext| extension_is_available(ext)) {
+            for welcome in &ext.view_welcomes {
+                if welcome.view.trim() != view_id {
+                    continue;
+                }
+                let when = welcome.when.as_deref().map(str::trim).unwrap_or("");
+                if !when.is_empty() && !ctx.eval(when) {
+                    continue;
+                }
+                if !welcome.contents.trim().is_empty() {
+                    contents.push((ext.id.clone(), welcome.contents.clone()));
+                }
+            }
+        }
+        if contents.is_empty() {
+            return None;
+        }
+        let mut wrap = div().class("ext-welcome");
+        let mut lines_rendered = 0usize;
+        'outer: for (ext_id, block) in contents {
+            for raw_line in block.lines() {
+                if lines_rendered >= 64 {
+                    break 'outer;
+                }
+                let line = raw_line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                lines_rendered += 1;
+                let mut row = div().class("ext-welcome-line");
+                for segment in parse_welcome_line(line) {
+                    match segment {
+                        WelcomeSegment::Text(text) => {
+                            row = row.child(span().class("ext-welcome-text").child(text));
+                        }
+                        WelcomeSegment::Icon(name) => {
+                            if let Some(icon) =
+                                icons::extension_named_icon(
+                                    &self.ext_custom_icons,
+                                    Some(ext_id.as_str()),
+                                    &name,
+                                )
+                            {
+                                row = row.child(icon.class("ext-welcome-icon"));
+                            } else {
+                                row = row.child(
+                                    span()
+                                        .class("codicon ext-welcome-icon")
+                                        .child(""),
+                                );
+                            }
+                        }
+                        WelcomeSegment::Command(label, command) => {
+                            let cmd = command.clone();
+                            row = row.child(
+                                div()
+                                    .class("ext-welcome-link")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.queue_view_command(&cmd, cx);
+                                    }))
+                                    .child(label),
+                            );
+                        }
+                        WelcomeSegment::Url(label, url) => {
+                            let target = url.clone();
+                            row = row.child(
+                                div()
+                                    .class("ext-welcome-link")
+                                    .title(url)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if let Err(err) = open_external_uri(&target) {
+                                            this.status_message =
+                                                Some(format!("Cannot open link: {err}"));
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(label),
+                            );
+                        }
+                    }
+                }
+                wrap = wrap.child(row);
+            }
+        }
+        Some(wrap)
+    }
+
     fn render_ext_view_section(
         &mut self,
         view_id: &str,
         view_name: String,
+        icon: Option<PathBuf>,
+        icon_name: Option<String>,
+        extension: Option<String>,
         is_webview: bool,
         cx: &mut Context<Self>,
     ) -> Div {
+        let mut ctx = self.key_context();
+        ctx.extra
+            .insert("view".to_string(), serde_json::json!(view_id));
+        let mut order_counter = 1000usize;
+        let all_nodes = self.build_menu_nodes("view/title", &ctx, 0, &mut order_counter);
+        let mut inline_nodes = Vec::new();
+        let mut overflow_nodes = Vec::new();
+        for node in all_nodes {
+            let base = context_group_parts(&node.group).0;
+            if base == "navigation" || base == "inline" {
+                inline_nodes.push(node);
+            } else {
+                overflow_nodes.push(node);
+            }
+        }
+        let mut title_row = div().class("ext-view-title");
+        if let Some(icon_el) = self.extension_icon_el(
+            icon.as_deref(),
+            icon_name.as_deref(),
+            extension.as_deref(),
+            "ext-view-mask",
+        ) {
+            title_row = title_row.child(div().class("ext-view-title-icon").child(icon_el));
+        }
+        title_row = title_row.child(span().class("ext-view-title-label").child(view_name));
+        let mut header = div()
+            .class("section-header ext-view-header")
+            .child(
+                div()
+                    .class("chevron")
+                    .child(icons::icon(icons::CHEVRON_DOWN)),
+            )
+            .child(title_row);
+        if !inline_nodes.is_empty() || !overflow_nodes.is_empty() {
+            let mut action_row = div().class("ext-view-actions");
+            for node in inline_nodes {
+                let key = node
+                    .submenu
+                    .clone()
+                    .unwrap_or_else(|| node.command.clone());
+                let tooltip = node.label.clone();
+                let icon_el = node
+                    .icon
+                    .as_deref()
+                    .and_then(|icon| self.ext_command_icon_el(node.extension.as_deref(), icon));
+                let has_icon = icon_el.is_some();
+                let mut btn = div()
+                    .id(format!("ext-view-action-{view_id}-{key}"))
+                    .class(if has_icon {
+                        "ext-view-action"
+                    } else {
+                        "ext-view-action ext-view-action-labeled"
+                    })
+                    .title(tooltip);
+                if let Some(submenu_id) = node.submenu.clone() {
+                    let open_view = view_id.to_string();
+                    btn = btn.on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.ext_view_menu = Some(ExtViewMenuState {
+                                view_id: open_view.clone(),
+                                x: e.position.x.0 - 200.0,
+                                y: e.position.y.0 + 4.0,
+                                root_submenu: Some(submenu_id.clone()),
+                                submenus: Vec::new(),
+                            });
+                            cx.notify();
+                        }),
+                    );
+                } else {
+                    let cmd_click = node.command.clone();
+                    btn = btn.on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.queue_view_command(&cmd_click, cx);
+                    }));
+                }
+                if let Some(icon) = icon_el {
+                    btn = btn.child(icon);
+                } else {
+                    let short: String = node.label.chars().take(24).collect();
+                    btn = btn
+                        .child(span().class("ext-view-action-label").child(short));
+                }
+                action_row = action_row.child(btn);
+            }
+            if !overflow_nodes.is_empty() {
+                let open_view = view_id.to_string();
+                let more = div()
+                    .id(format!("ext-view-more-{view_id}"))
+                    .class("ext-view-action ext-view-more")
+                    .title("More Actions…")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.ext_view_menu = Some(ExtViewMenuState {
+                                view_id: open_view.clone(),
+                                x: e.position.x.0 - 200.0,
+                                y: e.position.y.0 + 4.0,
+                                root_submenu: None,
+                                submenus: Vec::new(),
+                            });
+                            cx.notify();
+                        }),
+                    )
+                    .child(icons::icon(icons::ELLIPSIS));
+                action_row = action_row.child(more);
+            }
+            header = header.child(action_row);
+        }
         let body = if is_webview {
             self.ensure_ext_webview_view(view_id);
             self.render_webview_view(view_id, cx)
@@ -6315,51 +6825,57 @@ impl Workbench {
         div()
             .id(format!("ext-view-{view_id}"))
             .class("ext-view-section")
-            .child(
-                div()
-                    .class("section-header")
-                    .child(
-                        div()
-                            .class("chevron")
-                            .child(icons::icon(icons::CHEVRON_DOWN)),
-                    )
-                    .child(view_name),
-            )
+            .child(header)
             .child(body)
     }
 
-    pub(crate) fn render_ext_explorer_views(&mut self, cx: &mut Context<Self>) -> Div {
-        let mut wrap = div().class("ext-explorer-views");
+    pub(crate) fn render_ext_container_views(
+        &mut self,
+        container_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut wrap = div().class("ext-container-views");
         for idx in 0..self.ext_views.len() {
             let view = &self.ext_views[idx];
-            if !matches!(view.kind.as_str(), "tree" | "webview") || view.container != "explorer" {
+            if !matches!(view.kind.as_str(), "tree" | "webview")
+                || view.container != container_id
+            {
                 continue;
             }
             let view_id = view.id.clone();
             let view_name = view.name.clone();
+            let icon = view.icon.clone();
+            let icon_name = view.icon_name.clone();
+            let extension = view.extension.clone();
             let is_webview = view.kind == "webview";
-            wrap = wrap.child(self.render_ext_view_section(&view_id, view_name, is_webview, cx));
+            wrap = wrap.child(self.render_ext_view_section(
+                &view_id,
+                view_name,
+                icon,
+                icon_name,
+                extension,
+                is_webview,
+                cx,
+            ));
         }
         wrap
     }
 
+    pub(crate) fn render_ext_explorer_views(&mut self, cx: &mut Context<Self>) -> Div {
+        div()
+            .class("ext-explorer-views")
+            .child(self.render_ext_container_views("explorer", cx))
+    }
+
     pub(crate) fn render_ext_custom_sidebar_body(&mut self, cx: &mut Context<Self>) -> Div {
         let container = self.ext_sidebar_container.clone();
-        let mut body = div()
+        let body = div()
             .id(format!("ext-container-{container}"))
             .class("sidebar-body ext-container-body");
-        let mut has_view = false;
-        for idx in 0..self.ext_views.len() {
-            let view = &self.ext_views[idx];
-            if !matches!(view.kind.as_str(), "tree" | "webview") || view.container != container {
-                continue;
-            }
-            has_view = true;
-            let view_id = view.id.clone();
-            let view_name = view.name.clone();
-            let is_webview = view.kind == "webview";
-            body = body.child(self.render_ext_view_section(&view_id, view_name, is_webview, cx));
-        }
+        let has_view = self
+            .ext_views
+            .iter()
+            .any(|view| matches!(view.kind.as_str(), "tree" | "webview") && view.container == container);
         if !has_view {
             if self.exthost.is_some() && !self.exthost_ready {
                 return body.child(render_ext_loading_panel(
@@ -6377,7 +6893,7 @@ impl Workbench {
                 None,
             ));
         }
-        body
+        body.child(self.render_ext_container_views(&container, cx))
     }
 
     pub(super) fn render_extensions_body(&mut self, cx: &mut Context<Self>) -> Div {
@@ -6770,8 +7286,311 @@ impl Workbench {
         }
         body
     }
+
+    fn queue_view_command(&mut self, command: &str, cx: &mut Context<Self>) {
+        let id = command.trim();
+        if id.is_empty() {
+            return;
+        }
+        self.pending_view_command = Some(id.to_string());
+        cx.notify();
+    }
+
+    pub(super) fn custom_editor_for_path(&self, path: &Path) -> Option<CustomEditorContribution> {
+        let file_name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if file_name.is_empty() {
+            return None;
+        }
+        let language = Language::from_path(path)
+            .lsp_id()
+            .unwrap_or("plaintext")
+            .to_string();
+        for ext in self
+            .extensions
+            .iter()
+            .filter(|ext| extension_is_available(ext))
+        {
+            for editor in &ext.custom_editors {
+                if editor.view_type.trim().is_empty() {
+                    continue;
+                }
+                let priority = editor
+                    .priority
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or("default");
+                if !priority.eq_ignore_ascii_case("default") {
+                    continue;
+                }
+                if editor
+                    .selectors
+                    .iter()
+                    .any(|selector| custom_selector_matches(selector, path, &file_name, &language))
+                {
+                    return Some(editor.clone());
+                }
+            }
+        }
+        None
+    }
+
+    pub(super) fn open_custom_editor_for_path(&mut self, path: &Path) -> bool {
+        if !self.exthost_ready {
+            return false;
+        }
+        let Some(host) = self.exthost.clone() else {
+            return false;
+        };
+        if !path.is_file() {
+            return false;
+        }
+        let Some(editor) = self.custom_editor_for_path(path) else {
+            return false;
+        };
+        let view_type = editor.view_type.trim().to_string();
+        if view_type.is_empty() {
+            return false;
+        }
+        let panel_id = custom_editor_panel_id(&view_type, path);
+        let title = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| {
+                let display = editor.display_name.trim();
+                if display.is_empty() {
+                    view_type.clone()
+                } else {
+                    display.to_string()
+                }
+            });
+        if self.ext_webviews.contains_key(&panel_id) {
+            self.show_global_webview(&panel_id);
+            return true;
+        }
+        // Only create/show the custom editor panel after the host accepted the
+        // open request, so a stopped host falls back to the normal editor.
+        if !host.open_custom_editor(&panel_id, &view_type, path, &title) {
+            return false;
+        }
+        self.ext_webviews.insert(
+            panel_id.clone(),
+            super::ExtWebviewPanel {
+                id: panel_id.clone(),
+                view_type: view_type.clone(),
+                title,
+                ..Default::default()
+            },
+        );
+        self.show_global_webview(&panel_id);
+        true
+    }
 }
 
+enum WelcomeSegment {
+    Text(String),
+    Icon(String),
+    Command(String, String),
+    Url(String, String),
+}
+
+fn parse_welcome_line(line: &str) -> Vec<WelcomeSegment> {
+    let text: String = line.chars().take(4096).collect();
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut buf = String::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+            if let Some(close_rel) = text[i + 2..].find(')') {
+                let name = &text[i + 2..i + 2 + close_rel];
+                if !name.is_empty()
+                    && name.len() <= 64
+                    && name
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+                {
+                    if !buf.is_empty() {
+                        out.push(WelcomeSegment::Text(std::mem::take(&mut buf)));
+                    }
+                    out.push(WelcomeSegment::Icon(name.to_string()));
+                    i = i + 2 + close_rel + 1;
+                    continue;
+                }
+            }
+        }
+        if bytes[i] == b'[' {
+            if let Some(label_close_rel) = text[i + 1..].find("](") {
+                let label_end = i + 1 + label_close_rel;
+                let target_start = label_end + 2;
+                if let Some(paren_rel) = text[target_start..].find(')') {
+                    let label = &text[i + 1..label_end];
+                    let target = &text[target_start..target_start + paren_rel];
+                    if !label.is_empty() && target.len() <= 2048 {
+                        if let Some(command) = target.strip_prefix("command:") {
+                            let command = command.trim();
+                            if !command.is_empty() && command.len() <= 256 {
+                                if !buf.is_empty() {
+                                    out.push(WelcomeSegment::Text(std::mem::take(&mut buf)));
+                                }
+                                out.push(WelcomeSegment::Command(
+                                    label.to_string(),
+                                    command.to_string(),
+                                ));
+                                i = target_start + paren_rel + 1;
+                                continue;
+                            }
+                        } else if validate_external_uri(target).is_ok() {
+                            if !buf.is_empty() {
+                                out.push(WelcomeSegment::Text(std::mem::take(&mut buf)));
+                            }
+                            out.push(WelcomeSegment::Url(
+                                label.to_string(),
+                                target.to_string(),
+                            ));
+                            i = target_start + paren_rel + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(ch) = text[i..].chars().next() {
+            buf.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if !buf.is_empty() {
+        out.push(WelcomeSegment::Text(buf));
+    }
+    out
+}
+
+fn custom_selector_matches(
+    selector: &CustomEditorSelector,
+    path: &Path,
+    file_name: &str,
+    language: &str,
+) -> bool {
+    let mut had_criteria = false;
+    if let Some(scheme) = selector
+        .scheme
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        had_criteria = true;
+        if !scheme.eq_ignore_ascii_case("file") {
+            return false;
+        }
+    }
+    if let Some(language_filter) = selector
+        .language
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        had_criteria = true;
+        if !language_filter.eq_ignore_ascii_case(language) {
+            return false;
+        }
+    }
+    let full = path.to_string_lossy();
+    if let Some(pattern) = selector
+        .filename_pattern
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        had_criteria = true;
+        if !glob_pattern_matches(pattern, file_name) && !glob_pattern_matches(pattern, &full) {
+            return false;
+        }
+    }
+    if let Some(pattern) = selector
+        .glob
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        had_criteria = true;
+        if !glob_pattern_matches(pattern, &full) && !glob_pattern_matches(pattern, file_name) {
+            return false;
+        }
+    }
+    had_criteria
+}
+
+/// Match a custom-editor selector glob against a path or file name using
+/// `globset` (supporting `**`, `?`, character classes and braces). `*` does
+/// not cross path separators; callers also test the basename separately.
+fn glob_pattern_matches(pattern: &str, text: &str) -> bool {
+    let raw = pattern.trim();
+    if raw.is_empty() || raw.len() > 4096 {
+        return false;
+    }
+    let pattern = raw.replace('\\', "/");
+    let pattern = pattern.trim_start_matches("./").trim_start_matches('/');
+    if pattern.is_empty() {
+        return false;
+    }
+    let text = text.replace('\\', "/");
+    let text = text.trim_start_matches('/');
+    let Ok(glob) = globset::GlobBuilder::new(pattern)
+        .case_insensitive(false)
+        .literal_separator(true)
+        .backslash_escape(false)
+        .empty_alternates(true)
+        .allow_unclosed_class(true)
+        .build()
+    else {
+        return false;
+    };
+    let matcher = glob.compile_matcher();
+    if matcher.is_match(text) {
+        return true;
+    }
+    text.rsplit('/')
+        .next()
+        .is_some_and(|name| !name.is_empty() && matcher.is_match(name))
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn custom_editor_panel_id(view_type: &str, path: &Path) -> String {
+    let mut slug = String::new();
+    for ch in view_type.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+        } else if !slug.ends_with('-') {
+            slug.push('-');
+        }
+        if slug.len() >= 40 {
+            break;
+        }
+    }
+    let slug = slug.trim_matches('-');
+    let slug = if slug.is_empty() { "editor" } else { slug };
+    let key = path.to_string_lossy();
+    format!(
+        "custom-editor-{}-{:016x}",
+        slug,
+        fnv1a_64(key.as_bytes())
+    )
+}
 
 fn serialize_path_uri(path: &Path) -> Value {
     serde_json::json!({
@@ -6791,16 +7610,273 @@ fn context_group_parts(group: &str) -> (&str, i64) {
     }
 }
 
-struct ContextMenuEntry {
+#[derive(Clone)]
+struct ContextMenuNode {
     command: String,
+    submenu: Option<String>,
     label: String,
     key: String,
+    icon: Option<String>,
+    extension: Option<String>,
     group: String,
     order: usize,
     is_extension: bool,
+    children: Vec<ContextMenuNode>,
 }
 
+const MAX_MENU_SUBMENU_DEPTH: usize = 6;
+
 impl Workbench {
+    fn sort_menu_nodes(nodes: &mut Vec<ContextMenuNode>) {
+        nodes.sort_by(|a, b| {
+            let (ga, oa) = context_group_parts(&a.group);
+            let (gb, ob) = context_group_parts(&b.group);
+            ga.cmp(gb)
+                .then(oa.cmp(&ob))
+                .then(a.order.cmp(&b.order))
+        });
+    }
+
+    fn build_menu_nodes(
+        &self,
+        location: &str,
+        ctx: &crate::model::keymap::KeyContext,
+        depth: usize,
+        order_counter: &mut usize,
+    ) -> Vec<ContextMenuNode> {
+        let mut nodes = Vec::new();
+        let mut seen_commands: HashSet<String> = HashSet::new();
+        let mut seen_submenus: HashSet<String> = HashSet::new();
+        for ext in self
+            .extensions
+            .iter()
+            .filter(|ext| extension_is_available(ext))
+        {
+            for menu in &ext.menus {
+                if menu.location != location {
+                    continue;
+                }
+                let when = menu.when.as_deref().map(str::trim).unwrap_or("");
+                if !when.is_empty() && !ctx.eval(when) {
+                    continue;
+                }
+                let submenu_id = menu.submenu.as_deref().map(str::trim).unwrap_or("");
+                if !submenu_id.is_empty() {
+                    if !seen_submenus.insert(submenu_id.to_string()) {
+                        continue;
+                    }
+                    let submenu = ext.submenus.iter().find(|s| s.id == submenu_id);
+                    let label = submenu
+                        .map(|s| s.label.clone())
+                        .filter(|l| !l.is_empty())
+                        .unwrap_or_else(|| submenu_id.to_string());
+                    let icon = submenu.and_then(|s| s.icon.clone());
+                    let children = if depth < MAX_MENU_SUBMENU_DEPTH {
+                        self.build_menu_nodes(submenu_id, ctx, depth + 1, order_counter)
+                    } else {
+                        Vec::new()
+                    };
+                    let order = *order_counter;
+                    *order_counter += 1;
+                    nodes.push(ContextMenuNode {
+                        command: String::new(),
+                        submenu: Some(submenu_id.to_string()),
+                        label,
+                        key: String::new(),
+                        icon,
+                        extension: Some(ext.id.clone()),
+                        group: menu.group.clone().unwrap_or_default(),
+                        order,
+                        is_extension: true,
+                        children,
+                    });
+                    continue;
+                }
+                if menu.command.is_empty() || !seen_commands.insert(menu.command.clone()) {
+                    continue;
+                }
+                let meta = self
+                    .ext_commands
+                    .iter()
+                    .find(|cmd| cmd.command == menu.command);
+                let label = meta
+                    .map(|cmd| cmd.title.clone())
+                    .filter(|title| !title.is_empty())
+                    .unwrap_or_else(|| menu.command.clone());
+                let icon = menu
+                    .icon
+                    .clone()
+                    .or_else(|| meta.and_then(|cmd| cmd.icon.clone()));
+                let key = self
+                    .keymap
+                    .display_for(&menu.command)
+                    .unwrap_or("")
+                    .to_string();
+                let order = *order_counter;
+                *order_counter += 1;
+                nodes.push(ContextMenuNode {
+                    command: menu.command.clone(),
+                    submenu: None,
+                    label,
+                    key,
+                    icon,
+                    extension: Some(ext.id.clone()),
+                    group: menu.group.clone().unwrap_or_default(),
+                    order,
+                    is_extension: true,
+                    children: Vec::new(),
+                });
+            }
+        }
+        Self::sort_menu_nodes(&mut nodes);
+        nodes
+    }
+
+    fn render_menu_node(
+        &self,
+        node: &ContextMenuNode,
+        target: Option<ContextMenuTarget>,
+        open_submenus: &[String],
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let is_submenu = node.submenu.is_some();
+        let submenu_open = node
+            .submenu
+            .as_deref()
+            .is_some_and(|id| open_submenus.iter().any(|open| open == id));
+        let row_id = if let Some(id) = node.submenu.as_deref() {
+            format!("menu-submenu-{id}")
+        } else if target.is_some() {
+            if node.is_extension {
+                format!("context-menu-ext-{}", node.command)
+            } else {
+                format!("context-menu-{}", node.command)
+            }
+        } else if node.is_extension {
+            format!("ext-view-menu-ext-{}", node.command)
+        } else {
+            format!("ext-view-menu-{}", node.command)
+        };
+        let mut row = div()
+            .id(row_id)
+            .class(if is_submenu {
+                "menu-row menu-row-submenu"
+            } else {
+                "menu-row"
+            });
+        if let Some(icon) = node.icon.as_deref().and_then(|icon| {
+            self.ext_command_icon_el(node.extension.as_deref(), icon)
+        }) {
+            row = row.child(icon);
+        }
+        row = row.child(span().class("menu-row-label").child(node.label.clone()));
+        if is_submenu {
+            row = row.child(
+                div()
+                    .class("menu-chevron")
+                    .child(icons::icon(if submenu_open {
+                        icons::CHEVRON_DOWN
+                    } else {
+                        icons::CHEVRON_RIGHT
+                    })),
+            );
+        } else if !node.key.is_empty() {
+            row = row.child(span().class("mkey").child(node.key.clone()));
+        }
+        if let Some(submenu_id) = node.submenu.clone() {
+            let target_kind = target.is_some();
+            row = row.on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                if target_kind {
+                    if let Some(menu) = this.context_menu.as_mut() {
+                        if menu.submenus.last().map(String::as_str) == Some(submenu_id.as_str()) {
+                            menu.submenus.pop();
+                        } else {
+                            menu.submenus.push(submenu_id.clone());
+                        }
+                    }
+                } else if let Some(menu) = this.ext_view_menu.as_mut() {
+                    if menu.submenus.last().map(String::as_str) == Some(submenu_id.as_str()) {
+                        menu.submenus.pop();
+                    } else {
+                        menu.submenus.push(submenu_id.clone());
+                    }
+                }
+                cx.notify();
+            }));
+        } else {
+            let click_command = node.command.clone();
+            let is_extension = node.is_extension;
+            let click_target = target.clone();
+            row = row.on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                if click_target.is_none() {
+                    this.ext_view_menu = None;
+                    this.queue_view_command(&click_command, cx);
+                    return;
+                }
+                this.context_menu = None;
+                if let Some(ContextMenuTarget::EditorTab { group, doc }) =
+                    click_target.as_ref()
+                {
+                    this.focus_editor_group(*group);
+                    this.activate_doc(*doc);
+                }
+                if is_extension {
+                    let args = match click_target.as_ref() {
+                        Some(ContextMenuTarget::Editor) => this
+                            .active_doc()
+                            .and_then(|open| open.doc.path.clone())
+                            .map(|path| vec![serialize_path_uri(&path)])
+                            .unwrap_or_default(),
+                        Some(ContextMenuTarget::EditorTab { doc, .. }) => this
+                            .docs
+                            .get(*doc)
+                            .and_then(|open| open.doc.path.clone())
+                            .map(|path| vec![serialize_path_uri(&path)])
+                            .unwrap_or_default(),
+                        Some(ContextMenuTarget::Explorer { path, .. }) => {
+                            vec![serialize_path_uri(path)]
+                        }
+                        Some(ContextMenuTarget::ExtTreeItem {
+                            view_id, handle, ..
+                        }) => vec![serde_json::json!({
+                            "$bucodeTreeItem": true,
+                            "viewId": view_id,
+                            "handle": handle,
+                        })],
+                        _ => Vec::new(),
+                    };
+                    this.run_extension_command_with_args(&click_command, args, cx);
+                } else {
+                    this.execute_command(&click_command, window, cx);
+                }
+            }));
+        }
+        if is_submenu {
+            let mut wrap = div().class("menu-node-submenu").child(row);
+            if submenu_open {
+                let mut children = div().class("menu-submenu-children");
+                if node.children.is_empty() {
+                    children =
+                        children.child(div().class("menu-row menu-row-empty").child("No items"));
+                } else {
+                    for child in &node.children {
+                        children = children.child(self.render_menu_node(
+                            child,
+                            target.clone(),
+                            open_submenus,
+                            cx,
+                        ));
+                    }
+                }
+                wrap = wrap.child(children);
+            }
+            return wrap;
+        }
+        row
+    }
+
     /// Whether `command` should be listed in the command palette after
     /// applying `contributes.menus.commandPalette` entries.
     pub(super) fn command_palette_visible(&self, command: &str) -> bool {
@@ -6842,6 +7918,34 @@ impl Workbench {
             }
             ContextMenuTarget::Explorer { path, is_dir } => {
                 self.key_context_for_path(path, *is_dir)
+            }
+            ContextMenuTarget::ExtTreeItem {
+                view_id,
+                context_value,
+                resource_uri,
+                ..
+            } => {
+                let mut ctx = match resource_uri.as_deref() {
+                    Some(uri) if uri.starts_with("file://") => {
+                        let path = Path::new(&uri["file://".len()..]);
+                        self.key_context_for_path(path, false)
+                    }
+                    Some(path) if !path.contains("://") => {
+                        self.key_context_for_path(Path::new(path), false)
+                    }
+                    _ => self.key_context(),
+                };
+                ctx.explorer_focus = true;
+                ctx.sidebar_focus = true;
+                ctx.editor_focus = false;
+                ctx.editor_text_focus = false;
+                ctx.extra
+                    .insert("view".to_string(), serde_json::json!(view_id));
+                if let Some(value) = context_value {
+                    ctx.extra
+                        .insert("viewItem".to_string(), serde_json::json!(value));
+                }
+                ctx
             }
         };
         let (location, builtin_defs): (&str, &[(&str, &str)]) = match &state.target {
@@ -6889,73 +7993,31 @@ impl Workbench {
                     ("explorer.copy_relative_path", "6_copypath@20"),
                 ],
             ),
+            ContextMenuTarget::ExtTreeItem { .. } => ("view/item/context", &[]),
         };
 
-        let mut entries: Vec<ContextMenuEntry> = Vec::new();
+        let mut nodes: Vec<ContextMenuNode> = Vec::new();
         for (order, (command, group)) in builtin_defs.iter().enumerate() {
             if let Some(cmd) = crate::model::commands::find(command) {
-                entries.push(ContextMenuEntry {
+                nodes.push(ContextMenuNode {
                     command: cmd.id.to_string(),
+                    submenu: None,
                     label: cmd.title.to_string(),
                     key: cmd.keybinding.unwrap_or("").to_string(),
+                    icon: None,
+                    extension: None,
                     group: (*group).to_string(),
                     order,
                     is_extension: false,
+                    children: Vec::new(),
                 });
             }
         }
-
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut extension_order = 1000usize;
-        for ext in self
-            .extensions
-            .iter()
-            .filter(|ext| extension_is_available(ext))
-        {
-            for menu in &ext.menus {
-                if menu.location != location || menu.command.is_empty() {
-                    continue;
-                }
-                let when = menu.when.as_deref().map(str::trim).unwrap_or("");
-                if !when.is_empty() && !ctx.eval(when) {
-                    continue;
-                }
-                if !seen.insert(menu.command.clone()) {
-                    continue;
-                }
-                let label = self
-                    .ext_commands
-                    .iter()
-                    .find(|cmd| cmd.command == menu.command)
-                    .map(|cmd| cmd.title.clone())
-                    .filter(|title| !title.is_empty())
-                    .unwrap_or_else(|| menu.command.clone());
-                let key = self
-                    .keymap
-                    .display_for(&menu.command)
-                    .unwrap_or("")
-                    .to_string();
-                entries.push(ContextMenuEntry {
-                    command: menu.command.clone(),
-                    label,
-                    key,
-                    group: menu.group.clone().unwrap_or_default(),
-                    order: extension_order,
-                    is_extension: true,
-                });
-                extension_order += 1;
-            }
-        }
+        nodes.extend(self.build_menu_nodes(location, &ctx, 0, &mut extension_order));
+        Self::sort_menu_nodes(&mut nodes);
 
-        entries.sort_by(|a, b| {
-            let (ga, oa) = context_group_parts(&a.group);
-            let (gb, ob) = context_group_parts(&b.group);
-            ga.cmp(gb)
-                .then(oa.cmp(&ob))
-                .then(a.order.cmp(&b.order))
-        });
-
-        let entry_count = entries.len();
+        let entry_count = nodes.len();
         let menu_w = 250.0;
         let max_x = (self.geom.win_w - menu_w - 8.0).max(8.0);
         let max_y = (self.geom.win_h - (entry_count as f32 * 24.0 + 24.0)).max(8.0);
@@ -6975,16 +8037,8 @@ impl Workbench {
             .left(px(x))
             .top(px(y));
         let mut last_group: Option<String> = None;
-        for entry in entries {
-            let ContextMenuEntry {
-                command,
-                label,
-                key,
-                group,
-                order: _,
-                is_extension,
-            } = entry;
-            let base_group = context_group_parts(&group).0.to_string();
+        for node in &nodes {
+            let base_group = context_group_parts(&node.group).0.to_string();
             if last_group
                 .as_deref()
                 .is_some_and(|prev| prev != base_group.as_str())
@@ -6992,49 +8046,70 @@ impl Workbench {
                 dropdown = dropdown.child(div().class("menu-sep"));
             }
             last_group = Some(base_group);
-            let row_id = if is_extension {
-                format!("context-menu-ext-{command}")
-            } else {
-                format!("context-menu-{command}")
-            };
-            let click_command = command.clone();
-            let click_target = state.target.clone();
-            let mut row = div()
-                .id(row_id)
-                .class("menu-row")
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.context_menu = None;
-                    if let ContextMenuTarget::EditorTab { group, doc } = &click_target {
-                        this.focus_editor_group(*group);
-                        this.activate_doc(*doc);
-                    }
-                    if is_extension {
-                        let args = match &click_target {
-                            ContextMenuTarget::Editor => this
-                                .active_doc()
-                                .and_then(|open| open.doc.path.clone())
-                                .map(|path| vec![serialize_path_uri(&path)])
-                                .unwrap_or_default(),
-                            ContextMenuTarget::EditorTab { doc, .. } => this
-                                .docs
-                                .get(*doc)
-                                .and_then(|open| open.doc.path.clone())
-                                .map(|path| vec![serialize_path_uri(&path)])
-                                .unwrap_or_default(),
-                            ContextMenuTarget::Explorer { path, .. } => {
-                                vec![serialize_path_uri(path)]
-                            }
-                        };
-                        this.run_extension_command_with_args(&click_command, args, cx);
-                    } else {
-                        this.execute_command(&click_command, window, cx);
-                    }
-                }))
-                .child(span().child(label));
-            if !key.is_empty() {
-                row = row.child(span().class("mkey").child(key));
+            dropdown = dropdown.child(self.render_menu_node(
+                node,
+                Some(state.target.clone()),
+                &state.submenus,
+                cx,
+            ));
+        }
+        Some(div().child(scrim).child(dropdown))
+    }
+
+    pub(crate) fn render_ext_view_menu_layer(&mut self, cx: &mut Context<Self>) -> Option<Div> {
+        let state = self.ext_view_menu.clone()?;
+        if !self.ext_views.iter().any(|view| view.id == state.view_id) {
+            self.ext_view_menu = None;
+            return None;
+        }
+        let mut ctx = self.key_context();
+        ctx.extra
+            .insert("view".to_string(), serde_json::json!(state.view_id));
+        let mut order_counter = 1000usize;
+        let nodes: Vec<ContextMenuNode> = if let Some(root) = state.root_submenu.as_deref() {
+            self.build_menu_nodes(root, &ctx, 0, &mut order_counter)
+        } else {
+            let all = self.build_menu_nodes("view/title", &ctx, 0, &mut order_counter);
+            all.into_iter()
+                .filter(|node| {
+                    let base = context_group_parts(&node.group).0;
+                    base != "navigation" && base != "inline"
+                })
+                .collect()
+        };
+        let menu_w = 250.0;
+        let max_x = (self.geom.win_w - menu_w - 8.0).max(8.0);
+        let max_y = (self.geom.win_h - (nodes.len() as f32 * 24.0 + 24.0)).max(8.0);
+        let x = state.x.clamp(8.0, max_x);
+        let y = state.y.clamp(8.0, max_y);
+        let scrim = div().class("menu-scrim").on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.ext_view_menu = None;
+                cx.notify();
+            }),
+        );
+        let mut dropdown = div()
+            .id("ext-view-menu")
+            .class("menu-dropdown context-menu ext-view-menu")
+            .left(px(x))
+            .top(px(y));
+        let mut last_group: Option<String> = None;
+        for node in &nodes {
+            let base_group = context_group_parts(&node.group).0.to_string();
+            if last_group
+                .as_deref()
+                .is_some_and(|prev| prev != base_group.as_str())
+            {
+                dropdown = dropdown.child(div().class("menu-sep"));
             }
-            dropdown = dropdown.child(row);
+            last_group = Some(base_group);
+            dropdown =
+                dropdown.child(self.render_menu_node(node, None, &state.submenus, cx));
+        }
+        if nodes.is_empty() {
+            dropdown = dropdown
+                .child(div().class("menu-row menu-row-empty").child("No items"));
         }
         Some(div().child(scrim).child(dropdown))
     }
@@ -7301,6 +8376,8 @@ mod tests {
         ));
         assert!(when_mentions_key("(foo||bar)&&baz", "foo"));
         assert!(when_mentions_key("(foo||bar)&&baz", "baz"));
+        assert!(when_mentions_key("workspaceFolderCount >= 1", "workspaceFolderCount"));
+        assert!(when_mentions_key("count < 10", "count"));
     }
 
     #[test]
@@ -7697,6 +8774,7 @@ mod tests {
             collapsible_state: 0,
             command: None,
             context_value: None,
+            resource_uri: None,
         };
         let old = vec![node("old-keep", "keep"), node("old-gone", "gone")];
         for item in &old {

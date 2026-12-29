@@ -1557,6 +1557,12 @@ pub enum ContextMenuTarget {
     Editor,
     EditorTab { group: usize, doc: usize },
     Explorer { path: PathBuf, is_dir: bool },
+    ExtTreeItem {
+        view_id: String,
+        handle: String,
+        context_value: Option<String>,
+        resource_uri: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -1564,6 +1570,17 @@ pub struct ContextMenuState {
     pub x: f32,
     pub y: f32,
     pub target: ContextMenuTarget,
+    pub submenus: Vec<String>,
+}
+
+/// Open overflow menu for a contributed view's `view/title` actions.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ExtViewMenuState {
+    pub view_id: String,
+    pub x: f32,
+    pub y: f32,
+    pub root_submenu: Option<String>,
+    pub submenus: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1573,6 +1590,7 @@ pub enum PanelTab {
     DebugConsole,
     Terminal,
     Chat,
+    Extension,
 }
 
 impl PanelTab {
@@ -1583,6 +1601,7 @@ impl PanelTab {
             PanelTab::DebugConsole => "Debug Console",
             PanelTab::Terminal => "Terminal",
             PanelTab::Chat => "Chat",
+            PanelTab::Extension => "Extension",
         }
     }
 
@@ -1592,6 +1611,7 @@ impl PanelTab {
             "Debug Console" => PanelTab::DebugConsole,
             "Terminal" => PanelTab::Terminal,
             "Chat" => PanelTab::Chat,
+            "Extension" => PanelTab::Extension,
             _ => PanelTab::Output,
         }
     }
@@ -1720,6 +1740,7 @@ pub struct ExtTreeItemNode {
     pub collapsible_state: u8,
     pub command: Option<(String, Vec<Value>)>,
     pub context_value: Option<String>,
+    pub resource_uri: Option<String>,
 }
 
 impl ExtTreeItemNode {
@@ -1732,10 +1753,12 @@ impl ExtTreeItemNode {
         let command = item
             .command
             .map(|cmd| (cmd.command, cmd.arguments));
-        let icon_path_ok = item
-            .icon
-            .as_deref()
-            .is_some_and(|icon| std::path::Path::new(icon).exists());
+        let icon_path_ok = item.icon.as_deref().is_some_and(|icon| {
+            let trimmed = icon.trim();
+            !trimmed.is_empty()
+                && !icons::is_named_icon(trimmed)
+                && std::path::Path::new(trimmed).is_file()
+        });
         Self {
             handle: item.handle,
             key,
@@ -1747,6 +1770,7 @@ impl ExtTreeItemNode {
             collapsible_state: item.collapsible_state,
             command,
             context_value: item.context_value,
+            resource_uri: item.resource_uri,
         }
     }
 
@@ -2057,7 +2081,16 @@ pub struct Workbench {
     ext_install_counter: u64,
     pub ext_views: Vec<ViewContribution>,
     pub ext_view_containers: Vec<ViewContainerContribution>,
+    /// Registered custom glyphs keyed by extension id and icon id.
+    ext_custom_icons: icons::CustomIconMap,
     pub ext_sidebar_container: String,
+    pub ext_panel_container: Option<String>,
+    pub ext_secondary_container: Option<String>,
+    /// View-title overflow (`...`) menu when opened.
+    pub ext_view_menu: Option<ExtViewMenuState>,
+    /// Builtin or extension command queued by extension UI (welcome links,
+    /// view actions) to run on the next frame where `Window` is available.
+    pub(super) pending_view_command: Option<String>,
     /// Dynamic context keys set by extensions through `setContext`.
     pub ext_context_keys: HashMap<String, Value>,
     pub ext_progress: BTreeMap<i64, ExtProgressState>,
@@ -2317,7 +2350,12 @@ impl Workbench {
             ext_install_counter: 0,
             ext_views: Vec::new(),
             ext_view_containers: Vec::new(),
+            ext_custom_icons: HashMap::new(),
             ext_sidebar_container: String::new(),
+            ext_panel_container: None,
+            ext_secondary_container: None,
+            pending_view_command: None,
+            ext_view_menu: None,
             ext_context_keys: HashMap::new(),
             ext_progress: BTreeMap::new(),
             ext_notifications: Vec::new(),
@@ -2744,6 +2782,9 @@ impl Workbench {
     fn load_file_checked(&mut self, path: &Path) -> bool {
         self.sync_navigation_location(navigation::NavReason::Normal);
         let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        if self.open_custom_editor_for_path(&path) {
+            return true;
+        }
         if let Some(i) = self
             .docs
             .iter()
@@ -5899,6 +5940,19 @@ impl Workbench {
                 | FocusArea::ExtensionsSearch
                 | FocusArea::ScmInput
         );
+        let mut extra = self.ext_context_keys.clone();
+        extra.insert(
+            "workspaceFolderCount".to_string(),
+            serde_json::json!(if self.workspace.root.is_some() { 1 } else { 0 }),
+        );
+        extra.insert("isWeb".to_string(), serde_json::json!(false));
+        extra.insert("isWorkspaceTrusted".to_string(), serde_json::json!(true));
+        extra.insert("isSessionsWindow".to_string(), serde_json::json!(false));
+        extra.insert("isLinux".to_string(), serde_json::json!(true));
+        extra.insert("isWindows".to_string(), serde_json::json!(false));
+        extra.insert("isMacintosh".to_string(), serde_json::json!(false));
+        extra.insert("isMac".to_string(), serde_json::json!(false));
+        extra.insert("isRemote".to_string(), serde_json::json!(false));
         KeyContext {
             editor_text_focus: focus == FocusArea::Editor,
             editor_focus: matches!(focus, FocusArea::Editor | FocusArea::Find),
@@ -5938,7 +5992,7 @@ impl Workbench {
             resource_extname: extname,
             resource_dirname: dirname,
             resource_path: path_str,
-            extra: self.ext_context_keys.clone(),
+            extra,
         }
     }
 
@@ -7144,6 +7198,9 @@ impl Render for Workbench {
             }
         }
         self.flush_ext_clipboard(window);
+        if let Some(command) = self.pending_view_command.take() {
+            self.execute_command(&command, window, cx);
+        }
         self.sync_inline_completion_activity();
         self.flush_inline_completion_request();
         self.flush_pending_completion(cx);
@@ -7286,6 +7343,9 @@ impl Render for Workbench {
             root = root.child(layer);
         }
         if let Some(layer) = self.render_context_menu_layer(cx) {
+            root = root.child(layer);
+        }
+        if let Some(layer) = self.render_ext_view_menu_layer(cx) {
             root = root.child(layer);
         }
         if let Some(layer) = self.render_ext_notifications(cx) {

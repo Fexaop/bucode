@@ -347,11 +347,14 @@ impl Workbench {
     pub(super) fn render_scm_body(&mut self, cx: &mut Context<Self>) -> Div {
         let mut body = div().id("scm-scroll").class("sidebar-body");
         if self.workspace.root.is_none() {
-            return body.child(
-                div()
-                    .class("sidebar-empty")
-                    .child("Open a folder to see its Git changes."),
-            );
+            let ext_views = self.render_ext_container_views("scm", cx);
+            return body
+                .child(
+                    div()
+                        .class("sidebar-empty")
+                        .child("Open a folder to see its Git changes."),
+                )
+                .child(ext_views);
         }
         if !self.git_status.is_repo {
             body = body.child(
@@ -359,18 +362,21 @@ impl Workbench {
                     .class("sidebar-empty")
                     .child("The folder is not a Git repository."),
             );
-            return body.child(
-                div().class("scm-refresh-row").child(
-                    div()
-                        .id("scm-refresh")
-                        .class("btn secondary")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.refresh_git(cx);
-                            cx.notify();
-                        }))
-                        .child("Refresh"),
-                ),
-            );
+            let ext_views = self.render_ext_container_views("scm", cx);
+            return body
+                .child(
+                    div().class("scm-refresh-row").child(
+                        div()
+                            .id("scm-refresh")
+                            .class("btn secondary")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh_git(cx);
+                                cx.notify();
+                            }))
+                            .child("Refresh"),
+                    ),
+                )
+                .child(ext_views);
         }
 
         // Branch / ahead-behind header with refresh.
@@ -596,7 +602,8 @@ impl Workbench {
                 body = body.child(self.render_git_section("Changes", &changes, false, cx));
             }
         }
-        body
+        let ext_views = self.render_ext_container_views("scm", cx);
+        body.child(ext_views)
     }
 
     fn render_git_section(

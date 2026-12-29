@@ -2674,7 +2674,7 @@ impl Workbench {
         self.render_chat_main("panel-", "panel-body", "panel-body panel-chat", true, cx)
     }
 
-    pub(super) fn render_chat_sidebar(&mut self, cx: &mut Context<Self>) -> Div {
+    fn render_chat_header(&mut self, cx: &mut Context<Self>) -> Div {
         let title = if self.chat_history_open {
             "Chat History"
         } else {
@@ -2685,7 +2685,7 @@ impl Workbench {
         } else {
             "chat-view-action"
         };
-        let header = div()
+        div()
             .class("chat-view-header")
             .child(span().class("chat-view-title").child(title))
             .child(
@@ -2748,13 +2748,147 @@ impl Workbench {
                             )
                             .child(icons::icon(icons::ELLIPSIS)),
                     ),
+            )
+    }
+
+    pub(super) fn render_chat_sidebar(&mut self, cx: &mut Context<Self>) -> Div {
+        let secondary_containers: Vec<_> = self
+            .ext_view_containers
+            .iter()
+            .filter(|container| container.location == "secondarySidebar")
+            .cloned()
+            .collect();
+        if secondary_containers.is_empty() {
+            self.ext_secondary_container = None;
+            let header = self.render_chat_header(cx);
+            return div()
+                .id("chat-sidebar")
+                .class("chat-sidebar")
+                .w(px(self.chat_sidebar_w))
+                .child(header)
+                .child(self.render_chat_main("", "chat-sidebar-body", "chat-main", false, cx));
+        }
+        if let Some(active) = self.ext_secondary_container.clone() {
+            if !secondary_containers
+                .iter()
+                .any(|container| container.id == active)
+            {
+                self.ext_secondary_container = None;
+            }
+        }
+        let active_id = self.ext_secondary_container.clone();
+        let header = if let Some(active) = active_id.as_deref() {
+            let active_container = secondary_containers
+                .iter()
+                .find(|container| container.id == active);
+            let title = active_container
+                .map(|container| container.title.clone())
+                .unwrap_or_else(|| "Extension".to_string());
+            let mut title_row = div().class("ext-secondary-title");
+            if let Some(container) = active_container {
+                if let Some(icon) = self.extension_icon_el(
+                    container.icon.as_deref(),
+                    container.icon_name.as_deref(),
+                    container.extension.as_deref(),
+                    "ext-tab-mask",
+                ) {
+                    title_row = title_row.child(div().class("ext-tab-icon").child(icon));
+                }
+            }
+            title_row = title_row.child(span().class("chat-view-title").child(title));
+            div()
+                .class("chat-view-header ext-secondary-header")
+                .child(title_row)
+                .child(
+                    div().class("chat-view-actions").child(
+                        div()
+                            .id("chat-ext-back")
+                            .class("chat-view-action")
+                            .title("Back to Chat")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.ext_secondary_container = None;
+                                    this.focus = FocusArea::Chat;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(icons::icon(icons::ARROW_LEFT)),
+                    ),
+                )
+        } else {
+            self.render_chat_header(cx)
+        };
+        let mut switcher = div().class("ext-secondary-switch");
+        let chat_active = active_id.is_none();
+        switcher = switcher.child(
+            div()
+                .id("chat-secondary-switch-chat")
+                .class(if chat_active {
+                    "ext-secondary-tab active"
+                } else {
+                    "ext-secondary-tab"
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.ext_secondary_container = None;
+                        cx.notify();
+                    }),
+                )
+                .child("Chat"),
+        );
+        for container in secondary_containers {
+            let container_id = container.id.clone();
+            let active = active_id.as_deref() == Some(container_id.as_str());
+            let mut tab_label = div().class("ext-tab-label");
+            if let Some(icon) = self.extension_icon_el(
+                container.icon.as_deref(),
+                container.icon_name.as_deref(),
+                container.extension.as_deref(),
+                "ext-tab-mask",
+            ) {
+                tab_label = tab_label.child(div().class("ext-tab-icon").child(icon));
+            }
+            tab_label = tab_label.child(span().child(container.title.clone()));
+            let cid_click = container_id.clone();
+            switcher = switcher.child(
+                div()
+                    .id(format!("chat-secondary-switch-{container_id}"))
+                    .class(if active {
+                        "ext-secondary-tab active"
+                    } else {
+                        "ext-secondary-tab"
+                    })
+                    .title(container.title.clone())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.ext_secondary_container = Some(cid_click.clone());
+                            cx.notify();
+                        }),
+                    )
+                    .child(tab_label),
             );
+        }
+        let body = if let Some(active) = active_id {
+            div()
+                .id("chat-ext-secondary-body")
+                .class("chat-sidebar-body ext-secondary-body")
+                .child(self.render_ext_container_views(&active, cx))
+        } else {
+            self.render_chat_main("", "chat-sidebar-body", "chat-main", false, cx)
+        };
         div()
             .id("chat-sidebar")
             .class("chat-sidebar")
             .w(px(self.chat_sidebar_w))
             .child(header)
-            .child(self.render_chat_main("", "chat-sidebar-body", "chat-main", false, cx))
+            .child(switcher)
+            .child(body)
     }
 
     fn render_chat_main(

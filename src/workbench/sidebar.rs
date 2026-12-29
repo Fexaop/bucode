@@ -109,6 +109,9 @@ impl Workbench {
         }
         // Extension-contributed activity-bar view containers.
         for container in self.ext_view_containers.clone() {
+            if !container.location.is_empty() && container.location != "activitybar" {
+                continue;
+            }
             let active = self.sidebar_visible
                 && self.sidebar == SidebarView::ExtensionView
                 && self.ext_sidebar_container == container.id;
@@ -135,15 +138,13 @@ impl Workbench {
                     cx.notify();
                 }))
                 .child(div().class("activity-indicator"));
-            let mask_path = container
-                .icon
-                .as_deref()
-                .and_then(icons::readable_mask_path);
-            if let Some(mask) = mask_path
-                .as_deref()
-                .and_then(|path| icons::mask_icon(path, "activity-mask"))
-            {
-                item = item.child(mask);
+            if let Some(icon) = self.extension_icon_el(
+                container.icon.as_deref(),
+                container.icon_name.as_deref(),
+                container.extension.as_deref(),
+                "activity-mask",
+            ) {
+                item = item.child(icon);
             } else {
                 item = item.child(icons::icon(icons::EXTENSIONS));
             }
@@ -328,6 +329,7 @@ impl Workbench {
                                 path: ctx_path.clone(),
                                 is_dir: false,
                             },
+                            submenus: Vec::new(),
                         });
                         cx.notify();
                     },
@@ -363,6 +365,7 @@ impl Workbench {
                                 path: root_path.clone(),
                                 is_dir: true,
                             },
+                            submenus: Vec::new(),
                         });
                         cx.notify();
                     },
@@ -417,6 +420,7 @@ impl Workbench {
                                 path: ctx_path.clone(),
                                 is_dir,
                             },
+                            submenus: Vec::new(),
                         });
                         cx.notify();
                     },
@@ -505,7 +509,8 @@ impl Workbench {
                     }))
                     .child("Add Configuration..."),
             );
-            return body.child(empty);
+            let ext_views = self.render_ext_container_views("debug", cx);
+            return body.child(empty).child(ext_views);
         }
 
         let configs = self.debug.configs.clone();
@@ -1283,7 +1288,8 @@ impl Workbench {
                 );
             }
         }
-        body
+        let ext_views = self.render_ext_container_views("debug", cx);
+        body.child(ext_views)
     }
 
     fn render_debug_variable_rows(

@@ -2333,6 +2333,7 @@ impl Workbench {
                             x: e.position.x.0,
                             y: e.position.y.0,
                             target: super::ContextMenuTarget::EditorTab { group, doc: i },
+                            submenus: Vec::new(),
                         });
                         cx.notify();
                     },
@@ -2517,6 +2518,7 @@ impl Workbench {
                             x: e.position.x.0,
                             y: e.position.y.0,
                             target: super::ContextMenuTarget::EditorTab { group: 0, doc: i },
+                            submenus: Vec::new(),
                         });
                         cx.notify();
                     },
@@ -4077,6 +4079,7 @@ impl Workbench {
                     x: e.position.x.0,
                     y: e.position.y.0,
                     target: super::ContextMenuTarget::Editor,
+                    submenus: Vec::new(),
                 });
                 cx.notify();
             }))

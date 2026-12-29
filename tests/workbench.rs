@@ -1137,6 +1137,7 @@ fn explorer_file_management_creates_renames_and_deletes() {
                     path: root.clone(),
                     is_dir: true,
                 },
+                submenus: Vec::new(),
             });
             cx.notify();
         });
@@ -1829,6 +1830,7 @@ fn copy_path_commands_copy_active_and_explorer_paths() {
                     path: other.clone(),
                     is_dir: false,
                 },
+                submenus: Vec::new(),
             });
             cx.notify();
         });
@@ -1860,6 +1862,7 @@ fn copy_path_commands_copy_active_and_explorer_paths() {
                     group: 0,
                     doc: 0,
                 },
+                submenus: Vec::new(),
             });
             cx.notify();
         });

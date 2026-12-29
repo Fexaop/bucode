@@ -1847,6 +1847,25 @@ impl Workbench {
     // ---- panel rendering ----------------------------------------------------
 
     pub(super) fn render_panel(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> Div {
+        if self.panel_tab == PanelTab::Extension {
+            let valid = self.ext_panel_container.as_deref().is_some_and(|id| {
+                self.ext_view_containers
+                    .iter()
+                    .any(|container| container.id == id && container.location == "panel")
+            });
+            if !valid {
+                if let Some(container) = self
+                    .ext_view_containers
+                    .iter()
+                    .find(|container| container.location == "panel")
+                {
+                    self.ext_panel_container = Some(container.id.clone());
+                } else {
+                    self.ext_panel_container = None;
+                    self.panel_tab = PanelTab::Output;
+                }
+            }
+        }
         let total_diags: usize = self
             .diagnostics
             .values()
@@ -1928,6 +1947,58 @@ impl Workbench {
                 "Chat".to_string(),
                 cx,
             ));
+        let ext_panel_containers: Vec<_> = self
+            .ext_view_containers
+            .iter()
+            .filter(|container| container.location == "panel")
+            .cloned()
+            .collect();
+        for container in ext_panel_containers {
+            let container_id = container.id.clone();
+            let active = self.panel_tab == PanelTab::Extension
+                && self.ext_panel_container.as_deref() == Some(container_id.as_str());
+            let class = if active {
+                "panel-tab active ext-panel-tab"
+            } else {
+                "panel-tab ext-panel-tab"
+            };
+            let mut tab_label = div().class("ext-tab-label");
+            if let Some(icon) = self.extension_icon_el(
+                container.icon.as_deref(),
+                container.icon_name.as_deref(),
+                container.extension.as_deref(),
+                "ext-tab-mask",
+            ) {
+                tab_label = tab_label.child(div().class("ext-tab-icon").child(icon));
+            }
+            tab_label = tab_label.child(span().child(container.title.clone()));
+            let cid_click = container_id.clone();
+            header = header.child(
+                div()
+                    .id(format!("panel-tab-ext-{container_id}"))
+                    .class(class)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.debug_cancel_console_completions();
+                            this.chat_participant_menu_open = false;
+                            this.chat_mode_menu_open = false;
+                            this.chat_model_menu_open = false;
+                            this.panel_tab = PanelTab::Extension;
+                            this.ext_panel_container = Some(cid_click.clone());
+                            if matches!(
+                                this.focus,
+                                FocusArea::Terminal | FocusArea::DebugConsole | FocusArea::Chat
+                            ) {
+                                this.focus = FocusArea::Editor;
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .child(tab_label),
+            );
+        }
         if self.debug.has_console() {
             let debug_active = self.panel_tab == PanelTab::DebugConsole;
             let debug_tab_class = if debug_active {
@@ -2115,6 +2186,23 @@ impl Workbench {
             PanelTab::DebugConsole => self.render_debug_console_body(cx),
             PanelTab::Terminal => self.render_terminal_body(cx),
             PanelTab::Chat => self.render_chat_body(cx),
+            PanelTab::Extension => {
+                let container = self
+                    .ext_panel_container
+                    .clone()
+                    .or_else(|| {
+                        self.ext_view_containers
+                            .iter()
+                            .find(|container| container.location == "panel")
+                            .map(|container| container.id.clone())
+                    })
+                    .unwrap_or_default();
+                let views = self.render_ext_container_views(&container, cx);
+                div()
+                    .id("panel-body")
+                    .class("panel-body ext-panel-body")
+                    .child(views)
+            }
         };
         div()
             .class("panel")

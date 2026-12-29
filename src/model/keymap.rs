@@ -232,6 +232,7 @@ enum WhenValue {
     Bool(bool),
     Str(String),
     Num(f64),
+    Json(serde_json::Value),
 }
 
 impl WhenValue {
@@ -244,7 +245,7 @@ impl WhenValue {
                 .map(WhenValue::Num)
                 .unwrap_or(WhenValue::Bool(false)),
             serde_json::Value::Null => WhenValue::Bool(false),
-            other => WhenValue::Str(other.to_string()),
+            other => WhenValue::Json(other.clone()),
         }
     }
 
@@ -253,6 +254,14 @@ impl WhenValue {
             WhenValue::Bool(b) => *b,
             WhenValue::Str(s) => !s.is_empty() && s != "false",
             WhenValue::Num(n) => *n != 0.0 && !n.is_nan(),
+            WhenValue::Json(serde_json::Value::Array(items)) => !items.is_empty(),
+            WhenValue::Json(serde_json::Value::Object(map)) => !map.is_empty(),
+            WhenValue::Json(serde_json::Value::Null) => false,
+            WhenValue::Json(serde_json::Value::Bool(b)) => *b,
+            WhenValue::Json(serde_json::Value::String(s)) => !s.is_empty() && s != "false",
+            WhenValue::Json(serde_json::Value::Number(n)) => {
+                n.as_f64().map(|n| n != 0.0).unwrap_or(false)
+            }
         }
     }
 
@@ -267,7 +276,96 @@ impl WhenValue {
                     n.to_string()
                 }
             }
+            WhenValue::Json(value) => json_when_string(value),
         }
+    }
+
+}
+
+fn json_when_string(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Object(map) => {
+            if let Some(path) = map
+                .get("fsPath")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| map.get("path").and_then(serde_json::Value::as_str))
+            {
+                if let Some(scheme) = map.get("scheme").and_then(serde_json::Value::as_str) {
+                    if scheme == "file" {
+                        return format!("file://{path}");
+                    }
+                    return format!("{scheme}://{path}");
+                }
+                return path.to_string();
+            }
+            value.to_string()
+        }
+        other => other.to_string(),
+    }
+}
+
+fn when_path_token(value: &str) -> &str {
+    value
+        .strip_prefix("file://")
+        .unwrap_or(value)
+        .trim_start_matches('/')
+}
+
+fn when_values_match(left: &str, right: &str) -> bool {
+    left == right || when_path_token(left) == when_path_token(right)
+}
+
+fn json_item_matches(left: &WhenValue, item: &serde_json::Value) -> bool {
+    let left_string = left.as_string();
+    match item {
+        serde_json::Value::Array(items) => items
+            .iter()
+            .any(|entry| json_item_matches(left, entry)),
+        serde_json::Value::Object(map) => {
+            if let Some(path) = map
+                .get("fsPath")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| map.get("path").and_then(serde_json::Value::as_str))
+            {
+                if when_values_match(&left_string, path) {
+                    return true;
+                }
+                let uri = json_when_string(item);
+                if when_values_match(&left_string, &uri) {
+                    return true;
+                }
+            }
+            map.values().any(|entry| json_item_matches(left, entry))
+        }
+        serde_json::Value::String(text) => when_values_match(&left_string, text),
+        other => when_values_match(&left_string, &other.to_string()),
+    }
+}
+
+fn value_in_list(left: &WhenValue, right: &WhenValue) -> bool {
+    if matches!(left, WhenValue::Bool(false)) {
+        // Unset or false boolean context keys never belong to a value list.
+        return false;
+    }
+    match right {
+        WhenValue::Json(serde_json::Value::Array(items)) => {
+            items.iter().any(|item| json_item_matches(left, item))
+        }
+        WhenValue::Json(serde_json::Value::Object(map)) => map
+            .values()
+            .any(|item| json_item_matches(left, item)),
+        WhenValue::Str(text) => {
+            let left_string = left.as_string();
+            if when_values_match(&left_string, text.trim()) {
+                return true;
+            }
+            text.split([',', ' ', '\n', ';'])
+                .map(str::trim)
+                .filter(|token| !token.is_empty())
+                .any(|token| when_values_match(&left_string, token))
+        }
+        other => when_values_match(&left.as_string(), &other.as_string()),
     }
 }
 
@@ -282,6 +380,10 @@ enum WhenToken {
     Neq,
     Match,
     NotMatch,
+    Gt,
+    Gte,
+    Lt,
+    Lte,
     Word(String),
     Str(String),
 }
@@ -364,6 +466,22 @@ fn tokenize_when(input: &str) -> Option<Vec<WhenToken>> {
                 tokens.push(WhenToken::Not);
                 i += 1;
             }
+            ('>', Some('=')) => {
+                tokens.push(WhenToken::Gte);
+                i += 2;
+            }
+            ('>', _) => {
+                tokens.push(WhenToken::Gt);
+                i += 1;
+            }
+            ('<', Some('=')) => {
+                tokens.push(WhenToken::Lte);
+                i += 2;
+            }
+            ('<', _) => {
+                tokens.push(WhenToken::Lt);
+                i += 1;
+            }
             ('(', _) => {
                 tokens.push(WhenToken::LParen);
                 i += 1;
@@ -441,7 +559,10 @@ fn tokenize_when(input: &str) -> Option<Vec<WhenToken>> {
                 while i < chars.len() {
                     let ch = chars[i];
                     if ch.is_whitespace()
-                        || matches!(ch, '(' | ')' | '!' | '=' | '~' | '&' | '|')
+                        || matches!(
+                            ch,
+                            '(' | ')' | '!' | '=' | '~' | '&' | '|' | '>' | '<'
+                        )
                     {
                         break;
                     }
@@ -529,11 +650,32 @@ impl<'a> WhenParser<'a> {
 
     fn comparison(&mut self) -> bool {
         let left = self.left_value();
+        if let Some(WhenToken::Word(word)) = self.peek() {
+            if word == "in" {
+                self.pos += 1;
+                let right = self.right_lookup_value();
+                return value_in_list(&left, &right);
+            }
+            if word == "not" {
+                if matches!(
+                    self.tokens.get(self.pos + 1),
+                    Some(WhenToken::Word(next)) if next == "in"
+                ) {
+                    self.pos += 2;
+                    let right = self.right_lookup_value();
+                    return !value_in_list(&left, &right);
+                }
+            }
+        }
         let operator = match self.peek() {
             Some(WhenToken::Eq) => Some(WhenToken::Eq),
             Some(WhenToken::Neq) => Some(WhenToken::Neq),
             Some(WhenToken::Match) => Some(WhenToken::Match),
             Some(WhenToken::NotMatch) => Some(WhenToken::NotMatch),
+            Some(WhenToken::Gt) => Some(WhenToken::Gt),
+            Some(WhenToken::Gte) => Some(WhenToken::Gte),
+            Some(WhenToken::Lt) => Some(WhenToken::Lt),
+            Some(WhenToken::Lte) => Some(WhenToken::Lte),
             _ => None,
         };
         if let Some(op) = operator {
@@ -544,10 +686,38 @@ impl<'a> WhenParser<'a> {
                 WhenToken::Neq => !values_equal(&left, &right),
                 WhenToken::Match => regex_matches(&left, &right),
                 WhenToken::NotMatch => !regex_matches(&left, &right),
+                WhenToken::Gt => ordered_compare(&left, &right).is_some_and(|o| o.is_gt()),
+                WhenToken::Gte => {
+                    ordered_compare(&left, &right).is_some_and(|o| o.is_gt() || o.is_eq())
+                }
+                WhenToken::Lt => ordered_compare(&left, &right).is_some_and(|o| o.is_lt()),
+                WhenToken::Lte => {
+                    ordered_compare(&left, &right).is_some_and(|o| o.is_lt() || o.is_eq())
+                }
                 _ => false,
             }
         } else {
             left.truthy()
+        }
+    }
+
+    fn right_lookup_value(&mut self) -> WhenValue {
+        match self.next().cloned() {
+            Some(WhenToken::Word(word)) => match word.as_str() {
+                "true" => WhenValue::Bool(true),
+                "false" => WhenValue::Bool(false),
+                _ => {
+                    if let Some(value) = self.ctx.lookup_opt(&word) {
+                        value
+                    } else if let Ok(num) = word.parse::<f64>() {
+                        WhenValue::Num(num)
+                    } else {
+                        WhenValue::Str(word)
+                    }
+                }
+            },
+            Some(WhenToken::Str(value)) => WhenValue::Str(value),
+            _ => WhenValue::Bool(false),
         }
     }
 
@@ -591,6 +761,24 @@ fn values_equal(a: &WhenValue, b: &WhenValue) -> bool {
     }
 }
 
+fn when_number(value: &WhenValue) -> Option<f64> {
+    match value {
+        WhenValue::Num(n) => Some(*n),
+        WhenValue::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
+        WhenValue::Str(s) => s.trim().parse::<f64>().ok(),
+        WhenValue::Json(serde_json::Value::Number(n)) => n.as_f64(),
+        WhenValue::Json(serde_json::Value::Bool(b)) => Some(if *b { 1.0 } else { 0.0 }),
+        WhenValue::Json(serde_json::Value::String(s)) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    }
+}
+
+fn ordered_compare(a: &WhenValue, b: &WhenValue) -> Option<std::cmp::Ordering> {
+    let x = when_number(a)?;
+    let y = when_number(b)?;
+    x.partial_cmp(&y)
+}
+
 fn regex_matches(value: &WhenValue, pattern: &WhenValue) -> bool {
     let pattern = pattern.as_string();
     compile_when_regex(&pattern)
@@ -600,10 +788,15 @@ fn regex_matches(value: &WhenValue, pattern: &WhenValue) -> bool {
 
 impl KeyContext {
     fn lookup(&self, key: &str) -> WhenValue {
+        self.lookup_opt(key).unwrap_or(WhenValue::Bool(false))
+    }
+
+    fn lookup_opt(&self, key: &str) -> Option<WhenValue> {
         if let Some(value) = self.extra.get(key) {
-            return WhenValue::from_json(value);
+            return Some(WhenValue::from_json(value));
         }
-        let boolean = |value: bool| WhenValue::Bool(value);
+        let boolean = |value: bool| Some(WhenValue::Bool(value));
+        let string = |value: &str| Some(WhenValue::Str(value.to_string()));
         match key {
             "editorTextFocus" => boolean(self.editor_text_focus),
             "editorFocus" => boolean(self.editor_focus),
@@ -625,16 +818,26 @@ impl KeyContext {
             "editorWordWrap" => boolean(self.editor_word_wrap),
             "panelMaximized" => boolean(self.panel_maximized),
             "inZenMode" | "zenMode" => boolean(self.in_zen_mode),
-            "resourceLangId" | "editorLangId" => {
-                WhenValue::Str(self.resource_language.clone())
+            "resourceLangId" | "editorLangId" => string(&self.resource_language),
+            "resourceScheme" => string(&self.resource_scheme),
+            "resourceFilename" => string(&self.resource_filename),
+            "resourceExtname" => string(&self.resource_extname),
+            "resourceDirname" => string(&self.resource_dirname),
+            "resourcePath" => string(&self.resource_path),
+            "resource" => {
+                if self.resource_path.is_empty() {
+                    Some(WhenValue::Str(String::new()))
+                } else if self.resource_scheme == "file" || self.resource_scheme.is_empty() {
+                    Some(WhenValue::Str(format!("file://{}", self.resource_path)))
+                } else {
+                    Some(WhenValue::Str(format!(
+                        "{}://{}",
+                        self.resource_scheme, self.resource_path
+                    )))
+                }
             }
-            "resourceScheme" => WhenValue::Str(self.resource_scheme.clone()),
-            "resourceFilename" => WhenValue::Str(self.resource_filename.clone()),
-            "resourceExtname" => WhenValue::Str(self.resource_extname.clone()),
-            "resourceDirname" => WhenValue::Str(self.resource_dirname.clone()),
-            "resourcePath" => WhenValue::Str(self.resource_path.clone()),
             "focus" => boolean(true),
-            _ => boolean(false),
+            _ => None,
         }
     }
 
@@ -648,13 +851,16 @@ impl KeyContext {
         if tokens.is_empty() {
             return true;
         }
-        WhenParser {
+        let mut parser = WhenParser {
             tokens: &tokens,
             pos: 0,
             ctx: self,
             depth: 0,
-        }
-        .expr_or()
+        };
+        let value = parser.expr_or();
+        // Reject trailing tokens instead of silently ignoring malformed
+        // clauses (for example `foo in bar baz`).
+        parser.pos == tokens.len() && value
     }
 }
 

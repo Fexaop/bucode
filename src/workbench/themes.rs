@@ -85,6 +85,7 @@ impl Workbench {
                 find_color_theme(crate::model::theme::builtin_color_themes_ref(), "Dark Modern")
             })
             .expect("Dark Modern built-in theme");
+        let previous_kind = self.active_color_theme.kind;
         let kind = active_color.kind;
         let color_changed = self.theme_css.is_empty() || self.active_color_theme != *active_color;
         let new_color = color_changed.then(|| active_color.clone());
@@ -106,6 +107,9 @@ impl Workbench {
         let new_icon = (self.active_icon_theme != *active_icon).then(|| active_icon.clone());
         if let Some(icon) = new_icon {
             self.active_icon_theme = icon;
+        }
+        if self.active_color_theme.kind != previous_kind {
+            self.rebuild_extension_custom_icons();
         }
         self.sync_exthost_theme();
     }
