@@ -3135,6 +3135,252 @@ impl Workbench {
         self.status_message = Some("Closed editor group".into());
     }
 
+    /// Reorder `docs` to match `order` (a permutation of existing indices)
+    /// and remap every index-based reference (`active`, split tabs/active).
+    fn reorder_docs(&mut self, order: &[usize]) {
+        if order.len() != self.docs.len() {
+            return;
+        }
+        let mut seen = vec![false; order.len()];
+        for &old in order {
+            if old >= seen.len() || seen[old] {
+                return;
+            }
+            seen[old] = true;
+        }
+        let mut slots: Vec<Option<OpenDoc>> = self.docs.drain(..).map(Some).collect();
+        self.docs = order.iter().filter_map(|&old| slots[old].take()).collect();
+        let mut remap = vec![0usize; order.len()];
+        for (new_idx, &old_idx) in order.iter().enumerate() {
+            remap[old_idx] = new_idx;
+        }
+        if let Some(active) = self.active {
+            if let Some(&new) = remap.get(active) {
+                self.active = Some(new);
+            }
+        }
+        if let Some(split) = self.split.as_mut() {
+            for group in &mut split.groups {
+                for tab in &mut group.tabs {
+                    if let Some(&new) = remap.get(*tab) {
+                        *tab = new;
+                    }
+                }
+                group.active = group.active.and_then(|a| remap.get(a).copied());
+            }
+            split.sync_legacy();
+        }
+        self.tab_menu_reset();
+        self.context_menu = None;
+    }
+
+    /// Collapse a split that has been reduced to a single group back into the
+    /// single-group tab mode, keeping that group's tab order as the document
+    /// order.
+    fn collapse_single_group_split(&mut self) {
+        let Some(split) = self.split.as_ref() else {
+            return;
+        };
+        if split.groups.len() != 1 {
+            return;
+        }
+        let tabs = split.groups[0].tabs.clone();
+        let mut order = Vec::with_capacity(self.docs.len());
+        for tab in tabs {
+            if tab < self.docs.len() && !order.contains(&tab) {
+                order.push(tab);
+            }
+        }
+        for i in 0..self.docs.len() {
+            if !order.contains(&i) {
+                order.push(i);
+            }
+        }
+        self.reorder_docs(&order);
+        let remaining = self
+            .split
+            .take()
+            .and_then(|mut split| split.groups.pop());
+        if let Some(group) = remaining {
+            if let Some(active) = group.active {
+                self.active = Some(active);
+            }
+        }
+    }
+
+    fn reorder_group_tabs(&mut self, group: usize, doc: usize, insert_index: usize) -> bool {
+        let Some(split) = self.split.as_mut() else {
+            return false;
+        };
+        let Some(g) = split.groups.get_mut(group) else {
+            return false;
+        };
+        let Some(from) = g.tabs.iter().position(|&i| i == doc) else {
+            return false;
+        };
+        g.tabs.remove(from);
+        let target = insert_index.min(g.tabs.len());
+        if target == from {
+            g.tabs.insert(from, doc);
+            return false;
+        }
+        g.tabs.insert(target, doc);
+        split.sync_legacy();
+        true
+    }
+
+    /// Move an open editor tab from one split group to another, optionally at
+    /// a specific tab index in the target group. Empty source groups collapse
+    /// like VS Code's move-editor commands.
+    pub(crate) fn move_tab_to_group(
+        &mut self,
+        from_group: usize,
+        doc: usize,
+        to_group: usize,
+        insert_index: Option<usize>,
+    ) -> bool {
+        if doc >= self.docs.len() {
+            return false;
+        }
+        let Some(mut split) = self.split.take() else {
+            return false;
+        };
+        if from_group >= split.groups.len() || to_group >= split.groups.len() {
+            self.split = Some(split);
+            return false;
+        }
+        if from_group == to_group {
+            self.split = Some(split);
+            let mut changed = false;
+            if let Some(index) = insert_index {
+                changed = self.reorder_group_tabs(to_group, doc, index);
+            }
+            if changed {
+                self.find.index = 0;
+                self.tab_menu_reset();
+                self.schedule_session_save();
+            }
+            return changed;
+        }
+        let Some(pos) = split.groups[from_group]
+            .tabs
+            .iter()
+            .position(|&i| i == doc)
+        else {
+            self.split = Some(split);
+            return false;
+        };
+        split.groups[from_group].tabs.remove(pos);
+        if split.groups[from_group].active == Some(doc) {
+            let fallback = split.groups[from_group]
+                .tabs
+                .get(pos.min(split.groups[from_group].tabs.len().saturating_sub(1)))
+                .copied();
+            split.groups[from_group].active = fallback;
+        }
+        let target_tabs = &mut split.groups[to_group].tabs;
+        if let Some(existing) = target_tabs.iter().position(|&i| i == doc) {
+            target_tabs.remove(existing);
+        }
+        let insert = insert_index
+            .unwrap_or(target_tabs.len())
+            .min(target_tabs.len());
+        target_tabs.insert(insert, doc);
+        split.groups[to_group].active = Some(doc);
+
+        let mut active_group = to_group;
+        if split.groups[from_group].tabs.is_empty() {
+            split.remove_group_at(from_group);
+            if from_group < to_group {
+                active_group = to_group - 1;
+            }
+        }
+        split.active_group = active_group.min(split.groups.len().saturating_sub(1));
+        let group = split.active_group;
+        split.set_active(group, Some(doc));
+        self.active = Some(doc);
+        self.split = Some(split);
+        if self.split.as_ref().is_some_and(|s| s.groups.len() <= 1) {
+            self.collapse_single_group_split();
+        }
+        self.focus = FocusArea::Editor;
+        self.find.index = 0;
+        self.tab_menu_reset();
+        self.schedule_session_save();
+        true
+    }
+
+    /// Move the active editor into a newly created split group to the right.
+    pub(crate) fn move_active_editor_to_new_group(&mut self) {
+        let Some(doc) = self.active else {
+            self.status_message = Some("Open a file before moving it".into());
+            return;
+        };
+        if self.split.is_none() {
+            self.split = Some(EditorSplit::single(
+                (0..self.docs.len()).collect(),
+                Some(doc),
+            ));
+        }
+        let Some(split) = self.split.as_mut() else {
+            return;
+        };
+        let source = split.active_group.min(split.groups.len().saturating_sub(1));
+        // A sole editor stays visible in the source group so Split/Move into
+        // New Group mirrors VS Code's split behavior instead of closing the
+        // source and immediately collapsing back.
+        let keep_in_source = split.groups[source].tabs.len() <= 1;
+        split.split_group(source, Some(doc), SplitOrientation::Horizontal);
+        let new_group = split.groups.len() - 1;
+        if !keep_in_source {
+            if let Some(pos) = split.groups[source].tabs.iter().position(|&i| i == doc) {
+                split.groups[source].tabs.remove(pos);
+                let fallback = split.groups[source]
+                    .tabs
+                    .get(pos.min(split.groups[source].tabs.len().saturating_sub(1)))
+                    .copied();
+                split.groups[source].active = fallback;
+            }
+        }
+        split.active_group = new_group;
+        split.sync_legacy();
+        self.active = Some(doc);
+        self.focus = FocusArea::Editor;
+        self.find.index = 0;
+        self.tab_menu_reset();
+        self.schedule_session_save();
+        self.status_message = Some("Moved editor to new group".into());
+    }
+
+    /// Move the active editor into the next (`delta > 0`) or previous
+    /// (`delta < 0`) editor group, wrapping around groups. With one group,
+    /// this creates a new group like VS Code's move-to-group commands.
+    pub(crate) fn move_active_editor_to_adjacent_group(&mut self, delta: isize) {
+        let Some(doc) = self.active else {
+            self.status_message = Some("Open a file before moving it".into());
+            return;
+        };
+        let Some(split) = self.split.as_ref() else {
+            self.move_active_editor_to_new_group();
+            return;
+        };
+        let len = split.groups.len();
+        if len <= 1 {
+            self.move_active_editor_to_new_group();
+            return;
+        }
+        let from = split.active_group.min(len - 1);
+        let to = (from as isize + delta).rem_euclid(len as isize) as usize;
+        let moved = self.move_tab_to_group(from, doc, to, None);
+        if moved {
+            self.status_message = Some(if delta > 0 {
+                "Moved editor to next group".into()
+            } else {
+                "Moved editor to previous group".into()
+            });
+        }
+    }
+
     pub(crate) fn focus_editor_group(&mut self, mut group: usize) {
         self.sync_navigation_location(navigation::NavReason::Normal);
         let target = {
@@ -4807,6 +5053,9 @@ impl Workbench {
             "view.split_editor" => self.split_editor_group(),
             "view.split_editor_down" => self.split_editor_group_down(),
             "view.close_editor_group" => self.close_editor_group(),
+            "view.move_editor_to_next_group" => self.move_active_editor_to_adjacent_group(1),
+            "view.move_editor_to_previous_group" => self.move_active_editor_to_adjacent_group(-1),
+            "view.move_editor_to_new_group" => self.move_active_editor_to_new_group(),
             "view.toggle_sidebar" => {
                 self.sidebar_visible = !self.sidebar_visible;
             }

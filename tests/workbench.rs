@@ -12384,6 +12384,117 @@ fn split_editor_groups_tabs_focus_resize_and_close() {
     let _ = std::fs::remove_dir_all(&cfg);
 }
 
+#[test]
+fn move_editor_commands_change_groups_and_collapse_empty_source() {
+    let dir = temp_dir("move-editor-groups");
+    let a = dir.join("a.py");
+    let b = dir.join("b.py");
+    let c = dir.join("c.py");
+    std::fs::write(&a, "def a():\n    return 1\n").unwrap();
+    std::fs::write(&b, "def b():\n    return 2\n").unwrap();
+    std::fs::write(&c, "def c():\n    return 3\n").unwrap();
+    let cfg = temp_config("move-editor-groups");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&a), &cfg);
+        let w = h.id;
+        // Open b.py and c.py into the single group; c.py is active.
+        for name in ["b.py", "c.py"] {
+            let row = cx
+                .element_bounds(w, &format!("tree-{name}"))
+                .unwrap_or_else(|| panic!("{name} row"));
+            cx.simulate_click(w, row.origin.x + 40.0, row.origin.y + 10.0);
+            cx.draw(w);
+        }
+        assert_eq!(wb(&h, cx).docs.len(), 3);
+        assert_eq!(wb(&h, cx).active, Some(2));
+
+        // Activate b.py (index 1) and move it into a new group via the VS Code
+        // alias. The source keeps a.py and c.py; the new group holds b.py.
+        let tab_b = cx.element_bounds(w, "tab-1").expect("b tab");
+        cx.simulate_click(w, tab_b.origin.x + 20.0, tab_b.origin.y + 12.0);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).active, Some(1));
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("workbench.action.moveEditorToNewGroup", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let split = wb.split.as_ref().expect("split after move to new group");
+            assert_eq!(split.groups.len(), 2);
+            assert_eq!(split.active_group, 1);
+            assert_eq!(split.groups[0].tabs, vec![0, 2]);
+            assert_eq!(split.groups[1].tabs, vec![1]);
+            assert_eq!(wb.active, Some(1));
+            assert_eq!(
+                wb.docs[1].doc.path.as_deref().and_then(|p| p.file_name()),
+                Some(std::ffi::OsStr::new("b.py"))
+            );
+        }
+        assert!(cx.element_bounds(w, "tab-1-1").is_some());
+        assert!(cx.element_bounds(w, "tab-0-0").is_some());
+
+        // Move b.py to the previous group (the only other group). The empty
+        // source group collapses and the single-group tab order matches the
+        // resulting document order, with active remapped to b.py.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("workbench.action.moveEditorToPreviousGroup", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.split.is_none(), "empty source group should collapse");
+            assert_eq!(wb.docs.len(), 3);
+            let names: Vec<_> = wb
+                .docs
+                .iter()
+                .map(|o| {
+                    o.doc
+                        .path
+                        .as_ref()
+                        .and_then(|p| p.file_name())
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                })
+                .collect();
+            assert_eq!(names, vec!["a.py", "c.py", "b.py"]);
+            let active = wb.active.expect("active doc after collapse");
+            assert_eq!(
+                wb.docs[active]
+                    .doc
+                    .path
+                    .as_ref()
+                    .and_then(|p| p.file_name()),
+                Some(std::ffi::OsStr::new("b.py"))
+            );
+        }
+        assert!(cx.element_bounds(w, "tab-2").is_some());
+
+        // From a single group, Move into Next Group creates a split just like
+        // Move into New Group.
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("view.move_editor_to_next_group", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            let split = wb.split.as_ref().expect("split after next-group move");
+            assert_eq!(split.groups.len(), 2);
+            assert_eq!(split.active_group, 1);
+            let active = wb.active.expect("active doc");
+            assert_eq!(
+                wb.docs[active]
+                    .doc
+                    .path
+                    .as_ref()
+                    .and_then(|p| p.file_name()),
+                Some(std::ffi::OsStr::new("b.py"))
+            );
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
 
 #[test]
 fn supports_more_than_two_editor_groups_with_focus_resize_close_and_remap() {

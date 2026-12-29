@@ -240,6 +240,24 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Ctrl+K W"),
     },
     Command {
+        id: "view.move_editor_to_next_group",
+        title: "Move Editor into Next Group",
+        group: CommandGroup::View,
+        keybinding: Some("Ctrl+Alt+Right"),
+    },
+    Command {
+        id: "view.move_editor_to_previous_group",
+        title: "Move Editor into Previous Group",
+        group: CommandGroup::View,
+        keybinding: Some("Ctrl+Alt+Left"),
+    },
+    Command {
+        id: "view.move_editor_to_new_group",
+        title: "Move Editor into New Group",
+        group: CommandGroup::View,
+        keybinding: None,
+    },
+    Command {
         id: "edit.undo",
         title: "Undo",
         group: CommandGroup::Edit,
@@ -1073,6 +1091,9 @@ pub fn canonical_command_id(id: &str) -> &str {
         "workbench.action.closeActiveEditorGroup" | "workbench.action.closeAllGroups" => {
             "view.close_editor_group"
         }
+        "workbench.action.moveEditorToNextGroup" => "view.move_editor_to_next_group",
+        "workbench.action.moveEditorToPreviousGroup" => "view.move_editor_to_previous_group",
+        "workbench.action.moveEditorToNewGroup" => "view.move_editor_to_new_group",
         "workbench.action.toggleSidebarVisibility" => "view.toggle_sidebar",
         "workbench.action.togglePanel" => "view.toggle_panel",
         "workbench.action.problems.focus" => "view.problems",
