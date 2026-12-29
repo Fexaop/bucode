@@ -1246,6 +1246,35 @@ function createChatParticipant(id, handler) {
 
 const chat = {
   createChatParticipant,
+  registerChatSessionItemProvider(chatSessionType, provider) {
+    const id = String(
+      chatSessionType === undefined || chatSessionType === null ? '' : chatSessionType
+    ).trim();
+    if (!id) throw new Error('chat session item provider type must be a non-empty string');
+    if (!provider || typeof provider !== 'object') {
+      throw new Error('chat session item provider must be an object');
+    }
+    return new Disposable(() => {});
+  },
+  registerChatAttachContextProvider(id, provider) {
+    const key = String(id === undefined || id === null ? '' : id).trim();
+    if (!key) throw new Error('chat attach context provider id must be a non-empty string');
+    if (!provider || typeof provider !== 'object') {
+      throw new Error('chat attach context provider must be an object');
+    }
+    return new Disposable(() => {});
+  },
+  registerChatTabContextProvider(selector, id, provider) {
+    const key = String(id === undefined || id === null ? '' : id).trim();
+    if (!selector || typeof selector !== 'object') {
+      throw new Error('chat tab context provider selector must be an object');
+    }
+    if (!key) throw new Error('chat tab context provider id must be a non-empty string');
+    if (!provider || typeof provider !== 'object') {
+      throw new Error('chat tab context provider must be an object');
+    }
+    return new Disposable(() => {});
+  },
 };
 
 const lmMcpProviders = new Map();

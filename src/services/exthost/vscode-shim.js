@@ -17,6 +17,22 @@ const nodeFs = require('node:fs');
 const nodeFsPromises = require('node:fs/promises');
 const nodeUtil = require('node:util');
 
+// Bun's native Error.prepareStackTrace throws "First argument must be an
+// Error object" for some extension-defined Error subclasses (Live Share's
+// HTTP error constructors call Error.captureStackTrace while loading).
+// Keep native stacks unchanged and degrade only that failing case so extension
+// stack wrappers cannot abort activation.
+if (typeof Bun !== 'undefined' && typeof Error.prepareStackTrace === 'function') {
+  const nativePrepareStackTrace = Error.prepareStackTrace;
+  Error.prepareStackTrace = function (error, frames) {
+    try {
+      return nativePrepareStackTrace(error, frames);
+    } catch (_err) {
+      return '';
+    }
+  };
+}
+
 function standaloneBridge() {
   return {
     send() {},
@@ -1076,10 +1092,63 @@ class TypeHierarchyItem {
   }
 }
 
+class DocumentDropOrPasteEditKind {
+  constructor(value) {
+    this.value = typeof value === 'string' ? value : '';
+  }
+
+  append(...parts) {
+    const normalized = parts
+      .filter((part) => typeof part === 'string' && part.length > 0)
+      .flatMap((part) => part.split('.'))
+      .filter((part) => part.length > 0);
+    return new DocumentDropOrPasteEditKind(
+      [this.value, ...normalized].filter((part) => part.length > 0).join('.')
+    );
+  }
+
+  intersects(other) {
+    if (!(other instanceof DocumentDropOrPasteEditKind)) return false;
+    const thisParts = this.value.split('.');
+    const otherParts = other.value.split('.');
+    return (
+      thisParts.every((part, index) => otherParts[index] === part) ||
+      otherParts.every((part, index) => thisParts[index] === part)
+    );
+  }
+
+  contains(other) {
+    if (!(other instanceof DocumentDropOrPasteEditKind)) return false;
+    const thisParts = this.value.split('.');
+    const otherParts = other.value.split('.');
+    return (
+      thisParts.length <= otherParts.length &&
+      thisParts.every((part, index) => otherParts[index] === part)
+    );
+  }
+}
+
+DocumentDropOrPasteEditKind.Empty = new DocumentDropOrPasteEditKind('');
+DocumentDropOrPasteEditKind.Text = new DocumentDropOrPasteEditKind('text');
+DocumentDropOrPasteEditKind.TextUpdateImports = new DocumentDropOrPasteEditKind('text.updateImports');
+
 class DocumentDropEdit {
-  constructor(insertText) {
+  constructor(insertText, title, kind) {
     this.insertText = insertText;
-    this.title = undefined;
+    this.title = title;
+    this.kind = kind;
+    this.additionalEdit = undefined;
+    this.yieldTo = undefined;
+  }
+}
+
+class DocumentPasteEdit {
+  constructor(insertText, title, kind) {
+    this.insertText = insertText;
+    this.title = title;
+    this.kind = kind;
+    this.additionalEdit = undefined;
+    this.yieldTo = undefined;
   }
 }
 
@@ -2528,11 +2597,38 @@ function isUnsafeConfigKey(key) {
   return text.split('.').some((part) => UNSAFE_CONFIG_SEGMENTS.has(part));
 }
 
+function isPlainConfigObject(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function cloneSafeConfigValue(value, seen) {
+  if (value === null || typeof value !== 'object') return value;
+  const seenMap = seen || new WeakMap();
+  if (seenMap.has(value)) return seenMap.get(value);
+  if (Array.isArray(value)) {
+    const out = [];
+    seenMap.set(value, out);
+    for (const item of value) out.push(cloneSafeConfigValue(item, seenMap));
+    return out;
+  }
+  const out = {};
+  seenMap.set(value, out);
+  for (const [key, child] of Object.entries(value)) {
+    if (isUnsafeConfigKey(key)) continue;
+    out[key] = cloneSafeConfigValue(child, seenMap);
+  }
+  return out;
+}
+
 function copySafeConfigEntries(target, source) {
   if (!source || typeof source !== 'object' || Array.isArray(source)) return target;
   for (const [key, value] of Object.entries(source)) {
     if (isUnsafeConfigKey(key)) continue;
-    target[key] = value;
+    if (isPlainConfigObject(value) && isPlainConfigObject(target[key])) {
+      target[key] = mergeSafeConfigObjects(target[key], value);
+    } else {
+      target[key] = cloneSafeConfigValue(value);
+    }
   }
   return target;
 }
@@ -2648,32 +2744,26 @@ function setNestedConfigValue(target, parts, value) {
   let current = target;
   for (let i = 0; i < parts.length - 1; i++) {
     const part = parts[i];
-    if (
-      !Object.prototype.hasOwnProperty.call(current, part) ||
-      !current[part] ||
-      typeof current[part] !== 'object' ||
-      Array.isArray(current[part])
-    ) {
+    if (!isPlainConfigObject(current[part])) {
       current[part] = {};
     }
     current = current[part];
   }
-  current[parts[parts.length - 1]] = value;
+  current[parts[parts.length - 1]] = cloneSafeConfigValue(value);
   return true;
 }
 
 function collectConfigSection(settings, prefix) {
   if (!prefix) return { found: true, value: settings };
+  const direct = lookupSetting(settings, prefix);
+  if (direct.found && !isPlainConfigObject(direct.value)) {
+    return { found: true, value: cloneSafeConfigValue(direct.value) };
+  }
   const out = {};
   let found = false;
-  const direct = lookupSetting(settings, prefix);
-  if (direct.found) {
-    if (direct.value && typeof direct.value === 'object' && !Array.isArray(direct.value)) {
-      copySafeConfigEntries(out, direct.value);
-      found = true;
-    } else {
-      return direct;
-    }
+  if (direct.found && isPlainConfigObject(direct.value)) {
+    copySafeConfigEntries(out, direct.value);
+    found = true;
   }
   const flatPrefix = `${prefix}.`;
   for (const [key, value] of Object.entries(settings || {})) {
@@ -2687,35 +2777,186 @@ function collectConfigSection(settings, prefix) {
 
 function collectDefaultSection(prefix, languageId) {
   const out = {};
-  const apply = (source) => {
+  const apply = (source, languageScoped) => {
     if (!source || typeof source !== 'object') return;
     for (const [key, value] of Object.entries(source)) {
+      if (languageScoped && typeof bridge.getLanguageSettingDefault === 'function') {
+        const allowed = bridge.getLanguageSettingDefault(languageId, key);
+        if (!allowed || !allowed.found) continue;
+      }
       if (!prefix) {
-        if (!isUnsafeConfigKey(key)) out[key] = value;
+        if (isUnsafeConfigKey(key)) continue;
+        out[key] = cloneSafeConfigValue(value);
+        continue;
+      }
+      if (key === prefix) {
+        if (isPlainConfigObject(value)) copySafeConfigEntries(out, value);
         continue;
       }
       if (!key.startsWith(`${prefix}.`)) continue;
       setNestedConfigValue(out, key.slice(prefix.length + 1).split('.'), value);
     }
   };
-  apply(typeof bridge.getSettingDefaults === 'function' ? bridge.getSettingDefaults() : {});
+  apply(typeof bridge.getSettingDefaults === 'function' ? bridge.getSettingDefaults() : {}, false);
   if (languageId) {
     const langDefaults =
       typeof bridge.getLanguageSettingDefaults === 'function'
         ? bridge.getLanguageSettingDefaults(languageId)
         : {};
-    if (langDefaults && typeof langDefaults === 'object') {
-      for (const [key, value] of Object.entries(langDefaults)) {
-        if (typeof bridge.getLanguageSettingDefault === 'function') {
-          const allowed = bridge.getLanguageSettingDefault(languageId, key);
-          if (!allowed || !allowed.found) continue;
+    apply(langDefaults, true);
+  }
+  return out;
+}
+
+function schemaDefaultFromSchema(schema, depth) {
+  if (!isPlainConfigObject(schema) || depth > 4) return { found: false };
+  if (Object.prototype.hasOwnProperty.call(schema, 'default') && schema.default !== undefined) {
+    return { found: true, value: cloneSafeConfigValue(schema.default) };
+  }
+  if (Array.isArray(schema.enum) && schema.enum.length > 0) {
+    return { found: true, value: cloneSafeConfigValue(schema.enum[0]) };
+  }
+  const rawTypes = Array.isArray(schema.type)
+    ? schema.type
+    : schema.type !== undefined
+      ? [schema.type]
+      : [];
+  const type = rawTypes.find((item) => typeof item === 'string');
+  if (type === 'array') return { found: true, value: [] };
+  if (type === 'boolean') return { found: true, value: false };
+  if (type === 'integer' || type === 'number') {
+    const minimum =
+      typeof schema.minimum === 'number' && Number.isFinite(schema.minimum) ? schema.minimum : 0;
+    return { found: true, value: minimum };
+  }
+  if (type === 'string') return { found: true, value: '' };
+  if (type === 'null') return { found: true, value: null };
+  if (type === 'object' || isPlainConfigObject(schema.properties)) {
+    const out = {};
+    if (isPlainConfigObject(schema.properties)) {
+      for (const [key, subSchema] of Object.entries(schema.properties)) {
+        if (isUnsafeConfigKey(key)) continue;
+        const child = schemaDefaultFromSchema(subSchema, depth + 1);
+        if (child.found) out[key] = child.value;
+      }
+    }
+    return { found: true, value: out };
+  }
+  return { found: false };
+}
+
+function schemaConfigDefaultFor(fullKey) {
+  if (!fullKey || isUnsafeConfigKey(fullKey)) return { found: false };
+  const schema = typeof bridge.getSettingSchema === 'function' ? bridge.getSettingSchema(fullKey) : null;
+  return schemaDefaultFromSchema(schema, 0);
+}
+
+function hasConfigDescendants(prefix, languageId) {
+  if (!prefix) return true;
+  if (isUnsafeConfigKey(prefix)) return false;
+  const prefixDot = `${prefix}.`;
+  let found = false;
+  const inspectMap = (map) => {
+    if (found || !map || typeof map !== 'object') return;
+    for (const key of Object.keys(map)) {
+      if (key.startsWith(prefixDot)) {
+        found = true;
+        return;
+      }
+    }
+    if (Object.prototype.hasOwnProperty.call(map, prefix) && isPlainConfigObject(map[prefix])) {
+      found = true;
+      return;
+    }
+    const nested = lookupSetting(map, prefix);
+    if (nested.found && isPlainConfigObject(nested.value)) found = true;
+  };
+  inspectMap(typeof bridge.getSettingDefaults === 'function' ? bridge.getSettingDefaults() : null);
+  const settings = (bridge.getSettings ? bridge.getSettings() : {}) || {};
+  inspectMap(settings);
+  if (!found && languageId) {
+    if (typeof bridge.getLanguageSettingDefaults === 'function') {
+      inspectMap(bridge.getLanguageSettingDefaults(languageId));
+    }
+    inspectMap(languageSettingsFor(settings, languageId));
+  }
+  return found;
+}
+
+function collectConfigChildKeys(prefix, languageId) {
+  const keys = new Set();
+  const addKey = (key, map) => {
+    if (typeof key !== 'string' || !key || isUnsafeConfigKey(key)) return;
+    if (!prefix) {
+      const head = key.split('.')[0];
+      if (head && !head.startsWith('[') && !UNSAFE_CONFIG_SEGMENTS.has(head)) keys.add(head);
+      return;
+    }
+    if (key === prefix) {
+      if (map && isPlainConfigObject(map[key])) {
+        for (const child of Object.keys(map[key])) {
+          if (!isUnsafeConfigKey(child)) keys.add(child);
         }
-        if (!prefix) {
-          if (!isUnsafeConfigKey(key)) out[key] = value;
-          continue;
+      }
+      return;
+    }
+    if (!key.startsWith(`${prefix}.`)) return;
+    const rest = key.slice(prefix.length + 1);
+    if (!rest) return;
+    const head = rest.split('.')[0];
+    if (head && !UNSAFE_CONFIG_SEGMENTS.has(head)) keys.add(head);
+  };
+  const visit = (map) => {
+    if (!map || typeof map !== 'object') return;
+    for (const key of Object.keys(map)) addKey(key, map);
+    if (prefix) {
+      const nested = lookupSetting(map, prefix);
+      if (nested.found && isPlainConfigObject(nested.value)) {
+        for (const child of Object.keys(nested.value)) {
+          if (!isUnsafeConfigKey(child)) keys.add(child);
         }
-        if (!key.startsWith(`${prefix}.`)) continue;
-        setNestedConfigValue(out, key.slice(prefix.length + 1).split('.'), value);
+      }
+    }
+  };
+  visit(typeof bridge.getSettingDefaults === 'function' ? bridge.getSettingDefaults() : null);
+  const settings = (bridge.getSettings ? bridge.getSettings() : {}) || {};
+  visit(settings);
+  if (languageId) {
+    if (typeof bridge.getLanguageSettingDefaults === 'function') {
+      const langDefaults = bridge.getLanguageSettingDefaults(languageId);
+      if (langDefaults && typeof langDefaults === 'object') {
+        for (const key of Object.keys(langDefaults)) {
+          if (typeof bridge.getLanguageSettingDefault === 'function') {
+            const allowed = bridge.getLanguageSettingDefault(languageId, key);
+            if (!allowed || !allowed.found) continue;
+          }
+          addKey(key, langDefaults);
+        }
+      }
+    }
+    const langSettings = languageSettingsFor(settings, languageId);
+    if (langSettings) {
+      for (const key of Object.keys(langSettings)) addKey(key, langSettings);
+    }
+  }
+  return keys;
+}
+
+function buildSectionSnapshot(prefix, languageId) {
+  const settings = (bridge.getSettings ? bridge.getSettings() : {}) || {};
+  const defaults = collectDefaultSection(prefix || '', languageId);
+  if (!prefix) return mergeSafeConfigObjects(defaults, settings);
+  let out = defaults;
+  const explicit = collectConfigSection(settings, prefix);
+  if (explicit.found && isPlainConfigObject(explicit.value)) {
+    out = mergeSafeConfigObjects(out, explicit.value);
+  }
+  if (languageId) {
+    const langSettings = languageSettingsFor(settings, languageId);
+    if (langSettings) {
+      const langExplicit = collectConfigSection(langSettings, prefix);
+      if (langExplicit.found && isPlainConfigObject(langExplicit.value)) {
+        out = mergeSafeConfigObjects(out, langExplicit.value);
       }
     }
   }
@@ -2740,89 +2981,197 @@ function resolveConfigurationValue(fullKey, languageId) {
   return configDefaultFor(fullKey);
 }
 
+function configPropertyResult(prefix, prop, languageId, proxyCache) {
+  const text = String(prop);
+  if (!text || isUnsafeConfigKey(text) || text === 'then' || text === 'toJSON') {
+    return { found: false };
+  }
+  const full = prefix ? `${prefix}.${text}` : text;
+  const resolved = resolveConfigurationValue(full, languageId);
+  if (resolved.found) return { found: true, value: cloneSafeConfigValue(resolved.value) };
+  if (hasConfigDescendants(full, languageId)) {
+    return { found: true, value: createConfigProxy(full, languageId, false, proxyCache) };
+  }
+  const schemaDefault = schemaConfigDefaultFor(full);
+  if (schemaDefault.found) return schemaDefault;
+  return { found: false };
+}
+
+function configPropertyExists(prefix, prop, languageId) {
+  const text = String(prop);
+  if (!text || isUnsafeConfigKey(text) || text === 'then' || text === 'toJSON') return false;
+  const full = prefix ? `${prefix}.${text}` : text;
+  if (resolveConfigurationValue(full, languageId).found) return true;
+  if (hasConfigDescendants(full, languageId)) return true;
+  return schemaConfigDefaultFor(full).found;
+}
+
+function createConfigProxy(prefix, languageId, includeMethods, proxyCache) {
+  const cacheKey = `${includeMethods ? 'm' : 'v'}:${prefix}`;
+  if (proxyCache && proxyCache.has(cacheKey)) return proxyCache.get(cacheKey);
+  const target = {};
+  const fullKey = (key) => (prefix ? `${prefix}.${key}` : String(key));
+  const settingsNow = () => (bridge.getSettings ? bridge.getSettings() : {}) || {};
+  if (includeMethods) {
+    const methods = {
+      get(key, defaultValue) {
+        if (key === undefined || key === null || key === '') {
+          if (!prefix) {
+            const settings = settingsNow();
+            const defaults = collectDefaultSection('', languageId);
+            const merged = mergeSafeConfigObjects(defaults, settings);
+            return Object.keys(merged).length > 0 || defaultValue === undefined ? merged : defaultValue;
+          }
+          const settings = settingsNow();
+          const explicit = collectConfigSection(settings, prefix);
+          if (explicit.found && explicit.value !== undefined && !isPlainConfigObject(explicit.value)) {
+            return cloneSafeConfigValue(explicit.value);
+          }
+          const snapshot = buildSectionSnapshot(prefix, languageId);
+          if (Object.keys(snapshot).length > 0) return snapshot;
+          if (explicit.found && explicit.value !== undefined) {
+            return cloneSafeConfigValue(explicit.value);
+          }
+          return defaultValue;
+        }
+        const full = fullKey(key);
+        const result = resolveConfigurationValue(full, languageId);
+        if (result.found) return cloneSafeConfigValue(result.value);
+        if (hasConfigDescendants(full, languageId)) {
+          return createConfigProxy(full, languageId, false, proxyCache);
+        }
+        const schemaDefault = schemaConfigDefaultFor(full);
+        if (schemaDefault.found) return schemaDefault.value;
+        return defaultValue;
+      },
+      has(key) {
+        return resolveConfigurationValue(fullKey(key), languageId).found;
+      },
+      inspect(key) {
+        const full = fullKey(key);
+        const settings = settingsNow();
+        const explicit = lookupSetting(settings, full);
+        const languageOverride = languageId
+          ? lookupSetting(languageSettingsFor(settings, languageId) || {}, full)
+          : { found: false };
+        const languageDefault = languageId
+          ? languageConfigDefaultFor(languageId, full)
+          : { found: false };
+        const defaultValue = configDefaultFor(full);
+        const result = {
+          key: full,
+          defaultValue: defaultValue.found ? cloneSafeConfigValue(defaultValue.value) : undefined,
+          defaultLanguageValue: languageDefault.found
+            ? cloneSafeConfigValue(languageDefault.value)
+            : undefined,
+          globalValue: explicit.found ? cloneSafeConfigValue(explicit.value) : undefined,
+          workspaceValue: explicit.found ? cloneSafeConfigValue(explicit.value) : undefined,
+          workspaceFolderValue: undefined,
+          globalLanguageValue: languageOverride.found
+            ? cloneSafeConfigValue(languageOverride.value)
+            : undefined,
+          workspaceLanguageValue: undefined,
+          workspaceFolderLanguageValue: undefined,
+        };
+        if (languageId) result.languageIds = [languageId];
+        return result;
+      },
+      update(key, value, configurationTarget, overrideInLanguage) {
+        let updateKey = fullKey(key);
+        if (overrideInLanguage && languageId) {
+          updateKey = `[${languageId}].${updateKey}`;
+        }
+        let target = configurationTarget;
+        if (target === true) target = 1;
+        else if (target === false || target === undefined || target === null) target = 2;
+        else if (target !== 1 && target !== 2 && target !== 3) target = 2;
+        if (typeof bridge.updateSetting === 'function') {
+          return Promise.resolve(bridge.updateSetting(updateKey, value, target)).then(() => undefined);
+        }
+        if (typeof bridge.send === 'function') {
+          bridge.send({
+            type: 'settingUpdate',
+            key: updateKey,
+            value: value === undefined ? null : value,
+            target,
+          });
+        }
+        return Promise.resolve();
+      },
+    };
+    for (const name of Object.keys(methods)) {
+      Object.defineProperty(target, name, {
+        value: methods[name],
+        enumerable: false,
+        configurable: true,
+        writable: false,
+      });
+    }
+  }
+  const proxy = new Proxy(target, {
+    get(obj, prop) {
+      if (typeof prop === 'symbol') return Reflect.get(obj, prop, obj);
+      if (Object.prototype.hasOwnProperty.call(obj, prop)) return Reflect.get(obj, prop, obj);
+      const text = String(prop);
+      if (UNSAFE_CONFIG_SEGMENTS.has(text)) return Reflect.get(obj, prop, obj);
+      if (text === 'then' || text === 'toJSON') return undefined;
+      if (text in Object.prototype) return Reflect.get(obj, prop, obj);
+      const result = configPropertyResult(prefix, prop, languageId, proxyCache);
+      return result.found ? result.value : undefined;
+    },
+    has(obj, prop) {
+      if (typeof prop === 'symbol') return Reflect.has(obj, prop);
+      if (Object.prototype.hasOwnProperty.call(obj, prop)) return true;
+      const text = String(prop);
+      if (UNSAFE_CONFIG_SEGMENTS.has(text)) return Reflect.has(obj, prop);
+      if (text === 'then' || text === 'toJSON') return false;
+      if (text in Object.prototype) return true;
+      return configPropertyExists(prefix, prop, languageId);
+    },
+    ownKeys(obj) {
+      const keys = new Set(Reflect.ownKeys(obj));
+      for (const key of collectConfigChildKeys(prefix, languageId)) keys.add(key);
+      return Array.from(keys);
+    },
+    getOwnPropertyDescriptor(obj, prop) {
+      const own = Reflect.getOwnPropertyDescriptor(obj, prop);
+      if (own) return own;
+      if (typeof prop === 'symbol') return undefined;
+      const text = String(prop);
+      if (
+        isUnsafeConfigKey(text) ||
+        text === 'then' ||
+        text === 'toJSON' ||
+        text in Object.prototype
+      ) {
+        return undefined;
+      }
+      if (!configPropertyExists(prefix, prop, languageId)) return undefined;
+      const result = configPropertyResult(prefix, prop, languageId, proxyCache);
+      if (!result.found) return undefined;
+      return {
+        value: result.value,
+        writable: false,
+        enumerable: true,
+        configurable: true,
+      };
+    },
+    set() {
+      return true;
+    },
+    deleteProperty() {
+      return true;
+    },
+  });
+  if (proxyCache) proxyCache.set(cacheKey, proxy);
+  return proxy;
+}
+
 function getConfiguration(section, scope) {
   const prefix = section === undefined || section === null ? '' : String(section);
   const languageId = languageScopeId(scope);
-  const fullKey = (key) => (prefix ? `${prefix}.${key}` : String(key));
-  const settingsNow = () => (bridge.getSettings ? bridge.getSettings() : {}) || {};
-  return {
-    get(key, defaultValue) {
-      if (key === undefined || key === null || key === '') {
-        const settings = settingsNow();
-        const explicit = collectConfigSection(settings, prefix);
-        const defaults = collectDefaultSection(prefix, languageId);
-        if (!prefix) {
-          const merged = mergeSafeConfigObjects(defaults, settings);
-          return Object.keys(merged).length > 0 || defaultValue === undefined ? merged : defaultValue;
-        }
-        if (explicit.found && explicit.value !== undefined) {
-          if (
-            explicit.value &&
-            typeof explicit.value === 'object' &&
-            !Array.isArray(explicit.value) &&
-            Object.keys(defaults).length > 0
-          ) {
-            return mergeSafeConfigObjects(defaults, explicit.value);
-          }
-          return explicit.value;
-        }
-        if (Object.keys(defaults).length > 0) return defaults;
-        return defaultValue;
-      }
-      const result = resolveConfigurationValue(fullKey(key), languageId);
-      return result.found ? result.value : defaultValue;
-    },
-    has(key) {
-      return resolveConfigurationValue(fullKey(key), languageId).found;
-    },
-    inspect(key) {
-      const full = fullKey(key);
-      const settings = settingsNow();
-      const explicit = lookupSetting(settings, full);
-      const languageOverride = languageId
-        ? lookupSetting(languageSettingsFor(settings, languageId) || {}, full)
-        : { found: false };
-      const languageDefault = languageId
-        ? languageConfigDefaultFor(languageId, full)
-        : { found: false };
-      const defaultValue = configDefaultFor(full);
-      const result = {
-        key: full,
-        defaultValue: defaultValue.found ? defaultValue.value : undefined,
-        defaultLanguageValue: languageDefault.found ? languageDefault.value : undefined,
-        globalValue: explicit.found ? explicit.value : undefined,
-        workspaceValue: explicit.found ? explicit.value : undefined,
-        workspaceFolderValue: undefined,
-        globalLanguageValue: languageOverride.found ? languageOverride.value : undefined,
-        workspaceLanguageValue: undefined,
-        workspaceFolderLanguageValue: undefined,
-      };
-      if (languageId) result.languageIds = [languageId];
-      return result;
-    },
-    update(key, value, configurationTarget, overrideInLanguage) {
-      let updateKey = fullKey(key);
-      if (overrideInLanguage && languageId) {
-        updateKey = `[${languageId}].${updateKey}`;
-      }
-      let target = configurationTarget;
-      if (target === true) target = 1;
-      else if (target === false || target === undefined || target === null) target = 2;
-      else if (target !== 1 && target !== 2 && target !== 3) target = 2;
-      if (typeof bridge.updateSetting === 'function') {
-        return Promise.resolve(bridge.updateSetting(updateKey, value, target)).then(() => undefined);
-      }
-      if (typeof bridge.send === 'function') {
-        bridge.send({
-          type: 'settingUpdate',
-          key: updateKey,
-          value: value === undefined ? null : value,
-          target,
-        });
-      }
-      return Promise.resolve();
-    },
-  };
+  const proxyCache = new Map();
+  return createConfigProxy(prefix, languageId, true, proxyCache);
 }
 
 function asUriOrParse(value) {
@@ -3203,6 +3552,15 @@ const commands = {
       return result;
     });
   },
+  registerDiffInformationCommand(command, callback, thisArg) {
+    if (typeof command !== 'string') throw new Error('command must be a string');
+    if (typeof callback !== 'function') throw new Error('command callback must be a function');
+    return commands.registerCommand(command, (...args) => {
+      const diffInformation = Array.isArray(args[0]) ? args[0] : [];
+      const rest = Array.isArray(args[0]) ? args.slice(1) : args;
+      return callback.apply(thisArg, [diffInformation, ...rest]);
+    });
+  },
 };
 
 function treeIconToString(iconPath) {
@@ -3240,6 +3598,7 @@ function createTreeView(viewId, options) {
   const expandEmitter = new EventEmitter();
   const collapseEmitter = new EventEmitter();
   const visibilityEmitter = new EventEmitter();
+  const checkboxEmitter = new EventEmitter();
   return {
     get visible() {
       return true;
@@ -3252,6 +3611,7 @@ function createTreeView(viewId, options) {
     onDidExpandElement: expandEmitter.event,
     onDidCollapseElement: collapseEmitter.event,
     onDidChangeVisibility: visibilityEmitter.event,
+    onDidChangeCheckboxState: checkboxEmitter.event,
     reveal(_element, _options) {
       return Promise.resolve();
     },
@@ -3260,6 +3620,7 @@ function createTreeView(viewId, options) {
       expandEmitter.dispose();
       collapseEmitter.dispose();
       visibilityEmitter.dispose();
+      checkboxEmitter.dispose();
       bridge.unregisterTreeDataProvider(id, token);
     },
   };
@@ -4992,6 +5353,72 @@ const bridgeTasks = {
   onDidEndTaskProcess: onDidEndTaskProcessEmitter.event,
 };
 
+class TabInputText {
+  constructor(uri) {
+    this.uri = uri;
+  }
+}
+
+class TabInputTextDiff {
+  constructor(original, modified) {
+    this.original = original;
+    this.modified = modified;
+  }
+}
+
+class TabInputCustom {
+  constructor(uri, viewType) {
+    this.uri = uri;
+    this.viewType = viewType === undefined || viewType === null ? '' : String(viewType);
+  }
+}
+
+class TabInputWebview {
+  constructor(viewType) {
+    this.viewType = viewType === undefined || viewType === null ? '' : String(viewType);
+  }
+}
+
+class TabInputNotebook {
+  constructor(uri, notebookType) {
+    this.uri = uri;
+    this.notebookType = notebookType === undefined || notebookType === null ? '' : String(notebookType);
+  }
+}
+
+class TabInputNotebookDiff {
+  constructor(original, modified, notebookType) {
+    this.original = original;
+    this.modified = modified;
+    this.notebookType = notebookType === undefined || notebookType === null ? '' : String(notebookType);
+  }
+}
+
+class TabInputTerminal {}
+
+const EMPTY_TAB_GROUP_TABS = Object.freeze([]);
+const EMPTY_TAB_GROUP = Object.freeze({
+  isActive: true,
+  viewColumn: 1,
+  activeTab: undefined,
+  tabs: EMPTY_TAB_GROUP_TABS,
+});
+const onDidChangeTabGroupsEmitter = new EventEmitter();
+const onDidChangeTabsEmitter = new EventEmitter();
+const windowTabGroups = {
+  get all() {
+    return Object.freeze([]);
+  },
+  get activeTabGroup() {
+    return EMPTY_TAB_GROUP;
+  },
+  onDidChangeTabGroups: onDidChangeTabGroupsEmitter.event,
+  onDidChangeTabs: onDidChangeTabsEmitter.event,
+  close(_tabOrGroup, _preserveFocus) {
+    return Promise.resolve(true);
+  },
+};
+
 const window = {
   get activeTextEditor() {
     return activeEditor();
@@ -5012,6 +5439,10 @@ const window = {
   get activeColorTheme() {
     return { kind: activeColorThemeKind };
   },
+  get tabGroups() {
+    return windowTabGroups;
+  },
+  activeNotebookEditor: undefined,
   createQuickPick() {
     return createQuickPickImpl();
   },
@@ -5152,6 +5583,12 @@ const window = {
     return registerTerminalProfileProviderImpl(id, provider);
   },
   registerTerminalLinkProvider(_provider) {
+    return noopDisposable();
+  },
+  registerExternalUriOpener(_id, _opener, _metadata) {
+    return noopDisposable();
+  },
+  registerFileDecorationProvider(_provider) {
     return noopDisposable();
   },
   withProgress(options, task) {
@@ -6749,6 +7186,8 @@ const languages = {
     registerLanguageProvider('documentColor', selector, provider),
   registerLinkedEditingRangeProvider: (selector, provider) =>
     registerLanguageProvider('linkedEditingRange', selector, provider),
+  registerDocumentDropEditProvider: (_selector, _provider, _metadata) => noopDisposable(),
+  registerDocumentPasteEditProvider: (_selector, _provider, _metadata) => noopDisposable(),
   createLanguageStatusItem(id, selector) {
     return createLanguageStatusItem(id, selector);
   },
@@ -6840,6 +7279,209 @@ function envInfo() {
   }
   return {};
 }
+
+function logAuthenticationFailure(message, err) {
+  if (typeof bridge.log === 'function') {
+    bridge.log(`${message}: ${err && err.stack ? err.stack : err}`);
+  }
+}
+
+function authenticationScopes(scopeListOrRequest) {
+  if (Array.isArray(scopeListOrRequest)) return scopeListOrRequest.slice();
+  if (scopeListOrRequest && typeof scopeListOrRequest === 'object') {
+    return Array.isArray(scopeListOrRequest.fallbackScopes)
+      ? scopeListOrRequest.fallbackScopes.slice()
+      : [];
+  }
+  return [];
+}
+
+function authenticationProviderOptions(options) {
+  const out = {};
+  if (options && typeof options === 'object' && options.account && typeof options.account === 'object') {
+    out.account = {
+      id: options.account.id === undefined || options.account.id === null ? '' : String(options.account.id),
+      label:
+        options.account.label === undefined || options.account.label === null
+          ? ''
+          : String(options.account.label),
+    };
+  }
+  return out;
+}
+
+function callAuthenticationProvider(provider, method, args, fallback) {
+  if (!provider || typeof provider[method] !== 'function') return Promise.resolve(fallback);
+  try {
+    return Promise.resolve(provider[method](...args)).catch((err) => {
+      logAuthenticationFailure(`authentication provider ${method} failed`, err);
+      return fallback;
+    });
+  } catch (err) {
+    logAuthenticationFailure(`authentication provider ${method} failed`, err);
+    return Promise.resolve(fallback);
+  }
+}
+
+const authenticationProviders = new Map();
+const onDidChangeAuthenticationSessionsEmitter = new EventEmitter();
+
+const authentication = {
+  onDidChangeSessions: onDidChangeAuthenticationSessionsEmitter.event,
+  getSession(providerId, scopeListOrRequest, options) {
+    const registration = authenticationProviders.get(
+      providerId === undefined || providerId === null ? '' : String(providerId)
+    );
+    if (!registration || !registration.provider) return Promise.resolve(undefined);
+    const scopes = authenticationScopes(scopeListOrRequest);
+    const providerOptions = authenticationProviderOptions(options);
+    return callAuthenticationProvider(
+      registration.provider,
+      'getSessions',
+      [scopes, providerOptions],
+      []
+    )
+      .then((sessions) => {
+        const list = Array.isArray(sessions)
+          ? sessions.filter((session) => session && typeof session === 'object')
+          : [];
+        const requestedAccount =
+          options && typeof options === 'object' && options.account && typeof options.account === 'object'
+            ? options.account
+            : null;
+        let session;
+        if (requestedAccount) {
+          const wantedId =
+            requestedAccount.id === undefined || requestedAccount.id === null
+              ? ''
+              : String(requestedAccount.id);
+          session = list.find(
+            (candidate) =>
+              candidate.account &&
+              typeof candidate.account === 'object' &&
+              String(candidate.account.id === undefined || candidate.account.id === null ? '' : candidate.account.id) ===
+                wantedId
+          );
+        } else if (list.length > 0) {
+          session = list[0];
+        }
+        if (session) return session;
+        if (
+          options &&
+          typeof options === 'object' &&
+          (options.createIfNone || options.forceNewSession)
+        ) {
+          return callAuthenticationProvider(
+            registration.provider,
+            'createSession',
+            [scopes, providerOptions],
+            undefined
+          ).then((created) => (created && typeof created === 'object' ? created : undefined));
+        }
+        return undefined;
+      })
+      .catch(() => undefined);
+  },
+  getAccounts(providerId) {
+    const registration = authenticationProviders.get(
+      providerId === undefined || providerId === null ? '' : String(providerId)
+    );
+    if (!registration || !registration.provider) return Promise.resolve([]);
+    return callAuthenticationProvider(registration.provider, 'getSessions', [undefined, {}], [])
+      .then((sessions) => {
+        if (!Array.isArray(sessions)) return [];
+        const seen = new Set();
+        const accounts = [];
+        for (const session of sessions) {
+          if (!session || typeof session !== 'object') continue;
+          const account = session.account;
+          if (!account || typeof account !== 'object') continue;
+          const id = account.id === undefined || account.id === null ? '' : String(account.id);
+          const label =
+            account.label === undefined || account.label === null ? id : String(account.label);
+          const key = id || label;
+          if (!key || seen.has(key)) continue;
+          seen.add(key);
+          accounts.push({ id, label });
+        }
+        return accounts;
+      })
+      .catch(() => []);
+  },
+  createSession(providerId, scopes, options) {
+    const registration = authenticationProviders.get(
+      providerId === undefined || providerId === null ? '' : String(providerId)
+    );
+    if (!registration || !registration.provider) return Promise.resolve(undefined);
+    const requestedScopes = Array.isArray(scopes) ? scopes.slice() : [];
+    return callAuthenticationProvider(
+      registration.provider,
+      'createSession',
+      [requestedScopes, authenticationProviderOptions(options)],
+      undefined
+    ).then((created) => (created && typeof created === 'object' ? created : undefined));
+  },
+  removeSession(providerId, sessionId) {
+    const registration = authenticationProviders.get(
+      providerId === undefined || providerId === null ? '' : String(providerId)
+    );
+    if (!registration || !registration.provider) return Promise.resolve();
+    return callAuthenticationProvider(
+      registration.provider,
+      'removeSession',
+      [sessionId === undefined || sessionId === null ? '' : String(sessionId)],
+      undefined
+    ).then(() => undefined);
+  },
+  registerAuthenticationProvider(id, label, provider, options) {
+    const key = id === undefined || id === null ? '' : String(id);
+    if (!key || !provider || typeof provider !== 'object') {
+      return new Disposable(() => {});
+    }
+    const registration = {
+      id: key,
+      label:
+        label === undefined || label === null || !String(label) ? key : String(label),
+      provider,
+      options: options && typeof options === 'object' ? { ...options } : {},
+    };
+    authenticationProviders.set(key, registration);
+    let providerSubscription = null;
+    try {
+      const onDidChange = provider.onDidChangeSessions;
+      const listener = (event) => {
+        const payload = {
+          provider: { id: registration.id, label: registration.label },
+        };
+        if (event && typeof event === 'object') {
+          if (Array.isArray(event.added)) payload.added = event.added;
+          if (Array.isArray(event.removed)) payload.removed = event.removed;
+          if (Array.isArray(event.changed)) payload.changed = event.changed;
+        }
+        onDidChangeAuthenticationSessionsEmitter.fire(payload);
+      };
+      if (typeof onDidChange === 'function') {
+        providerSubscription = onDidChange.call(provider, listener);
+      } else if (onDidChange && typeof onDidChange.event === 'function') {
+        providerSubscription = onDidChange.event.call(onDidChange, listener);
+      }
+    } catch (err) {
+      logAuthenticationFailure('authentication provider change subscription failed', err);
+    }
+    return new Disposable(() => {
+      if (providerSubscription && typeof providerSubscription.dispose === 'function') {
+        try {
+          providerSubscription.dispose();
+        } catch (err) {
+          logAuthenticationFailure('authentication provider change disposal failed', err);
+        }
+      }
+      if (authenticationProviders.get(key) === registration) {
+        authenticationProviders.delete(key);
+      }
+    });
+  },
+};
 
 const env = {
   appName: 'bucode',
@@ -6995,6 +7637,37 @@ const QuickInputButtons = {
 };
 const TaskRevealKind = { Always: 1, Silent: 2, Never: 3 };
 const TaskPanelKind = { Shared: 1, Dedicated: 2, New: 3 };
+const TextEditorSelectionChangeKind = { Keyboard: 1, Mouse: 2, Command: 3 };
+const TextEditorCursorStyle = {
+  Line: 1,
+  Block: 2,
+  Underline: 3,
+  LineThin: 4,
+  BlockOutline: 5,
+  UnderlineThin: 6,
+};
+const TextEditorLineNumbersStyle = { Off: 0, On: 1, Relative: 2, Interval: 3 };
+const OverviewRulerLane = { Left: 1, Center: 2, Right: 4, Full: 7 };
+const DecorationRangeBehavior = { OpenOpen: 0, ClosedClosed: 1, OpenClosed: 2, ClosedOpen: 3 };
+const DocumentPasteTriggerKind = { Automatic: 0, PasteAs: 1 };
+const TerminalLocation = { Panel: 1, Editor: 2 };
+const TerminalShellExecutionCommandLineConfidence = { Low: 0, Medium: 1, High: 2 };
+const ExtensionKind = { UI: 1, Workspace: 2 };
+const FilePermission = { Readonly: 1 };
+const TreeItemCheckboxState = { Unchecked: 0, Checked: 1 };
+const EnvironmentVariableMutatorType = { Replace: 1, Append: 2, Prepend: 3 };
+const QuickInputButtonLocation = { Title: 1, Inline: 2, Input: 3 };
+const TextDocumentChangeReason = { Undo: 1, Redo: 2 };
+const TimelineTriggerKind = { Invoke: 1, Automatic: 2 };
+const NotebookEditorRevealType = { Default: 0, InCenter: 1, InCenterIfOutsideViewport: 2, AtTop: 3 };
+const NotebookCellKind = { Markup: 1, Code: 2 };
+const NotebookControllerAffinity = { Default: 1, Preferred: 2 };
+const NotebookCellStatusBarAlignment = { Left: 1, Right: 2 };
+const DebugConsoleMode = { Separate: 0, MergeWithParent: 1 };
+const CommentThreadCollapsibleState = { Collapsed: 0, Expanded: 1 };
+const CommentMode = { Editing: 0, Preview: 1 };
+const CommentThreadState = { Unresolved: 0, Resolved: 1 };
+const ChatEditingSessionActionOutcome = { Accepted: 1, Rejected: 2, Saved: 3 };
 
 // ---------------------------------------------------------------------------
 // Lazily loaded API feature modules
@@ -7052,6 +7725,7 @@ const api = {
   tasks,
   tests,
   env,
+  authentication,
   DebugAdapterExecutable,
   DebugAdapterServer,
   Disposable,
@@ -7070,6 +7744,13 @@ const api = {
   TextEditorEdit,
   Terminal,
   TerminalExitReason,
+  TabInputText,
+  TabInputTextDiff,
+  TabInputCustom,
+  TabInputWebview,
+  TabInputNotebook,
+  TabInputNotebookDiff,
+  TabInputTerminal,
   MarkdownString,
   SnippetString,
   CompletionItem,
@@ -7121,7 +7802,9 @@ const api = {
   CallHierarchyItem,
   TypeHierarchyItem,
   TelemetryTrustedValue,
+  DocumentDropOrPasteEditKind,
   DocumentDropEdit,
+  DocumentPasteEdit,
   ShellQuotedString,
   ShellExecution,
   ProcessExecution,
@@ -7185,6 +7868,30 @@ const api = {
   LanguageStatusSeverity,
   InputBoxValidationSeverity,
   QuickInputButtons,
+  TextEditorSelectionChangeKind,
+  TextEditorCursorStyle,
+  TextEditorLineNumbersStyle,
+  OverviewRulerLane,
+  DecorationRangeBehavior,
+  DocumentPasteTriggerKind,
+  TerminalLocation,
+  TerminalShellExecutionCommandLineConfidence,
+  ExtensionKind,
+  FilePermission,
+  TreeItemCheckboxState,
+  EnvironmentVariableMutatorType,
+  QuickInputButtonLocation,
+  TextDocumentChangeReason,
+  TimelineTriggerKind,
+  NotebookEditorRevealType,
+  NotebookCellKind,
+  NotebookControllerAffinity,
+  NotebookCellStatusBarAlignment,
+  DebugConsoleMode,
+  CommentThreadCollapsibleState,
+  CommentMode,
+  CommentThreadState,
+  ChatEditingSessionActionOutcome,
   l10n,
 };
 
