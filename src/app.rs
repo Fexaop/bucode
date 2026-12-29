@@ -27,6 +27,7 @@ const SCREENSHOT_STATES: &[&str] = &[
     "debug",
     "extviews",
     "marketplace",
+    "chat",
 ];
 
 #[derive(Debug, Default)]
@@ -136,7 +137,7 @@ USAGE:
                                   render headlessly to a PNG
                                   states: editor, palette, quickopen, find, select, search, light, welcome,
                                           settings, extensions, scm, terminal, split, debug, extviews,
-                                          marketplace
+                                          marketplace, chat
     bucode --version
     bucode --help
 
@@ -517,6 +518,183 @@ fn screenshot_mode(cli: &Cli, out: &std::path::Path) {
                     }
                 }
                 cx.draw(w);
+            }
+            "chat" => {
+                let reference_uri = std::env::current_dir()
+                    .ok()
+                    .map(|root| format!("file://{}/src/workbench/chat.rs", root.display()))
+                    .unwrap_or_else(|| "file:///src/workbench/chat.rs".to_string());
+                let _ = handle.update(cx, |wb, _window, cx| {
+                    use crate::workbench::{
+                        ChatContextItem, ChatFollowup, ChatMessage, ChatMode, ChatPart, ChatRole,
+                        ChatSession,
+                    };
+
+                    let copilot_commands = serde_json::json!([
+                        { "name": "explain", "title": "Explain", "description": "Explain the selected code" },
+                        { "name": "fix", "title": "Fix", "description": "Propose a fix for a problem" },
+                        { "name": "tests", "title": "Tests", "description": "Generate unit tests" },
+                        { "name": "doc", "title": "Document", "description": "Write documentation" }
+                    ]);
+                    let copilot = |id: &str, description: &str, commands: serde_json::Value| {
+                        serde_json::json!({
+                            "id": id,
+                            "name": "copilot",
+                            "fullName": "GitHub Copilot",
+                            "description": description,
+                            "extension": "github.copilot",
+                            "commands": commands
+                        })
+                    };
+                    let chat_ext: crate::services::exthost::ExtensionInfo =
+                        serde_json::from_value(serde_json::json!({
+                            "id": "github.copilot-chat",
+                            "name": "copilot-chat",
+                            "displayName": "GitHub Copilot Chat",
+                            "publisher": "GitHub",
+                            "version": "0.26.0",
+                            "description": "AI chat in your editor",
+                            "enabled": true,
+                            "path": "/tmp/bucode-chat-demo/github.copilot-chat",
+                            "chatParticipants": [
+                                copilot("github.copilot.default", "Your AI pair programmer for explaining, fixing, testing, and documenting code in your workspace.", copilot_commands),
+                                copilot("github.copilot.editingSession", "Refine the current editing session with inline instructions.", serde_json::json!([])),
+                                copilot("github.copilot.editingSession.reader", "Read-only explanations of the active editing session.", serde_json::json!([])),
+                                copilot("github.copilot.editsAgent", "Plan and apply multi-file edits across the workspace.", serde_json::json!([])),
+                                copilot("github.copilot.terminal", "Explain terminal output and suggest the next command.", serde_json::json!([]))
+                            ]
+                        }))
+                        .unwrap_or_default();
+                    let git_ext: crate::services::exthost::ExtensionInfo =
+                        serde_json::from_value(serde_json::json!({
+                            "id": "acme.git-tools",
+                            "name": "git-tools",
+                            "displayName": "Acme Git Tools",
+                            "publisher": "Acme",
+                            "version": "1.4.2",
+                            "description": "Review commits and craft messages",
+                            "enabled": true,
+                            "path": "/tmp/bucode-chat-demo/acme.git-tools",
+                            "chatParticipants": [{
+                                "id": "acme.git-tools.reviewer",
+                                "name": "reviewer",
+                                "fullName": "Git Reviewer",
+                                "description": "Review staged changes and draft commit messages.",
+                                "extension": "acme.git-tools",
+                                "commands": [
+                                    { "name": "review", "title": "Review", "description": "Review staged changes" },
+                                    { "name": "commitMessage", "title": "Commit message", "description": "Draft a commit message" }
+                                ]
+                            }]
+                        }))
+                        .unwrap_or_default();
+                    if let Ok(root) = std::env::current_dir() {
+                        wb.load_file(&root.join("src/workbench/chat.rs"));
+                    }
+                    wb.extensions = vec![chat_ext, git_ext];
+                    wb.chat_participant = Some("github.copilot.default".to_string());
+                    wb.chat_participant_menu_open = false;
+                    wb.chat_sidebar_visible = true;
+                    wb.chat_sidebar_w = crate::workbench::CHAT_SIDEBAR_W;
+                    wb.focus = crate::workbench::FocusArea::Chat;
+                    wb.sidebar_visible = true;
+                    wb.panel_visible = false;
+                    wb.chat_active_request = None;
+                    wb.chat_mode = ChatMode::Agent;
+                    wb.chat_model = "Claude Sonnet 4".to_string();
+                    wb.chat_context = vec![ChatContextItem {
+                        label: "chat.rs".to_string(),
+                        detail: "src/workbench/chat.rs".to_string(),
+                    }];
+                    wb.chat_input = "Turn the cache test into a table-driven test".to_string();
+
+                    let user = ChatMessage {
+                        role: ChatRole::User,
+                        participant: None,
+                        command: Some("explain".to_string()),
+                        parts: vec![ChatPart::from_text(
+                            "markdown",
+                            "Explain the markdown cache in `chat.rs`.",
+                        )],
+                        pending: false,
+                        request_id: None,
+                        error: None,
+                        followups: Vec::new(),
+                    };
+
+                    let markdown = "## How the markdown cache works\n\n\
+Parsed **once per part** into an AST and cached in an `Arc`; frames never reparse.\n\n\
+- Parser events and nesting depth are bounded.\n\
+- Raw HTML renders literally; links stay clickable.\n\n\
+| Part kind | Renderer |\n\
+| --- | --- |\n\
+| `markdown` | cached AST |\n\
+| `reference` | workspace chip |\n\n\
+```rust\n\
+let doc = part.markdown_doc();\n\
+```\n\n\
+- [x] Cache invalidates when text grows\n\n\
+See [pulldown-cmark](https://docs.rs/pulldown-cmark) for parser options.";
+                    let progress = ChatPart::from_text("progress", "Analyzed 4 files, 2 symbols");
+                    let markdown_part = ChatPart::from_text("markdown", markdown);
+                    let mut reference = ChatPart::from_text("reference", "src/workbench/chat.rs");
+                    reference.uri = Some(reference_uri);
+
+                    let assistant = ChatMessage {
+                        role: ChatRole::Assistant,
+                        participant: Some("github.copilot.default".to_string()),
+                        command: Some("explain".to_string()),
+                        parts: vec![progress, markdown_part, reference],
+                        pending: false,
+                        request_id: Some(7),
+                        error: None,
+                        followups: vec![
+                            ChatFollowup {
+                                prompt: "Add a table-driven test for the cache".to_string(),
+                                title: "Add a cache test".to_string(),
+                                participant: None,
+                                command: None,
+                            },
+                            ChatFollowup {
+                                prompt: "Summarize the participant grouping logic".to_string(),
+                                title: "Explain participant grouping".to_string(),
+                                participant: None,
+                                command: None,
+                            },
+                        ],
+                    };
+                    wb.chat_messages = vec![user, assistant];
+                    let parked = |id: u64, title: &str, mode: ChatMode, model: &str| ChatSession {
+                        id,
+                        title: title.to_string(),
+                        messages: vec![ChatMessage {
+                            role: ChatRole::User,
+                            participant: None,
+                            command: None,
+                            parts: vec![ChatPart::from_text("markdown", title)],
+                            pending: false,
+                            request_id: None,
+                            error: None,
+                            followups: Vec::new(),
+                        }],
+                        participant: Some("github.copilot.default".to_string()),
+                        mode,
+                        model: model.to_string(),
+                        active_request: None,
+                        input: String::new(),
+                    };
+                    wb.chat_sessions = vec![
+                        parked(4, "Why does the explorer slow down on large repos?", ChatMode::Ask, "Auto"),
+                        parked(3, "Add a regression test for inline completions", ChatMode::Agent, "Claude Sonnet 4"),
+                        parked(2, "Refactor the git status cache", ChatMode::Edit, "GPT-4.1"),
+                    ];
+                    wb.chat_active_session_id = 5;
+                    wb.chat_session_counter = 5;
+                    cx.notify();
+                });
+                for _ in 0..2 {
+                    cx.draw(w);
+                }
             }
             "debug" => {
                 let _ = handle.update(cx, |wb, _window, cx| {

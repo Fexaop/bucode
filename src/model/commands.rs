@@ -900,6 +900,12 @@ pub const COMMANDS: &[Command] = &[
         keybinding: Some("Ctrl+Alt+I"),
     },
     Command {
+        id: "view.toggle_chat_sidebar",
+        title: "Toggle Secondary Side Bar",
+        group: CommandGroup::View,
+        keybinding: None,
+    },
+    Command {
         id: "terminal.toggle",
         title: "Toggle Terminal",
         group: CommandGroup::Terminal,

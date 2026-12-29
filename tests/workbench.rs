@@ -9,7 +9,7 @@ use blenderui::prelude::*;
 use bucode::model::document::Position;
 use bucode::model::settings::Theme;
 use bucode::workbench::{
-    BREADCRUMB_H, EditorLayout, InputPurpose, LINE_H, Overlay, PaletteMode, PanelTab,
+    BREADCRUMB_H, EditorLayout, InputPurpose, LINE_H, Overlay, PaletteMode,
     SidebarView, SplitOrientation, TAB_H, TEXT_PAD, TITLE_H, Workbench,
 };
 
@@ -16126,16 +16126,15 @@ exports.activate = function () {
 
         trigger_palette_command(cx, w, "Show Chat");
         let chat_open = pump_until(cx, w, &h, timeout, |wb| {
-            wb.panel_visible
-                && wb.panel_tab == PanelTab::Chat
-                && wb.focus == bucode::workbench::FocusArea::Chat
+            wb.chat_sidebar_visible && wb.focus == bucode::workbench::FocusArea::Chat
         });
         assert!(
             chat_open,
-            "chat panel did not open; status={:?}",
+            "chat sidebar did not open; status={:?}",
             wb(&h, cx).status_message
         );
-        assert!(cx.element_bounds(w, "panel-tab-chat").is_some());
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "chat-sidebar-body").is_some());
         assert!(cx.element_bounds(w, "chat-input-row").is_some());
         let participants = wb(&h, cx).chat_participants();
         let helper_idx = participants
@@ -16147,19 +16146,32 @@ exports.activate = function () {
             .position(|p| p.id == "acme.chat-ui.other")
             .expect("other participant");
 
-        // Switch participants by clicking the chips, then back to the helper.
-        let other_chip = cx
-            .element_bounds(w, &format!("chat-participant-{other_idx}"))
-            .expect("other chip");
-        cx.simulate_click(w, other_chip.origin.x + 10.0, other_chip.origin.y + 8.0);
+        // Switch participants through the composer target popup, then back.
+        let target = cx.element_bounds(w, "chat-input-target").expect("participant target");
+        cx.simulate_click(w, target.origin.x + 10.0, target.origin.y + 8.0);
+        cx.draw(w);
+        let other_row = cx
+            .element_bounds(w, &format!("chat-menu-participant-{other_idx}"))
+            .expect("other participant row");
+        cx.simulate_click(w, other_row.origin.x + 10.0, other_row.origin.y + 8.0);
         cx.draw(w);
         assert_eq!(wb(&h, cx).chat_selected_participant_id(), "acme.chat-ui.other");
-        let helper_chip = cx
-            .element_bounds(w, &format!("chat-participant-{helper_idx}"))
-            .expect("helper chip");
-        cx.simulate_click(w, helper_chip.origin.x + 10.0, helper_chip.origin.y + 8.0);
+        let target = cx.element_bounds(w, "chat-input-target").expect("participant target");
+        cx.simulate_click(w, target.origin.x + 10.0, target.origin.y + 8.0);
+        cx.draw(w);
+        let helper_row = cx
+            .element_bounds(w, &format!("chat-menu-participant-{helper_idx}"))
+            .expect("helper participant row");
+        cx.simulate_click(w, helper_row.origin.x + 10.0, helper_row.origin.y + 8.0);
         cx.draw(w);
         assert_eq!(wb(&h, cx).chat_selected_participant_id(), "acme.chat-ui.helper");
+
+        // Attach the active document as context; sending clears the chip.
+        let attach = cx.element_bounds(w, "chat-attach").expect("attach button");
+        cx.simulate_click(w, attach.origin.x + 8.0, attach.origin.y + 8.0);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).chat_context.len(), 1);
+        assert!(cx.element_bounds(w, "chat-context-remove-0").is_some());
 
         // Send a prompt with Enter; streamed parts and followups appear.
         type_str(cx, w, "hello");
@@ -16280,6 +16292,31 @@ exports.activate = function () {
             wb(&h, cx).chat_messages,
             wb(&h, cx).status_message
         );
+
+        assert!(wb(&h, cx).chat_context.is_empty());
+
+        // New chat parks the conversation; history lists and reopens it.
+        let new_chat = cx.element_bounds(w, "chat-new").expect("new chat button");
+        cx.simulate_click(w, new_chat.origin.x + 8.0, new_chat.origin.y + 8.0);
+        cx.draw(w);
+        assert!(wb(&h, cx).chat_messages.is_empty());
+        assert_eq!(wb(&h, cx).chat_sessions.len(), 1);
+        let parked_id = wb(&h, cx).chat_sessions[0].id;
+        let history_toggle = cx
+            .element_bounds(w, "chat-history-toggle")
+            .expect("history toggle");
+        cx.simulate_click(w, history_toggle.origin.x + 8.0, history_toggle.origin.y + 8.0);
+        cx.draw(w);
+        assert!(wb(&h, cx).chat_history_open);
+        assert!(cx.element_bounds(w, "chat-history-search").is_some());
+        let row = cx
+            .element_bounds(w, &format!("chat-history-row-{parked_id}"))
+            .expect("history row");
+        cx.simulate_click(w, row.origin.x + 10.0, row.origin.y + 8.0);
+        cx.draw(w);
+        assert_eq!(wb(&h, cx).chat_active_session_id, parked_id);
+        assert!(!wb(&h, cx).chat_messages.is_empty());
+        assert!(!wb(&h, cx).chat_history_open);
 
         // Escape leaves chat input for the editor while keeping the transcript.
         cx.simulate_key(w, "", "Escape");

@@ -62,7 +62,10 @@ pub use debug::{
     DapScope, DapStackFrame, DapThread, DapVariable, DataBreakpoint, DebugState, DebugStatus,
     ExceptionFilter, FunctionBreakpoint,
 };
-pub use chat::{ChatFollowup, ChatMessage, ChatPart, ChatParticipantEntry, ChatRole};
+pub use chat::{
+    ChatContextItem, ChatFollowup, ChatMessage, ChatMode, ChatPart, ChatParticipantEntry,
+    ChatRole, ChatSession,
+};
 use crate::services::watcher::{FileWatcher, WatchCallback, WatchEvent};
 use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
@@ -84,6 +87,8 @@ pub const FONT_SIZE: f32 = 13.0;
 pub const TEXT_PAD: f32 = 12.0;
 pub const DEFAULT_CHAR_W: f32 = 7.8;
 pub const PANEL_H: f32 = 230.0;
+pub const CHAT_SIDEBAR_W: f32 = 380.0;
+pub const CHAT_SIDEBAR_MIN_W: f32 = 260.0;
 pub const TERM_FONT: f32 = 12.0;
 pub const TERM_LINE_H: f32 = 16.0;
 
@@ -828,6 +833,7 @@ pub enum PalettePayload {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResizeDrag {
     Sidebar,
+    ChatSidebar,
     EditorSplit { node_id: usize, boundary: usize },
     Panel,
 }
@@ -2046,10 +2052,23 @@ pub struct Workbench {
     ext_active: Option<PathBuf>,
     ext_active_selection: Option<crate::services::exthost::ExtSelection>,
     ext_clipboard: Vec<ExtClipboardOp>,
+    pub chat_sidebar_visible: bool,
+    pub chat_sidebar_w: f32,
     pub chat_messages: Vec<ChatMessage>,
     pub chat_input: String,
     pub chat_participant: Option<String>,
+    pub chat_participant_menu_open: bool,
     pub chat_active_request: Option<i64>,
+    pub chat_sessions: Vec<ChatSession>,
+    pub chat_active_session_id: u64,
+    pub chat_session_counter: u64,
+    pub chat_history_open: bool,
+    pub chat_history_query: String,
+    pub chat_mode: ChatMode,
+    pub chat_model: String,
+    pub chat_mode_menu_open: bool,
+    pub chat_model_menu_open: bool,
+    pub chat_context: Vec<ChatContextItem>,
     ext_request_counter: i64,
     ext_tree_request_counter: i64,
     pub(super) ext_lang_pending: HashMap<i64, crate::services::lsp::LspRequestTag>,
@@ -2291,10 +2310,23 @@ impl Workbench {
             ext_active: None,
             ext_active_selection: None,
             ext_clipboard: Vec::new(),
+            chat_sidebar_visible: false,
+            chat_sidebar_w: CHAT_SIDEBAR_W,
             chat_messages: Vec::new(),
             chat_input: String::new(),
             chat_participant: None,
+            chat_participant_menu_open: false,
             chat_active_request: None,
+            chat_sessions: Vec::new(),
+            chat_active_session_id: 1,
+            chat_session_counter: 1,
+            chat_history_open: false,
+            chat_history_query: String::new(),
+            chat_mode: ChatMode::Ask,
+            chat_model: "Auto".to_string(),
+            chat_mode_menu_open: false,
+            chat_model_menu_open: false,
+            chat_context: Vec::new(),
             ext_request_counter: 0,
             ext_tree_request_counter: 0,
             ext_lang_pending: HashMap::new(),
@@ -4640,6 +4672,7 @@ impl Workbench {
                 }
             }
             "view.chat" => self.chat_open(cx),
+            "view.toggle_chat_sidebar" => self.chat_toggle_sidebar(cx),
             "view.debug_console" => self.debug_open_console(cx),
             "terminal.toggle" => {
                 if self.panel_visible && self.panel_tab == PanelTab::Terminal {
@@ -5125,6 +5158,10 @@ impl Workbench {
 
     pub(crate) fn panel_shown(&self) -> bool {
         self.panel_visible && !self.zen_mode
+    }
+
+    pub(crate) fn chat_sidebar_shown(&self) -> bool {
+        self.chat_sidebar_visible && !self.zen_mode
     }
 
     pub(crate) fn status_bar_shown(&self) -> bool {
@@ -6962,6 +6999,10 @@ impl Workbench {
             Some(ResizeDrag::EditorSplit { node_id, boundary }) => {
                 self.resize_editor_split(node_id, boundary, x, y, window)
             }
+            Some(ResizeDrag::ChatSidebar) => {
+                let max = (self.geom.win_w * 0.6).max(CHAT_SIDEBAR_MIN_W);
+                self.chat_sidebar_w = (self.geom.win_w - x).clamp(CHAT_SIDEBAR_MIN_W, max);
+            }
             Some(ResizeDrag::Panel) => {
                 // Manual resizing docks the panel and leaves maximized mode.
                 self.panel_maximized = false;
@@ -6973,6 +7014,31 @@ impl Workbench {
             }
             None => {}
         }
+    }
+
+    fn render_chat_sidebar_resizer(&mut self, cx: &mut Context<Self>) -> Div {
+        let dragging = self.resize_drag == Some(ResizeDrag::ChatSidebar);
+        let class = if dragging {
+            "resizer resizer-v resizer-chat dragging"
+        } else {
+            "resizer resizer-v resizer-chat"
+        };
+        div()
+            .id("chat-sidebar-resizer")
+            .class(class)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    window.set_pointer_capture(cx);
+                    this.resize_drag = Some(ResizeDrag::ChatSidebar);
+                    cx.notify();
+                }),
+            )
+            .on_double_click(cx.listener(|this, _, _, cx| {
+                this.chat_sidebar_w = CHAT_SIDEBAR_W;
+                cx.notify();
+            }))
     }
 
     fn render_sidebar_resizer(&mut self, cx: &mut Context<Self>) -> Div {
@@ -7074,10 +7140,16 @@ impl Render for Workbench {
         let vp_y = title_h + tabs_h + breadcrumb_h;
         let panel_h = if self.panel_shown() { self.panel_h } else { 0.0 };
         let panel_resizer_h = if self.panel_shown() { 4.0 } else { 0.0 };
+        let chat_sidebar_w = if self.chat_sidebar_shown() {
+            self.chat_sidebar_w
+        } else {
+            0.0
+        };
+        let chat_resizer_w = if self.chat_sidebar_shown() { 4.0 } else { 0.0 };
         self.geom = Geom {
             vp_x,
             vp_y,
-            vp_w: (win_w - vp_x).max(100.0),
+            vp_w: (win_w - vp_x - chat_sidebar_w - chat_resizer_w).max(100.0),
             vp_h: (win_h - vp_y - self.status_bar_height() - panel_h - panel_resizer_h)
                 .max(80.0),
             win_w,
@@ -7137,6 +7209,11 @@ impl Render for Workbench {
                 .child(self.render_sidebar_resizer(cx));
         }
         main = main.child(self.render_editor_col(window, cx));
+        if self.chat_sidebar_shown() {
+            main = main
+                .child(self.render_chat_sidebar_resizer(cx))
+                .child(self.render_chat_sidebar(cx));
+        }
 
         if self.preview_color_theme != self.preview_theme_key {
             self.preview_theme_decls = match &self.preview_color_theme {

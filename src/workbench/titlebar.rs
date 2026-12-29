@@ -116,9 +116,66 @@ impl Workbench {
             .child(
                 div()
                     .class("title-layout-actions")
-                    .child(div().class("title-layout-btn").child(icons::icon(icons::LAYOUT_SIDEBAR_LEFT)))
-                    .child(div().class("title-layout-btn").child(icons::icon(icons::LAYOUT_PANEL)))
-                    .child(div().class("title-layout-btn").child(icons::icon(icons::LAYOUT))),
+                    .child(
+                        div()
+                            .id("title-toggle-sidebar")
+                            .class("title-layout-btn")
+                            .title("Toggle Primary Side Bar")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.sidebar_visible = !this.sidebar_visible;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(icons::icon(icons::LAYOUT_SIDEBAR_LEFT)),
+                    )
+                    .child(
+                        div()
+                            .id("title-toggle-panel")
+                            .class("title-layout-btn")
+                            .title("Toggle Panel")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if this.panel_visible {
+                                        this.hide_panel();
+                                        if matches!(
+                                            this.focus,
+                                            super::FocusArea::Terminal
+                                                | super::FocusArea::DebugConsole
+                                                | super::FocusArea::Chat
+                                        ) {
+                                            this.focus = super::FocusArea::Editor;
+                                        }
+                                    } else {
+                                        this.panel_visible = true;
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child(icons::icon(icons::LAYOUT_PANEL)),
+                    )
+                    .child(
+                        div()
+                            .id("title-toggle-chat")
+                            .class(if self.chat_sidebar_shown() {
+                                "title-layout-btn active"
+                            } else {
+                                "title-layout-btn"
+                            })
+                            .title("Toggle Chat")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.chat_toggle_sidebar(cx);
+                                }),
+                            )
+                            .child(icons::icon(icons::CHAT_SPARKLE)),
+                    ),
             )
             .child(
                 div()

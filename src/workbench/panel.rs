@@ -582,6 +582,9 @@ impl Workbench {
     pub(crate) fn hide_panel(&mut self) {
         self.restore_panel_size();
         self.panel_visible = false;
+        self.chat_participant_menu_open = false;
+        self.chat_mode_menu_open = false;
+        self.chat_model_menu_open = false;
     }
 
     pub(super) fn ext_terminal_show(
@@ -1869,6 +1872,9 @@ impl Workbench {
                     cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         this.debug_cancel_console_completions();
+                        this.chat_participant_menu_open = false;
+                        this.chat_mode_menu_open = false;
+                        this.chat_model_menu_open = false;
                         this.panel_tab = tab;
                         match tab {
                             PanelTab::Terminal => {
