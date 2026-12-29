@@ -470,6 +470,16 @@ pub struct CommandContribution {
     pub icon: Option<String>,
     #[serde(default)]
     pub extension: Option<String>,
+    #[serde(default)]
+    pub enablement: Option<String>,
+    #[serde(default)]
+    pub short_title: Option<String>,
+    #[serde(default)]
+    pub when: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub callback_name: Option<String>,
 }
 
 /// One keybinding declared in an extension's `contributes.keybindings`.

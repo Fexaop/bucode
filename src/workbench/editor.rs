@@ -823,7 +823,9 @@ impl Workbench {
         match self.keymap.lookup(&seq, &ctx) {
             Lookup::Exact(cmd) => {
                 self.pending_chords.clear();
-                self.execute_command(&cmd, window, cx);
+                if self.extension_command_enabled(&cmd, &ctx) {
+                    self.execute_command(&cmd, window, cx);
+                }
                 true
             }
             Lookup::Prefix => {
@@ -841,7 +843,9 @@ impl Workbench {
                     let single = vec![seq[1].clone()];
                     match self.keymap.lookup(&single, &ctx) {
                         Lookup::Exact(cmd) => {
-                            self.execute_command(&cmd, window, cx);
+                            if self.extension_command_enabled(&cmd, &ctx) {
+                                self.execute_command(&cmd, window, cx);
+                            }
                             return true;
                         }
                         Lookup::Prefix => {

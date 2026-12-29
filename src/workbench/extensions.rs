@@ -6775,13 +6775,17 @@ impl Workbench {
                     .as_deref()
                     .and_then(|icon| self.ext_command_icon_el(node.extension.as_deref(), icon));
                 let has_icon = icon_el.is_some();
+                let class = match (has_icon, node.enabled) {
+                    (true, true) => "ext-view-action".to_string(),
+                    (true, false) => "ext-view-action action-disabled".to_string(),
+                    (false, true) => "ext-view-action ext-view-action-labeled".to_string(),
+                    (false, false) => {
+                        "ext-view-action ext-view-action-labeled action-disabled".to_string()
+                    }
+                };
                 let mut btn = div()
                     .id(format!("ext-view-action-{view_id}-{key}"))
-                    .class(if has_icon {
-                        "ext-view-action"
-                    } else {
-                        "ext-view-action ext-view-action-labeled"
-                    })
+                    .class(class)
                     .title(tooltip);
                 if let Some(submenu_id) = node.submenu.clone() {
                     let open_view = view_id.to_string();
@@ -6799,7 +6803,7 @@ impl Workbench {
                             cx.notify();
                         }),
                     );
-                } else {
+                } else if node.enabled {
                     let cmd_click = node.command.clone();
                     btn = btn.on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
@@ -7694,6 +7698,9 @@ struct ContextMenuNode {
     group: String,
     order: usize,
     is_extension: bool,
+    /// False when a contributed command's `enablement`/`when` gate evaluates
+    /// to false (disabled menu rows stay visible but cannot be invoked).
+    enabled: bool,
     children: Vec<ContextMenuNode>,
 }
 
@@ -7770,6 +7777,7 @@ impl Workbench {
                         group: menu.group.clone().unwrap_or_default(),
                         order,
                         is_extension: true,
+                        enabled: true,
                         children,
                     });
                     continue;
@@ -7786,13 +7794,16 @@ impl Workbench {
                 } else {
                     format!("{}-{}", menu.command, occurrence)
                 };
-                let meta = self
-                    .ext_commands
-                    .iter()
-                    .find(|cmd| cmd.command == menu.command);
+                let meta = self.ext_command_metadata(&menu.command);
+                let enabled = meta.is_none_or(|cmd| Self::command_contribution_enabled(cmd, ctx));
+                // Menus (toolbar overflow, context menus) prefer shortTitle;
+                // the command palette keeps the full title.
                 let label = meta
-                    .map(|cmd| cmd.title.clone())
+                    .and_then(|cmd| cmd.short_title.as_deref())
+                    .map(str::trim)
                     .filter(|title| !title.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| meta.map(|cmd| cmd.title.clone()).filter(|title| !title.is_empty()))
                     .unwrap_or_else(|| menu.command.clone());
                 let icon = menu
                     .icon
@@ -7816,6 +7827,7 @@ impl Workbench {
                     group: menu.group.clone().unwrap_or_default(),
                     order,
                     is_extension: true,
+                    enabled,
                     children: Vec::new(),
                 });
             }
@@ -7909,8 +7921,10 @@ impl Workbench {
             .id(row_id)
             .class(if is_submenu {
                 "menu-row menu-row-submenu"
-            } else {
+            } else if node.enabled {
                 "menu-row"
+            } else {
+                "menu-row menu-row-disabled"
             });
         if let Some(icon) = node.icon.as_deref().and_then(|icon| {
             self.ext_command_icon_el(node.extension.as_deref(), icon)
@@ -7944,7 +7958,7 @@ impl Workbench {
                 }
                 cx.notify();
             }));
-        } else {
+        } else if node.enabled {
             let click_command = node.command.clone();
             let is_extension = node.is_extension;
             let click_owner = owner.clone();
@@ -8011,13 +8025,46 @@ impl Workbench {
         row
     }
 
-    /// Whether `command` should be listed in the command palette after
-    /// applying `contributes.menus.commandPalette` entries.
-    pub(super) fn command_palette_visible(&self, command: &str) -> bool {
-        if command == "workbench.action.closeFolder" && self.workspace.root.is_none() {
-            return false;
+    fn ext_command_metadata(&self, command: &str) -> Option<&CommandContribution> {
+        self.ext_commands
+            .iter()
+            .find(|cmd| cmd.command == command)
+    }
+
+    /// Evaluate a contributed command's `enablement` (and nonstandard `when`)
+    /// expressions against a context.
+    pub(super) fn command_contribution_enabled(
+        meta: &CommandContribution,
+        ctx: &crate::model::keymap::KeyContext,
+    ) -> bool {
+        for expr in [meta.enablement.as_deref(), meta.when.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            let expr = expr.trim();
+            if !expr.is_empty() && !ctx.eval(expr) {
+                return false;
+            }
         }
-        let ctx = self.key_context();
+        true
+    }
+
+    /// Whether an extension-contributed command may be invoked from UI or
+    /// keybindings in `ctx`. Built-in/unknown commands are always enabled.
+    pub(super) fn extension_command_enabled(
+        &self,
+        command: &str,
+        ctx: &crate::model::keymap::KeyContext,
+    ) -> bool {
+        self.ext_command_metadata(command)
+            .is_none_or(|meta| Self::command_contribution_enabled(meta, ctx))
+    }
+
+    fn command_palette_menus_visible(
+        &self,
+        command: &str,
+        ctx: &crate::model::keymap::KeyContext,
+    ) -> bool {
         let mut has_entries = false;
         for ext in self
             .extensions
@@ -8036,6 +8083,25 @@ impl Workbench {
             }
         }
         !has_entries
+    }
+
+    /// Whether `command` should be listed in the command palette after
+    /// applying `enablement` and `contributes.menus.commandPalette` entries.
+    /// `meta` is the command's contribution when the caller already holds it,
+    /// avoiding a linear extension-command lookup per palette item.
+    pub(super) fn command_palette_visible_for(
+        &self,
+        command: &str,
+        meta: Option<&CommandContribution>,
+        ctx: &crate::model::keymap::KeyContext,
+    ) -> bool {
+        if command == "workbench.action.closeFolder" && self.workspace.root.is_none() {
+            return false;
+        }
+        if meta.is_some_and(|meta| !Self::command_contribution_enabled(meta, ctx)) {
+            return false;
+        }
+        self.command_palette_menus_visible(command, ctx)
     }
 
     pub(super) fn open_ext_menu_at(
@@ -8075,6 +8141,11 @@ impl Workbench {
         args: &[Value],
         cx: &mut Context<Self>,
     ) -> Div {
+        let class = if node.enabled {
+            class.to_string()
+        } else {
+            format!("{class} action-disabled")
+        };
         let mut btn = div().id(id.clone()).class(class).title(node.label.clone());
         if let Some(icon_el) = node.icon.as_deref().and_then(|icon| {
             self.ext_command_icon_el(node.extension.as_deref(), icon)
@@ -8107,7 +8178,7 @@ impl Workbench {
                     cx.notify();
                 }),
             );
-        } else if !node.command.is_empty() {
+        } else if !node.command.is_empty() && node.enabled {
             let click_command = node.command.clone();
             let click_args = args.to_vec();
             btn = btn.on_mouse_down(
@@ -8465,6 +8536,7 @@ impl Workbench {
                     group: (*group).to_string(),
                     order,
                     is_extension: false,
+                    enabled: true,
                     children: Vec::new(),
                 });
             }
@@ -9463,5 +9535,144 @@ mod tests {
             }
             _ => panic!("expected command segment"),
         }
+    }
+
+    #[test]
+    fn command_metadata_controls_palette_and_menus() {
+        use crate::services::exthost::MenuContribution;
+        use crate::workbench::PalettePayload;
+
+        let (mut wb, cfg) = test_workbench("command-meta");
+        let mut ext = extension_fixture("acme.meta", Vec::new(), Vec::new());
+        ext.menus = vec![
+            MenuContribution {
+                location: "view/title".to_string(),
+                command: "meta.visible".to_string(),
+                group: Some("navigation@1".to_string()),
+                extension: Some("acme.meta".to_string()),
+                ..Default::default()
+            },
+            MenuContribution {
+                location: "view/title".to_string(),
+                command: "meta.disabled".to_string(),
+                group: Some("navigation@2".to_string()),
+                extension: Some("acme.meta".to_string()),
+                ..Default::default()
+            },
+            MenuContribution {
+                location: "view/title".to_string(),
+                command: "meta.whenDisabled".to_string(),
+                group: Some("navigation@3".to_string()),
+                extension: Some("acme.meta".to_string()),
+                ..Default::default()
+            },
+        ];
+        let commands = vec![
+            CommandContribution {
+                command: "meta.visible".to_string(),
+                title: "Format Thing".to_string(),
+                category: Some("Cat".to_string()),
+                short_title: Some("Fmt".to_string()),
+                description: Some("Format the active selection thoroughly".to_string()),
+                enablement: Some("!isWeb".to_string()),
+                extension: Some("acme.meta".to_string()),
+                ..Default::default()
+            },
+            CommandContribution {
+                command: "meta.plain".to_string(),
+                title: "Plain Extension Command".to_string(),
+                extension: Some("acme.meta".to_string()),
+                ..Default::default()
+            },
+            CommandContribution {
+                command: "meta.disabled".to_string(),
+                title: "Disabled Cmd".to_string(),
+                enablement: Some("isWeb".to_string()),
+                extension: Some("acme.meta".to_string()),
+                ..Default::default()
+            },
+            CommandContribution {
+                command: "meta.whenDisabled".to_string(),
+                title: "When Disabled".to_string(),
+                short_title: Some("When Off".to_string()),
+                when: Some("isWeb".to_string()),
+                extension: Some("acme.meta".to_string()),
+                ..Default::default()
+            },
+        ];
+        wb.on_exthost_ready(vec![ext], commands);
+
+        let palette = wb.build_palette_items(PaletteMode::Command, "");
+        let visible = palette
+            .iter()
+            .find(|item| {
+                matches!(
+                    &item.payload,
+                    PalettePayload::ExtensionCommand(cmd) if cmd == "meta.visible"
+                )
+            })
+            .expect("enabled extension command must appear in palette");
+        assert_eq!(visible.label, "Cat: Format Thing");
+        assert_eq!(visible.detail, "Format the active selection thoroughly");
+        let plain = palette
+            .iter()
+            .find(|item| {
+                matches!(
+                    &item.payload,
+                    PalettePayload::ExtensionCommand(cmd) if cmd == "meta.plain"
+                )
+            })
+            .expect("extension command without description stays visible");
+        assert_eq!(plain.detail, "extension");
+        assert!(!palette.iter().any(|item| matches!(
+            &item.payload,
+            PalettePayload::ExtensionCommand(cmd)
+                if cmd == "meta.disabled" || cmd == "meta.whenDisabled"
+        )));
+
+        // Description text is searchable without mis-highlighting label chars.
+        let searched = wb.build_palette_items(PaletteMode::Command, "active selection");
+        let by_desc = searched
+            .iter()
+            .find(|item| {
+                matches!(
+                    &item.payload,
+                    PalettePayload::ExtensionCommand(cmd) if cmd == "meta.visible"
+                )
+            })
+            .expect("description match must find command");
+        assert!(by_desc.positions.is_empty());
+        assert_eq!(by_desc.detail, "Format the active selection thoroughly");
+
+        let ctx = wb.key_context();
+        assert!(wb.extension_command_enabled("meta.visible", &ctx));
+        assert!(!wb.extension_command_enabled("meta.disabled", &ctx));
+        assert!(!wb.extension_command_enabled("meta.whenDisabled", &ctx));
+        assert!(wb.extension_command_enabled("workbench.action.closeEditor", &ctx));
+
+        let mut counter = 0;
+        let nodes = wb.build_menu_nodes("view/title", &ctx, 0, &mut counter);
+        assert_eq!(nodes.len(), 3);
+        let visible = nodes
+            .iter()
+            .find(|node| node.command == "meta.visible")
+            .unwrap();
+        assert_eq!(visible.label, "Fmt");
+        assert!(visible.enabled);
+        let disabled = nodes
+            .iter()
+            .find(|node| node.command == "meta.disabled")
+            .unwrap();
+        assert_eq!(disabled.label, "Disabled Cmd");
+        assert!(!disabled.enabled);
+        let when_off = nodes
+            .iter()
+            .find(|node| node.command == "meta.whenDisabled")
+            .unwrap();
+        assert_eq!(when_off.label, "When Off");
+        assert!(!when_off.enabled);
+
+        drop(wb);
+        let _ = std::fs::remove_dir_all(&cfg);
     }
 }

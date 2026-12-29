@@ -3672,6 +3672,8 @@ function localizeManifest(manifest, extensionDir, raw) {
               if (item && typeof item.label === 'string') item.label = localize(item.label);
               if (item && typeof item.title === 'string') item.title = localize(item.title);
               if (item && typeof item.category === 'string') item.category = localize(item.category);
+              if (item && typeof item.shortTitle === 'string') item.shortTitle = localize(item.shortTitle);
+              if (item && typeof item.description === 'string') item.description = localize(item.description);
             }
           }
         }
@@ -4140,6 +4142,21 @@ function discoverExtensions() {
         const category = typeof item.category === 'string' ? item.category : undefined;
         const contribution = { command: item.command, title, extension: id };
         if (category) contribution.category = category;
+        if (typeof item.enablement === 'string' && item.enablement.trim()) {
+          contribution.enablement = item.enablement;
+        }
+        if (typeof item.shortTitle === 'string' && item.shortTitle.trim()) {
+          contribution.shortTitle = item.shortTitle.trim();
+        }
+        if (typeof item.when === 'string' && item.when.trim()) {
+          contribution.when = item.when;
+        }
+        if (typeof item.description === 'string' && item.description.trim()) {
+          contribution.description = item.description.trim();
+        }
+        if (typeof item.callbackName === 'string' && item.callbackName.trim()) {
+          contribution.callbackName = item.callbackName.trim();
+        }
         const icon = resolveCommandIcon(item.icon, extensionDir);
         if (icon) contribution.icon = icon;
         contributions.push(contribution);

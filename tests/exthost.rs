@@ -9374,3 +9374,90 @@ exports.activate = function () {
     assert_eq!(h.shutdown_and_wait(timeout), Some(0));
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn command_contribution_metadata() {
+    let root = temp_root("command-metadata");
+    let extensions_dir = root.join("extensions");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&extensions_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    let ext_dir = write_extension(
+        &extensions_dir,
+        "meta",
+        &json!({
+            "name": "meta-ext",
+            "publisher": "acme",
+            "version": "0.1.0",
+            "main": "./extension.js",
+            "contributes": {
+                "commands": [
+                    {
+                        "command": "meta.localized",
+                        "title": "%title%",
+                        "shortTitle": "%shortTitle%",
+                        "category": "%category%",
+                        "enablement": "editorFocus && !isWeb",
+                        "when": "config.meta.enabled != false",
+                        "description": "%description%",
+                        "callbackName": "metaCallback"
+                    },
+                    { "command": "meta.plain", "title": "Plain" }
+                ]
+            }
+        }),
+        "extension.js",
+        "exports.activate = function () { return {}; };\n",
+    );
+    fs::write(
+        ext_dir.join("package.nls.json"),
+        serde_json::to_string_pretty(&json!({
+            "title": "Localized Title",
+            "shortTitle": "Localized Short",
+            "category": "Localized Category",
+            "description": "Localized Description"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut h = HostHarness::start(ExtensionHostOptions {
+        extensions_dir: Some(extensions_dir),
+        workspace_root: Some(workspace),
+        ..Default::default()
+    });
+    let timeout = Duration::from_secs(10);
+    let (extensions, commands) = h.wait_ready(timeout);
+    assert_eq!(extensions.len(), 1, "extensions: {extensions:?}");
+
+    let localized = command_exists(&commands, "meta.localized")
+        .unwrap_or_else(|| panic!("meta.localized missing from {commands:?}"));
+    assert_eq!(localized.title, "Localized Title");
+    assert_eq!(localized.short_title.as_deref(), Some("Localized Short"));
+    assert_eq!(localized.category.as_deref(), Some("Localized Category"));
+    assert_eq!(
+        localized.description.as_deref(),
+        Some("Localized Description")
+    );
+    assert_eq!(
+        localized.enablement.as_deref(),
+        Some("editorFocus && !isWeb")
+    );
+    assert_eq!(
+        localized.when.as_deref(),
+        Some("config.meta.enabled != false")
+    );
+    assert_eq!(localized.callback_name.as_deref(), Some("metaCallback"));
+    assert_eq!(localized.extension.as_deref(), Some("acme.meta-ext"));
+
+    let plain = command_exists(&commands, "meta.plain")
+        .unwrap_or_else(|| panic!("meta.plain missing from {commands:?}"));
+    assert_eq!(plain.title, "Plain");
+    assert_eq!(plain.enablement, None);
+    assert_eq!(plain.short_title, None);
+    assert_eq!(plain.when, None);
+    assert_eq!(plain.description, None);
+    assert_eq!(plain.callback_name, None);
+
+    assert_eq!(h.shutdown_and_wait(timeout), Some(0));
+}

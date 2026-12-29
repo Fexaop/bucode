@@ -14843,13 +14843,18 @@ fn extension_keybindings_and_context_keys_work() {
                 "commands": [
                     { "command": "sample.enable", "title": "Enable Keybinding" },
                     { "command": "sample.disable", "title": "Disable Keybinding" },
-                    { "command": "sample.onKey", "title": "Key Fired" }
+                    { "command": "sample.onKey", "title": "Key Fired" },
+                    { "command": "sample.gated", "title": "Gated Key Fired", "enablement": "sample.flag" }
                 ],
                 "keybindings": [
                     {
                         "key": "ctrl+shift+j",
                         "command": "sample.onKey",
                         "when": "sample.flag && editorTextFocus"
+                    },
+                    {
+                        "key": "ctrl+shift+l",
+                        "command": "sample.gated"
                     }
                 ]
             }
@@ -14871,6 +14876,9 @@ exports.activate = function (context) {
   }));
   context.subscriptions.push(vscode.commands.registerCommand('sample.onKey', () => {
     vscode.window.showInformationMessage('key-fired');
+  }));
+  context.subscriptions.push(vscode.commands.registerCommand('sample.gated', () => {
+    vscode.window.showInformationMessage('gated-key-fired');
   }));
 };
 "#,
@@ -14901,7 +14909,10 @@ exports.activate = function (context) {
         );
 
         // Before the extension sets its context key the binding stays inactive.
+        // A command whose `enablement` is false is also not dispatched by key.
         cx.simulate_key_with(w, "", "j", true, true);
+        cx.draw(w);
+        cx.simulate_key_with(w, "", "l", true, true);
         cx.draw(w);
         for _ in 0..12 {
             cx.run_pending();
@@ -14914,6 +14925,13 @@ exports.activate = function (context) {
                 .iter()
                 .any(|line| line.contains("key-fired")),
             "keybinding fired before its when clause matched"
+        );
+        assert!(
+            !wb(&h, cx)
+                .lsp_output
+                .iter()
+                .any(|line| line.contains("gated-key-fired")),
+            "disabled extension command fired from a keybinding"
         );
 
         // Running the extension command sets the context key.
@@ -14950,6 +14968,20 @@ exports.activate = function (context) {
             wb(&h, cx).status_message
         );
 
+        // The enablement gate follows the same context key for keybindings.
+        cx.simulate_key_with(w, "", "l", true, true);
+        cx.draw(w);
+        let gated_fired = pump_until(cx, w, &h, timeout, |wb| {
+            wb.lsp_output
+                .iter()
+                .any(|line| line.contains("gated-key-fired"))
+        });
+        assert!(
+            gated_fired,
+            "enabled extension command did not fire from keybinding: output={:?}",
+            wb(&h, cx).lsp_output
+        );
+
         // Clearing the context key disables the binding again.
         trigger_palette_command(cx, w, "disable keybinding");
         let disabled = pump_until(cx, w, &h, timeout, |wb| {
@@ -14967,7 +14999,14 @@ exports.activate = function (context) {
             .iter()
             .filter(|line| line.contains("key-fired"))
             .count();
+        let gated_count = wb(&h, cx)
+            .lsp_output
+            .iter()
+            .filter(|line| line.contains("gated-key-fired"))
+            .count();
         cx.simulate_key_with(w, "", "j", true, true);
+        cx.draw(w);
+        cx.simulate_key_with(w, "", "l", true, true);
         cx.draw(w);
         for _ in 0..12 {
             cx.run_pending();
@@ -14982,6 +15021,15 @@ exports.activate = function (context) {
                 .filter(|line| line.contains("key-fired"))
                 .count(),
             "keybinding fired after its when clause became false"
+        );
+        assert_eq!(
+            gated_count,
+            wb(&h, cx)
+                .lsp_output
+                .iter()
+                .filter(|line| line.contains("gated-key-fired"))
+                .count(),
+            "keybinding fired after its command enablement became false"
         );
     });
     let _ = std::fs::remove_dir_all(&dir);

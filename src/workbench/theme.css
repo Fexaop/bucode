@@ -1985,6 +1985,31 @@ html, body {
   color: var(--fg);
 }
 
+.menu-row-disabled,
+.menu-row-disabled:hover {
+  background: transparent;
+  color: var(--fg-dim);
+  opacity: 0.55;
+  cursor: default;
+}
+
+.menu-row-disabled .mkey,
+.menu-row-disabled:hover .mkey {
+  color: var(--fg-dim);
+}
+
+.action-disabled,
+.action-disabled:hover,
+.ext-view-action.action-disabled,
+.ext-view-action.action-disabled:hover,
+.tabs-action.action-disabled,
+.tabs-action.action-disabled:hover {
+  background: transparent;
+  color: var(--fg-dim);
+  opacity: 0.45;
+  cursor: default;
+}
+
 .menu-sep {
   height: 1px;
   flex: none;
