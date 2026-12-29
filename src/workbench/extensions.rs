@@ -8408,6 +8408,9 @@ impl Workbench {
                     ("explorer.rename", "2_rename@10"),
                     ("explorer.delete", "3_delete@10"),
                     ("explorer.reveal_active_file", "4_reveal@10"),
+                    ("explorer.cut", "5_cutcopypaste@8"),
+                    ("explorer.copy", "5_cutcopypaste@10"),
+                    ("explorer.paste", "5_cutcopypaste@20"),
                     ("explorer.refresh", "5_refresh@10"),
                     ("explorer.collapse_folders", "5_refresh@20"),
                     ("explorer.copy_path", "6_copypath@10"),
@@ -8420,6 +8423,17 @@ impl Workbench {
 
         let mut nodes: Vec<ContextMenuNode> = Vec::new();
         for (order, (command, group)) in builtin_defs.iter().enumerate() {
+            // Explorer cut/copy/paste mirror VS Code's context-key guards:
+            // the root cannot be cut/copied and Paste only appears once a
+            // resource is on the Explorer clipboard.
+            let suppressed = match *command {
+                "explorer.cut" | "explorer.copy" => ctx.eval("explorerResourceIsRoot"),
+                "explorer.paste" => !ctx.eval("fileCopied"),
+                _ => false,
+            };
+            if suppressed {
+                continue;
+            }
             if let Some(cmd) = crate::model::commands::find(command) {
                 nodes.push(ContextMenuNode {
                     command: cmd.id.to_string(),

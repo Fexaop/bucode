@@ -222,6 +222,30 @@ pub const COMMANDS: &[Command] = &[
         keybinding: None,
     },
     Command {
+        id: "explorer.cut",
+        title: "Cut",
+        group: CommandGroup::Explorer,
+        keybinding: None,
+    },
+    Command {
+        id: "explorer.copy",
+        title: "Copy",
+        group: CommandGroup::Explorer,
+        keybinding: None,
+    },
+    Command {
+        id: "explorer.paste",
+        title: "Paste",
+        group: CommandGroup::Explorer,
+        keybinding: None,
+    },
+    Command {
+        id: "explorer.cancel_cut",
+        title: "Cancel Cut",
+        group: CommandGroup::Explorer,
+        keybinding: None,
+    },
+    Command {
         id: "view.next_editor",
         title: "Next Editor",
         group: CommandGroup::View,
@@ -1092,6 +1116,10 @@ pub fn canonical_command_id(id: &str) -> &str {
         }
         "copyFilePath" => "explorer.copy_path",
         "copyRelativeFilePath" => "explorer.copy_relative_path",
+        "filesExplorer.cut" => "explorer.cut",
+        "filesExplorer.copy" => "explorer.copy",
+        "filesExplorer.paste" => "explorer.paste",
+        "filesExplorer.cancelCut" => "explorer.cancel_cut",
 
         // Workbench views, panels, preferences
         "workbench.action.showCommands" => "view.command_palette",
@@ -1276,6 +1304,10 @@ mod tests {
             ("explorer.newFile", "explorer.new_file"),
             ("explorer.openToSide", "explorer.open_to_side"),
             ("revealFileInOS", "explorer.reveal_in_os"),
+            ("filesExplorer.cut", "explorer.cut"),
+            ("filesExplorer.copy", "explorer.copy"),
+            ("filesExplorer.paste", "explorer.paste"),
+            ("filesExplorer.cancelCut", "explorer.cancel_cut"),
             ("workbench.action.showCommands", "view.command_palette"),
             ("workbench.action.openSettings", "preferences.open_settings_ui"),
             ("workbench.action.openSettingsJson", "preferences.open_settings"),

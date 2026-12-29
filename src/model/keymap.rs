@@ -1032,6 +1032,12 @@ fn default_bindings() -> Vec<Keybinding> {
             Some("!editorTextFocus"),
         ),
         ("ctrl+k r", "explorer.reveal_in_os", None),
+        // Explorer cut/copy/paste share Ctrl+X/C/V with the editor text
+        // commands and are scoped by Explorer focus so editor copy still wins
+        // in the editor.
+        ("ctrl+x", "explorer.cut", Some("explorerFocus")),
+        ("ctrl+c", "explorer.copy", Some("explorerFocus")),
+        ("ctrl+v", "explorer.paste", Some("explorerFocus")),
     ] {
         if let Some(keys) = parse_sequence(key) {
             // Do not duplicate a command+keys pair already present.
@@ -1528,6 +1534,42 @@ mod tests {
         );
         assert_eq!(km.lookup(&[x], &ctx_editor()), Lookup::Exact("edit.cut".into()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explorer_cut_copy_paste_chords_are_explorer_focused() {
+        let km = Keymap::with_defaults();
+        let explorer = KeyContext {
+            explorer_focus: true,
+            ..Default::default()
+        };
+        let plain = KeyContext::default();
+        for (key, command) in [
+            ("ctrl+x", "explorer.cut"),
+            ("ctrl+c", "explorer.copy"),
+            ("ctrl+v", "explorer.paste"),
+        ] {
+            let chord = Chord::parse(key).unwrap();
+            assert_eq!(
+                km.lookup(std::slice::from_ref(&chord), &explorer),
+                Lookup::Exact(command.into()),
+                "{key} in explorer"
+            );
+            assert_eq!(
+                km.lookup(&[chord], &ctx_editor()),
+                Lookup::Exact(match command {
+                    "explorer.cut" => "edit.cut".into(),
+                    "explorer.copy" => "edit.copy".into(),
+                    _ => "edit.paste".into(),
+                })
+            );
+        }
+        // Without editor or Explorer focus, the editor-scoped text commands do
+        // not fire.
+        for key in ["ctrl+x", "ctrl+c", "ctrl+v"] {
+            let chord = Chord::parse(key).unwrap();
+            assert_eq!(km.lookup(&[chord], &plain), Lookup::None, "{key} plain");
+        }
     }
 
     #[test]

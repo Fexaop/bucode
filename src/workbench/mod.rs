@@ -1523,6 +1523,13 @@ pub enum ExplorerPrompt {
     Rename { path: PathBuf },
 }
 
+/// Explorer copy/cut buffer shared across workspace folders within a window.
+#[derive(Clone, Debug, Default)]
+pub struct ExplorerClipboard {
+    pub paths: Vec<PathBuf>,
+    pub cut: bool,
+}
+
 #[derive(Debug)]
 pub struct InputState {
     pub title: String,
@@ -2114,6 +2121,8 @@ pub struct Workbench {
     pub context_menu: Option<ContextMenuState>,
     /// Target metadata for the active Explorer new/rename input prompt.
     explorer_prompt: Option<ExplorerPrompt>,
+    /// Cut/copied Explorer entries waiting for Paste (or cancel-cut).
+    pub explorer_clipboard: Option<ExplorerClipboard>,
     pub find: FindState,
     pub dragging: bool,
 
@@ -2421,6 +2430,7 @@ impl Workbench {
             editor_tab_menu_submenus: Vec::new(),
             context_menu: None,
             explorer_prompt: None,
+            explorer_clipboard: None,
             find: FindState::default(),
             dragging: false,
             search_query: String::new(),
@@ -4894,6 +4904,163 @@ impl Workbench {
         self.schedule_session_save();
     }
 
+    /// Resolve the Explorer resource used by cut/copy/paste. Only entries
+    /// inside the open workspace folder are accepted.
+    fn explorer_clipboard_target(&self) -> Option<PathBuf> {
+        let path = self.explorer_target_path()?;
+        let root = self.workspace.root.as_deref()?;
+        let path = path.canonicalize().unwrap_or(path);
+        (path.starts_with(root) && path.exists()).then_some(path)
+    }
+
+    /// Cut or copy the selected Explorer entry into the workbench clipboard.
+    fn copy_explorer_selection(&mut self, cut: bool) {
+        let Some(root) = self.workspace.root.clone() else {
+            self.status_message = Some("Open a folder first".into());
+            return;
+        };
+        let Some(path) = self.explorer_clipboard_target() else {
+            self.status_message = Some("Select a file or folder first".into());
+            return;
+        };
+        if path == root {
+            self.status_message = Some("Cannot copy the workspace root".into());
+            return;
+        }
+        let name = self.rel_path(&path);
+        self.explorer_clipboard = Some(ExplorerClipboard {
+            paths: vec![path],
+            cut,
+        });
+        self.status_message = Some(format!(
+            "{} {name}",
+            if cut { "Cut" } else { "Copied" }
+        ));
+    }
+
+    fn cancel_explorer_cut(&mut self) {
+        if self
+            .explorer_clipboard
+            .as_ref()
+            .is_some_and(|clipboard| clipboard.cut)
+        {
+            self.explorer_clipboard = None;
+            self.status_message = Some("Cut cancelled".into());
+        }
+    }
+
+    /// Rebase editor/history paths after an Explorer move.
+    fn apply_explorer_move(&mut self, old: &Path, new: &Path) {
+        self.rename_open_docs_under_path(old, new);
+        self.rename_closed_editors_under(old, new);
+        for meta in self.deferred_docs.values_mut() {
+            if meta.path == old {
+                meta.path = new.to_path_buf();
+            } else if let Ok(rel) = meta.path.strip_prefix(old) {
+                meta.path = new.join(rel);
+            }
+        }
+    }
+
+    /// Paste the Explorer clipboard into the selected folder (or the parent
+    /// of the selected file). Copies get VS Code incremental names; cuts move
+    /// the entries and rebase any open editors beneath them.
+    fn paste_explorer_clipboard(&mut self, cx: &mut Context<Self>) {
+        let Some(clipboard) = self.explorer_clipboard.clone() else {
+            self.status_message = Some("Nothing to paste".into());
+            return;
+        };
+        let Some(root) = self.workspace.root.clone() else {
+            self.status_message = Some("Open a folder first".into());
+            return;
+        };
+        let target_dir = self.explorer_new_parent().unwrap_or(root);
+        let mode = self.settings.explorer_incremental_naming;
+        let mut pasted: Vec<PathBuf> = Vec::new();
+        let mut moved_sources: Vec<PathBuf> = Vec::new();
+        let mut error: Option<String> = None;
+        for source in &clipboard.paths {
+            let source_name = source
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| source.display().to_string());
+            if clipboard.cut && source.parent() == Some(target_dir.as_path()) {
+                continue;
+            }
+            let destination = match self.workspace.paste_destination(source, &target_dir, mode) {
+                Ok(destination) => destination,
+                Err(err) => {
+                    error = Some(format!("Cannot paste {source_name}: {err}"));
+                    break;
+                }
+            };
+            let result = if clipboard.cut {
+                self.workspace.move_entry(source, &destination)
+            } else {
+                self.workspace.copy_entry(source, &destination)
+            };
+            match result {
+                Ok(new_path) => {
+                    if clipboard.cut {
+                        self.apply_explorer_move(source, &new_path);
+                        moved_sources.push(source.clone());
+                    }
+                    pasted.push(new_path);
+                }
+                Err(err) => {
+                    error = Some(format!("Cannot paste {source_name}: {err}"));
+                    break;
+                }
+            }
+        }
+        if clipboard.cut && !moved_sources.is_empty() {
+            let remaining: Vec<PathBuf> = clipboard
+                .paths
+                .iter()
+                .filter(|path| !moved_sources.contains(path))
+                .cloned()
+                .collect();
+            self.explorer_clipboard = if remaining.is_empty() {
+                None
+            } else {
+                Some(ExplorerClipboard {
+                    paths: remaining,
+                    cut: true,
+                })
+            };
+        }
+        if !pasted.is_empty() {
+            self.workspace.reload();
+            if target_dir.exists() {
+                self.workspace.expand(&target_dir);
+            }
+            if let Some(last) = pasted.last().cloned() {
+                self.workspace.reveal(&last);
+                self.workspace.selected = Some(last);
+            }
+            self.focus = FocusArea::Explorer;
+            self.schedule_session_save();
+            self.refresh_git(cx);
+        }
+        if let Some(error) = error {
+            self.status_message = Some(error);
+            self.focus = FocusArea::Explorer;
+        } else if let Some(last) = pasted.last() {
+            self.status_message = Some(format!(
+                "{} {}",
+                if clipboard.cut { "Moved" } else { "Pasted" },
+                self.rel_path(last)
+            ));
+        } else if pasted.is_empty() {
+            self.status_message = Some(if clipboard.cut {
+                "Nothing to move".into()
+            } else {
+                "Nothing to paste".into()
+            });
+            self.focus = FocusArea::Explorer;
+        }
+    }
+
     /// Reveal the Explorer selection or active editor file in the platform
     /// file manager, matching VS Code's `revealFileInOS`.
     fn reveal_resource_in_os(&mut self) {
@@ -5031,6 +5198,10 @@ impl Workbench {
             "explorer.reveal_in_os" => self.reveal_resource_in_os(),
             "explorer.copy_path" => self.copy_resource_path(false, window),
             "explorer.copy_relative_path" => self.copy_resource_path(true, window),
+            "explorer.cut" => self.copy_explorer_selection(true),
+            "explorer.copy" => self.copy_explorer_selection(false),
+            "explorer.paste" => self.paste_explorer_clipboard(cx),
+            "explorer.cancel_cut" => self.cancel_explorer_cut(),
             "edit.undo" => {
                 if let Some(open) = self.active_doc_mut() {
                     open.doc.undo();
@@ -6669,6 +6840,31 @@ impl Workbench {
         extra.insert("isMac".to_string(), serde_json::json!(false));
         extra.insert("isRemote".to_string(), serde_json::json!(false));
         extra.insert(
+            "fileCopied".to_string(),
+            serde_json::json!(
+                self.explorer_clipboard
+                    .as_ref()
+                    .is_some_and(|clipboard| !clipboard.paths.is_empty())
+            ),
+        );
+        extra.insert(
+            "explorerResourceCut".to_string(),
+            serde_json::json!(
+                self.explorer_clipboard.as_ref().is_some_and(|clipboard| {
+                    clipboard.cut
+                        && self.workspace.selected.as_ref().is_some_and(|selected| {
+                            clipboard
+                                .paths
+                                .iter()
+                                .any(|path| path == selected || match (path.canonicalize(), selected.canonicalize()) {
+                                    (Ok(a), Ok(b)) => a == b,
+                                    _ => false,
+                                })
+                        })
+                })
+            ),
+        );
+        extra.insert(
             "debugState".to_string(),
             serde_json::json!(if !self.debug.is_active() {
                 "inactive"
@@ -6827,13 +7023,36 @@ impl Workbench {
             "explorerResourceIsFolder".to_string(),
             serde_json::Value::Bool(is_dir),
         );
+        let is_root = self
+            .workspace
+            .root
+            .as_deref()
+            .is_some_and(|root| root == path);
         ctx.extra.insert(
             "explorerResourceIsRoot".to_string(),
+            serde_json::Value::Bool(is_root),
+        );
+        ctx.extra.insert(
+            "explorerRootContext".to_string(),
+            serde_json::Value::Bool(is_root),
+        );
+        ctx.extra.insert(
+            "explorerResourceWritable".to_string(),
+            serde_json::Value::Bool(true),
+        );
+        ctx.extra.insert(
+            "explorerResourceCut".to_string(),
             serde_json::Value::Bool(
-                self.workspace
-                    .root
-                    .as_deref()
-                    .is_some_and(|root| root == path),
+                self.explorer_clipboard.as_ref().is_some_and(|clipboard| {
+                    clipboard.cut
+                        && clipboard.paths.iter().any(|clip_path| {
+                            clip_path == path
+                                || match (clip_path.canonicalize(), path.canonicalize()) {
+                                    (Ok(a), Ok(b)) => a == b,
+                                    _ => false,
+                                }
+                        })
+                }),
             ),
         );
         ctx

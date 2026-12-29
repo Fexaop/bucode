@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
+use crate::model::workspace::IncrementalNaming;
+
 const MAX_SETTINGS_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_AUTO_SAVE_DELAY_MS: u64 = 3_600_000;
 
@@ -169,6 +171,9 @@ pub struct Settings {
     /// Extra names ignored by workspace search (`bucode.searchExclude`, or
     /// VS Code's `search.exclude` map).
     pub search_exclude: Vec<String>,
+    /// `explorer.incrementalNaming`: collision strategy for pasted Explorer
+    /// entries (`simple`, `smart`, or `disabled`).
+    pub explorer_incremental_naming: IncrementalNaming,
     /// Shell used by the integrated terminal (`bucode.terminalShell`).
     pub terminal_shell: Option<String>,
     /// Language id -> server command (`bucode.lspServers`), e.g.
@@ -202,6 +207,7 @@ impl Default for Settings {
             insert_final_newline: false,
             files_exclude: Vec::new(),
             search_exclude: Vec::new(),
+            explorer_incremental_naming: IncrementalNaming::Simple,
             terminal_shell: None,
             lsp_servers: BTreeMap::new(),
             debug_adapters: BTreeMap::new(),
@@ -514,6 +520,15 @@ impl Settings {
         if let Some(val) = Self::lookup(v, &["bucode.searchExclude", "search.exclude"]) {
             s.search_exclude = string_list(val);
         }
+        if let Some(val) = Self::lookup(v, &["explorer.incrementalNaming"]) {
+            match val.as_str().and_then(IncrementalNaming::parse) {
+                Some(mode) => s.explorer_incremental_naming = mode,
+                None => warnings.push(
+                    "explorer.incrementalNaming: expected \"simple\", \"smart\", or \"disabled\""
+                        .into(),
+                ),
+            }
+        }
         if let Some(val) = Self::lookup(v, &["bucode.terminalShell", "terminal.integrated.shell"]) {
             if let Some(t) = val.as_str() {
                 if !t.trim().is_empty() {
@@ -630,6 +645,7 @@ pub const SETTING_KEYS: &[(&str, &[&str])] = &[
         "bucode.searchExclude",
         &["bucode.searchExclude", "search.exclude"],
     ),
+    ("explorer.incrementalNaming", &["explorer.incrementalNaming"]),
     (
         "bucode.terminalShell",
         &["bucode.terminalShell", "terminal.integrated.shell"],
@@ -1143,6 +1159,35 @@ mod tests {
         assert!(trust_workspace_local_extensions(&cfg));
         let _ = std::fs::remove_dir_all(&cfg);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn explorer_incremental_naming_parses_valid_and_warns_invalid() {
+        let mut warnings = Vec::new();
+        let s = Settings::from_value(
+            &serde_json::json!({ "explorer.incrementalNaming": "smart" }),
+            &mut warnings,
+        );
+        assert_eq!(s.explorer_incremental_naming, IncrementalNaming::Smart);
+        assert!(warnings.is_empty());
+
+        let s = Settings::from_value(
+            &serde_json::json!({ "explorer.incrementalNaming": "disabled" }),
+            &mut warnings,
+        );
+        assert_eq!(s.explorer_incremental_naming, IncrementalNaming::Disabled);
+
+        let s = Settings::from_value(
+            &serde_json::json!({ "explorer.incrementalNaming": "bogus" }),
+            &mut warnings,
+        );
+        assert_eq!(s.explorer_incremental_naming, IncrementalNaming::Simple);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("explorer.incrementalNaming")),
+            "{warnings:?}"
+        );
     }
 
     #[test]

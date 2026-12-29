@@ -3,8 +3,10 @@
 
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use fancy_regex::Regex;
 use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
@@ -371,6 +373,434 @@ impl Workspace {
             std::fs::remove_file(&target)
         }
     }
+
+    /// Resolve a not-yet-existing destination entry inside the workspace.
+    fn resolve_destination(&self, destination: &Path) -> std::io::Result<PathBuf> {
+        let root = self.workspace_root()?;
+        let name = destination
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "invalid file or folder name",
+                )
+            })?;
+        validate_entry_name(name)?;
+        let parent = destination.parent().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid workspace path",
+            )
+        })?;
+        let parent = self.resolve_parent(parent)?;
+        let resolved = parent.join(name);
+        if resolved == root {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cannot modify the workspace root",
+            ));
+        }
+        Ok(resolved)
+    }
+
+    /// Compute a paste destination for `source` inside `target_dir`. With
+    /// `IncrementalNaming::Simple`/`Smart` an existing sibling is skipped using
+    /// VS Code's incremental naming; `Disabled` refuses to overwrite silently.
+    pub fn paste_destination(
+        &self,
+        source: &Path,
+        target_dir: &Path,
+        mode: IncrementalNaming,
+    ) -> std::io::Result<PathBuf> {
+        let source = self.resolve_existing(source)?;
+        let is_dir = std::fs::symlink_metadata(&source)?.file_type().is_dir();
+        let target = self.resolve_parent(target_dir)?;
+        if is_dir && target.starts_with(&source) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cannot paste a folder into itself",
+            ));
+        }
+        let name = source
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "invalid file or folder name",
+                )
+            })?
+            .to_string();
+        let mut candidate_name = name.clone();
+        let mut candidate = target.join(&candidate_name);
+        if mode == IncrementalNaming::Disabled {
+            if std::fs::symlink_metadata(&candidate).is_ok() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!("an entry named {candidate_name:?} already exists"),
+                ));
+            }
+        } else {
+            while std::fs::symlink_metadata(&candidate).is_ok() {
+                candidate_name = increment_file_name(&candidate_name, is_dir, mode);
+                candidate = target.join(&candidate_name);
+            }
+        }
+        Ok(candidate)
+    }
+
+    /// Copy a file, symlink, or directory tree to a new path inside the
+    /// workspace without overwriting an existing entry.
+    pub fn copy_entry(&self, source: &Path, destination: &Path) -> std::io::Result<PathBuf> {
+        let source = self.resolve_existing(source)?;
+        let destination = self.resolve_destination(destination)?;
+        if source == destination {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "source and destination are the same entry",
+            ));
+        }
+        let source_meta = std::fs::symlink_metadata(&source)?;
+        if source_meta.file_type().is_dir() && destination.starts_with(&source) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cannot copy a folder into itself",
+            ));
+        }
+        if std::fs::symlink_metadata(&destination).is_ok() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!(
+                    "an entry named {:?} already exists",
+                    destination
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("")
+                ),
+            ));
+        }
+        if let Err(err) = copy_entry_inner(&source, &destination) {
+            if let Ok(meta) = std::fs::symlink_metadata(&destination) {
+                if meta.file_type().is_dir() {
+                    let _ = std::fs::remove_dir_all(&destination);
+                } else {
+                    let _ = std::fs::remove_file(&destination);
+                }
+            }
+            return Err(err);
+        }
+        Ok(destination)
+    }
+
+    /// Move a file, symlink, or directory tree to a new path inside the
+    /// workspace without overwriting an existing entry. Falls back to a copy
+    /// plus remove when source and destination are on different filesystems.
+    pub fn move_entry(&self, source: &Path, destination: &Path) -> std::io::Result<PathBuf> {
+        let source = self.resolve_existing(source)?;
+        let destination = self.resolve_destination(destination)?;
+        if source == destination {
+            return Ok(destination);
+        }
+        let source_meta = std::fs::symlink_metadata(&source)?;
+        if source_meta.file_type().is_dir() && destination.starts_with(&source) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cannot move a folder into itself",
+            ));
+        }
+        if std::fs::symlink_metadata(&destination).is_ok() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!(
+                    "an entry named {:?} already exists",
+                    destination
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("")
+                ),
+            ));
+        }
+        match std::fs::rename(&source, &destination) {
+            Ok(()) => Ok(destination),
+            Err(err) if err.kind() == std::io::ErrorKind::CrossesDevices => {
+                if let Err(err) = copy_entry_inner(&source, &destination) {
+                    if let Ok(meta) = std::fs::symlink_metadata(&destination) {
+                        if meta.file_type().is_dir() {
+                            let _ = std::fs::remove_dir_all(&destination);
+                        } else {
+                            let _ = std::fs::remove_file(&destination);
+                        }
+                    }
+                    return Err(err);
+                }
+                let remove = if source_meta.file_type().is_dir() {
+                    std::fs::remove_dir_all(&source)
+                } else {
+                    std::fs::remove_file(&source)
+                };
+                match remove {
+                    Ok(()) => Ok(destination),
+                    Err(err) => {
+                        // Roll back the copy when the source could not be
+                        // removed so a failed move does not leave two copies.
+                        if destination.is_dir() {
+                            let _ = std::fs::remove_dir_all(&destination);
+                        } else {
+                            let _ = std::fs::remove_file(&destination);
+                        }
+                        Err(err)
+                    }
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
+/// Strategy used when pasting a conflicting file or folder name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IncrementalNaming {
+    Simple,
+    Smart,
+    Disabled,
+}
+
+impl IncrementalNaming {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "simple" => Some(Self::Simple),
+            "smart" => Some(Self::Smart),
+            "disabled" => Some(Self::Disabled),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Simple => "simple",
+            Self::Smart => "smart",
+            Self::Disabled => "disabled",
+        }
+    }
+}
+
+impl Default for IncrementalNaming {
+    fn default() -> Self {
+        Self::Simple
+    }
+}
+
+const MAX_SAFE_SMALL_INTEGER: u64 = 9_007_199_254_740_991;
+
+fn file_extension(name: &str) -> &str {
+    match name.rfind('.') {
+        Some(idx) if idx > 0 => &name[idx..],
+        _ => "",
+    }
+}
+
+fn trailing_digits_split(name: &str) -> (&str, &str) {
+    let bytes = name.as_bytes();
+    let mut start = bytes.len();
+    while start > 0 && bytes[start - 1].is_ascii_digit() {
+        start -= 1;
+    }
+    (&name[..start], &name[start..])
+}
+
+fn leading_digits_split(name: &str) -> (&str, &str) {
+    let bytes = name.as_bytes();
+    let mut end = 0;
+    while end < bytes.len() && bytes[end].is_ascii_digit() {
+        end += 1;
+    }
+    (&name[..end], &name[end..])
+}
+
+/// Increment a decimal run the way JavaScript's `padStart(originalLength, '0')`
+/// does, or return `None` past the max-safe-integer limit so callers can use
+/// VS Code's fallback suffix.
+fn bump_padded(digits: &str) -> Option<String> {
+    let number = digits.parse::<u64>().ok()?;
+    if number >= MAX_SAFE_SMALL_INTEGER {
+        return None;
+    }
+    let next = (number + 1).to_string();
+    if next.len() < digits.len() {
+        Some(format!("{}{next}", "0".repeat(digits.len() - next.len())))
+    } else {
+        Some(next)
+    }
+}
+
+struct SmartNameRegexes {
+    suffix_file: regex::Regex,
+    prefix_file: regex::Regex,
+    prefix_no_name: regex::Regex,
+}
+
+fn smart_name_regexes() -> &'static SmartNameRegexes {
+    static REGEXES: OnceLock<SmartNameRegexes> = OnceLock::new();
+    REGEXES.get_or_init(|| SmartNameRegexes {
+        suffix_file: regex::Regex::new(r"^(.*[._-])([0-9]+)(\..*)$").unwrap(),
+        prefix_file: regex::Regex::new(r"^([0-9]+)([._-].*)(\..*)$").unwrap(),
+        prefix_no_name: regex::Regex::new(r"^([0-9]+)(\..*)$").unwrap(),
+    })
+}
+
+/// Port of VS Code's `incrementFileName`: produce the next duplicate name for
+/// a colliding paste target using either `"simple"` (`name copy`, `name copy 2`)
+/// or `"smart"` (`file.1.txt`, `file.2.txt`, numeric prefix/suffix handling).
+pub fn increment_file_name(name: &str, is_folder: bool, mode: IncrementalNaming) -> String {
+    match mode {
+        IncrementalNaming::Disabled => name.to_string(),
+        IncrementalNaming::Simple => {
+            let ext = if is_folder { "" } else { file_extension(name) };
+            let prefix = &name[..name.len() - ext.len()];
+            let split = prefix.rfind(" copy").and_then(|idx| {
+                if idx == 0 {
+                    return None;
+                }
+                let rest = &prefix[idx + " copy".len()..];
+                if rest.is_empty() {
+                    Some((&prefix[..idx + " copy".len()], None))
+                } else {
+                    let digits = rest.strip_prefix(' ')?;
+                    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                        Some((&prefix[..idx + " copy".len()], Some(digits)))
+                    } else {
+                        None
+                    }
+                }
+            });
+            if let Some((base, number)) = split {
+                let value = number
+                    .and_then(|digits| digits.parse::<u64>().ok())
+                    .unwrap_or(1);
+                let next = if value == 0 {
+                    base.to_string()
+                } else if value < MAX_SAFE_SMALL_INTEGER {
+                    format!("{base} {}", value + 1)
+                } else {
+                    format!("{base}{} copy", number.map(|d| format!(" {d}")).unwrap_or_default())
+                };
+                return format!("{next}{ext}");
+            }
+            format!("{prefix} copy{ext}")
+        }
+        IncrementalNaming::Smart => {
+            let regexes = smart_name_regexes();
+            if !is_folder {
+                if let Some(caps) = regexes.suffix_file.captures(name) {
+                    let g1 = caps.get(1).map_or("", |m| m.as_str());
+                    let g2 = caps.get(2).map_or("", |m| m.as_str());
+                    let g3 = caps.get(3).map_or("", |m| m.as_str());
+                    let bumped = bump_padded(g2).unwrap_or_else(|| format!("{g2}.1"));
+                    return format!("{g1}{bumped}{g3}");
+                }
+                if let Some(caps) = regexes.prefix_file.captures(name) {
+                    let g1 = caps.get(1).map_or("", |m| m.as_str());
+                    let g2 = caps.get(2).map_or("", |m| m.as_str());
+                    let g3 = caps.get(3).map_or("", |m| m.as_str());
+                    return match bump_padded(g1) {
+                        Some(next) => format!("{next}{g2}{g3}"),
+                        None => format!("{g1}{g2}.1{g3}"),
+                    };
+                }
+                if let Some(caps) = regexes.prefix_no_name.captures(name) {
+                    let g1 = caps.get(1).map_or("", |m| m.as_str());
+                    let g2 = caps.get(2).map_or("", |m| m.as_str());
+                    return match bump_padded(g1) {
+                        Some(next) => format!("{next}{g2}"),
+                        None => format!("{g1}.1{g2}"),
+                    };
+                }
+                if let Some(dot) = name.rfind('.') {
+                    return format!("{}.1{}", &name[..dot], &name[dot..]);
+                }
+                let (prefix, digits) = trailing_digits_split(name);
+                if !digits.is_empty() {
+                    return match bump_padded(digits) {
+                        Some(next) => format!("{prefix}{next}"),
+                        None => format!("{prefix}{digits}.1"),
+                    };
+                }
+                // No dot and no trailing number: append 1.
+                return format!("{name}1");
+            }
+            let (prefix, digits) = trailing_digits_split(name);
+            if !digits.is_empty() {
+                return match bump_padded(digits) {
+                    Some(next) => format!("{prefix}{next}"),
+                    None => format!("{prefix}{digits}.1"),
+                };
+            }
+            let (digits, rest) = leading_digits_split(name);
+            if !digits.is_empty() {
+                return match bump_padded(digits) {
+                    Some(next) => format!("{next}{rest}"),
+                    None => format!("{digits}{rest}.1"),
+                };
+            }
+            format!("{name}.1")
+        }
+    }
+}
+
+fn copy_entry_inner(source: &Path, destination: &Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(source)?;
+    let file_type = meta.file_type();
+    if file_type.is_symlink() {
+        let target = std::fs::read_link(source)?;
+        return copy_symlink(source, &target, destination);
+    }
+    if file_type.is_dir() {
+        std::fs::create_dir(destination)?;
+        for entry in std::fs::read_dir(source)? {
+            let entry = entry?;
+            copy_entry_inner(&entry.path(), &destination.join(entry.file_name()))?;
+        }
+        std::fs::set_permissions(destination, meta.permissions())?;
+        return Ok(());
+    }
+    if file_type.is_file() {
+        let mut input = File::open(source)?;
+        let mut output = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(destination)?;
+        std::io::copy(&mut input, &mut output)?;
+        output.set_permissions(meta.permissions())?;
+        return Ok(());
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        "unsupported file type",
+    ))
+}
+
+#[cfg(unix)]
+fn copy_symlink(_source: &Path, target: &Path, destination: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, destination)
+}
+
+#[cfg(windows)]
+fn copy_symlink(source: &Path, target: &Path, destination: &Path) -> std::io::Result<()> {
+    let is_dir = std::fs::metadata(source).map(|meta| meta.is_dir()).unwrap_or(false);
+    if is_dir {
+        std::os::windows::fs::symlink_dir(target, destination)
+    } else {
+        std::os::windows::fs::symlink_file(target, destination)
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn copy_symlink(_source: &Path, _target: &Path, _destination: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "copying symlinks is not supported on this platform",
+    ))
 }
 
 /// Validate a single file or folder name entered in the Explorer.
@@ -2370,6 +2800,145 @@ mod tests {
             let mode = std::fs::metadata(&a).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o640);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn increment_file_name_matches_vscode_simple_and_smart() {
+        for (input, folder, mode, expected) in [
+            ("file.txt", false, IncrementalNaming::Simple, "file copy.txt"),
+            ("file copy.txt", false, IncrementalNaming::Simple, "file copy 2.txt"),
+            ("file copy 2.txt", false, IncrementalNaming::Simple, "file copy 3.txt"),
+            ("file copy 0.txt", false, IncrementalNaming::Simple, "file copy.txt"),
+            ("hello", false, IncrementalNaming::Simple, "hello copy"),
+            (".env", false, IncrementalNaming::Simple, ".env copy"),
+            ("folder", true, IncrementalNaming::Simple, "folder copy"),
+            ("folder copy", true, IncrementalNaming::Simple, "folder copy 2"),
+            ("file.1.txt", false, IncrementalNaming::Simple, "file.1 copy.txt"),
+            ("file.1.txt", false, IncrementalNaming::Smart, "file.2.txt"),
+            ("file.01.txt", false, IncrementalNaming::Smart, "file.02.txt"),
+            ("file.9.txt", false, IncrementalNaming::Smart, "file.10.txt"),
+            ("1.file.txt", false, IncrementalNaming::Smart, "2.file.txt"),
+            ("01.file.txt", false, IncrementalNaming::Smart, "02.file.txt"),
+            ("1.txt", false, IncrementalNaming::Smart, "2.txt"),
+            ("README", false, IncrementalNaming::Smart, "README1"),
+            ("README1", false, IncrementalNaming::Smart, "README2"),
+            ("folder", true, IncrementalNaming::Smart, "folder.1"),
+            ("1.folder", true, IncrementalNaming::Smart, "2.folder"),
+            ("folder.9", true, IncrementalNaming::Smart, "folder.10"),
+            ("file.1.txt", true, IncrementalNaming::Smart, "file.1.txt.1"),
+            ("file.txt", false, IncrementalNaming::Disabled, "file.txt"),
+        ] {
+            assert_eq!(
+                increment_file_name(input, folder, mode),
+                expected,
+                "input={input} folder={folder} mode={mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn paste_destination_increments_and_rejects_self_paste() {
+        let dir = temp_workspace("paste-dest");
+        let mut ws = Workspace::new();
+        ws.open(dir.clone()).unwrap();
+        let file = dir.join("README.md");
+        let dest = ws
+            .paste_destination(&file, &dir, IncrementalNaming::Simple)
+            .unwrap();
+        assert_eq!(dest, dir.join("README copy.md"));
+        std::fs::write(dir.join("README copy.md"), "x").unwrap();
+        let next = ws
+            .paste_destination(&file, &dir, IncrementalNaming::Simple)
+            .unwrap();
+        assert_eq!(next, dir.join("README copy 2.md"));
+        let smart = ws
+            .paste_destination(&dir.join("README.md"), &dir, IncrementalNaming::Smart)
+            .unwrap();
+        assert_eq!(smart, dir.join("README.1.md"));
+
+        // Disabled refuses to overwrite an existing destination.
+        let err = ws
+            .paste_destination(&file, &dir, IncrementalNaming::Disabled)
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+
+        // Pasting a folder into itself or its descendant is rejected.
+        let src = dir.join("src");
+        assert_eq!(
+            ws.paste_destination(&src, &src, IncrementalNaming::Simple)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        let outside = temp_workspace("paste-outside");
+        assert!(ws
+            .paste_destination(&outside.join("README.md"), &dir, IncrementalNaming::Simple)
+            .is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn copy_and_move_entries_handle_trees_symlinks_and_no_overwrite() {
+        let dir = temp_workspace("copy-move");
+        let mut ws = Workspace::new();
+        ws.open(dir.clone()).unwrap();
+        let src = dir.join("src");
+        let nested = src.join("main.rs");
+        let copy = ws.copy_entry(&src, &dir.join("src-copy")).unwrap();
+        assert_eq!(std::fs::read_to_string(copy.join("main.rs")).unwrap(), "fn main() {}\nlet needle = 1;\n");
+        assert_eq!(std::fs::read_to_string(&nested).unwrap(), "fn main() {}\nlet needle = 1;\n");
+
+        // Copy refuses to overwrite an existing destination and to copy a
+        // folder into itself.
+        assert_eq!(
+            ws.copy_entry(&src, &copy).unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(
+            ws.copy_entry(&src, &src.join("inner"))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+
+        // Move preserves content and removes the source; moving onto itself
+        // is a no-op.
+        let moved = ws.move_entry(&copy, &dir.join("src-moved")).unwrap();
+        assert!(!copy.exists());
+        assert_eq!(
+            std::fs::read_to_string(moved.join("main.rs")).unwrap(),
+            "fn main() {}\nlet needle = 1;\n"
+        );
+        assert_eq!(ws.move_entry(&moved, &moved).unwrap(), moved);
+        assert_eq!(
+            ws.move_entry(&moved, &dir.join("src")).unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+
+        // Symlinks are copied as links, not followed into a copy of the
+        // target contents.
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.rs");
+            std::os::unix::fs::symlink("src/main.rs", &link).unwrap();
+            let copied = ws.copy_entry(&link, &dir.join("link-copy.rs")).unwrap();
+            let meta = std::fs::symlink_metadata(&copied).unwrap();
+            assert!(meta.file_type().is_symlink());
+            assert_eq!(
+                std::fs::read_link(&copied).unwrap(),
+                PathBuf::from("src/main.rs")
+            );
+            let moved_link = ws.move_entry(&copied, &dir.join("link-moved.rs")).unwrap();
+            assert!(std::fs::symlink_metadata(&moved_link)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+        }
+
+        // Copying or moving the workspace root is rejected.
+        assert!(ws.copy_entry(&dir, &dir.join("root-copy")).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

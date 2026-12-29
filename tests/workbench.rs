@@ -21226,3 +21226,289 @@ fn key_context_tracks_workbench_visibility_and_editor_state() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+#[test]
+fn explorer_cut_copy_paste_and_incremental_naming() {
+    let dir = temp_dir("explorer-clipboard");
+    let root = dir.canonicalize().unwrap();
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    let a = src.join("a.txt");
+    let b = src.join("b.txt");
+    let top = root.join("top.txt");
+    std::fs::write(&a, "a\n").unwrap();
+    std::fs::write(&b, "b\n").unwrap();
+    std::fs::write(&top, "top\n").unwrap();
+    let cfg = temp_config("explorer-clipboard");
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&root), &cfg);
+        let w = h.id;
+        h.update(cx, |wb, _, _| {
+            wb.load_file(&a);
+        });
+        cx.draw(w);
+
+        // Right-clicking the workspace root hides Cut/Copy; Paste is hidden
+        // until something is on the Explorer clipboard.
+        h.update(cx, |wb, _, cx| {
+            wb.focus = bucode::workbench::FocusArea::Explorer;
+            wb.workspace.selected = Some(root.clone());
+            wb.context_menu = Some(bucode::workbench::ContextMenuState {
+                x: 0.0,
+                y: 0.0,
+                target: bucode::workbench::ContextMenuTarget::Explorer {
+                    path: root.clone(),
+                    is_dir: true,
+                },
+                submenus: Vec::new(),
+            });
+            cx.notify();
+        });
+        cx.draw(w);
+        assert!(cx
+            .element_bounds(w, "context-menu-explorer.cut")
+            .is_none());
+        assert!(cx
+            .element_bounds(w, "context-menu-explorer.copy")
+            .is_none());
+        assert!(cx
+            .element_bounds(w, "context-menu-explorer.paste")
+            .is_none());
+
+        // A file exposes Cut/Copy but not Paste yet; clicking Copy populates the
+        // workbench Explorer clipboard and the fileCopied context key.
+        h.update(cx, |wb, _, cx| {
+            wb.workspace.selected = Some(a.clone());
+            wb.context_menu = Some(bucode::workbench::ContextMenuState {
+                x: 0.0,
+                y: 0.0,
+                target: bucode::workbench::ContextMenuTarget::Explorer {
+                    path: a.clone(),
+                    is_dir: false,
+                },
+                submenus: Vec::new(),
+            });
+            cx.notify();
+        });
+        cx.draw(w);
+        let copy_item = cx
+            .element_bounds(w, "context-menu-explorer.copy")
+            .expect("explorer context menu Copy");
+        assert!(cx
+            .element_bounds(w, "context-menu-explorer.cut")
+            .is_some());
+        assert!(cx
+            .element_bounds(w, "context-menu-explorer.paste")
+            .is_none());
+        cx.simulate_click(
+            w,
+            copy_item.origin.x + 10.0,
+            copy_item.origin.y + copy_item.size.height / 2.0,
+        );
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.context_menu.is_none());
+            let clipboard = wb.explorer_clipboard.as_ref().expect("clipboard set");
+            assert_eq!(clipboard.paths, vec![a.clone()]);
+            assert!(!clipboard.cut);
+            assert!(wb.key_context().eval("fileCopied"));
+            assert!(!wb.key_context().eval("explorerResourceCut"));
+            assert!(
+                wb.status_message
+                    .as_deref()
+                    .is_some_and(|m| m.contains("Copied") && m.contains("a.txt")),
+                "status={:?}",
+                wb.status_message
+            );
+        }
+
+        // The root exposes Paste (but not Cut/Copy) when a copy is on the
+        // clipboard; pasting into the source's own folder increments the name.
+        h.update(cx, |wb, _, cx| {
+            wb.workspace.selected = Some(root.clone());
+            wb.context_menu = Some(bucode::workbench::ContextMenuState {
+                x: 0.0,
+                y: 0.0,
+                target: bucode::workbench::ContextMenuTarget::Explorer {
+                    path: root.clone(),
+                    is_dir: true,
+                },
+                submenus: Vec::new(),
+            });
+            cx.notify();
+        });
+        cx.draw(w);
+        assert!(cx
+            .element_bounds(w, "context-menu-explorer.cut")
+            .is_none());
+        assert!(cx
+            .element_bounds(w, "context-menu-explorer.copy")
+            .is_none());
+        assert!(cx
+            .element_bounds(w, "context-menu-explorer.paste")
+            .is_some());
+
+        h.update(cx, |wb, _, cx| {
+            wb.workspace.selected = Some(src.clone());
+            wb.context_menu = Some(bucode::workbench::ContextMenuState {
+                x: 0.0,
+                y: 0.0,
+                target: bucode::workbench::ContextMenuTarget::Explorer {
+                    path: src.clone(),
+                    is_dir: true,
+                },
+                submenus: Vec::new(),
+            });
+            cx.notify();
+        });
+        cx.draw(w);
+        let paste_item = cx
+            .element_bounds(w, "context-menu-explorer.paste")
+            .expect("explorer context menu Paste");
+        cx.simulate_click(
+            w,
+            paste_item.origin.x + 10.0,
+            paste_item.origin.y + paste_item.size.height / 2.0,
+        );
+        cx.draw(w);
+        let first_copy = src.join("a copy.txt");
+        assert_eq!(std::fs::read_to_string(&first_copy).unwrap(), "a\n");
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.context_menu.is_none());
+            assert_eq!(wb.workspace.selected.as_deref(), Some(first_copy.as_path()));
+            // Copy keeps the clipboard available for repeated pastes.
+            assert!(wb
+                .explorer_clipboard
+                .as_ref()
+                .is_some_and(|c| !c.cut && c.paths == vec![a.clone()]));
+            assert!(wb.key_context().eval("fileCopied"));
+        }
+
+        // The VS Code alias pastes again into the same folder, producing the
+        // next incremental name.
+        h.update(cx, |wb, _, _| {
+            wb.workspace.selected = Some(src.clone());
+        });
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("filesExplorer.paste", window, cx);
+        });
+        cx.draw(w);
+        let second_copy = src.join("a copy 2.txt");
+        assert_eq!(std::fs::read_to_string(&second_copy).unwrap(), "a\n");
+        assert_eq!(
+            wb(&h, cx).workspace.selected.as_deref(),
+            Some(second_copy.as_path())
+        );
+
+        // Cut sets explorerResourceCut for that resource and cancelCut clears
+        // the clipboard.
+        h.update(cx, |wb, _, _| {
+            wb.focus = bucode::workbench::FocusArea::Explorer;
+            wb.workspace.selected = Some(b.clone());
+        });
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("filesExplorer.cut", window, cx);
+        });
+        cx.draw(w);
+        {
+            let wb = wb(&h, cx);
+            assert!(wb
+                .explorer_clipboard
+                .as_ref()
+                .is_some_and(|c| c.cut && c.paths == vec![b.clone()]));
+            let ctx = wb.key_context();
+            assert!(ctx.eval("explorerResourceCut"));
+            assert!(ctx.eval("fileCopied"));
+        }
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("filesExplorer.cancelCut", window, cx);
+        });
+        cx.draw(w);
+        assert!(wb(&h, cx).explorer_clipboard.is_none());
+        assert!(!wb(&h, cx).key_context().eval("fileCopied"));
+
+        // Copying a file while another file is selected pastes into the
+        // selected file's parent directory.
+        h.update(cx, |wb, _, _| {
+            wb.workspace.selected = Some(top.clone());
+        });
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("explorer.copy", window, cx);
+        });
+        cx.draw(w);
+        h.update(cx, |wb, _, _| {
+            wb.workspace.selected = Some(b.clone());
+        });
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("explorer.paste", window, cx);
+        });
+        cx.draw(w);
+        assert_eq!(std::fs::read_to_string(src.join("top.txt")).unwrap(), "top\n");
+        assert!(top.exists(), "copy must leave the source in place");
+
+        // Cutting an open file into the root moves it on disk, rebases the
+        // open document path and clears the cut clipboard.
+        h.update(cx, |wb, _, _| {
+            wb.load_file(&a);
+            wb.focus = bucode::workbench::FocusArea::Explorer;
+            wb.workspace.selected = Some(a.clone());
+        });
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("explorer.cut", window, cx);
+        });
+        cx.draw(w);
+        h.update(cx, |wb, _, _| {
+            wb.workspace.selected = Some(root.clone());
+        });
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("explorer.paste", window, cx);
+        });
+        cx.draw(w);
+        let moved = root.join("a.txt");
+        assert!(!a.exists());
+        assert_eq!(std::fs::read_to_string(&moved).unwrap(), "a\n");
+        {
+            let wb = wb(&h, cx);
+            assert!(wb.explorer_clipboard.is_none());
+            assert!(wb
+                .docs
+                .iter()
+                .any(|open| open.doc.path.as_deref() == Some(moved.as_path())));
+            assert_eq!(wb.workspace.selected.as_deref(), Some(moved.as_path()));
+            assert!(
+                wb.status_message
+                    .as_deref()
+                    .is_some_and(|m| m.contains("Moved") && m.contains("a.txt")),
+                "status={:?}",
+                wb.status_message
+            );
+        }
+
+        // Cutting a colliding name into another folder uses incremental naming
+        // instead of overwriting the existing file.
+        std::fs::write(&a, "new\n").unwrap();
+        h.update(cx, |wb, _, _| {
+            wb.workspace.selected = Some(moved.clone());
+        });
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("explorer.cut", window, cx);
+        });
+        cx.draw(w);
+        h.update(cx, |wb, _, _| {
+            wb.workspace.selected = Some(src.clone());
+        });
+        h.update(cx, |wb, window, cx| {
+            wb.execute_command("explorer.paste", window, cx);
+        });
+        cx.draw(w);
+        let collision = src.join("a copy 3.txt");
+        assert!(!moved.exists());
+        assert_eq!(std::fs::read_to_string(&collision).unwrap(), "a\n");
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "new\n");
+        assert!(wb(&h, cx).explorer_clipboard.is_none());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
