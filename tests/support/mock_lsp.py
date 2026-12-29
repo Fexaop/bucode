@@ -275,6 +275,8 @@ def handle(msg):
                         "referencesProvider": True,
                         "codeActionProvider": True,
                         "foldingRangeProvider": True,
+                        "inlayHintProvider": {"resolveProvider": True},
+                        "codeLensProvider": {"resolveProvider": False},
                         "semanticTokensProvider": {
                             "legend": {
                                 "tokenTypes": ["keyword", "variable", "function", "string", "comment", "number"],
@@ -606,6 +608,46 @@ def handle(msg):
                 "data": encoded,
             },
         })
+        return
+
+    if method == "textDocument/inlayHint":
+        uri = params["textDocument"]["uri"]
+        doc = DOCS.get(uri, {"text": ""})
+        hints = []
+        for li, line in enumerate(split_lines(doc["text"])):
+            if "let " in line:
+                hints.append({
+                    "position": {"line": li, "character": col_utf16(line, len(line))},
+                    "label": [{"value": ": "}, {"value": "i32"}],
+                    "kind": 1,
+                    "paddingLeft": True,
+                    "paddingRight": True,
+                    "tooltip": {"kind": "markdown", "value": "Inferred type"},
+                })
+        send({"jsonrpc": "2.0", "id": mid, "result": hints})
+        return
+
+    if method == "textDocument/codeLens":
+        uri = params["textDocument"]["uri"]
+        doc = DOCS.get(uri, {"text": ""})
+        lenses = []
+        for li, line in enumerate(split_lines(doc["text"])):
+            if line.startswith("fn "):
+                name = line[3:].split("(")[0].strip() or "demo"
+                start = line.find(name)
+                end = start + len(name)
+                lenses.append({
+                    "range": {
+                        "start": {"line": li, "character": col_utf16(line, start)},
+                        "end": {"line": li, "character": col_utf16(line, end)},
+                    },
+                    "command": {
+                        "title": "Run " + name,
+                        "command": "mock.run",
+                        "arguments": ["lens", name],
+                    },
+                })
+        send({"jsonrpc": "2.0", "id": mid, "result": lenses})
         return
 
     if method == "workspace/executeCommand":

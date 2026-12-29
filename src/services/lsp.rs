@@ -144,6 +144,10 @@ pub struct ServerCapabilities {
     pub selection_range: bool,
     pub folding_range: bool,
     pub semantic_tokens: SemanticTokensCapability,
+    pub inlay_hint: bool,
+    pub inlay_hint_resolve: bool,
+    pub code_lens: bool,
+    pub code_lens_resolve: bool,
 }
 
 impl Default for ServerCapabilities {
@@ -172,6 +176,10 @@ impl Default for ServerCapabilities {
             selection_range: true,
             folding_range: true,
             semantic_tokens: SemanticTokensCapability::default(),
+            inlay_hint: true,
+            inlay_hint_resolve: false,
+            code_lens: true,
+            code_lens_resolve: false,
         }
     }
 }
@@ -182,6 +190,13 @@ fn capability_key_enabled(caps: &serde_json::Map<String, Value>, key: &str) -> b
         Some(Value::Bool(enabled)) => *enabled,
         Some(_) => true,
     }
+}
+
+fn provider_object_flag(raw: Option<&Value>, key: &str) -> bool {
+    raw.and_then(Value::as_object)
+        .and_then(|obj| obj.get(key))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
 }
 
 fn disabled_provider() -> ProviderCapability {
@@ -540,6 +555,27 @@ impl ServerCapabilities {
         out.semantic_tokens = semantic_tokens_capability(
             map.and_then(|map| map.get("semanticTokensProvider")),
         );
+        out.inlay_hint = typed
+            .inlay_hint_provider
+            .as_ref()
+            .map_or(true, |provider| {
+                !matches!(provider, lsp_types::OneOf::Left(false))
+            });
+        out.inlay_hint_resolve = provider_object_flag(
+            map.and_then(|map| map.get("inlayHintProvider")),
+            "resolveProvider",
+        );
+        out.code_lens = typed.code_lens_provider.is_some()
+            || map.is_none_or(|m| capability_key_enabled(m, "codeLensProvider"));
+        out.code_lens_resolve = typed
+            .code_lens_provider
+            .and_then(|provider| provider.resolve_provider)
+            .unwrap_or_else(|| {
+                provider_object_flag(
+                    map.and_then(|map| map.get("codeLensProvider")),
+                    "resolveProvider",
+                )
+            });
         out
     }
 
@@ -624,6 +660,22 @@ impl ServerCapabilities {
                 },
             );
         out.semantic_tokens = semantic_tokens_capability(map.get("semanticTokensProvider"));
+        out.inlay_hint = typed_bool_capability::<lsp_types::OneOf<bool, lsp_types::InlayHintServerCapabilities>>(
+            map.get("inlayHintProvider"),
+            |provider| !matches!(provider, lsp_types::OneOf::Left(false)),
+        );
+        out.inlay_hint_resolve = provider_object_flag(
+            map.get("inlayHintProvider"),
+            "resolveProvider",
+        );
+        out.code_lens = typed_bool_capability::<lsp_types::CodeLensOptions>(
+            map.get("codeLensProvider"),
+            |_| true,
+        );
+        out.code_lens_resolve = provider_object_flag(
+            map.get("codeLensProvider"),
+            "resolveProvider",
+        );
         out
     }
 
@@ -698,6 +750,14 @@ pub enum LspRequestTag {
         version: u64,
     },
     SemanticTokens {
+        path: PathBuf,
+        version: u64,
+    },
+    InlayHints {
+        path: PathBuf,
+        version: u64,
+    },
+    CodeLenses {
         path: PathBuf,
         version: u64,
     },
@@ -3426,7 +3486,9 @@ mod tests {
             "documentLinkProvider": false,
             "colorProvider": false,
             "selectionRangeProvider": false,
-            "foldingRangeProvider": false
+            "foldingRangeProvider": false,
+            "inlayHintProvider": false,
+            "codeLensProvider": false
         })));
         assert!(!disabled.completion.enabled);
         assert!(!disabled.signature_help.enabled);
@@ -3446,6 +3508,34 @@ mod tests {
         assert!(!disabled.document_color);
         assert!(!disabled.selection_range);
         assert!(!disabled.folding_range);
+        assert!(!disabled.inlay_hint);
+        assert!(!disabled.inlay_hint_resolve);
+        assert!(!disabled.code_lens);
+        assert!(!disabled.code_lens_resolve);
+    }
+
+    #[test]
+    fn parses_inlay_hint_and_code_lens_capabilities() {
+        let hints = ServerCapabilities::parse(Some(&json!({
+            "inlayHintProvider": {"resolveProvider": true}
+        })));
+        assert!(hints.inlay_hint);
+        assert!(hints.inlay_hint_resolve);
+
+        let lenses = ServerCapabilities::parse(Some(&json!({
+            "codeLensProvider": {"resolveProvider": true}
+        })));
+        assert!(lenses.code_lens);
+        assert!(lenses.code_lens_resolve);
+
+        let simple = ServerCapabilities::parse(Some(&json!({
+            "inlayHintProvider": true,
+            "codeLensProvider": {"resolveProvider": false}
+        })));
+        assert!(simple.inlay_hint);
+        assert!(!simple.inlay_hint_resolve);
+        assert!(simple.code_lens);
+        assert!(!simple.code_lens_resolve);
     }
 
     #[test]

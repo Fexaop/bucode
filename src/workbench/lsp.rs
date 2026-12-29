@@ -904,6 +904,20 @@ impl Workbench {
             self.lsp_semantic_tokens_requested = None;
         }
         if self
+            .lsp_inlay_hints_requested
+            .as_ref()
+            .is_some_and(|(p, _)| *p == key)
+        {
+            self.lsp_inlay_hints_requested = None;
+        }
+        if self
+            .lsp_code_lenses_requested
+            .as_ref()
+            .is_some_and(|(p, _)| *p == key)
+        {
+            self.lsp_code_lenses_requested = None;
+        }
+        if self
             .selection_chain
             .as_ref()
             .is_some_and(|s| s.path_key == key)
@@ -1102,6 +1116,8 @@ impl Workbench {
         self.color_requested = None;
         self.fold_ranges_requested = None;
         self.lsp_semantic_tokens_requested = None;
+        self.lsp_inlay_hints_requested = None;
+        self.lsp_code_lenses_requested = None;
         self.selection_chain = None;
         self.selection_pending = None;
         for open in &mut self.docs {
@@ -1267,6 +1283,56 @@ impl Workbench {
                     },
                 );
                 self.lsp_semantic_tokens_requested = Some((key.clone(), version));
+            }
+        }
+
+        // Inlay hints and code lenses: document-scoped, version keyed.
+        if let Some(client) = self.lsp_clients.get(&lang).cloned() {
+            let caps = client.capabilities();
+            let line_count = self.docs[idx].doc.line_count();
+            let within_limit = line_count <= crate::model::syntax::MAX_SYNTAX_LINES;
+            if caps.inlay_hint
+                && within_limit
+                && !self
+                    .lsp_inlay_hints_requested
+                    .as_ref()
+                    .is_some_and(|(p, v)| *p == key && *v == version)
+            {
+                let end_line = line_count.saturating_sub(1);
+                let last_text = self.docs[idx].doc.line(end_line).into_owned();
+                let end_character = utf16_col(&last_text, last_text.chars().count());
+                client.request(
+                    "textDocument/inlayHint",
+                    json!({
+                        "textDocument": { "uri": uri_from_path(&path) },
+                        "range": {
+                            "start": { "line": 0, "character": 0 },
+                            "end": { "line": end_line, "character": end_character }
+                        }
+                    }),
+                    LspRequestTag::InlayHints {
+                        path: path.clone(),
+                        version,
+                    },
+                );
+                self.lsp_inlay_hints_requested = Some((key.clone(), version));
+            }
+            if caps.code_lens
+                && within_limit
+                && !self
+                    .lsp_code_lenses_requested
+                    .as_ref()
+                    .is_some_and(|(p, v)| *p == key && *v == version)
+            {
+                client.request(
+                    "textDocument/codeLens",
+                    json!({ "textDocument": { "uri": uri_from_path(&path) } }),
+                    LspRequestTag::CodeLenses {
+                        path: path.clone(),
+                        version,
+                    },
+                );
+                self.lsp_code_lenses_requested = Some((key.clone(), version));
             }
         }
     }
@@ -3585,7 +3651,7 @@ impl Workbench {
         if crate::model::commands::find(command).is_some() {
             self.execute_command(command, window, cx);
         } else {
-            self.run_extension_command_with_args(command, arguments, cx);
+            self.dispatch_code_action_command(command.to_string(), arguments, cx);
         }
     }
 
@@ -4067,6 +4133,42 @@ impl Workbench {
                 let spans =
                     parse_lsp_semantic_tokens(&value, &self.docs[idx].doc, &legend);
                 self.docs[idx].set_semantic_tokens(version, spans);
+            }
+            LspRequestTag::InlayHints { path, version } => {
+                let Ok(value) = result else {
+                    return;
+                };
+                let key = Self::diag_key(&path);
+                let Some(idx) = self
+                    .docs
+                    .iter()
+                    .position(|o| o.doc.path.as_ref().is_some_and(|p| Self::diag_key(p) == key))
+                else {
+                    return;
+                };
+                if self.docs[idx].doc.version != version {
+                    return;
+                }
+                let hints = parse_inlay_hints(&value, &self.docs[idx].doc);
+                self.docs[idx].set_inlay_hints(version, hints);
+            }
+            LspRequestTag::CodeLenses { path, version } => {
+                let Ok(value) = result else {
+                    return;
+                };
+                let key = Self::diag_key(&path);
+                let Some(idx) = self
+                    .docs
+                    .iter()
+                    .position(|o| o.doc.path.as_ref().is_some_and(|p| Self::diag_key(p) == key))
+                else {
+                    return;
+                };
+                if self.docs[idx].doc.version != version {
+                    return;
+                }
+                let lenses = parse_code_lenses(&value, &self.docs[idx].doc);
+                self.docs[idx].set_code_lenses(version, lenses);
             }
             LspRequestTag::ExecuteCommand { command } => match result {
                 Ok(_) => self.status_message = Some(format!("Command completed: {command}")),
@@ -4885,8 +4987,18 @@ pub(super) fn parse_inlay_hints(
         else {
             continue;
         };
-        let Some(label) = item.get("label").and_then(serde_json::Value::as_str) else {
-            continue;
+        let label = match item.get("label") {
+            Some(serde_json::Value::String(label)) => label.clone(),
+            Some(serde_json::Value::Array(parts)) => {
+                let mut joined = String::new();
+                for part in parts {
+                    if let Some(value) = part.get("value").and_then(serde_json::Value::as_str) {
+                        joined.push_str(value);
+                    }
+                }
+                joined
+            }
+            _ => continue,
         };
         if label.is_empty() {
             continue;
@@ -4921,7 +5033,7 @@ pub(super) fn parse_inlay_hints(
         hints.push(InlayHintSpan {
             line,
             col,
-            label: truncate_feature_string(label, MAX_INLAY_LABEL_BYTES),
+            label: truncate_feature_string(&label, MAX_INLAY_LABEL_BYTES),
             kind,
             padding_left,
             padding_right,
@@ -5524,9 +5636,10 @@ mod tests {
         let result = json!({
             "hints": [
                 {"position": {"line": 0, "character": 3}, "label": ": i32", "kind": 1, "paddingLeft": true, "tooltip": "Type"},
-                {"position": {"line": 1, "character": 2}, "label": "name: &str", "kind": 2, "paddingRight": true},
+                {"position": {"line": 1, "character": 2}, "label": [{"value": "name"}, {"value": ": &str"}], "kind": 2, "paddingRight": true},
                 {"position": {"line": 9, "character": 0}, "label": ": ignored"},
-                {"position": {"line": 0, "character": 0}, "label": ""}
+                {"position": {"line": 0, "character": 0}, "label": ""},
+                {"position": {"line": 0, "character": 0}, "label": []}
             ]
         });
         let hints = parse_inlay_hints(&result, &doc);

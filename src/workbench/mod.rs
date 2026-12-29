@@ -2301,6 +2301,8 @@ pub struct Workbench {
     fold_ranges_requested: Option<(PathBuf, u64)>,
     /// Version keyed direct-LSP semantic-tokens request for the active doc.
     lsp_semantic_tokens_requested: Option<(PathBuf, u64)>,
+    lsp_inlay_hints_requested: Option<(PathBuf, u64)>,
+    lsp_code_lenses_requested: Option<(PathBuf, u64)>,
     pub(super) selection_chain: Option<SelectionChainState>,
     selection_pending: Option<SelectionPendingState>,
     pub symbols: Vec<crate::services::lsp::SymbolItem>,
@@ -2623,6 +2625,8 @@ impl Workbench {
             color_requested: None,
             fold_ranges_requested: None,
             lsp_semantic_tokens_requested: None,
+            lsp_inlay_hints_requested: None,
+            lsp_code_lenses_requested: None,
             selection_chain: None,
             selection_pending: None,
             symbols: Vec::new(),

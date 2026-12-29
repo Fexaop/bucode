@@ -23321,3 +23321,109 @@ fn lsp_semantic_tokens_overlay_and_refresh_for_new_versions() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+#[test]
+fn lsp_inlay_hints_and_code_lenses_apply_and_refresh() {
+    let dir = temp_dir("lsp-inlay-lens");
+    let file = dir.join("sample.py");
+    std::fs::write(&file, "let value = 1\nfn demo() {\n    let other = 2\n}\n").unwrap();
+    let cfg = temp_config("lsp-inlay-lens");
+    std::fs::create_dir_all(cfg.join("User")).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("support")
+        .join("mock_lsp.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy()).unwrap();
+    std::fs::write(
+        cfg.join("User/settings.json"),
+        format!(r#"{{ "bucode.lspServers": {{ "python": ["python3", {script_json}] }} }}"#),
+    )
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(15);
+    Application::headless().run(|cx| {
+        let h = open_with_config(cx, Some(&file), &cfg);
+        let w = h.id;
+        cx.simulate_key_with(w, "", "s", true, false);
+        cx.draw(w);
+        let got = pump_until(cx, w, &h, timeout, |wb| {
+            let v = wb.docs[0].doc.version;
+            wb.docs[0]
+                .inlay_hints
+                .as_ref()
+                .is_some_and(|(hv, hints)| *hv == v && hints.len() == 2)
+                && wb.docs[0]
+                    .code_lenses
+                    .as_ref()
+                    .is_some_and(|(lv, lenses)| *lv == v && lenses.len() == 1)
+        });
+        assert!(
+            got,
+            "direct LSP inlay hints/code lenses did not arrive; status={:?} hints={:?} lenses={:?}",
+            wb(&h, cx).status_message,
+            wb(&h, cx).docs[0].inlay_hints,
+            wb(&h, cx).docs[0].code_lenses
+        );
+        {
+            let wb = wb(&h, cx);
+            let (_, hints) = wb.docs[0].inlay_hints.as_ref().unwrap();
+            assert_eq!(hints[0].line, 0);
+            assert_eq!(hints[0].col, 13);
+            assert_eq!(hints[0].label, ": i32");
+            assert_eq!(hints[0].kind, Some(1));
+            assert!(hints[0].padding_left);
+            assert!(hints[0].padding_right);
+            assert_eq!(hints[0].tooltip, "Inferred type");
+            assert_eq!(hints[1].line, 2);
+            assert_eq!(hints[1].col, 17);
+            let (_, lenses) = wb.docs[0].code_lenses.as_ref().unwrap();
+            assert_eq!(lenses[0].line, 1);
+            assert_eq!(lenses[0].col, 3);
+            assert_eq!(lenses[0].title, "Run demo");
+            assert_eq!(lenses[0].command, "mock.run");
+            assert_eq!(lenses[0].arguments, vec![serde_json::json!("lens"), serde_json::json!("demo")]);
+        }
+        cx.draw(w);
+        assert!(cx.element_bounds(w, "inlay-hint-0-0").is_some());
+        assert!(cx.element_bounds(w, "code-lens-1-0").is_some());
+
+        let lens = cx.element_bounds(w, "code-lens-1-0").unwrap();
+        cx.simulate_click(w, lens.origin.x + 8.0, lens.origin.y + 8.0);
+        cx.draw(w);
+        let ran = pump_until(cx, w, &h, timeout, |wb| {
+            wb.lsp_output
+                .iter()
+                .any(|line| line.contains("command:mock.run") && line.contains("lens"))
+        });
+        assert!(
+            ran,
+            "direct LSP code lens command did not execute: {:?}",
+            wb(&h, cx).lsp_output
+        );
+
+        h.update(cx, |wb, _, cx| {
+            wb.docs[0].doc.set_cursor(Position::new(4, 0), false);
+            wb.docs[0].doc.insert_text("let third = 3\n");
+            cx.notify();
+        })
+        .unwrap();
+        let new_version = wb(&h, cx).docs[0].doc.version;
+        cx.draw(w);
+        let refreshed = pump_until(cx, w, &h, timeout, |wb| {
+            wb.docs[0]
+                .inlay_hints
+                .as_ref()
+                .is_some_and(|(v, hints)| *v == new_version && hints.len() == 3)
+                && wb.docs[0]
+                    .code_lenses
+                    .as_ref()
+                    .is_some_and(|(v, lenses)| *v == new_version && lenses.len() == 1)
+        });
+        assert!(
+            refreshed,
+            "direct LSP inlay hints/code lenses did not refresh: version={} hints={:?}",
+            new_version, wb(&h, cx).docs[0].inlay_hints
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
